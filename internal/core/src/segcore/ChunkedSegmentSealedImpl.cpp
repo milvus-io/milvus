@@ -1856,7 +1856,7 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
  private:
     template <typename T>
     static PrimaryKeyLookup
-    LoadSortedPrimaryKey(std::shared_ptr<ChunkedColumnInterface> column,
+    LoadSortedPrimaryKey(std::shared_ptr<ChunkStorage> column,
                          OpContext* context) {
         // Search global row positions so duplicates spanning chunk boundaries
         // are included. Pin only visited chunks, reusing pins across IN terms.

@@ -19,7 +19,7 @@
 #include "segcore/reader/ColumnReader.h"
 
 namespace milvus {
-class ChunkedColumnInterface;
+class ColumnInterface;
 }
 
 namespace milvus::segcore::reader {
@@ -31,7 +31,7 @@ namespace milvus::segcore::reader {
 // TEXT/LOB, ARRAY, virtual PK and Growing require separate adapters.
 class ColumnReaderAdapter final : public ColumnReader {
  public:
-    ColumnReaderAdapter(std::shared_ptr<const ChunkedColumnInterface> column,
+    ColumnReaderAdapter(std::shared_ptr<const ColumnInterface> column,
                         DataType type,
                         int64_t readable_rows,
                         bool recursive_array = false,
@@ -52,7 +52,7 @@ class ColumnReaderAdapter final : public ColumnReader {
     Take(const TakeRequest&, const ReadContext&) const override;
 
  private:
-    std::shared_ptr<const ChunkedColumnInterface> column_;
+    std::shared_ptr<const ColumnInterface> column_;
     DataType type_;
     int64_t readable_rows_;
     bool recursive_array_;

@@ -1173,32 +1173,10 @@ class ObservedPrimaryKeySnapshot final : public segcore::SegmentReadSnapshot {
         : source_(std::move(source)), probe_(std::move(probe)) {
     }
     int64_t
-    chunk_size(FieldId f,
-               int64_t c,
-               OpContext* op_ctx = nullptr) const override {
-        return source_->chunk_size(f, c, op_ctx);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId f,
-                         int64_t c,
-                         OpContext* op_ctx = nullptr) const override {
-        return source_->num_rows_until_chunk(f, c, op_ctx);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId f,
-                        int64_t o,
-                        OpContext* op_ctx = nullptr) const override {
-        return source_->get_chunk_by_offset(f, o, op_ctx);
-    }
-    int64_t
-    num_chunk_data(FieldId f, OpContext* op_ctx = nullptr) const override {
-        return source_->num_chunk_data(f, op_ctx);
-    }
-    int64_t
     get_row_count() const override {
         return source_->get_row_count();
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId f) const override {
         return source_->GetDataScanResources(f);
     }
@@ -1289,7 +1267,9 @@ CheckPrimaryKey(const std::vector<T>& values,
     if (virtual_segment)
         ASSERT_FALSE(snapshot->GetDataScanResources(pk).first);
     else if (sealed)
-        ASSERT_EQ(snapshot->num_chunk_data(pk), 2);
+        ASSERT_EQ(dynamic_cast<const ChunkStorage*>(snapshot->GetColumn(pk))
+                      ->num_chunks(),
+                  2);
     auto probe = std::make_shared<PrimaryKeyLoadProbe>();
     if (sealed)
         snapshot =

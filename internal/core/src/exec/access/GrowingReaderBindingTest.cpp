@@ -47,7 +47,7 @@ struct GrowingSource {
     void
     Fill(const T* values) {
         record->get_data<T>(field)->set_data_raw(0, values, 5);
-        record->ack_responder_.AddSegment(0, 5);
+        record->ack_responder_->AddSegment(0, 5);
     }
 
     InputDependency
@@ -132,7 +132,7 @@ TEST(GrowingReaderBindingTest, AckAndPublishedSchemaAreRequired) {
     source.record->get_data<int64_t>(source.field)->set_data_raw(0, raw, 5);
     EXPECT_THROW(MakeGrowingReaderBinding(*source.record, source.schema, 5),
                  SegcoreError);
-    source.record->ack_responder_.AddSegment(0, 5);
+    source.record->ack_responder_->AddSegment(0, 5);
     auto bind = MakeGrowingReaderBinding(*source.record, source.schema, 5);
     auto wrong = source.Dependency();
     wrong.type = DataType::DOUBLE;

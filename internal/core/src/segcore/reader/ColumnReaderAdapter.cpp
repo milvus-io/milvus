@@ -17,7 +17,7 @@
 #include "segcore/reader/ColumnReaderAdapter.h"
 
 #include <cstring>
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 
 #include <mutex>
 
@@ -127,12 +127,12 @@ class ResultBuilder {
     void
     AddBatch(size_t begin,
              const ScanBatch& batch,
-             std::shared_ptr<const ChunkedColumnInterface> column) {
+             std::shared_ptr<const ColumnInterface> column) {
         const auto rows = rows_.Slice(begin, batch.size);
         auto valid = AddValidity(begin, batch.size, batch.validity);
         AssertInfo(batch.owner, "Scan view requires a result-owned pin");
         struct Owner {
-            std::shared_ptr<const ChunkedColumnInterface> generation;
+            std::shared_ptr<const ColumnInterface> generation;
             std::shared_ptr<void> pin;
         };
         auto owner =
@@ -386,7 +386,7 @@ struct ColumnReaderAdapter::RangeSession {
 ColumnReaderAdapter::~ColumnReaderAdapter() = default;
 
 ColumnReaderAdapter::ColumnReaderAdapter(
-    std::shared_ptr<const ChunkedColumnInterface> column,
+    std::shared_ptr<const ColumnInterface> column,
     DataType type,
     int64_t readable_rows,
     bool recursive_array,

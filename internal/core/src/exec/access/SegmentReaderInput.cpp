@@ -207,7 +207,7 @@ PrimaryKeyQuery(const plan::PredicatePlan& predicate) {
 
 struct PinnedSealedColumn {
     std::shared_ptr<const segcore::SegmentReadSnapshot> snapshot;
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ColumnInterface> column;
 };
 
 using VectorIndexLoader =
@@ -1222,12 +1222,12 @@ MakeSealedReaderBinding(
             (!dynamic_cast<const ChunkedColumnBase*>(column.get()) &&
              !dynamic_cast<const ProxyChunkColumn*>(column.get())) ||
             (active_count > 0 &&
-             snapshot->num_chunk_data(field, op_context) == 0))
+             !column->CoversRowPrefix(op_context, active_count)))
             return nullptr;
         auto owner = std::make_shared<PinnedSealedColumn>(
             PinnedSealedColumn{snapshot, std::move(column)});
-        auto pinned = std::shared_ptr<const ChunkedColumnInterface>(
-            owner, owner->column.get());
+        auto pinned =
+            std::shared_ptr<const ColumnInterface>(owner, owner->column.get());
         auto reader = std::make_shared<segcore::reader::ColumnReaderAdapter>(
             std::move(pinned),
             dependency.type,

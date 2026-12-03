@@ -639,28 +639,6 @@ class VectorValiditySnapshot final : public segcore::SegmentReadSnapshot {
         : base_(std::move(base)) {
     }
     int64_t
-    chunk_size(FieldId f,
-               int64_t c,
-               OpContext* op_ctx = nullptr) const override {
-        return base_->chunk_size(f, c, op_ctx);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId f,
-                         int64_t c,
-                         OpContext* op_ctx = nullptr) const override {
-        return base_->num_rows_until_chunk(f, c, op_ctx);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId f,
-                        int64_t o,
-                        OpContext* op_ctx = nullptr) const override {
-        return base_->get_chunk_by_offset(f, o, op_ctx);
-    }
-    int64_t
-    num_chunk_data(FieldId f, OpContext* op_ctx = nullptr) const override {
-        return base_->num_chunk_data(f, op_ctx);
-    }
-    int64_t
     get_row_count() const override {
         return base_->get_row_count();
     }
@@ -670,7 +648,7 @@ class VectorValiditySnapshot final : public segcore::SegmentReadSnapshot {
         return index_override ? index_override
                               : base_->GetVectorIndexResource(f, op_ctx);
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId f) const override {
         ++raw_lookups;
         if (fail_raw)
@@ -1834,7 +1812,7 @@ TEST(ComplexOperatorMigrationTest, VectorArrayLengthGrowingAndSealed) {
         auto take =
             source->Take(nullptr,
                          {OffsetView::From(offsets.data(), offsets.size()),
-                          ChunkedColumnInterface::TargetType::VectorArrayView,
+                          ChunkStorage::TargetType::VectorArrayView,
                           {}});
         ASSERT_TRUE(take);
         auto owned = take->GetOwn();

@@ -227,8 +227,8 @@ class JsonKeyStats {
         bson_index_cache.get()->TermQuery(
             path,
             [this, &func, &selected, op_ctx](const uint32_t* row_id_array,
-                                  const uint32_t* offset_array,
-                                  const int64_t array_len) {
+                                             const uint32_t* offset_array,
+                                             const int64_t array_len) {
                 std::vector<uint32_t> rows, offsets;
                 int64_t count = array_len;
                 if (selected) {
@@ -446,7 +446,7 @@ class JsonKeyStats {
 
  public:
     // Retain this immutable stats generation while performing finite Take.
-    std::shared_ptr<const ChunkedColumnInterface>
+    std::shared_ptr<const ColumnInterface>
     GetShreddingColumn(const std::string& field) const {
         auto it = shredding_columns_.find(field);
         return it == shredding_columns_.end() ? nullptr : it->second;

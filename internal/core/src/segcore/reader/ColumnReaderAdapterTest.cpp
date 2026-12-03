@@ -261,7 +261,7 @@ struct Fixture {
     // Buffers outlive Column/cache pins, including a reader retained by a batch.
     std::vector<std::vector<char>> buffers;
     std::shared_ptr<Probe> probe = std::make_shared<Probe>();
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
 };
 
 std::shared_ptr<ColumnReaderAdapter>
@@ -270,7 +270,7 @@ MakeReader(DataType type = DataType::INT64,
            std::vector<int64_t> sizes = {3, 4, 3},
            std::shared_ptr<Probe>* probe = nullptr,
            int64_t visible = 10,
-           std::shared_ptr<ChunkedColumnInterface>* retained_column = nullptr) {
+           std::shared_ptr<ChunkStorage>* retained_column = nullptr) {
     auto fixture = std::make_shared<Fixture>();
     if (probe)
         *probe = fixture->probe;
@@ -375,11 +375,10 @@ MakeReader(DataType type = DataType::INT64,
         fixture->column = std::make_shared<ObservedColumn<ChunkedColumn>>(
             slot, meta, fixture->probe);
     // Aliasing ownership pins generation AND test backing payload.
-    std::shared_ptr<const ChunkedColumnInterface> column(fixture,
-                                                         fixture->column.get());
+    std::shared_ptr<const ChunkStorage> column(fixture, fixture->column.get());
     if (retained_column)
-        *retained_column = std::shared_ptr<ChunkedColumnInterface>(
-            fixture, fixture->column.get());
+        *retained_column =
+            std::shared_ptr<ChunkStorage>(fixture, fixture->column.get());
     return std::make_shared<ColumnReaderAdapter>(
         std::move(column), type, visible);
 }
@@ -408,41 +407,21 @@ Batch(std::shared_ptr<const ColumnReader> reader,
 // ChunkedColumn, CacheSlot, cursor, Reader adapter and compiled expression.
 class FilterSnapshot final : public SegmentReadSnapshot {
  public:
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     mutable int lookups = 0;
     bool fail_lookup = false;
     bool ready = true;
     int64_t rows = 10;
     int64_t
-    chunk_size(FieldId, int64_t c, OpContext* op_ctx = nullptr) const override {
-        return column->chunk_row_nums(c);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId,
-                         int64_t c,
-                         OpContext* op_ctx = nullptr) const override {
-        return column->GetNumRowsUntilChunk(c);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId,
-                        int64_t offset,
-                        OpContext* op_ctx = nullptr) const override {
-        return column->GetChunkIDByOffset(offset);
-    }
-    int64_t
-    num_chunk_data(FieldId, OpContext* op_ctx = nullptr) const override {
-        return ready && column ? column->num_chunks() : 0;
-    }
-    int64_t
     get_row_count() const override {
         return rows;
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId) const override {
         ++lookups;
         if (fail_lookup)
             ThrowInfo(FieldNotLoaded, "injected snapshot lookup failure");
-        return {column, {}};
+        return {ready ? column : nullptr, {}};
     }
 };
 
@@ -1632,7 +1611,7 @@ TEST(ColumnReaderAdapterTest, DenseNumericCapabilityComesFromPhysicalScan) {
     for (auto [type, target] :
          {std::pair{DataType::FLOAT, TargetType::Float},
           std::pair{DataType::DOUBLE, TargetType::Double}}) {
-        std::shared_ptr<ChunkedColumnInterface> physical_column;
+        std::shared_ptr<ChunkStorage> physical_column;
         auto reader =
             MakeReader(type, true, {128}, nullptr, 128, &physical_column);
         auto cursor =
@@ -1649,7 +1628,7 @@ TEST(ColumnReaderAdapterTest, DenseNumericCapabilityComesFromPhysicalScan) {
         ASSERT_TRUE(decoded);
         EXPECT_TRUE(decoded->spans[0].CanReadAll(0, 128));
     }
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     auto reader =
         MakeReader(DataType::INT64, true, {128}, nullptr, 128, &column);
     auto cursor =
@@ -1739,7 +1718,7 @@ TEST(ColumnReaderAdapterTest, ReusedCursorSeeksBackwardAndDiscardsFailedState) {
 
 TEST(ColumnReaderAdapterTest,
      DenseStringCapabilityComesFromPinnedViewsAndResets) {
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     auto reader =
         MakeReader(DataType::VARCHAR, true, {3, 3, 3}, nullptr, 9, &column);
     auto result = reader->ReadRange(

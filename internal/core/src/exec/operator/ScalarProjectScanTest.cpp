@@ -99,28 +99,6 @@ class ObservedSnapshot : public segcore::SegmentReadSnapshot {
         : base_(std::move(base)), field_(field), column_(std::move(column)) {
     }
     int64_t
-    chunk_size(FieldId f,
-               int64_t c,
-               OpContext* op_ctx = nullptr) const override {
-        return base_->chunk_size(f, c);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId f,
-                         int64_t c,
-                         OpContext* op_ctx = nullptr) const override {
-        return base_->num_rows_until_chunk(f, c);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId f,
-                        int64_t o,
-                        OpContext* op_ctx = nullptr) const override {
-        return base_->get_chunk_by_offset(f, o);
-    }
-    int64_t
-    num_chunk_data(FieldId f, OpContext* op_ctx = nullptr) const override {
-        return base_->num_chunk_data(f);
-    }
-    int64_t
     get_row_count() const override {
         return base_->get_row_count();
     }
@@ -130,7 +108,7 @@ class ObservedSnapshot : public segcore::SegmentReadSnapshot {
                        std::function<void()> check) const override {
         return base_->MakeOffsetIterator(excluded, ctx, std::move(check));
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId f) const override {
         auto resources = base_->GetDataScanResources(f);
         if (f == field_)

@@ -136,32 +136,10 @@ class ObservedFilterSnapshot : public segcore::SegmentReadSnapshot {
     }
 
     int64_t
-    chunk_size(FieldId field,
-               int64_t chunk,
-               OpContext* op_ctx = nullptr) const override {
-        return snapshot_->chunk_size(field, chunk);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId field,
-                         int64_t chunk,
-                         OpContext* op_ctx = nullptr) const override {
-        return snapshot_->num_rows_until_chunk(field, chunk);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId field,
-                        int64_t offset,
-                        OpContext* op_ctx = nullptr) const override {
-        return snapshot_->get_chunk_by_offset(field, offset);
-    }
-    int64_t
-    num_chunk_data(FieldId field, OpContext* op_ctx = nullptr) const override {
-        return snapshot_->num_chunk_data(field);
-    }
-    int64_t
     get_row_count() const override {
         return snapshot_->get_row_count();
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field) const override {
         if (fail_lookup)
             ThrowInfo(FieldNotLoaded, "injected FilterBits snapshot failure");
