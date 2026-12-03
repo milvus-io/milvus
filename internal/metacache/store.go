@@ -203,7 +203,7 @@ type MetaStore interface {
 type metaStore struct {
 	// mu guards collections and checkpoints; segments has its own locking.
 	mu      sync.RWMutex
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 
 	segments atomic.Pointer[segmentTable]
 
@@ -215,6 +215,10 @@ type metaStore struct {
 	// Channel checkpoints
 	checkpoints map[string]*msgpb.MsgPosition
 
+	// chunkManagerRootPath is the root that loaded segments' text index log
+	// paths are rebuilt under.
+	chunkManagerRootPath string
+
 	// prunable caches the prunable null-count fields per collection (see
 	// prunableNullCountFields).
 	prunable typeutil.ConcurrentMap[int64, *prunableEntry]
@@ -224,10 +228,23 @@ type metaStore struct {
 // given catalog.
 // Its collections come from a Collections until
 // SetCollectionSource replaces it.
-func NewMetaStore(catalog metastore.DataCoordCatalog) MetaStore {
+// MetaStoreOption configures a MetaStore.
+type MetaStoreOption func(*metaStore)
+
+// WithChunkManagerRootPath sets the root of the persistent chunk manager,
+// which the text index log paths of loaded segments are rebuilt under. It
+// must be the root the chunk manager is built with.
+func WithChunkManagerRootPath(rootPath string) MetaStoreOption {
+	return func(s *metaStore) { s.chunkManagerRootPath = rootPath }
+}
+
+func NewMetaStore(catalog metastore.GenericCatalog, opts ...MetaStoreOption) MetaStore {
 	s := &metaStore{
 		catalog:     catalog,
 		checkpoints: make(map[string]*msgpb.MsgPosition),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.segments.Store(newSegmentTable())
 	s.OnCollectionRemoved(func(collectionID int64) {
@@ -246,7 +263,7 @@ type collectionSourceBox struct {
 // This is NOT part of the MetaStore interface — only available on the
 // concrete type. Sub-metas (indexMeta, analyzeMeta, etc.) need direct
 // catalog access for their own specialized operations.
-func (s *metaStore) InternalCatalog() metastore.DataCoordCatalog {
+func (s *metaStore) InternalCatalog() metastore.GenericCatalog {
 	return s.catalog
 }
 
@@ -646,8 +663,14 @@ func (s *metaStore) RemoveDroppedChannelFlags(ctx context.Context) (int, error) 
 
 // --- GC ---
 
-func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool {
-	return s.catalog.GcConfirm(ctx, collectionID, partitionID)
+// GcConfirm reports whether GC removed every segment of the collection, or
+// of the partition unless partitionID is common.AllPartitionsID. It reads
+// the store, not the catalog: DataCoord is the only writer of segments and
+// removes one from the catalog before the store, and the store loads every
+// segment of a collection RootCoord has not removed yet, Dropping ones
+// included.
+func (s *metaStore) GcConfirm(_ context.Context, collectionID, partitionID typeutil.UniqueID) bool {
+	return !s.segments.Load().has(collectionID, partitionID)
 }
 
 // --- Loading ---
@@ -684,7 +707,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 		i := i
 		collID := collID
 		futures = append(futures, pool.Submit(func() (any, error) {
-			segments, err := s.catalog.ListSegments(ctx, collID)
+			segments, err := metastore.ListSegments(ctx, s.catalog, collID, s.chunkManagerRootPath)
 			if err != nil {
 				return nil, err
 			}

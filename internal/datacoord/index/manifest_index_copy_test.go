@@ -35,7 +35,7 @@ func TestManifestIndexMigrationCopyFailureAndRetry(t *testing.T) {
 	t.Run("backfill", func(t *testing.T) {
 		meta.WithSegmentIndexManifestWrites(t, false)
 		meta.NewFakeManifestStore(t)
-		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 		m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 		SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 		ctx := context.Background()

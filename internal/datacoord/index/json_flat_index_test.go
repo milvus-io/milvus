@@ -57,7 +57,7 @@ func jsonFlatDefinition() *model.Index {
 }
 
 func TestJSONFlatIndexRecoveryRemovesPendingBuildForDowngrade(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	m := NewSegmentIndexMeta(catalog)
 	m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
@@ -90,7 +90,7 @@ func TestJSONFlatIndexRecoveryRemovesPendingBuildForDowngrade(t *testing.T) {
 func TestJSONFlatIndexRecoveryRemovesUndispatchedBuilds(t *testing.T) {
 	for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_Retry} {
 		t.Run(state.String(), func(t *testing.T) {
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 			catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 			m := NewSegmentIndexMeta(catalog)
 			m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
@@ -197,7 +197,7 @@ func TestJSONFlatIndexManifestBackfillEligibility(t *testing.T) {
 func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 	im := NewSegmentIndexMeta(catalog)
 	var schema *schemapb.CollectionSchema
@@ -248,7 +248,7 @@ func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 
 func TestJSONFlatBackfillFieldLifecycle(t *testing.T) {
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)
 	im := mt.IndexCatalog.(*IndexMeta)
@@ -536,7 +536,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 		{name: "flat creates no record", flat: true, noRecord: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 			im := NewSegmentIndexMeta(catalog)
 			definition := jsonFlatDefinition()
 			if !scenario.flat {
@@ -727,7 +727,7 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 }
 
 func TestJSONFlatCoordinatorRetirementAfterSchedulerRebase(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(merr.ErrServiceUnavailable).Once()
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	im := NewSegmentIndexMeta(catalog)

@@ -131,7 +131,7 @@ func TestSegmentChangeEmptyOutputRecovery(t *testing.T) {
 	empty.NumOfRows = 0
 	empty.State = commonpb.SegmentState_Dropped
 	empty.Binlogs = nil
-	require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{empty.SegmentInfo}))
+	require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{empty.SegmentInfo}))
 	m.Segments.SetSegment(1001, empty)
 	require.ErrorIs(t, m.DropSegment(ctx, 1001), merr.ErrServiceUnavailable, "GC must retain the no-output evidence while its group is ALIVE")
 	recovered := reloadSegmentChangeMeta(t, m)

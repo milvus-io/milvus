@@ -59,9 +59,9 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	}
 
 	t.Run("no rollback needed", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 		var gotActions []metastore.UpdateAction
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
 				gotActions = actions
 				return nil
@@ -107,9 +107,9 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	})
 
 	t.Run("rolls back current version", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 		var gotActions []metastore.UpdateAction
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
 				gotActions = actions
 				return nil
@@ -169,11 +169,11 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 		// cannot interleave between compute and apply and get clobbered. Assert
 		// both meta locks are held while catalog.Update runs: TryLock returns
 		// false only when the lock is already held.
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 
 		var am *analyze.AnalyzeMeta
 		var psm *PartitionStatsMeta
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, _ ...metastore.UpdateAction) error {
 				if psm.TryLock() {
 					psm.Unlock()
@@ -218,8 +218,8 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	})
 
 	t.Run("catalog update failure leaves memory untouched", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("update failed")).Once()
+		catalog := mocks2.NewGenericCatalog(t)
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("update failed")).Once()
 
 		am := &analyze.AnalyzeMeta{Ctx: ctx, Catalog: catalog, Tasks: map[int64]*indexpb.AnalyzeTask{
 			55: {TaskID: 55, CollectionID: 1},

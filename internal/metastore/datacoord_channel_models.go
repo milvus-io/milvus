@@ -221,17 +221,11 @@ var PartitionStatsVersionType = RegisterModelType(ModelType{
 		if err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "invalid current partition stats version %q", value)
 		}
-		p := &PartitionStatsVersion{Version: version}
-		if len(coordinate) == 3 {
-			p.VChannel = coordinate[2]
-			if p.CollectionID, err = strconv.ParseInt(coordinate[0], 10, 64); err == nil {
-				p.PartitionID, err = strconv.ParseInt(coordinate[1], 10, 64)
-			}
-			if err != nil {
-				return nil, merr.WrapErrDataIntegrity(err, "invalid current partition stats version key %q", coordinate)
-			}
+		ids, err := parseIDs(coordinate, 2)
+		if err != nil || len(coordinate) != 3 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid current partition stats version key %q", coordinate)
 		}
-		return p, nil
+		return &PartitionStatsVersion{CollectionID: ids[0], PartitionID: ids[1], VChannel: coordinate[2], Version: version}, nil
 	},
 })
 

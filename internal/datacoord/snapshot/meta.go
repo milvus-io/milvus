@@ -187,7 +187,7 @@ func (r *SnapshotRefIndex) GetBuildIDs() []int64 {
 //   - snapshotID2Info: snapshot metadata from etcd (immediately available)
 //   - snapshotID2RefIndex: segment/index references from S3 (async loaded)
 type SnapshotMeta struct {
-	catalog metastore.DataCoordCatalog // Persistent storage in etcd/KV store for snapshot metadata
+	catalog metastore.GenericCatalog // Persistent storage in etcd/KV store for snapshot metadata
 
 	// Primary indexes: snapshot ID -> data
 	// Split into two maps for different data sources and availability
@@ -314,7 +314,7 @@ func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestInde
 // Returns:
 //   - *SnapshotMeta: Initialized snapshot manager with populated cache
 //   - error: Error if catalog reload or S3 verification fails
-func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager) (*SnapshotMeta, error) {
+func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager) (*SnapshotMeta, error) {
 	loaderCtx, loaderCancel := context.WithCancel(context.Background())
 	sm := &SnapshotMeta{
 		catalog:                      catalog,

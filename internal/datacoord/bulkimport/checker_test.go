@@ -54,7 +54,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 	defer Params.Reset(Params.DataCoordCfg.ImportCheckIntervalLow.Key)
 
 	// prepare objects
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
@@ -239,10 +239,10 @@ func TestImportCheckerCompaction(t *testing.T) {
 	mlog.Info(context.TODO(), "job importing")
 
 	// check importing
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
 	// AlterSegments was previously driven by unsetSegmentImporting (removed in 2PC);
 	// the remaining segment writes in this flow may or may not hit it.
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mocks.ExpectSegmentWrites(catalog, nil)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil).Once()
 	// Maybe, not Once: the open-ended SaveImportJob expectation set for the pre-importing
 	// gate window matches every later call first, so a later Once() would never be consumed.

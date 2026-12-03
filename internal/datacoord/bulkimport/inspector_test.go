@@ -44,7 +44,7 @@ type ImportInspectorSuite struct {
 
 	collectionID int64
 
-	catalog    *mocks.DataCoordCatalog
+	catalog    *mocks.GenericCatalog
 	alloc      *allocator.MockAllocator
 	meta       *meta.Meta
 	importMeta ImportMeta
@@ -56,7 +56,7 @@ func (s *ImportInspectorSuite) SetupTest() {
 
 	s.collectionID = 1
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
+	s.catalog = mocks.NewGenericCatalog(s.T())
 	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	s.catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
@@ -242,7 +242,7 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{ID: id, State: commonpb.SegmentState_Importing, IsImporting: true},
@@ -255,7 +255,7 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 		s.NotNil(segment)
 	}
 
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.inspector.inspect()
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := s.meta.GetSegment(context.TODO(), id)
@@ -359,7 +359,7 @@ func (s *ImportInspectorSuite) TestIgnoreOrphanTasks() {
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(2, datapb.ImportTaskStateV2_Pending)))
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(3, datapb.ImportTaskStateV2_Failed, 10)))
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.NoError(s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:          10,

@@ -23,6 +23,8 @@ import (
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // registerProtoType registers a model type whose values are T, a proto
@@ -70,6 +72,39 @@ func save(v any) UpdateAction {
 // carries only the record's coordinate.
 func drop(v any) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: v}
+}
+
+// dropSubtree returns an UpdateAction that removes every record of t under
+// coordinate, a prefix (see Subtree).
+func dropSubtree(t *ModelType, coordinate ...string) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: Subtree{Type: t, Coordinate: coordinate}}
+}
+
+// parseIDs parses the leading n components of a record's coordinate as
+// IDs. A key that does not have them is corrupt.
+func parseIDs(coordinate []string, n int) ([]int64, error) {
+	if len(coordinate) < n {
+		return nil, merr.WrapErrDataIntegrityMsg("coordinate %q has fewer than %d ids", coordinate, n)
+	}
+	ids := make([]int64, n)
+	for i := range ids {
+		v, err := strconv.ParseInt(coordinate[i], 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid id in coordinate %q", coordinate)
+		}
+		ids[i] = v
+	}
+	return ids, nil
+}
+
+// hasAny reports whether a record of t is stored under coordinate, a
+// prefix.
+func hasAny(ctx context.Context, c GenericCatalog, t *ModelType, coordinate []string) (bool, error) {
+	listed, err := c.List(ctx, t, coordinate, ListOptions{Limit: 1})
+	if err != nil {
+		return false, err
+	}
+	return len(listed.Values) > 0, nil
 }
 
 // ListValues lists the records of t under coordinate (see

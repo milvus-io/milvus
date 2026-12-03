@@ -63,6 +63,10 @@ type ModelType struct {
 	// catalog methods, which loaded every record as stored, leave it unset,
 	// so records written by older versions still load.
 	CheckCoordinate bool
+	// SkipUndecodable makes List log and skip a record that does not
+	// decode, instead of failing the list, for a type whose loss of one
+	// record must not block startup. Get and Watch still fail on it.
+	SkipUndecodable bool
 }
 
 // The registry is written only by RegisterModelType, from package variable

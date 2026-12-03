@@ -89,7 +89,7 @@ func TestRestorePublicationWakesManifestBackfill(t *testing.T) {
 	ctx := t.Context()
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	im := m.IndexCatalog.(*index.IndexMeta)
 	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
@@ -141,7 +141,7 @@ func TestRestoreCopyCoverageRequiresEveryExpectedSegment(t *testing.T) {
 
 func TestRestoreSegmentRegistrationResumesFromJob(t *testing.T) {
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(nil)
 	source := &restoreSnapshotSource{}
 	m := &meta.Meta{MetaStore: store, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -304,7 +304,7 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			defer mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).Return(snapshot, nil).Build().UnPatch()
 			source := &restoreSnapshotSource{}
 			alloc := meta.NewMockAllocator(t)
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			boot := func() (*meta.Meta, *index.IndexMeta, CopySegmentMeta) {
 				m, domains := index.BootMetaForRestart(t, catalog, targetCollection)
 				m.ChunkManager = cm

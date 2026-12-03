@@ -153,10 +153,10 @@ func prepareRootCoordMeta(ctx context.Context, allocator tso.Allocator) (rootcoo
 	return meta, catalog
 }
 
-func prepareDataCoordCatalog() metastore.DataCoordCatalog {
+func prepareDataCoordCatalog() metastore.GenericCatalog {
 	kv, err := metaKVCreator()
 	if err != nil {
 		panic(err)
 	}
-	return datacoord.NewCatalog(kv, "", "")
+	return datacoord.NewCatalog(kv, "")
 }

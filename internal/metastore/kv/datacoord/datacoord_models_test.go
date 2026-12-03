@@ -150,7 +150,7 @@ func TestDataCoordModelTypes(t *testing.T) {
 		t.Run(tt.typ.Root, func(t *testing.T) {
 			ctx := context.Background()
 			metakv := newCatalogCompactionTargetMemoryKV()
-			catalog := NewCatalog(metakv, "", "")
+			catalog := NewCatalog(metakv, "")
 
 			require.NoError(t, catalog.Update(ctx, tt.save))
 			stored, err := metakv.Load(ctx, tt.key)
@@ -176,7 +176,7 @@ func TestDataCoordModelTypes(t *testing.T) {
 func TestGetCurrentPartitionStatsVersion(t *testing.T) {
 	ctx := context.Background()
 	metakv := newCatalogCompactionTargetMemoryKV()
-	catalog := NewCatalog(metakv, "", "")
+	catalog := NewCatalog(metakv, "")
 
 	version, err := metastore.GetCurrentPartitionStatsVersion(ctx, catalog, 1, 2, "ch-v0")
 	require.NoError(t, err)
@@ -198,7 +198,7 @@ func TestGetCurrentPartitionStatsVersion(t *testing.T) {
 func TestChannelCheckpoint_NamedAfterItsKey(t *testing.T) {
 	ctx := context.Background()
 	metakv := newCatalogCompactionTargetMemoryKV()
-	catalog := NewCatalog(metakv, "", "")
+	catalog := NewCatalog(metakv, "")
 
 	pos := &msgpb.MsgPosition{ChannelName: "pchannel", MsgID: []byte{1}, Timestamp: 1000}
 	require.NoError(t, catalog.Update(ctx, metastore.SaveChannelCheckpoint("ch-v0", pos)))
@@ -228,7 +228,7 @@ func TestDataCoordModelTypes_UncheckedCoordinate(t *testing.T) {
 	value, err := proto.Marshal(&datapb.CompactionTarget{TargetID: 11})
 	require.NoError(t, err)
 	require.NoError(t, metakv.Save(ctx, "datacoord-meta/compaction-target/10", string(value)))
-	targets, err := metastore.ListValues[*datapb.CompactionTarget](ctx, NewCatalog(metakv, "", ""), metastore.CompactionTargetType, nil)
+	targets, err := metastore.ListValues[*datapb.CompactionTarget](ctx, NewCatalog(metakv, ""), metastore.CompactionTargetType, nil)
 	require.NoError(t, err)
 	require.Len(t, targets, 1)
 	require.Equal(t, int64(11), targets[0].GetTargetID())
@@ -240,7 +240,7 @@ func TestDataCoordModelTypes_CorruptValueFailsList(t *testing.T) {
 	ctx := context.Background()
 	metakv := newCatalogCompactionTargetMemoryKV()
 	require.NoError(t, metakv.Save(ctx, "datacoord-meta/compaction-target/10", "not-protobuf"))
-	_, err := NewCatalog(metakv, "", "").List(ctx, metastore.CompactionTargetType, nil, metastore.ListOptions{})
+	_, err := NewCatalog(metakv, "").List(ctx, metastore.CompactionTargetType, nil, metastore.ListOptions{})
 	require.Error(t, err)
 }
 
@@ -252,7 +252,7 @@ func TestDataCoordModelTypes_CorruptValueFailsList(t *testing.T) {
 func TestExportSnapshotTasks(t *testing.T) {
 	ctx := context.Background()
 	metakv := newCatalogCompactionTargetMemoryKV()
-	catalog := NewCatalog(metakv, "", "")
+	catalog := NewCatalog(metakv, "")
 	list := func(jobID int64) []*datapb.SnapshotExportCopyTask {
 		tasks, err := metastore.ListExportSnapshotTasks(ctx, catalog, jobID)
 		require.NoError(t, err)

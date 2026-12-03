@@ -415,8 +415,8 @@ func TestNormalizeSegment_UnknownCollection(t *testing.T) {
 // that a put after IsImporting is cleared prunes them.
 func TestNormalizeSegment_ImportingKeepsNullCounts(t *testing.T) {
 	paramtable.Init()
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{{
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{{
 		ID: 1, CollectionID: 100, InsertChannel: "ch-0", IsImporting: true,
 		State: commonpb.SegmentState_Flushed,
 		Stats: &datapb.Statistics{NullCounts: fullNullCounts()},
@@ -447,8 +447,8 @@ func TestNormalizeSegment_ImportingKeepsNullCounts(t *testing.T) {
 
 func TestNormalizeSegment_LoadFromCatalog(t *testing.T) {
 	paramtable.Init()
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{{
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{{
 		ID: 1, CollectionID: 100, InsertChannel: "ch-0",
 		State: commonpb.SegmentState_Flushed,
 		Stats: &datapb.Statistics{NullCounts: fullNullCounts()},
@@ -622,8 +622,8 @@ func TestNormalizeSegment_LoadFromCatalogInPlace(t *testing.T) {
 	for _, seg := range []*datapb.SegmentInfo{listed, unlisted} {
 		nested[seg.GetID()] = [3]any{seg.GetStartPosition(), seg.GetDmlPosition(), seg.GetStats()}
 	}
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{listed, unlisted}, nil)
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{listed, unlisted}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 
 	s := NewMetaStore(catalog)
@@ -705,8 +705,8 @@ func TestNormalizeSegment_RePutAfterGCNoClone(t *testing.T) {
 	sources := map[string]func(s MetaStore, seg *datapb.SegmentInfo){
 		"runtime put": func(s MetaStore, seg *datapb.SegmentInfo) { s.PutSegment(seg) },
 		"catalog load": func(s MetaStore, seg *datapb.SegmentInfo) {
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{seg}, nil)
+			catalog := mocks.NewGenericCatalog(t)
+			mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{seg}, nil)
 			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 			s.(*metaStore).catalog = catalog
 			require.NoError(t, s.LoadFromCatalog(context.Background(), []int64{100}, nil))

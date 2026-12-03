@@ -22,7 +22,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -35,9 +34,8 @@ const dataViewVersions = "versions"
 // coord/dv/{collectionID}/versions/{streamingVersion}/{compactVersion}. The
 // key of a version is immutable: a new version writes a new key.
 //
-// A value that does not decode loads as a nil DataView, which
-// ListDataViews skips with a warning, as the typed list method did: one
-// corrupt snapshot must not block coordinator startup.
+// List skips a value that does not decode, with a warning, as the typed
+// list method did: one corrupt snapshot must not block coordinator startup.
 var DataViewType = RegisterModelType(ModelType{
 	Root:   "coord/dv",
 	Depth:  4,
@@ -56,15 +54,14 @@ var DataViewType = RegisterModelType(ModelType{
 		}
 		return proto.Marshal(dv)
 	},
-	Unmarshal: func(coordinate []string, value []byte) (any, error) {
+	Unmarshal: func(_ []string, value []byte) (any, error) {
 		dv := &viewpb.DataViewOfCollection{}
 		if err := proto.Unmarshal(value, dv); err != nil {
-			mlog.Warn(context.TODO(), "skip unmarshalable DataView",
-				mlog.Strings("coordinate", coordinate), mlog.Err(err))
-			return (*viewpb.DataViewOfCollection)(nil), nil
+			return nil, err
 		}
 		return dv, nil
 	},
+	SkipUndecodable: true,
 })
 
 // SaveDataView returns an UpdateAction that saves dataView under its
@@ -83,24 +80,11 @@ func DropDataView(collectionID int64, version *viewpb.DataVersion) UpdateAction 
 // DropDataViews returns an UpdateAction that removes every DataView of
 // collectionID.
 func DropDataViews(collectionID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: Subtree{
-		Type:       DataViewType,
-		Coordinate: []string{id(collectionID), dataViewVersions},
-	}}
+	return dropSubtree(DataViewType, id(collectionID), dataViewVersions)
 }
 
 // ListDataViews returns the stored DataViews, skipping those that do not
 // decode.
 func ListDataViews(ctx context.Context, c GenericCatalog) ([]*viewpb.DataViewOfCollection, error) {
-	views, err := ListValues[*viewpb.DataViewOfCollection](ctx, c, DataViewType, nil)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]*viewpb.DataViewOfCollection, 0, len(views))
-	for _, view := range views {
-		if view != nil {
-			result = append(result, view)
-		}
-	}
-	return result, nil
+	return ListValues[*viewpb.DataViewOfCollection](ctx, c, DataViewType, nil)
 }

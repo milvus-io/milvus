@@ -41,7 +41,7 @@ import (
 
 func TestJSONFlatRetirementRetriesAndRestarts(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(merr.ErrServiceUnavailable).Once()
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Once()
 	m := NewSegmentIndexMeta(catalog)
@@ -93,7 +93,7 @@ func TestJSONFlatRetirementRetriesAndRestarts(t *testing.T) {
 func TestJSONFlatRetirementPreservesArtifactOwnership(t *testing.T) {
 	for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_InProgress, commonpb.IndexState_Finished, commonpb.IndexState_Failed} {
 		t.Run(state.String(), func(t *testing.T) {
-			m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+			m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 			original := &model.SegmentIndex{
 				CollectionID: 1, SegmentID: 100, IndexID: 10, BuildID: 1000,
 				IndexState: state, IndexFileKeys: []string{"historical-file"}, FailReason: "original", IndexVersion: 7,
@@ -109,7 +109,7 @@ func TestJSONFlatRetirementPreservesArtifactOwnership(t *testing.T) {
 func TestJSONFlatRetirementPreservesTerminalTasks(t *testing.T) {
 	for _, state := range []commonpb.IndexState{commonpb.IndexState_Finished, commonpb.IndexState_Failed} {
 		t.Run(state.String(), func(t *testing.T) {
-			m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+			m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 			m.getCollectionSchema = func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() }
 			m.updateCollectionIndex(jsonFlatDefinition())
 			original := &model.SegmentIndex{

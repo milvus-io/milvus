@@ -42,7 +42,7 @@ import (
 // Embed the catalog interface so this fixture implements only the persistence
 // operations exercised here. Every persisted task is cloned, including reloads.
 type indexGCReadinessCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	mu           sync.Mutex
 	indexes      []*model.Index
 	stored       map[int64]*model.SegmentIndex

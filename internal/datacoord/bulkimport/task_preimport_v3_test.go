@@ -38,7 +38,7 @@ import (
 // directly (no ImportFileStats projection), and an InProgress/Completed answer
 // is stored on the task record as-is.
 func TestPreImportV3TaskQueryTaskOnWorker(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
@@ -77,7 +77,7 @@ func TestPreImportV3TaskQueryTaskOnWorker(t *testing.T) {
 // TestPreImportV3TaskQueryTaskOnWorkerResetsOnError pins the retry path: an RPC
 // error resets the task to Pending without touching its stored stats.
 func TestPreImportV3TaskQueryTaskOnWorkerResetsOnError(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
@@ -108,7 +108,7 @@ func TestPreImportV3TaskQueryTaskOnWorkerResetsOnError(t *testing.T) {
 // given jobs, for tests that need the job (slot calculation, worker request).
 func newPreImportV3TestImportMeta(t *testing.T, jobs ...*datapb.ImportJob) ImportMeta {
 	t.Helper()
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(jobs), nil).Maybe()

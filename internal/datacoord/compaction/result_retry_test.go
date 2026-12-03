@@ -65,7 +65,7 @@ func TestCompactionUnavailableResult(t *testing.T) {
 
 			t.Run("drop then reset without changing retry metadata", func(t *testing.T) {
 				mt := ctask.NewDefaultMockCompactionMeta(t)
-				catalog := mocks.NewDataCoordCatalog(t)
+				catalog := mocks.NewGenericCatalog(t)
 				cluster := session.NewMockCluster(t)
 				task := newTask(mt, ctask.NewCompactionTaskMetaOverCatalog(catalog))
 				dropped := false
@@ -87,7 +87,7 @@ func TestCompactionUnavailableResult(t *testing.T) {
 
 			t.Run("drop failure keeps original task", func(t *testing.T) {
 				mt := ctask.NewDefaultMockCompactionMeta(t)
-				catalog := mocks.NewDataCoordCatalog(t)
+				catalog := mocks.NewGenericCatalog(t)
 				cluster := session.NewMockCluster(t)
 				task := newTask(mt, ctask.NewCompactionTaskMetaOverCatalog(catalog))
 				original := task.ShadowClone()
@@ -106,7 +106,7 @@ func TestCompactionUnavailableResult(t *testing.T) {
 
 func TestMixCompactionDeletedErrorAfterSaveFailure(t *testing.T) {
 	mt := ctask.NewDefaultMockCompactionMeta(t)
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	cluster := session.NewMockCluster(t)
 	task := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID: 10, NodeID: 20, Type: datapb.CompactionType_MixCompaction,

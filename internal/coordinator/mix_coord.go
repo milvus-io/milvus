@@ -193,10 +193,11 @@ func (s *mixCoordImpl) initInternal() error {
 	} else {
 		metaRootPath = Params.EtcdCfg.MetaRootPath.GetValue()
 	}
-	// The catalog rebuilds text log paths against the chunk manager's root, so
-	// it must use the same root the persistent chunk manager is built with.
-	catalog := dccatalog.NewCatalog(metaKV, storage.PersistentStorageRootPath(Params), metaRootPath)
-	s.metaStore = metacache.NewMetaStore(catalog)
+	catalog := dccatalog.NewCatalog(metaKV, metaRootPath)
+	// The MetaStore rebuilds text log paths against the chunk manager's root,
+	// so it must use the same root the persistent chunk manager is built with.
+	s.metaStore = metacache.NewMetaStore(catalog,
+		metacache.WithChunkManagerRootPath(storage.PersistentStorageRootPath(Params)))
 
 	// Create DC server with MetaStore injected via constructor option.
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),

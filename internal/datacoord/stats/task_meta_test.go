@@ -53,7 +53,7 @@ func (s *statsTaskMetaSuite) SetupTest() {
 func (s *statsTaskMetaSuite) Test_Method() {
 	s.Run("newStatsTaskMeta", func() {
 		s.Run("failed case", func() {
-			catalog := mocks.NewDataCoordCatalog(s.T())
+			catalog := mocks.NewGenericCatalog(s.T())
 			catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), errors.New("mock error"))
 
 			m, err := NewStatsTaskMeta(context.Background(), catalog)
@@ -62,7 +62,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("skips sort tasks and loads others", func() {
-			catalog := mocks.NewDataCoordCatalog(s.T())
+			catalog := mocks.NewGenericCatalog(s.T())
 			catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*indexpb.StatsTask{
 				{
 					TaskID:     1,
@@ -103,7 +103,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 	})
 
-	catalog := mocks.NewDataCoordCatalog(s.T())
+	catalog := mocks.NewGenericCatalog(s.T())
 	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 
 	m, err := NewStatsTaskMeta(context.Background(), catalog)

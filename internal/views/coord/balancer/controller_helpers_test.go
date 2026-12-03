@@ -33,7 +33,7 @@ func emptyRegistry(t *testing.T, syncCallbacks ...func(context.Context, syncer.S
 		{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 2}},
 		{CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 3}},
 	}, nil).Build()
-	refs, err := dataview.RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""),
+	refs, err := dataview.RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""),
 		func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	patch.UnPatch()
 	require.NoError(t, err)

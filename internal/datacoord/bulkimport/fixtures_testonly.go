@@ -47,7 +47,7 @@ import (
 // newCapturingImportMeta builds an importMeta whose catalog records every proto
 // handed to SaveImportJob, so tests can assert what was actually persisted.
 func NewCapturingImportMeta(t *testing.T, saved *[]*datapb.ImportJob) ImportMeta {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()

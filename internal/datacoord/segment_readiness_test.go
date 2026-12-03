@@ -82,7 +82,7 @@ func readinessExternalSchema() *schemapb.CollectionSchema {
 // per-segment index states. Field indexes carry the given fieldID keyed by
 // IndexID; segment indexes are keyed by SegmentID.
 func newReadinessIndexMeta(collectionID int64, fieldIndexes map[int64]*model.Index, segIndexes map[int64][]*model.SegmentIndex) *index.IndexMeta {
-	im := index.NewSegmentIndexMeta(datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", ""))
+	im := index.NewSegmentIndexMeta(datacoord.NewCatalog(meta.NewMetaMemoryKV(), ""))
 	im.Indexes[collectionID] = fieldIndexes
 	for segID, segs := range segIndexes {
 		mm := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()

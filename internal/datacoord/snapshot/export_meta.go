@@ -67,7 +67,7 @@ func (job *snapshotExportJobView) clone() *snapshotExportJobView {
 }
 
 type snapshotExportMeta struct {
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 	jobs    *typeutil.ConcurrentMap[int64, *datapb.ExportSnapshotJob]
 	locks   *lock.KeyLock[int64]
 	// mu protects coherent cache snapshots; it is never held during catalog I/O.
@@ -78,7 +78,7 @@ type snapshotExportMeta struct {
 	pending sync.Map
 }
 
-func NewSnapshotExportMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*snapshotExportMeta, error) {
+func NewSnapshotExportMeta(ctx context.Context, catalog metastore.GenericCatalog) (*snapshotExportMeta, error) {
 	jobs, err := metastore.ListValues[*datapb.ExportSnapshotJob](ctx, catalog, metastore.ExportSnapshotJobType, nil)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to load snapshot export jobs")

@@ -41,7 +41,7 @@ import (
 
 func TestRejectedCopyCleanupSurvivesRestartAndDeleteFailure(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := index.BootMetaForRestart(t, catalog, 300)
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))

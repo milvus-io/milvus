@@ -46,7 +46,7 @@ func TestManifestDroppedParentSurvivesRestart(t *testing.T) {
 			ctx := context.Background()
 			meta.WithSegmentIndexManifestWrites(t, manifest)
 			meta.NewFakeManifestStore(t)
-			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, mDomains := snapshot.BootMetaForRestartWithSnapshot(t, catalog, meta.RestartCollID)
 			index.SeedRestartTask(t, m, mDomains.IndexMeta)
 			job, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)

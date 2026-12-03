@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -35,18 +36,18 @@ import (
 // gatedCatalog holds a catalog write of a gated segment until the test opens
 // the gate, and counts the segment writes it passes on.
 type gatedCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	mu      sync.Mutex
 	gates   map[int64]chan struct{}
 	entered chan int64
 	writes  atomic.Int64
 }
 
-func newGatedCatalog(inner metastore.DataCoordCatalog) *gatedCatalog {
+func newGatedCatalog(inner metastore.GenericCatalog) *gatedCatalog {
 	return &gatedCatalog{
-		DataCoordCatalog: inner,
-		gates:            make(map[int64]chan struct{}),
-		entered:          make(chan int64, 16),
+		GenericCatalog: inner,
+		gates:          make(map[int64]chan struct{}),
+		entered:        make(chan int64, 16),
 	}
 }
 
@@ -71,25 +72,14 @@ func (c *gatedCatalog) pass(segments []*datapb.SegmentInfo) {
 	}
 }
 
-func (c *gatedCatalog) AlterSegments(ctx context.Context, segments []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
-	c.pass(segments)
-	return c.DataCoordCatalog.AlterSegments(ctx, segments, binlogs...)
-}
-
-func (c *gatedCatalog) SaveDroppedSegmentsInBatch(ctx context.Context, segments []*datapb.SegmentInfo) error {
-	c.pass(segments)
-	return c.DataCoordCatalog.SaveDroppedSegmentsInBatch(ctx, segments)
-}
-
 func (c *gatedCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
-	var segments []*datapb.SegmentInfo
-	for _, action := range actions {
-		if entry, ok := action.Entry.(metastore.SegmentEntry); ok {
-			segments = append(segments, entry.Segment)
-		}
-	}
-	c.pass(segments)
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	c.pass(catalogmocks.SegmentsOf(actions))
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+func (c *gatedCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	c.pass(catalogmocks.SegmentsOf(actions))
+	return c.GenericCatalog.UpdateAtomic(ctx, actions...)
 }
 
 func newSegmentLockTestMeta(t *testing.T, segments ...*datapb.SegmentInfo) (*Meta, *gatedCatalog) {
@@ -179,7 +169,7 @@ func TestConcurrentWritesOfOneSegmentAreSerialized(t *testing.T) {
 	wg.Wait()
 	require.EqualValues(t, writers, m.GetSegment(ctx, 1).GetMaxRowNum())
 
-	stored, err := m.Catalog.ListSegments(ctx, 100)
+	stored, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.EqualValues(t, writers, stored[0].GetMaxRowNum())
@@ -340,7 +330,7 @@ func TestDropPartitionDropsTheOutputOfACompactionCommittedMeanwhile(t *testing.T
 	for _, id := range []int64{1, 2, 3} {
 		require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, id).GetState(), "segment %d", id)
 	}
-	stored, err := m.Catalog.ListSegments(ctx, 100)
+	stored, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
 	require.NoError(t, err)
 	for _, segment := range stored {
 		require.Equal(t, commonpb.SegmentState_Dropped, segment.GetState(), "stored segment %d", segment.GetID())

@@ -23,6 +23,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -245,6 +246,25 @@ func (t *segmentTable) copyLocked(ids map[int64]struct{}, into map[int64]*datapb
 			into[id] = segment
 		}
 	}
+}
+
+// has reports whether the collection has a segment, in partitionID unless
+// that is common.AllPartitionsID.
+func (t *segmentTable) has(collectionID, partitionID int64) bool {
+	shard := t.rlockShard(collectionID)
+	if shard == nil {
+		return false
+	}
+	defer shard.mu.RUnlock()
+	if partitionID == common.AllPartitionsID {
+		return len(shard.ids) > 0
+	}
+	for id := range shard.ids {
+		if segment, ok := t.segments.Get(id); ok && segment.GetPartitionID() == partitionID {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *segmentTable) collection(collectionID int64) map[int64]*datapb.SegmentInfo {

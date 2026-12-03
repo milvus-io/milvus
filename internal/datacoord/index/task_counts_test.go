@@ -43,7 +43,7 @@ import (
 )
 
 type taskCountsCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	indexes []*model.Index
 	tasks   []*model.SegmentIndex
 	err     error
@@ -62,25 +62,6 @@ func (c *taskCountsCatalog) ListSegmentIndexes(_ context.Context, collectionID i
 	}
 	return tasks, c.err
 }
-func (c *taskCountsCatalog) CreateIndex(context.Context, *model.Index) error    { return c.err }
-func (c *taskCountsCatalog) AlterIndexes(context.Context, []*model.Index) error { return c.err }
-func (c *taskCountsCatalog) CreateSegmentIndex(context.Context, *model.SegmentIndex) error {
-	return c.err
-}
-
-func (c *taskCountsCatalog) AlterSegmentIndexes(context.Context, []*model.SegmentIndex) error {
-	return c.err
-}
-
-func (c *taskCountsCatalog) DropSegmentIndex(context.Context, int64, int64, int64, int64) error {
-	return c.err
-}
-
-func (c *taskCountsCatalog) DropSegmentIndexes(context.Context, []*model.SegmentIndex) error {
-	return c.err
-}
-func (c *taskCountsCatalog) DropIndex(context.Context, int64, int64) error     { return c.err }
-func (c *taskCountsCatalog) DropIndexes(context.Context, []*model.Index) error { return c.err }
 
 // List serves indexes and segment indexes through ListIndexes and
 // ListSegmentIndexes.

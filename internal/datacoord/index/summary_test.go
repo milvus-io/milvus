@@ -83,7 +83,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	// A local completion uses its scheduling context to publish the summary.
 	localCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	canceledWrite := mockey.Mock((*datacoord.Catalog).Update).To(func(_ *datacoord.Catalog, writeCtx context.Context, _ ...metastore.UpdateAction) error {
+	canceledWrite := mockey.Mock((*datacoord.Catalog).UpdateAtomic).To(func(_ *datacoord.Catalog, writeCtx context.Context, _ ...metastore.UpdateAction) error {
 		return writeCtx.Err()
 	}).Build()
 	defer canceledWrite.UnPatch()
@@ -91,7 +91,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.True(t, dm.IndexMeta.HasBuildInfo(20))
 	require.Empty(t, mt.GetSegment(ctx, 3).GetIndexSummaries())
 	canceledWrite.UnPatch()
-	failure := mockey.Mock((*datacoord.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failure := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer failure.UnPatch()
 	err = task.SetJobInfo(result)
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
@@ -109,7 +109,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	require.NoError(t, task.SetJobInfo(result))
-	persisted, err := mt.Catalog.ListSegments(ctx, 1)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Len(t, persisted[0].GetIndexSummaries(), 1)
@@ -192,7 +192,7 @@ func TestFinishTaskSummaryModeFallback(t *testing.T) {
 func TestSummaryModeRestartPreservesInventory(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	manifests := meta.NewFakeManifestStore(t)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, mt, dm.IndexMeta)
 	require.False(t, dm.IndexMeta.HasBuildInfo(meta.RestartBuildID))
@@ -233,7 +233,7 @@ func TestSummaryModeEmptyCompletionAfterDropIndex(t *testing.T) {
 				require.NoError(t, im.RemoveIndex(ctx, 1, 10))
 			}
 			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: 20, State: commonpb.IndexState_Finished}))
-			persisted, err := mt.Catalog.ListSegments(ctx, 1)
+			persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Empty(t, persisted[0].GetIndexSummaries())
@@ -376,7 +376,7 @@ func TestSummaryOnlyRetirementStagesInventoryAndAccountsAfterCommit(t *testing.T
 	locks := mt.GetSegmentManifestLocks()
 	locks.Lock(3)
 	defer locks.Unlock(3)
-	failure := mockey.Mock((*datacoord.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failure := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer failure.UnPatch()
 	require.ErrorIs(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19), merr.ErrServiceUnavailable)
 	require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(3), 1)

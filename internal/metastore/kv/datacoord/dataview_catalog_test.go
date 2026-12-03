@@ -33,7 +33,7 @@ import (
 func TestDataViewLifecycle(t *testing.T) {
 	ctx := context.Background()
 	kv := newCatalogCompactionTargetMemoryKV()
-	store := NewCatalog(kv, "", "")
+	store := NewCatalog(kv, "")
 	dataView := &viewpb.DataViewOfCollection{
 		CollectionId: 100,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
@@ -77,12 +77,12 @@ func TestDataViewLifecycle(t *testing.T) {
 }
 
 // TestDataViewSkipsUnmarshalableValues: a corrupt value under the
-// DataView prefix is skipped, not an error, since one bad key would
-// otherwise block coordinator startup.
+// DataView prefix is skipped by List, not an error, since one bad key
+// would otherwise block coordinator startup.
 func TestDataViewSkipsUnmarshalableValues(t *testing.T) {
 	ctx := context.Background()
 	kv := newCatalogCompactionTargetMemoryKV()
-	store := NewCatalog(kv, "", "")
+	store := NewCatalog(kv, "")
 	dataView := &viewpb.DataViewOfCollection{
 		CollectionId: 100,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
@@ -94,4 +94,8 @@ func TestDataViewSkipsUnmarshalableValues(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.True(t, proto.Equal(dataView, views[0]))
+
+	// Only List skips it; a Get of the record still fails.
+	_, _, err = store.Get(ctx, metastore.DataViewType, []string{"999", "versions", "1", "0"})
+	require.Error(t, err)
 }

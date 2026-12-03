@@ -54,7 +54,7 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 	mockey.PatchConvey("durable per-partition coverage gates publication", t, func() {
 		paramtable.Init()
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -187,7 +187,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mockey.PatchConvey("only a durable success permits restore publication", t, func() {
 				ctx := t.Context()
-				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				store := metacache.NewMetaStore(nil)
 				m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
 				taskMeta, err := ctask.NewCompactionTaskMeta(ctx, catalog)
@@ -223,7 +223,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 func TestRestoreL0AdmissionRetry(t *testing.T) {
 	mockey.PatchConvey("rejected admission reuses its durable plan ID", t, func() {
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -352,7 +352,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			legacy.SnapshotInfo.S3Location = uri
 			fingerprint, err := snapshotstorage.SnapshotFingerprint(legacy)
 			require.NoError(t, err)
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 				JobId: 100, External: true, SnapshotS3Location: uri, SnapshotFingerprint: fingerprint,
 				State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
@@ -467,7 +467,7 @@ func TestResolveRestoreSegmentStats(t *testing.T) {
 func TestRegisterRestoreSegmentsPreservesSnapshotStats(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	manifest := packed.MarshalManifestPath("files/insert_log/1/10/11", 2)
@@ -532,7 +532,7 @@ func TestRestoredV3SegmentsCompactionPlanningMatchesSource(t *testing.T) {
 	const segRows = int64(800000)
 	const maxPackSize = int64(640 << 20) // 640 MiB target compaction limit
 
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	mt.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema})
@@ -655,7 +655,7 @@ func TestLegacyReferencedV3NullableVectorRestoreIndexEligibility(t *testing.T) {
 		Stats:          nil, // Legacy referenced V3 snapshot without persisted Stats.
 	}
 
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	mt.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema})
@@ -771,7 +771,7 @@ func TestReferencedV3SnapshotPreservesNullCountsAcrossAvroAndInstall(t *testing.
 	require.Empty(t, decoded.GetBinlogs()[1].GetBinlogs()[0].GetFieldNullCounts(), "AvroBinlog does not serialize FieldNullCounts")
 	require.Equal(t, nullCount, decoded.GetStats().GetNullCounts()[101])
 
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	mt.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema})
@@ -872,7 +872,7 @@ func TestReloadedV3DeleteOnlyStatsSnapshotRestoreRoundTrip(t *testing.T) {
 	require.NotNil(t, decoded.GetStats())
 	assert.Equal(t, int64(400), decoded.GetStats().GetDeleteNumRows())
 
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	mt.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema})
@@ -973,7 +973,7 @@ func TestLoadCopySnapshotFingerprintCoversStatsAndSupportsLegacyV1(t *testing.T)
 	legacyV1Fingerprint, err := snapshotstorage.LegacySnapshotFingerprint(preflightSnap)
 	require.NoError(t, err)
 
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: 501, External: true, SnapshotS3Location: uri, SnapshotFingerprint: v2Fingerprint,
 		State: datapb.CopySegmentJobState_CopySegmentJobExecuting,

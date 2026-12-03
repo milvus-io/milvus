@@ -317,7 +317,7 @@ type CompactionPlanHandlerSuite struct {
 
 	mockMeta           *ctask.MockCompactionMeta
 	mockCleaner        *partitionstats.MockPartitionStatsCleaner
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *ctask.CompactionTaskMeta
 	mockAlloc          allocator.Allocator
 	handler            *Inspector
@@ -327,7 +327,7 @@ type CompactionPlanHandlerSuite struct {
 func (s *CompactionPlanHandlerSuite) SetupTest() {
 	s.mockMeta = ctask.NewDefaultMockCompactionMeta(s.T())
 	s.mockCleaner = partitionstats.NewMockPartitionStatsCleaner(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	mockAlloc := allocator.NewMockAllocator(s.T())

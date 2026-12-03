@@ -72,8 +72,5 @@ func DeleteSegmentChangeGroup(collectionID, groupID int64) UpdateAction {
 // every segment change group of a collection, corrupt records included. Use
 // it only once the collection is dropped and no writer races the delete.
 func DeleteSegmentChangeGroupsOfCollection(collectionID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: Subtree{
-		Type:       SegmentGroupType,
-		Coordinate: []string{strconv.FormatInt(collectionID, 10)},
-	}}
+	return dropSubtree(SegmentGroupType, id(collectionID))
 }

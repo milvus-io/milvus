@@ -56,7 +56,7 @@ import (
 
 func TestReloadFromKV(t *testing.T) {
 	t.Run("ListIndexes_fail", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), errors.New("mock"))
 		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), nil).Maybe()
 		_, err := NewIndexMeta(context.TODO(), catalog, []int64{0})
@@ -64,7 +64,7 @@ func TestReloadFromKV(t *testing.T) {
 	})
 
 	t.Run("ListSegmentIndexes_fails", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{}), nil)
 		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf(nil), errors.New("mock"))
 
@@ -73,7 +73,7 @@ func TestReloadFromKV(t *testing.T) {
 	})
 
 	t.Run("ok", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{
 			{
 				CollectionID: 1,
@@ -108,7 +108,7 @@ func TestReloadFromKV(t *testing.T) {
 		var aliveSize uint64 = 5000
 		var deadSize uint64 = 3000
 
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(catalogmocks.ListResultOf([]*model.Index{
 			{CollectionID: collID, IndexID: aliveIndexID, IndexName: "alive", IsDeleted: false},
 			{CollectionID: collID, IndexID: deadIndexID, IndexName: "dead", IsDeleted: true},
@@ -152,7 +152,7 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	m := NewSegmentIndexMeta(catalog)
 
 	req := &indexpb.CreateIndexRequest{
@@ -389,7 +389,7 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 // on the same field must dedupe as idempotent instead of hitting the
 // one-distinct-index-per-field conflict.
 func TestMeta_PlanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 
@@ -487,7 +487,7 @@ func TestMeta_PlanCreateIndex(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 	m := NewSegmentIndexMeta(catalog)
@@ -617,7 +617,7 @@ func TestMeta_PlanCreateIndex_NameUniqueness(t *testing.T) {
 		indexID = UniqueID(10)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	// NewIndexMeta loads the meta cache, which asks the catalog for its snapshot.
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
@@ -736,7 +736,7 @@ func TestMeta_CreateIndex(t *testing.T) {
 	}
 
 	t.Run("success", func(t *testing.T) {
-		sc := catalogmocks.NewDataCoordCatalog(t)
+		sc := catalogmocks.NewGenericCatalog(t)
 		sc.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 
 		m := NewSegmentIndexMeta(sc)
@@ -745,7 +745,7 @@ func TestMeta_CreateIndex(t *testing.T) {
 	})
 
 	t.Run("save fail", func(t *testing.T) {
-		ec := catalogmocks.NewDataCoordCatalog(t)
+		ec := catalogmocks.NewGenericCatalog(t)
 		ec.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(errors.New("fail"))
 
 		m := NewSegmentIndexMeta(ec)
@@ -756,10 +756,10 @@ func TestMeta_CreateIndex(t *testing.T) {
 }
 
 func TestMeta_AddSegmentIndex(t *testing.T) {
-	sc := catalogmocks.NewDataCoordCatalog(t)
+	sc := catalogmocks.NewGenericCatalog(t)
 	sc.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
-	ec := catalogmocks.NewDataCoordCatalog(t)
+	ec := catalogmocks.NewGenericCatalog(t)
 	ec.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(errors.New("fail"))
 
 	m := NewSegmentIndexMeta(ec)
@@ -1129,9 +1129,9 @@ func TestMeta_MarkIndexAsDeleted(t *testing.T) {
 		indexID   = UniqueID(100)
 		indexName = "default_idx"
 	)
-	sc := catalogmocks.NewDataCoordCatalog(t)
+	sc := catalogmocks.NewGenericCatalog(t)
 	catalogmocks.ExpectSaves(sc, metastore.IndexType, nil)
-	ec := catalogmocks.NewDataCoordCatalog(t)
+	ec := catalogmocks.NewGenericCatalog(t)
 	catalogmocks.ExpectSaves(ec, metastore.IndexType, errors.New("fail"))
 
 	m := NewSegmentIndexMeta(sc)
@@ -1190,7 +1190,7 @@ func TestMeta_MarkIndexAsDeleted(t *testing.T) {
 // by an etcd round trip.
 func TestIndexDDLDoesNotHoldFieldIndexLockAcrossCatalogIO(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(&model.Index{CollectionID: 1, IndexID: 10})
 	m.updateCollectionIndex(&model.Index{CollectionID: 2, IndexID: 20})
@@ -1308,7 +1308,7 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 		segment2ID   = UniqueID(1001)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType),
 		catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 
@@ -1669,7 +1669,7 @@ func TestMeta_IsIndexExist(t *testing.T) {
 }
 
 func updateSegmentIndexMeta(t *testing.T) *IndexMeta {
-	sc := catalogmocks.NewDataCoordCatalog(t)
+	sc := catalogmocks.NewGenericCatalog(t)
 	catalogmocks.ExpectSaves(sc, metastore.SegmentIndexType, nil)
 
 	indexBuildInfo := NewSegmentIndexBuildInfo()
@@ -1736,7 +1736,7 @@ func updateSegmentIndexMeta(t *testing.T) *IndexMeta {
 
 func TestMeta_UpdateVersion(t *testing.T) {
 	m := updateSegmentIndexMeta(t)
-	ec := catalogmocks.NewDataCoordCatalog(t)
+	ec := catalogmocks.NewGenericCatalog(t)
 	catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 
 	t.Run("success", func(t *testing.T) {
@@ -1805,7 +1805,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 	setup := func(t *testing.T, requested indexpb.IndexStorePathVersion, indexFileKeys []string) *IndexMeta {
 		t.Helper()
 
-		sc := catalogmocks.NewDataCoordCatalog(t)
+		sc := catalogmocks.NewGenericCatalog(t)
 		sc.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 
 		segIdx := &model.SegmentIndex{
@@ -1909,7 +1909,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 
 func TestMeta_BuildIndex(t *testing.T) {
 	m := updateSegmentIndexMeta(t)
-	ec := catalogmocks.NewDataCoordCatalog(t)
+	ec := catalogmocks.NewGenericCatalog(t)
 	catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 
 	t.Run("success", func(t *testing.T) {
@@ -1955,7 +1955,7 @@ func TestMeta_DeleteTask_Error(t *testing.T) {
 	})
 
 	t.Run("segment update failed", func(t *testing.T) {
-		ec := catalogmocks.NewDataCoordCatalog(t)
+		ec := catalogmocks.NewGenericCatalog(t)
 		catalogmocks.ExpectSaves(ec, metastore.SegmentIndexType, errors.New("fail"))
 		m.Catalog = ec
 
@@ -2025,7 +2025,7 @@ func TestMeta_GetFieldIndexes(t *testing.T) {
 func TestRemoveIndex(t *testing.T) {
 	t.Run("drop index fail", func(t *testing.T) {
 		expectedErr := errors.New("error")
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().
 			Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).
 			Return(expectedErr)
@@ -2037,7 +2037,7 @@ func TestRemoveIndex(t *testing.T) {
 	})
 
 	t.Run("remove index ok", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().
 			Update(mock.Anything, catalogmocks.DropOf(metastore.IndexType)).
 			Return(nil)
@@ -2059,7 +2059,7 @@ func TestRemoveIndex(t *testing.T) {
 
 func TestRemoveSegmentIndex(t *testing.T) {
 	t.Run("drop no exist segment index", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		m := NewSegmentIndexMeta(catalog)
 		err := m.RemoveSegmentIndex(context.TODO(), 0)
 
@@ -2068,7 +2068,7 @@ func TestRemoveSegmentIndex(t *testing.T) {
 
 	t.Run("drop segment index fail", func(t *testing.T) {
 		expectedErr := errors.New("error")
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		catalog.EXPECT().
 			Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).
@@ -2090,7 +2090,7 @@ func TestRemoveSegmentIndex(t *testing.T) {
 	})
 
 	t.Run("remove segment index ok", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		catalog.EXPECT().
 			Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).
@@ -2117,7 +2117,7 @@ func TestRemoveSegmentIndex(t *testing.T) {
 
 func TestRemoveSegmentIndexConcurrentCreateDifferentIndex(t *testing.T) {
 	ctx := context.Background()
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := NewSegmentIndexMeta(catalog)
 	old := &model.SegmentIndex{
 		CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5,
@@ -2188,7 +2188,7 @@ func TestRemoveSegmentIndexConcurrentCreateDifferentIndex(t *testing.T) {
 
 func TestSegmentIndexMapUpdatesDoNotBlockOtherSegments(t *testing.T) {
 	ctx := context.Background()
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := NewSegmentIndexMeta(catalog)
 	first := &model.SegmentIndex{CollectionID: 1, SegmentID: 2, IndexID: 3, BuildID: 4}
 	other := &model.SegmentIndex{CollectionID: 1, SegmentID: 5, IndexID: 3, BuildID: 6}
@@ -2675,15 +2675,15 @@ func TestStoredIndexFilesSizeMetric(t *testing.T) {
 
 	// newMeta registers the field index through updateCollectionIndex, as
 	// CreateIndex and reload do, so the stored-size aggregate tracks it.
-	newMeta := func(t *testing.T) (*IndexMeta, *catalogmocks.DataCoordCatalog) {
+	newMeta := func(t *testing.T) (*IndexMeta, *catalogmocks.GenericCatalog) {
 		metrics.DataCoordStoredIndexFilesSize.Reset()
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		m := NewSegmentIndexMeta(catalog)
 		m.updateCollectionIndex(&model.Index{CollectionID: collID, IndexID: indexID})
 		return m, catalog
 	}
 	// setup adds one in-progress segment index (size=0).
-	setup := func(t *testing.T) (*IndexMeta, *catalogmocks.DataCoordCatalog) {
+	setup := func(t *testing.T) (*IndexMeta, *catalogmocks.GenericCatalog) {
 		m, catalog := newMeta(t)
 		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		m.updateSegmentIndex(&model.SegmentIndex{
@@ -2889,7 +2889,7 @@ func TestSegmentIndexTaskStatesAlwaysPersistToEtcd(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("manifest=%t", enabled), func(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, enabled)
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Times(2)
 			m := &IndexMeta{
@@ -3120,7 +3120,7 @@ func TestIndexMeta_AllDenseWithDiskIndex_Concurrent(t *testing.T) {
 		}
 	}
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	m := &IndexMeta{
 		ctx:     context.TODO(),
@@ -3187,7 +3187,7 @@ func newSharedTestIndex(collID, fieldID, indexID int64, name string) *model.Inde
 
 func TestIndexMeta_GettersShareStoredIndexes(t *testing.T) {
 	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
 	deleted := newSharedTestIndex(collID, fieldID+1, indexID+1, "deleted")
 	deleted.IsDeleted = true
@@ -3228,7 +3228,7 @@ func TestIndexMeta_GettersShareStoredIndexes(t *testing.T) {
 }
 
 func TestIndexMeta_StoredParamsAreClipped(t *testing.T) {
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 	index := newSharedTestIndex(1, 101, 11, "idx")
 	index.IndexParams = append(make([]*commonpb.KeyValuePair, 0, 8), index.IndexParams...)
 	m.updateCollectionIndex(index)
@@ -3242,7 +3242,7 @@ func TestIndexMeta_StoredParamsAreClipped(t *testing.T) {
 func TestIndexMeta_WritersAreCopyOnWrite(t *testing.T) {
 	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
 	ctx := context.Background()
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
@@ -3265,7 +3265,7 @@ func TestIndexMeta_WritersAreCopyOnWrite(t *testing.T) {
 
 func TestIndexMeta_MarkIndexAsDeletedSharesParams(t *testing.T) {
 	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
@@ -3306,7 +3306,7 @@ func newInternTestIndex(collID, indexID int64, mmap string) *model.Index {
 }
 
 func TestUpdateCollectionIndex_SharesParams(t *testing.T) {
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-share"))
 	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-share"))
 	a, b := m.Indexes[1][10], m.Indexes[2][20]
@@ -3319,7 +3319,7 @@ func TestUpdateCollectionIndex_SharesParams(t *testing.T) {
 
 func TestAlterIndex_DoesNotLeakAcrossCollections(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
 	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-alter-old"))
@@ -3340,7 +3340,7 @@ func TestAlterIndex_DoesNotLeakAcrossCollections(t *testing.T) {
 }
 
 func TestGetIndexesForCollection_SharesCanonicalParams(t *testing.T) {
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-private"))
 	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-private"))
 
@@ -3358,7 +3358,7 @@ func TestGetIndexesForCollection_SharesCanonicalParams(t *testing.T) {
 // matches a drifted scalar auto-index request against the stored (shared,
 // read-only) definition, it leaves the stored params unaliased and untouched.
 func TestPlanCreateIndex_AutoIndexDriftDoesNotAlias(t *testing.T) {
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m := NewSegmentIndexMeta(catalogmocks.NewGenericCatalog(t))
 	m.updateCollectionIndex(&model.Index{
 		CollectionID:    1,
 		FieldID:         100,

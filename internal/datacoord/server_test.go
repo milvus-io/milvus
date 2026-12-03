@@ -2772,7 +2772,7 @@ func Test_initGarbageCollection(t *testing.T) {
 func TestServer_InitMessageCallback(t *testing.T) {
 	ctx := context.Background()
 
-	mockCatalog := mocks2.NewDataCoordCatalog(t)
+	mockCatalog := mocks2.NewGenericCatalog(t)
 	mockChunkManager := mocks.NewChunkManager(t)
 	mockManager := segment.NewMockManager(t)
 
