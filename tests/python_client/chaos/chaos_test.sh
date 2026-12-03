@@ -121,12 +121,39 @@ python3 scripts/hello_milvus.py --host "$host"
 
 # Run parallel chaos and request tests
 log_step "Starting parallel chaos and request tests"
-pytest test_chaos_apply.py --milvus_ns ${ns} --chaos_type ${chaos_type} \
-      --target_component ${target_component} --host "$host" \
+request_duration=${REQUEST_DURATION:-"15m"}
+mkdir -p /tmp/ci_logs
+signal_file="/tmp/ci_logs/event_records_$(python3 -c 'import uuid; print(uuid.uuid4())').jsonl"
+chaos_args=(
+    test_chaos_apply.py
+    --milvus_ns "${ns}"
+    --chaos_type "${chaos_type}"
+    --target_component "${target_component}"
+    --host "${host}"
+    --request_duration "${request_duration}"
+    --signal_file "${signal_file}"
+    --log-cli-level=INFO
+    --capture=no
+)
+if [ -n "${WAIT_SIGNAL_TIMEOUT:-}" ]; then
+    chaos_args+=(--wait_signal_timeout "${WAIT_SIGNAL_TIMEOUT}")
+fi
+pytest "${chaos_args[@]}" &
+chaos_pid=$!
+pytest testcases/test_single_request_operation.py --host "${host}" \
+      --request_duration "${request_duration}" \
+      --signal_file "${signal_file}" \
       --log-cli-level=INFO --capture=no &
-pytest testcases/test_single_request_operation.py --host "$host" \
-      --request_duration 15m --log-cli-level=INFO --capture=no &
-wait
+request_pid=$!
+
+chaos_status=0
+wait "${chaos_pid}" || chaos_status=$?
+request_status=0
+wait "${request_pid}" || request_status=$?
+if [ "${chaos_status}" -ne 0 ] || [ "${request_status}" -ne 0 ]; then
+    echo "Chaos test failed (chaos_status=${chaos_status}, request_status=${request_status})" >&2
+    exit 1
+fi
 
 # Wait for system recovery after chaos tests
 log_step "Waiting for pods to be ready after chaos tests"

@@ -1,9 +1,17 @@
 import glob
 import json
+import os
+import re
 import time
 
 from utils.util_log import test_log as log
 from yaml import full_load
+
+CHAOS_SIGNAL_FILE_ENV = "CHAOS_SIGNAL_FILE"
+CHAOS_WAIT_SIGNAL_TIMEOUT_ENV = "CHAOS_WAIT_SIGNAL_TIMEOUT"
+DEFAULT_CHAOS_INIT_TIMEOUT_SECONDS = 30 * 60
+_DURATION_PART_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([hms])", re.IGNORECASE)
+_DURATION_UNITS = {"h": 3600, "m": 60, "s": 1}
 
 
 def gen_experiment_config(yaml):
@@ -89,17 +97,71 @@ def get_chaos_test_collections():
     return collections
 
 
-def wait_signal_to_apply_chaos():
-    # The single-request workload initializes its checkers serially, then warms up
-    # for 40% of its duration before publishing readiness.
-    deadline = time.monotonic() + 30 * 60
-    while time.monotonic() < deadline:
-        files = glob.glob("/tmp/ci_logs/event_records*.jsonl")
-        if files and all(_has_chaos_ready_signal(path) for path in files):
-            log.info(f"Received chaos readiness from {files}")
-            return
-        time.sleep(10)
-    raise TimeoutError("Timed out waiting for workload readiness before chaos injection")
+def parse_duration_seconds(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value <= 0:
+            raise ValueError(f"Duration must be positive: {value}")
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        raise ValueError("Duration must not be empty")
+    try:
+        seconds = float(text)
+    except ValueError:
+        pass
+    else:
+        if seconds <= 0:
+            raise ValueError(f"Duration must be positive: {value}")
+        return seconds
+
+    pos = 0
+    total = 0.0
+    for match in _DURATION_PART_RE.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"Invalid duration format: {value!r}")
+        total += float(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
+        pos = match.end()
+    if pos != len(text) or total <= 0:
+        raise ValueError(f"Invalid duration format: {value!r}")
+    return total
+
+
+def resolve_wait_signal_timeout(timeout=None, request_duration=None):
+    explicit = timeout if timeout is not None else os.environ.get(CHAOS_WAIT_SIGNAL_TIMEOUT_ENV)
+    if explicit is not None and str(explicit).strip() != "":
+        return parse_duration_seconds(explicit)
+    if request_duration is not None and str(request_duration).strip() != "":
+        duration_seconds = parse_duration_seconds(request_duration)
+        # Single-request chaos workloads run 4 sleeps of (request_duration // 10)
+        # after serial checker initialization before publishing init_chaos=ready.
+        warmup_seconds = 4 * (int(duration_seconds) // 10)
+        return float(warmup_seconds + DEFAULT_CHAOS_INIT_TIMEOUT_SECONDS)
+    return float(DEFAULT_CHAOS_INIT_TIMEOUT_SECONDS)
+
+
+def wait_signal_to_apply_chaos(timeout=None, signal_file=None, request_duration=None, poll_interval=10):
+    timeout_seconds = resolve_wait_signal_timeout(timeout=timeout, request_duration=request_duration)
+    target_file = signal_file or os.environ.get(CHAOS_SIGNAL_FILE_ENV)
+    deadline = time.monotonic() + timeout_seconds
+    log.info(
+        f"Waiting up to {timeout_seconds:.0f}s for chaos readiness signal "
+        f"(signal_file={target_file or '/tmp/ci_logs/event_records*.jsonl'})"
+    )
+    while True:
+        if target_file:
+            if _has_chaos_ready_signal(target_file):
+                log.info(f"Received chaos readiness from {target_file}")
+                return
+        else:
+            files = glob.glob("/tmp/ci_logs/event_records*.jsonl")
+            if files and all(_has_chaos_ready_signal(path) for path in files):
+                log.info(f"Received chaos readiness from {files}")
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+    raise TimeoutError(f"Timed out after {timeout_seconds:.0f}s waiting for workload readiness before chaos injection")
 
 
 def _has_chaos_ready_signal(path):

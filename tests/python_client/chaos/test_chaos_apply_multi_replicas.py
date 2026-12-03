@@ -446,12 +446,26 @@ class TestChaosApplyMultiReplicas:
         return record
 
     def test_chaos_apply(
-        self, chaos_type, target_rgs, chaos_duration, chaos_mode, target_components, chaos_template, wait_signal
+        self,
+        chaos_type,
+        target_rgs,
+        chaos_duration,
+        chaos_mode,
+        target_components,
+        chaos_template,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
     ):
         """One-shot chaos injection to specific RGs (for quick testing)."""
         log.info("*********************Multi-Replica Chaos Test Start**********************")
         if wait_signal:
-            wait_signal_to_apply_chaos()
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
 
         log.info(connections.get_connection_addr("default"))
         rg_list = [rg.strip() for rg in target_rgs.split(",") if rg.strip()]
@@ -488,6 +502,8 @@ class TestChaosApplyMultiReplicas:
         target_components,
         chaos_template,
         wait_signal,
+        wait_signal_timeout,
+        signal_file,
     ):
         """Periodically inject chaos to RGs with per-component injection.
 
@@ -508,7 +524,11 @@ class TestChaosApplyMultiReplicas:
         """
         log.info("*********************Periodic Chaos Test Start**********************")
         if wait_signal:
-            wait_signal_to_apply_chaos()
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
 
         log.info(connections.get_connection_addr("default"))
 

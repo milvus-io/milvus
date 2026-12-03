@@ -146,13 +146,27 @@ class TestChaosApply:
         sleep(2)
 
     def test_chaos_apply(
-        self, chaos_type, target_component, target_scope, target_number, chaos_duration, chaos_interval, wait_signal
+        self,
+        chaos_type,
+        target_component,
+        target_scope,
+        target_number,
+        chaos_duration,
+        chaos_interval,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
     ):
         # start the monitor threads to check the milvus ops
         log.info("*********************Chaos Test Start**********************")
         if wait_signal:
             log.info("need wait signal to start chaos")
-            wait_signal_to_apply_chaos()
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
         log.info(connections.get_connection_addr("default"))
         release_name = self.release_name
         chaos_config = gen_experiment_config(

@@ -65,12 +65,26 @@ class TestChaosApply:
                 chaos_res.delete(meta_name, raise_ex=False)
         sleep(2)
 
-    def test_chaos_apply(self, chaos_type, target_pod, chaos_duration, chaos_interval, wait_signal):
+    def test_chaos_apply(
+        self,
+        chaos_type,
+        target_pod,
+        chaos_duration,
+        chaos_interval,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
+    ):
         # start the monitor threads to check the milvus ops
         log.info("*********************Chaos Test Start**********************")
         if wait_signal:
             log.info("need wait signal to start chaos")
-            wait_signal_to_apply_chaos()
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
         log.info(connections.get_connection_addr("default"))
         release_name = self.release_name
         deploy_tool = get_milvus_deploy_tool(self.milvus_ns, self.milvus_sys)
