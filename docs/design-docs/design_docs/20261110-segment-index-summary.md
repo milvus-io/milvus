@@ -203,8 +203,9 @@ and artifacts. No new replicated side effect or WAL message is introduced.
 ## Validation
 
 Exercise the four write and backfill switch combinations, restart with both
-switches disabled, mixed catalog and manifest artifact reads, zero-I/O summary
-projections and snapshots, a switch change with in-flight builds and copy tasks,
+switches disabled, mixed catalog and manifest artifact reads, zero index-manifest
+reads during summary projection and snapshot capture, manifest reads during
+snapshot file resolution, a switch change with in-flight builds and copy tasks,
 atomic catalog failure and retry, source artifact retention during and after
 migration, and data replacement and index deletion races. Use the matching
 Milvus development container for focused Go and native checks. A live upgrade
