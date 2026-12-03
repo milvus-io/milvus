@@ -46,6 +46,16 @@ func TestMain(m *testing.M) {
 	if etcdkv.HasServer() {
 		etcdkv.StopEtcdServer()
 	}
+	// The embedded etcd server's data dir and config file are process-wide
+	// (the server is a singleton), so they are removed only after it stops.
+	// Removing them from a test's Cleanup would make etcd's periodic snapshot
+	// purger crash on a missing member/snap.
+	if embedEtcdDataDir != "" {
+		os.RemoveAll(embedEtcdDataDir)
+	}
+	if embedEtcdCfgFile != "" {
+		os.Remove(embedEtcdCfgFile)
+	}
 	os.Exit(code)
 }
 
