@@ -34,6 +34,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
+#include "common/Utils.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"

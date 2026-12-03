@@ -25,29 +25,37 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// ValidateVarCharArrayTextMatch checks text options on newly supplied VarChar arrays.
+func ValidateVarCharArrayTextMatch(field *schemapb.FieldSchema) error {
+	if field.GetDataType() != schemapb.DataType_Array || field.GetElementType() != schemapb.DataType_VarChar {
+		return nil
+	}
+	var match, analyzer bool
+	for _, kv := range field.GetTypeParams() {
+		if kv.GetKey() != common.EnableMatchKey && kv.GetKey() != common.EnableAnalyzerKey {
+			continue
+		}
+		value, err := strconv.ParseBool(kv.GetValue())
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("invalid %s on field %s", kv.GetKey(), field.GetName())
+		}
+		if kv.GetKey() == common.EnableMatchKey {
+			match = value
+		} else {
+			analyzer = value
+		}
+	}
+	if match && !analyzer {
+		return merr.WrapErrParameterInvalidMsg("field %s with enable_match requires enable_analyzer", field.GetName())
+	}
+	return nil
+}
+
 // ValidateStructSubFieldTextMatch accepts text parameters on scalar VarChar
 // leaves. A nested Array has its own type schema and cannot be a text document.
 func ValidateStructSubFieldTextMatch(field *schemapb.FieldSchema) error {
 	if field.GetDataType() == schemapb.DataType_Array && field.GetElementType() == schemapb.DataType_VarChar {
-		var match, analyzer bool
-		for _, kv := range field.GetTypeParams() {
-			if kv.GetKey() != common.EnableMatchKey && kv.GetKey() != common.EnableAnalyzerKey {
-				continue
-			}
-			value, err := strconv.ParseBool(kv.GetValue())
-			if err != nil {
-				return merr.WrapErrParameterInvalidMsg("invalid %s on struct sub-field %s", kv.GetKey(), field.GetName())
-			}
-			if kv.GetKey() == common.EnableMatchKey {
-				match = value
-			} else {
-				analyzer = value
-			}
-		}
-		if match && !analyzer {
-			return merr.WrapErrParameterInvalidMsg("struct sub-field %s with enable_match requires enable_analyzer", field.GetName())
-		}
-		return nil
+		return ValidateVarCharArrayTextMatch(field)
 	}
 	params := [][]*commonpb.KeyValuePair{field.GetTypeParams()}
 	for node := field.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
@@ -111,14 +119,25 @@ func MarkStructSubFieldsTextMatch(schemas []*schemapb.StructArrayFieldSchema) {
 	}
 }
 
+// MarkCollectionArrayTextMatch admits text analysis on all newly submitted
+// flat Array<VarChar> fields (top-level fields and struct sub-fields) that enable
+// enable_analyzer. Stored schemas, restore, and WAL replay must retain their
+// existing marker state instead of calling this function.
+func MarkCollectionArrayTextMatch(schema *schemapb.CollectionSchema) {
+	for _, field := range schema.GetFields() {
+		MarkStructSubFieldTextMatch(field)
+	}
+	MarkStructSubFieldsTextMatch(schema.GetStructArrayFields())
+}
+
 // ValidateStructSubFieldTextMatchMarker checks any ArrayTextMatchKey supplied on
-// a struct sub-field and enforces text-match flag rules (including
-// enable_analyzer=true) when the marker is set.
+// a flat Array<VarChar> field (top-level or struct sub-field) and enforces
+// text-match flag rules (including enable_analyzer=true) when the marker is set.
 func ValidateStructSubFieldTextMatchMarker(field *schemapb.FieldSchema) error {
 	for node := field.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
 		for _, kv := range node.GetTypeParams() {
 			if kv.GetKey() == common.ArrayTextMatchKey {
-				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar struct child and value true, field %q", common.ArrayTextMatchKey, field.GetName())
+				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar array field and value true, field %q", common.ArrayTextMatchKey, field.GetName())
 			}
 		}
 	}
@@ -128,7 +147,7 @@ func ValidateStructSubFieldTextMatchMarker(field *schemapb.FieldSchema) error {
 		switch param.GetKey() {
 		case common.ArrayTextMatchKey:
 			if param.GetValue() != "true" || field.GetDataType() != schemapb.DataType_Array || field.GetElementType() != schemapb.DataType_VarChar {
-				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar struct child and value true, field %q", common.ArrayTextMatchKey, field.GetName())
+				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar array field and value true, field %q", common.ArrayTextMatchKey, field.GetName())
 			}
 			marked = true
 		case common.EnableAnalyzerKey:

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 #include "indexbuilder/BuildInputMaterializer.h"
-#include "common/StructTextValues.h"
+#include "common/ArrayTextValues.h"
 
 #include <cstdint>
 #include <limits>
@@ -530,7 +530,7 @@ class NestedStringMaterializer final
  public:
     struct Batch {
         FieldDataPtr owner;
-        StructTextValues documents;
+        ArrayTextValues documents;
     };
 
     NestedStringMaterializer(DataType element_type,
@@ -695,7 +695,7 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
     size_t document_count_{0};
     std::unique_ptr<index::TextIndexBuilder> builder_;
     index::BuilderInputSpec spec_;
-    StructTextValues documents_;
+    ArrayTextValues documents_;
     bool consumed_{false};
 };
 
@@ -744,6 +744,13 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                        element_type != DataType::TIMESTAMPTZ,
                    "unsupported ARRAY element type {}",
                    element_type);
+        if (family == index::families::kText) {
+            AssertInfo(
+                element_type == DataType::VARCHAR && value_type == element_type,
+                "array text index requires VarChar elements");
+            return std::make_unique<StreamingNestedTextMaterializer>(
+                element_type, value_type, expected_rows, params);
+        }
         if (!nested) {
             AssertInfo(
                 index::ScalarValueTypesMatch(value_type, element_type),
@@ -782,10 +789,6 @@ MakeScalarBuildInputMaterializer(DataType source_type,
             case DataType::STRING:
             case DataType::VARCHAR:
             case DataType::TEXT:
-                if (family == index::families::kText) {
-                    return std::make_unique<StreamingNestedTextMaterializer>(
-                        element_type, value_type, expected_rows, params);
-                }
                 return std::make_unique<NestedStringMaterializer>(
                     element_type, expected_rows, family, params);
             default:

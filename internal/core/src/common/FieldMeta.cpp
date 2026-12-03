@@ -23,8 +23,8 @@
 #include "boost/cstdint.hpp"
 #include "common/Common.h"
 #include "common/SystemProperty.h"
-#include "common/Utils.h"
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
 #include "pb/common.pb.h"
@@ -176,19 +176,18 @@ ArrayTextFlag(const TypeParams& params, const char* key) {
 
 bool
 FieldMeta::is_struct_varchar() const {
-    return data_->type_ == DataType::ARRAY &&
-           data_->element_type_ == DataType::VARCHAR &&
-           IsStructSubField(data_->name_.get());
+    return is_array_text_field() && IsStructSubField(data_->name_.get());
 }
 
 bool
 FieldMeta::is_array_text_field() const {
-    return is_struct_varchar();
+    return data_->type_ == DataType::ARRAY &&
+           data_->element_type_ == DataType::VARCHAR;
 }
 
 bool
 FieldMeta::uses_element_text_domain() const {
-    return is_struct_varchar();
+    return is_array_text_field();
 }
 
 bool
