@@ -587,7 +587,11 @@ func (w *compressResponseWriter) decide(wantCompression bool, next []byte) error
 	if w.enc != nil {
 		_, err = w.enc.Write(pending)
 	} else {
-		_, err = w.ResponseWriter.Write(pending)
+		var n int
+		n, err = w.ResponseWriter.Write(pending)
+		if err == nil && n != len(pending) {
+			err = io.ErrShortWrite
+		}
 	}
 	return err
 }
@@ -596,19 +600,24 @@ func (w *compressResponseWriter) decide(wantCompression bool, next []byte) error
 // written still compresses: the handler asked for the bytes to go out now, and
 // the rest of the body is likely to follow.
 func (w *compressResponseWriter) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError flushes held-back and compressed bytes and reports any encoding or
+// underlying transport flush error so http.ResponseController.Flush does not
+// swallow failures behind the void http.Flusher.Flush method.
+func (w *compressResponseWriter) FlushError() error {
 	if !w.decided {
 		if err := w.decide(true, nil); err != nil {
-			return
+			return err
 		}
 	}
 	if w.enc != nil {
 		if err := w.enc.Flush(); err != nil {
-			return
+			return err
 		}
 	}
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // CloseNotify forwards to the writer underneath. gin's ResponseWriter asserts

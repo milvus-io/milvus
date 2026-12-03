@@ -1269,3 +1269,27 @@ func TestGinStreamCompressed(t *testing.T) {
 	assert.Equal(t, ContentEncodingZstd, rec.Header().Get("Content-Encoding"))
 	assert.Equal(t, event, string(decodeBody(t, ContentEncodingZstd, rec.Body.Bytes())))
 }
+
+type failingFlushWriter struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w *failingFlushWriter) FlushError() error {
+	return w.err
+}
+
+func TestResponseControllerFlushPropagatesError(t *testing.T) {
+	setCompression(t, true, 1024, 1<<20)
+	boom := errors.New("flush failed")
+	var flushErr error
+	h := Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0}`))
+		flushErr = http.NewResponseController(w).Flush()
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("Accept-Encoding", "zstd")
+	rec := &failingFlushWriter{ResponseRecorder: httptest.NewRecorder(), err: boom}
+	h.ServeHTTP(rec, req)
+	assert.ErrorIs(t, flushErr, boom)
+}

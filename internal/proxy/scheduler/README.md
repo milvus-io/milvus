@@ -94,3 +94,25 @@ edge stays acyclic.
 - **proxy root** (`internal/proxy/`): constructs the scheduler in `Proxy.Init`
   and enqueues concrete tasks from `impl.go` / `snapshot_impl.go`; consumes
   `GetMetrics` from `metrics_info.go`.
+
+## ExecuteDQL queue
+
+ExecuteDQL adds a fifth queue, `ExecuteDQLQueue`, for batch orchestration.
+`proxy.executeDQL.maxTaskNum` sets both its worker count and waiting capacity
+(default 64 each), independently of DQL. Workers pop only when free, so a
+saturated worker pool leaves all waiting batches inside the admission bound.
+A canceled waiter removes its task while it is still queued. `GetMetrics`
+reports this queue separately as `execute_dql`.
+
+Each batch admits at most `proxy.executeDQL.maxConcurrencyPerTask` active
+Search items (default 16), capped by `proxy.executeDQL.maxTaskNum`. Requested
+concurrency defaults to 4. A request for 16 allows 64 active batches to offer
+1024 items to the ordinary DQL queue; no Proxy-wide active-item semaphore is
+added. Ordinary Search and internal subtasks use the independent queues, dispatchers,
+and execution pools introduced by #55711 on master.
+
+ExecuteDQL derives its execution context from both the caller and
+`TaskScheduler.Context()`. `Close` cancels that context and waits for the
+ExecuteDQL workers, including searches still unwinding after a timeout response.
+Batch result finalization belongs to the concrete task and the scheduler runs
+the standard success-only `PreExecute -> Execute -> PostExecute` sequence.
