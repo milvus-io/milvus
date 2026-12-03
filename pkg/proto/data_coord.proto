@@ -391,6 +391,19 @@ message SegmentMsg{
   SegmentInfo segment = 2;
 }
 
+// PKIndexType identifies the index implementation backing a pk_indexed
+// segment. The zero value is reserved as UNKNOWN: proto3 deserializes any
+// segment that never set pk_index_type to 0, so UNKNOWN must never be a
+// functional implementation — a bug or a legacy segment cannot silently
+// fall back to a real index. STL_SORT reuses the in-repo STL_SORT scalar
+// index (ASCENDING_SORT); OTHER is a reserved placeholder that must provide
+// operators equivalent to data_sorted / pk_indexed.
+enum PKIndexType {
+  PK_INDEX_TYPE_UNKNOWN = 0;
+  STL_SORT = 1;
+  OTHER = 2;
+}
+
 message SegmentInfo {
   int64 ID = 1;
   int64 collectionID = 2;
@@ -508,6 +521,24 @@ message SegmentInfo {
   // Canonical manifest identity at which DataCoord last verified stats.field_logical_sizes.
   // Older coordinators may retain unknown stats fields when replacing a manifest at the same row count.
   string field_logical_sizes_manifest = 44;
+
+  // pk_indexed records whether this segment carries a segment-local PK lookup
+  // index artifact (STL_SORT/OTHER): the index strategy for "provide access by
+  // PK" without a physical reorder. data_sorted segments (IsSorted) are not
+  // indexed — the PK column itself is the access path. Orthogonal to IsSorted:
+  // the two strategies can coexist (readiness by OR, dispatch on the
+  // data_sorted path). Zero value means not indexed.
+  bool pk_indexed = 45;
+  // pk_index_type is meaningful only when pk_indexed: which index
+  // implementation backs the lookup. STL_SORT reuses the in-repo scalar-index
+  // pipeline; OTHER must provide operators equivalent to data_sorted /
+  // pk_indexed. UNKNOWN (the zero value) is reserved: consumers must treat it
+  // as "not pk_indexed", never as a real implementation.
+  PKIndexType pk_index_type = 46;
+  // pk_index_ready is the durable readiness source for the pk_indexed branch of
+  // segmentReadiness.PKLookupReady: the index artifact is persisted (Finished
+  // on the etcd track; manifest _index/ entry on the manifest track).
+  bool pk_index_ready = 47;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -891,6 +922,17 @@ message CompactionSegmentBinlogs {
   uint64 commit_timestamp = 14;
   // A full input-column total can follow the rows into one output on TEXT reuse.
   FieldLogicalSizes field_logical_sizes = 15;
+  // pk_indexed records whether this input segment carries the pk_indexed
+  // strategy: a segment-local PK lookup index artifact instead of a physical
+  // PK reorder. pk_indexed inputs are physically unsorted, so compaction must
+  // not route them through the order-requiring merge sort path. Filled by the
+  // DataCoord planner from the input SegmentInfo; zero value means data_sorted.
+  bool pk_indexed = 16;
+  // pk_index_type is meaningful only when pk_indexed: the index
+  // implementation backing the input segment's lookup. UNKNOWN (the zero
+  // value) is reserved: the input carries no usable lookup index and must
+  // not be treated as pk_indexed.
+  PKIndexType pk_index_type = 17;
 }
 
 message CompactionPlan {
@@ -1014,6 +1056,20 @@ message CompactionSegment {
   SegmentManifestDelta manifest_delta = 17;
   // All fields materialized in place. Clear the old size for each ID without a new entry.
   repeated int64 field_logical_size_update_ids = 18;
+  // pk_indexed records whether this output segment carries the pk_indexed
+  // strategy. mergeSplit outputs inherit it from the plan inputs (physically
+  // unsorted, so a PK lookup index must be rebuilt); merge sort outputs are
+  // data_sorted and leave it unset. Zero value means data_sorted.
+  bool pk_indexed = 19;
+  // pk_index_type is meaningful only when pk_indexed: the index implementation
+  // backing the output segment's lookup, inherited from the plan inputs.
+  // UNKNOWN (the zero value) is reserved: the output must not be published as
+  // pk_indexed with an unusable implementation.
+  PKIndexType pk_index_type = 20;
+  // pk_index_ready is set once the PKIndexBuilder has persisted the lookup
+  // index artifact for a pk_indexed output. It is the durable readiness source
+  // the DataCoord PKLookupReady predicate reads.
+  bool pk_index_ready = 21;
 }
 
 message CompactionPlanResult {
