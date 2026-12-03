@@ -1,6 +1,9 @@
 package viewquery
 
-import "github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+import (
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
 
 // SearchSegmentTask is a node-local search task over a concrete segment.
 type SearchSegmentTask interface{}
@@ -24,7 +27,8 @@ type QuerySegmentTasks interface {
 // the provider's ownership of the selected physical resources.
 type SearchTasksWithOptions struct {
 	SearchSegmentTasks
-	Options *viewpb.SearchExecutionOptions
+	ClusterHints map[int64]*clusteringpb.SegmentSearchHints
+	Options      *viewpb.SearchExecutionOptions
 }
 
 func SearchOptions(tasks SearchSegmentTasks) *viewpb.SearchExecutionOptions {

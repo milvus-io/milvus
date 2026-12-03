@@ -24,6 +24,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "nlohmann/json.hpp"
+#include "common/ClusterSearchHints.h"
 
 // SearchInfo is the execution layer's aggregate. Vector callers project its
 // search parameters, metric, topk, and trace context into VectorSearchParams.
@@ -54,6 +55,7 @@ struct BruteForceIndexParams {
 };
 
 struct SearchInfo {
+    ClusterSearchHintsPtr cluster_search_hints;
     int64_t topk_{0};
     // Number of entities a strict_group_size search fills each group to.
     int64_t group_size_{1};

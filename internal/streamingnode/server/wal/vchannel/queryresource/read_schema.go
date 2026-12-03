@@ -203,6 +203,7 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 // ReadRuntime binds query planning and handles to one immutable read schema.
 // A QueryView lease owns the enclosing runtime; each handle also pins its schema.
 type ReadRuntime struct {
+	clusterHeads   *clusterHeads
 	partitionStats map[int64]*storage.PartitionStatsSnapshot
 	*QueryRuntime
 	schema    *readSchema

@@ -218,6 +218,7 @@ func (r *materializedRecord) cleanupDerived() {
 }
 
 type selectedRecord struct {
+	clusterData *storage.ClusterRecordData
 	base        storage.Record
 	selection   *recordSelection
 	columns     map[int64]arrow.Array
@@ -248,7 +249,17 @@ func newSelectedRecord(base storage.Record, schema *schemapb.CollectionSchema, p
 		}
 		columns[fieldID] = col
 	}
-	return &selectedRecord{
+	var data *storage.ClusterRecordData
+	if source := storage.GetRecordClusterData(base); source != nil {
+		data = &storage.ClusterRecordData{FieldID: source.FieldID, GroupID: source.GroupID}
+		for _, span := range selection.ranges {
+			if err := data.AppendRange(source, span.start, span.end); err != nil {
+				releaseArrowArrays(columns)
+				return nil, err
+			}
+		}
+	}
+	return &selectedRecord{clusterData: data,
 		base:      base,
 		selection: selection,
 		columns:   columns,
@@ -258,8 +269,10 @@ func newSelectedRecord(base storage.Record, schema *schemapb.CollectionSchema, p
 func buildSelectedColumn(base storage.Record, field *schemapb.FieldSchema, selection *recordSelection) (arrow.Array, error) {
 	builder := storage.NewRecordBuilder(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}})
 	defer builder.Release()
+	// The caller attaches the selected cluster data once after all columns.
+	columnsOnly := struct{ storage.Record }{base}
 	for _, rowRange := range selection.ranges {
-		if err := builder.Append(base, rowRange.start, rowRange.end); err != nil {
+		if err := builder.Append(columnsOnly, rowRange.start, rowRange.end); err != nil {
 			return nil, err
 		}
 	}
@@ -674,3 +687,8 @@ func cleanupMaterializedRecord(record storage.Record) {
 		derived.cleanupDerived()
 	}
 }
+
+func (r *materializedRecord) ClusterData() *storage.ClusterRecordData {
+	return storage.GetRecordClusterData(r.base)
+}
+func (r *selectedRecord) ClusterData() *storage.ClusterRecordData { return r.clusterData }

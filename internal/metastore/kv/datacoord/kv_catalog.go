@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -256,6 +258,9 @@ func (kc *Catalog) applyBinlogInfo(segments []*datapb.SegmentInfo, insertLogs, d
 			segmentInfo.Bm25Statslogs = bm25Logs[segmentInfo.ID]
 		}
 		if err = binlog.CompressFieldBinlogs(segmentInfo.Bm25Statslogs); err != nil {
+			return err
+		}
+		if err = binlog.CompressFieldBinlogs(segmentInfo.ClusterStatsLogs); err != nil {
 			return err
 		}
 	}
@@ -561,18 +566,27 @@ func (kc *Catalog) SaveDataView(ctx context.Context, dataView *viewpb.DataViewOf
 }
 
 func (kc *Catalog) ListDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID))
+	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID), false)
 }
 
 func (kc *Catalog) ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/")
+	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/", false)
 }
 
-func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) ([]*viewpb.DataViewOfCollection, error) {
+// ListClusterRecoveryDataViews must never select an older snapshot by
+// silently skipping a corrupt record during an interrupted publication.
+func (kc *Catalog) ListClusterRecoveryDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
+	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID), true)
+}
+
+func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string, strict bool) ([]*viewpb.DataViewOfCollection, error) {
 	dataViews := make([]*viewpb.DataViewOfCollection, 0)
 	applyFn := func(key []byte, value []byte) error {
 		dataView := &viewpb.DataViewOfCollection{}
 		if err := proto.Unmarshal(value, dataView); err != nil {
+			if strict {
+				return merr.WrapErrDataIntegrity(err, "corrupt DataView in cluster publication recovery")
+			}
 			// Skip one corrupt value instead of aborting the whole walk: a
 			// single unmarshalable key would otherwise fail ListAllDataViews
 			// on every attempt and block Coordinator startup (the manager's
@@ -1446,4 +1460,37 @@ func (kc *Catalog) ListExportSnapshotJobs(ctx context.Context) ([]*datapb.Export
 
 func (kc *Catalog) DropExportSnapshotJob(ctx context.Context, jobID int64) error {
 	return kc.MetaKv.Remove(ctx, buildExportSnapshotJobKey(jobID))
+}
+
+// BindClusterMaterialization records the first complete worker result before
+// its segment writes. Read the durable value even after an ambiguous prior CAS.
+func (kc *Catalog) BindClusterMaterialization(ctx context.Context, collectionID, groupID, attempt int64, digest string) error {
+	key := path.Join(metastore.SegmentGroupType.Root, strconv.FormatInt(collectionID, 10), strconv.FormatInt(groupID, 10))
+	value, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		return err
+	}
+	g, err := model.UnmarshalSegmentChangeGroup([]byte(value))
+	if err != nil {
+		return err
+	}
+	if g.CollectionID != collectionID || g.GroupID != groupID || g.Cluster == nil || g.Cluster.Attempt != attempt ||
+		g.Cluster.CandidateSnapshot == nil || g.State != model.SegmentChangeStateStaged || !g.Cluster.AwaitingOutputs || digest == "" {
+		return merr.WrapErrDataIntegrityMsg("group %d is not accepting cluster output intent", groupID)
+	}
+	if g.Cluster.OutputDigest != "" {
+		if g.Cluster.OutputDigest == digest {
+			return nil
+		}
+		return merr.WrapErrDataIntegrityMsg("cluster group %d already registered a different output result", groupID)
+	}
+	g.Cluster.OutputDigest = digest
+	if err := g.Validate(); err != nil {
+		return err
+	}
+	updated, err := model.MarshalSegmentChangeGroup(g)
+	if err != nil {
+		return err
+	}
+	return kc.MetaKv.MultiSaveAndRemove(ctx, map[string]string{key: string(updated)}, nil, predicates.ValueEqual(key, value))
 }

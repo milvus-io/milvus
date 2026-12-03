@@ -5,6 +5,7 @@ package milvus.proto.query;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/querypb";
 
 import "common.proto";
+import "clustering.proto";
 import "view.proto";
 import "messages.proto";
 import "milvus.proto";
@@ -510,6 +511,9 @@ message SegmentLoadInfo {
     // Replay cursor of this exact physical base, fetched atomically with its
     // manifest/binlogs. QueryView carries only the shard buffer retention floor.
     uint64 transform_start_after_timetick = 31;
+    // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+    int64 cluster_group_id = 45;
+    int64 cluster_field_id = 46;
 }
 
 message FieldIndexInfo {
@@ -593,6 +597,8 @@ message SearchRequest {
     // If true, enable expression filter cache for two-stage search.
     // Stage 1 caches filter bitset, Stage 2 reuses it to skip re-execution.
     bool enable_expr_cache = 8;
+    // Segment ID -> positional hints for query vectors [0, nq).
+    map<int64, clustering.SegmentSearchHints> cluster_hints = 9;
 }
 
 message QueryRequest {
@@ -907,6 +913,7 @@ message SyncAction {
     map<int64, int64> partition_stats_versions = 12;
     msg.MsgPosition deleteCP = 13;
     map<int64, int64> sealed_segment_row_count = 14; // segmentID -> row count, same as sealedInTarget
+    repeated clustering.ClusterSnapshotRef cluster_stats = 15;
 }
 
 message SyncDistributionRequest {

@@ -9,25 +9,23 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
-#pragma once
+#include <gtest/gtest.h>
 
-#include <cstdint>
-#include <string>
-#include <unordered_map>
-
-#include "storage/ChunkManager.h"
+#include "clustering/TrainingSample.h"
+#include "common/EasyAssert.h"
 
 namespace milvus::clustering {
 
-void
-AddClusteringResultFiles(milvus::storage::ChunkManager* remote_chunk_manager,
-                         const uint8_t* data,
-                         const int64_t data_size,
-                         const std::string& remote_prefix,
-                         std::unordered_map<std::string, int64_t>& map) {
-    remote_chunk_manager->Write(
-        remote_prefix, const_cast<uint8_t*>(data), data_size);
-    map[remote_prefix] = data_size;
+TEST(ClusterAnalyzeTest, FrozenTrainingTakesTenPercentAndAtLeastKRows) {
+    EXPECT_EQ(TrainingSampleRows(25, 2), 3);
+    EXPECT_EQ(TrainingSampleRows(10'000'000, 200), 1'000'000);
+    EXPECT_EQ(TrainingSampleRows(3, 2), 2);
+    try {
+        TrainingSampleRows(1, 2);
+        FAIL() << "trained with fewer frozen rows than centers";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), DataFormatBroken);
+    }
 }
 
 }  // namespace milvus::clustering

@@ -51,9 +51,7 @@ func (f *fakeAnalyze) Delete() error {
 	return nil
 }
 
-func (f *fakeAnalyze) GetResult(size int) (string, int64, []string, []int64, error) {
-	return "", 0, nil, nil, nil
-}
+func (f *fakeAnalyze) GetCentroidsMeta() (string, int64, error) { return "", 0, nil }
 
 // processTask skips PostExecute whenever the task context is canceled, and
 // PostExecute is the only other place that frees the native index. Reset runs on

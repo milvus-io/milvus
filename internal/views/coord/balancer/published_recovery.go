@@ -35,12 +35,12 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 		for _, part := range node.GetPartitions() {
 			partition := partitions[part.GetPartitionId()]
 			if partition == nil {
-				partition = &PartitionDataView{PartitionID: part.GetPartitionId()}
+				partition = &PartitionDataView{PartitionID: part.GetPartitionId(), ClusterRefs: part.GetClusterStats()}
 				partitions[part.GetPartitionId()] = partition
 				shard.Partitions = append(shard.Partitions, partition)
 			}
 			for i, segmentID := range part.GetSegmentIds() {
-				segment := &SegmentDataView{SegmentID: segmentID, LogicalSize: recovery.Sizes[segmentID]}
+				segment := &SegmentDataView{ClusterBinding: part.GetClusterSegments()[segmentID], SegmentID: segmentID, LogicalSize: recovery.Sizes[segmentID]}
 				if i < len(part.GetSegmentManifestVersions()) {
 					segment.ManifestVersion = part.GetSegmentManifestVersions()[i]
 				}

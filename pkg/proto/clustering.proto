@@ -48,10 +48,6 @@ message AnalyzeInfo {
   int64 version = 6;
   int64 dim = 7;
   int64 num_clusters = 8;
-  int64 train_size = 9;
-  double min_cluster_ratio = 10;  // min_cluster_size / avg_cluster_size < min_cluster_ratio, is skew
-  double max_cluster_ratio = 11;  // max_cluster_size / avg_cluster_size > max_cluster_ratio, is skew
-  int64 max_cluster_size = 12;
   map<int64, InsertFiles> insert_files = 13;
   map<int64, int64> num_rows = 14;
   schema.FieldSchema field_schema = 15;
@@ -59,13 +55,71 @@ message AnalyzeInfo {
   // segmentID -> manifest path. A non-empty entry marks a StorageV3 segment
   // read through the manifest; V1 segments use insert_files instead.
   map<int64, string> manifest_paths = 17;
+  AnalyzeMode mode = 18;
+  string metric_type = 19;
+  // Complete key of the frozen centroids for AssignOnly.
+  string centroids_file = 20;
+  string cluster_type = 21;
+  map<string, string> cluster_params = 22;
+  // StorageV2 column group keys, in physical row order.
+  map<int64, InsertFiles> packed_insert_files = 23;
 }
 
 message ClusteringCentroidsStats {
   repeated schema.VectorField centroids = 1;
+  repeated int64 num_in_centroid = 2;
 }
 
-message ClusteringCentroidIdMappingStats {
-  repeated uint32 centroid_id_mapping = 1;
-  repeated int64 num_in_centroid = 2;
+enum AnalyzeMode {
+  AnalyzeModeUnspecified = 0;
+  TrainAndAssign = 1;
+  AssignOnly = 2;
+}
+
+message ClusterScope {
+  int64 collection_id = 1;
+  int64 partition_id = 2;
+  string channel = 3;
+  int64 field_id = 4;
+}
+
+// Scope-level cluster manifest. Index i in both ID arrays corresponds to
+// centroid i in centroids_file and count i in cluster_count_file.
+message ClusterStatsSnapshot {
+  uint32 format_version = 1;
+  ClusterScope scope = 2;
+  int64 version = 3;
+  string metric_type = 4;
+  schema.DataType data_type = 5;
+  int64 dim = 6;
+  repeated int64 cluster_ids = 7;
+  repeated int64 cluster_group_ids = 8;
+  string centroids_file = 9;
+  repeated string head_index_files = 10;
+  int64 centroids_file_size = 11;
+  map<string, string> head_index_params = 12;
+  int32 head_index_version = 13;
+  string cluster_count_file = 14;
+  // Snapshot version that published centroids_file; 0 defaults to version.
+  int64 centroids_version = 15;
+}
+
+message ClusterSnapshotRef {
+  ClusterScope scope = 1;
+  int64 version = 2;
+  string path = 3;
+}
+
+// present=false uses ordinary search; present=true with zero IDs selects no candidates.
+message QueryClusterHint {
+  bool present = 1;
+  repeated int64 cluster_ids = 2;
+}
+
+message SegmentSearchHints {
+  int64 snapshot_version = 1;
+  int64 cluster_group_id = 2;
+  int64 field_id = 3;
+  int64 num_rows = 4;
+  repeated QueryClusterHint queries = 5;
 }

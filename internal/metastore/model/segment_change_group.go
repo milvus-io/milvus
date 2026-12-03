@@ -17,13 +17,19 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"maps"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // SegmentChangeState is the lifecycle state of a SegmentChangeGroup.
@@ -113,12 +119,57 @@ func (s SegmentChangeSource) String() string {
 	}
 }
 
+type ClusterGCProgress uint8
+
+const (
+	ClusterAttemptRemoved ClusterGCProgress = 1 << iota
+	ClusterDescriptorRemoved
+	ClusterDropQuarantined
+)
+
+// ClusterChangeState encapsulates global vector clustering publication,
+// staging materialization, private Sort lineage, and attempt GC fences.
+type ClusterChangeState struct {
+	Attempt           int64                            `json:"attempt,omitempty"`
+	ExpectedSnapshot  *clusteringpb.ClusterSnapshotRef `json:"expectedSnapshot,omitempty"`
+	CandidateSnapshot *clusteringpb.ClusterSnapshotRef `json:"candidateSnapshot,omitempty"`
+	PublishedSnapshot *clusteringpb.ClusterSnapshotRef `json:"publishedSnapshot,omitempty"`
+	AwaitingOutputs   bool                             `json:"awaitingOutputs,omitempty"`
+	SortRequired      *bool                            `json:"sortRequired,omitempty"`
+	Finalized         bool                             `json:"finalized,omitempty"`
+	InputDigest       string                           `json:"inputDigest,omitempty"`
+	OutputDigest      string                           `json:"outputDigest,omitempty"`
+	DriftPartialPath  string                           `json:"driftPartialPath,omitempty"`
+	UnusedOutputIDs   []int64                          `json:"unusedOutputIds,omitempty"`
+	PendingSorts      map[int64]SegmentChangeSortJob   `json:"pendingSorts,omitempty"`
+	CollectionDropped bool                             `json:"collectionDropped,omitempty"`
+	GC                ClusterGCProgress                `json:"gc,omitempty"`
+	GCQuarantinedAt   int64                            `json:"gcQuarantinedAt,omitempty"`
+}
+
+func (c *ClusterChangeState) Clone() *ClusterChangeState {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.ExpectedSnapshot != nil {
+		out.ExpectedSnapshot = proto.Clone(c.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if c.CandidateSnapshot != nil {
+		out.CandidateSnapshot = proto.Clone(c.CandidateSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if c.PublishedSnapshot != nil {
+		out.PublishedSnapshot = proto.Clone(c.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if c.SortRequired != nil {
+		out.SortRequired = proto.Bool(*c.SortRequired)
+	}
+	out.UnusedOutputIDs = slices.Clone(c.UnusedOutputIDs)
+	out.PendingSorts = maps.Clone(c.PendingSorts)
+	return &out
+}
+
 // SegmentChangeGroup is one atomic publication unit of batch segment changes.
-//
-// This is a self-contained Go model (JSON-serialized under
-// coord/segchange/{collectionID}/{groupID}); it mirrors the fields of the
-// design's proposed datapb.SegmentChangeGroup and is intended to be replaced by
-// that proto message once it lands, keeping the catalog/meta API stable.
 type SegmentChangeGroup struct {
 	GroupID      int64               `json:"groupID"`
 	Source       SegmentChangeSource `json:"source"`
@@ -135,10 +186,9 @@ type SegmentChangeGroup struct {
 	// completion path may replace NewSegmentIDs, recording the durable lineage.
 	InitialSegmentIDs []int64                        `json:"initialSegmentIds,omitempty"`
 	SortJobs          map[int64]SegmentChangeSortJob `json:"sortJobs,omitempty"`
-	// Publication side effects belong to the group, so restart can finish them
-	// without reconstructing a producer task or exposing the segments first.
-	PartitionStats *datapb.PartitionStatsInfo `json:"partitionStats,omitempty"`
-	VChannel       string                     `json:"vchannel,omitempty"`
+	Cluster           *ClusterChangeState            `json:"cluster,omitempty"`
+	PartitionStats    *datapb.PartitionStatsInfo     `json:"partitionStats,omitempty"`
+	VChannel          string                         `json:"vchannel,omitempty"`
 	// File-copy workers preserve the source row/delete timeline. Visibility is
 	// committed through the group/DataView; retimestamping those rows would
 	// suppress copied historical deletes. Sort normalization still sets zero.
@@ -152,11 +202,6 @@ type SegmentChangeGroup struct {
 	SupersededSegmentIDs []int64 `json:"supersededSegmentIds"`
 	// SupersededL0SegmentIDs are the superseded parents that were exempted from
 	// the anti-duplication invariant as L0 delta segments at REGISTRATION time.
-	// The exemption decision is persisted so recovery is stable: an L0 parent
-	// may be GC'd from SegmentMeta later, and the persisted list (not a live
-	// segment-level lookup) must drive the recovery-time exemption — otherwise
-	// identical persisted bytes would flip from conflict-free to a startup
-	// brick once the L0 segment disappears (review C11).
 	SupersededL0SegmentIDs []int64 `json:"supersededL0SegmentIds"`
 	// CommitTS is allocated at publish; 0 while staged. Members share it so a
 	// batch gets one temporal commit boundary.
@@ -170,12 +215,32 @@ type SegmentChangeGroup struct {
 	FailReason   string `json:"failReason"`
 }
 
+func (g *SegmentChangeGroup) HasCluster() bool {
+	return g != nil && g.Cluster != nil
+}
+
+func (g *SegmentChangeGroup) ClusterDropped() bool {
+	return g != nil && g.Cluster != nil && g.Cluster.CollectionDropped
+}
+
+// RequiresSort returns the Sort policy admitted with a global publication.
+func (g *SegmentChangeGroup) RequiresSort(defaultEnabled bool) bool {
+	if g == nil || g.Cluster == nil || g.Cluster.CandidateSnapshot == nil {
+		return defaultEnabled
+	}
+	if g.Cluster.SortRequired == nil {
+		return !g.Cluster.Finalized
+	}
+	return *g.Cluster.SortRequired
+}
+
 // Clone returns a deep copy of the group.
 func (g *SegmentChangeGroup) Clone() *SegmentChangeGroup {
 	if g == nil {
 		return nil
 	}
 	clone := *g
+	clone.Cluster = g.Cluster.Clone()
 	clone.NewSegmentIDs = append([]int64(nil), g.NewSegmentIDs...)
 	clone.InitialSegmentIDs = append([]int64(nil), g.InitialSegmentIDs...)
 	if g.SortJobs != nil {
@@ -197,9 +262,25 @@ type SegmentChangeSortJob struct {
 	OutputSegmentID int64 `json:"outputSegmentID"`
 }
 
-// UnpublishedSegmentIDs includes private sort inputs. A registration chunk may
-// have committed the replacement record before retiring an intermediate input.
-// Failure recovery must reclaim that input as well, never the visible parents.
+// ClusterOwnedOutputIDs includes every destination issued to this attempt.
+func (g *SegmentChangeGroup) ClusterOwnedOutputIDs() []int64 {
+	var unused []int64
+	var pending map[int64]SegmentChangeSortJob
+	if g != nil && g.Cluster != nil {
+		unused = g.Cluster.UnusedOutputIDs
+		pending = g.Cluster.PendingSorts
+	}
+	ids := slices.Concat(g.NewSegmentIDs, g.InitialSegmentIDs, unused)
+	for _, job := range g.SortJobs {
+		ids = append(ids, job.OutputSegmentID)
+	}
+	for _, job := range pending {
+		ids = append(ids, job.OutputSegmentID)
+	}
+	return ids
+}
+
+// UnpublishedSegmentIDs includes private sort inputs.
 func (g *SegmentChangeGroup) UnpublishedSegmentIDs() []int64 {
 	ids := append([]int64(nil), g.NewSegmentIDs...)
 	seen := make(map[int64]bool, len(ids))
@@ -215,7 +296,6 @@ func (g *SegmentChangeGroup) UnpublishedSegmentIDs() []int64 {
 	return ids
 }
 
-// String returns a compact single-line description of the group for logs.
 func (g *SegmentChangeGroup) String() string {
 	if g == nil {
 		return "<nil>"
@@ -224,7 +304,6 @@ func (g *SegmentChangeGroup) String() string {
 		g.GroupID, g.CollectionID, g.Source, g.State, g.NewSegmentIDs, g.SupersededSegmentIDs)
 }
 
-// ContainsSegment reports whether id is a member (new or superseded) of g.
 func (g *SegmentChangeGroup) ContainsSegment(id int64) bool {
 	if g == nil {
 		return false
@@ -242,8 +321,6 @@ func (g *SegmentChangeGroup) ContainsSegment(id int64) bool {
 	return false
 }
 
-// IsTerminal reports whether the group reached a state from which it can no
-// longer transition (published, failed, or aborted).
 func (g *SegmentChangeGroup) IsTerminal() bool {
 	if g == nil {
 		return true
@@ -256,8 +333,6 @@ func (g *SegmentChangeGroup) IsTerminal() bool {
 	}
 }
 
-// CanTransitionTo reports whether next is a legal transition from the current
-// state. A no-op (current == next) is legal so idempotent replays succeed.
 func (g *SegmentChangeGroup) CanTransitionTo(next SegmentChangeState) bool {
 	if g == nil {
 		return false
@@ -275,30 +350,17 @@ func (g *SegmentChangeGroup) CanTransitionTo(next SegmentChangeState) bool {
 			next == SegmentChangeStateFailed ||
 			next == SegmentChangeStateAborted
 	case SegmentChangeStateCommitted, SegmentChangeStateFailed, SegmentChangeStateAborted:
-		// Terminal states only accept themselves (idempotent replay).
 		return next == g.State
 	default:
 		return false
 	}
 }
 
-// Validate enforces the write-time invariants of the group. Violations are a
-// caller programming error and must be rejected before any catalog write.
+// Validate enforces the write-time invariants of the group.
 func (g *SegmentChangeGroup) Validate() error {
 	if g == nil {
 		return merr.WrapErrServiceInternalMsg("segment change group is nil")
 	}
-	// C21: bound the State range. Every alive-group predicate in the meta layer
-	// is a whitelist that skips anything outside STAGED/READY, so an out-of-range
-	// State would never enter the reverse indexes — its members/superseded become
-	// claimable by a second group (bypassing the anti-duplication invariant) —
-	// while IsTerminal/CanTransitionTo both fall through to false, leaving the
-	// record neither deletable nor able to transition.
-	//
-	// C35: Source is deliberately NOT bounded — it has no behavioral consumer in
-	// the repo (only String()), so rejecting an out-of-range Source would brick
-	// recovery on a downgrade from a newer version that persisted an added
-	// source, with no invariant protected in exchange.
 	if g.State < SegmentChangeStateStaged || g.State > SegmentChangeStateAborted {
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d has invalid state %d", g.GroupID, int32(g.State))
@@ -361,6 +423,11 @@ func (g *SegmentChangeGroup) Validate() error {
 	if g.PreserveMemberTimestamps && g.Source != SegmentChangeSourceCopySegment {
 		return merr.WrapErrDataIntegrityMsg("unexpected timestamp preservation policy in group %d", g.GroupID)
 	}
+	if g.Cluster != nil {
+		if err := g.validateCluster(g.Cluster); err != nil {
+			return err
+		}
+	}
 	if g.PartitionStats != nil && (g.Source != SegmentChangeSourceClustering || g.PartitionStats.GetCollectionID() != g.CollectionID || g.PartitionStats.GetPartitionID() != g.PartitionID || g.PartitionStats.GetVersion() != g.SourceJobID || g.PartitionStats.GetVChannel() != g.VChannel) {
 		return merr.WrapErrDataIntegrityMsg("invalid partition stats identity in group %d", g.GroupID)
 	}
@@ -369,7 +436,6 @@ func (g *SegmentChangeGroup) Validate() error {
 			return merr.WrapErrServiceInternalMsg("segment change group %d has invalid new segment %d", g.GroupID, id)
 		}
 	}
-	// new_segment_ids and superseded_segment_ids must be disjoint.
 	seen := make(map[int64]struct{}, len(g.NewSegmentIDs)+len(g.SupersededSegmentIDs))
 	for _, id := range g.NewSegmentIDs {
 		if _, dup := seen[id]; dup {
@@ -389,6 +455,67 @@ func (g *SegmentChangeGroup) Validate() error {
 	return nil
 }
 
+func (g *SegmentChangeGroup) validateCluster(c *ClusterChangeState) error {
+	if g.Source != SegmentChangeSourceClustering || g.SourceJobID <= 0 {
+		return merr.WrapErrDataIntegrityMsg("unexpected cluster publication source in group %d", g.GroupID)
+	}
+	if c.GC != 0 || c.GCQuarantinedAt != 0 {
+		const allowed = ClusterAttemptRemoved | ClusterDescriptorRemoved | ClusterDropQuarantined
+		if !g.IsTerminal() || c.GC & ^allowed != 0 ||
+			(c.GC&ClusterDropQuarantined != 0) != (c.GCQuarantinedAt > 0) ||
+			(c.GC&ClusterDropQuarantined != 0 && (!c.CollectionDropped || g.State == SegmentChangeStateCommitted)) {
+			return merr.WrapErrDataIntegrityMsg("invalid cluster retirement checkpoint for group %d", g.GroupID)
+		}
+	}
+	if c.CollectionDropped && !g.IsTerminal() {
+		return merr.WrapErrDataIntegrityMsg("invalid dropped cluster attempt in group %d", g.GroupID)
+	}
+	published := c.PublishedSnapshot
+	scope := published.GetScope()
+	if !metautil.MatchesClusterStatsSnapshotPath(published) {
+		return merr.WrapErrDataIntegrityMsg("invalid cluster published snapshot in group %d", g.GroupID)
+	}
+	if scope.GetCollectionId() != g.CollectionID || scope.GetPartitionId() != g.PartitionID || scope.GetChannel() != g.VChannel {
+		return merr.WrapErrDataIntegrityMsg("cluster publication scope mismatches group %d", g.GroupID)
+	}
+	if expected := c.ExpectedSnapshot; expected != nil {
+		if !metautil.MatchesClusterStatsSnapshotPath(expected) || expected.GetVersion() > published.GetVersion() || !proto.Equal(expected.GetScope(), scope) {
+			return merr.WrapErrDataIntegrityMsg("invalid expected cluster snapshot in group %d", g.GroupID)
+		}
+		if (expected.GetVersion() == published.GetVersion()) != (expected.GetPath() == published.GetPath()) {
+			return merr.WrapErrDataIntegrityMsg("inconsistent immutable cluster snapshot in group %d", g.GroupID)
+		}
+	}
+	if c.CandidateSnapshot != nil {
+		if !metautil.MatchesClusterStatsSnapshotPath(c.CandidateSnapshot) || !proto.Equal(c.CandidateSnapshot.GetScope(), scope) ||
+			(!proto.Equal(c.CandidateSnapshot, published) && !proto.Equal(c.ExpectedSnapshot, published)) {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d selected an unreserved snapshot", g.GroupID)
+		}
+	}
+	if digest := c.OutputDigest; digest != "" {
+		if _, err := hex.DecodeString(digest); err != nil || len(digest) != sha256.Size*2 || c.CandidateSnapshot == nil {
+			return merr.WrapErrDataIntegrityMsg("invalid cluster output intent in group %d", g.GroupID)
+		}
+	}
+	isCalibration := len(g.SupersededSegmentIDs) == 0 && len(g.NewSegmentIDs) == 0 && c.ExpectedSnapshot != nil && published.GetVersion() > c.ExpectedSnapshot.GetVersion()
+	if c.Finalized && c.OutputDigest == "" && !isCalibration {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d finalized without an output intent", g.GroupID)
+	}
+	if (len(c.PendingSorts) > 0 || len(c.UnusedOutputIDs) > 0) && (c.CandidateSnapshot == nil || c.AwaitingOutputs) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d contains orphaned private allocations", g.GroupID)
+	}
+	if c.Finalized && (c.AwaitingOutputs || c.CandidateSnapshot == nil || len(c.PendingSorts) != 0) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d finalized with unfinished work", g.GroupID)
+	}
+	if c.CandidateSnapshot != nil && !c.Finalized && (g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d must finalize its snapshot after sorting", g.GroupID)
+	}
+	if c.AwaitingOutputs && (c.CandidateSnapshot == nil || g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
+		return merr.WrapErrDataIntegrityMsg("unmaterialized cluster group %d cannot become ready", g.GroupID)
+	}
+	return nil
+}
+
 // MarshalSegmentChangeGroup serializes the group for etcd persistence.
 func MarshalSegmentChangeGroup(g *SegmentChangeGroup) ([]byte, error) {
 	if g == nil {
@@ -398,15 +525,6 @@ func MarshalSegmentChangeGroup(g *SegmentChangeGroup) ([]byte, error) {
 }
 
 // UnmarshalSegmentChangeGroup deserializes a group from etcd AND validates it.
-// A malformed, zero-valued, or otherwise invalid record (e.g. an out-of-range
-// State after a corrupt write or version downgrade) is returned as a
-// data-integrity error so the kv catalog fails the recovery walk
-// (fail-closed) instead of loading it: the alive-group whitelists in the meta
-// layer silently skip an out-of-range State, orphaning its members and
-// bypassing the anti-duplication invariant, while IsTerminal/CanTransitionTo
-// both fall through false, leaving the record neither deletable nor able to
-// transition (C34). A group is the sole owner of its members' visibility —
-// SegmentInfo has no change_group_id field.
 func UnmarshalSegmentChangeGroup(data []byte) (*SegmentChangeGroup, error) {
 	group := &SegmentChangeGroup{}
 	if err := json.Unmarshal(data, group); err != nil {

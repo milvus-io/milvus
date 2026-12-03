@@ -6,6 +6,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -108,27 +109,47 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 // shares immutable segment metadata; no native DataView protobuf is needed.
 func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
 	assignments := make(map[int64]map[int64][]int64)
-	manifests := make(map[int64]int64, len(r.entries))
 	for _, segment := range r.entries {
 		node := r.assignments[segment.SegmentID]
 		if assignments[node] == nil {
 			assignments[node] = make(map[int64][]int64)
 		}
 		assignments[node][segment.PartitionID] = append(assignments[node][segment.PartitionID], segment.SegmentID)
-		manifests[segment.SegmentID] = segment.ManifestVersion
-	}
-	stats := make(map[int64]int64, len(r.shard.Partitions))
-	for _, partition := range r.shard.Partitions {
-		stats[partition.PartitionID] = partition.PartitionStatsVersion
 	}
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
-	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
-		CollectionID: r.collectionID, DataVersion: dataVersion,
-		SchemaVersion:               p.SchemaVersion(r.collectionID),
-		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
-		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
-	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
+	metadata := shardQueryViewMetadata(r.collectionID, dataVersion, r.shard)
+	metadata.SchemaVersion = p.SchemaVersion(r.collectionID)
+	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, metadata).
+		SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))
+}
+
+func shardQueryViewMetadata(collection int64, version qviews.DataVersion, shard *ShardDataView) qviews.QueryViewBuilderMetadata {
+	metadata := qviews.QueryViewBuilderMetadata{
+		CollectionID: collection, DataVersion: version,
+		TransformStartAfterTimetick: shard.TransformStartAfterTimetick(),
+		SegmentManifestVersions:     make(map[int64]int64, shard.SegmentCount),
+		PartitionStatsVersions:      make(map[int64]int64, len(shard.Partitions)),
+		ClusterRefs:                 make(map[int64][]*clusteringpb.ClusterSnapshotRef),
+		ClusterSegments:             make(map[int64]*viewpb.ClusterSegmentBinding),
+	}
+	for _, partition := range shard.Partitions {
+		if partition == nil {
+			continue
+		}
+		metadata.PartitionStatsVersions[partition.PartitionID] = partition.PartitionStatsVersion
+		metadata.ClusterRefs[partition.PartitionID] = partition.ClusterRefs
+		for _, segment := range partition.Segments {
+			if segment == nil {
+				continue
+			}
+			metadata.SegmentManifestVersions[segment.SegmentID] = segment.ManifestVersion
+			if segment.ClusterBinding != nil {
+				metadata.ClusterSegments[segment.SegmentID] = segment.ClusterBinding
+			}
+		}
+	}
+	return metadata
 }
 
 // currentSegmentNodes returns the selected intended placement, preferring a
@@ -184,6 +205,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 	for _, partition := range shard.Partitions {
 		protoPartition := &viewpb.DataViewOfPartition{
 			PartitionStatsVersion: partition.PartitionStatsVersion,
+			ClusterStats:          partition.ClusterRefs,
 			PartitionId:           partition.PartitionID,
 			SegmentIds:            make([]int64, 0, len(partition.Segments)),
 		}

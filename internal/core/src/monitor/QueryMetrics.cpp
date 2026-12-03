@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
 #include "monitor/QueryMetrics.h"
+#include "monitor/ClusterQueryMetrics.h"
 
 #include <array>
 #include <exception>
@@ -17,6 +18,49 @@
 #include "common/PrometheusClient.h"
 
 namespace milvus::monitor {
+
+void
+ObserveClusterLeaf(int64_t hinted, int64_t empty, int64_t ordinary) {
+    static auto& batches =
+        prometheus::BuildCounter()
+            .Name("internal_cluster_leaf_batches_total")
+            .Help("Sealed leaf batch decisions for requests carrying cluster hints.")
+            .Register(getPrometheusClient().GetRegistry());
+    static auto& applied_batch = batches.Add({{"outcome", "applied"}});
+    static auto& pruned_batch = batches.Add({{"outcome", "pruned"}});
+    static auto& ordinary_batch = batches.Add({{"outcome", "fallback"}});
+    static auto& mixed_batch = batches.Add({{"outcome", "mixed"}});
+    static auto& queries =
+        prometheus::BuildCounter()
+            .Name("internal_cluster_leaf_queries_total")
+            .Help("Query vectors per sealed leaf decision for requests carrying cluster hints.")
+            .Register(getPrometheusClient().GetRegistry());
+    static auto& hinted_query = queries.Add({{"outcome", "hinted"}});
+    static auto& empty_query = queries.Add({{"outcome", "empty"}});
+    static auto& ordinary_query = queries.Add({{"outcome", "fallback"}});
+    static auto& mixed_ordinary_query =
+        queries.Add({{"outcome", "mixed_fallback"}});
+    const bool mixed = ordinary && (hinted || empty);
+    if (empty && !hinted && !ordinary) {
+        pruned_batch.Increment();
+    } else if (mixed) {
+        mixed_batch.Increment();
+    } else if (hinted || empty) {
+        applied_batch.Increment();
+    } else {
+        ordinary_batch.Increment();
+    }
+    if (hinted) {
+        hinted_query.Increment(hinted);
+    }
+    if (empty) {
+        empty_query.Increment(empty);
+    }
+    if (ordinary) {
+        (mixed ? mixed_ordinary_query : ordinary_query).Increment(ordinary);
+    }
+}
+
 namespace {
 
 constexpr std::array stage_names = {

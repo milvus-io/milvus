@@ -6962,6 +6962,11 @@ type dataCoordConfig struct {
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
 	// Clustering Compaction
+	GlobalIndexClusterRatio ParamItem `refreshable:"true"`
+
+	NPASegmentSampleRatio                      ParamItem `refreshable:"true"`
+	GlobalIndexShuffleBudgetRatio              ParamItem `refreshable:"true"`
+	GlobalIndexNPAThreshold                    ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -6970,13 +6975,8 @@ type dataCoordConfig struct {
 	ClusteringCompactionNewDataSizeThreshold   ParamItem `refreshable:"true"`
 	ClusteringCompactionPreferSegmentSizeRatio ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxSegmentSizeRatio    ParamItem `refreshable:"true"`
-	ClusteringCompactionMaxTrainSizeRatio      ParamItem `refreshable:"true"`
-	ClusteringCompactionTimeoutInSeconds       ParamItem `refreshable:"true"` // deprecated
-	ClusteringCompactionMaxCentroidsNum        ParamItem `refreshable:"true"`
-	ClusteringCompactionMinCentroidsNum        ParamItem `refreshable:"true"`
-	ClusteringCompactionMinClusterSizeRatio    ParamItem `refreshable:"true"`
-	ClusteringCompactionMaxClusterSizeRatio    ParamItem `refreshable:"true"`
-	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
+
+	ClusteringCompactionTimeoutInSeconds ParamItem `refreshable:"true"` // deprecated
 
 	// LevelZero Segment
 	LevelZeroCompactionTriggerMinSize        ParamItem `refreshable:"true"`
@@ -7914,6 +7914,30 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
 
+	p.GlobalIndexClusterRatio = ParamItem{
+		Key: "dataCoord.globalIndex.clusterRatio", Version: "3.0.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of input rows used to determine the initial centroid count, in (0, 1].",
+	}
+	p.GlobalIndexClusterRatio.Init(base.mgr)
+
+	p.NPASegmentSampleRatio = ParamItem{
+		Key: "dataCoord.clusteringCompaction.npaSegmentSampleRatio", Version: "3.0.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of physical rows sampled in every nonempty group member, in (0, 1].",
+	}
+	p.NPASegmentSampleRatio.Init(base.mgr)
+
+	p.GlobalIndexShuffleBudgetRatio = ParamItem{
+		Key: "dataCoord.globalIndex.shuffleBudgetRatio", Version: "3.0.0", DefaultValue: "0.25", Export: true,
+		Doc: "Fraction of visible scope rows per shuffle, in (0, 1], with a floor of one preferred segment.",
+	}
+	p.GlobalIndexShuffleBudgetRatio.Init(base.mgr)
+
+	p.GlobalIndexNPAThreshold = ParamItem{
+		Key: "dataCoord.globalIndex.npaThreshold", Version: "3.0.0", DefaultValue: "0.9", Export: true,
+		Doc: "Groups below this NPA may be repaired by a shuffle.",
+	}
+	p.GlobalIndexNPAThreshold.Init(base.mgr)
+
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",
 		Version:      "2.4.7",
@@ -7992,60 +8016,6 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxSegmentSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxTrainSizeRatio = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxTrainSizeRatio",
-		Version:      "2.4.7",
-		DefaultValue: "0.8",
-		Doc:          "max data size ratio in Kmeans train, if larger than it, will down sampling to meet this limit",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxTrainSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxCentroidsNum = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxCentroidsNum",
-		Version:      "2.4.7",
-		DefaultValue: "10240",
-		Doc:          "maximum centroids number in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxCentroidsNum.Init(base.mgr)
-
-	p.ClusteringCompactionMinCentroidsNum = ParamItem{
-		Key:          "dataCoord.compaction.clustering.minCentroidsNum",
-		Version:      "2.4.7",
-		DefaultValue: "16",
-		Doc:          "minimum centroids number in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMinCentroidsNum.Init(base.mgr)
-
-	p.ClusteringCompactionMinClusterSizeRatio = ParamItem{
-		Key:          "dataCoord.compaction.clustering.minClusterSizeRatio",
-		Version:      "2.4.7",
-		DefaultValue: "0.01",
-		Doc:          "minimum cluster size / avg size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMinClusterSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxClusterSizeRatio = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxClusterSizeRatio",
-		Version:      "2.4.7",
-		DefaultValue: "10",
-		Doc:          "maximum cluster size / avg size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxClusterSizeRatio.Init(base.mgr)
-
-	p.ClusteringCompactionMaxClusterSize = ParamItem{
-		Key:          "dataCoord.compaction.clustering.maxClusterSize",
-		Version:      "2.4.7",
-		DefaultValue: "5g",
-		Doc:          "maximum cluster size in Kmeans train",
-		Export:       true,
-	}
-	p.ClusteringCompactionMaxClusterSize.Init(base.mgr)
 
 	p.EnableGarbageCollection = ParamItem{
 		Key:          "dataCoord.enableGarbageCollection",

@@ -9,12 +9,15 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -210,6 +213,59 @@ func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefOnHandleError(t *testi
 	assert.Equal(t, 1, mgr.releasedCount())
 }
 
+func TestQNHandler_LocalOptimizerChangesProbeCount(t *testing.T) {
+
+	planFor := func(params string) []byte {
+		info := &planpb.QueryInfo{Topk: 1, SearchParams: params, MetricType: "L2"}
+		node := &planpb.VectorANNS{FieldId: 101, QueryInfo: info}
+		b, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: node}})
+		require.NoError(t, err)
+		return b
+	}
+	mgr := newMockSegmentManager()
+	mgr.queryHandles = []SealedSegmentHandle{&mockSealedSegmentHandle{id: 1000, partitionID: 10}}
+	h := NewQNQueryViewHandler(mgr)
+	meta, node := buildHandlerTestMeta(1), buildHandlerTestQNView(1)
+	node.Partitions[0].ClusterStats = []*clusteringpb.ClusterSnapshotRef{{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: testCollectionID, PartitionId: 10, Channel: testVChannel, FieldId: 101},
+		Version: 7, Path: "r7",
+	}}
+	node.Partitions[0].ClusterSegments = map[int64]*viewpb.ClusterSegmentBinding{
+		1000: {NumRows: 30, ClusterFieldId: 101, ClusterGroupId: 29},
+	}
+	view := qviews.NewQueryViewAtQueryNode(meta, node)
+	key := view.QueryViewKey()
+	rc := &reportCollector{}
+	h.ApplyViews([]handler.ApplyView{{View: view, OnReport: rc.onReport}})
+	prep, ok := mgr.getAcquired(key)
+	require.True(t, ok)
+	prep.OnReady(map[int64][]int64{10: {1000, 1001}, 20: {2000}})
+
+	for _, tc := range []struct {
+		name, optimized string
+		bound           bool
+	}{
+		{"same probes", `{"nprobe":1,"ef":32}`, true},
+		{"more probes", `{"nprobe":2}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.localOptimizer = &fakeLocalOptimizer{optimizedPlan: planFor(tc.optimized)}
+			req := &internalpb.SearchRequest{CollectionID: testCollectionID, Nq: 1, Topk: 1, FieldId: 101, SerializedExprPlan: planFor(`{"nprobe":1}`)}
+			tasks, err := h.AcquireSearchSegmentTasks(t.Context(), view.ShardID(), key.QueryViewVersion, nil, req, nil)
+			require.NoError(t, err)
+			defer tasks.Release()
+			require.Len(t, tasks.Tasks(), 1)
+			task := tasks.Tasks()[0].(*QNSearchSegmentTask)
+			if tc.bound {
+				require.EqualValues(t, 7, task.SnapshotVersion)
+				require.EqualValues(t, 29, task.Binding.ClusterGroupId)
+			} else {
+				require.Nil(t, task.Binding)
+			}
+		})
+	}
+}
+
 func TestQNHandler_AcquireSearchSegmentTasksReleasesViewRefOnOptimizerError(t *testing.T) {
 	mgr := newMockSegmentManager()
 	optimizerErr := errors.New("optimizer failed")
@@ -266,17 +322,21 @@ func TestQNHandler_AcquireQuerySegmentTasksReleasesViewRefOnTransformWaitError(t
 }
 
 type fakeLocalOptimizer struct {
-	searchCalled bool
-	queryCalled  bool
-	searchReq    *internalpb.SearchRequest
-	queryReq     *internalpb.RetrieveRequest
-	searchErr    error
-	queryErr     error
+	optimizedPlan []byte
+	searchCalled  bool
+	queryCalled   bool
+	searchReq     *internalpb.SearchRequest
+	queryReq      *internalpb.RetrieveRequest
+	searchErr     error
+	queryErr      error
 }
 
 func (o *fakeLocalOptimizer) OptimizeSearch(_ context.Context, req *internalpb.SearchRequest) error {
 	o.searchCalled = true
 	o.searchReq = req
+	if o.optimizedPlan != nil {
+		req.SerializedExprPlan = o.optimizedPlan
+	}
 	return o.searchErr
 }
 

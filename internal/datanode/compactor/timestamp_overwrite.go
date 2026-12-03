@@ -113,3 +113,7 @@ func wrapReaderWithTimestampOverwrite(reader storage.RecordReader, commitTs uint
 	}
 	return &timestampOverwriteReader{inner: reader, commitTs: commitTs}
 }
+
+func (r *timestampOverwriteRecord) ClusterData() *storage.ClusterRecordData {
+	return storage.GetRecordClusterData(r.inner)
+}

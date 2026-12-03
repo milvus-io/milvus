@@ -404,6 +404,7 @@ VectorBuildMaterializer::VectorBuildMaterializer(
       physical_elements_(other.physical_elements_),
       element_validity_(std::move(other.element_validity_)),
       scalar_info_(std::move(other.scalar_info_)),
+      cluster_data_(std::move(other.cluster_data_)),
       consumed_(other.consumed_),
       state_(std::move(other.state_)),
       op_context_(other.op_context_),
@@ -432,6 +433,7 @@ VectorBuildMaterializer::operator=(VectorBuildMaterializer&& other) noexcept {
     physical_elements_ = other.physical_elements_;
     element_validity_ = std::move(other.element_validity_);
     scalar_info_ = std::move(other.scalar_info_);
+    cluster_data_ = std::move(other.cluster_data_);
     consumed_ = other.consumed_;
     state_ = std::move(other.state_);
     op_context_ = other.op_context_;
@@ -632,6 +634,7 @@ VectorBuildMaterializer::BuildTyped(
         .embedding_offsets = offsets,
         .scalar_fields = field_views,
         .op_context = op_context_,
+        .cluster_data = cluster_data_,
     };
     auto builder = std::move(state.builder);
     try {

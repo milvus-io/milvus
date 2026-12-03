@@ -506,7 +506,7 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
 	})
 
-	s.Run("CreateTaskOnWorker succeed, vector clustering key", func() {
+	s.Run("vector clustering without a context fails", func() {
 		task := s.generateBasicTask(true)
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
@@ -527,7 +527,7 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		cluster := session.NewMockCluster(s.T())
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
-		s.Equal(datapb.CompactionTaskState_analyzing, task.GetTaskProto().GetState())
+		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 	})
 }
 
@@ -810,55 +810,6 @@ func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 	})
 
-	s.Run("analyze task fake finish, vector not support", func() {
-		task := s.generateBasicTask(false)
-		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing), setAnalyzeTaskID(7))
-		t := &indexpb.AnalyzeTask{
-			CollectionID:  task.GetTaskProto().CollectionID,
-			PartitionID:   task.GetTaskProto().PartitionID,
-			FieldID:       task.GetTaskProto().ClusteringKeyField.FieldID,
-			SegmentIDs:    task.GetTaskProto().InputSegments,
-			TaskID:        7,
-			State:         indexpb.JobState_JobStateFinished,
-			CentroidsFile: "",
-		}
-		s.dm.analyzeMeta.AddAnalyzeTask(t)
-		s.True(task.Process())
-		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
-	})
-
-	s.Run("analyze task finished", func() {
-		task := s.generateBasicTask(false)
-		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing), setAnalyzeTaskID(7))
-		t := &indexpb.AnalyzeTask{
-			CollectionID:  task.GetTaskProto().CollectionID,
-			PartitionID:   task.GetTaskProto().PartitionID,
-			FieldID:       task.GetTaskProto().ClusteringKeyField.FieldID,
-			SegmentIDs:    task.GetTaskProto().InputSegments,
-			TaskID:        7,
-			State:         indexpb.JobState_JobStateFinished,
-			CentroidsFile: "somewhere",
-		}
-		s.dm.analyzeMeta.AddAnalyzeTask(t)
-		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:    101,
-				State: commonpb.SegmentState_Flushed,
-				Level: datapb.SegmentLevel_L1,
-			},
-		})
-		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:                    102,
-				State:                 commonpb.SegmentState_Flushed,
-				Level:                 datapb.SegmentLevel_L2,
-				PartitionStatsVersion: 10000,
-			},
-		})
-
-		s.False(task.Process())
-		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
-	})
 }
 
 // fix: https://github.com/milvus-io/milvus/issues/35110

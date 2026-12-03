@@ -56,6 +56,7 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 	var clusteringKeyField *schemapb.FieldSchema
 	var partitionKeyField *schemapb.FieldSchema
 	vectorFields := make([]*schemapb.FieldSchema, 0)
+	totalVectorFields := 0
 	for _, field := range collectionSchema.GetFields() {
 		if field.IsClusteringKey {
 			clusteringKeyField = field
@@ -63,17 +64,18 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 		if field.IsPartitionKey {
 			partitionKeyField = field
 		}
-		// todo support other vector type
-		// if typeutil.IsVectorType(field.GetDataType()) {
-		if field.DataType == schemapb.DataType_FloatVector {
-			vectorFields = append(vectorFields, field)
+		if typeutil.IsVectorType(field.GetDataType()) {
+			totalVectorFields++
+			if !field.GetNullable() && typeutil.IsDenseFloatVectorType(field.GetDataType()) {
+				vectorFields = append(vectorFields, field)
+			}
 		}
 	}
 	// in some server mode, we regard partition key field or vector field as clustering key by default.
 	// here is the priority: clusteringKey > partitionKey > vector field(only single vector)
 	if clusteringKeyField != nil {
 		if typeutil.IsVectorType(clusteringKeyField.GetDataType()) &&
-			!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
+			(!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() || clusteringKeyField.GetNullable() || !typeutil.IsDenseFloatVectorType(clusteringKeyField.GetDataType())) {
 			return nil
 		}
 		return clusteringKeyField
@@ -81,7 +83,7 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 		return partitionKeyField
 	} else if paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() &&
 		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
-		len(vectorFields) == 1 {
+		totalVectorFields == 1 && len(vectorFields) == 1 {
 		return vectorFields[0]
 	}
 	return nil

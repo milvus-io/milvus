@@ -402,6 +402,10 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,
+        .cluster_stats_files = {info.cluster_stats_files().begin(),
+                                info.cluster_stats_files().end()},
+        .cluster_stats_rows = {info.cluster_stats_rows().begin(),
+                               info.cluster_stats_rows().end()},
     };
 
     auto storage_config = MakeStorageProperties(info.storage_config());

@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -121,6 +122,11 @@ func (t *mixCompactionTask) preCompact() error {
 		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, empty maxSize, planID = %d", t.GetPlanID())
 	}
 
+	if t.plan.GetType() == datapb.CompactionType_MixCompaction {
+		if _, err := clusterutil.MixOutputLevel(t.plan.GetSegmentBinlogs()); err != nil {
+			return err
+		}
+	}
 	t.collectionID = t.plan.GetSegmentBinlogs()[0].GetCollectionID()
 	t.partitionID = t.plan.GetSegmentBinlogs()[0].GetPartitionID()
 	t.targetSize = t.plan.GetMaxSize()
@@ -206,6 +212,9 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
 
+	if clusterutil.HasClusterOwnership(t.plan.GetSegmentBinlogs()[0]) {
+		writerOpts = append(writerOpts, storage.WithClusterRows())
+	}
 	return writerOpts
 }
 
@@ -238,6 +247,7 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 	mWriter.SetSegmentMaxRows(t.plan.GetMaxSegmentRows())
+	mWriter.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
 
 	deletedRowCount := int64(0)
 	expiredRowCount := int64(0)

@@ -1,11 +1,13 @@
 package qviews
 
 import (
+	"google.golang.org/protobuf/proto"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -31,6 +33,49 @@ func TestQueryViewBuilderOwnsPlacementCopy(t *testing.T) {
 	require.Equal(t, uint64(8), result.Meta.LoadInfoVersion)
 	require.Equal(t, uint64(99), result.Meta.TransformStartAfterTimetick)
 	require.Equal(t, int64(6), result.StreamingNode.PartitionStats[0].Version)
+}
+
+func TestPinnedViewOwnsClusterBindingAcrossPlacementChange(t *testing.T) {
+	id := ShardID{ReplicaID: 9, VChannel: "ch"}
+	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, FieldId: 101, Channel: "ch"}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 7, Path: "R7"}
+	binding := &viewpb.ClusterSegmentBinding{NumRows: 900, ClusterFieldId: 101, ClusterGroupId: 37}
+	metadata := QueryViewBuilderMetadata{
+		CollectionID:    1,
+		ClusterRefs:     map[int64][]*clusteringpb.ClusterSnapshotRef{2: {ref}},
+		ClusterSegments: map[int64]*viewpb.ClusterSegmentBinding{10: binding},
+	}
+	old := NewQueryViewAtCoordBuilderFromMetadata(id, metadata).
+		SetAssignments(map[int64]map[int64][]int64{91: {2: {10}}}).Build()
+	metadata.ClusterSegments = map[int64]*viewpb.ClusterSegmentBinding{20: binding}
+	newView := NewQueryViewAtCoordBuilderFromMetadata(id, metadata).
+		SetAssignments(map[int64]map[int64][]int64{92: {2: {20, 21}}}).Build()
+	ref.Version = 8
+	binding.ClusterGroupId = 99
+	oldPart := old.QueryNode[0].Partitions[0]
+	require.EqualValues(t, 7, oldPart.ClusterStats[0].Version)
+	require.EqualValues(t, 37, oldPart.ClusterSegments[10].ClusterGroupId)
+	part := newView.QueryNode[0].Partitions[0]
+	require.Equal(t, []int64{20, 21}, part.SegmentIds)
+	require.EqualValues(t, 37, part.ClusterSegments[20].ClusterGroupId)
+	recovery := NewQueryViewAtCoordBuilderFromView(newView).
+		SetAssignments(map[int64]map[int64][]int64{93: {2: {21, 20}}}).Build()
+	selected := FilterSelectedSegments(recovery.QueryNode[0], &viewpb.SegmentSelection{
+		Mode: viewpb.SegmentSelection_Include, SegmentIds: []int64{20},
+	})
+	p := selected.Partitions[0]
+	require.Equal(t, []int64{20}, p.SegmentIds)
+	require.EqualValues(t, 7, p.ClusterStats[0].Version)
+	require.Len(t, p.ClusterSegments, 1)
+	require.EqualValues(t, 37, p.ClusterSegments[20].ClusterGroupId)
+	wire, err := proto.Marshal(p)
+	require.NoError(t, err)
+	var restored viewpb.QueryViewOfPartition
+	require.NoError(t, proto.Unmarshal(wire, &restored))
+	stats := restored.GetClusterSegments()[20]
+	require.EqualValues(t, 900, stats.GetNumRows())
+	require.EqualValues(t, 101, stats.GetClusterFieldId())
+	require.EqualValues(t, 37, stats.GetClusterGroupId())
 }
 
 func TestQueryViewAtCoordBuilder(t *testing.T) {

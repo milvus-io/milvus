@@ -174,6 +174,11 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 // A recovered legacy snapshot may not yet have sufficient inputs. Do not hand
 // a zero cursor to the QueryView builder while reconciliation is pending.
 func (m *dataViewManager) acquireReadyRefLocked(ctx context.Context, state *collectionState, entry *versionEntry) (DataViewRef, error) {
+	// Get/Latest can capture a pointer just before drop detaches the state.
+	// Avoid both a new lease and a frontier repair against its retired catalog.
+	if state.dropped {
+		return nil, nil
+	}
 	if m.frontierProjector != nil && entry != nil && !entry.isTombstone && !transformFrontiersReady(entry.view) {
 		err := m.restoreTransformFrontiers(ctx, state)
 		// An older retained entry may still lack legacy coverage even after
