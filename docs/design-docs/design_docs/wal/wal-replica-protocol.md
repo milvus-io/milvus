@@ -78,6 +78,8 @@ The checkpoint can advance while a task prepares. The loader retains the referen
 
 Coord uses registrations for liveness and placement eligibility. A live target writer with a missing or Preparing report retains its grant until its current Sync stream reports the outcome for the full revision. Coord records a confirmed writer location from a matching node, replica ID and RW term. A report covering the PChannel revision remains valid for that location across changes to other PChannels. At completion the SN reports the actual outcome. RO means the reader survived and this ID needs a higher term for another grant. Closed ends the ID and redeployment requires a fresh ID and, for a writer, a higher term. Coord acts on definitive results for the current revision first. Registration loss triggers failover. After restart Coord recovers from durable targets and full inventories. [Coord responses and failure cases](wal-replica-state-machine.md)
 
+The new writer can publish a segment before Coord receives its RW report. If DataCoord rejects the request because the channel owner is still unconfirmed, the segment task retries the publication.
+
 | Stage | A/7 (old writer) | B (RO targeting RW/8) |
 | --- | --- | --- |
 | PreparingWALHandoff(P, 8) | Sample the latest persisted confirmation from the local write-ahead buffer. Return persisted_time_tick on success. Writes and persistence remain open. | Wait for the existing scanner and local buffer to observe that TimeTick before requesting Catchup. |
