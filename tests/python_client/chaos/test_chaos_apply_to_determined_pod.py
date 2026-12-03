@@ -11,7 +11,7 @@ from chaos import chaos_commons as cc
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import wait_signal_to_apply_chaos
+from utils.util_common import parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import (
     get_etcd_followers,
     get_etcd_leader,
@@ -78,6 +78,7 @@ class TestChaosApply:
     ):
         # start the monitor threads to check the milvus ops
         log.info("*********************Chaos Test Start**********************")
+        chaos_duration_seconds = parse_duration_seconds(chaos_duration)
         if wait_signal:
             log.info("need wait signal to start chaos")
             wait_signal_to_apply_chaos(
@@ -137,9 +138,7 @@ class TestChaosApply:
         assert meta_name in chaos_list
         res = chaos_res.get(meta_name)
         log.info(f"chaos inject result: {res['kind']}, {res['metadata']['name']}")
-        chaos_duration = chaos_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "*1+") + "+0"
-        chaos_duration = eval(chaos_duration)
-        sleep(chaos_duration)
+        sleep(chaos_duration_seconds)
         # delete chaos
         chaos_res.delete(meta_name)
         delete_time = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f")

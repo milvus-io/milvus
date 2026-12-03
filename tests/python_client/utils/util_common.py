@@ -1,5 +1,6 @@
 import glob
 import json
+import math
 import os
 import re
 import time
@@ -99,8 +100,8 @@ def get_chaos_test_collections():
 
 def parse_duration_seconds(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value <= 0:
-            raise ValueError(f"Duration must be positive: {value}")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Duration must be a finite positive number: {value}")
         return float(value)
     text = str(value).strip()
     if not text:
@@ -110,8 +111,8 @@ def parse_duration_seconds(value):
     except ValueError:
         pass
     else:
-        if seconds <= 0:
-            raise ValueError(f"Duration must be positive: {value}")
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"Duration must be a finite positive number: {value}")
         return seconds
 
     pos = 0
@@ -121,17 +122,22 @@ def parse_duration_seconds(value):
             raise ValueError(f"Invalid duration format: {value!r}")
         total += float(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
         pos = match.end()
-    if pos != len(text) or total <= 0:
+    if pos != len(text) or not math.isfinite(total) or total <= 0:
         raise ValueError(f"Invalid duration format: {value!r}")
     return total
 
 
 def resolve_wait_signal_timeout(timeout=None, request_duration=None):
     explicit = timeout if timeout is not None else os.environ.get(CHAOS_WAIT_SIGNAL_TIMEOUT_ENV)
+    explicit_seconds = None
     if explicit is not None and str(explicit).strip() != "":
-        return parse_duration_seconds(explicit)
+        explicit_seconds = parse_duration_seconds(explicit)
+    duration_seconds = None
     if request_duration is not None and str(request_duration).strip() != "":
         duration_seconds = parse_duration_seconds(request_duration)
+    if explicit_seconds is not None:
+        return explicit_seconds
+    if duration_seconds is not None:
         # Single-request chaos workloads run 4 sleeps of (request_duration // 10)
         # after serial checker initialization before publishing init_chaos=ready.
         warmup_seconds = 4 * (int(duration_seconds) // 10)
@@ -141,6 +147,13 @@ def resolve_wait_signal_timeout(timeout=None, request_duration=None):
 
 def wait_signal_to_apply_chaos(timeout=None, signal_file=None, request_duration=None, poll_interval=10):
     timeout_seconds = resolve_wait_signal_timeout(timeout=timeout, request_duration=request_duration)
+    if (
+        not isinstance(poll_interval, (int, float))
+        or isinstance(poll_interval, bool)
+        or not math.isfinite(poll_interval)
+        or poll_interval <= 0
+    ):
+        raise ValueError(f"poll_interval must be a finite positive number: {poll_interval}")
     target_file = signal_file or os.environ.get(CHAOS_SIGNAL_FILE_ENV)
     deadline = time.monotonic() + timeout_seconds
     log.info(

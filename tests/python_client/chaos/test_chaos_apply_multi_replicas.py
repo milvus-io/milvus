@@ -10,16 +10,15 @@ import yaml
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import wait_signal_to_apply_chaos
+from utils.util_common import parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import get_milvus_deploy_tool, get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
 
 def parse_duration(duration_str):
     """Parse duration string like '24h', '10m', '30s' to seconds."""
-    s = duration_str.strip()
-    s = s.replace("h", "*3600+").replace("m", "*60+").replace("s", "*1+") + "+0"
-    return eval(s)
+    seconds = parse_duration_seconds(duration_str)
+    return int(seconds) if seconds.is_integer() else seconds
 
 
 # All available chaos actions, keyed by selectable name.
@@ -362,7 +361,7 @@ class TestChaosApplyMultiReplicas:
         """
         release_name = self.release_name
         duration_str = (
-            f"{chaos_duration_seconds // 60}m" if chaos_duration_seconds >= 60 else f"{chaos_duration_seconds}s"
+            f"{int(chaos_duration_seconds) // 60}m" if chaos_duration_seconds >= 60 else f"{chaos_duration_seconds}s"
         )
 
         record = {
@@ -460,6 +459,7 @@ class TestChaosApplyMultiReplicas:
     ):
         """One-shot chaos injection to specific RGs (for quick testing)."""
         log.info("*********************Multi-Replica Chaos Test Start**********************")
+        chaos_duration_seconds = parse_duration(chaos_duration)
         if wait_signal:
             wait_signal_to_apply_chaos(
                 timeout=wait_signal_timeout,
@@ -474,7 +474,6 @@ class TestChaosApplyMultiReplicas:
         components = [c.strip() for c in target_components.split(",") if c.strip()] if target_components else None
         template_path = chaos_template if chaos_template else None
 
-        chaos_duration_seconds = parse_duration(chaos_duration)
         chaos_pool = build_chaos_action_pool(chaos_type)
         record = self._apply_and_wait_chaos(
             chaos_type,
@@ -523,6 +522,9 @@ class TestChaosApplyMultiReplicas:
             wait_signal: whether to wait for signal before starting
         """
         log.info("*********************Periodic Chaos Test Start**********************")
+        total_seconds = parse_duration(request_duration)
+        interval_seconds = parse_duration(chaos_interval)
+        chaos_dur_seconds = parse_duration(chaos_duration)
         if wait_signal:
             wait_signal_to_apply_chaos(
                 timeout=wait_signal_timeout,
@@ -538,9 +540,6 @@ class TestChaosApplyMultiReplicas:
         components = [c.strip() for c in target_components.split(",") if c.strip()] if target_components else None
         template_path = chaos_template if chaos_template else None
 
-        total_seconds = parse_duration(request_duration)
-        interval_seconds = parse_duration(chaos_interval)
-        chaos_dur_seconds = parse_duration(chaos_duration)
         chaos_pool = build_chaos_action_pool(chaos_type)
 
         log.info("periodic chaos config:")

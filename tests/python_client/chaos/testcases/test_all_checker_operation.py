@@ -32,6 +32,7 @@ from common.common_type import CaseLabel
 from common.milvus_sys import MilvusSys
 from delayed_assert import assert_expectations
 from pymilvus import connections, db
+from utils.util_common import parse_duration_seconds
 from utils.util_k8s import get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
@@ -115,6 +116,7 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         event_records = EventRecords()
         c_name = None
         event_records.insert("init_health_checkers", "start")
@@ -124,12 +126,9 @@ class TestOperations(TestBase):
         try:
             log.info("*********************Load Start**********************")
             # wait request_duration
-            request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-            if request_duration[-1] == "+":
-                request_duration = request_duration[:-1]
-            request_duration = eval(request_duration)
+            step_seconds = int(request_duration_seconds) // 10
             for i in range(10):
-                sleep(request_duration // 10)
+                sleep(step_seconds)
                 # add an event so that the chaos can start to apply
                 if i == 3:
                     event_records.insert("init_chaos", "ready")
