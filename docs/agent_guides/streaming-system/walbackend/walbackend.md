@@ -4,7 +4,7 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 
 ## Supported Backends
 
-- **Kafka**: Production-grade distributed log. Uses confluent-kafka-go. Message properties stored as Kafka headers.
+- **Kafka**: Production-grade distributed log. Uses confluent-kafka-go. Message properties stored as Kafka headers. Kafka WAL writer fencing is available as an [experimental opt-in](../../../design-docs/design_docs/wal/kafka-transactional-fencing.md).
 - **Pulsar**: Alternative distributed messaging. Uses apache/pulsar-client-go. Async producer with exponential backoff initialization.
 - **Woodpecker**: Milvus-native log storage (zilliztech/woodpecker). Supports writer fencing via `ErrFenced`.
 - **RocksMQ (RMQ)**: In-process RocksDB-backed queue for standalone deployment. No network overhead but single-node only.

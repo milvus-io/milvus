@@ -1818,6 +1818,7 @@ type KafkaConfig struct {
 	KafkaTLSKey             ParamItem  `refreshable:"false"`
 	KafkaTLSCACert          ParamItem  `refreshable:"false"`
 	KafkaTLSKeyPassword     ParamItem  `refreshable:"false"`
+	EnableTransactionalWAL  ParamItem  `refreshable:"false"`
 	ProducerMessageMaxBytes ParamItem  `refreshable:"false"`
 	ConsumerExtraConfig     ParamGroup `refreshable:"false"`
 	ProducerExtraConfig     ParamGroup `refreshable:"false"`
@@ -1917,6 +1918,16 @@ func (k *KafkaConfig) Init(base *BaseTable) {
 		Sensitivity: Sensitive,
 	}
 	k.KafkaTLSKeyPassword.Init(base.mgr)
+
+	k.EnableTransactionalWAL = ParamItem{
+		Key:          "kafka.enableTransactionalWAL",
+		DefaultValue: "false",
+		Version:      "3.0.0",
+		Doc:          "Enable experimental transactional Kafka WAL writers. Stop existing Kafka WAL writers before changing this setting and restart all nodes with the same value. Requires Kafka transaction support and permissions.",
+		Export:       true,
+		Immutable:    true,
+	}
+	k.EnableTransactionalWAL.Init(base.mgr)
 
 	k.ProducerMessageMaxBytes = ParamItem{
 		Key:          KafkaProducerConfigPrefix + "message.max.bytes",

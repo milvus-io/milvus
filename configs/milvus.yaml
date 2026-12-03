@@ -385,6 +385,7 @@ pulsar:
 #     tlsKey:  # path to client's private key (PEM) used for authentication
 #     tlsCaCert:  # file or directory path to CA certificate(s) for verifying the broker's key
 #     tlsKeyPassword:  # private key passphrase for use with ssl.key.location and set_ssl_cert(), if any
+#   enableTransactionalWAL: false # Enable experimental transactional Kafka WAL writers. Stop existing Kafka WAL writers before changing this setting and restart all nodes with the same value. Requires Kafka transaction support and permissions.
 #   producer:
 #     message:
 #       max:
