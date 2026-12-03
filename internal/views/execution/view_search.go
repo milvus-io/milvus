@@ -42,13 +42,15 @@ type SegmentSearchMember struct {
 	Context context.Context
 	Input   *PreparedViewSearch
 	Part    *ViewSearchPart
+	// This member needs candidate selection across its pinned segments before export.
+	DeferExport bool
 }
 
 // ScanMergedViewSegment uses a private native request. Other segments of any
 // member may be scanning with a different set of vectors at the same time.
 // A shared scan/split failure affects every member. After a successful split,
 // errors are indexed by member and allocated only if an export fails.
-func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember, deferExport bool) ([]error, error) {
+func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember) ([]error, error) {
 	first := members[0].Input.search
 	merged := NewSearch(ctx, first.collection, first.req, first.serverID)
 	for _, m := range members[1:] {
@@ -82,14 +84,12 @@ func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, member
 		*m.Part = ViewSearchPart{PreparedViewSearch: m.Input, result: slices[i], segment: segment, sharedColdRead: sharedColdRead}
 	}
 	var memberErrors []error
-	if !deferExport && !members[0].Input.request.FilterOnly() {
-		for i, m := range members {
-			if err := m.Part.prepareAndExport(m.Context); err != nil {
-				if memberErrors == nil {
-					memberErrors = make([]error, len(members))
-				}
-				memberErrors[i] = err
+	for i, m := range members {
+		if err := m.Part.finishScan(m.Context, m.DeferExport); err != nil {
+			if memberErrors == nil {
+				memberErrors = make([]error, len(members))
 			}
+			memberErrors[i] = err
 		}
 	}
 	return memberErrors, nil
@@ -151,13 +151,13 @@ func (p *ViewSearchPart) Scan(ctx context.Context, prepared *PreparedViewSearch,
 		return err
 	}
 	p.result = results[0]
-	if p.request.FilterOnly() || deferExport {
-		return nil
-	}
-	return p.prepareAndExport(ctx)
+	return p.finishScan(ctx, deferExport)
 }
 
-func (p *ViewSearchPart) prepareAndExport(ctx context.Context) error {
+func (p *ViewSearchPart) finishScan(ctx context.Context, deferExport bool) error {
+	if deferExport || p.request.FilterOnly() {
+		return nil
+	}
 	var err error
 	p.count, err = prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.PrepareAll)
 	if err != nil {

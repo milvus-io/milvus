@@ -4,6 +4,7 @@ package viewquery
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -249,6 +251,62 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		baseline[i], err = search(t.Context(), float32(i+1), false)
 		require.NoError(t, err)
 	}
+	t.Run("encode in reduce when no field reads remain", func(t *testing.T) {
+		req := schedulertest.FloatANN(t, 1)
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+		plan.OutputFieldIds = nil
+		req.OutputFieldsId = nil
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		tasks := []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}}
+		encodes := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("705", "search_encode", "dispatched")
+		before := executiontest.HistogramSampleCount(t, encodes)
+		for _, zeroCopy := range []bool{false, true} {
+			t.Run(strconv.FormatBool(zeroCopy), func(t *testing.T) {
+				cfg := &paramtable.Get().QueryNodeCfg.EnableResultZeroCopy
+				previous := cfg.SwapTempValue(strconv.FormatBool(zeroCopy))
+				defer cfg.SwapTempValue(previous)
+				out, err := s.Search(t.Context(), tasks)
+				require.NoError(t, err)
+				require.Equal(t, zeroCopy, out.GetResultData() != nil)
+				data, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{out})
+				require.NoError(t, err)
+				require.Equal(t, []int64{1}, data[0].GetIds().GetIntId().GetData())
+				require.Equal(t, baseline[0].GetChannelsMvcc(), out.GetChannelsMvcc())
+				require.Equal(t, before, executiontest.HistogramSampleCount(t, encodes))
+			})
+		}
+		// The original request reads a field and must still encode after the fetch.
+		_, err = search(t.Context(), 1, false)
+		require.NoError(t, err)
+		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, encodes))
+
+		t.Run("canceled between reduce and encode", func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cause := viewerror.NewViewInvalidated("canceled after reduce")
+			defer cancel(nil)
+			defer mockey.Mock((*execution.ViewSearchHits).FetchCount).To(func(*execution.ViewSearchHits) int {
+				cancel(cause)
+				return 0
+			}).Build().UnPatch()
+			encode := mockey.Mock((*execution.ViewSearchHits).Results).Return(nil, cause).Build()
+			defer encode.UnPatch()
+			local := sqscheduler.NewSQScheduler(706, metrics.QueryNodeSQScheduler)
+			out, err := NewSegmentTaskExecutor(local).Search(ctx, tasks)
+			local.Close() // Wait for physical completion before checking the encoder.
+			require.Same(t, cause, err)
+			require.Nil(t, out)
+			require.Zero(t, encode.Times())
+		})
+
+		cause := viewerror.NewViewInvalidated("encode interrupted")
+		defer mockey.Mock((*execution.ViewSearchHits).Results).Return(nil, cause).Build().UnPatch()
+		out, err := s.Search(t.Context(), tasks)
+		require.Same(t, cause, err)
+		require.Nil(t, out)
+		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, encodes))
+	})
 	t.Run("locally pruned FilterOnly", func(t *testing.T) { testPKPrunedFilterOnly(t, collection, handles, scheduler) })
 	t.Run("filter only returns per segment counts", func(t *testing.T) {
 		req := schedulertest.FloatANN(t, 1)
@@ -331,7 +389,32 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.Equal(t, []int64{2}, data.GetIds().GetIntId().GetData())
 		require.Equal(t, []int64{2}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	})
-	refinedSearch := func(t *testing.T) (*internalpb.SearchResults, error) {
+	t.Run("L1 limit uses reduced rows without a fetch stage", func(t *testing.T) {
+		req := schedulertest.FloatANN(t, 1)
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+		req.Topk = 2
+		plan.GetVectorAnns().QueryInfo.Topk = 2
+		plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{{
+			Name: "keep_first", Stage: schemapb.FunctionChainStage_FunctionChainStageL1Rerank,
+			Ops: []*schemapb.FunctionChainOp{{Op: "limit", Params: map[string]*schemapb.FunctionParamValue{
+				"limit": {Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 1}},
+			}}},
+		}}
+		req.SerializedExprPlan, err = proto.Marshal(&plan)
+		require.NoError(t, err)
+		inputStages := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "rerank_inputs")
+		before := executiontest.HistogramSampleCount(t, inputStages)
+		result, err := s.Search(t.Context(), []qnview.QNSearchSegmentTask{
+			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
+		})
+		require.NoError(t, err)
+		data := &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(result.SlicedBlob, data))
+		require.Equal(t, []int64{1}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, before, executiontest.HistogramSampleCount(t, inputStages))
+	})
+	refinedSearch := func(t *testing.T, selected []qnview.SealedSegmentHandle) (*internalpb.SearchResults, error) {
 		t.Helper()
 		req := schedulertest.FloatANN(t, 2)
 		var plan planpb.PlanNode
@@ -340,9 +423,11 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		info.SearchTopkRatio, info.RefineTopkRatio = 3, 2
 		req.SerializedExprPlan, err = proto.Marshal(&plan)
 		require.NoError(t, err)
-		return s.Search(t.Context(), []qnview.QNSearchSegmentTask{
-			{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc},
-		})
+		var tasks []qnview.QNSearchSegmentTask
+		for _, h := range selected {
+			tasks = append(tasks, qnview.QNSearchSegmentTask{Handle: h, Request: req, MVCC: mvcc})
+		}
+		return s.Search(t.Context(), tasks)
 	}
 	t.Run("refine stage errors preserve View identity", func(t *testing.T) {
 		for _, fail := range []segcore.SearchPreparePhase{segcore.SelectRefineCandidates, segcore.FinishRefineSegment} {
@@ -360,7 +445,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 				}
 				return 0, nil
 			}).Build()
-			result, err := refinedSearch(t)
+			result, err := refinedSearch(t, handles)
 			patch.UnPatch()
 			require.Nil(t, result)
 			require.Same(t, failure, err)
@@ -371,11 +456,26 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			}
 		}
 	})
+	t.Run("single segment refines in the scan slot", func(t *testing.T) {
+		dispatched := metrics.QueryNodeSQScheduler.TaskQueueWait
+		selection := dispatched.WithLabelValues("705", "refine_selection", "dispatched")
+		refine := dispatched.WithLabelValues("705", "local_refine", "dispatched")
+		beforeSelection := executiontest.HistogramSampleCount(t, selection)
+		beforeRefine := executiontest.HistogramSampleCount(t, refine)
+		result, err := refinedSearch(t, handles[1:])
+		require.NoError(t, err)
+		data, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{result})
+		require.NoError(t, err)
+		require.Equal(t, []int64{2}, data[0].GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0}, data[0].GetScores())
+		require.Equal(t, beforeSelection, executiontest.HistogramSampleCount(t, selection))
+		require.Equal(t, beforeRefine, executiontest.HistogramSampleCount(t, refine))
+	})
 	t.Run("split native refine across two segments", func(t *testing.T) {
 		execution := metrics.QueryNodeSQScheduler.TaskExecution.WithLabelValues("705", "local_refine").(prometheus.Histogram)
 		var before, after dto.Metric
 		require.NoError(t, execution.Write(&before))
-		result, err := refinedSearch(t)
+		result, err := refinedSearch(t, handles)
 		require.NoError(t, err)
 		require.NoError(t, execution.Write(&after))
 		require.Equal(t, before.GetHistogram().GetSampleCount()+2, after.GetHistogram().GetSampleCount())
@@ -472,11 +572,12 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.Zero(t, borrows.Load())
 	})
 	t.Run("pruned requests share individual segments and refine independent NQ ranges", func(t *testing.T) {
-		sets := [][]int{{0, 1}, {0, 2}, {1, 2}}
-		var selections [3][]qnview.QNSearchSegmentTask
-		var expected [3]*schemapb.SearchResultData
+		// A single-segment member leads on segment 1 and follows a wide member on segment 3.
+		sets := [][]int{{0}, {0, 1}, {0, 2}, {1, 2}, {2}}
+		selections := make([][]qnview.QNSearchSegmentTask, len(sets))
+		expected := make([]*schemapb.SearchResultData, len(sets))
 		for i, ids := range sets {
-			req := schedulertest.FloatANN(t, float32(i+1))
+			req := schedulertest.FloatANN(t, float32(i))
 			var plan planpb.PlanNode
 			require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
 			info := plan.GetVectorAnns().GetQueryInfo()
@@ -484,7 +585,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			var err error
 			req.SerializedExprPlan, err = proto.Marshal(&plan)
 			require.NoError(t, err)
-			if i == 1 {
+			if i == 2 {
 				var ph commonpb.PlaceholderGroup
 				require.NoError(t, proto.Unmarshal(req.PlaceholderGroup, &ph))
 				ph.Placeholders[0].Values = append(ph.Placeholders[0].Values, typeutil.Float32ArrayToBytes([]float32{3, 3}))
@@ -518,11 +619,13 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			value *internalpb.SearchResults
 			err   error
 		}
-		var replies [3]chan reply
+		replies := make([]chan reply, len(sets))
+		depth := 0
 		for i := range selections {
 			replies[i] = make(chan reply, 1)
 			go func() { v, err := s.Search(t.Context(), selections[i]); replies[i] <- reply{v, err} }()
-			awaitDepth(t, (i+1)*2)
+			depth += len(selections[i])
+			awaitDepth(t, depth)
 		}
 		resume()
 		require.NoError(t, receive(t, block))
@@ -533,7 +636,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, proto.Equal(expected[i], out[0]), "group %d: %v vs %v", i, expected[i], out[0])
 		}
-		require.Equal(t, []physical{{1, 3}, {2, 2}, {3, 3}}, scans)
+		require.Equal(t, []physical{{1, 4}, {2, 2}, {3, 4}}, scans)
 		require.Zero(t, borrows.Load())
 	})
 	t.Run("cancel a queued member before batching", func(t *testing.T) {
@@ -661,6 +764,35 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	rows, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}, {Handle: handles[1], Request: req, MVCC: mvcc}})
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, rows.GetIds().GetIntId().GetData())
+
+	t.Run("single segment query returns the reduce result directly", func(t *testing.T) {
+		resultTasks := metrics.QueryNodeSQScheduler.TaskQueueWait.WithLabelValues("705", "query_result", "dispatched")
+		before := executiontest.HistogramSampleCount(t, resultTasks)
+		rows, err := s.Query(t.Context(), []qnview.QNQuerySegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1}, rows.GetIds().GetIntId().GetData())
+		require.Equal(t, before, executiontest.HistogramSampleCount(t, resultTasks))
+	})
+	t.Run("query propagates the first error during completion", func(t *testing.T) {
+		failure := viewerror.NewViewInvalidated("read invalidated during query completion")
+		finish := mockey.Mock((*execution.ViewQuery).Finish).Return(nil, failure).Build()
+		defer finish.UnPatch()
+		var tasks []qnview.QNQuerySegmentTask
+		for _, h := range handles {
+			tasks = append(tasks, qnview.QNQuerySegmentTask{Handle: h, Request: req, MVCC: mvcc})
+			rows, err := s.Query(t.Context(), tasks)
+			require.Same(t, failure, err)
+			require.Nil(t, rows)
+		}
+		require.Equal(t, 2, finish.Times())
+
+		reduceFailure := viewerror.NewViewInvalidated("read invalidated during query reduce")
+		defer mockey.Mock((*execution.ViewQuery).Reduce).Return(reduceFailure).Build().UnPatch()
+		rows, err := s.Query(t.Context(), tasks)
+		require.Same(t, reduceFailure, err)
+		require.Nil(t, rows)
+		require.Equal(t, 2, finish.Times())
+	})
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {

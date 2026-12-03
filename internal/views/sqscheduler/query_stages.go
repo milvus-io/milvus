@@ -63,14 +63,16 @@ func (q QueryRows) NeedsFetch() bool {
 func (q QueryRows) submitFields(h *SQHandle) (*Future[[]*schemapb.FieldData], error) {
 	fields := q.query.Output.Fields
 	count := fields.Count()
-	visit := finishAfterVisits(count, fields.Fetch, func(ctx context.Context) (err error) {
-		q.result, err = q.query.Finish(ctx)
-		return err
-	})
+	visit := finishAfterVisits(count, fields.Fetch, q.finish)
 	return queryPhase(h, q.QueryCandidates, "fetch_fields", count, visit, func() []*schemapb.FieldData { return q.result.GetFieldsData() })
 }
 
-// Result is available once a field-fetch stage has assembled the selected rows.
+func (q QueryRows) finish(ctx context.Context) (err error) {
+	q.result, err = q.query.Finish(ctx)
+	return err
+}
+
+// Result is available after reduction and any required field reads.
 func (q QueryRows) Result() *internalpb.RetrieveResults { return q.result }
 
 func queryPhase[T any](h *SQHandle, q *QueryCandidates, op string, count int, visit func(context.Context, int) error, result func() T) (*Future[T], error) {
@@ -81,12 +83,14 @@ func queryPhase[T any](h *SQHandle, q *QueryCandidates, op string, count int, vi
 }
 
 func (h *SQHandle) SubmitQueryReduce(in SQInput[*QueryCandidates]) (*Future[QueryRows], error) {
-	q := in.Payload
-	return queryPhase(h, q, "query_reduce", 1, func(ctx context.Context, _ int) error { return q.query.Reduce(ctx) }, func() QueryRows { return QueryRows{q} })
-}
-
-func (h *SQHandle) SubmitQueryResult(in SQInput[QueryRows]) (*Future[*internalpb.RetrieveResults], error) {
-	q := in.Payload.QueryCandidates
-	var res *internalpb.RetrieveResults
-	return queryPhase(h, q, "query_result", 1, func(ctx context.Context, _ int) (err error) { res, err = q.query.Finish(ctx); return err }, func() *internalpb.RetrieveResults { return res })
+	rows := QueryRows{in.Payload}
+	return queryPhase(h, in.Payload, "query_reduce", 1, func(ctx context.Context, _ int) error {
+		if err := rows.query.Reduce(ctx); err != nil {
+			return err
+		}
+		if rows.NeedsFetch() {
+			return nil
+		}
+		return rows.finish(ctx)
+	}, func() QueryRows { return rows })
 }

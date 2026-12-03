@@ -59,7 +59,7 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	memberErrs, err := ScanMergedViewSegment(canceled, ts.Segments[0], members, false)
+	memberErrs, err := ScanMergedViewSegment(canceled, ts.Segments[0], members)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, memberErrs)
 	for _, m := range members {
@@ -68,7 +68,7 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 
 	// Simulate a member that canceled while the shared native scan was running.
 	members[0].Context = canceled
-	memberErrs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members, false)
+	memberErrs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members)
 	require.NoError(t, err)
 	require.Len(t, memberErrs, 2)
 	require.ErrorIs(t, memberErrs[0], context.Canceled)
@@ -116,7 +116,7 @@ func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
 	require.Equal(t, raw.ScanFeatureBits(), first.FeatureBits())
 
 	shared := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{}, empty)
-	errs, err := ScanMergedViewSegment(ctx, shared, members, false)
+	errs, err := ScanMergedViewSegment(ctx, shared, members)
 	require.NoError(t, err)
 	require.Empty(t, errs)
 	for _, m := range members {
@@ -133,9 +133,10 @@ func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
 	// A feature actually used by a shared scan reaches both slices.
 	for i := range members {
 		members[i].Part = &ViewSearchPart{}
+		members[i].DeferExport = true
 		defer members[i].Part.Release()
 	}
-	errs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members, true)
+	errs, err = ScanMergedViewSegment(ctx, ts.Segments[0], members)
 	require.NoError(t, err)
 	require.Empty(t, errs)
 	for _, m := range members {
@@ -302,7 +303,7 @@ func TestViewSearchMergedFilterAndGroupBy(t *testing.T) {
 				defer part.Release()
 				members = append(members, SegmentSearchMember{Context: ctx, Input: in, Part: part})
 			}
-			es, err := ScanMergedViewSegment(ctx, ts.Segments[0], members, false)
+			es, err := ScanMergedViewSegment(ctx, ts.Segments[0], members)
 			require.NoError(t, err)
 			require.Empty(t, es)
 			for _, m := range members {

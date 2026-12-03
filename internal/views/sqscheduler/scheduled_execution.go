@@ -14,7 +14,7 @@ type scheduledSearch struct {
 	nqMembership
 	reads       *PinnedSegments
 	candidate   SearchCandidates
-	localRefine bool
+	deferRefine bool
 	req         *querypb.SearchRequest
 	compat      *nqSignature
 }
@@ -37,7 +37,7 @@ func (s *scheduledSearch) prepare() {
 			return
 		}
 		info := plan.GetVectorAnns().GetQueryInfo()
-		s.localRefine = info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
+		s.deferRefine = len(s.reads.Segments) > 1 && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
 		if len(plan.GetQuerynodeFunctionChains()) > 0 {
 			return
 		}
