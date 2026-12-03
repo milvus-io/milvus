@@ -6310,7 +6310,7 @@ func TestProxyStructTextMatchParamAdmission(t *testing.T) {
 	require.ErrorContains(t, validateAddStructSubFieldProperties(parent), "is reserved")
 
 	// AddCollectionField and AlterCollectionSchema (AddField) reject ArrayTextMatchKey.
-	addSchema, err := proto.Marshal(&schemapb.FieldSchema{
+	addedField := &schemapb.FieldSchema{
 		Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true,
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: common.MaxCapacityKey, Value: "4"},
@@ -6318,23 +6318,22 @@ func TestProxyStructTextMatchParamAdmission(t *testing.T) {
 			{Key: common.EnableAnalyzerKey, Value: "true"},
 			{Key: common.ArrayTextMatchKey, Value: "true"},
 		},
-	})
+	}
+	addSchema, err := proto.Marshal(addedField)
 	require.NoError(t, err)
 	oldSchema := constructCollectionSchemaWithStructArrayField("TestAddRejectsMarker"+funcutil.GenRandomStr(), testStructArrayField, false)
 	oldSchema.Fields = append(oldSchema.Fields, &schemapb.FieldSchema{
 		FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
 	})
 	ctx := context.Background()
-	mockCache := NewMockCache(t)
-	mockCache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(newSchemaInfo(oldSchema), nil).Maybe()
 	addTask := &AddCollectionFieldTask{
 		Condition: NewTaskCondition(ctx),
 		AddCollectionFieldRequest: &milvuspb.AddCollectionFieldRequest{
 			CollectionName: oldSchema.GetName(), Schema: addSchema,
 		},
-		ctx: ctx,
+		ctx:       ctx,
+		oldSchema: oldSchema,
 	}
-	addTask.MetaCache = mockCache
 	require.NoError(t, addTask.OnEnqueue())
 	err = addTask.PreExecute(ctx)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -6344,15 +6343,19 @@ func TestProxyStructTextMatchParamAdmission(t *testing.T) {
 		Condition: NewTaskCondition(ctx),
 		AlterCollectionSchemaRequest: &milvuspb.AlterCollectionSchemaRequest{
 			CollectionName: oldSchema.GetName(),
-			Op: &milvuspb.AlterCollectionSchemaRequest_AddRequest{
-				AddRequest: &milvuspb.AddCollectionFieldRequest{
-					CollectionName: oldSchema.GetName(), Schema: addSchema,
+			Action: &milvuspb.AlterCollectionSchemaRequest_Action{
+				Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{
+					AddRequest: &milvuspb.AlterCollectionSchemaRequest_AddRequest{
+						FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{
+							FieldSchema: proto.Clone(addedField).(*schemapb.FieldSchema),
+						}},
+					},
 				},
 			},
 		},
-		ctx: ctx,
+		ctx:       ctx,
+		oldSchema: oldSchema,
 	}
-	alterAddTask.MetaCache = mockCache
 	require.NoError(t, alterAddTask.OnEnqueue())
 	err = alterAddTask.PreExecute(ctx)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
