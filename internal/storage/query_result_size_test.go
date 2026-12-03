@@ -19,9 +19,11 @@ package storage
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestLogicalQueryResultBytes(t *testing.T) {
@@ -87,4 +89,60 @@ func TestLogicalSearchResultBytes(t *testing.T) {
 	bytes, err = LogicalSearchResultBytes(nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, bytes)
+}
+
+func TestLogicalSearchResultBytesAggregationIntegerWidths(t *testing.T) {
+	const fieldID = 101
+	for _, tc := range []struct {
+		kind  schemapb.DataType
+		value any
+		width uint64
+	}{
+		{schemapb.DataType_Int8, int32(7), 1},
+		{schemapb.DataType_Int16, int32(7), 2},
+		{schemapb.DataType_Int32, int32(7), 4},
+		{schemapb.DataType_Int64, int64(7), 8},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: fieldID, DataType: tc.kind}}}
+			measure := func(result *schemapb.SearchResultData) uint64 {
+				t.Helper()
+				size, err := LogicalSearchResultBytes(result, schema)
+				require.NoError(t, err)
+				return size
+			}
+
+			builder, err := typeutil.NewFieldDataBuilder(tc.kind, false, 1)
+			require.NoError(t, err)
+			projected := builder.Add(tc.value).Build()
+			projected.FieldId = fieldID
+			projection := &schemapb.SearchResultData{FieldsData: []*schemapb.FieldData{projected}}
+			assert.Equal(t, tc.width, measure(projection), "projection")
+
+			key := &schemapb.BucketKeyEntry{FieldId: fieldID}
+			field := &schemapb.AggHitField{FieldId: fieldID}
+			bucket := &schemapb.AggBucket{
+				Count: 1,
+				Key:   []*schemapb.BucketKeyEntry{key},
+				Metrics: map[string]*schemapb.MetricValue{
+					"count": {Value: &schemapb.MetricValue_IntVal{IntVal: 1}},
+				},
+				Hits: []*schemapb.AggHit{{
+					Pk:     &schemapb.AggHit_IntPk{IntPk: 99},
+					Fields: []*schemapb.AggHitField{field},
+				}},
+			}
+			result := &schemapb.SearchResultData{
+				AggBuckets: []*schemapb.AggBucket{{Count: 1, SubGroups: []*schemapb.AggBucket{bucket}}},
+			}
+			withoutValues := measure(result)
+			assert.EqualValues(t, 8+8+8+8+4, withoutValues, "two bucket counts, metric, hit ID and score")
+			key.Value = &schemapb.BucketKeyEntry_IntVal{IntVal: 7}
+			withKey := measure(result)
+			assert.Equal(t, tc.width, withKey-withoutValues, "bucket key")
+
+			field.Value = &schemapb.AggHitField_IntVal{IntVal: 7}
+			assert.Equal(t, tc.width, measure(result)-withKey, "top_hits field")
+		})
+	}
 }
