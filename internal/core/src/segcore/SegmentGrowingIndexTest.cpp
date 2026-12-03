@@ -11,6 +11,8 @@
 
 #include <folly/FBVector.h>
 #include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1514,6 +1516,41 @@ TEST_P(GrowingIndexTest, GetVector) {
 
 // Exercise the same factory and reader path used by Expr, including an old
 // query inside the sorted prefix and a latest query spanning the raw tail.
+namespace {
+FieldId
+AddOptInString(Schema& schema, const char* name, bool nullable) {
+    int64_t next_id = START_USER_FIELDID;
+    for (auto id : schema.get_field_ids())
+        next_id = std::max(next_id, id.get() + 1);
+    const FieldId field_id(next_id);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(next_id);
+    field.set_name(name);
+    field.set_data_type(proto::schema::VarChar);
+    field.set_nullable(nullable);
+    auto* length = field.add_type_params();
+    length->set_key(MAX_LENGTH);
+    length->set_value("65535");
+    auto* option = field.add_type_params();
+    option->set_key(ENABLE_GROWING_INDEX);
+    option->set_value("true");
+    schema.AddField(FieldMeta::ParseFrom(field));
+    return field_id;
+}
+
+bool
+AwaitGrowingString(SegmentGrowingImpl& segment, FieldId field) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        if (segment.PinGrowingIndex(nullptr, field))
+            return true;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+}  // namespace
+
 TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
     auto& config = SegcoreConfig::default_config();
     ScopedSegcoreConfigRestore restore(config);
@@ -1526,7 +1563,7 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
     });
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
-    auto name = schema->AddDebugField("name", DataType::VARCHAR, true);
+    auto name = AddOptInString(*schema, "name", true);
     schema->set_primary_field_id(pk);
     std::vector<proto::plan::Expr> cases;
     for (auto op : {proto::plan::Equal,
@@ -1614,6 +1651,8 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
                             data.timestamps_.data(),
                             data.SharedRaw());
             ASSERT_FALSE(growing->PinGrowingIndex(nullptr, pk));
+            if (mode != 0 && n >= 100000)
+                ASSERT_TRUE(AwaitGrowingString(*growing, name));
             EXPECT_EQ(bool(growing->PinGrowingIndex(nullptr, name)),
                       mode != 0 && n >= 100000);
             size_t result_id = 0;
@@ -1658,10 +1697,11 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
             }
             if (mode != 0) {
                 auto expanded = std::make_shared<Schema>(*schema);
-                auto added =
-                    expanded->AddDebugField("added", DataType::VARCHAR, true);
+                auto added = AddOptInString(*expanded, "added", true);
                 expanded->set_schema_version(schema->get_schema_version() + 1);
                 growing->Reopen(expanded);
+                if (n >= 100000)
+                    ASSERT_TRUE(AwaitGrowingString(*growing, added));
                 auto pin = growing->PinGrowingIndex(nullptr, added, n);
                 ASSERT_EQ(bool(pin), n >= 100000);
                 if (pin)
@@ -1681,7 +1721,7 @@ TEST(GrowingScalarIntegration, SortedStringLeavesMmapAndPrimaryKeyOnRawPath) {
     config.set_growing_string_index(true);
     Schema schema;
     auto pk = schema.AddDebugField("pk", DataType::VARCHAR);
-    auto name = schema.AddDebugField("name", DataType::VARCHAR);
+    auto name = AddOptInString(schema, "name", false);
     schema.set_primary_field_id(pk);
     GrowingIndexSet indexes;
     ConcurrentVector<std::string> heap(16);

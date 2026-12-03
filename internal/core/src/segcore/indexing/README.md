@@ -161,12 +161,16 @@ other families retain their existing reader factory and consumer-side clipping.
 No prefix/tail decision is made by Expr.
 
 `queryNode.segcore.growingStringIndex.enabled` selects the sorted string owner for
-heap-backed, non-PK VARCHAR fields without text match, including schema-reopen
+heap-backed, non-PK VARCHAR fields with `enable_growing_index=true` and without
+text match, including schema-reopen
 backfill. Below 100,000 accepted rows the owner has no publication and Expr uses
-raw evaluation. The first build publishes a sorted-single generation; subsequent
-builds sort the complete prefix after `rebuildRows` newly appended rows (default
-50,000). The reader combines that prefix with a borrowed raw-tail scan. Flush may
-complete a built prefix, but never bypasses the first-build gate.
+raw evaluation. The shared LOW pool builds immutable sorted-single generations in the background,
+with one pending task per owner. Rebuilds sort the complete accepted prefix after
+`rebuildRows` newly appended rows (default 50,000), without rounding the boundary.
+`CommitIfNeeded` collects ready results; the reader combines each prefix with a
+borrowed raw tail. `Flush` requests a final prefix without waiting for sorting or
+bypassing the first-build gate. Cold owners retain raw fallback while pending;
+optional build allocation failure preserves service, while other errors propagate.
 
 Mmap columns retain raw evaluation: descriptor unregistration can retire their
 blocks before the last reader pin. Other field types and specialized owners keep

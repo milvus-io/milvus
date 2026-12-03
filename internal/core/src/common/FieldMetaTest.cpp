@@ -28,6 +28,43 @@
 
 namespace milvus {
 
+TEST(FieldMetaTest, GrowingIndexOptInRoundTrip) {
+    proto::schema::FieldSchema proto;
+    proto.set_fieldid(100);
+    proto.set_name("name");
+    proto.set_data_type(proto::schema::VarChar);
+    auto* max_length = proto.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("1024");
+    auto field = FieldMeta::ParseFrom(proto);
+    EXPECT_FALSE(field.enable_growing_index());
+    const auto absent_wire = field.ToProto();
+    for (const auto& kv : absent_wire.type_params())
+        EXPECT_NE(kv.key(), ENABLE_GROWING_INDEX);
+    auto* option = proto.add_type_params();
+    option->set_key(ENABLE_GROWING_INDEX);
+    option->set_value("true");
+    field = FieldMeta::ParseFrom(proto);
+    EXPECT_TRUE(field.enable_growing_index());
+    auto wire = field.ToProto();
+    EXPECT_TRUE(FieldMeta::ParseFrom(wire).enable_growing_index());
+    size_t count = 0;
+    for (const auto& kv : wire.type_params())
+        count += kv.key() == ENABLE_GROWING_INDEX;
+    EXPECT_EQ(count, 1);
+    option->set_value("false");
+    proto.set_data_type(proto::schema::Int64);
+    EXPECT_FALSE(FieldMeta::ParseFrom(proto).enable_growing_index());
+    EXPECT_EQ(FieldMeta::ParseFrom(proto).ToProto().type_params_size(), 1);
+    option->set_value("bad");
+    EXPECT_THROW(FieldMeta::ParseFrom(proto), SegcoreError);
+    option->set_value("true");
+    EXPECT_THROW(FieldMeta::ParseFrom(proto), SegcoreError);
+    proto.set_data_type(proto::schema::VarChar);
+    proto.set_is_primary_key(true);
+    EXPECT_THROW(FieldMeta::ParseFrom(proto), SegcoreError);
+}
+
 TEST(FieldMetaTest, CopiesShareDescriptionAndKeepIndependentExternalMappings) {
     proto::schema::FieldSchema schema_proto;
     schema_proto.set_fieldid(200);

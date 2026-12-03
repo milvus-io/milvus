@@ -482,3 +482,44 @@ func assertFieldProperties(t *testing.T, ctx context.Context, core *Core, dbName
 		}
 	}
 }
+
+func TestDDLCallbacksGrowingIndexOptIn(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	dbName := "growing" + funcutil.RandomString(10)
+	collectionName := "optin"
+	resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	schema := &schemapb.CollectionSchema{Name: collectionName, Fields: []*schemapb.FieldSchema{
+		{Name: "name", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxLengthKey, Value: "128"}, {Key: common.EnableGrowingIndexKey, Value: "true"}}},
+		{Name: "count", DataType: schemapb.DataType_Int64},
+	}}
+	wire, err := proto.Marshal(schema)
+	require.NoError(t, err)
+	resp, err = core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{DbName: dbName, CollectionName: collectionName, Schema: wire})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	assertFieldProperties(t, ctx, core, dbName, collectionName, "name", common.EnableGrowingIndexKey, "true")
+	for _, value := range []string{"false", "TRUE"} {
+		resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+			DbName: dbName, CollectionName: collectionName, FieldName: "name",
+			Properties: []*commonpb.KeyValuePair{{Key: common.EnableGrowingIndexKey, Value: value}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		expected := "true"
+		if value == "false" {
+			expected = value
+		}
+		assertFieldProperties(t, ctx, core, dbName, collectionName, "name", common.EnableGrowingIndexKey, expected)
+	}
+	resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+		DbName: dbName, CollectionName: collectionName, FieldName: "count",
+		Properties: []*commonpb.KeyValuePair{{Key: common.EnableGrowingIndexKey, Value: "true"}},
+	})
+	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+		DbName: dbName, CollectionName: collectionName, FieldName: "name", DeleteKeys: []string{common.EnableGrowingIndexKey},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	assertFieldPropertiesNotFound(t, ctx, core, dbName, collectionName, "name", common.EnableGrowingIndexKey)
+}

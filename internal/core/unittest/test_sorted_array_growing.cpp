@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <folly/executors/ManualExecutor.h>
 #include <atomic>
 #include <condition_variable>
 #include <future>
@@ -160,6 +161,20 @@ AppendStrings(IGrowingIndex& owner,
         begin, {end - begin, views.data(), valid});
 }
 
+std::unique_ptr<IGrowingIndex>
+CreateStringIndex(std::shared_ptr<const GrowingStringSource> source,
+                  folly::ManualExecutor& executor,
+                  SortedArrayOptions options = {}) {
+    options.build_executor = &executor;
+    return CreateSortedArrayGrowingIndex(std::move(source), options);
+}
+
+void
+FinishStringBuild(IGrowingIndex& owner, folly::ManualExecutor& executor) {
+    executor.drain();
+    owner.CommitIfNeeded();
+}
+
 void
 CheckStringReader(const GrowingIndexSnapshotPin& pin,
                   const std::vector<std::string>& values,
@@ -230,6 +245,7 @@ CheckStringReader(const GrowingIndexSnapshotPin& pin,
 }
 
 TEST(SortedArrayGrowing, StringGateTailSnapshotsAndFinalRefund) {
+    folly::ManualExecutor executor;
     using namespace milvus::cachinglayer;
     auto& gauge = milvus::cachinglayer::monitor::cache_loaded_bytes(
         CellDataType::OTHER, StorageType::MEMORY);
@@ -246,12 +262,13 @@ TEST(SortedArrayGrowing, StringGateTailSnapshotsAndFinalRefund) {
         segcore::ConcurrentVector<std::string> raw(127);
         raw.set_data_raw(0, values.data(), n);
         auto source = segcore::MakeGrowingStringSource(&raw);
-        auto owner = CreateSortedArrayGrowingIndex(source, {128});
+        auto owner = CreateStringIndex(source, executor, {128});
         EXPECT_FALSE(owner->PinSnapshot());
         AppendStrings(*owner, values, 0, 99999, valid.data());
         owner->Flush();
         EXPECT_FALSE(owner->PinSnapshot());
         AppendStrings(*owner, values, 99999, 100000, valid.data() + 99999);
+        FinishStringBuild(*owner, executor);
         auto first = owner->PinSnapshot();
         CheckStringReader(first, values, valid.data(), 100000);
         AppendStrings(*owner, values, 100000, 100067, valid.data() + 100000);
@@ -262,6 +279,7 @@ TEST(SortedArrayGrowing, StringGateTailSnapshotsAndFinalRefund) {
             CheckStringReader(pin, values, valid.data(), q);
         }
         AppendStrings(*owner, values, 100067, n, valid.data() + 100067);
+        FinishStringBuild(*owner, executor);
         auto latest = owner->PinSnapshot();
         const auto bytes = *owner->MemoryUsage();
         AppendStrings(*owner, values, 100067, n, valid.data() + 100067);
@@ -316,6 +334,7 @@ class ControlledStringSource : public GrowingStringSource {
 };
 
 TEST(SortedArrayGrowing, StringDefaultPolicyBuildsAt100kThenEvery50k) {
+    folly::ManualExecutor executor;
     std::vector<std::string> values(330000);
     for (size_t i = 0; i < values.size(); ++i)
         values[i] = std::to_string(i % 1000);
@@ -328,12 +347,13 @@ TEST(SortedArrayGrowing, StringDefaultPolicyBuildsAt100kThenEvery50k) {
         reads.emplace_back(begin, end);
     };
     // Exercise the VARCHAR factory defaults, not a test-only threshold.
-    auto owner = CreateSortedArrayGrowingIndex(source);
+    auto owner = CreateStringIndex(source, executor);
     AppendStrings(*owner, values, 0, 99999);
     owner->Flush();
     EXPECT_FALSE(owner->PinSnapshot());
     EXPECT_TRUE(reads.empty());
     AppendStrings(*owner, values, 99999, 100000);
+    FinishStringBuild(*owner, executor);
     EXPECT_EQ(reads, (std::vector<std::pair<int64_t, int64_t>>{{0, 100000}}));
     auto first = owner->PinSnapshot();
     size_t begin = 100000;
@@ -341,6 +361,7 @@ TEST(SortedArrayGrowing, StringDefaultPolicyBuildsAt100kThenEvery50k) {
          {130000, 149999, 150000, 200000, 250000, 300000, 330000}) {
         reads.clear();
         AppendStrings(*owner, values, begin, end);
+        FinishStringBuild(*owner, executor);
         const bool rebuilt = end % 50000 == 0;
         if (rebuilt)
             EXPECT_EQ(reads,
@@ -365,13 +386,15 @@ TEST(SortedArrayGrowing, StringDefaultPolicyBuildsAt100kThenEvery50k) {
 }
 
 TEST(SortedArrayGrowing, StringBuildRetryAndReaderDuringRebuild) {
+    folly::ManualExecutor executor;
     std::vector<std::string> values(100100, "alpha");
     segcore::ConcurrentVector<std::string> raw(127);
     raw.set_data_raw(0, values.data(), values.size());
     auto source = std::make_shared<ControlledStringSource>(
         segcore::MakeGrowingStringSource(&raw));
-    auto owner = CreateSortedArrayGrowingIndex(source, {100});
+    auto owner = CreateStringIndex(source, executor, {100});
     AppendStrings(*owner, values, 0, 100000);
+    FinishStringBuild(*owner, executor);
     auto old = owner->PinSnapshot();
     const auto before = *owner->MemoryUsage();
     source->fail = true;
@@ -381,8 +404,10 @@ TEST(SortedArrayGrowing, StringBuildRetryAndReaderDuringRebuild) {
     source->fail = false;
     std::promise<void> entered, release;
     auto gate = release.get_future().share();
+    std::atomic<bool> signaled{false};
     source->on_pin = [&] {
-        entered.set_value();
+        if (!signaled.exchange(true))
+            entered.set_value();
         gate.wait();
     };
     auto writer = std::async(std::launch::async, [&] {
@@ -399,61 +424,71 @@ TEST(SortedArrayGrowing, StringBuildRetryAndReaderDuringRebuild) {
     reader.get();
     writer.get();
     source->on_pin = {};
+    FinishStringBuild(*owner, executor);
     CheckStringReader(old, values, nullptr, 100000);
     CheckStringReader(owner->PinSnapshot(), values, nullptr, 100100);
 }
 
 TEST(SortedArrayGrowing, StringAllNullAndAccumulatedThreshold) {
+    folly::ManualExecutor executor;
     std::vector<std::string> values(100128, "ignored");
     FixedVector<bool> valid(values.size(), false);
     segcore::ConcurrentVector<std::string> raw(128);
     raw.set_data_raw(0, values.data(), values.size());
     auto source = segcore::MakeGrowingStringSource(&raw);
-    auto owner = CreateSortedArrayGrowingIndex(source, {128});
+    auto owner = CreateStringIndex(source, executor, {128});
     for (size_t begin = 0; begin < 100000; begin += 100)
         AppendStrings(*owner, values, begin, begin + 100, valid.data() + begin);
+    FinishStringBuild(*owner, executor);
     CheckStringReader(owner->PinSnapshot(), values, valid.data(), 100000);
     AppendStrings(*owner, values, 100000, 100064, valid.data() + 100000);
     AppendStrings(*owner, values, 100064, 100128, valid.data() + 100064);
     owner->Flush();
+    FinishStringBuild(*owner, executor);
     CheckStringReader(
         owner->PinSnapshot(), values, valid.data(), values.size());
 }
 
 TEST(SortedArrayGrowing, StringThresholdIgnoresFeedBatchAndFlushBelowGate) {
+    folly::ManualExecutor executor;
     std::vector<std::string> values(100300, "alpha");
     segcore::ConcurrentVector<std::string> raw(128);
     raw.set_data_raw(0, values.data(), values.size());
     auto source = std::make_shared<ControlledStringSource>(
         segcore::MakeGrowingStringSource(&raw));
-    auto owner = CreateSortedArrayGrowingIndex(source, {100});
+    auto owner = CreateStringIndex(source, executor, {100});
     for (size_t begin = 0; begin < 99900; begin += 100) {
         AppendStrings(*owner, values, begin, begin + 100);
         owner->Flush();
     }
     EXPECT_EQ(source->pins, 0);
     source->fail = true;
-    EXPECT_THROW(AppendStrings(*owner, values, 99900, 100000), std::bad_alloc);
+    EXPECT_NO_THROW(AppendStrings(*owner, values, 99900, 100000));
     EXPECT_FALSE(owner->PinSnapshot());
     source->fail = false;
     AppendStrings(*owner, values, 99900, 100000);
+    owner->Flush();
+    FinishStringBuild(*owner, executor);
     auto old = owner->PinSnapshot();
     AppendStrings(*owner, values, 100000, 100050);
     AppendStrings(*owner, values, 100050, 100100);
     owner->Flush();
+    FinishStringBuild(*owner, executor);
     CheckStringReader(old, values, nullptr, 100000);
     CheckStringReader(owner->PinSnapshot(), values, nullptr, 100100);
 }
 
 TEST(SortedArrayGrowing, StringConcurrentRawAppendKeepsPublishedReadersStable) {
+    folly::ManualExecutor executor;
     std::vector<std::string> values(100300);
     for (size_t i = 0; i < values.size(); ++i)
         values[i] = i % 3 ? "alpha" : "z";
     segcore::ConcurrentVector<std::string> raw(127);
     raw.set_data_raw(0, values.data(), 100000);
-    auto owner = CreateSortedArrayGrowingIndex(
-        segcore::MakeGrowingStringSource(&raw), {100});
+    auto owner = CreateStringIndex(
+        segcore::MakeGrowingStringSource(&raw), executor, {100});
     AppendStrings(*owner, values, 0, 100000);
+    FinishStringBuild(*owner, executor);
     auto retained = owner->PinSnapshot();
     auto writer = std::async(std::launch::async, [&] {
         for (size_t begin = 100000; begin < values.size(); begin += 30) {
@@ -468,7 +503,211 @@ TEST(SortedArrayGrowing, StringConcurrentRawAppendKeepsPublishedReadersStable) {
     } while (writer.wait_for(std::chrono::seconds(0)) !=
              std::future_status::ready);
     writer.get();
+    executor.drain();
+    owner->CommitIfNeeded();
+    executor.drain();
+    owner->CommitIfNeeded();
     CheckStringReader(owner->PinSnapshot(), values, nullptr, values.size());
+}
+
+TEST(SortedArrayGrowing, BackgroundBuildUsesActualPrefixAndLatestTail) {
+    folly::ManualExecutor executor;
+    std::vector<std::string> values(173000, "alpha");
+    values[130001] = "tail-only";
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    std::vector<std::pair<int64_t, int64_t>> visits;
+    source->on_visit = [&](int64_t begin, int64_t end) {
+        visits.emplace_back(begin, end);
+    };
+    auto owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, 100000);
+    EXPECT_TRUE(visits.empty());
+    EXPECT_FALSE(owner->PinSnapshot());
+    owner->CommitIfNeeded();
+    EXPECT_FALSE(owner->PinSnapshot());
+    AppendStrings(*owner, values, 100000, 130000);
+    FinishStringBuild(*owner, executor);
+    EXPECT_EQ(visits, (std::vector<std::pair<int64_t, int64_t>>{{0, 100000}}));
+    auto old = owner->PinSnapshot();
+    CheckStringReader(old, values, nullptr, 130000);
+    visits.clear();
+    AppendStrings(*owner, values, 130000, 173000);
+    EXPECT_EQ(owner->PinSnapshot().CoveredRowEnd(), 173000);
+    EXPECT_TRUE(visits.empty());
+    FinishStringBuild(*owner, executor);
+    EXPECT_EQ(visits, (std::vector<std::pair<int64_t, int64_t>>{{0, 173000}}));
+    CheckStringReader(owner->PinSnapshot(), values, nullptr, 173000);
+    CheckStringReader(owner->PinSnapshot(nullptr, 17), values, nullptr, 17);
+    CheckStringReader(old, values, nullptr, 130000);
+}
+
+TEST(SortedArrayGrowing, BackgroundFailureRetryAndQueuedCancellation) {
+    folly::ManualExecutor executor;
+    std::vector<std::string> values(100001, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    size_t failed_visits = 0;
+    source->on_visit = [&](int64_t, int64_t) {
+        ++failed_visits;
+        throw std::bad_alloc();
+    };
+    auto owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, 100000);
+    FinishStringBuild(*owner, executor);
+    EXPECT_FALSE(owner->PinSnapshot());
+    owner->CommitIfNeeded();
+    executor.drain();
+    EXPECT_EQ(failed_visits, 1);
+    source->on_visit = {};
+    AppendStrings(*owner, values, 100000, 100001);
+    FinishStringBuild(*owner, executor);
+    CheckStringReader(owner->PinSnapshot(), values, nullptr, values.size());
+    owner.reset();
+
+    bool visited = false;
+    source->on_visit = [&](int64_t, int64_t) { visited = true; };
+    owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, 100000);
+    owner.reset();
+    raw.clear();
+    executor.drain();
+    EXPECT_FALSE(visited);
+}
+
+TEST(SortedArrayGrowing, BackgroundSourceFailureIsNotMasked) {
+    folly::ManualExecutor executor;
+    std::vector<std::string> values(100000, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    source->on_visit = [](int64_t, int64_t) {
+        throw std::logic_error("source contract violation");
+    };
+    auto owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, values.size());
+    executor.drain();
+    EXPECT_THROW(owner->CommitIfNeeded(), std::logic_error);
+    EXPECT_THROW(owner->CommitIfNeeded(), std::logic_error);
+    EXPECT_FALSE(owner->PinSnapshot());
+}
+
+TEST(SortedArrayGrowing, ReadyBuildSurvivesPublicationFailure) {
+    folly::ManualExecutor executor;
+    std::vector<std::string> values(100000, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    size_t builds = 0;
+    source->on_visit = [&](int64_t, int64_t) { ++builds; };
+    auto owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, values.size());
+    executor.drain();
+    source->fail = true;
+    EXPECT_THROW(owner->CommitIfNeeded(), std::bad_alloc);
+    EXPECT_FALSE(owner->PinSnapshot());
+    source->fail = false;
+    owner->CommitIfNeeded();
+    EXPECT_EQ(builds, 1);
+    CheckStringReader(owner->PinSnapshot(), values, nullptr, values.size());
+}
+
+TEST(SortedArrayGrowing, SubmissionAllocationFailureKeepsRawFallback) {
+    struct Executor final : folly::Executor {
+        bool reject{true};
+        folly::ManualExecutor tasks;
+        void
+        add(folly::Func fn) override {
+            if (reject)
+                throw std::bad_alloc();
+            tasks.add(std::move(fn));
+        }
+    } executor;
+    std::vector<std::string> values(100000, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    SortedArrayOptions options;
+    options.build_executor = &executor;
+    auto owner = CreateSortedArrayGrowingIndex(
+        segcore::MakeGrowingStringSource(&raw), options);
+    EXPECT_NO_THROW(AppendStrings(*owner, values, 0, values.size()));
+    EXPECT_NO_THROW(owner->CommitIfNeeded());
+    EXPECT_FALSE(owner->PinSnapshot());
+    executor.reject = false;
+    EXPECT_NO_THROW(owner->Flush());
+    executor.tasks.drain();
+    EXPECT_NO_THROW(owner->CommitIfNeeded());
+    ASSERT_TRUE(owner->PinSnapshot());
+    CheckStringReader(owner->PinSnapshot(), values, nullptr, values.size());
+}
+
+TEST(SortedArrayGrowing, FlushDuringBuildRequestsLatestPrefix) {
+    folly::ManualExecutor executor;
+    std::vector<std::string> values(130000, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    std::vector<int64_t> ends;
+    source->on_visit = [&](int64_t, int64_t end) { ends.push_back(end); };
+    auto owner = CreateStringIndex(source, executor);
+    AppendStrings(*owner, values, 0, 100000);
+    AppendStrings(*owner, values, 100000, 130000);
+    owner->Flush();
+    FinishStringBuild(*owner, executor);
+    FinishStringBuild(*owner, executor);
+    EXPECT_EQ(ends, (std::vector<int64_t>{100000, 130000}));
+    CheckStringReader(owner->PinSnapshot(), values, nullptr, values.size());
+}
+
+TEST(SortedArrayGrowing, LowPoolBuildDoesNotBlockAppendOrOwnerTeardown) {
+    using namespace milvus::cachinglayer;
+    auto& gauge = milvus::cachinglayer::monitor::cache_loaded_bytes(
+        CellDataType::OTHER, StorageType::MEMORY);
+    const auto original_bytes = gauge.Value();
+    std::vector<std::string> values(100001, "alpha");
+    segcore::ConcurrentVector<std::string> raw(127);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto source = std::make_shared<ControlledStringSource>(
+        segcore::MakeGrowingStringSource(&raw));
+    std::promise<void> entered, release;
+    auto started = entered.get_future();
+    auto gate = release.get_future().share();
+    auto lifetime = std::make_shared<int>(0);
+    std::weak_ptr<int> pending = lifetime;
+    const auto caller = std::this_thread::get_id();
+    source->on_visit = [&, lifetime](int64_t, int64_t) {
+        EXPECT_NE(std::this_thread::get_id(), caller);
+        entered.set_value();
+        gate.wait();
+    };
+    // No executor override: exercise the production shared LOW pool.
+    auto owner = CreateSortedArrayGrowingIndex(source);
+    AppendStrings(*owner, values, 0, 100000);
+    lifetime.reset();
+    source->on_visit = {};
+    const auto status = started.wait_for(std::chrono::seconds(10));
+    if (status == std::future_status::ready) {
+        AppendStrings(*owner, values, 100000, 100001);
+        owner->CommitIfNeeded();
+        EXPECT_FALSE(owner->PinSnapshot());
+    }
+    owner.reset();
+    raw.clear();
+    release.set_value();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!pending.expired() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(pending.expired());
+    EXPECT_DOUBLE_EQ(gauge.Value(), original_bytes);
 }
 
 class FailingSortedMemory final : public std::pmr::memory_resource {
@@ -498,6 +737,30 @@ class FailingSortedMemory final : public std::pmr::memory_resource {
         return this == &other;
     }
 };
+
+TEST(SortedArrayGrowing, CompactStringEntriesRetainRawPayload) {
+    std::vector<std::string> values{
+        "", "short", std::string(128, 'x'), std::string("a\0b", 3), "中文"};
+    segcore::ConcurrentVector<std::string> raw(2);
+    raw.set_data_raw(0, values.data(), values.size());
+    auto memory = std::make_shared<FailingSortedMemory>(100);
+    {
+        SortedStringArraySnapshot sorted(
+            segcore::MakeGrowingStringSource(&raw)->Pin(values.size()),
+            values.size(),
+            {},
+            memory);
+        EXPECT_EQ(memory->outstanding, values.size() * 16);
+        raw.clear();
+        for (size_t i = 0; i < values.size(); ++i) {
+            std::string_view term(values[i]);
+            auto result = sorted.In(1, &term);
+            EXPECT_EQ(result.count(), 1);
+            EXPECT_TRUE(result[i]);
+        }
+    }
+    EXPECT_EQ(memory->outstanding, 0);
+}
 
 TEST(SortedArrayGrowing, StringBuildAllocationRollback) {
     std::vector<std::string> values(32, "alpha");

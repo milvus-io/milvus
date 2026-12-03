@@ -28,6 +28,10 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/growing/GrowingScalarSource.h"
 
+namespace folly {
+class Executor;
+}
+
 namespace milvus::index {
 
 class IGrowingIndex;
@@ -39,6 +43,8 @@ struct SortedArrayOptions {
     size_t rebuild_rows{kDefaultSortedArrayStringRebuildRows};
     int64_t segment_id{-1};
     int64_t field_id{-1};
+    // Optional executor override; must outlive submitted work. Default: LOW pool.
+    folly::Executor* build_executor{nullptr};
 };
 
 std::unique_ptr<IGrowingIndex>
@@ -91,9 +97,16 @@ class SortedStringArraySnapshot {
 
  private:
     struct Entry {
-        std::string_view value;
+        const char* data;
+        uint32_t length;
         uint32_t offset;
+
+        std::string_view
+        Value() const {
+            return {data, length};
+        }
     };
+    static_assert(sizeof(Entry) == 16);
     size_t
     KeyCount() const;
     std::string_view

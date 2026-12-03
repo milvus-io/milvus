@@ -302,6 +302,11 @@ Reader `Count()`. No scalar index version or new file format is required solely 
   unchanged and must not be masked by an old pin. `Flush()` is a strong boundary: when it returns
   successfully for an owner that has already been built, every accepted row must be in a published
   record; an owner that has not yet reached the family's build threshold may keep an empty pin.
+  A sorted-string owner may also remain cold while its first background build is pending
+  or allocation failed, since complete raw fallback remains available. Its Flush requests
+  a final prefix without waiting for sorting; a built owner publishes full accepted
+  coverage through the raw tail. Optional build allocation failures retain this service,
+  while other errors propagate.
 - For the first cold build of a Knowhere vector index, an empty pin may be kept only if no engine
   has ever been published and the complete raw source can still be queried and retried. Once the
   engine is built, an Add failure must propagate and the failed input must not be published; if Add

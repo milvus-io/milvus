@@ -37,6 +37,10 @@ func ValidateSchemaEvolution(oldSchema, newSchema *schemapb.CollectionSchema) er
 		return merr.WrapErrParameterInvalidMsg("old and new collection schemas must not be nil")
 	}
 
+	if err := typeutil.ValidateGrowingIndexes(newSchema); err != nil {
+		return err
+	}
+
 	oldFields, err := buildEvolutionFieldMaps(oldSchema)
 	if err != nil {
 		return err

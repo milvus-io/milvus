@@ -23,8 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include <folly/CancellationToken.h>
+#include <folly/futures/Future.h>
+
 #include "cachinglayer/Manager.h"
 #include "log/Log.h"
+#include "storage/ThreadPools.h"
 #include "index/SharedValidityBitmap.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/INullReader.h"
@@ -331,6 +335,15 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
             source_ && options_.rebuild_rows > 0,
             "sorted string source and positive rebuild threshold are required");
     }
+    ~SortedStringGrowingIndex() override {
+        cancellation_.requestCancellation();
+    }
+    void
+    CommitIfNeeded() override {
+        std::unique_lock lock(writer_mutex_, std::try_to_lock);
+        if (lock.owns_lock())
+            Complete(false);
+    }
     DataType
     ValueType() const override {
         return DataType::VARCHAR;
@@ -360,8 +373,10 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
         std::lock_guard lock(writer_mutex_);
         if (settled_end_ != accepted_end_)
             Complete(false);
-        if (end <= accepted_end_)
+        if (end <= accepted_end_) {
+            Complete(false);
             return;
+        }
         AssertInfo(
             static_cast<size_t>(begin) == accepted_end_ && batch.values,
             "sorted string append must provide the next raw-ready range");
@@ -385,57 +400,114 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
     }
 
  private:
+    using BuildFuture =
+        folly::SemiFuture<std::shared_ptr<const SortedStringGeneration>>;
+
     void
     Complete(bool force) {
-        // Empty publication below the gate is successful, not a failed append.
-        if (accepted_end_ < kMinSortedArrayStringRows) {
-            settled_end_ = accepted_end_;
-            return;
-        }
-        const size_t sorted_end = generation_ ? generation_->sorted.Count() : 0;
-        if (settled_end_ == accepted_end_ &&
-            (!force || sorted_end == accepted_end_))
-            return;
-        auto source = source_->Pin(accepted_end_);
-        auto frozen = validity_.Freeze();
+        if (force)
+            flush_end_ = accepted_end_;
+        // A failed publication leaves the ready result available for retry.
         auto next = generation_;
-        const bool rebuild =
-            !next || accepted_end_ - sorted_end >= options_.rebuild_rows ||
-            (force && accepted_end_ != sorted_end);
-        if (rebuild) {
-            TargetBitmap valid;
-            ValidityView view;
-            std::optional<SortedArrayCharge> scratch_charge;
-            if (!frozen.AllValid()) {
-                valid = frozen.ToBitmap();
-                scratch_charge.emplace(
-                    memory_, ((valid.size() + 63) / 64) * sizeof(uint64_t));
-                view = ValidityView::FromPacked(
-                    reinterpret_cast<const uint8_t*>(valid.data()));
+        const bool ready = pending_.valid() && pending_.isReady();
+        if (ready) {
+            try {
+                next = pending_.value();
+            } catch (const std::bad_alloc&) {
+                // Executor submission can store allocation failure in the
+                // future before our worker runs. Other exceptions propagate.
+                next.reset();
             }
-            next = std::make_shared<SortedStringGeneration>(
-                source, accepted_end_, view, memory_);
+            if (!next) {
+                next = generation_;
+                failed_end_ = build_end_;
+            }
         }
-        auto state = std::make_shared<SortedStringReadState>(
-            source, next, std::move(frozen), validity_charge_, memory_);
-        auto publication =
-            std::make_shared<SortedStringPublication>(std::move(state));
-        // Neither generation nor settled boundary changes until publication succeeds.
-        PublishSnapshot(std::move(publication), accepted_end_);
-        generation_ = std::move(next);
+        if (next && (next != generation_ || settled_end_ != accepted_end_)) {
+            auto state = std::make_shared<SortedStringReadState>(
+                source_->Pin(accepted_end_),
+                next,
+                validity_.Freeze(),
+                validity_charge_,
+                memory_);
+            auto publication =
+                std::make_shared<SortedStringPublication>(std::move(state));
+            PublishSnapshot(std::move(publication), accepted_end_);
+            generation_ = std::move(next);
+        }
+        // Cold owners retain complete raw fallback while their first build runs.
         settled_end_ = accepted_end_;
-        if (rebuild) {
+        if (ready) {
+            pending_ = BuildFuture::makeEmpty();
             try {
                 LOG_INFO(
-                    "growing sorted string array published: segment={}, "
-                    "field={}, sorted_end={}, accepted_end={}",
+                    "growing sorted string build completed: segment={}, "
+                    "field={}, build_end={}, sorted_end={}, accepted_end={}",
                     options_.segment_id,
                     options_.field_id,
-                    generation_->sorted.Count(),
+                    build_end_,
+                    generation_ ? generation_->sorted.Count() : 0,
                     accepted_end_);
             } catch (const std::bad_alloc&) {
-                // Diagnostic formatting must not fail an already published append.
+                // Diagnostics must not fail a completed publication.
             }
+        }
+        const size_t sorted_end = generation_ ? generation_->sorted.Count() : 0;
+        if (pending_.valid() || accepted_end_ < kMinSortedArrayStringRows ||
+            sorted_end == accepted_end_ ||
+            (!force && failed_end_ == accepted_end_) ||
+            (generation_ && sorted_end >= flush_end_ &&
+             accepted_end_ - sorted_end < options_.rebuild_rows))
+            return;
+
+        // Capture only owned inputs. The worker never accesses this publisher.
+        build_end_ = accepted_end_;
+        try {
+            auto source = source_->Pin(build_end_);
+            auto frozen = validity_.Freeze();
+            auto* executor = options_.build_executor;
+            if (!executor)
+                executor = &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+            pending_ =
+                folly::via(
+                    executor,
+                    [source = std::move(source),
+                     frozen = std::move(frozen),
+                     validity_charge = validity_charge_,
+                     memory = memory_,
+                     end = build_end_,
+                     token = cancellation_.getToken()]()
+                        -> std::shared_ptr<const SortedStringGeneration> {
+                        if (token.isCancellationRequested())
+                            return {};
+                        try {
+                            TargetBitmap valid;
+                            ValidityView view;
+                            std::optional<SortedArrayCharge> scratch;
+                            if (!frozen.AllValid()) {
+                                scratch.emplace(memory,
+                                                ((frozen.Count() + 63) / 64) *
+                                                    sizeof(uint64_t));
+                                valid = frozen.ToBitmap();
+                                view = ValidityView::FromPacked(
+                                    reinterpret_cast<const uint8_t*>(
+                                        valid.data()));
+                            }
+                            auto built =
+                                std::make_shared<SortedStringGeneration>(
+                                    source, end, view, memory);
+                            if (token.isCancellationRequested())
+                                return {};
+                            return built;
+                        } catch (const std::bad_alloc&) {
+                            // Optional optimization: keep raw/old-prefix
+                            // service and retry on a later append or Flush.
+                            return {};
+                        }
+                    })
+                    .semi();
+        } catch (const std::bad_alloc&) {
+            failed_end_ = build_end_;
         }
     }
     const std::shared_ptr<SortedArrayMemory> memory_;
@@ -447,6 +519,11 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
     std::shared_ptr<const SortedStringGeneration> generation_;
     size_t accepted_end_{0};
     size_t settled_end_{0};
+    size_t build_end_{0};
+    size_t failed_end_{0};
+    size_t flush_end_{0};
+    folly::CancellationSource cancellation_;
+    BuildFuture pending_{BuildFuture::makeEmpty()};
 };
 
 }  // namespace

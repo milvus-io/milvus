@@ -298,3 +298,76 @@ func ValidateFieldTypeSchema(field *schemapb.FieldSchema) error {
 
 	return nil
 }
+
+// ValidateGrowingIndex validates and canonicalizes the effective field opt-in.
+// Duplicate keys are rejected, like schema DDL and FieldMeta's parameter map.
+func ValidateGrowingIndex(field *schemapb.FieldSchema) error {
+	params := field.GetTypeParams()
+	for i := len(params) - 1; i >= 0; i-- {
+		param := params[i]
+		if param.GetKey() != common.EnableGrowingIndexKey {
+			continue
+		}
+		if err := CheckDupKvPairs(params, "type"); err != nil {
+			return err
+		}
+		enabled, err := strconv.ParseBool(param.GetValue())
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("%s must be a boolean for field %s", common.EnableGrowingIndexKey, field.GetName())
+		}
+		match := false
+		if enabled {
+			for _, kv := range params {
+				if kv.GetKey() == common.EnableMatchKey {
+					match, err = strconv.ParseBool(kv.GetValue())
+					if err != nil {
+						return merr.WrapErrParameterInvalidMsg("%s must be a boolean for field %s", common.EnableMatchKey, field.GetName())
+					}
+				}
+			}
+		}
+		if enabled && (field.GetDataType() != schemapb.DataType_VarChar || field.GetIsPrimaryKey() || match) {
+			return merr.WrapErrParameterInvalidMsg("%s requires a non-primary VARCHAR field without enable_match: %s", common.EnableGrowingIndexKey, field.GetName())
+		}
+		if normalized := strconv.FormatBool(enabled); param.GetValue() != normalized {
+			field.TypeParams = common.CloneKeyValuePairs(params)
+			field.TypeParams[i].Value = normalized
+		}
+		return nil
+	}
+	return nil
+}
+
+// ValidateGrowingIndexes also rejects opt-in on struct-array subfields, which
+// do not have the top-level row-domain raw storage used by this index.
+func ValidateGrowingIndexes(schema *schemapb.CollectionSchema) error {
+	for _, field := range schema.GetFields() {
+		if err := ValidateGrowingIndex(field); err != nil {
+			return err
+		}
+	}
+	for _, parent := range schema.GetStructArrayFields() {
+		// A struct-array parent has no supported scalar owner. Reuse the same
+		// boolean validation without mutating borrowed metadata parameter pairs.
+		parentField := &schemapb.FieldSchema{Name: parent.GetName(), TypeParams: parent.GetTypeParams()}
+		if err := ValidateGrowingIndex(parentField); err != nil {
+			return err
+		}
+		parent.TypeParams = parentField.TypeParams
+		for _, field := range parent.GetFields() {
+			if err := ValidateGrowingIndex(field); err != nil {
+				return err
+			}
+			for i := len(field.GetTypeParams()) - 1; i >= 0; i-- {
+				param := field.GetTypeParams()[i]
+				if param.GetKey() == common.EnableGrowingIndexKey {
+					if param.GetValue() == "true" {
+						return merr.WrapErrParameterInvalidMsg("%s is not supported for struct-array subfield %s", common.EnableGrowingIndexKey, field.GetName())
+					}
+					break
+				}
+			}
+		}
+	}
+	return nil
+}

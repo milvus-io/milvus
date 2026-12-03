@@ -294,6 +294,7 @@ GrowingIndexSet::StageAppender(const Schema& schema,
     if (field_id.get() >= START_USER_FIELDID &&
         (!primary_field || primary_field->get() != field_id.get()) &&
         field_meta.get_data_type() == DataType::VARCHAR &&
+        field_meta.enable_growing_index() &&
         segcore_config.get_enable_growing_string_index()) {
         const auto* raw =
             dynamic_cast<const ConcurrentVector<std::string>*>(field_raw_data);

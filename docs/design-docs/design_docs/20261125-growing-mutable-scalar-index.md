@@ -5,8 +5,8 @@
 - Add an opt-in, append-only sorted index for heap-backed, non-primary-key VARCHAR
   fields without text match. Existing text, vector, spatial and raw evaluation
   paths retain their behavior.
-- Keep one sorted-single layout: a contiguous array of `(string_view, uint32 offset)`.
-  No grouped postings, frequency map, automatic layout selection, B-tree, or INT64
+- Keep one sorted-single layout: a contiguous array of `(const char*, uint32 length, uint32 offset)`.
+  Entries occupy 16 bytes on the supported 64-bit ABI. No grouped postings, frequency map, automatic layout selection, B-tree, or INT64
   backend is included in this extracted feature.
 - Build only from 100,000 accepted rows. Rebuild the complete prefix after another
   50,000 rows by default. Smaller segments use raw evaluation.
@@ -40,6 +40,17 @@ Both settings require restart. `rebuildRows` must be in `[1, 4294967295]`.
 The first-build minimum is fixed at 100,000 rows. Invalid configuration fails
 initialization before updating the C++ configuration.
 
+## Field opt-in
+
+- Set `enable_growing_index=true` in field type parameters; absent means false.
+  The global `growingStringIndex.enabled` switch is an additional operational gate.
+- V0 accepts non-PK top-level VARCHAR without `enable_match`. Analyzer-only fields
+  may opt in; `enable_analyzer` alone never creates this scalar index.
+- Creation and field-property ALTER use existing schema validation, metadata and
+  schema WAL/CDC. Dropping the property restores false. New physical Growing
+  owners use the new setting; existing readers/owners retire normally after the
+  existing schema-change fence/flush lifecycle, with no immediate hot replacement.
+
 ## Ownership and append
 
 ```text
@@ -48,7 +59,7 @@ Segment raw VARCHAR chunks ─────────────────�
           ▼
 GrowingIndexSet → sorted-string owner
                        │
-                       ├─ immutable sorted prefix: (string_view, row offset)[]
+                       ├─ immutable sorted prefix: (pointer, length, row offset)[]
                        ├─ pinned raw tail: [sorted_end, accepted_end)
                        └─ frozen validity + coverage
                                       │
@@ -64,8 +75,12 @@ GrowingIndexSet → sorted-string owner
 - Once built, each append publishes coverage through its accepted end. The sorted
   generation is reused until the accumulated tail reaches the rebuild threshold.
 - A rebuild sorts `[0, accepted_end)` into a replacement generation, then publishes
-  it atomically. Existing readers keep their prior generation. Build work is
-  synchronous on the append side; queries do not wait for that build to complete.
+  it atomically with the latest raw tail and validity. Work runs on the shared
+  LOW executor with at most one queued/running build per field owner. Append
+  never waits for sorting; queries collect ready results through CommitIfNeeded.
+  Build boundaries use the actual accepted prefix, not rounded 50k multiples.
+  Cold pending owners use raw evaluation; old readers retain their generation.
+  The shared LOW pool can contend with other loads; no dedicated pool is added.
 - Raw character payload remains owned by pinned chunks. Index entries and tail
   readers reference it; raw data is also retained for output and unsupported predicates.
 - The physical Growing lifetime governs ownership. No persistence, new WAL/CDC
@@ -100,8 +115,9 @@ GrowingIndexSet → sorted-string owner
   publication. Accepted-but-unpublished rows are retried before accepting another
   range. Duplicate append retries do not duplicate rows.
 - A failed initial build leaves an empty pin and the raw path available. Exceptions
-  propagate on the writer path; this does not claim that the entire upstream insert
-  pipeline has been fault-injection validated.
+  other than optional build allocation failure propagate through maintenance.
+  Allocation failure is retried on a later append boundary or explicit Flush,
+  not once per query. A ready result survives publication failure for retry.
 - A retained pin keeps raw chunks, sorted entries and validity alive after the owner
   is destroyed. Releases refund their corresponding allocations.
 - Mmap storage is excluded because its descriptor can retire blocks before the final

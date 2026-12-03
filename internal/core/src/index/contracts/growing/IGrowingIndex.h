@@ -106,6 +106,11 @@ class IGrowingIndex {
     // published read record before returning. Load/reopen use this stronger
     // boundary; interval-based query commits continue to use CommitIfNeeded().
     // An owner below its build threshold may remain unbuilt with an empty pin.
+    // An asynchronous sorted-string owner may also remain cold while its first
+    // build is pending or allocation failed: complete raw fallback stays live.
+    // Its existing generation covers accepted rows through a raw tail; Flush
+    // requests a rebuild but never waits for sorting. Only optional build
+    // allocation failures use fallback; other maintenance errors propagate.
     // A vector owner whose first cold Build fails may do the same even at or
     // above the threshold, but only while no engine was ever published and the
     // complete raw source remains available for query fallback and a later

@@ -50,7 +50,12 @@ SortedStringArraySnapshot::SortedStringArraySnapshot(
         for (size_t i = 0; i < values.size(); ++i) {
             const auto row = begin + i;
             if (!validity || validity[row]) {
-                entries_.push_back({values[i], static_cast<uint32_t>(row)});
+                AssertInfo(
+                    values[i].size() <= std::numeric_limits<uint32_t>::max(),
+                    "sorted string length exceeds uint32 domain");
+                entries_.push_back({values[i].data(),
+                                    static_cast<uint32_t>(values[i].size()),
+                                    static_cast<uint32_t>(row)});
                 if (!validity_.empty())
                     validity_[row / 64] |= uint64_t{1} << (row % 64);
             }
@@ -58,7 +63,8 @@ SortedStringArraySnapshot::SortedStringArraySnapshot(
     });
     std::sort(
         entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
-            return std::tie(a.value, a.offset) < std::tie(b.value, b.offset);
+            return std::tuple(a.Value(), a.offset) <
+                   std::tuple(b.Value(), b.offset);
         });
 }
 
@@ -75,7 +81,7 @@ SortedStringArraySnapshot::KeyCount() const {
 
 std::string_view
 SortedStringArraySnapshot::Value(size_t index) const {
-    return entries_[index].value;
+    return entries_[index].Value();
 }
 
 size_t

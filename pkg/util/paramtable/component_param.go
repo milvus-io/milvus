@@ -5610,7 +5610,7 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 	p.GrowingStringIndexEnabled = ParamItem{
 		Key:     "queryNode.segcore.growingStringIndex.enabled",
 		Version: "3.0.0", DefaultValue: "false", Export: true,
-		Doc: "Enable sorted-prefix indexing for heap-backed non-PK VARCHAR growing columns from 100000 rows. Text-match fields retain their existing owner. Requires restart.",
+		Doc: "Enable background sorted-prefix indexing for heap-backed non-PK VARCHAR growing columns with field enable_growing_index=true, from 100000 rows. Text-match fields retain their existing owner. Requires restart.",
 	}
 	p.GrowingStringIndexEnabled.Init(base.mgr)
 	p.GrowingStringIndexRebuildRows = ParamItem{
