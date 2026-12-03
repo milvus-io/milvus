@@ -37,14 +37,15 @@ import (
 
 type quotaTransport struct {
 	types.ProxyClient
-	receiver     *proxy.SimpleLimiter
-	legacy       bool
-	failMetrics  bool
-	loseRequest  bool
-	loseReply    bool
-	restartOnSet bool
-	probeRouted  bool
-	sent         []*proxypb.SetRatesRequest
+	receiver      *proxy.SimpleLimiter
+	legacy        bool
+	systemInfoErr error
+	failMetrics   bool
+	loseRequest   bool
+	loseReply     bool
+	restartOnSet  bool
+	probeRouted   bool
+	sent          []*proxypb.SetRatesRequest
 }
 
 func (p *quotaTransport) GetProxyMetrics(_ context.Context, request *milvuspb.GetMetricsRequest, _ ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
@@ -57,9 +58,9 @@ func (p *quotaTransport) GetProxyMetrics(_ context.Context, request *milvuspb.Ge
 	}
 	if p.legacy {
 		if isProbe {
-			return &milvuspb.GetMetricsResponse{Status: merr.Status(merr.ErrServiceUnimplemented)}, nil
+			return &milvuspb.GetMetricsResponse{Status: merr.Status(merr.WrapErrMetricNotFound("quota_sync"))}, nil
 		}
-		return &milvuspb.GetMetricsResponse{Status: merr.Success()}, nil
+		return &milvuspb.GetMetricsResponse{Status: merr.Status(p.systemInfoErr)}, nil
 	}
 	return &milvuspb.GetMetricsResponse{Status: p.receiver.QuotaSyncStatus()}, nil
 }
@@ -90,10 +91,12 @@ func TestQuotaSyncManagerLossIdleAndLegacy(t *testing.T) {
 	t.Cleanup(func() { _ = params.Reset(params.QuotaConfig.VersionedRatesEnabled.Key) })
 	receiver := proxy.NewSimpleLimiter(0, 0)
 	client := &quotaTransport{receiver: receiver}
-	old := &quotaTransport{legacy: true}
+	old := &quotaTransport{legacy: true, systemInfoErr: merr.ErrServiceUnavailable}
+	unreachable := &quotaTransport{failMetrics: true}
 	manager := NewProxyClientManager(nil)
 	manager.proxyClient.Insert(1, client)
 	manager.proxyClient.Insert(2, old)
+	manager.proxyClient.Insert(3, unreachable)
 	defaults := quotasync.ScopeDefaults()
 	publisher := &quotasync.Publisher{}
 	root := quotasync.Key{Scope: internalpb.RateScope_Cluster}
@@ -106,9 +109,13 @@ func TestQuotaSyncManagerLossIdleAndLegacy(t *testing.T) {
 	results := sync()
 	require.NoError(t, results[1].Err)
 	require.NoError(t, results[2].Err)
+	require.ErrorIs(t, results[3].Err, context.DeadlineExceeded)
+	require.Empty(t, unreachable.sent)
+	manager.proxyClient.Remove(3)
 	require.True(t, client.probeRouted)
 	require.True(t, old.probeRouted)
 	require.Equal(t, "full", results[1].Mode)
+	require.Len(t, old.sent, 1)
 	require.Zero(t, old.sent[0].QuotaProtocol)
 	require.NotNil(t, old.sent[0].RootLimiter)
 	client.sent = nil
@@ -143,6 +150,13 @@ func TestQuotaSyncManagerLossIdleAndLegacy(t *testing.T) {
 	require.Equal(t, "full", results[1].Mode)
 	require.EqualValues(t, 1, client.sent[len(client.sent)-1].QuotaProtocol)
 	client.failMetrics = false
+	client.legacy = true
+	client.sent = nil
+	results = sync()
+	require.ErrorIs(t, results[1].Err, merr.ErrServiceInternal)
+	require.Len(t, client.sent, 1)
+	require.Equal(t, proxypb.QuotaSyncMode_QUOTA_FULL, client.sent[0].GetQuotaMode())
+	client.legacy = false
 	// Same client/address, new process identity: new full baseline.
 	client.receiver = proxy.NewSimpleLimiter(0, 0)
 	require.Equal(t, "full", sync()[1].Mode)

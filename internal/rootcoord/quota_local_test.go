@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	metamocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
@@ -51,7 +53,10 @@ type localQuotaTestSource struct {
 	forceFull       bool
 }
 
-func (s *localQuotaTestSource) ReadQuotaSnapshot(_ context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+func (s *localQuotaTestSource) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	full = full || s.forceFull
 	values := s.changes
 	if full {
@@ -69,8 +74,11 @@ func (s *localQuotaTestSource) AcknowledgeQuotaSnapshot(_ *metricsinfo.QuotaSnap
 	s.forceFull = false
 }
 
-func (s *localQuotaTestSource) GetConnectedDataNodeMetrics(context.Context, *milvuspb.GetMetricsRequest) ([]metricsinfo.DataNodeInfos, error) {
-	return nil, nil
+func (s *localQuotaTestSource) GetConnectedDataNodeMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest) ([]metricsinfo.DataNodeInfos, error) {
+	if s.MixCoord == nil {
+		return nil, nil
+	}
+	return s.MixCoord.GetConnectedDataNodeMetrics(ctx, req)
 }
 
 func (s *localQuotaTestSource) put(id, bytes int64) {
@@ -280,6 +288,44 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 	requireQuotaRequestEqual(t, failed.RootLimiter, sent.RootLimiter)
 }
 
+func TestQuotaLocalDiskQuotaSurvivesDataNodeTimeout(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.QuotaAndLimitsEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DiskProtectionEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DiskQuotaPerCollection, "1")
+
+	mix := mocks.NewMixCoord(t)
+	mix.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(&metricsinfo.QueryCoordTopology{}, nil)
+	mix.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).Return(nil, nil).Once()
+	mix.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceNotReady).Once()
+	mix.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.GetMetricsRequest) ([]metricsinfo.DataNodeInfos, error) {
+		<-ctx.Done()
+		return nil, nil
+	}).Once()
+	source := &localQuotaTestSource{
+		MixCoord: mix,
+		values:   make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+		changes:  make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+	}
+	synctest.Test(t, func(t *testing.T) {
+		manager := proxyutil.NewProxyClientManager(nil)
+		client := &quotaSyncTestClient{receiver: proxy.NewSimpleLimiter(0, 0)}
+		manager.GetProxyClients().Insert(1, client)
+		q := NewQuotaCenter(manager, source, newMockTsoAllocator(), quotaMetaForTest(1))
+		defer q.cancel()
+		require.NoError(t, q.collectMetrics())
+		source.put(100, 2*1024*1024)
+		require.ErrorIs(t, q.collectMetrics(), merr.ErrServiceNotReady)
+		require.NoError(t, q.collectMetrics())
+		require.NoError(t, q.calculateRates())
+		require.NoError(t, q.sendRatesToProxy())
+		err := client.receiver.Check(10, map[int64][]int64{100: nil}, internalpb.RateType_DMLInsert, 1)
+		require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+		require.ErrorContains(t, err, "disk quota exceeded")
+	})
+}
+
 func TestQuotaLocalMetadataAcknowledgesGeneration(t *testing.T) {
 	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
@@ -364,6 +410,7 @@ type quotaSyncTestClient struct {
 	types.ProxyClient
 	receiver *proxy.SimpleLimiter
 	sent     []*proxypb.SetRatesRequest
+	sendErr  error
 }
 
 func (p *quotaSyncTestClient) GetProxyMetrics(context.Context, *milvuspb.GetMetricsRequest, ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
@@ -372,6 +419,9 @@ func (p *quotaSyncTestClient) GetProxyMetrics(context.Context, *milvuspb.GetMetr
 
 func (p *quotaSyncTestClient) SetRates(_ context.Context, request *proxypb.SetRatesRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
 	p.sent = append(p.sent, proto.Clone(request).(*proxypb.SetRatesRequest))
+	if p.sendErr != nil {
+		return nil, p.sendErr
+	}
 	return p.receiver.ApplyQuotaRequest(request), nil
 }
 
@@ -475,9 +525,20 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	db.Properties = []*commonpb.KeyValuePair{{Key: common.DatabaseForceDenyWritingKey, Value: "true"}}
 	catalog.EXPECT().AlterDatabase(mock.Anything, db, uint64(2)).Return(nil).Once()
 	require.NoError(t, meta.AlterDatabase(context.Background(), db, 2))
+	client.receiver = proxy.NewSimpleLimiter(0, 0)
+	require.ErrorIs(t, check(100), merr.ErrServiceNotReady)
+	client.sendErr = context.DeadlineExceeded
+	err := q.sendRatesToProxy()
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Len(t, client.sent, beforeSends+1)
+	client.sendErr = nil
 	require.ErrorIs(t, q.sendRatesToProxy(), merr.ErrServiceNotReady)
 	require.Equal(t, beforeVersion, q.publishedRules.Version)
-	require.Len(t, client.sent, beforeSends)
+	require.Len(t, client.sent, beforeSends+2)
+	full := client.sent[beforeSends+1]
+	require.Equal(t, proxypb.QuotaSyncMode_QUOTA_FULL, full.GetQuotaMode())
+	require.Equal(t, beforeVersion, quotasync.FromVersion(full.GetTargetVersion()))
 	require.NoError(t, check(100))
 
 	source.put(100, 100)

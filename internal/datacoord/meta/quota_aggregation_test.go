@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -249,6 +251,10 @@ func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
 				require.EqualValues(t, 0, testutil.ToFloat64(metrics.DataCoordSegmentBinLogFileCount.WithLabelValues(metrics.AllLabel)))
 			} else {
 				require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentBinLogFileCount))
+				partialDeletes := mockey.Mock((*prometheus.MetricVec).DeletePartialMatch).Build()
+				defer partialDeletes.UnPatch()
+				require.EqualValues(t, 200, m.GetQuotaInfo().TotalBinlogSize)
+				require.Zero(t, partialDeletes.Times(), "a full refresh rescanned series for removed collections")
 			}
 			require.EqualValues(t, 200, m.Segments.ReadQuotaSnapshot(false).TotalBytes)
 			setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "false")

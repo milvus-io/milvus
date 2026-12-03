@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/quotasync"
+	rlinternal "github.com/milvus-io/milvus/internal/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -154,6 +155,46 @@ func TestQuotaSyncFullPrunesRemovedScopes(t *testing.T) {
 	after, ok = lazyNode.GetLimiters().Get(internalpb.RateType_DMLInsert)
 	require.True(t, ok)
 	require.Same(t, lazyBucket, after)
+}
+
+func TestQuotaSyncFullDuringPartitionCreation(t *testing.T) {
+	limiter, publisher, collection := quotaSyncFixture(t)
+	full := publisher.Full()
+	applyQuotaTest(t, limiter, full, quotasync.Applied)
+
+	const partitionID int64 = 1000
+	const rateType = internalpb.RateType_DMLInsert
+	full.TargetVersion.Seq++
+	for _, rate := range full.ScopeDefaults[int32(internalpb.RateScope_Partition)].Rates {
+		if rate.Rt == rateType {
+			rate.R = 0
+		}
+	}
+
+	creating := make(chan struct{})
+	applied := make(chan struct{})
+	created := make(chan struct{})
+	go func() {
+		defer close(created)
+		limiter.rateLimiter.GetOrCreatePartitionLimiters(collection.DB, collection.Collection, partitionID,
+			limiter.quotaFactory(internalpb.RateScope_Database),
+			limiter.quotaFactory(internalpb.RateScope_Collection),
+			func() *rlinternal.RateLimiterNode {
+				node := limiter.quotaFactory(internalpb.RateScope_Partition)()
+				creating <- struct{}{}
+				select {
+				case <-applied:
+				case <-time.After(100 * time.Millisecond):
+				}
+				return node
+			})
+	}()
+	<-creating
+	applyQuotaTest(t, limiter, full, quotasync.Applied)
+	close(applied)
+	<-created
+	err := limiter.Check(collection.DB, map[int64][]int64{collection.Collection: {partitionID}}, rateType, 1)
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
 }
 
 func TestQuotaSyncValidationRestartAndTokens(t *testing.T) {
