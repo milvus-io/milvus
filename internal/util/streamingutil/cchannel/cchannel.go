@@ -51,13 +51,14 @@ func Register(ctx context.Context) func() {
 				reader = streamingcatalog.NewCChannelReader(store)
 			}
 			meta, err := reader.GetCChannel(ctx)
-			if err == nil && meta.GetPchannel() == "" {
+			if err != nil {
+				return err
+			}
+			if meta.GetPchannel() == "" {
 				return merr.WrapErrServiceNotReadyMsg("missing control PChannel binding")
 			}
-			if err == nil {
-				l.name = funcutil.GetControlChannel(meta.Pchannel)
-			}
-			return err
+			l.name = funcutil.GetControlChannel(meta.Pchannel)
+			return nil
 		}, backoff.WithContext(delay, ctx), func(err error, _ time.Duration) {
 			mlog.RatedWarn(ctx, 10, "waiting for control channel binding", mlog.Err(err))
 		})

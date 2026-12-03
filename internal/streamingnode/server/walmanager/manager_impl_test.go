@@ -228,18 +228,15 @@ func TestPublishFencedWriter(t *testing.T) {
 	writer := &sessionWriter{channel: types.PChannelInfo{Name: "p", Term: 1}, fenced: make(chan struct{})}
 	m := newManager(&sessionOpener{writer: writer})
 	defer m.Close()
-	m.routeChanged = make(routeChanges, 1)
 	published := make(chan map[string]int64, 8)
-	m.publisher.Go(func() {
-		failed := false
-		m.publishRoutes(func(_ context.Context, terms map[string]int64) error {
-			if !failed {
-				failed = true
-				return context.DeadlineExceeded
-			}
-			published <- terms
-			return nil
-		})
+	failed := false
+	m.startPublishing(func(_ context.Context, terms map[string]int64) error {
+		if !failed {
+			failed = true
+			return context.DeadlineExceeded
+		}
+		published <- terms
+		return nil
 	})
 	require.NoError(t, m.Open(t.Context(), writer.channel))
 	expect := func(terms map[string]int64) {

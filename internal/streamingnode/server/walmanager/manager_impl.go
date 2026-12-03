@@ -31,8 +31,7 @@ func OpenManager(publish func(context.Context, map[string]int64) error) (Manager
 	// Create dynamic opener directly with interceptors
 	opener := adaptor.NewOpenerAdaptor(newInterceptorBuilders())
 	m := newManager(opener)
-	m.routeChanged = make(routeChanges, 1)
-	m.publisher.Go(func() { m.publishRoutes(publish) })
+	m.startPublishing(publish)
 	return m, nil
 }
 
@@ -80,6 +79,11 @@ type managerImpl struct {
 	cancelOpening context.CancelFunc // cancels openingCtx.
 }
 
+func (m *managerImpl) startPublishing(publish func(context.Context, map[string]int64) error) {
+	m.routeChanged = make(routeChanges, 1)
+	m.publisher.Go(func() { m.publishRoutes(publish) })
+}
+
 // publishRoutes coalesces WAL transitions. On failure it takes a fresh snapshot
 // before retrying, so an etcd outage cannot serialize or stall WAL handoff.
 func (m *managerImpl) publishRoutes(publish func(context.Context, map[string]int64) error) {
@@ -97,11 +101,11 @@ func (m *managerImpl) publishRoutes(publish func(context.Context, map[string]int
 				}
 				return true
 			})
-			if err := publish(m.openingCtx, terms); err == nil {
+			err := publish(m.openingCtx, terms)
+			if err == nil {
 				break
-			} else {
-				m.logger.Warn(m.openingCtx, "failed to publish WAL session routes", mlog.Err(err))
 			}
+			m.logger.Warn(m.openingCtx, "failed to publish WAL session routes", mlog.Err(err))
 			select {
 			case <-m.openingCtx.Done():
 				return
