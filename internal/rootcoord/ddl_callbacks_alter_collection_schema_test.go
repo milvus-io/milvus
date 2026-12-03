@@ -2577,3 +2577,33 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, proto.Equal(beforeSchema, after.ToCollectionSchemaPB()), "rejected child addition must not change collection metadata")
 }
+
+func TestPrepareAlterSchemaAddFieldVarCharArrayTextMatch(t *testing.T) {
+	coll := &model.Collection{Name: "test_coll"}
+	newPlan := func(params ...*commonpb.KeyValuePair) *schemautil.AlterSchemaAddPlan {
+		return &schemautil.AlterSchemaAddPlan{
+			Kind: schemautil.AlterSchemaAddField,
+			Field: &schemapb.FieldSchema{
+				Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true,
+				TypeParams: append([]*commonpb.KeyValuePair{
+					{Key: common.MaxCapacityKey, Value: "4"},
+					{Key: common.MaxLengthKey, Value: "32"},
+				}, params...),
+			},
+		}
+	}
+
+	err := prepareAlterSchemaAddField(coll, newPlan(
+		&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+		&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"},
+	))
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.ArrayTextMatchKey)
+
+	plan := newPlan(
+		&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+		&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+	)
+	require.NoError(t, prepareAlterSchemaAddField(coll, plan))
+	require.True(t, typeutil.IsTextMatchEnabled(plan.Field))
+}

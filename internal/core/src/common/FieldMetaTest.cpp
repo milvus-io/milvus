@@ -43,24 +43,28 @@ TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
         param->set_key(key);
         param->set_value("true");
     }
-    for (const auto* marker : {"", "false", "TRUE", "1", "true"}) {
-        auto candidate = field;
-        if (*marker) {
-            auto* param = candidate.add_type_params();
-            param->set_key("__array_text_match__");
-            param->set_value(marker);
+    for (const auto* name : {"reviews[body]", "tags"}) {
+        SCOPED_TRACE(name);
+        field.set_name(name);
+        for (const auto* marker : {"", "false", "TRUE", "1", "true"}) {
+            auto candidate = field;
+            if (*marker) {
+                auto* param = candidate.add_type_params();
+                param->set_key("__array_text_match__");
+                param->set_value(marker);
+            }
+            const auto meta = FieldMeta::ParseFrom(candidate);
+            const bool enabled = std::string_view(marker) == "true";
+            EXPECT_EQ(meta.enable_analyzer(), enabled);
+            EXPECT_EQ(meta.enable_match(), enabled);
+            if (enabled) {
+                EXPECT_EQ(meta.get_analyzer_params(), "{}");
+            } else {
+                EXPECT_THROW(meta.get_analyzer_params(), SegcoreError);
+            }
+            const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
+            EXPECT_EQ(round_trip.enable_match(), enabled);
         }
-        const auto meta = FieldMeta::ParseFrom(candidate);
-        const bool enabled = std::string_view(marker) == "true";
-        EXPECT_EQ(meta.enable_analyzer(), enabled);
-        EXPECT_EQ(meta.enable_match(), enabled);
-        if (enabled) {
-            EXPECT_EQ(meta.get_analyzer_params(), "{}");
-        } else {
-            EXPECT_THROW(meta.get_analyzer_params(), SegcoreError);
-        }
-        const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
-        EXPECT_EQ(round_trip.enable_match(), enabled);
     }
     field.set_data_type(proto::schema::DataType::VarChar);
     field.clear_element_type();
