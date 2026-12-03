@@ -561,9 +561,9 @@ func TestJSONFlatPreparedReadinessWaitsForSchema(t *testing.T) {
 
 func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 	// EnableSortCompaction defaults to true; keep EnableCompaction at its
-	// default true so enableSortCompaction() is true. On this branch the
-	// default PK-ready policy (auto) falls back to sorted; the
-	// pk_indexed-preferred flip ships in the follow-up step.
+	// default true so enableSortCompaction() is true. The default PK-ready
+	// policy (auto) resolves pk_indexed-preferred: sortCompaction.enable=true
+	// -> either (decision 2026-12-03).
 	coll := readinessCollection(readinessCollID, readinessVectorSchema())
 	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, nil)
 	r := readinessMeta(coll, im).PrepareReadiness(coll)
@@ -571,7 +571,7 @@ func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 	require.True(t, r.RequireSorted)
 
 	seg := readyFlushedSegment(1)
-	require.False(t, r.PKLookupReady(seg), "unsorted segment without a PK lookup artifact is not ready under the sorted policy")
+	require.False(t, r.PKLookupReady(seg), "unsorted segment without an artifact is not PK-lookup-ready under the default policy")
 
 	seg.IsSorted = true
 	require.True(t, r.PKLookupReady(seg))
@@ -596,10 +596,13 @@ func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 		return newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, map[int64][]*model.SegmentIndex{segID: rows})
 	}
 
-	t.Run("auto policy defaults to sorted", func(t *testing.T) {
+	t.Run("auto policy resolves pk_indexed-preferred", func(t *testing.T) {
 		ra := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
 		require.True(t, ra.RequireSorted)
-		require.False(t, ra.PKLookupReady(seg), "auto resolves to the strict sorted policy: a pk_indexed artifact does not exempt an unsorted segment")
+		require.True(t, ra.PKLookupReady(seg), "auto resolves to either: a persisted pk_indexed artifact satisfies the access path")
+
+		notPersisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_InProgress)).PrepareReadiness(coll)
+		require.False(t, notPersisted.PKLookupReady(seg), "pk_indexed without a persisted artifact is not ready under either")
 	})
 
 	t.Run("sorted policy rejects pk_indexed", func(t *testing.T) {
@@ -674,6 +677,18 @@ func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 		r2 := readinessMeta(coll, im).PrepareReadiness(coll)
 		require.False(t, r2.RequireSorted)
 		require.True(t, r2.PKLookupReady(readyFlushedSegment(2)))
+	})
+
+	t.Run("unknown policy degrades to the legacy fallback", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "typo")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		ru := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, ru.RequireSorted)
+		require.False(t, ru.PKLookupReady(seg), "a typo never over-permits readiness: unknown resolves to the legacy sorted policy, not either")
+
+		sorted := seg.Clone()
+		sorted.IsSorted = true
+		require.True(t, ru.PKLookupReady(sorted), "a sorted segment is ready under the legacy fallback")
 	})
 
 	t.Run("external collection exempts", func(t *testing.T) {
