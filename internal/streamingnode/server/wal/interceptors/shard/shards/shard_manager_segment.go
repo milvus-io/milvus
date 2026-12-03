@@ -157,13 +157,10 @@ func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey Parti
 // It will be used for message like ManualFlush, SchemaChange, TruncateCollection operations that want the exists segment to be flushed.
 // !!! The returned segmentIDs may be is on-flushing state(which is on-flushing, a segmentFlushWorker is running, but not send into wal yet)
 // !!! The caller should promise the returned segmentIDs to be flushed.
-func (m *shardManagerImpl) FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64, checks ...func([]int64) error) ([]int64, error) {
+func (m *shardManagerImpl) FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64) ([]int64, error) {
 	logger := m.Logger().With(mlog.FieldCollectionID(collectionID), mlog.Uint64("timetick", timetick))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.checkFlushHeader(collectionID, timetick, checks); err != nil {
-		return nil, err
-	}
 	segmentIDs, err := m.flushAndFenceSegmentAllocUntil(collectionID, timetick)
 	if err != nil {
 		return nil, err
@@ -279,32 +276,4 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 		m.metrics.ObserveInsert(req.ModifiedMetrics.Rows, req.ModifiedMetrics.BinarySize)
 	}
 	return results, nil
-}
-
-// checkFlushHeader runs admission against the complete segment list while m.mu
-// is held, before flushing or fencing any partition. A failed check has no shard
-// side effects. Callers may populate their message header in the check.
-func (m *shardManagerImpl) checkFlushHeader(collectionID int64, timetick uint64, checks []func([]int64) error) error {
-	if err := m.checkIfCollectionExists(collectionID); err != nil {
-		return err
-	}
-	if len(checks) == 0 {
-		return nil
-	}
-	var ids []int64
-	for partitionID := range m.collections[collectionID].PartitionIDs {
-		pm := m.partitionManagers[PartitionUniqueKey{CollectionID: collectionID, PartitionID: partitionID}]
-		if pm == nil || timetick <= pm.fencedAssignTimeTick {
-			continue
-		}
-		for id := range pm.segments {
-			ids = append(ids, id)
-		}
-	}
-	for _, check := range checks {
-		if err := check(ids); err != nil {
-			return err
-		}
-	}
-	return nil
 }

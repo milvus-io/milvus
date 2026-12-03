@@ -35,6 +35,24 @@ There is no separate Upsert flags validator. Ordinary CChannel messages skip
 shard effects; the existing PChannel-level exception remains.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
+## Physical record budget
+
+Before segment assignment or delete accounting, the shard handler checks the
+message's properties against the append attempt's budget. Insert V2/Upsert and
+legacy Insert reserve a conservative encoded growth bound for each partition's
+binary size and receiving-cluster segment ID. The check uses the already decoded
+partition count and property lengths; it does not clone or re-encode a header.
+A rejected DML reaches neither accounting nor downstream CAS tracking.
+
+Flush/schema DDL instead fills the complete local segment list normally, without
+pre-mutation size callbacks. AlterCollection schema changes overwrite source IDs
+even when the local list is empty. Complete headers for AlterCollection,
+SchemaChange, ManualFlush and TruncateCollection must fit one physical record;
+the adaptor panics on a budget violation before entering backend retries. It must
+not return an ordinary size rejection after schema/fence mutations and continue
+serving with state absent from the WAL. Deployment sizing must keep these internal
+headers within the configured budget; panic does not repair persistent oversizing.
+
 ## Seal Policies
 
 Growing segments are sealed when any registered policy triggers. See `internal/streamingnode/server/wal/interceptors/shard/policy/seal_policy.go` for the full list of policies.

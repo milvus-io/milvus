@@ -148,7 +148,7 @@ func (m *shardManagerImpl) DropCollection(msg message.ImmutableDropCollectionMes
 
 // AlterCollection handles the alter collection message.
 // It updates the schema if present, all within one critical region before WAL append.
-func (m *shardManagerImpl) AlterCollection(msg message.MutableAlterCollectionMessageV2, checks ...func([]int64) error) ([]int64, error) {
+func (m *shardManagerImpl) AlterCollection(msg message.MutableAlterCollectionMessageV2) ([]int64, error) {
 	header := msg.Header()
 	collectionID := header.CollectionId
 	timetick := msg.TimeTick()
@@ -166,9 +166,6 @@ func (m *shardManagerImpl) AlterCollection(msg message.MutableAlterCollectionMes
 	// updates still replace the current schema snapshot under the same lock.
 	var segmentIDs []int64
 	if messageutil.IsSchemaChange(header) {
-		if err := m.checkFlushHeader(collectionID, timetick, checks); err != nil {
-			return nil, err
-		}
 		var err error
 		segmentIDs, err = m.flushAndFenceSegmentAllocUntil(collectionID, timetick)
 		if err != nil {

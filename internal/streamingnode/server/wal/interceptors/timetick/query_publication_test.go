@@ -9,9 +9,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
@@ -19,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
@@ -35,13 +32,9 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 						initial := NewTimeTickMsg(100, id, 0, true).IntoImmutableMessage(id)
 						buffer := wab.NewWriteAheadBuffer("publication-order", resource.Resource().Logger().With(), 1024, time.Minute, initial)
 						defer buffer.Close()
-						future := syncutil.NewFuture[wal.WAL]()
-						backend := mock_wal.NewMockWAL(t)
-						backend.EXPECT().WALName().Return(message.WALNamePulsar).Maybe()
-						future.Set(backend)
 						operator := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{
 							ChannelInfo: types.PChannelInfo{Name: "publication-order"}, LastTimeTickMessage: initial,
-							LastConfirmedMessageID: id, MVCCManager: cm, WriteAheadBuffer: buffer, WAL: future,
+							LastConfirmedMessageID: id, MVCCManager: cm, WriteAheadBuffer: buffer,
 						})
 						defer operator.Close()
 						expected := mvcc.QueryVChannelMVCC{GrowingTimetick: 100, TransformingTimetick: 100}

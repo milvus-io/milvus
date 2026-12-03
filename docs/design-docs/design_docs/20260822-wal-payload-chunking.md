@@ -22,7 +22,29 @@ A chunk is not a valid standalone body. The Produce ingress keeps its existing r
 
 The payload budget subtracts the encoded message properties as well as `pulsar.messageReserveSize`, shared across backends despite the configuration name. Properties are charged twice because Pulsar batch metadata repeats the first record's properties; this is conservative for Kafka and Woodpecker. The reserve defaults to 64 KiB and remains available for framing, trace propagation, TimeTick/Txn metadata and chunk markers. A valid reserve is at least 1 KiB and leaves at least 4 KiB under the active limit for control-message properties, interceptor growth and payload. Invalid reserve values use the existing normalized fallback. The configured budget cache refreshes within one second; property sizes are evaluated for each message.
 
-Admission rejects properties that leave no payload budget before interceptors change write state. Insert V2/Upsert admission includes the maximum encoded binary-size and segment-ID growth for every partition, plus 1 KiB for the bounded TimeTick, last-confirmed MessageID and TxnContext properties added by interceptors. Admission and the shared budget cache run only under the WAL lock, after any backend switch. Volatile confirmations carrying the internal NotPersisted hint bypass physical admission. Header-growing DDL populates and validates its complete segment list under the shard lock before flushing/fencing or changing schema. Persisted MVCCBarriers limit scopes by encoded record size; the inspector retains the remaining waiters for subsequent heartbeats. Physical chunking uses the final properties and rejects an impossible record before calling the backend. This does not negotiate external broker limits or change the existing live-configuration/retry boundary below.
+The lock interceptor captures the active backend/config budget under the WAL lock,
+after any backend switch; it does not perform generic message admission. Shard DML
+checks and final chunking use the same budget for that attempt. Redo captures a
+fresh value. Before segment assignment or delete accounting, the shard handler
+rejects properties that leave insufficient space. It reserves at most 64 encoded
+bytes per partition for binary-size and segment-ID growth, plus 1 KiB for bounded
+metadata and enclosing encoding lengths. This calculation reuses the decoded
+partition count and property lengths without cloning or marshaling headers.
+
+AlterCollection, SchemaChange, ManualFlush and TruncateCollection fill the local
+segment list without pre-mutation size callbacks. Replicated messages replace
+source-local IDs directly, including an empty local list. These complete DDL
+headers, TimeTick, RecoveryBarrier and MVCCBarrier properties must fit one physical
+record. A final budget violation panics before backend retries rather than returning
+a normal failure after state mutation. This is a deployment/invariant constraint,
+not automatic recovery from oversized headers. Other message types retain normal
+size errors. Physical chunking still uses actual final properties to size payloads.
+
+Each MVCCBarrier contains every pending scope in one message; scopes are never
+split into batches. Volatile confirmations carrying the internal NotPersisted hint
+skip physical budget capture and append. Control messages do not need the DML
+assignment/headroom reserve. None of these checks negotiate external broker limits
+or change the existing live-configuration/retry boundary below.
 
 The backend retry loop retains the same TimeTick and chunk bytes until success or writer shutdown/fencing. It does not shrink an already-retrying record after a live configuration change. A misconfigured external cap can therefore still cause retries. No new retry policy is part of chunking.
 

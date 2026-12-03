@@ -51,10 +51,12 @@ Every TimeTick transitions: **Allocated** → **Confirmed** → **Synced**.
 The WriteAheadBuffer (WAB) queues every MVCCBarrier, including volatile
 barriers, behind its ordered data prefix. Only ordinary volatile TimeTicks may
 coalesce into the latest confirmation. The inspector retains pending scoped
-requests only; it does not keep carrying scopes from previously published barriers. Persisted
-barriers publish a prefix of pending scopes that fits the active physical record
-budget; only that prefix completes its waiters. Remaining scopes stay with the
-inspector for the next heartbeat. Volatile barriers bypass physical admission.
+requests only; it does not keep carrying scopes from previously published barriers.
+Each MVCCBarrier carries all pending scopes in one message. Its Properties must
+fit a single physical WAL record. A budget rejection at final append is a
+should-not-happen invariant violation and panics; scopes are never split into batches. Volatile barriers bypass physical
+checks and append, so this invariant does not constrain their size. Other
+send failures retain the existing retry path and complete no scoped waiters.
 
 RecoveryStorage acknowledges a complete consumed prefix after observing a
 confirmation, including Summary coverage and ordered VChannel query-barrier

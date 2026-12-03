@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -55,83 +56,6 @@ func TestChunkBudgetAccountsForLargeProperties(t *testing.T) {
 	}
 }
 
-func TestPropertiesTooLargeRejectedUnderWALLock(t *testing.T) {
-	resource.InitForTest(t)
-	params := paramtable.Get()
-	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
-	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
-	gate := &fenceTestGateInterceptor{insertEntered: make(chan struct{}), releaseInsert: make(chan struct{})}
-	close(gate.releaseInsert)
-	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("must not reach backend")
-		return nil, nil
-	})}
-	w := newFenceTestWAL(t, backend, gate)
-	raw := newOversizedTestInsertMessage(t, 1)
-	raw.Properties().ToRawMap()["oversized"] = strings.Repeat("p", 262144)
-	_, err := w.Append(t.Context(), raw)
-	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-	select {
-	case <-gate.insertEntered:
-	default:
-		t.Fatal("expected admission after acquiring the interceptor lock")
-	}
-}
-
-func TestAdmissionBudgetsFinalPartitionAssignments(t *testing.T) {
-	resource.InitForTest(t)
-	params := paramtable.Get()
-	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
-	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
-	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("must not append")
-		return nil, nil
-	})}
-	w := newFenceTestWAL(t, backend)
-	partitions := make([]*message.PartitionSegmentAssignment, 3000)
-	for i := range partitions {
-		partitions[i] = &message.PartitionSegmentAssignment{PartitionId: int64(i + 1), Rows: 1}
-	}
-	for _, upsert := range []bool{false, true} {
-		var raw message.MutableMessage
-		if upsert {
-			raw = message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: partitions}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
-		} else {
-			raw = message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable()
-		}
-		_, err := interceptors.RecordPayloadBudget(raw, w.chunkPayloadSize())
-		require.NoError(t, err, "unassigned header itself fits")
-		before := raw.Properties().ToRawMap()["_h"]
-		err = validateRecordProperties(raw, w.chunkPayloadSize())
-		require.Error(t, err, "reserve assignment growth before changing shard state")
-		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-		require.Equal(t, before, raw.Properties().ToRawMap()["_h"])
-	}
-}
-
-func TestAdmissionLeavesRoomForInterceptorProperties(t *testing.T) {
-	resource.InitForTest(t)
-	params := paramtable.Get()
-	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
-	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
-	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("must not append")
-		return nil, nil
-	})}
-	w := newFenceTestWAL(t, backend)
-	raw := newOversizedTestInsertMessage(t, 1)
-	// Leave a positive final payload budget, but not enough room for the
-	// properties that TimeTick adds after admission.
-	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", (w.chunkPayloadSize()-512)/2)
-	budget, err := interceptors.RecordPayloadBudget(raw, w.chunkPayloadSize())
-	require.NoError(t, err)
-	require.Positive(t, budget)
-	require.Less(t, budget, 1024)
-	_, err = w.Append(t.Context(), raw)
-	require.ErrorContains(t, err, "interceptor metadata")
-	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-}
-
 func TestVolatileBarrierBypassesPhysicalAdmission(t *testing.T) {
 	backend := &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		t.Fatal("volatile barrier reached backend")
@@ -146,7 +70,45 @@ func TestVolatileBarrierBypassesPhysicalAdmission(t *testing.T) {
 	require.Zero(t, w.chunkPayloadSizeAt.Load(), "a volatile append must not touch the physical budget cache")
 }
 
-func TestRecordAdmissionWaitsForWALLock(t *testing.T) {
+func TestPersistedBarrierPropertyBudgetInvariant(t *testing.T) {
+	for _, oversized := range []bool{false, true} {
+		t.Run(strconv.FormatBool(oversized), func(t *testing.T) {
+			persisted := false
+			w := newFenceTestWAL(t, &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+				persisted = true
+				return finishFenceTestAppend(ctx, 2), nil
+			})})
+			params := paramtable.Get()
+			require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
+			require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, "258048"))
+			t.Cleanup(func() {
+				require.NoError(t, params.Reset(params.PulsarCfg.MaxMessageSize.Key))
+				require.NoError(t, params.Reset(params.PulsarCfg.MessageReserveSize.Key))
+			})
+			msg := message.NewMVCCBarrierMessageBuilderV2().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v"}}).
+				WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(2).WithLastConfirmed(walimplstest.NewTestMessageID(1))
+			if oversized {
+				message.MustAsMutableMVCCBarrierMessageV2(msg).OverwriteHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{strings.Repeat("v", 3000)}})
+				require.PanicsWithError(t, status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget").Error(), func() {
+					_, _ = w.Append(t.Context(), msg)
+				})
+				require.False(t, persisted)
+			} else {
+				// Control messages no longer need the DML assignment/headroom reserve.
+				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 1500)
+				remaining, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
+				require.NoError(t, err)
+				require.Positive(t, remaining)
+				require.LessOrEqual(t, remaining, paramtable.WALRecordPropertyGrowthReserve)
+				_, err = w.Append(t.Context(), msg)
+				require.NoError(t, err)
+				require.True(t, persisted)
+			}
+		})
+	}
+}
+
+func TestRecordBudgetCaptureWaitsForWALLock(t *testing.T) {
 	gate := &fenceTestGateInterceptor{insertEntered: make(chan struct{}), releaseInsert: make(chan struct{})}
 	w := newFenceTestWAL(t, &chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
 		return finishFenceTestAppend(ctx, 1), nil

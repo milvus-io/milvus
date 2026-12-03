@@ -196,12 +196,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	// Budget cache reads and writes must be under the WAL lock, like AlterWAL
 	// invalidation. Volatile confirmations never reach the physical backend.
 	if utility.GetNotPersisted(ctx) == nil {
-		ctx = interceptors.WithRecordPropertiesCheck(ctx, func() interceptors.RecordPropertiesCheck {
-			budget := w.chunkPayloadSize()
-			return interceptors.RecordPropertiesCheck{Budget: budget, Check: func(msg message.MutableMessage) error {
-				return validateRecordProperties(msg, budget)
-			}}
-		})
+		ctx = interceptors.WithRecordBudget(ctx, w.chunkPayloadSize)
 	}
 	ctx = redo.WithCallerContext(ctx)
 

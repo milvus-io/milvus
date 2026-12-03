@@ -464,39 +464,15 @@ func TestTopologyChangeAbortAfterAppend(t *testing.T) {
 	}
 }
 
-func TestRecordPropertiesRecheckedUnderWALLock(t *testing.T) {
-	expected := errors.New("properties exceed the new backend budget")
-	interceptor := newRowLockTestInterceptor(testRowLock(func(context.Context, message.MutableMessage) (context.Context, func(), error) {
-		t.Fatal("budget rejection must precede row locks and CAS state")
-		return nil, nil, nil
-	}))
-	checked := false
-	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func() interceptors.RecordPropertiesCheck {
-		return interceptors.RecordPropertiesCheck{Check: func(message.MutableMessage) error {
-			checked = true
-			require.False(t, interceptor.glock.TryLock(), "the backend cannot switch during validation")
-			return expected
-		}}
-	})
-	_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("rejected properties reached append")
-		return nil, nil
-	})
-	require.True(t, checked)
-	require.ErrorIs(t, err, expected)
-	require.True(t, interceptor.glock.TryLock())
-	interceptor.glock.Unlock()
-}
-
 func TestRecordBudgetCapturedPerLockAttempt(t *testing.T) {
 	interceptor := newTestInterceptor()
 	budget := 0 // An unbounded backend is a real snapshot, not a missing value.
 	captures := 0
-	ctx := interceptors.WithRecordPropertiesCheck(t.Context(), func() interceptors.RecordPropertiesCheck {
+	ctx := interceptors.WithRecordBudget(t.Context(), func() int {
 		require.False(t, interceptor.glock.TryLock(), "capture after excluding AlterWAL")
 		captures++
 		captured := budget
-		return interceptors.RecordPropertiesCheck{Budget: captured, Check: func(message.MutableMessage) error { return nil }}
+		return captured
 	})
 	for _, expected := range []int{0, 4096} {
 		_, err := interceptor.DoAppend(ctx, newLockTestInsertMessage(testVChannel), func(attempt context.Context, _ message.MutableMessage) (message.MessageID, error) {
