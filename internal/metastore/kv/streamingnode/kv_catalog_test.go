@@ -3,8 +3,9 @@ package streamingnode
 import (
 	"context"
 	"path"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -110,10 +111,12 @@ func TestCatalogQueryViews(t *testing.T) {
 
 func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 	metaKV := &etcdkv.EmbedEtcdKV{}
-	var attempts atomic.Int32
+	const failures = 20 // Enough retries to reach the maximum backoff.
+	var attempts []time.Time
 	mockWrite := mockey.Mock((*etcdkv.EmbedEtcdKV).MultiSaveAndRemove).
 		To(func(_ *etcdkv.EmbedEtcdKV, _ context.Context, _ map[string]string, _ []string, _ ...predicates.Predicate) error {
-			if attempts.Add(1) == 1 {
+			attempts = append(attempts, time.Now())
+			if len(attempts) <= failures {
 				return merr.WrapErrServiceUnavailableMsg("injected metastore failure")
 			}
 			return nil
@@ -136,8 +139,15 @@ func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 
 	c := mockWriter(metaKV)
 
-	require.NoError(t, c.SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
-	assert.Equal(t, int32(2), attempts.Load())
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, c.SaveQueryViews(t.Context(), "p1", []*viewpb.QueryViewOfShard{view}))
+		require.Len(t, attempts, failures+1)
+		// Both the initial interval and the cap include up to 50% jitter.
+		require.LessOrEqual(t, attempts[1].Sub(attempts[0]), 15*time.Millisecond)
+		for i := 1; i < len(attempts); i++ {
+			require.LessOrEqual(t, attempts[i].Sub(attempts[i-1]), 1500*time.Millisecond)
+		}
+	})
 }
 
 func TestBuildQueryViewKeyRejectsMismatchedIdentity(t *testing.T) {
