@@ -82,15 +82,14 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 
 			withFilter := (plan.GetVectorAnns().GetPredicates() != nil)
 			params = map[string]any{
-				common.TopKKey:                queryInfo.GetTopk(),
-				common.SearchParamKey:         queryInfo.GetSearchParams(),
-				common.SegmentNumKey:          estSegmentNum,
-				common.WithFilterKey:          withFilter && !isSecondStageSearch,
-				common.DataTypeKey:            int32(plan.GetVectorAnns().GetVectorType()),
-				common.WithOptimizeKey:        paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
-				common.CollectionKey:          req.GetReq().GetCollectionID(),
-				common.RecallEvalKey:          req.GetReq().GetIsRecallEvaluation(),
-				common.AutoIterativeFilterKey: autoIterative,
+				common.TopKKey:         queryInfo.GetTopk(),
+				common.SearchParamKey:  queryInfo.GetSearchParams(),
+				common.SegmentNumKey:   estSegmentNum,
+				common.WithFilterKey:   withFilter && !isSecondStageSearch,
+				common.DataTypeKey:     int32(plan.GetVectorAnns().GetVectorType()),
+				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
+				common.CollectionKey:   req.GetReq().GetCollectionID(),
+				common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
 			}
 			if withFilter && channelNum > 1 {
 				params[common.ChannelNumKey] = channelNum

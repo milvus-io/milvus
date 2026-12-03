@@ -111,7 +111,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 
 		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 8, false, func(int64) int64 { return 768 }, "HNSW")
 		require.NoError(t, err)
-		assert.Equal(t, true, hook.lastRunParams[common.AutoIterativeFilterKey])
+		assert.Equal(t, true, hook.lastRunParams[common.WithFilterKey])
 
 		var outPlan planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(optimized.GetReq().GetSerializedExprPlan(), &outPlan))
