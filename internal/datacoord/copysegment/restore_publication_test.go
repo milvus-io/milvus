@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -370,6 +371,221 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			checker.finishJob(job, 2)
 			require.False(t, m.GetSegment(ctx, targetSegment).GetIsImporting())
 			require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copies.GetJob(ctx, job.GetJobId()).GetState())
+		})
+	}
+}
+
+type restoreSnapshotReadFault struct {
+	storage.ChunkManager
+	err error
+}
+
+func (cm *restoreSnapshotReadFault) Read(ctx context.Context, filePath string) ([]byte, error) {
+	if err := cm.err; err != nil {
+		cm.err = nil
+		return nil, err
+	}
+	return cm.ChunkManager.Read(ctx, filePath)
+}
+
+func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		marked         bool
+		current        bool
+		ordinary       bool
+		fileless       bool
+		noTargetSchema bool
+		warm           bool
+		installed      bool
+		readErr        error
+		badMapping     string
+		badDescriptor  bool
+		wantFailure    string
+	}{
+		{name: "marked second target", marked: true, wantFailure: "legacy row-domain"},
+		{name: "unmarked"},
+		{name: "reuses cached snapshot", warm: true},
+		{name: "current dispatch", current: true},
+		{name: "ordinary scalar", ordinary: true},
+		{name: "no returned index files", fileless: true, marked: true},
+		{name: "uses source schema when target schema unavailable", noTargetSchema: true, marked: true, wantFailure: "legacy row-domain"},
+		{name: "installed marked target", marked: true, installed: true},
+		{name: "transient throttle", readErr: merr.ErrIoTooManyRequests},
+		{name: "missing snapshot object", readErr: merr.ErrIoKeyNotFound, wantFailure: "key not found"},
+		{name: "duplicate target mapping", badMapping: "duplicate", wantFailure: "duplicate source mappings"},
+		{name: "missing target mapping", badMapping: "missing", wantFailure: "missing source segment"},
+		{name: "missing source index", badDescriptor: true, wantFailure: "no matching snapshot index"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const collectionID, fieldID, indexID = 100, 101, 301
+			ctx := t.Context()
+			index.SetMigrationTestParam(t, &paramtable.Get().DataCoordCfg.SegmentChangeEnabled, "false")
+			meta.DrainBuildIndexChForTest()
+			t.Cleanup(func() { meta.DrainBuildIndexChForTest(); meta.DrainStatsBuildChForTest() })
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: cm.RootPath()}
+			schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+				FieldID: 102, Fields: []*schemapb.FieldSchema{{
+					FieldID: fieldID, Name: "items[value]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32,
+				}},
+			}}}
+			if tc.ordinary {
+				schema.Fields = schema.StructArrayFields[0].Fields
+				schema.Fields[0].DataType = schemapb.DataType_Int32
+				schema.StructArrayFields = nil
+			}
+			task := CreateTestCopyTask(collectionID, 2001).(*Task)
+			task.Task.Load().NodeId = 7
+			task.Task.Load().IdMappings = append(task.GetIdMappings(), &datapb.CopySegmentIDMapping{SourceSegmentId: 2, TargetSegmentId: 2002, PartitionId: 10})
+			if tc.current {
+				UpdateCopyTaskIndexWriteToManifest(false)(task)
+			}
+			copies, m := NewCopySegmentTaskTestMeta(t, task)
+			m.ChunkManager = cm
+			if !tc.noTargetSchema {
+				m.AddCollection(&meta.CollectionInfo{ID: collectionID, Schema: schema})
+			}
+			im, err := index.NewIndexMeta(ctx, m.Catalog, []int64{collectionID})
+			require.NoError(t, err)
+			m.IndexCatalog = im
+			require.NoError(t, im.CreateIndex(ctx, &model.Index{CollectionID: collectionID, FieldID: fieldID, IndexID: indexID, IndexName: "nested"}))
+			job := NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+			job.SourceCollectionId, job.SnapshotName, job.PinId = 1, "pinned", 3
+			job.IdMappings = task.GetIdMappings()
+			require.NoError(t, copies.AddJob(ctx, job))
+			snapshot := &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{Id: 4, CollectionId: 1, Name: "pinned"},
+				Collection:   &datapb.CollectionDescription{Schema: schema},
+			}
+			resp := &datapb.QueryCopySegmentResponse{TaskID: task.GetTaskId(), State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted}
+			for _, mapping := range task.GetIdMappings() {
+				sourceID, targetID := mapping.GetSourceSegmentId(), mapping.GetTargetSegmentId()
+				segment := NewTestCopySegment(targetID)
+				segment.StorageVersion, segment.IsImporting = storage.StorageV2, true
+				require.NoError(t, m.AddSegment(ctx, segment))
+				artifact := filepath.Join(cm.RootPath(), fmt.Sprintf("index_files/%d/1/2/%d/index", sourceID+50, sourceID))
+				require.NoError(t, cm.Write(ctx, artifact, []byte("index bytes")))
+				desc := &indexpb.IndexFilePathInfo{
+					FieldID: fieldID, IndexID: 11, BuildID: sourceID + 50, IndexName: "nested", IndexType: "INVERTED", IndexVersion: 1,
+					IndexFilePaths: []string{artifact},
+				}
+				if tc.marked && sourceID == 2 {
+					desc.IndexParams = []*commonpb.KeyValuePair{{Key: common.LegacyRowDomainKey, Value: "true"}}
+				}
+				snapshot.Segments = append(snapshot.Segments, &datapb.SegmentDescription{SegmentId: sourceID, PartitionId: 2, StorageVersion: storage.StorageV2, IndexFiles: []*indexpb.IndexFilePathInfo{desc}})
+				// The copy result retains the source index ID and new build ID,
+				// but cannot carry the descriptor's row-domain marker.
+				result, files, err := importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, restoreLocalIndexCopier{LocalChunkManager: cm}, "", "",
+					&datapb.CopySegmentSource{CollectionId: 1, PartitionId: 2, SegmentId: sourceID, StorageVersion: storage.StorageV2, IndexFiles: []*indexpb.IndexFilePathInfo{desc}},
+					&datapb.CopySegmentTarget{CollectionId: collectionID, PartitionId: 10, SegmentId: targetID, TargetRootPath: cm.RootPath(), NewBuildIds: map[int64]int64{desc.GetBuildID(): sourceID + 60}}, nil)
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				require.EqualValues(t, 11, result.GetIndexInfos()[sourceID+60].GetIndexId())
+				if tc.fileless {
+					result.IndexInfos = nil
+				}
+				resp.SegmentResults = append(resp.SegmentResults, result)
+			}
+			if tc.badDescriptor {
+				snapshot.Segments[1].IndexFiles[0].IndexID = indexID
+			}
+			snapshotPath, err := snapshotstorage.NewSnapshotWriter(cm).Save(ctx, snapshot)
+			require.NoError(t, err)
+			storedTask := proto.CloneOf(task.Task.Load())
+			switch tc.badMapping {
+			case "duplicate":
+				storedTask.IdMappings = append(storedTask.IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: 1, TargetSegmentId: 2002, PartitionId: 10})
+			case "missing":
+				storedTask.IdMappings = storedTask.IdMappings[:1]
+			}
+			require.NoError(t, m.Catalog.SaveCopySegmentTask(ctx, storedTask))
+			reads, unpins := 0, 0
+			reader := snapshotstorage.NewSnapshotReader(&restoreSnapshotReadFault{ChunkManager: cm, err: tc.readErr})
+			defer mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).To(func(_ *restoreSnapshotSource, ctx context.Context, collectionID int64, name string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+				require.EqualValues(t, 1, collectionID)
+				require.Equal(t, "pinned", name)
+				require.True(t, includeSegments)
+				reads++
+				return reader.ReadSnapshot(ctx, snapshotPath, includeSegments)
+			}).Build().UnPatch()
+			defer mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(func(_ *restoreSnapshotSource, _ context.Context, pinID int64) (int64, string, int, error) {
+				require.EqualValues(t, 3, pinID)
+				unpins++
+				return 1, "pinned", 0, nil
+			}).Build().UnPatch()
+			source := &restoreSnapshotSource{}
+			copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, im, source, nil)
+			require.NoError(t, err)
+			task = copies.GetTask(ctx, task.GetTaskId()).(*Task)
+			require.Empty(t, task.GetCleanupPrefixes())
+			if tc.installed {
+				require.NoError(t, m.UpdateSegmentsInfo(ctx, meta.UpdateStatusOperator(2002, commonpb.SegmentState_Flushed)))
+			}
+			if tc.warm {
+				_, err := loadCopySnapshot(ctx, copies.GetJob(ctx, job.GetJobId()), source, nil)
+				require.NoError(t, err)
+			}
+			cluster := session.NewMockCluster(t)
+			cluster.EXPECT().QueryCopySegment(int64(7), &datapb.QueryCopySegmentRequest{TaskID: task.GetTaskId()}).Return(resp, nil)
+			task.QueryTaskOnWorker(cluster)
+			if tc.wantFailure != "" {
+				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
+				require.Contains(t, task.GetReason(), tc.wantFailure)
+				require.True(t, task.GetCleanupRequired())
+				require.Empty(t, task.GetCleanupPrefixes(), "a planless recovery must not invent cleanup ownership")
+				require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copies.GetJob(ctx, job.GetJobId()).GetState())
+				require.Equal(t, 1, unpins)
+				for i, result := range resp.GetSegmentResults() {
+					require.Equal(t, commonpb.SegmentState_Importing, m.GetSegment(ctx, result.GetSegmentId()).GetState())
+					require.False(t, im.HasBuildInfo(int64(i+61)))
+				}
+				meta.AssertNoBuildIndexEvent(t)
+				return
+			}
+			if tc.readErr != nil {
+				require.Equal(t, 1, reads)
+				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
+				require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copies.GetJob(ctx, job.GetJobId()).GetState())
+				require.False(t, im.HasBuildInfo(61))
+				require.False(t, im.HasBuildInfo(62))
+				meta.AssertNoBuildIndexEvent(t)
+				task.QueryTaskOnWorker(cluster)
+			}
+			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
+			require.False(t, task.GetCleanupRequired())
+			require.Zero(t, unpins)
+			for i, result := range resp.GetSegmentResults() {
+				require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, result.GetSegmentId()).GetState())
+				if tc.installed && i == 1 {
+					require.False(t, im.HasBuildInfo(62), "replay does not adopt a result for a finalized target")
+					continue
+				}
+				if tc.fileless {
+					require.False(t, im.HasBuildInfo(int64(i+61)))
+					continue
+				}
+				record, ok := im.GetIndexJob(int64(i + 61))
+				require.True(t, ok)
+				require.EqualValues(t, indexID, record.IndexID)
+				require.False(t, record.LegacyRowDomain)
+			}
+			wantReads := 1
+			if tc.current || tc.ordinary || tc.fileless {
+				wantReads = 0
+			} else if tc.readErr != nil {
+				wantReads = 2
+			}
+			require.Equal(t, wantReads, reads)
+			// Model loss of only the task completion record. All segment
+			// publications survived, so replay must not reread the source.
+			require.NoError(t, m.Catalog.SaveCopySegmentTask(ctx, storedTask))
+			copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, im, source, nil)
+			require.NoError(t, err)
+			task = copies.GetTask(ctx, task.GetTaskId()).(*Task)
+			task.QueryTaskOnWorker(cluster)
+			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
+			require.Equal(t, wantReads, reads)
 		})
 	}
 }

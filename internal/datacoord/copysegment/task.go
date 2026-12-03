@@ -1033,9 +1033,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		// native element-domain index from the restored data. The copy result
 		// cannot represent the legacy row-domain marker.
 		source.IndexFiles = lo.Filter(source.GetIndexFiles(), func(index *indexpb.IndexFilePathInfo, _ int) bool {
-			return !slices.ContainsFunc(index.GetIndexParams(), func(param *commonpb.KeyValuePair) bool {
-				return param.GetKey() == common.LegacyRowDomainKey && param.GetValue() == "true"
-			})
+			return !hasLegacyRowDomain(index)
 		})
 		sources = append(sources, source)
 
@@ -1236,7 +1234,8 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 // - Provides clear error messages for troubleshooting
 func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb.QueryCopySegmentResponse, copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta) error {
 	staging := Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()
-	if job := copyMeta.GetJob(ctx, task.GetJobId()); job != nil && job.(*Job).GetCreatesCollection() {
+	job := copyMeta.GetJob(ctx, task.GetJobId())
+	if job != nil && job.(*Job).GetCreatesCollection() {
 		// Restore keeps all targets importing until its L0 delete materialization
 		// completes. Publishing a group earlier would bypass that barrier.
 		staging = false
@@ -1296,6 +1295,15 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		}
 		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
 			return failCopySegmentSync(ctx, task, copyMeta, err)
+		}
+		// Only the per-task publication/cleanup lock is held here. The pinned
+		// snapshot read must finish before taking any target segment writer lock.
+		if err := validateRecoveredCopyIndexes(ctx, task, job, results, mt); err != nil {
+			if IsPermanentSnapshotError(err) || errors.IsAny(err, merr.ErrSnapshotNotFound, merr.ErrServiceUnimplemented) {
+				return failCopySegmentSync(ctx, task, copyMeta, err)
+			}
+			mlog.Warn(ctx, "retry completed copy after snapshot read failure", WrapCopySegmentTaskLog(task, mlog.Err(err))...)
+			return nil // Keep polling the surviving worker.
 		}
 		if staging {
 			expected := make(map[int64]bool, len(task.GetIdMappings()))
