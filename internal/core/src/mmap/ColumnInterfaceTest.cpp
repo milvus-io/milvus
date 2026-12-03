@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <arrow/array/builder_binary.h>
 #include <array>
 #include <cstring>
 #include <iterator>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "common/Chunk.h"
+#include "common/ChunkWriter.h"
 #include "common/GroupChunk.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnFilter.h"
@@ -41,6 +43,11 @@ using detail::OffsetLookupOptions;
 using detail::OffsetLookupStrategy;
 using detail::RawColumnPlanner;
 
+template <typename C>
+concept ExposesChunk = requires(const C& c) { c.GetChunk(nullptr, 0); };
+static_assert(!ExposesChunk<ColumnInterface>);
+static_assert(ExposesChunk<RawColumnBase>);
+
 constexpr int32_t kElementSize = 4;
 constexpr int64_t kTestFieldId = 1;
 constexpr int64_t kVectorArrayFieldId = 2;
@@ -48,7 +55,7 @@ constexpr int64_t kVectorArrayRows = 4;
 constexpr int64_t kVectorArrayDim = 2;
 
 struct ColumnFixture {
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     std::shared_ptr<std::set<cachinglayer::cid_t>> fetched;
     std::shared_ptr<std::vector<std::vector<int64_t>>> pin_requests;
     // Keeps chunk data buffers alive for the column's lifetime.
@@ -88,7 +95,7 @@ MakeTestFieldMeta(const ColumnSpec& spec) {
 }
 
 struct VectorArrayColumnFixture {
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     std::shared_ptr<void> buffer_holder;
 };
 
@@ -181,26 +188,6 @@ MakeVectorArrayChunk(char* data, size_t size) {
                                               DataType::VECTOR_FLOAT,
                                               guard,
                                               /*nullable=*/true);
-}
-
-std::vector<char>
-BuildNullableEmptyArrayChunkBuffer() {
-    constexpr int64_t row_count = 2;
-    constexpr size_t bitmap_bytes = 1;
-    constexpr size_t header_entries = row_count * 2 + 1;
-    constexpr size_t header_bytes = header_entries * sizeof(uint32_t);
-    constexpr uint32_t payload_offset = bitmap_bytes + header_bytes;
-
-    // Keep one padding byte so an empty ArrayView has a stable, non-null data
-    // pointer. Row 0 is a valid empty INT64 array; row 1 is null.
-    std::vector<char> buffer(payload_offset + 1, 0);
-    buffer[0] = 0b00000001;
-    const std::array<uint32_t, header_entries> header{
-        payload_offset, 0, payload_offset, 0, payload_offset};
-    std::memcpy(buffer.data() + bitmap_bytes,
-                header.data(),
-                header.size() * sizeof(uint32_t));
-    return buffer;
 }
 
 std::vector<char>
@@ -431,35 +418,9 @@ class ScanCountingStringColumn : public ChunkedVariableColumn<std::string> {
 };
 
 ColumnFixture
-CreateNullableEmptyArrayColumn(size_t num_cells = 1,
-                               bool wrong_last_cell = false) {
-    auto buffers = std::make_shared<std::vector<std::vector<char>>>(num_cells);
-    auto guard = std::make_shared<ChunkMmapGuard>(nullptr, 0, "");
-    std::vector<std::unique_ptr<Chunk>> chunks;
-    for (size_t i = 0; i < num_cells; ++i) {
-        if (wrong_last_cell && i + 1 == num_cells) {
-            const std::vector<bool> validity{true, false};
-            (*buffers)[i] = BuildChunkBuffer(2, &validity, true, i * 2, true);
-            chunks.emplace_back(MakeFixedChunk(
-                2, true, (*buffers)[i].data(), (*buffers)[i].size()));
-        } else {
-            (*buffers)[i] = BuildNullableEmptyArrayChunkBuffer();
-            chunks.emplace_back(
-                std::make_unique<ArrayChunk>(2,
-                                             (*buffers)[i].data(),
-                                             (*buffers)[i].size(),
-                                             DataType::INT64,
-                                             /*nullable=*/true,
-                                             guard));
-        }
-    }
-
-    auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
-    auto translator = std::make_unique<CountingChunkTranslator>(
-        std::vector<int64_t>(num_cells, 2),
-        "cc_empty_array_iface",
-        std::move(chunks),
-        fetched);
+CreateNullableArrayColumn(const std::vector<std::vector<int64_t>>& first_rows,
+                          bool wrong_last_cell = false) {
+    const auto num_cells = first_rows.size();
     FieldMeta field_meta(FieldName("array"),
                          FieldId(kTestFieldId),
                          DataType::ARRAY,
@@ -467,6 +428,35 @@ CreateNullableEmptyArrayColumn(size_t num_cells = 1,
                          /*nullable=*/true,
                          /*element_nullable=*/false,
                          std::nullopt);
+    std::shared_ptr<std::vector<char>> wrong_cell_buffer;
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    for (size_t i = 0; i < num_cells; ++i) {
+        if (wrong_last_cell && i + 1 == num_cells) {
+            const std::vector<bool> validity{true, false};
+            wrong_cell_buffer = std::make_shared<std::vector<char>>(
+                BuildChunkBuffer(2, &validity, true, i * 2, true));
+            chunks.emplace_back(MakeFixedChunk(
+                2, true, wrong_cell_buffer->data(), wrong_cell_buffer->size()));
+        } else {
+            // Each Cell has a valid INT64 array followed by a NULL row.
+            ScalarFieldProto row;
+            row.mutable_long_data()->mutable_data()->Add(first_rows[i].begin(),
+                                                         first_rows[i].end());
+            arrow::BinaryBuilder builder;
+            EXPECT_TRUE(builder.Append(row.SerializeAsString()).ok());
+            EXPECT_TRUE(builder.AppendNull().ok());
+            std::shared_ptr<arrow::Array> array;
+            EXPECT_TRUE(builder.Finish(&array).ok());
+            chunks.push_back(create_chunk(field_meta, {array}));
+        }
+    }
+
+    auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
+    auto translator = std::make_unique<CountingChunkTranslator>(
+        std::vector<int64_t>(num_cells, 2),
+        "cc_nullable_array_iface",
+        std::move(chunks),
+        fetched);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
         std::move(translator), nullptr);
     auto column =
@@ -474,7 +464,7 @@ CreateNullableEmptyArrayColumn(size_t num_cells = 1,
     return {std::move(column),
             std::move(fetched),
             std::make_shared<std::vector<std::vector<int64_t>>>(),
-            std::static_pointer_cast<void>(buffers)};
+            std::move(wrong_cell_buffer)};
 }
 
 struct ChunkedColumnFactory {
@@ -509,7 +499,7 @@ struct ChunkedColumnFactory {
         auto cell_reads = std::make_shared<std::vector<int64_t>>();
         auto column = std::make_shared<ScanCountingChunkedColumn>(
             std::move(slot), fm, pin_requests, cell_reads);
-        return {std::static_pointer_cast<ChunkedColumnInterface>(column),
+        return {std::static_pointer_cast<ChunkStorage>(column),
                 std::move(fetched),
                 std::move(pin_requests),
                 std::static_pointer_cast<void>(buffers),
@@ -558,7 +548,7 @@ struct ProxyChunkColumnFactory {
         auto cell_reads = std::make_shared<std::vector<int64_t>>();
         auto column = std::make_shared<ScanCountingProxyChunkColumn>(
             group, FieldId(kTestFieldId), fm, pin_requests, cell_reads);
-        return {std::static_pointer_cast<ChunkedColumnInterface>(column),
+        return {std::static_pointer_cast<ChunkStorage>(column),
                 std::move(fetched),
                 std::move(pin_requests),
                 std::static_pointer_cast<void>(buffers),
@@ -624,26 +614,51 @@ struct ProxyVectorArrayColumnFactory {
                      /*element_nullable=*/false);
         auto column = std::make_shared<ProxyChunkColumn>(
             group, FieldId(kVectorArrayFieldId), fm);
-        return {std::static_pointer_cast<ChunkedColumnInterface>(column),
+        return {std::static_pointer_cast<ChunkStorage>(column),
                 std::static_pointer_cast<void>(buffers)};
     }
 };
 
 bool
-IsScanRowValid(const ChunkedColumnInterface::ScanBatch& batch, int64_t offset) {
+IsScanRowValid(const ColumnInterface::ScanBatch& batch, int64_t offset) {
     return !batch.validity || batch.validity[offset];
 }
 
 }  // namespace
 
 template <typename Factory>
-class ChunkedColumnInterfaceTest : public ::testing::Test {};
+class ColumnInterfaceTest : public ::testing::Test {};
 
 using Factories =
     ::testing::Types<ChunkedColumnFactory, ProxyChunkColumnFactory>;
-TYPED_TEST_SUITE(ChunkedColumnInterfaceTest, Factories);
+TYPED_TEST_SUITE(ColumnInterfaceTest, Factories);
 
-TYPED_TEST(ChunkedColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
+TEST(ColumnInterfaceTest, RowPrefixRequiresCoverageFromSegmentZero) {
+    for (const int64_t first : {0, 2}) {
+        auto bytes = BuildChunkBuffer(3, nullptr, false, first);
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.push_back(MakeFixedChunk(3, false, bytes.data(), bytes.size()));
+        auto translator = std::make_unique<TestChunkTranslator>(
+            std::vector<int64_t>{3},
+            "row_prefix_" + std::to_string(first),
+            std::move(chunks));
+        auto* meta = static_cast<segcore::storagev1translator::CTMeta*>(
+            translator->meta());
+        meta->num_rows_until_chunk_ = {first, first + 3};
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::move(translator), nullptr);
+        ChunkedColumn column(
+            std::move(slot),
+            MakeTestFieldMeta({{3}, {}, false, DataType::INT32}));
+        EXPECT_TRUE(column.CoversRowPrefix(nullptr, 0));
+        EXPECT_EQ(column.CoversRowPrefix(nullptr, 3), first == 0);
+        EXPECT_FALSE(column.CoversRowPrefix(nullptr, 6));
+        column.PrefetchFrom(nullptr, 1, nullptr);
+        EXPECT_TRUE(column.CellsLoaded(&first, 1));
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
     ColumnSpec spec{{5, 3, 4},
                     {{true, false, true, true, false},
                      {false, false, false},
@@ -678,7 +693,28 @@ TYPED_TEST(ChunkedColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
     EXPECT_EQ(m.GetPhysicalOffset(11), 6);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, CellsLoadedDoesNotFetchCells) {
+TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
+    using Policy = ColumnInterface::GetterPinPolicy;
+    for (const auto policy : {Policy::Cache, Policy::Transient}) {
+        auto fx = TypeParam::Create({{2, 2}, {}, false, DataType::INT32});
+        const int64_t row = 3;
+        {
+            auto getter =
+                fx.column->template OpenGetter<int32_t>(nullptr, policy);
+            EXPECT_TRUE(fx.fetched->empty());
+            EXPECT_EQ(getter.GetOwn(row), 3);
+            if (fx.group) {
+                fx.group->ManualEvictCache();
+            } else {
+                fx.column->ManualEvictCache();
+            }
+            EXPECT_EQ(fx.column->CellsLoaded(&row, 1), policy == Policy::Cache);
+            EXPECT_EQ(fx.fetched->size(), 1u);
+        }
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest, CellsLoadedDoesNotFetchCells) {
     ColumnSpec spec{{5, 3, 4}, {}, /*nullable=*/false};
     auto fx = TypeParam::Create(spec);
 
@@ -688,7 +724,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, CellsLoadedDoesNotFetchCells) {
     EXPECT_TRUE(fx.fetched->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, CellsLoadedTracksFetchedCells) {
+TYPED_TEST(ColumnInterfaceTest, CellsLoadedTracksFetchedCells) {
     ColumnSpec spec{{5, 3, 4}, {}, /*nullable=*/false};
     auto fx = TypeParam::Create(spec);
 
@@ -713,7 +749,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, CellsLoadedTracksFetchedCells) {
     EXPECT_EQ(fx.fetched->count(1), 1u);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, BuildValidRowIdsNonNullableIsNoop) {
+TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsNonNullableIsNoop) {
     ColumnSpec spec{{5, 5}, {}, /*nullable=*/false};
     auto fx = TypeParam::Create(spec);
 
@@ -724,7 +760,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, BuildValidRowIdsNonNullableIsNoop) {
     EXPECT_TRUE(fx.fetched->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BulkIsValidWithoutOffsetsTraversesNullableColumn) {
     ColumnSpec spec{{3, 2},
                     {{true, false, true}, {false, true}},
@@ -750,7 +786,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
               }));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BulkVectorValueAtDefaultsToLogicalOffsetsForNullableColumn) {
     ColumnSpec spec{{5, 3, 4},
                     {{true, false, true, true, false},
@@ -772,7 +808,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(fx.fetched->count(2), 1u);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BulkValueAtDefaultsToLogicalOffsetsForNullableColumn) {
     ColumnSpec spec{{5, 3, 4},
                     {{true, false, true, true, false},
@@ -798,8 +834,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_TRUE(fx.column->GetValidData().empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           BulkVectorValueAtLogicalOffsetRejectsNullRow) {
+TYPED_TEST(ColumnInterfaceTest, BulkVectorValueAtLogicalOffsetRejectsNullRow) {
     ColumnSpec spec{{5}, {{true, false, true, true, false}}, true};
     auto fx = TypeParam::Create(spec);
 
@@ -861,19 +896,19 @@ TYPED_TEST(VectorArrayColumnInterfaceTest,
            DataScanReturnsLogicalVectorArrayViews) {
     auto fx = TypeParam::Create();
 
-    auto cursor = fx.column->Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0, ChunkedColumnInterface::TargetType::VectorArrayView));
+    auto cursor =
+        fx.column->Scan(nullptr,
+                        ColumnInterface::ScanOptions::ForData(
+                            0, ColumnInterface::TargetType::VectorArrayView));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 0);
     EXPECT_EQ(batch.size, 4);
     EXPECT_EQ(batch.values.target_type,
-              ChunkedColumnInterface::TargetType::VectorArrayView);
+              ColumnInterface::TargetType::VectorArrayView);
 
     const auto* views = batch.values.data_as<VectorArrayView>();
     EXPECT_EQ(views[0].length(), 1);
@@ -889,23 +924,22 @@ TYPED_TEST(VectorArrayColumnInterfaceTest,
            ValidityOnlyScanUsesColumnTypeWithoutBuildingValues) {
     auto fx = TypeParam::Create();
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::None));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::None));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
-    ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(
+        cursor->Next(2, ColumnInterface::ScanReadMode::ValidityOnly, &batch));
     EXPECT_TRUE(batch.values.empty());
     EXPECT_EQ(batch.size, 2);
     EXPECT_TRUE(IsScanRowValid(batch, 0));
     EXPECT_FALSE(IsScanRowValid(batch, 1));
     ASSERT_NE(batch.owner, nullptr);
 
-    ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch));
+    ASSERT_TRUE(
+        cursor->Next(2, ColumnInterface::ScanReadMode::ValidityOnly, &batch));
     EXPECT_EQ(batch.row_id_start, 2);
     EXPECT_EQ(batch.size, 2);
     EXPECT_TRUE(IsScanRowValid(batch, 0));
@@ -917,29 +951,27 @@ TYPED_TEST(VectorArrayColumnInterfaceTest,
            DataScanRejectsMismatchedTargetType) {
     auto fx = TypeParam::Create();
 
-    EXPECT_THROW(
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32)),
-        std::exception);
+    EXPECT_THROW(fx.column->Scan(nullptr,
+                                 ColumnInterface::ScanOptions::ForData(
+                                     0, ColumnInterface::TargetType::Int32)),
+                 std::exception);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, RawFormatScanDoesNotSupportUnaryRowIds) {
+TYPED_TEST(ColumnInterfaceTest, RawFormatScanDoesNotSupportUnaryRowIds) {
     ColumnSpec spec{{5}, {{true, false, true, true, false}}, true};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
     proto::plan::GenericValue value;
     value.set_int64_val(3);
-    auto options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto options = ColumnInterface::ScanOptions::ForUnary(
         0, proto::plan::OpType::Equal, value);
 
     EXPECT_FALSE(fx.column->SupportsScanPushdown(options));
     EXPECT_EQ(fx.column->Scan(nullptr, options), nullptr);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           RawFormatScanDoesNotSupportBinaryRangeRowIds) {
+TYPED_TEST(ColumnInterfaceTest, RawFormatScanDoesNotSupportBinaryRangeRowIds) {
     ColumnSpec spec{{5}, {{true, false, true, true, false}}, true};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
@@ -948,15 +980,14 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     proto::plan::GenericValue upper;
     lower.set_int64_val(1);
     upper.set_int64_val(10);
-    auto options = ChunkedColumnInterface::ScanOptions::ForBinaryRange(
+    auto options = ColumnInterface::ScanOptions::ForBinaryRange(
         0, lower, true, upper, true);
 
     EXPECT_FALSE(fx.column->SupportsScanPushdown(options));
     EXPECT_EQ(fx.column->Scan(nullptr, options), nullptr);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthDataScanReturnsNaturalChunkBatches) {
+TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanReturnsNaturalChunkBatches) {
     ColumnSpec spec{{3, 2},
                     {{true, false, true}, {false, true}},
                     /*nullable=*/true};
@@ -964,27 +995,25 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     spec.dense_nullable_payload = true;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            1, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      1, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
     EXPECT_TRUE(fx.fetched->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
     EXPECT_EQ(batch.size, 2);
     ASSERT_FALSE(batch.values.empty());
-    EXPECT_EQ(batch.values.target_type,
-              ChunkedColumnInterface::TargetType::Int32);
+    EXPECT_EQ(batch.values.target_type, ColumnInterface::TargetType::Int32);
     EXPECT_EQ(batch.values.data_as<int32_t>()[1], 2);
     EXPECT_FALSE(IsScanRowValid(batch, 0));
     EXPECT_TRUE(IsScanRowValid(batch, 1));
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 3);
     EXPECT_EQ(batch.size, 2);
     EXPECT_EQ(batch.values.data_as<int32_t>()[1], 4);
@@ -997,7 +1026,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
+TYPED_TEST(ColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
     ColumnSpec spec{{3, 2},
                     {{true, false, true}, {false, true}},
                     /*nullable=*/true};
@@ -1006,43 +1035,64 @@ TYPED_TEST(ChunkedColumnInterfaceTest, PrefetchOptionBatchWarmsRemainingCells) {
     auto fx = TypeParam::Create(spec);
 
     // Without prefetch, creation loads nothing.
-    auto plain =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32));
+    auto plain = fx.column->Scan(nullptr,
+                                 ColumnInterface::ScanOptions::ForData(
+                                     0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(plain, nullptr);
     EXPECT_TRUE(fx.fetched->empty());
 
     // With prefetch, creation batch-warms every remaining cell.
     auto cursor =
         fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
+                        ColumnInterface::ScanOptions::ForData(
                             0,
-                            ChunkedColumnInterface::TargetType::Int32,
-                            ChunkedColumnInterface::ScanPinPolicy::ResultOwned,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::ResultOwned,
                             /*prefetch=*/true));
     ASSERT_NE(cursor, nullptr);
     EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
     // Warmup loads cells but does not retain pins; reads still pin per Cell.
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        5, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 0);
     EXPECT_EQ(batch.size, 3);
     EXPECT_EQ(fx.pin_requests->size(), 1u);
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 3);
     EXPECT_EQ(batch.size, 2);
     EXPECT_EQ(fx.pin_requests->size(), 2u);
     EXPECT_EQ(fx.pin_requests->back(), (std::vector<int64_t>{1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest, LogicalPrefetchRespectsStartAndValidity) {
+    using Filter = detail::ColumnFilter;
+    for (const bool need_validity : {false, true}) {
+        ColumnSpec spec{{2, 3, 2},
+                        {{true, true}, {true, false, true}, {false, true}},
+                        /*nullable=*/true,
+                        DataType::INT32,
+                        /*dense_nullable_payload=*/true};
+        auto fx = TypeParam::Create(spec);
+        auto filter = std::make_shared<Filter>(
+            Filter::MetricsSource::PreloadedStatistics,
+            [](int64_t id) { return id == 1; },
+            need_validity);
+        fx.column->PrefetchFrom(nullptr, 7, filter);
+        EXPECT_TRUE(fx.fetched->empty());
+        fx.column->PrefetchFrom(nullptr, 3, filter);
+        EXPECT_EQ(*fx.fetched,
+                  (need_validity ? std::set<cachinglayer::cid_t>{1, 2}
+                                 : std::set<cachinglayer::cid_t>{2}));
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest,
            PrefetchRetainsFilterDecisionsAndWarmsNullableSkippedCells) {
     auto make_filter = [](const std::shared_ptr<std::vector<int>>& decisions) {
         return std::make_shared<const detail::ColumnFilter>(
@@ -1058,10 +1108,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
         spec.data_type = DataType::INT32;
         auto fx = TypeParam::Create(spec);
         auto decisions = std::make_shared<std::vector<int>>(2, 0);
-        auto options = ChunkedColumnInterface::ScanOptions::ForData(
+        auto options = ColumnInterface::ScanOptions::ForData(
             0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::ResultOwned,
+            ColumnInterface::TargetType::Int32,
+            ColumnInterface::ScanPinPolicy::ResultOwned,
             /*prefetch=*/true);
         options.filter = make_filter(decisions);
 
@@ -1070,12 +1120,12 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
         EXPECT_EQ(*decisions, (std::vector<int>{1, 1}));
         EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{1}));
 
-        ChunkedColumnInterface::ScanBatch batch;
+        ColumnInterface::ScanBatch batch;
         ASSERT_TRUE(cursor->Next(
-            4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+            4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
         EXPECT_TRUE(batch.data_skipped);
         ASSERT_TRUE(cursor->Next(
-            2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+            2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
         EXPECT_FALSE(batch.data_skipped);
         EXPECT_EQ(*decisions, (std::vector<int>{1, 1}));
     }
@@ -1088,10 +1138,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
         spec.dense_nullable_payload = true;
         auto fx = TypeParam::Create(spec);
         auto decisions = std::make_shared<std::vector<int>>(2, 0);
-        auto options = ChunkedColumnInterface::ScanOptions::ForData(
+        auto options = ColumnInterface::ScanOptions::ForData(
             0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::ResultOwned,
+            ColumnInterface::TargetType::Int32,
+            ColumnInterface::ScanPinPolicy::ResultOwned,
             /*prefetch=*/true);
         options.filter = make_filter(decisions);
 
@@ -1100,9 +1150,9 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
         EXPECT_EQ(*decisions, (std::vector<int>{1, 1}));
         EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
 
-        ChunkedColumnInterface::ScanBatch batch;
+        ColumnInterface::ScanBatch batch;
         ASSERT_TRUE(cursor->Next(
-            4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+            4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
         EXPECT_TRUE(batch.data_skipped);
         EXPECT_FALSE(IsScanRowValid(batch, 0));
         EXPECT_TRUE(IsScanRowValid(batch, 1));
@@ -1110,30 +1160,28 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           ScanNextClampsLengthToRemainingSegmentRows) {
+TYPED_TEST(ColumnInterfaceTest, ScanNextClampsLengthToRemainingSegmentRows) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            4, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      4, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        1024, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1024, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 4);
     EXPECT_EQ(batch.size, 1);
     EXPECT_EQ(batch.values.data_as<int32_t>()[0], 4);
     EXPECT_EQ(cursor->Position(), 5);
     EXPECT_FALSE(cursor->Next(
-        1024, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1024, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, PrefetchOptionSkipsZeroRowCells) {
+TYPED_TEST(ColumnInterfaceTest, PrefetchOptionSkipsZeroRowCells) {
     ColumnSpec spec{{2, 0, 2},
                     {{true, true}, {}, {true, true}},
                     /*nullable=*/false};
@@ -1142,10 +1190,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest, PrefetchOptionSkipsZeroRowCells) {
 
     auto cursor =
         fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
+                        ColumnInterface::ScanOptions::ForData(
                             0,
-                            ChunkedColumnInterface::TargetType::Int32,
-                            ChunkedColumnInterface::ScanPinPolicy::ResultOwned,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::ResultOwned,
                             /*prefetch=*/true));
     ASSERT_NE(cursor, nullptr);
     // Only non-empty remaining cells are warmed; the zero-row cell is skipped.
@@ -1153,24 +1201,22 @@ TYPED_TEST(ChunkedColumnInterfaceTest, PrefetchOptionSkipsZeroRowCells) {
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthValidityOnlyScanReturnsOnlyValidity) {
+TYPED_TEST(ColumnInterfaceTest, FixedWidthValidityOnlyScanReturnsOnlyValidity) {
     ColumnSpec spec{{4},
                     {{true, false, true, false}},
                     /*nullable=*/true};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::None));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::None));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
-    ASSERT_TRUE(cursor->Next(
-        4, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(
+        cursor->Next(4, ColumnInterface::ScanReadMode::ValidityOnly, &batch));
     EXPECT_EQ(batch.row_id_start, 0);
     EXPECT_EQ(batch.size, 4);
     EXPECT_TRUE(batch.values.empty());
@@ -1182,33 +1228,31 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthDataScanPinIsOwnedByResultByDefault) {
+TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanPinIsOwnedByResultByDefault) {
     ColumnSpec spec{{5}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            1, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      1, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
     EXPECT_EQ(batch.size, 2);
     EXPECT_NE(batch.owner, nullptr);
 
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 3);
     EXPECT_EQ(batch.size, 1);
 
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 4);
     EXPECT_EQ(batch.size, 1);
     EXPECT_EQ(fx.pin_requests->size(), 3u);
@@ -1217,7 +1261,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[2], (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            ResultOwnedScanBatchKeepsPinAfterCursorDestruction) {
     for (const auto mode :
          {ScanReadMode::DataAndValidity, ScanReadMode::ValidityOnly}) {
@@ -1258,39 +1302,37 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthDataScanPinCanBeOwnedByCursor) {
+TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanPinCanBeOwnedByCursor) {
     ColumnSpec spec{{5}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor = fx.column->Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::CursorOwned));
+    auto cursor =
+        fx.column->Scan(nullptr,
+                        ColumnInterface::ScanOptions::ForData(
+                            0,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::CursorOwned));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.owner, nullptr);
     ASSERT_EQ(fx.pin_requests->size(), 1u);
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(fx.pin_requests->size(), 1u);
 
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(fx.pin_requests->size(), 1u);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           DataScanPreservesLegacyReaderPinGranularity) {
+TYPED_TEST(ColumnInterfaceTest, DataScanPreservesLegacyReaderPinGranularity) {
     ColumnSpec spec{{2, 0, 3}, {{true, false}, {}, {true, true, false}}, true};
     spec.data_type = DataType::INT32;
     spec.dense_nullable_payload = true;
@@ -1351,7 +1393,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_FALSE(fx.column->CellsLoaded(last, 1));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            AllCellsScanSupportsStartSeekAndFilterWithoutRepinning) {
     ColumnSpec spec{{2, 2}, {{true, false}, {false, true}}, true};
     spec.data_type = DataType::INT32;
@@ -1394,7 +1436,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_FALSE(fx.column->CellsLoaded(offsets, 2));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            CursorOwnedScanReleasesPreviousPinForSkippedCell) {
     ColumnSpec spec{{2, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -1402,17 +1444,17 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     auto filter = std::make_shared<const detail::ColumnFilter>(
         detail::ColumnFilter::MetricsSource::PreloadedStatistics,
         [](int64_t cell_id) { return cell_id == 1; });
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
+    auto options = ColumnInterface::ScanOptions::ForData(
         0,
-        ChunkedColumnInterface::TargetType::Int32,
-        ChunkedColumnInterface::ScanPinPolicy::CursorOwned);
+        ColumnInterface::TargetType::Int32,
+        ColumnInterface::ScanPinPolicy::CursorOwned);
     options.filter = std::move(filter);
     auto cursor = fx.column->Scan(nullptr, options);
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_FALSE(batch.data_skipped);
     const int64_t first_cell_offset[] = {0};
     ASSERT_TRUE(fx.column->CellsLoaded(first_cell_offset, 1));
@@ -1427,63 +1469,61 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_TRUE(fx.column->CellsLoaded(first_cell_offset, 1));
 
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_TRUE(batch.data_skipped);
     evict();
     EXPECT_FALSE(fx.column->CellsLoaded(first_cell_offset, 1));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           CursorOwnedScanReturnsBeforeCrossingCells) {
+TYPED_TEST(ColumnInterfaceTest, CursorOwnedScanReturnsBeforeCrossingCells) {
     ColumnSpec spec{{3, 4}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor = fx.column->Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::CursorOwned));
+    auto cursor =
+        fx.column->Scan(nullptr,
+                        ColumnInterface::ScanOptions::ForData(
+                            0,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::CursorOwned));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 0);
     EXPECT_EQ(batch.size, 3);
     ASSERT_EQ(fx.pin_requests->size(), 1u);
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 
     ASSERT_TRUE(cursor->Next(
-        3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 3);
     EXPECT_EQ(batch.size, 3);
     EXPECT_EQ(fx.pin_requests->size(), 2u);
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, ScanSkipsZeroRowCellsAtBoundaries) {
+TYPED_TEST(ColumnInterfaceTest, ScanSkipsZeroRowCellsAtBoundaries) {
     ColumnSpec spec{{0, 0, 2, 0, 0, 3, 0, 0}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        5, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 0);
     EXPECT_EQ(batch.size, 2);
     EXPECT_EQ(batch.values.data_as<int32_t>()[0], 0);
     EXPECT_EQ(batch.values.data_as<int32_t>()[1], 1);
 
     ASSERT_TRUE(cursor->Next(
-        3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 2);
     EXPECT_EQ(batch.size, 3);
     EXPECT_EQ(batch.values.data_as<int32_t>()[0], 2);
@@ -1494,27 +1534,27 @@ TYPED_TEST(ChunkedColumnInterfaceTest, ScanSkipsZeroRowCellsAtBoundaries) {
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{5}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            CursorOwnedScanSkipsZeroRowCellsWithoutRepinning) {
     ColumnSpec spec{{0, 0, 2, 0, 0, 3, 0, 0}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor = fx.column->Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::CursorOwned));
+    auto cursor =
+        fx.column->Scan(nullptr,
+                        ColumnInterface::ScanOptions::ForData(
+                            0,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::CursorOwned));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     ASSERT_TRUE(cursor->Next(
-        3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 2);
     EXPECT_EQ(batch.size, 3);
     EXPECT_EQ(batch.values.data_as<int32_t>()[2], 4);
@@ -1524,94 +1564,90 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{5}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, SeekSkipsWithoutPinningSkippedCells) {
+TYPED_TEST(ColumnInterfaceTest, SeekSkipsWithoutPinningSkippedCells) {
     ColumnSpec spec{{4, 4}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor = fx.column->Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0,
-            ChunkedColumnInterface::TargetType::Int32,
-            ChunkedColumnInterface::ScanPinPolicy::CursorOwned));
+    auto cursor =
+        fx.column->Scan(nullptr,
+                        ColumnInterface::ScanOptions::ForData(
+                            0,
+                            ColumnInterface::TargetType::Int32,
+                            ColumnInterface::ScanPinPolicy::CursorOwned));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     ASSERT_EQ(fx.pin_requests->size(), 1u);
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 
     cursor->Seek(5);
     ASSERT_TRUE(cursor->Next(
-        1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     ASSERT_EQ(fx.pin_requests->size(), 2u);
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, DataScanRejectsBackwardSeek) {
+TYPED_TEST(ColumnInterfaceTest, DataScanRejectsBackwardSeek) {
     ColumnSpec spec{{4}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     cursor->Seek(1);
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_THROW(cursor->Seek(2), std::exception);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, NonNullableScanRejectsValidityOnlyMode) {
+TYPED_TEST(ColumnInterfaceTest, NonNullableScanRejectsValidityOnlyMode) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(fx.fetched->empty());
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     EXPECT_THROW(
-        cursor->Next(
-            3, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch),
+        cursor->Next(3, ColumnInterface::ScanReadMode::ValidityOnly, &batch),
         std::exception);
     EXPECT_TRUE(fx.fetched->empty());
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            FixedWidthDataScanReportsAllValidForNonNullableColumn) {
     ColumnSpec spec{{3}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
-    auto cursor =
-        fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Int32));
+    auto cursor = fx.column->Scan(nullptr,
+                                  ColumnInterface::ScanOptions::ForData(
+                                      0, ColumnInterface::TargetType::Int32));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_FALSE(batch.validity);
     for (int64_t i = 0; i < batch.size; ++i) {
         EXPECT_TRUE(IsScanRowValid(batch, i));
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            FixedWidthTakePreservesOrderDuplicatesAcrossChunks) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -1620,10 +1656,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{2, 0, 0, 4, 3, 1};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32});
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(fx.pin_requests->empty());
@@ -1644,8 +1680,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[2], (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           TakeCandidateMaskExcludesCellsBeforePin) {
+TYPED_TEST(ColumnInterfaceTest, TakeCandidateMaskExcludesCellsBeforePin) {
     for (const auto nullable : {false, true}) {
         for (const auto policy :
              {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
@@ -1692,7 +1727,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, TakeEmptyCandidateMaskNeverPlansOrPins) {
+TYPED_TEST(ColumnInterfaceTest, TakeEmptyCandidateMaskNeverPlansOrPins) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
         ColumnSpec spec{{2, 2}, {}, true};
@@ -1724,8 +1759,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, TakeEmptyCandidateMaskNeverPlansOrPins) {
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           TakeCandidateMaskKeepsNullableFilterValidity) {
+TYPED_TEST(ColumnInterfaceTest, TakeCandidateMaskKeepsNullableFilterValidity) {
     for (const auto nullable : {false, true}) {
         for (const auto policy :
              {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
@@ -1764,7 +1798,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            TakeKeepsSkippedRowsAlignedWithoutPinningNonNullableData) {
     ColumnSpec spec{{2, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -1776,10 +1810,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{0, 3, 1};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32,
+            ColumnInterface::TargetType::Int32,
             std::move(filter)});
     ASSERT_NE(take, nullptr);
 
@@ -1809,7 +1843,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     ASSERT_EQ(fx.pin_requests->size(), 1u);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            NullableSkipMayOmitValidityOnlyForNullRejectingConsumer) {
     for (const bool needs_validity : {false, true}) {
         for (const bool prefetch : {false, true}) {
@@ -1820,19 +1854,17 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
                 detail::ColumnFilter::MetricsSource::PreloadedStatistics,
                 [](int64_t) { return true; },
                 needs_validity);
-            auto options = ChunkedColumnInterface::ScanOptions::ForData(
+            auto options = ColumnInterface::ScanOptions::ForData(
                 0,
-                ChunkedColumnInterface::TargetType::Int32,
-                ChunkedColumnInterface::ScanPinPolicy::CursorOwned,
+                ColumnInterface::TargetType::Int32,
+                ColumnInterface::ScanPinPolicy::CursorOwned,
                 prefetch);
             options.filter = filter;
             auto cursor = fx.column->Scan(nullptr, options);
             ASSERT_NE(cursor, nullptr);
-            ChunkedColumnInterface::ScanBatch batch;
+            ColumnInterface::ScanBatch batch;
             ASSERT_TRUE(cursor->Next(
-                4,
-                ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                &batch));
+                4, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
             EXPECT_TRUE(batch.data_skipped);
             EXPECT_TRUE(batch.values.empty());
             if (needs_validity) {
@@ -1848,9 +1880,9 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
             const int32_t offsets[] = {0, 1, 0};
             auto take = fx.column->Take(
                 nullptr,
-                ChunkedColumnInterface::TakeOptions{
-                    ChunkedColumnInterface::OffsetView::From(offsets, 3),
-                    ChunkedColumnInterface::TargetType::Int32,
+                ColumnInterface::TakeOptions{
+                    ColumnInterface::OffsetView::From(offsets, 3),
+                    ColumnInterface::TargetType::Int32,
                     filter});
             ASSERT_NE(take, nullptr);
             for (int64_t i = 0; i < 3; ++i) {
@@ -1866,8 +1898,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           TakeSkippedNullableRowsStillReadRealValidity) {
+TYPED_TEST(ColumnInterfaceTest, TakeSkippedNullableRowsStillReadRealValidity) {
     ColumnSpec spec{{2, 2}, {{false, true}, {true, true}}, /*nullable=*/true};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
@@ -1878,10 +1909,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{0, 1, 3};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32,
+            ColumnInterface::TargetType::Int32,
             std::move(filter)});
     ASSERT_NE(take, nullptr);
 
@@ -1905,7 +1936,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, TakeAccessorPreservesStateAfterGetOwn) {
+TYPED_TEST(ColumnInterfaceTest, TakeAccessorPreservesStateAfterGetOwn) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
         ColumnSpec spec{{2, 2}, {{false, true}, {true, false}}, true};
@@ -1953,31 +1984,31 @@ TYPED_TEST(ChunkedColumnInterfaceTest, TakeAccessorPreservesStateAfterGetOwn) {
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            ScanReturnsExplicitSkippedBatchWithoutExposingCellPlan) {
     ColumnSpec spec{{2, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        0, ChunkedColumnInterface::TargetType::Int32);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::Int32);
     options.filter = std::make_shared<const detail::ColumnFilter>(
         detail::ColumnFilter::MetricsSource::PreloadedStatistics,
         [](int64_t cell_id) { return cell_id == 0; });
     auto cursor = fx.column->Scan(nullptr, options);
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch skipped;
+    ColumnInterface::ScanBatch skipped;
     ASSERT_TRUE(cursor->Next(
-        4, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &skipped));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &skipped));
     EXPECT_EQ(skipped.row_id_start, 0);
     EXPECT_EQ(skipped.size, 2);
     EXPECT_TRUE(skipped.data_skipped);
     EXPECT_TRUE(skipped.values.empty());
     EXPECT_TRUE(fx.pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch active;
+    ColumnInterface::ScanBatch active;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &active));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &active));
     EXPECT_EQ(active.row_id_start, 2);
     EXPECT_EQ(active.size, 2);
     EXPECT_FALSE(active.data_skipped);
@@ -1986,8 +2017,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[0], (std::vector<int64_t>{1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           TakePreservesRequestedOrderWithoutEagerPin) {
+TYPED_TEST(ColumnInterfaceTest, TakePreservesRequestedOrderWithoutEagerPin) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
@@ -1997,10 +2027,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
 
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32});
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(fx.pin_requests->empty());
@@ -2014,7 +2044,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(actual, (std::vector<int32_t>{4, 1, 3, 1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakePinsOnlyRequestedCellsUntilResultDestruction) {
     ColumnSpec spec{
         {2, 2, 2}, {{true, false}, {true, true}, {false, true}}, true};
@@ -2081,7 +2111,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_FALSE(owned.validity[2]);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeSingleCellReadsOnceAndKeepsPinAcrossGetOwn) {
     for (const bool nullable : {false, true}) {
         ColumnSpec spec{{2, 3, 2},
@@ -2135,7 +2165,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeLocationsStayAlignedWithInputPositions) {
     const auto check = [&]<typename Offset>(bool nullable, bool masked) {
         ColumnSpec spec{{3, 1, 4, 2, 3},
@@ -2211,7 +2241,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeValidatesBeforePinAndDoesNotPinEmptyInput) {
     ColumnSpec spec{{2, 2}, {}, false};
     spec.data_type = DataType::INT32;
@@ -2247,8 +2277,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           BatchTakePrunesOnlyNonNullablePreloadedSkips) {
+TYPED_TEST(ColumnInterfaceTest, BatchTakePrunesOnlyNonNullablePreloadedSkips) {
     for (const bool nullable : {false, true}) {
         ColumnSpec spec{{2, 2}, {{false, true}, {true, true}}, nullable};
         spec.data_type = DataType::INT32;
@@ -2288,7 +2317,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeAllSkippedRetainsAlignmentWithoutPins) {
     ColumnSpec spec{{2, 2, 2}, {}, false};
     spec.data_type = DataType::INT32;
@@ -2329,7 +2358,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeRetainsGenerationAndEvaluatesLoadedFiltersAfterPin) {
     ColumnSpec spec{{2, 2}, {}, false};
     spec.data_type = DataType::INT32;
@@ -2504,7 +2533,7 @@ TEST(ColumnPlannerTest, EmptyColumnsHaveNoLocationsForAnyBatchStrategy) {
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            BatchTakeReadsInt32OffsetsWithoutChangingInputOrPinOrder) {
     ColumnSpec spec{{2, 3, 1}, {}, false};
     spec.data_type = DataType::INT32;
@@ -2528,8 +2557,95 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(fx.pin_requests->size(), 1);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthTakeReadsValidityByLogicalPosition) {
+TYPED_TEST(ColumnInterfaceTest,
+           TakeReadsUnsignedPostingOffsetsWithoutCopyingOrReordering) {
+    ColumnSpec spec{{2, 3, 1}, {}, false};
+    spec.data_type = DataType::INT32;
+    for (const auto policy :
+         {TakePinPolicy::Batch, TakePinPolicy::CurrentCell}) {
+        auto fx = TypeParam::Create(spec);
+        const uint32_t offsets[] = {5, 0, 3, 5, 2};
+        auto take = fx.column->Take(
+            nullptr,
+            {OffsetView::From(offsets, 5), TargetType::Int32, nullptr, policy});
+        ASSERT_NE(take, nullptr);
+        const auto items = take->template Access<int32_t>();
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_TRUE(items[i].value.has_value());
+            EXPECT_EQ(*items[i].value, offsets[i]);
+        }
+        if (policy == TakePinPolicy::Batch) {
+            EXPECT_EQ(*fx.pin_requests,
+                      (std::vector<std::vector<int64_t>>{{2, 0, 1}}));
+        }
+        const uint32_t invalid = std::numeric_limits<uint32_t>::max();
+        EXPECT_THROW(
+            {
+                auto bad = fx.column->Take(nullptr,
+                                           {OffsetView::From(&invalid, 1),
+                                            TargetType::Int32,
+                                            nullptr,
+                                            policy});
+                (void)bad->template Get<int32_t>(0);
+            },
+            std::exception);
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest,
+           ValidityOnlyTakeHasNoDataAndIgnoresDataFilters) {
+    for (const bool nullable : {false, true}) {
+        for (const auto policy :
+             {TakePinPolicy::Batch, TakePinPolicy::CurrentCell}) {
+            ColumnSpec spec{{2, 2}, {{true, false}, {false, true}}, nullable};
+            spec.data_type = DataType::INT32;
+            spec.dense_nullable_payload = true;
+            auto fx = TypeParam::Create(spec);
+            const int64_t offsets[] = {3, 0, 2, 1, 99};
+            TargetBitmap mask(5, true);
+            mask[4] = false;
+            const auto mask_view = mask.view();
+            TakeOptions options;
+            options.offsets = OffsetView::From(offsets, 5);
+            options.pin_policy = policy;
+            options.candidate_mask = &mask_view;
+            options.filter = std::make_shared<detail::ColumnFilter>(
+                detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+                [](int64_t) {
+                    ADD_FAILURE() << "validity evaluated data filter";
+                    return true;
+                });
+            auto result = fx.column->Take(nullptr, options);
+            ASSERT_NE(result, nullptr);
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(result->IsValid(i),
+                          !nullable || offsets[i] == 0 || offsets[i] == 3);
+            }
+            EXPECT_THROW(result->IsValid(4), std::exception);
+            EXPECT_THROW(result->template Get<int32_t>(0), std::exception);
+            auto own = result->GetOwn();
+            EXPECT_TRUE(own.values.empty());
+            EXPECT_EQ(own.size, 5);
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(result->IsValid(i),
+                          !nullable || offsets[i] == 0 || offsets[i] == 3);
+            }
+            EXPECT_THROW(result->IsValid(4), std::exception);
+            result.reset();
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(!own.validity || own.validity[i],
+                          !nullable || offsets[i] == 0 || offsets[i] == 3);
+            }
+            if (!nullable) {
+                EXPECT_TRUE(fx.pin_requests->empty());
+            } else {
+                EXPECT_FALSE(fx.pin_requests->empty());
+            }
+        }
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest, FixedWidthTakeReadsValidityByLogicalPosition) {
     ColumnSpec spec{{4}, {{true, false, true, false}}, /*nullable=*/true};
     spec.data_type = DataType::INT32;
     spec.dense_nullable_payload = true;
@@ -2538,10 +2654,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{3, 0, 1, 2};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32});
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), 4);
     EXPECT_FALSE(take->IsValid(0));
@@ -2552,7 +2668,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(fx.pin_requests->front(), (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            NonNullableTakeIsValidRejectsInvalidOffsetWithoutPinning) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -2561,9 +2677,9 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{5, -1};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(offsets.data(), 2),
-            ChunkedColumnInterface::TargetType::Int32});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), 2),
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
 
     EXPECT_THROW(take->IsValid(0), std::exception);
@@ -2573,7 +2689,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            RawTakeLazyPinAccessorKeepsColumnGenerationAlive) {
     ColumnSpec spec{{2, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -2582,23 +2698,26 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{3, 2, 0};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32});
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     EXPECT_TRUE(fx.pin_requests->empty());
 
     fx.column.reset();
     EXPECT_EQ(*take->template Get<int32_t>(0).value, 3);
     EXPECT_EQ(*take->template Get<int32_t>(1).value, 2);
+    // Validity can locate another Cell without pinning it on a required field.
+    EXPECT_TRUE(take->IsValid(2));
+    ASSERT_EQ(fx.pin_requests->size(), 1u);
     EXPECT_EQ(*take->template Get<int32_t>(2).value, 0);
     ASSERT_EQ(fx.pin_requests->size(), 2u);
     EXPECT_EQ((*fx.pin_requests)[0], (std::vector<int64_t>{1}));
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, RawTakeDefersCellPlanning) {
+TYPED_TEST(ColumnInterfaceTest, RawTakeDefersCellPlanning) {
     ColumnSpec spec{{2, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
@@ -2613,10 +2732,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest, RawTakeDefersCellPlanning) {
     const auto offsets = FixedVector<int32_t>{0, 3, 1};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32,
+            ColumnInterface::TargetType::Int32,
             std::move(filter)});
     ASSERT_NE(take, nullptr);
     EXPECT_EQ(*filter_calls, (std::vector<int>{0, 0}));
@@ -2631,7 +2750,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, RawTakeDefersCellPlanning) {
     EXPECT_EQ(*filter_calls, (std::vector<int>{1, 1}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            RawTakeGetOwnMaterializesOrderedIndependentData) {
     ColumnSpec spec{{3, 2},
                     {{true, false, true}, {false, true}},
@@ -2643,10 +2762,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{4, 0, 3, 2};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32});
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     EXPECT_FALSE(take->IsOwned());
     EXPECT_TRUE(fx.pin_requests->empty());
@@ -2671,7 +2790,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ((*fx.pin_requests)[1], (std::vector<int64_t>{0}));
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
+TYPED_TEST(ColumnInterfaceTest,
            RawTakeGetOwnOmitsSkipMaskWhenFilterMatchesNoCell) {
     ColumnSpec spec{{3, 2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
@@ -2683,10 +2802,10 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     const FixedVector<int32_t> offsets{4, 0, 3, 2};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int32,
+            ColumnInterface::TargetType::Int32,
             std::move(filter)});
     ASSERT_NE(take, nullptr);
 
@@ -2700,15 +2819,14 @@ TYPED_TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(values[3], 2);
 }
 
-TEST(ChunkedColumnInterfaceTest,
-     RawTakeGetOwnPreservesValidEmptyArrayMetadata) {
-    auto fx = CreateNullableEmptyArrayColumn();
+TEST(ColumnInterfaceTest, RawTakeGetOwnPreservesValidEmptyArrayMetadata) {
+    auto fx = CreateNullableArrayColumn({{}});
     const FixedVector<int32_t> offsets{0, 1};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(offsets.data(), 2),
-            ChunkedColumnInterface::TargetType::ArrayView});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), 2),
+            ColumnInterface::TargetType::ArrayView});
     ASSERT_NE(take, nullptr);
     ASSERT_TRUE(take->IsValid(0));
     ASSERT_FALSE(take->IsValid(1));
@@ -2725,10 +2843,28 @@ TEST(ChunkedColumnInterfaceTest,
     EXPECT_EQ(arrays[1].data(), nullptr);
 }
 
-TEST(ChunkedColumnInterfaceTest, ArrayTakeDataBindingFollowsEachPin) {
+TEST(ColumnInterfaceTest, ReadArrayLengthsPreservesRowValidityAndOrder) {
+    auto fx = CreateNullableArrayColumn({{}, {}});
+    std::vector<int64_t> lengths;
+    auto append = [&](auto batch) {
+        lengths.insert(lengths.end(), batch.begin(), batch.end());
+    };
+    fx.column->ReadArrayLengths(
+        nullptr, ColumnInterface::RowRange{1, 3}, append);
+    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, -1}));
+    lengths.clear();
+    const int32_t offsets[]{3, 0, 2, 3};
+    fx.column->ReadArrayLengths(nullptr, OffsetView::From(offsets, 4), append);
+    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, 0, -1}));
+    EXPECT_THROW(fx.column->ReadArrayLengths(
+                     nullptr, ColumnInterface::RowRange{3, 2}, append),
+                 SegcoreError);
+}
+
+TEST(ColumnInterfaceTest, ArrayTakeDataBindingFollowsEachPin) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
-        auto fx = CreateNullableEmptyArrayColumn(2);
+        auto fx = CreateNullableArrayColumn({{}, {}});
         const int64_t offsets[]{2, 0, 3, 1, 2};
         auto take = fx.column->Take(nullptr,
                                     {OffsetView::From(offsets, 5),
@@ -2753,10 +2889,10 @@ TEST(ChunkedColumnInterfaceTest, ArrayTakeDataBindingFollowsEachPin) {
     }
 }
 
-TEST(ChunkedColumnInterfaceTest, ArrayTakeChecksNewSourceOnlyWhenReadingData) {
+TEST(ColumnInterfaceTest, ArrayTakeChecksNewSourceOnlyWhenReadingData) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
-        auto fx = CreateNullableEmptyArrayColumn(2, true);
+        auto fx = CreateNullableArrayColumn({{}, {}}, true);
         const int64_t offsets[]{0, 2, 3, 0};
         auto options = TakeOptions{OffsetView::From(offsets, 4),
                                    TargetType::ArrayView,
@@ -2783,10 +2919,10 @@ TEST(ChunkedColumnInterfaceTest, ArrayTakeChecksNewSourceOnlyWhenReadingData) {
     }
 }
 
-TEST(ChunkedColumnInterfaceTest, ArrayScanChecksNewSourceOnlyWhenReadingData) {
+TEST(ColumnInterfaceTest, ArrayScanChecksNewSourceOnlyWhenReadingData) {
     for (const auto policy :
          {ScanPinPolicy::ResultOwned, ScanPinPolicy::CursorOwned}) {
-        auto fx = CreateNullableEmptyArrayColumn(2, true);
+        auto fx = CreateNullableArrayColumn({{}, {}}, true);
         auto options = ScanOptions::ForData(0, TargetType::ArrayView, policy);
         auto cursor = fx.column->Scan(nullptr, options);
         ASSERT_NE(cursor, nullptr);
@@ -2815,7 +2951,7 @@ TEST(ChunkedColumnInterfaceTest, ArrayScanChecksNewSourceOnlyWhenReadingData) {
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, TakeDataBindingValidatesPhysicalSource) {
+TYPED_TEST(ColumnInterfaceTest, TakeDataBindingValidatesPhysicalSource) {
     ColumnSpec spec{{2}, {{true, false}}, true};
     spec.data_type = DataType::ARRAY;
     spec.dense_nullable_payload = true;
@@ -2837,7 +2973,7 @@ TYPED_TEST(ChunkedColumnInterfaceTest, TakeDataBindingValidatesPhysicalSource) {
     }
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest, TakeGetRejectsMismatchedFixedType) {
+TYPED_TEST(ColumnInterfaceTest, TakeGetRejectsMismatchedFixedType) {
     ColumnSpec spec{{2}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
@@ -2845,27 +2981,26 @@ TYPED_TEST(ChunkedColumnInterfaceTest, TakeGetRejectsMismatchedFixedType) {
     const FixedVector<int32_t> offsets{0};
     auto take = fx.column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(offsets.data(), 1),
-            ChunkedColumnInterface::TargetType::Int32});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), 1),
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take, nullptr);
     EXPECT_THROW(take->template Get<int64_t>(0), std::exception);
 }
 
-TYPED_TEST(ChunkedColumnInterfaceTest,
-           FixedWidthDataScanRejectsMismatchedTargetType) {
+TYPED_TEST(ColumnInterfaceTest, FixedWidthDataScanRejectsMismatchedTargetType) {
     ColumnSpec spec{{3}, {}, /*nullable=*/false};
     spec.data_type = DataType::INT32;
     auto fx = TypeParam::Create(spec);
 
     EXPECT_THROW(
         fx.column->Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::StringView)),
+                        ColumnInterface::ScanOptions::ForData(
+                            0, ColumnInterface::TargetType::StringView)),
         std::exception);
 }
 
-TEST(ChunkedColumnInterfaceTest, VarcharPrimaryKeyUsesStringViewScanCursor) {
+TEST(ColumnInterfaceTest, VarcharPrimaryKeyUsesStringViewScanCursor) {
     // Primary-key metadata does not change the underlying column
     // representation: a user-defined VARCHAR PK uses the regular string
     // column and must therefore resolve to a StringView scan cursor.
@@ -2894,20 +3029,18 @@ TEST(ChunkedColumnInterfaceTest, VarcharPrimaryKeyUsesStringViewScanCursor) {
     auto column = std::make_shared<ScanCountingStringColumn>(
         std::move(slot), field_meta, pin_requests);
 
-    auto cursor =
-        column->Scan(nullptr,
-                     ChunkedColumnInterface::ScanOptions::ForData(
-                         0, ChunkedColumnInterface::TargetType::StringView));
+    auto cursor = column->Scan(nullptr,
+                               ColumnInterface::ScanOptions::ForData(
+                                   0, ColumnInterface::TargetType::StringView));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(pin_requests->empty());
 
-    ChunkedColumnInterface::ScanBatch batch;
-    ASSERT_TRUE(
-        cursor->Next(static_cast<int64_t>(values.size()),
-                     ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                     &batch));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(static_cast<int64_t>(values.size()),
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &batch));
     EXPECT_EQ(batch.values.target_type,
-              ChunkedColumnInterface::TargetType::StringView);
+              ColumnInterface::TargetType::StringView);
     const auto* scanned = batch.values.data_as<std::string_view>();
     ASSERT_EQ(batch.size, static_cast<int64_t>(values.size()));
     for (size_t i = 0; i < values.size(); ++i) {
@@ -2917,7 +3050,7 @@ TEST(ChunkedColumnInterfaceTest, VarcharPrimaryKeyUsesStringViewScanCursor) {
     EXPECT_EQ(pin_requests->front(), (std::vector<int64_t>{0}));
 }
 
-TEST(ChunkedColumnInterfaceTest, VarcharTakeBuildsOnlyRequestedOrderedViews) {
+TEST(ColumnInterfaceTest, VarcharTakeBuildsOnlyRequestedOrderedViews) {
     const std::vector<std::string> values{"alpha", "beta", "gamma", "delta"};
     auto buffer = BuildStringChunkBuffer(values);
     auto guard = std::make_shared<ChunkMmapGuard>(nullptr, 0, "");
@@ -2946,10 +3079,10 @@ TEST(ChunkedColumnInterfaceTest, VarcharTakeBuildsOnlyRequestedOrderedViews) {
     const FixedVector<int32_t> offsets{3, 1, 1, 0};
     auto take = column->Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::StringView});
+            ColumnInterface::TargetType::StringView});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), 4);
     EXPECT_TRUE(pin_requests->empty());
@@ -2961,7 +3094,185 @@ TEST(ChunkedColumnInterfaceTest, VarcharTakeBuildsOnlyRequestedOrderedViews) {
     EXPECT_EQ(pin_requests->front(), (std::vector<int64_t>{0}));
 }
 
-TEST(ChunkedColumnInterfaceTest, MaterializedViewDataScanUsesWindowBounds) {
+TEST(ColumnInterfaceTest, TakeViewBatchesPreserveOrderAndPinPolicy) {
+    for (const auto policy :
+         {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        const std::vector<std::string> values{
+            "alpha", "beta", "gamma", "delta"};
+        std::vector<std::vector<char>> buffers;
+        buffers.push_back(BuildStringChunkBuffer({values[0], values[1]}));
+        buffers.push_back(BuildStringChunkBuffer({values[2], values[3]}));
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        for (auto& buffer : buffers) {
+            chunks.push_back(std::make_unique<StringChunk>(
+                2,
+                buffer.data(),
+                buffer.size(),
+                false,
+                std::make_shared<ChunkMmapGuard>(nullptr, 0, "")));
+        }
+        auto translator = std::make_unique<TestChunkTranslator>(
+            std::vector<int64_t>{2, 2}, "take_view_batches", std::move(chunks));
+        FieldMeta meta(FieldName("varchar"),
+                       FieldId(kTestFieldId),
+                       DataType::VARCHAR,
+                       false,
+                       std::nullopt);
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::move(translator), nullptr);
+        auto pins = std::make_shared<std::vector<std::vector<int64_t>>>();
+        auto column = std::make_shared<ScanCountingStringColumn>(
+            std::move(slot), meta, pins);
+        const int64_t offsets[]{1, 1, 3, 2, 0};
+        auto take = column->Take(nullptr,
+                                 {OffsetView::From(offsets, 5),
+                                  TargetType::StringView,
+                                  nullptr,
+                                  policy});
+        TakeBatch batch;
+        int64_t begin = 0;
+        std::vector<int64_t> sizes;
+        while (take->NextBatch(&batch)) {
+            sizes.push_back(batch.size);
+            EXPECT_FALSE(batch.validity);
+            EXPECT_FALSE(batch.data_skipped);
+            const auto* views = batch.values.data_as<std::string_view>();
+            if (begin == 0) {
+                column->ManualEvictCache();
+            }
+            for (int64_t i = 0; i < batch.size; ++i) {
+                EXPECT_EQ(views[i], values[offsets[begin + i]]);
+            }
+            EXPECT_TRUE(column->CellsLoaded(offsets + begin, batch.size));
+            begin += batch.size;
+        }
+        EXPECT_EQ(begin, 5);
+        EXPECT_EQ(batch.size, 0);
+        EXPECT_TRUE(batch.values.empty());
+        EXPECT_FALSE(take->NextBatch(&batch));
+        if (policy == TakePinPolicy::Batch) {
+            EXPECT_EQ(sizes, (std::vector<int64_t>{5}));
+            EXPECT_EQ(*pins, (std::vector<std::vector<int64_t>>{{0, 1}}));
+        } else {
+            EXPECT_EQ(sizes, (std::vector<int64_t>{2, 2, 1}));
+            EXPECT_EQ(*pins,
+                      (std::vector<std::vector<int64_t>>{{0}, {1}, {0}}));
+        }
+        // GetOwn is the whole request even after EOF, and survives eviction.
+        const auto owned = take->GetOwn();
+        take.reset();
+        column->ManualEvictCache();
+        for (int64_t i = 0; i < 5; ++i) {
+            EXPECT_EQ(owned.values.data_as<std::string_view>()[i],
+                      values[offsets[i]]);
+        }
+    }
+}
+
+TEST(ColumnInterfaceTest, TakeViewBatchesPreserveMaskSkipAndValidity) {
+    for (const auto policy :
+         {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        // The unfiltered bulk ARRAY path must retain nullable rows and order.
+        {
+            auto fx = CreateNullableArrayColumn({{}, {20, 21}});
+            const int32_t offsets[]{1, 0, 2, 3, 2, 0, 0};
+            auto take = fx.column->Take(nullptr,
+                                        {OffsetView::From(offsets, 7),
+                                         TargetType::ArrayView,
+                                         nullptr,
+                                         policy});
+            TakeBatch batch;
+            int64_t begin = 0;
+            while (take->NextBatch(&batch)) {
+                // Input Cell runs are A,A / B,B,B / A,A; Batch joins
+                // them without changing the order of NULL or duplicate rows.
+                ASSERT_EQ(batch.size,
+                          policy == TakePinPolicy::Batch ? 7
+                          : begin == 2                   ? 3
+                                                         : 2);
+                ASSERT_LE(batch.size, 7 - begin);
+                ASSERT_TRUE(batch.validity);
+                const auto* views = batch.values.data_as<ArrayView>();
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    const auto row = offsets[begin + i];
+                    ASSERT_EQ(batch.validity[i], row % 2 == 0);
+                    if (row == 2) {
+                        ASSERT_EQ(views[i].length(), 2);
+                        EXPECT_EQ(views[i].get_data_unchecked<int64_t>(0), 20);
+                        EXPECT_EQ(views[i].get_data_unchecked<int64_t>(1), 21);
+                    } else if (row == 0) {
+                        EXPECT_EQ(views[i].length(), 0);
+                    }
+                }
+                begin += batch.size;
+            }
+            EXPECT_EQ(begin, 7);
+        }
+        for (const auto source :
+             {detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+              detail::ColumnFilter::MetricsSource::LoadedPayload}) {
+            auto fx = CreateNullableArrayColumn({{}, {}});
+            const int64_t offsets[]{-1, 0, 1, 2, 3, 0, -1};
+            TargetBitmap mask(7, true);
+            mask[0] = mask[6] = false;
+            const auto mask_view = mask.view();
+            auto filter = std::make_shared<const detail::ColumnFilter>(
+                source, [](int64_t cell) { return cell == 1; });
+            auto take = fx.column->Take(nullptr,
+                                        {OffsetView::From(offsets, 7),
+                                         TargetType::ArrayView,
+                                         filter,
+                                         policy,
+                                         &mask_view});
+            TakeBatch batch;
+            int64_t begin = 0;
+            while (take->NextBatch(&batch)) {
+                ASSERT_GT(batch.size, 0);
+                const auto* views = batch.values.data_as<ArrayView>();
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    const auto position = begin + i;
+                    if (!mask[position])
+                        continue;
+                    EXPECT_EQ(batch.validity[i], offsets[position] % 2 == 0);
+                    EXPECT_EQ(batch.data_skipped[i], offsets[position] >= 2);
+                    if (batch.validity[i] && !batch.data_skipped[i]) {
+                        EXPECT_EQ(views[i].length(), 0);
+                    }
+                }
+                begin += batch.size;
+            }
+            EXPECT_EQ(begin, 7);
+            EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
+
+            take.reset();
+            mask.reset();
+            auto excluded = fx.column->Take(nullptr,
+                                            {OffsetView::From(offsets, 7),
+                                             TargetType::ArrayView,
+                                             filter,
+                                             policy,
+                                             &mask_view});
+            ASSERT_TRUE(excluded->NextBatch(&batch));
+            EXPECT_EQ(batch.size, 7);
+            EXPECT_FALSE(excluded->NextBatch(&batch));
+            auto empty = fx.column->Take(nullptr,
+                                         {OffsetView::From(offsets, 0),
+                                          TargetType::ArrayView,
+                                          nullptr,
+                                          policy});
+            EXPECT_FALSE(empty->NextBatch(&batch));
+        }
+    }
+    auto wrong = CreateNullableArrayColumn({{}, {}}, true);
+    const int64_t offsets[]{0, 2};
+    auto take = wrong.column->Take(
+        nullptr, {OffsetView::From(offsets, 2), TargetType::ArrayView});
+    TakeBatch batch;
+    ASSERT_TRUE(take->NextBatch(&batch));
+    EXPECT_THROW(take->NextBatch(&batch), SegcoreError);
+}
+
+TEST(ColumnInterfaceTest, MaterializedViewDataScanUsesWindowBounds) {
     const std::vector<std::string> values{
         "alpha", "beta", "gamma", "delta", "epsilon"};
     auto buffer = BuildStringChunkBuffer(values);
@@ -2989,25 +3300,22 @@ TEST(ChunkedColumnInterfaceTest, MaterializedViewDataScanUsesWindowBounds) {
         std::move(slot), field_meta, pin_requests);
 
     constexpr int64_t kMaxBatchRows = 2;
-    auto cursor =
-        column->Scan(nullptr,
-                     ChunkedColumnInterface::ScanOptions::ForData(
-                         0, ChunkedColumnInterface::TargetType::StringView));
+    auto cursor = column->Scan(nullptr,
+                               ColumnInterface::ScanOptions::ForData(
+                                   0, ColumnInterface::TargetType::StringView));
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(pin_requests->empty());
 
     std::vector<std::string> scanned;
     std::vector<int64_t> batch_starts;
     std::vector<int64_t> batch_sizes;
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     for (int64_t start = 0; start < static_cast<int64_t>(values.size());
          start += kMaxBatchRows) {
         const auto length = std::min<int64_t>(
             kMaxBatchRows, static_cast<int64_t>(values.size()) - start);
-        ASSERT_TRUE(
-            cursor->Next(length,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch));
+        ASSERT_TRUE(cursor->Next(
+            length, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
         batch_starts.emplace_back(batch.row_id_start);
         batch_sizes.emplace_back(batch.size);
         EXPECT_LE(batch.size, kMaxBatchRows);
@@ -3026,7 +3334,11 @@ TEST(ChunkedColumnInterfaceTest, MaterializedViewDataScanUsesWindowBounds) {
     column->ManualEvictCache();
     EXPECT_TRUE(column->CellsLoaded(last_offset, 1));
     EXPECT_EQ(batch.values.data_as<std::string_view>()[0], "epsilon");
+    auto pin_owner = batch.owner;
     batch = {};
+    column->ManualEvictCache();
+    EXPECT_TRUE(column->CellsLoaded(last_offset, 1));
+    pin_owner.reset();
     column->ManualEvictCache();
     EXPECT_FALSE(column->CellsLoaded(last_offset, 1));
 }

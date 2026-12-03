@@ -26,7 +26,7 @@
 #include "index/Utils.h"
 #include "index/vector/RangeSearchParams.h"
 #include "knowhere/expected.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "nlohmann/json.hpp"
 #include "query/CachedSearchIterator.h"
 #include "query/SearchBruteForce.h"
@@ -263,7 +263,7 @@ CachedSearchIterator::CachedSearchIterator(
 
 // For sealed segment with chunked data, BF
 CachedSearchIterator::CachedSearchIterator(
-    ChunkedColumnInterface* column,
+    ChunkStorage* column,
     const dataset::SearchDataset& query_ds,
     const SearchInfo& search_info,
     const std::map<std::string, std::string>& index_info,

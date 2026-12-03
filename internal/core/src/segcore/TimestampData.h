@@ -20,14 +20,16 @@
 #include "cachinglayer/CacheSlot.h"
 #include "common/Chunk.h"
 #include "common/Types.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
+#include "common/Chunk.h"
+#include "cachinglayer/CacheSlot.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
 namespace milvus::segcore {
 
 // TimestampData provides read-only access to timestamp data for sealed segments.
 // Supports segmented (multi-chunk) access with two storage modes:
-// - Pin mode: zero-copy from ChunkedColumnInterface chunks (StorageV2).
+// - Pin mode: zero-copy from ColumnInterface chunks (StorageV2).
 //   Holds column reference and chunk pins to prevent eviction.
 // - Own mode: owns a std::vector<Timestamp> (StorageV1).
 //
@@ -48,7 +50,7 @@ class TimestampData {
     // Pin mode: zero-copy from column chunks (single or multi-chunk).
     // Extracts data pointers from each pinned FixedWidthChunk.
     void
-    InitFromPinnedChunks(std::shared_ptr<ChunkedColumnInterface> column,
+    InitFromPinnedChunks(std::shared_ptr<ColumnInterface> column,
                          std::vector<cachinglayer::PinWrapper<Chunk*>> pins) {
         column_ = std::move(column);
         pins_ = std::move(pins);
@@ -192,7 +194,7 @@ class TimestampData {
     Timestamp const_val_ = 0;
 
     // Pin mode: hold column reference and pins to prevent eviction
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ColumnInterface> column_;
     std::vector<cachinglayer::PinWrapper<Chunk*>> pins_;
     // Own mode: self-owned data
     std::vector<Timestamp> owned_;
