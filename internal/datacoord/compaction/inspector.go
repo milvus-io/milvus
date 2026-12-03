@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -223,6 +224,15 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	}
 
 	l0ChannelExcludes := typeutil.NewSet[string]()
+	l0Scopes := make(map[string]typeutil.Set[int64])
+	reserveL0 := func(t *datapb.CompactionTask) {
+		channel := t.GetChannel()
+		if l0Scopes[channel] == nil {
+			l0Scopes[channel] = typeutil.NewSet[int64]()
+		}
+		l0Scopes[channel].Insert(t.GetPartitionID())
+		l0ChannelExcludes.Insert(channel)
+	}
 	mixChannelExcludes := typeutil.NewSet[string]()
 	clusterChannelExcludes := typeutil.NewSet[string]()
 	mixLabelExcludes := typeutil.NewSet[string]()
@@ -233,7 +243,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	for _, t := range c.executingTasks {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			reserveL0(t.GetTaskProto())
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
@@ -282,12 +292,18 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
 				continue
 			}
+			scopes := l0Scopes[t.GetTaskProto().GetChannel()]
+			part := t.GetTaskProto().GetPartitionID()
+			if len(scopes) != 0 && (part == common.AllPartitionsID || part == 0 || scopes.Contain(part) || scopes.Contain(common.AllPartitionsID) || scopes.Contain(0)) {
+				excluded = append(excluded, t)
+				continue
+			}
 			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
 				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
 				excluded = append(excluded, t)
 				continue
 			}
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			reserveL0(t.GetTaskProto())
 			selected = append(selected, t)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:

@@ -33,6 +33,8 @@
 #include "common/type_c.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/common/arrow_util.h"
+#include "parquet/arrow/reader.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/packed/reader.h"
 #include "milvus-storage/properties.h"
@@ -65,6 +67,36 @@ GetFsFromStorageConfig(const CStorageConfig& c_storage_config) {
         MakeStorageProperties(c_storage_config));
 }
 
+// A zero-initialized ArrowSchema requests discovery for one self-described file.
+// The same argument returns its schema and footer metadata to the caller.
+arrow::Result<std::shared_ptr<arrow::Schema>>
+ReaderSchema(struct ArrowSchema* schema,
+             const milvus_storage::ArrowFileSystemPtr& fs,
+             const std::vector<std::string>& paths,
+             const parquet::ReaderProperties& properties,
+             bool eager_prebuffer) {
+    if (schema->release != nullptr) {
+        return arrow::ImportSchema(schema);
+    }
+    if (paths.size() != 1) {
+        return arrow::Status::Invalid(
+            "schema discovery requires one packed file");
+    }
+    ARROW_ASSIGN_OR_RAISE(
+        auto file,
+        milvus_storage::MakeArrowFileReader(
+            *fs,
+            paths[0],
+            properties,
+            milvus::storage::GetArrowReaderProperties(eager_prebuffer)));
+    std::shared_ptr<arrow::Schema> stored;
+    ARROW_RETURN_NOT_OK(file->GetSchema(&stored));
+    stored = stored->WithMetadata(
+        file->parquet_reader()->metadata()->key_value_metadata());
+    ARROW_RETURN_NOT_OK(arrow::ExportSchema(*stored, schema));
+    return stored;
+}
+
 }  // namespace
 
 CStatus
@@ -87,27 +119,28 @@ NewPackedReaderWithStorageConfig(char** paths,
                 milvus::ErrorCode::FileReadFailed,
                 "[StorageV2] Failed to get filesystem");
         }
-        auto schema_result = arrow::ImportSchema(schema);
-        if (!schema_result.ok()) {
-            // A malformed C-ABI schema from the Go side; ValueOrDie would
-            // abort the process instead of returning a classified status.
-            ThrowInfo(
-                milvus::storage::ArrowStatusToErrorCode(schema_result.status()),
-                "failed to import arrow schema: {}",
-                schema_result.status().ToString());
-        }
-        auto trueSchema = schema_result.ValueUnsafe();
         auto reader_properties =
             milvus::storage::GetReaderProperties(c_plugin_context);
+        auto schema_result = ReaderSchema(
+            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
+        if (!schema_result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(schema_result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        auto trueSchema = schema_result.ValueUnsafe();
 
-        auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
+        auto result = milvus_storage::PackedRecordBatchReader::Make(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        if (!result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        *c_packed_reader = result.MoveValueUnsafe().release();
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -141,27 +174,28 @@ NewPackedReaderWithProperties(char** paths,
             return milvus::FailureCStatus(&error);
         }
         auto trueFs = fs_result.ValueOrDie();
-        auto schema_result = arrow::ImportSchema(schema);
-        if (!schema_result.ok()) {
-            // A malformed C-ABI schema from the Go side; ValueOrDie would
-            // abort the process instead of returning a classified status.
-            ThrowInfo(
-                milvus::storage::ArrowStatusToErrorCode(schema_result.status()),
-                "failed to import arrow schema: {}",
-                schema_result.status().ToString());
-        }
-        auto trueSchema = schema_result.ValueUnsafe();
         auto reader_properties =
             milvus::storage::GetReaderProperties(c_plugin_context);
+        auto schema_result = ReaderSchema(
+            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
+        if (!schema_result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(schema_result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        auto trueSchema = schema_result.ValueUnsafe();
 
-        auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
+        auto result = milvus_storage::PackedRecordBatchReader::Make(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        if (!result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        *c_packed_reader = result.MoveValueUnsafe().release();
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -185,28 +219,28 @@ NewPackedReader(char** paths,
                 milvus::ErrorCode::FileReadFailed,
                 "[StorageV2] Failed to get filesystem");
         }
-        auto schema_result = arrow::ImportSchema(schema);
+        auto reader_properties =
+            milvus::storage::GetReaderProperties(c_plugin_context);
+        auto schema_result = ReaderSchema(
+            schema, trueFs, truePaths, reader_properties, eager_prebuffer);
         if (!schema_result.ok()) {
-            // A malformed C-ABI schema from the Go side; ValueOrDie would
-            // abort the process instead of returning a classified status.
-            ThrowInfo(
-                milvus::storage::ArrowStatusToErrorCode(schema_result.status()),
-                "failed to import arrow schema: {}",
-                schema_result.status().ToString());
+            auto error = milvus_storage::ToSegcoreError(schema_result.status());
+            return milvus::FailureCStatus(&error);
         }
         auto trueSchema = schema_result.ValueUnsafe();
 
-        auto reader_properties =
-            milvus::storage::GetReaderProperties(c_plugin_context);
-
-        auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
+        auto result = milvus_storage::PackedRecordBatchReader::Make(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        if (!result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        *c_packed_reader = result.MoveValueUnsafe().release();
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

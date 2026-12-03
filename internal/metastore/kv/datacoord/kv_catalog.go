@@ -17,7 +17,9 @@
 package datacoord
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -1162,6 +1164,25 @@ func (kc *Catalog) ListCompactionTask(ctx context.Context) ([]*datapb.Compaction
 		if err != nil {
 			return err
 		}
+		if count := info.GetL0ResultChunkCount(); count > 0 {
+			var payload []byte
+			prefix := buildCompactionTaskResultPrefix(info)
+			for i := int32(0); i < count; i++ {
+				chunk, err := kc.MetaKv.Load(ctx, fmt.Sprintf("%s%x/%d", prefix, info.GetL0ResultChecksum(), i))
+				if err != nil {
+					return merr.Wrap(err, "read saved L0 result")
+				}
+				payload = append(payload, chunk...)
+			}
+			digest := sha256.Sum256(payload)
+			if !bytes.Equal(digest[:], info.GetL0ResultChecksum()) {
+				return merr.WrapErrDataIntegrityMsg("saved L0 result checksum mismatch for plan %d", info.GetPlanID())
+			}
+			info.L0Result = &datapb.CompactionPlanResult{}
+			if err := proto.Unmarshal(payload, info.L0Result); err != nil {
+				return err
+			}
+		}
 		tasks = append(tasks, info)
 		return nil
 	}
@@ -1178,6 +1199,27 @@ func (kc *Catalog) SaveCompactionTask(ctx context.Context, coll *datapb.Compacti
 		return nil
 	}
 	cloned := proto.Clone(coll).(*datapb.CompactionTask)
+	cloned.L0ResultChunkCount, cloned.L0ResultChecksum = 0, nil
+	const chunkSize = 512 * 1024
+	if proto.Size(cloned.GetL0Result()) > chunkSize {
+		payload, err := (proto.MarshalOptions{Deterministic: true}).Marshal(cloned.GetL0Result())
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(payload)
+		cloned.L0ResultChecksum = digest[:]
+		prefix := buildCompactionTaskResultPrefix(cloned)
+		// Immutable chunks land before their reference. Interrupted writes leave
+		// the previous task readable; cleanup removes all attempts with the task.
+		for begin := 0; begin < len(payload); begin += chunkSize {
+			key := fmt.Sprintf("%s%x/%d", prefix, digest, cloned.L0ResultChunkCount)
+			if err := kc.MetaKv.Save(ctx, key, string(payload[begin:min(begin+chunkSize, len(payload))])); err != nil {
+				return err
+			}
+			cloned.L0ResultChunkCount++
+		}
+		cloned.L0Result = nil
+	}
 	k, v, err := buildCompactionTaskKV(cloned)
 	if err != nil {
 		return err
@@ -1189,7 +1231,25 @@ func (kc *Catalog) SaveCompactionTask(ctx context.Context, coll *datapb.Compacti
 
 func (kc *Catalog) DropCompactionTask(ctx context.Context, task *datapb.CompactionTask) error {
 	key := buildCompactionTaskPath(task)
+	if task.GetType() == datapb.CompactionType_Level0DeleteCompaction || task.GetL0ResultChunkCount() > 0 {
+		// Leave a recoverable cleanup record until all result chunks are gone.
+		// It must no longer reference chunks that cleanup may already remove.
+		cleanup := proto.Clone(task).(*datapb.CompactionTask)
+		cleanup.State = datapb.CompactionTaskState_cleaned
+		cleanup.L0Result = nil
+		cleanup.L0ResultChunkCount, cleanup.L0ResultChecksum = 0, nil
+		if err := kc.SaveCompactionTask(ctx, cleanup); err != nil {
+			return err
+		}
+		if err := kc.MetaKv.RemoveWithPrefix(ctx, buildCompactionTaskResultPrefix(task)); err != nil {
+			return err
+		}
+	}
 	return kc.MetaKv.Remove(ctx, key)
+}
+
+func buildCompactionTaskResultPrefix(task *datapb.CompactionTask) string {
+	return fmt.Sprintf("%s/compaction-task-result/%s/%d/%d/", MetaPrefix, task.GetType(), task.GetTriggerID(), task.GetPlanID())
 }
 
 func (kc *Catalog) ListCompactionTargets(ctx context.Context) ([]*datapb.CompactionTarget, error) {

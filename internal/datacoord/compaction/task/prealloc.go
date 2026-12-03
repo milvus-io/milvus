@@ -17,10 +17,13 @@
 package task
 
 import (
+	"math"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -60,5 +63,43 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	}
 	n := binlogNum * int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt())
 	begin, end, err := allocator.AllocN(n)
+	return &datapb.IDRange{Begin: begin, End: end}, err
+}
+
+// PreAllocateL0BinlogIDs bounds streaming fan-out by one output per input
+// physical row per target. UPDATE EntriesNum counts shared-assignment records,
+// not affected PKs. Empty legacy metadata retains at least one ID per file.
+func PreAllocateL0BinlogIDs(alloc allocator.Allocator, sources []*meta.SegmentInfo, targets int) (*datapb.IDRange, error) {
+	var rows int64
+	for _, source := range sources {
+		var sourceRows int64
+		for _, field := range source.GetDeltalogs() {
+			for _, binlog := range field.GetBinlogs() {
+				n := max(int64(1), binlog.GetEntriesNum())
+				if n > math.MaxUint32-sourceRows {
+					return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+				}
+				sourceRows += n
+			}
+		}
+		// Reopened V3 L0 segments carry their counts in Stats, not FieldBinlogs.
+		if len(source.GetDeltalogs()) == 0 {
+			stats := source.EnsureStats()
+			sourceRows = max(sourceRows, stats.GetDeleteNumRows())
+			if stats.GetUpdateNumRows() > math.MaxUint32-sourceRows {
+				return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+			}
+			sourceRows += stats.GetUpdateNumRows()
+		}
+		if sourceRows > math.MaxUint32-rows {
+			return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+		}
+		rows += sourceRows
+	}
+	rows = max(int64(1), rows)
+	if targets <= 0 || int64(targets) > math.MaxUint32/rows {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 output ID reservation for %d targets", targets)
+	}
+	begin, end, err := alloc.AllocN(rows * int64(targets))
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }

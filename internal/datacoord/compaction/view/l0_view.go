@@ -38,10 +38,11 @@ func resolveLatestDeletePos(latestL0DmlPos *msgpb.MsgPosition) *msgpb.MsgPositio
 //
 // Given the same l0Segments, Trigger is idempotent, it'll give consist result.
 type LevelZeroCompactionView struct {
-	TriggerID       int64
-	Label           *CompactionGroupLabel
-	L0Segments      []*SegmentView
-	LatestDeletePos *msgpb.MsgPosition
+	TriggerID            int64
+	Label                *CompactionGroupLabel
+	L0Segments           []*SegmentView
+	LatestDeletePos      *msgpb.MsgPosition
+	MaterializedTimeTick uint64
 }
 
 var _ CompactionView = (*LevelZeroCompactionView)(nil)
@@ -111,10 +112,11 @@ func (v *LevelZeroCompactionView) ForceTrigger() (CompactionView, string) {
 	})
 	if len(targetViews) > 0 {
 		return &LevelZeroCompactionView{
-			Label:           v.Label,
-			L0Segments:      targetViews,
-			LatestDeletePos: resolveLatestDeletePos(latestL0.DmlPos),
-			TriggerID:       v.TriggerID,
+			Label:                v.Label,
+			L0Segments:           targetViews,
+			LatestDeletePos:      resolveLatestDeletePos(latestL0.DmlPos),
+			TriggerID:            v.TriggerID,
+			MaterializedTimeTick: v.MaterializedTimeTick,
 		}, reason
 	}
 
@@ -122,6 +124,13 @@ func (v *LevelZeroCompactionView) ForceTrigger() (CompactionView, string) {
 }
 
 func (v *LevelZeroCompactionView) ForceTriggerAll() ([]CompactionView, string) {
+	if v.MaterializedTimeTick != 0 {
+		selected, reason := v.ForceTrigger()
+		if selected == nil {
+			return nil, reason
+		}
+		return []CompactionView{selected}, reason
+	}
 	sort.Slice(v.L0Segments, func(i, j int) bool {
 		return v.L0Segments[i].DmlPos.GetTimestamp() < v.L0Segments[j].DmlPos.GetTimestamp()
 	})
@@ -142,10 +151,11 @@ func (v *LevelZeroCompactionView) ForceTriggerAll() ([]CompactionView, string) {
 			return view1.DmlPos.GetTimestamp() > view2.DmlPos.GetTimestamp()
 		})
 		roundView := &LevelZeroCompactionView{
-			Label:           v.Label,
-			L0Segments:      targetViews,
-			LatestDeletePos: resolveLatestDeletePos(latestL0.DmlPos),
-			TriggerID:       v.TriggerID,
+			Label:                v.Label,
+			L0Segments:           targetViews,
+			LatestDeletePos:      resolveLatestDeletePos(latestL0.DmlPos),
+			TriggerID:            v.TriggerID,
+			MaterializedTimeTick: v.MaterializedTimeTick,
 		}
 		resultViews = append(resultViews, roundView)
 
@@ -174,10 +184,11 @@ func (v *LevelZeroCompactionView) Trigger() (CompactionView, string) {
 	targetViews, reason := v.minCountSizeTrigger(v.L0Segments)
 	if len(targetViews) > 0 {
 		return &LevelZeroCompactionView{
-			Label:           v.Label,
-			L0Segments:      targetViews,
-			LatestDeletePos: resolveLatestDeletePos(latestL0.DmlPos),
-			TriggerID:       v.TriggerID,
+			Label:                v.Label,
+			L0Segments:           targetViews,
+			LatestDeletePos:      resolveLatestDeletePos(latestL0.DmlPos),
+			TriggerID:            v.TriggerID,
+			MaterializedTimeTick: v.MaterializedTimeTick,
 		}, reason
 	}
 
@@ -194,6 +205,10 @@ func (v *LevelZeroCompactionView) minCountSizeTrigger(segments []*SegmentView) (
 		minDeltaCount = paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.GetAsInt()
 		maxDeltaCount = paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMaxNum.GetAsInt()
 	)
+
+	if v.MaterializedTimeTick != 0 {
+		maxDeltaSize, maxDeltaCount = math.Inf(1), math.MaxInt
+	}
 
 	pickedSize := float64(0)
 	pickedCount := 0
@@ -223,6 +238,9 @@ func (v *LevelZeroCompactionView) forceTrigger(segments []*SegmentView) (picked 
 		maxDeltaCount = paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMaxNum.GetAsInt()
 	)
 
+	if v.MaterializedTimeTick != 0 {
+		maxDeltaSize, maxDeltaCount = math.Inf(1), math.MaxInt
+	}
 	picked, pickedSize, pickedCount := pickByMaxCountSize(segments, maxDeltaSize, maxDeltaCount)
 	reason = fmt.Sprintf("level zero views force to trigger, pickedSize=%.2fB, pickedCount=%d", pickedSize, pickedCount)
 	return picked, reason

@@ -31,31 +31,38 @@ import (
 // so neither that position nor the maximum selected Delete is a certificate.
 func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs []*datapb.CompactionSegment) ([]meta.UpdateOperator, error) {
 	m, ok := t.meta.(*meta.Meta)
-	if !ok || m.StreamingNodeCatalog == nil || t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction || len(outputs) == 0 {
+	if !ok || t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction || len(outputs) == 0 {
 		// Legacy owners have no materialization certificate. Restore applies
 		// source-table Deletes and must retain the target WAL's restore cursor.
 		return nil, nil
 	}
 	task := t.GetTaskProto()
 	channel := task.GetChannel()
-	// Capture M before SegmentMeta: observing it proves every physical group
-	// through M was already durably registered, including other partitions.
-	base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
-	if err != nil {
-		return nil, err
-	}
-	if base == nil || base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED || base.GetTransformMaterializedTimeTick() == 0 {
-		return nil, nil
-	}
 	inputs := make(map[int64]struct{}, len(task.GetInputSegments()))
-	var through uint64
+	through := task.GetL0MaterializedTimeTick()
 	for _, id := range task.GetInputSegments() {
 		inputs[id] = struct{}{}
-		if input := m.GetSegment(ctx, id); input != nil {
-			through = max(through, meta.SegmentEffectiveDmlTs(input.SegmentInfo))
-		}
 	}
-	through = min(through, base.GetTransformMaterializedTimeTick())
+	if through == 0 {
+		// Legacy tasks have no captured prefix. Retain their conservative
+		// certificate derived from actual inputs and the current durable M.
+		if m.StreamingNodeCatalog == nil {
+			return nil, nil
+		}
+		base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
+		if err != nil {
+			return nil, err
+		}
+		if base == nil || base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			return nil, nil
+		}
+		for id := range inputs {
+			if input := m.GetSegment(ctx, id); input != nil {
+				through = max(through, meta.SegmentEffectiveDmlTs(input.SegmentInfo))
+			}
+		}
+		through = min(through, base.GetTransformMaterializedTimeTick())
+	}
 	if through == 0 {
 		return nil, nil
 	}

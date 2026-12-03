@@ -221,11 +221,10 @@ func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 	return max(size, 0)
 }
 
-// L0Compaction: the worker (compactor/l0_compactor.go) loads every
-// input delta log into memory before applying it batch by batch (deltaSize,
-// times the factor), and loads the target segments' PK stats logs in batches
-// to build their bloom filters (loadBF). statsSize sums all targets, so it is
-// conservative across batches.
+// L0Compaction: deltaSize bounds the active input file, including legacy
+// readers that materialize one complete file. The factor covers decoded and
+// filtered output data. statsSize sums all targets and is conservative across
+// the worker's bloom-filter batches.
 func L0Compaction(deltaSize, statsSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
