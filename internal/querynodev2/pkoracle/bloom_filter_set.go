@@ -47,6 +47,7 @@ const (
 	initialBloomFilterRetryDelay = time.Second
 	maxBloomFilterRetryDelay     = 30 * time.Second
 	lazyBloomLoadConcurrency     = 4
+	lazyBloomPoolRetryDelay      = 100 * time.Millisecond
 )
 
 // Keep optional Bloom loads separate from the workers that apply Deletes.
@@ -384,7 +385,7 @@ func (s *BloomFilterSet) tryLoadOnDemand() bool {
 		return struct{}{}, nil
 	})
 	if future.Done() && future.Err() != nil {
-		// The pool is saturated. A later check can try again.
+		lazy.retryAt = time.Now().Add(lazyBloomPoolRetryDelay)
 		return false
 	}
 	lazy.loading = true

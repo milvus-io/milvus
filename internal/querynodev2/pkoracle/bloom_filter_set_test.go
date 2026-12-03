@@ -330,7 +330,7 @@ func TestLazyBloomFilterSetRefundDuringLoad(t *testing.T) {
 	require.Empty(t, bfs.historyStats)
 }
 
-func TestLazyBloomFilterSetSkipsLoadWhenPoolIsFull(t *testing.T) {
+func TestLazyBloomFilterSetBacksOffWhenPoolIsFull(t *testing.T) {
 	pool := lazyBloomLoadPool()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -351,15 +351,35 @@ func TestLazyBloomFilterSetSkipsLoadWhenPoolIsFull(t *testing.T) {
 		return nil
 	})
 	defer bfs.Refund()
+	checkStart := time.Now()
 	require.False(t, bfs.PkCandidateExist())
-	pks := []storage.PrimaryKey{storage.NewInt64PrimaryKey(42)}
-	require.Equal(t, []bool{true}, bfs.BatchPkExist(storage.NewBatchLocationsCache(pks)))
-	require.Zero(t, loads.Load())
+	checkEnd := time.Now()
+
+	// Keep the cooldown open while the canceled jobs return their worker slots.
+	cooldownUntil := time.Now().Add(time.Minute)
+	bfs.lazy.mu.Lock()
+	retryAt, retryDelay := bfs.lazy.retryAt, bfs.lazy.retryDelay
+	bfs.lazy.retryAt = cooldownUntil
+	bfs.lazy.mu.Unlock()
+	require.WithinRange(t, retryAt, checkStart.Add(100*time.Millisecond), checkEnd.Add(100*time.Millisecond))
+	require.Zero(t, retryDelay)
 
 	cancel()
 	for _, job := range busy {
 		require.NoError(t, job.Err())
 	}
+	pks := []storage.PrimaryKey{storage.NewInt64PrimaryKey(42)}
+	require.False(t, bfs.PkCandidateExist())
+	require.Equal(t, []bool{true}, bfs.BatchPkExist(storage.NewBatchLocationsCache(pks)))
+
+	bfs.lazy.mu.Lock()
+	loading, retryAt := bfs.lazy.loading, bfs.lazy.retryAt
+	bfs.lazy.retryAt = time.Time{}
+	bfs.lazy.mu.Unlock()
+	require.False(t, loading)
+	require.Equal(t, cooldownUntil, retryAt)
+	require.Zero(t, loads.Load())
+
 	require.Eventually(t, func() bool {
 		bfs.PkCandidateExist()
 		return loads.Load() == 1

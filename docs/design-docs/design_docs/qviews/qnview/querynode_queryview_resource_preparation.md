@@ -280,9 +280,11 @@ dedicated pool runs up to four loads, with at most one load per candidate and
 no queued work. During catch-up and live delivery, Delete passes the original
 primary keys and timestamps through until the complete filter is ready.
 The Transform watermark still advances only after Delete application succeeds.
+After the pool rejects a submission, PK checks skip new submissions for that
+candidate until the 100 ms cooldown expires.
 With tiered eviction enabled, the worker tries once to reserve loading memory
-and charges the completed filter while holding the reservation. Later checks
-can retry a failed attempt after a per-candidate backoff of 1 to 30 seconds.
+and charges the completed filter while holding the reservation. A failed load
+uses a per-candidate backoff of 1 to 30 seconds.
 Release cancels the candidate and prevents late publication.
 The legacy delegator loads sealed stats before admitting a segment, keeping
 storage reads outside its delete lock.
