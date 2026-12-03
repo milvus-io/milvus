@@ -229,10 +229,8 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 		if err != nil {
 			return nil, err
 		}
-		return reduced.Payload.Result(), nil
 	}
-	out, err := await(h.SubmitQueryResult(sq.SQInput[sq.QueryRows]{Payload: reduced.Payload}))
-	return out.Payload, err
+	return reduced.Payload.Result(), nil
 }
 
 func finishSearch(h *sq.SQHandle, scan *sq.Future[sq.SearchCandidates]) (*internalpb.SearchResults, error) {
@@ -257,10 +255,15 @@ func finishSearch(h *sq.SQHandle, scan *sq.Future[sq.SearchCandidates]) (*intern
 	if err != nil {
 		return nil, err
 	}
-	if hits.Payload.NeedsRerank() {
+	if hits.Payload.ReadyResult != nil {
+		return hits.Payload.ReadyResult, nil
+	}
+	if hits.Payload.NeedsRerankInputs() {
 		if _, err := await(h.SubmitRerankInputs(sq.SQInput[sq.SearchHits]{Payload: hits.Payload})); err != nil {
 			return nil, err
 		}
+	}
+	if hits.Payload.NeedsRerank() {
 		hits, err = await(h.SubmitRerank(sq.SQInput[sq.SearchHits]{Payload: hits.Payload}))
 		if err != nil {
 			return nil, err

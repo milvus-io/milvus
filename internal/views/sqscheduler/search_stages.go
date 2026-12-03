@@ -22,13 +22,16 @@ type SearchCandidates struct {
 	state *searchState
 }
 
-func (c SearchCandidates) NeedsLocalRefine() bool { return c.state.localRefine }
+// NeedsLocalRefine reports whether selection and refinement remain after the scan.
+func (c SearchCandidates) NeedsLocalRefine() bool { return c.state.deferRefine }
 
 func (c SearchCandidates) FilterResult() *internalpb.SearchResults { return c.state.filterResult }
 
 type SearchHits struct {
 	SearchCandidates
 	hits *execution.ViewSearchHits
+	// ReadyResult is populated when reduction also completed the response.
+	ReadyResult *internalpb.SearchResults
 }
 type (
 	RefineSelection struct{ SearchCandidates }
@@ -38,7 +41,7 @@ type (
 		parts    []*execution.ViewSearchPart
 		refs     atomic.Int64
 
-		localRefine  bool
+		deferRefine  bool
 		filterResult *internalpb.SearchResults
 		filterScans  atomic.Int64
 		hits         *execution.ViewSearchHits
@@ -104,7 +107,7 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	r.gpu = reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: reads, req: req}
 	r.search.prepare()
-	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), localRefine: r.search.localRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
+	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), deferRefine: r.search.deferRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
 	b.refs.Store(2) // scan stage and handle
 	for i := range b.parts {
 		b.parts[i] = &execution.ViewSearchPart{}
@@ -115,7 +118,7 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 		b.filterScans.Store(int64(len(b.parts)))
 	}
 	r.visit = func(ctx context.Context, i int) error {
-		err := b.parts[i].Scan(ctx, b.prepared, []segments.Segment{reads.Segments[i].Segment}, b.localRefine)
+		err := b.parts[i].Scan(ctx, b.prepared, []segments.Segment{reads.Segments[i].Segment}, b.deferRefine)
 		if err == nil && req.GetFilterOnly() {
 			b.finishFilterScan()
 		}
@@ -136,11 +139,11 @@ func scanMergedSegment(ctx context.Context, members []*stageTask) ([]error, erro
 	inputs := make([]execution.SegmentSearchMember, len(members))
 	for i, entry := range members {
 		b := entry.request.search.candidate.state
-		inputs[i] = execution.SegmentSearchMember{Context: entry.request.ctx, Input: b.prepared, Part: b.parts[entry.index]}
+		inputs[i] = execution.SegmentSearchMember{Context: entry.request.ctx, Input: b.prepared, Part: b.parts[entry.index], DeferExport: b.deferRefine}
 	}
 	head := members[0]
 	b := head.request.search.candidate.state
-	memberErrors, err := execution.ScanMergedViewSegment(ctx, b.reads.Segments[head.index].Segment, inputs, b.localRefine)
+	memberErrors, err := execution.ScanMergedViewSegment(ctx, b.reads.Segments[head.index].Segment, inputs)
 	if err == nil && head.request.search.req.GetFilterOnly() {
 		for _, entry := range members {
 			entry.request.search.candidate.state.finishFilterScan()
@@ -182,11 +185,19 @@ func (h *SQHandle) SubmitSearchReduce(in SQInput[SearchCandidates]) (*Future[Sea
 	c := in.Payload
 	b := c.state
 
-	f, err := searchPhase(h, b, "search_reduce", 1, func(ctx context.Context, _ int) (err error) {
+	hits := SearchHits{SearchCandidates: c}
+	return searchPhase(h, b, "search_reduce", 1, func(ctx context.Context, _ int) (err error) {
 		b.hits, err = execution.ReduceViewSearch(ctx, b.parts)
+		if err != nil {
+			return err
+		}
+		hits.hits = b.hits
+		if !hits.NeedsRerank() && !hits.NeedsFetch() {
+			// Observe RPC cancellation before starting encoding in the same slot.
+			hits.ReadyResult, err = hits.encode(h.ctx)
+		}
 		return err
-	}, func() *execution.ViewSearchHits { return b.hits })
-	return project(f, err, func(v *execution.ViewSearchHits) SearchHits { return SearchHits{c, v} })
+	}, func() SearchHits { return hits })
 }
 func (h SearchHits) NeedsFetch() bool { return h.hits.FetchCount() > 0 }
 
@@ -209,13 +220,29 @@ func (hits SearchHits) submitFields(h *SQHandle) (*Future[[]*schemapb.FieldData]
 
 func (h *SQHandle) SubmitSearchResult(in SQInput[SearchHits]) (*Future[*internalpb.SearchResults], error) {
 	hits := in.Payload
-	b := hits.state
-	var results []*internalpb.SearchResults
-	f, err := searchPhase(h, b, "search_encode", 1, func(ctx context.Context, _ int) (err error) { results, err = hits.hits.Results(ctx); return err }, func() []*internalpb.SearchResults { return results })
-	return project(f, err, func(results []*internalpb.SearchResults) *internalpb.SearchResults { return results[0] })
+	var result *internalpb.SearchResults
+	return searchPhase(h, hits.state, "search_encode", 1, func(ctx context.Context, _ int) (err error) {
+		result, err = hits.encode(ctx)
+		return err
+	}, func() *internalpb.SearchResults { return result })
+}
+
+func (hits SearchHits) encode(ctx context.Context) (*internalpb.SearchResults, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	results, err := hits.hits.Results(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return results[0], nil
 }
 
 func (h SearchHits) NeedsRerank() bool { return h.hits.NeedsRerank() }
+func (h SearchHits) NeedsRerankInputs() bool {
+	return h.NeedsRerank() && h.hits.L1InputCount() > 0
+}
+
 func (h *SQHandle) SubmitRerankInputs(in SQInput[SearchHits]) (*Future[struct{}], error) {
 	hits := in.Payload
 	return searchPhase(h, hits.state, "rerank_inputs", hits.hits.L1InputCount(), hits.hits.FetchL1Input, emptyValue)
