@@ -264,12 +264,12 @@ The signature input must include every parameter that can affect the result:
 - match options,
 - query-time context when relevant.
 
-RawData adapters derive a domain-specific hash from the logical signature and
-null-rejection mode, retaining both the shared canonical input and the complete
-domain sequence for exact comparison. A null-rejecting scan may omit validity for skipped chunks;
-its identity must differ from a scan preserving UNKNOWN and from index results.
-`ExprSet` propagates the mode before prefetch/evaluation and stops at `NOT`.
-Lookup, admission and insertion use the same derived identity.
+On 3.0, RawData adapters derive domain 1 from the logical signature,
+retaining both the shared canonical input and the complete domain sequence for
+exact comparison. Raw scans preserve validity even for skipped chunks, so
+null-rejection marking does not change the key. Indexed results use the base
+signature and whole-filter results use domain 3. Lookup, admission and insertion
+use the same derived identity.
 
 The cached value stores:
 
@@ -579,7 +579,7 @@ execution paths below.
 
 | Execution path | Integrated expressions | Conditions and exclusions |
 |----------------|------------------------|---------------------------|
-| Scalar index, including JSON path indexes | `UnaryRangeExpr` (comparisons, supported string pattern operations, and indexed array equality), `BinaryRangeExpr`, `TermExpr`, `JsonContainsExpr` (`Contains`, `ContainsAny`, and `ContainsAll`), JSON `ExistsExpr`, and the scalar-index branches of `BinaryArithOpEvalRangeExpr` and `TimestamptzArithCompareExpr` | The concrete scalar index must accept the operator. The generic integration covers normal scalar indexes and compatible JSON flat/path indexes. An operator rejected by `ShouldUseOp` or an incompatible JSON path/type may fall back to `RawData`; it then participates only when it is in the RawData adapter's supported scope. NGRAM is explicitly routed to its own execution path. |
+| Scalar index, including JSON path indexes | `UnaryRangeExpr` (comparisons, supported string pattern operations, and indexed array equality), `BinaryRangeExpr`, `TermExpr`, `JsonContainsExpr` (`Contains`, `ContainsAny`, and `ContainsAll`), JSON `ExistsExpr`, and the scalar-index branches of `BinaryArithOpEvalRangeExpr` and `TimestamptzArithCompareExpr` | The concrete scalar index must accept the operator. The generic integration covers normal scalar indexes and compatible JSON path indexes. An operator rejected by `ShouldUseOp` or an incompatible JSON path/type may fall back to `RawData`; it then participates only when it is in the RawData adapter's supported scope. NGRAM is explicitly routed to its own execution path. |
 | JSON statistics | JSON `UnaryRangeExpr`, `BinaryRangeExpr`, `TermExpr`, all implemented `JsonContainsExpr` variants, and `ExistsExpr` | Sealed segments only. `plan_options.expr_use_json_stats` must be enabled, JSON stats must exist, and the nested path must be non-empty and contain no numeric path component. |
 | Text index | `TextMatch`, `PhraseMatch`, and `TextMatchFuzzy` in `UnaryRangeExpr` | Uses `segment->GetTextIndex()`. Sealed segments only in both memory and disk modes. Growing text-index results bypass cache reads and writes. |
 | RawData, including scans assisted by `SkipIndex` | Row-level `UnaryRangeExpr`, `BinaryRangeExpr`, `TermExpr`, `BinaryArithOpEvalRangeExpr` (primitive scalars, JSON, and ARRAY), `JsonContainsExpr` (JSON and ARRAY contains/any/all), JSON `ExistsExpr`, and `TimestamptzArithCompareExpr` | The resolved path must be `RawData`. Element-level output, VECTOR_ARRAY arithmetic, text-index operators, and NGRAM execution remain unsupported. A miss is inserted only after contiguous, unmasked full-segment coverage. |
@@ -637,7 +637,7 @@ row-level `SegmentExpr` implementations whose resolved execution path is
 requesting whole-filter caching and suppressing raw leaf writes.
 It also does not cache `SkipIndex` decisions. The reusable artifact remains the
 complete expression result for `[0, active_count)`: one result bitmap and one
-validity bitmap, interpreted under the null-rejection mode recorded in the key.
+validity bitmap, preserving UNKNOWN for nullable rows.
 
 The main constraints are:
 
@@ -915,15 +915,11 @@ The cache-miss path keeps the existing skip callbacks unchanged:
 | `PhyTermFilterExpr` | `CanSkipInQuery` |
 | `PhyBinaryArithOpEvalRangeExpr` | `CanSkipBinaryArithRange` |
 
-When `SkipIndex` proves that a chunk cannot match, the raw processing helpers
-leave its result bits false and invoke the evaluator callback with null data
-where necessary to advance internal batch-mask cursors. A null-rejecting
-consumer treats UNKNOWN and FALSE alike, so this path may omit column validity
-and leave skipped NULL rows marked as valid FALSE. Such an entry is reusable
-only by another null-rejecting evaluation. Under `NOT`, null rejection does not
-propagate: nullable predicates retain exact validity, and their cache entries
-use the separate three-valued key. Capturing complete row coverage alone does
-not make entries interchangeable between these modes.
+When `SkipIndex` proves that a chunk cannot match, 3.0 raw processing
+helpers leave its result bits false, apply field validity, and invoke the
+evaluator callback with null data where necessary to advance internal batch
+cursors. Cached results therefore preserve UNKNOWN under `NOT` and share the
+same raw domain regardless of null-rejection marking.
 
 There is no separate cache for skip decisions. A skip decision is cheap,
 chunk-scoped, and cannot replace a row-level result. On a result-cache hit,
@@ -945,7 +941,7 @@ The adapter uses `SupportsRawExprCache()` to opt in and the generic
 `SegmentExpr` accessors `GetExecPath()`, `GetSegment()`, `GetActiveCount()`, and
 `GetNextBatchSize()` to resolve the execution path, segment, active count, and
 batch size. `GetSignatureForRawExprCache()` remains cache-specific because it
-includes the RawData namespace and null-rejection mode. These interfaces add no
+includes the RawData domain. These interfaces add no
 per-instance cache fields; when caching is disabled, expressions run without
 the adapter. The adapter activates caching only when the resolved `exec_path_`
 is actually `RawData`. This leaves existing scalar-index, JSON-statistics, primary-key,
@@ -1271,9 +1267,9 @@ only the published snapshot is visible to queries. IDs need not be contiguous,
 are never reused within the process, and are not stored in segment metadata.
 Disk cache files are not reused across restarts.
 
-Read-state forks and adoption clone the published metadata with a fresh token
-while sharing column, index, and reader resources. Publishing or destroying one
-instance therefore does not retire another instance's cache generation.
+The 3.0 branch does not expose master’s QueryView read-state fork/adoption
+APIs. Independently loaded instances own distinct published states and tokens;
+retiring one instance cannot invalidate another instance's cache generation.
 
 All online state publications pass through `PublishStateOnline`. After acquiring
 the exclusive `PublishLease` and draining old readers, it retires the previous

@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <arrow/api.h>
+#include <boost/container/vector.hpp>
 #include <folly/ScopeGuard.h>
 #include <atomic>
 #include <condition_variable>
@@ -25,7 +27,11 @@
 
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "exec/expression/ExprCacheFlight.h"
-#include "exec/expression/ExprIndexIntegrationTestUtils.h"
+#include "index/ScalarIndexSort.h"
+#include "index/InvertedIndexTantivy.h"
+#include "index/JsonScalarIndexWrapper.h"
+#include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/storage_test_utils.h"
 #include "query/ExecPlanNodeVisitor.h"
 
 namespace milvus::test {
@@ -57,79 +63,54 @@ struct ReaderGate {
     }
 };
 
-class GatedIntReader final : public index::IIndexReaderBase,
-                             public index::IScalarPredicateReader<int64_t>,
-                             public index::INullReader {
+class GatedIntIndex final : public index::ScalarIndexSort<int64_t> {
  public:
-    GatedIntReader(index::IIndexReaderBasePtr inner,
-                   std::shared_ptr<ReaderGate> gate)
-        : inner_(std::move(inner)), gate_(std::move(gate)) {
+    explicit GatedIntIndex(std::shared_ptr<ReaderGate> gate)
+        : gate_(std::move(gate)) {
     }
-    index::ReaderCaps
-    Caps() const override {
-        return inner_->Caps();
-    }
-    index::Domain
-    CoordDomain() const override {
-        return inner_->CoordDomain();
-    }
-    int64_t
-    Count() const override {
-        return inner_->Count();
-    }
-    DataType
-    ValueType() const override {
-        return inner_->ValueType();
-    }
-    void
-    Prefetch() const override {
-        inner_->Prefetch();
-    }
-    TargetBitmap
-    In(size_t n, const int64_t* values) const override {
+    const TargetBitmap
+    In(size_t n, const int64_t* values) override {
         ++gate_->predicates;
-        return Predicate().In(n, values);
+        return ScalarIndexSort::In(n, values);
     }
-    TargetBitmap
-    NotIn(size_t n, const int64_t* values) const override {
+    const TargetBitmap
+    NotIn(size_t n, const int64_t* values) override {
         ++gate_->predicates;
-        return Predicate().NotIn(n, values);
+        return ScalarIndexSort::NotIn(n, values);
     }
-    TargetBitmap
-    Range(const int64_t& value, index::CompareOp op) const override {
+    const TargetBitmap
+    Range(const int64_t& value, OpType op) override {
         ++gate_->predicates;
-        return Predicate().Range(value, op);
+        return ScalarIndexSort::Range(value, op);
     }
-    TargetBitmap
+    const TargetBitmap
     Range(const int64_t& lo,
           bool lo_inc,
           const int64_t& hi,
-          bool hi_inc) const override {
+          bool hi_inc) override {
         ++gate_->predicates;
-        return Predicate().Range(lo, lo_inc, hi, hi_inc);
+        return ScalarIndexSort::Range(lo, lo_inc, hi, hi_inc);
     }
     TargetBitmap
-    IsNull() const override {
-        return Nulls().IsNull();
-    }
-    TargetBitmap
-    IsNotNull() const override {
+    IsNotNull() override {
         gate_->Enter();
-        return Nulls().IsNotNull();
+        return ScalarIndexSort::IsNotNull();
     }
 
  private:
-    const index::IScalarPredicateReader<int64_t>&
-    Predicate() const {
-        return dynamic_cast<const index::IScalarPredicateReader<int64_t>&>(
-            *inner_);
-    }
-    const index::INullReader&
-    Nulls() const {
-        return dynamic_cast<const index::INullReader&>(*inner_);
-    }
-    index::IIndexReaderBasePtr inner_;
     std::shared_ptr<ReaderGate> gate_;
+};
+
+class TestJsonIndex final : public index::JsonInvertedIndex<double> {
+ public:
+    using index::JsonInvertedIndex<double>::JsonInvertedIndex;
+
+    void
+    FinishForRead() {
+        finish();
+        wrapper_->create_reader(index::SetBitsetSealed);
+        FinalizeSealed();
+    }
 };
 
 proto::plan::GenericValue
@@ -158,7 +139,6 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
     static constexpr int64_t rows = 6;
     ExprResCacheManager& manager = ExprResCacheManager::Instance();
     ExprCacheFlightCoordinator& flights = manager.Flights();
-    expr_index::RawFieldFiles files;
     segcore::SegmentSealedUPtr segment;
     std::shared_ptr<ReaderGate> gate = std::make_shared<ReaderGate>();
     FieldId field{100};
@@ -196,51 +176,82 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
         std::filesystem::remove_all(directory);
     }
     void
+    LoadRaw(const FieldDataPtr& data) {
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+            1, 2, segment->get_segment_id(), field.get(), {data}, cm));
+    }
+    void
+    Install(index::IndexBasePtr index,
+            DataType type,
+            std::map<std::string, std::string> params = {}) {
+        segcore::LoadIndexInfo info;
+        info.field_id = field.get();
+        info.field_type = type;
+        info.index_params = GenIndexParams(index.get());
+        for (const auto& [key, value] : params) info.index_params[key] = value;
+        if (type == DataType::ARRAY)
+            info.element_type = DataType::INT64;
+        static std::atomic<uint64_t> sequence{0};
+        info.cache_index = CreateTestCacheIndex(
+            "expr-flight-index-" + std::to_string(sequence++),
+            std::move(index));
+        segment->LoadIndex(info);
+    }
+    void
     Load(bool json) {
         auto schema = std::make_shared<Schema>();
         auto type = json ? DataType::JSON : DataType::INT64;
         field = schema->AddDebugField("value", type, true);
-        FieldDataPtr data;
-        if (json) {
-            data = expr_index::JsonField({R"({"a": 1, "items": [1, 2]})",
-                                          R"({"a": [1, 2], "items": [2, 1]})",
-                                          R"({"a": 3, "items": [3]})",
-                                          R"({"a": "x", "items": "x"})",
-                                          R"({"a": null, "items": null})",
-                                          R"({})"},
-                                         true);
-        } else {
-            auto ints = std::make_shared<FieldData<int64_t>>(type, true);
+        segment = segcore::CreateSealedSegment(schema);
+        if (!json) {
             const int64_t values[] = {0, 1, 2, 3, 4, 5};
             const uint8_t valid[] = {0x1F};
-            ints->FillFieldData(values, valid, rows, 0);
-            data = ints;
+            const bool valid_rows[] = {true, true, true, true, true, false};
+            auto data = std::make_shared<FieldData<int64_t>>(type, true);
+            data->FillFieldData(values, valid, rows, 0);
+            LoadRaw(data);
+            auto index = std::make_unique<GatedIntIndex>(gate);
+            index->Build(rows, values, valid_rows);
+            Install(std::move(index), type);
+            return;
         }
-        segment = segcore::CreateSealedSegment(schema);
-        auto info = files.Prepare(field, {data});
-        segment->LoadFieldData(info);
-        auto opened = expr_index::BuildIndex(
-            field,
-            type,
-            index::INVERTED_INDEX_TYPE,
-            {data},
-            json ? Config{{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}}
-                 : Config::object());
-        if (!json) {
-            expr_index::DecorateIndex(opened, [g = gate](auto reader) {
-                return std::make_unique<GatedIntReader>(std::move(reader), g);
-            });
+        const std::vector<std::string> documents{R"({"a":1,"items":[1,2]})",
+                                                 R"({"a":[1,2],"items":[2,1]})",
+                                                 R"({"a":3,"items":[3]})",
+                                                 R"({"a":"x","items":"x"})",
+                                                 R"({"a":null,"items":null})",
+                                                 R"({})"};
+        arrow::BinaryBuilder builder;
+        for (const auto& document : documents) {
+            ASSERT_TRUE(builder.Append(document).ok());
         }
-        expr_index::InstallIndex(*segment, field, type, std::move(opened));
-        if (json) {
-            // Typed path indexes replace the retired physical JSON flat index.
-            auto arrays = expr_index::BuildIndex(
-                field,
-                type,
-                index::INVERTED_INDEX_TYPE,
-                {data},
-                {{JSON_PATH, "/items"}, {JSON_CAST_TYPE, "ARRAY_DOUBLE"}});
-            expr_index::InstallIndex(*segment, field, type, std::move(arrays));
+        std::shared_ptr<arrow::Array> json_array;
+        ASSERT_TRUE(builder.Finish(&json_array).ok());
+        auto data = std::make_shared<FieldData<Json>>(DataType::JSON, true);
+        data->FillFieldData(json_array);
+        LoadRaw(data);
+        for (auto [path, cast] :
+             {std::pair{"/a", "DOUBLE"}, std::pair{"/items", "ARRAY_DOUBLE"}}) {
+            storage::FileManagerContext context;
+            context.fieldDataMeta.field_schema.set_data_type(
+                proto::schema::JSON);
+            context.fieldDataMeta.field_schema.set_fieldid(field.get());
+            context.fieldDataMeta.field_id = field.get();
+            auto cast_type = JsonCastType::FromString(cast);
+            auto index = std::make_unique<TestJsonIndex>(
+                cast_type,
+                path,
+                JsonCastFunction::FromString("unknown"),
+                context.fieldDataMeta.field_schema,
+                context,
+                index::TANTIVY_INDEX_LATEST_VERSION);
+            index->BuildWithFieldData({data});
+            index->FinishForRead();
+            Install(std::move(index),
+                    type,
+                    {{JSON_PATH, path}, {JSON_CAST_TYPE, cast}});
         }
     }
     void
@@ -249,30 +260,25 @@ class ExprCacheFlightIndexTest : public ::testing::TestWithParam<CacheMode> {
         field =
             schema->AddDebugArrayField("items[value]", DataType::INT64, false);
         std::vector<Array> arrays;
+        std::vector<boost::container::vector<int64_t>> values;
         for (int64_t i = 0; i < rows; ++i) {
             proto::schema::ScalarField value;
             value.mutable_long_data()->add_data(i);
             arrays.emplace_back(value);
+            values.push_back({i});
         }
         auto data = std::make_shared<FieldData<Array>>(DataType::ARRAY, false);
         data->FillFieldData(arrays.data(), arrays.size());
         segment = segcore::CreateSealedSegment(schema);
-        auto info = files.Prepare(field, {data});
-        segment->LoadFieldData(info);
-        auto opened = expr_index::BuildIndex(field,
-                                             DataType::ARRAY,
-                                             index::INVERTED_INDEX_TYPE,
-                                             {data},
-                                             Config::object(),
-                                             DataType::INT64,
-                                             true);
-        ASSERT_EQ(opened.reader->CoordDomain(), index::Domain::Element);
-        ASSERT_EQ(opened.reader->Count(), rows);
-        expr_index::InstallIndex(*segment,
-                                 field,
-                                 DataType::ARRAY,
-                                 std::move(opened),
-                                 DataType::INT64);
+        LoadRaw(data);
+        auto index = std::make_unique<index::InvertedIndexTantivy<int64_t>>();
+        Config config;
+        config["is_array"] = true;
+        config["is_nested_index"] = true;
+        index->BuildWithRawDataForUT(rows, values.data(), config);
+        ASSERT_TRUE(index->IsNestedIndex());
+        ASSERT_EQ(index->Count(), rows);
+        Install(std::move(index), DataType::ARRAY);
     }
     std::vector<expr::TypedExprPtr>
     Predicates(bool json) {

@@ -51,7 +51,6 @@
 #include "pb/plan.pb.h"
 #include "segcore/SegmentSealed.h"
 #include "test_utils/DataGen.h"
-#include "test_utils/skip_metrics_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
 namespace milvus::exec {
@@ -1363,7 +1362,7 @@ TEST_F(RawExprCacheAdapterTest,
 }
 
 TEST_F(RawExprCacheAdapterTest,
-       NullRejectionModesHaveIndependentAdmissionAndHits) {
+       NullRejectionMarksShareValidityPreservingResults) {
     auto& manager = ExprResCacheManager::Instance();
     CacheConfig config;
     config.mode = CacheMode::Memory;
@@ -1393,10 +1392,10 @@ TEST_F(RawExprCacheAdapterTest,
             }
             adapter->PrefetchAsync(pool);
             EvalSequential(adapter, eval_context);
-            EXPECT_EQ(input->eval_count, pass < 2 ? 3 : 0);
-            EXPECT_EQ(input->prefetch_count, pass < 2 ? 1 : 0);
+            EXPECT_EQ(input->eval_count, pass == 0 ? 3 : 0);
+            EXPECT_EQ(input->prefetch_count, pass == 0 ? 1 : 0);
         }
-        EXPECT_EQ(manager.GetEntryCount(), pass == 0 ? 0u : 2u);
+        EXPECT_EQ(manager.GetEntryCount(), 1u);
     }
 }
 
@@ -1404,7 +1403,7 @@ class RawExprCacheNullRejectionTest
     : public RawExprCacheAdapterTest,
       public ::testing::WithParamInterface<CacheMode> {};
 
-TEST_P(RawExprCacheNullRejectionTest, SkippedNullsRemainUnknownUnderNot) {
+TEST_P(RawExprCacheNullRejectionTest, CachedNullsRemainUnknownUnderNot) {
     auto& manager = ExprResCacheManager::Instance();
     const auto cache_dir =
         std::filesystem::temp_directory_path() /
@@ -1448,16 +1447,6 @@ TEST_P(RawExprCacheNullRejectionTest, SkippedNullsRemainUnknownUnderNot) {
     ASSERT_FALSE(expected_valid.all());
     auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
     ASSERT_EQ(segment->num_chunk_data(field), 1);
-    // Supply known min/max metadata, then use the production SkipIndex,
-    // raw evaluator, cache adapter, and NOT operator throughout the test.
-    InstallTestSkipMetrics(
-        segment.get(),
-        field,
-        {std::make_shared<index::IntFieldChunkMetrics<int64_t>>(
-            5, 5, nullptr)});
-    ASSERT_TRUE(segment->GetFieldSkipMetrics(field).CanSkipUnaryRange<int64_t>(
-        0, proto::plan::OpType::GreaterThan, 10));
-
     proto::plan::GenericValue value;
     value.set_int64_val(10);
     auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
@@ -1499,9 +1488,7 @@ TEST_P(RawExprCacheNullRejectionTest, SkippedNullsRemainUnknownUnderNot) {
                 << "NOT must select only non-NULL rows";
         } else {
             EXPECT_TRUE(data.none());
-            // Prove the null-rejecting SkipIndex path actually omitted
-            // validity, so reusing this entry below NOT would be unsafe.
-            EXPECT_TRUE(valid.all());
+            EXPECT_TRUE(valid == expected_valid);
         }
     };
 
@@ -1512,10 +1499,10 @@ TEST_P(RawExprCacheNullRejectionTest, SkippedNullsRemainUnknownUnderNot) {
         evaluate(negate_first);
         ASSERT_EQ(manager.GetEntryCount(), 1u);
         evaluate(!negate_first);
-        EXPECT_EQ(manager.GetEntryCount(), 2u);
+        EXPECT_EQ(manager.GetEntryCount(), 1u);
         evaluate(negate_first);
         evaluate(!negate_first);
-        EXPECT_EQ(manager.GetEntryCount(), 2u);
+        EXPECT_EQ(manager.GetEntryCount(), 1u);
     }
 }
 

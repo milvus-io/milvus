@@ -2642,7 +2642,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         PublishedSegmentState* staged_state,
         const std::shared_ptr<const PublishedSegmentState>& current,
         StateDelta& final_delta,
-        Verifier&& verifier) {
+        Verifier&& verifier,
+        bool is_proxy_column = false) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         StagedStateCommitter committer(*this, runtime.get(), staged_state);
         load_field_data_common(field_id,
@@ -2650,7 +2651,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                num_rows,
                                data_type,
                                /*enable_mmap=*/false,
-                               /*is_proxy_column=*/false,
+                               is_proxy_column,
                                *current->load_info,
                                schema_snapshot,
                                std::nullopt,

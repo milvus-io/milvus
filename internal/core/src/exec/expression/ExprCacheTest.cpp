@@ -5954,13 +5954,13 @@ TEST_P(ExprCacheGenerationTest, NullBackfillRecomputesRawAndWholeFilter) {
         const auto old_generation = current->expr_cache_generation;
         auto runtime = sealed->TestCloneMutableRuntimeResourceState();
         ChunkedSegmentSealedImpl::StateDelta initial;
-        initial.fields = current->fields;
+        initial.schema = current->schema;
         initial.load_info = current->load_info;
         initial.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
         initial.commit_ts = current->commit_ts;
         auto staged = sealed->TestBuildNextPublishedState(current, initial);
         ChunkedSegmentSealedImpl::StateDelta delta;
-        delta.fields = current->fields;
+        delta.schema = current->schema;
         delta.load_info = current->load_info;
         delta.commit_ts = current->commit_ts;
         sealed->TestStageLoadFieldDataThenPublish(
@@ -5973,8 +5973,8 @@ TEST_P(ExprCacheGenerationTest, NullBackfillRecomputesRawAndWholeFilter) {
             staged.get(),
             current,
             delta,
-            /*is_proxy_column=*/true,
-            [&] { EXPECT_EQ(evaluate(), 64); });
+            [&] { EXPECT_EQ(evaluate(), 64); },
+            /*is_proxy_column=*/true);
         EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
                   old_generation);
         EXPECT_EQ(manager_.GetEntryCount(), 0);
@@ -6087,13 +6087,13 @@ TEST_P(ExprCacheGenerationTest,
         const auto old_generation = current->expr_cache_generation;
         auto runtime = sealed->TestCloneMutableRuntimeResourceState();
         ChunkedSegmentSealedImpl::StateDelta initial;
-        initial.fields = current->fields;
+        initial.schema = current->schema;
         initial.load_info = current->load_info;
         initial.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
         initial.commit_ts = current->commit_ts;
         auto staged = sealed->TestBuildNextPublishedState(current, initial);
         ChunkedSegmentSealedImpl::StateDelta delta;
-        delta.fields = current->fields;
+        delta.schema = current->schema;
         delta.load_info = current->load_info;
         delta.commit_ts = current->commit_ts;
         sealed->TestStageLoadFieldDataThenPublish(
@@ -6106,8 +6106,8 @@ TEST_P(ExprCacheGenerationTest,
             staged.get(),
             current,
             delta,
-            /*is_proxy_column=*/true,
-            [&] { EXPECT_EQ(evaluate(), old_expected); });
+            [&] { EXPECT_EQ(evaluate(), old_expected); },
+            /*is_proxy_column=*/true);
         EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
                   old_generation);
         EXPECT_EQ(manager_.GetEntryCount(), 0);
@@ -6225,65 +6225,6 @@ TEST_P(ExprCacheGenerationTest,
     EXPECT_EQ(manager_.GetEntryCount(), 1);
     next.reset();
     EXPECT_EQ(manager_.GetEntryCount(), 0);
-}
-
-TEST_P(ExprCacheGenerationTest, ReadStateForkAndAdoptionOwnTheirGenerations) {
-    using namespace milvus;
-    using namespace milvus::segcore;
-    auto schema = std::make_shared<Schema>();
-    auto pk = schema->AddDebugField("pk", DataType::INT64);
-    schema->set_primary_field_id(pk);
-    auto segment = CreateSealedSegment(schema, empty_index_meta, 73006);
-    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-    ASSERT_NE(sealed, nullptr);
-    auto key_for = [&](const ChunkedSegmentSealedImpl& instance) {
-        return milvus::test::ExprCacheKey{
-            73006,
-            "pk > 0",
-            instance.CaptureReadSnapshot()->GetExprCacheGeneration()};
-    };
-    auto original = key_for(*sealed);
-    manager_.Put(original, value_);
-    auto fork = sealed->PinReadState();
-    auto fork_key = key_for(*fork);
-    EXPECT_NE(original.generation, fork_key.generation);
-    EXPECT_TRUE(Hit(original));
-    EXPECT_FALSE(Hit(fork_key));
-    manager_.Put(fork_key, value_);
-    {
-        auto sibling = sealed->PinReadState();
-        auto sibling_key = key_for(*sibling);
-        manager_.Put(sibling_key, value_);
-        ASSERT_EQ(manager_.GetEntryCount(), 3);
-        // A failed successor preparation and its cleanup must not retire
-        // either the source or another live fork's generation.
-        folly::CancellationSource cancelled;
-        cancelled.requestCancellation();
-        OpContext context;
-        context.cancellation_token = cancelled.getToken();
-        EXPECT_THROW(
-            sibling->Reopen(&context, proto::segcore::SegmentLoadInfo{}),
-            SegcoreError);
-        EXPECT_EQ(key_for(*sibling).generation, sibling_key.generation);
-        EXPECT_TRUE(Hit(sibling_key));
-        EXPECT_TRUE(Hit(original));
-        EXPECT_TRUE(Hit(fork_key));
-    }
-    EXPECT_TRUE(Hit(original));
-    EXPECT_TRUE(Hit(fork_key));
-    EXPECT_EQ(manager_.GetEntryCount(), 2);
-
-    sealed->AdoptReadState(*fork);
-    auto adopted = key_for(*sealed);
-    EXPECT_NE(adopted.generation, original.generation);
-    EXPECT_NE(adopted.generation, fork_key.generation);
-    EXPECT_FALSE(Hit(original));
-    EXPECT_TRUE(Hit(fork_key));
-    manager_.Put(adopted, value_);
-    fork.reset();
-    EXPECT_FALSE(Hit(fork_key));
-    EXPECT_TRUE(Hit(adopted));
-    EXPECT_EQ(manager_.GetEntryCount(), 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends,

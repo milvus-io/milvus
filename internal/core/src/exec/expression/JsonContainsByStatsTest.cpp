@@ -2114,8 +2114,10 @@ TEST(ExprCacheFlightJsonStatsTest, ExistsComputesOnceAndMatchesRawData) {
         auto data =
             std::make_shared<FieldData<milvus::Json>>(DataType::JSON, true);
         data->FillFieldData(MakeNullableJsonArray(documents, validity));
-        milvus::test::expr_index::RawFieldFiles files;
-        auto info = files.Prepare(field, {data});
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        auto info = PrepareSingleFieldInsertBinlog(
+            1801, 2801, 3801, field.get(), {data}, cm);
         segment->LoadFieldData(info);
         raw->LoadFieldData(info);
         segment->DropFieldData(field);

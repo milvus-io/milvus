@@ -2729,7 +2729,7 @@ class SegmentExpr : public Expr {
                     return {std::move(res), std::move(valid_res)};
                 },
                 /*enable_cache_write=*/true,
-                    flight_eligible ? &flight_options : nullptr);
+                flight_eligible ? &flight_options : nullptr);
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -2788,8 +2788,8 @@ class SegmentExpr : public Expr {
             // through to the slicing branch, which bounds by active_count_
             // and asserts coverage.
             current_index_chunk_pos_ += cached_index_chunk_res_->size();
-            return ExprCacheHelper::MoveToColumn(
-                cached_index_chunk_res_, cached_index_chunk_valid_res_);
+            return ExprCacheHelper::MoveToColumn(cached_index_chunk_res_,
+                                                 cached_index_chunk_valid_res_);
         } else {
             // Normal index or row-level result: batch by rows directly.
             //
@@ -3305,7 +3305,8 @@ class SegmentExpr : public Expr {
         }
         if (execute_all_at_once_) {
             MoveCursor();
-            return ExprCacheHelper::MoveToColumn(cached_result_, cached_valid_result_);
+            return ExprCacheHelper::MoveToColumn(cached_result_,
+                                                 cached_valid_result_);
         }
         TargetBitmap result;
         TargetBitmap valid_result;

@@ -2075,7 +2075,6 @@ TEST(TextMatch, ExprResCacheGrowingTextBypassesReadAndWrite) {
     });
     milvus::exec::CacheConfig config;
     config.mode = milvus::exec::CacheMode::Memory;
-    config.mem_enable_growing = true;
     config.admission_threshold = 1;
     config.mem_min_eval_duration_us = 0;
     ASSERT_TRUE(mgr.SetConfig(config));
@@ -2113,23 +2112,18 @@ TEST(TextMatch, ExprResCacheGrowingTextBypassesReadAndWrite) {
         EXPECT_EQ(mgr.GetEntryCount(), 0);
         mgr.Clear();
 
-        // Simulate a result cached before the index became visible, with the
-        // same active_count. Explicit commit/reload above avoids a timed race.
+        // Entries without a sealed snapshot token must be rejected.
         ExprResCacheManager::Key key{seg->get_segment_id(),
-                                     expr->filter()->ToString()};
+                                     expr->filter()->CacheSignature()};
         ExprResCacheManager::Value stale;
         stale.result = std::make_shared<TargetBitmap>(N);
         stale.valid_result = std::make_shared<TargetBitmap>(N, true);
         stale.active_count = N;
         mgr.Put(key, stale);
-        ASSERT_EQ(mgr.GetEntryCount(), 1);
-
+        ASSERT_EQ(mgr.GetEntryCount(), 0);
         result = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
         EXPECT_EQ(result.count(), N);
-        ExprResCacheManager::Value still_cached;
-        still_cached.active_count = N;
-        ASSERT_TRUE(mgr.Get(key, still_cached));
-        EXPECT_EQ(still_cached.result->count(), 0);
+        EXPECT_FALSE(mgr.Get(key, stale));
         mgr.Clear();
     }
 }
@@ -2214,6 +2208,8 @@ TEST(TextMatch, ExprResCacheFilterBitsDoesNotDuplicateTextMatchEntry) {
     auto plan_fragment = plan::PlanFragment(expr);
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
         DEAFULT_QUERY_ID, seg.get(), N, MAX_TIMESTAMP);
+    query_context->set_read_snapshot(
+        query_context->get_segment()->CaptureReadSnapshot());
     query_context->set_enable_expr_cache(true);
     query_context->set_enable_sub_expr_cache_write(false);
 
@@ -2221,14 +2217,18 @@ TEST(TextMatch, ExprResCacheFilterBitsDoesNotDuplicateTextMatchEntry) {
     ASSERT_NE(row, nullptr);
     ASSERT_EQ(mgr.GetEntryCount(), 1);
 
-    ExprResCacheManager::Key filter_key{seg->get_segment_id(),
-                                        expr->ToString()};
+    ExprResCacheManager::Key filter_key{
+        seg->get_segment_id(),
+        expr->filter()->CacheSignature().Derive(3),
+        seg->CaptureReadSnapshot()->GetExprCacheGeneration()};
     ExprResCacheManager::Value filter_value;
     filter_value.active_count = N;
     ASSERT_TRUE(mgr.Get(filter_key, filter_value));
 
-    ExprResCacheManager::Key text_match_key{seg->get_segment_id(),
-                                            expr->filter()->ToString()};
+    ExprResCacheManager::Key text_match_key{
+        seg->get_segment_id(),
+        expr->filter()->CacheSignature(),
+        seg->CaptureReadSnapshot()->GetExprCacheGeneration()};
     ExprResCacheManager::Value text_match_value;
     text_match_value.active_count = N;
     ASSERT_FALSE(mgr.Get(text_match_key, text_match_value));
@@ -2260,6 +2260,8 @@ ExecuteFilterBitsWithFullCache(
         std::unordered_map<std::string,
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us);
+    query_context->set_read_snapshot(
+        query_context->get_segment()->CaptureReadSnapshot());
     query_context->set_enable_expr_cache(true);
     query_context->set_enable_sub_expr_cache_write(false);
 

@@ -22,12 +22,80 @@
 #include "exec/expression/ExprCacheFlight.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/segment_c.h"
-#include "segcore/test_utils/TextMatchTestUtils.h"
+#include "test_utils/DataGen.h"
+#include "test_utils/GenExprProto.h"
+#include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
 using namespace milvus::query;
 using namespace milvus::segcore;
-using namespace milvus::segcore::text_test;
+
+namespace {
+SchemaPtr
+GenTestSchema(std::map<std::string, std::string> params = {},
+              bool nullable = false) {
+    auto schema = std::make_shared<Schema>();
+    {
+        FieldMeta f(FieldName("pk"),
+                    FieldId(100),
+                    DataType::INT64,
+                    false,
+                    std::nullopt);
+        schema->AddField(std::move(f));
+        schema->set_primary_field_id(FieldId(100));
+    }
+    {
+        FieldMeta f(FieldName("str"),
+                    FieldId(101),
+                    DataType::VARCHAR,
+                    65536,
+                    nullable,
+                    true,
+                    true,
+                    params,
+                    std::nullopt);
+        schema->AddField(std::move(f));
+    }
+    {
+        FieldMeta f(FieldName("fvec"),
+                    FieldId(102),
+                    DataType::VECTOR_FLOAT,
+                    16,
+                    knowhere::metric::L2,
+                    false,
+                    std::nullopt);
+        schema->AddField(std::move(f));
+    }
+    return schema;
+}
+
+std::shared_ptr<milvus::plan::FilterBitsNode>
+GetMatchExpr(SchemaPtr schema,
+             const std::string& query,
+             proto::plan::OpType op,
+             int64_t slop = 0) {
+    const auto& str_meta = schema->operator[](FieldName("str"));
+    auto column_info = test::GenColumnInfo(str_meta.get_id().get(),
+                                           proto::schema::DataType::VarChar,
+                                           false,
+                                           false);
+
+    auto unary_range_expr = test::GenUnaryRangeExpr(op, query);
+    unary_range_expr->set_allocated_column_info(column_info);
+    auto generic_for_slop = milvus::test::GenGenericValue(slop);
+    unary_range_expr->add_extra_values()->CopyFrom(*generic_for_slop);
+    delete generic_for_slop;
+    auto expr = test::GenExpr();
+    expr->set_allocated_unary_range_expr(unary_range_expr);
+
+    auto parser = ProtoParser(schema);
+    auto typed_expr = parser.ParseExprs(*expr);
+    auto parsed =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, typed_expr);
+    return parsed;
+};
+
+}  // namespace
 
 TEST(ExprCacheFlightTextTest,
      PhraseMatchUsesFlightAndKeepsSlopAndNullSemantics) {
@@ -48,6 +116,7 @@ TEST(ExprCacheFlightTextTest,
         "red blue", "red green blue", "blue red", ""};
     for (size_t i = 0; i < text.size(); ++i) {
         strings->mutable_string_data()->set_data(i, text[i]);
+        strings->set_valid_data(i, i != 3);
     }
     strings->set_valid_data(3, false);
     auto segment = CreateSealedWithFieldDataLoaded(schema, data);
