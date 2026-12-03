@@ -457,6 +457,54 @@ TEST_F(MatchExprTest, MatchExactZero) {
         });
 }
 
+TEST_F(MatchExprTest, ElementFilterConstantRangePredicates) {
+    ScopedSchemaHandle handle(*schema_);
+    for (bool constant : {false, true}) {
+        for (bool offset_mode : {false, true}) {
+            const auto expression =
+                std::string(offset_mode ? "id == 0 && " : "") +
+                "element_filter(struct_array, " + (constant ? "not (" : "(") +
+                "$[sub_int] > 5 && $[sub_int] < 3))";
+            SCOPED_TRACE(expression);
+            const auto bytes = handle.Parse(expression);
+            proto::plan::PlanNode node;
+            ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+            const auto& predicate = node.query().predicates();
+            ASSERT_TRUE(predicate.has_element_filter_expr());
+            const auto& element =
+                predicate.element_filter_expr().element_expr();
+            if (constant) {
+                ASSERT_TRUE(element.has_always_true_expr());
+            } else {
+                ASSERT_TRUE(element.has_unary_expr());
+                ASSERT_EQ(element.unary_expr().op(),
+                          proto::plan::UnaryExpr::Not);
+                ASSERT_TRUE(
+                    element.unary_expr().child().has_always_true_expr());
+            }
+
+            auto plan =
+                CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+            auto result = seg_->Retrieve(nullptr,
+                                         plan.get(),
+                                         MAX_TIMESTAMP,
+                                         DEFAULT_MAX_OUTPUT_SIZE,
+                                         false);
+            ASSERT_NE(result, nullptr);
+            const int64_t expected_rows = constant ? (offset_mode ? 1 : N_) : 0;
+            ASSERT_EQ(result->offset_size(), expected_rows);
+            for (int64_t row = 0; row < expected_rows; ++row) {
+                EXPECT_EQ(result->offset(row), row);
+                ASSERT_EQ(result->element_indices(row).indices_size(),
+                          array_len_);
+                for (int j = 0; j < array_len_; ++j) {
+                    EXPECT_EQ(result->element_indices(row).indices(j), j);
+                }
+            }
+        }
+    }
+}
+
 namespace {
 
 class FixedBitmapExpr : public exec::Expr {
@@ -1329,6 +1377,69 @@ TEST_P(MatchExprCandidateTest,
         ASSERT_EQ(result->element_indices(i).indices_size(), count);
         for (int64_t j = 0; j < count; ++j) {
             EXPECT_EQ(result->element_indices(i).indices(j), j);
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, ElementFilterConstantPredicates) {
+    ScopedSchemaHandle handle(*schema_);
+    for (int64_t batch_size : {1, 2, 5, 20}) {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(batch_size);
+        for (bool constant : {false, true}) {
+            for (bool select_all : {false, true}) {
+                const auto expression =
+                    std::string(select_all ? ""
+                                           : "id in [2, 3, 8, 10, 12] && ") +
+                    "element_filter(struct_array, $[sub_int] >= 0)";
+                SCOPED_TRACE(::testing::Message()
+                             << "constant=" << constant
+                             << ", expression=" << expression);
+                const auto bytes = handle.Parse(expression);
+                proto::plan::PlanNode node;
+                ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+                auto* filter = node.mutable_query()
+                                   ->mutable_predicates()
+                                   ->mutable_element_filter_expr();
+                ASSERT_EQ(filter->struct_name(), "struct_array");
+                // Exercise constant plans independently of nullable-field folding.
+                auto* element = filter->mutable_element_expr();
+                element->Clear();
+                if (constant) {
+                    element->mutable_always_true_expr();
+                } else {
+                    auto* negation = element->mutable_unary_expr();
+                    negation->set_op(proto::plan::UnaryExpr::Not);
+                    negation->mutable_child()->mutable_always_true_expr();
+                }
+                const auto serialized = node.SerializeAsString();
+                auto plan = CreateRetrievePlanByExpr(
+                    schema_, serialized.data(), serialized.size());
+                auto result = segment_->Retrieve(nullptr,
+                                                 plan.get(),
+                                                 MAX_TIMESTAMP,
+                                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                                 false);
+                ASSERT_NE(result, nullptr);
+                std::vector<int64_t> expected_rows;
+                for (int64_t row = 0; row < kRows; ++row) {
+                    const bool selected = select_all || row == 2 || row == 3 ||
+                                          row == 8 || row == 10 || row == 12;
+                    if (constant && selected &&
+                        starts_[row] < starts_[row + 1]) {
+                        expected_rows.push_back(row);
+                    }
+                }
+                ASSERT_EQ(result->offset_size(), expected_rows.size());
+                for (size_t i = 0; i < expected_rows.size(); ++i) {
+                    const auto row = expected_rows[i];
+                    EXPECT_EQ(result->offset(i), row);
+                    const auto count = starts_[row + 1] - starts_[row];
+                    ASSERT_EQ(result->element_indices(i).indices_size(), count);
+                    for (int64_t j = 0; j < count; ++j) {
+                        EXPECT_EQ(result->element_indices(i).indices(j), j);
+                    }
+                }
+            }
         }
     }
 }
