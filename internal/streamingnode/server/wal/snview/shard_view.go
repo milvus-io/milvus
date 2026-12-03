@@ -411,7 +411,7 @@ func (s *snShardView) detachIfEmptyLocked() {
 // The catalog handles save vs delete based on the view's state.
 // Caller must hold s.mu.
 func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
-	persist := entry.sm.ConsumePersist()
+	persist := entry.sm.pendingPersist
 	if persist == nil {
 		return true
 	}
@@ -425,6 +425,8 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))
 	}
+	// A re-push must pass the same persistence gate before it can report or release.
+	entry.sm.ConsumePersist()
 	return true
 }
 

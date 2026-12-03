@@ -9,10 +9,14 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
+	nodecatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -383,6 +387,59 @@ func TestSNHandler_PersistCancellationDoesNotReport(t *testing.T) {
 		}})
 	})
 	assert.Equal(t, 2, rc.count(), "unpersisted Up must not be reported")
+}
+
+func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
+	for _, state := range []viewpb.QueryViewState{
+		viewpb.QueryViewState_QueryViewStateUp,
+		viewpb.QueryViewState_QueryViewStateDown,
+		viewpb.QueryViewState_QueryViewStateDropped,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			ctx := t.Context()
+			client, _ := kvfactory.GetEtcdAndPath()
+			store := etcdkv.NewEtcdKV(client, "snview-fence-"+uuid.NewString())
+			t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+			cat := nodecatalog.NewCataLog(store)
+			writer, err := cat.ClaimRecoveryWriter(ctx, "p0", 1)
+			require.NoError(t, err)
+			mgr := newMockResourceManager()
+			h := recoverSNQueryViewHandler(ctx, "p0", writer, mgr, nil)
+			reports := &reportCollector{}
+			push := func(version int64, state viewpb.QueryViewState) qviews.QueryViewKey {
+				meta := buildHandlerTestMeta(version)
+				meta.Vchannel = fmt.Sprintf("p0_%dv0", meta.CollectionId)
+				meta.State = state
+				view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
+				return view.QueryViewKey()
+			}
+			ready := func(version int64) {
+				key := push(version, viewpb.QueryViewState_QueryViewStatePreparing)
+				req, ok := mgr.getAcquired(key)
+				require.True(t, ok)
+				req.OnReady()
+			}
+			ready(1)
+			serving := push(1, viewpb.QueryViewState_QueryViewStateUp)
+			ready(2)
+			if state != viewpb.QueryViewState_QueryViewStateUp {
+				push(2, viewpb.QueryViewState_QueryViewStateUp)
+			}
+			before := reports.count()
+			_, err = cat.ClaimRecoveryWriter(ctx, "p0", 2)
+			require.NoError(t, err)
+
+			push(2, state)
+			push(2, state)
+			require.Equal(t, before, reports.count(), "a re-push must not acknowledge a fenced write")
+			require.Zero(t, mgr.releasedCount(), "a fenced delete must not release resources")
+
+			lease, err := h.AcquireUpView(ctx, serving.ShardID, serving.QueryViewVersion)
+			require.NoError(t, err)
+			lease.Release()
+		})
+	}
 }
 
 func TestSNHandler_PersistFailureIsTerminal(t *testing.T) {

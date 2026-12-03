@@ -162,8 +162,10 @@ cancels and joins any outstanding session lookup before tearing down the node.
 
 The handler persists through
 a catalog handle scoped to the PChannel writer term. The catalog retries
-transient write failures under the WAL lifecycle context. A canceled or fenced
-write stops the corresponding report or Release.
+transient write failures under the WAL lifecycle context. The state machine
+keeps the write pending until it succeeds. If the writer is fenced, repeated
+Coord pushes still encounter that fence before reporting the transition or
+releasing its resources. Already-serving views keep their normal query leases.
 
 **Full-view persistence invariant**: The SN-persisted Up view is the complete
 `QueryViewOfShard` pushed by Coord, not just `QueryViewOfStreamingNode`. The
