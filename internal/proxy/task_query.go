@@ -767,14 +767,13 @@ func (t *queryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
 		log.Warn("QueryNode is not shardLeader")
 		t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-		return shardclient.RouteInvalidated(merr.Error(result.GetStatus()))
+		return merr.Error(result.GetStatus())
 	}
 	if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
 		log.Warn("QueryNode query result error", zap.Any("errorCode", result.GetStatus().GetErrorCode()), zap.String("reason", result.GetStatus().GetReason()))
 		statusErr := merr.Error(result.GetStatus())
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
-			statusErr = shardclient.RouteInvalidated(statusErr)
 		}
 		return errors.Wrapf(statusErr, "fail to Query on QueryNode %d", nodeID)
 	}
