@@ -70,7 +70,8 @@ func (q *QuotaCenter) publishQuotaRules() error {
 			return true
 		})
 	}
-	if q.localQuota != nil && q.publishedRules.Version.Valid() {
+	usePatch := q.localQuota != nil && !q.localQuota.full && q.publishedRules.Version.Valid()
+	if usePatch {
 		q.visitLocalQuotaNodes(func(key quotasync.Key, node *rlinternal.RateLimiterNode) {
 			policies[key] = quotasync.Canonical(q.toRequestLimiterForProxyCount(node, proxyCount))
 		})
@@ -81,7 +82,7 @@ func (q *QuotaCenter) publishQuotaRules() error {
 	if err := q.validateLocalQuotaInputs(); err != nil {
 		return err
 	}
-	if q.localQuota != nil && q.publishedRules.Version.Valid() {
+	if usePatch {
 		q.publishedRules.PublishPatch(epoch, policies, q.localQuota.deleted, defaults)
 	} else {
 		q.publishedRules.Publish(epoch, policies, defaults)
