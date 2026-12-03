@@ -22,8 +22,10 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // TransformLogKind describes how a WAL message affects TransformLog.
@@ -31,9 +33,14 @@ type TransformLogKind int
 
 const (
 	TransformLogKindNone TransformLogKind = iota
-	TransformLogKindDelete
 	TransformLogKindBarrier
+	TransformLogKindMutation
 )
+
+// IsMutation reports whether the kind represents deletes or updates in TransformLog.
+func (k TransformLogKind) IsMutation() bool {
+	return k == TransformLogKindMutation
+}
 
 // ClassifyTransformLogMessage classifies a WAL message for TransformLog processing.
 func ClassifyTransformLogMessage(msg message.ImmutableMessage) TransformLogKind {
@@ -41,11 +48,11 @@ func ClassifyTransformLogMessage(msg message.ImmutableMessage) TransformLogKind 
 		return TransformLogKindNone
 	}
 	switch msg.MessageType() {
-	case message.MessageTypeDelete:
-		return TransformLogKindDelete
+	case message.MessageTypeDelete, message.MessageTypeUpdate:
+		return TransformLogKindMutation
 	case message.MessageTypeUpsert:
 		if AdvancesQueryTransformMVCC(msg) {
-			return TransformLogKindDelete
+			return TransformLogKindMutation
 		}
 		return TransformLogKindNone
 	case message.MessageTypeInsert:
@@ -57,7 +64,7 @@ func ClassifyTransformLogMessage(msg message.ImmutableMessage) TransformLogKind 
 	}
 }
 
-// A transaction is classified as a whole: delete-bearing bodies take precedence.
+// A transaction is classified as a whole: mutations take precedence.
 // Empty transactions and pure row writes are None; other transactions are barriers.
 func classifyTransformTxn(txn message.ImmutableTxnMessage) TransformLogKind {
 	if txn == nil || txn.Size() == 0 {
@@ -66,15 +73,15 @@ func classifyTransformTxn(txn message.ImmutableTxnMessage) TransformLogKind {
 	kind := TransformLogKindNone
 	_ = txn.RangeOver(func(inner message.ImmutableMessage) error {
 		switch inner.MessageType() {
-		case message.MessageTypeDelete:
-			kind = TransformLogKindDelete
+		case message.MessageTypeDelete, message.MessageTypeUpdate:
+			kind = TransformLogKindMutation
 		case message.MessageTypeUpsert:
-			if ClassifyTransformLogMessage(inner) == TransformLogKindDelete {
-				kind = TransformLogKindDelete
+			if ClassifyTransformLogMessage(inner).IsMutation() {
+				kind = TransformLogKindMutation
 			}
 		case message.MessageTypeInsert:
 		default:
-			if kind != TransformLogKindDelete {
+			if !kind.IsMutation() {
 				kind = TransformLogKindBarrier
 			}
 		}
@@ -102,7 +109,7 @@ func (o TransformEntryOption) acceptDelete(partitionID int64, timeTick uint64) b
 // Inserts produce no entry; other payload-free messages produce a barrier
 // containing only their TimeTick. A filtered-out Delete still produces no entry.
 //
-// A committed Txn produces one entry at its outer TimeTick with every applicable delete block.
+// A committed Txn produces one entry at its outer TimeTick with all applicable mutation blocks.
 func BuildTransformLogEntry(msg message.ImmutableMessage, opt TransformEntryOption) *streamingpb.TransformLogEntry {
 	entry, err := ReadTransformLogEntry(context.Background(), msg, opt)
 	if err != nil {
@@ -111,9 +118,35 @@ func BuildTransformLogEntry(msg message.ImmutableMessage, opt TransformEntryOpti
 	return entry
 }
 
-// ReadTransformLogEntry validates delete effects and builds independently owned
-// blocks in one pass. Only PK containers are copied; all deletes use the entry's
-// final TimeTick. A failure returns no partial entry.
+// RangeMutationEffects visits borrowed DELETE (including Upsert) and UPDATE
+// payloads in WAL order. Callers must copy any data they retain.
+func RangeMutationEffects(ctx context.Context, msg message.ImmutableMessage,
+	visitDelete func(int64, *schemapb.IDs),
+	visitUpdate func(*messagespb.UpdateMessageHeader, *messagespb.UpdateMessageBody),
+) error {
+	visit := func(inner message.ImmutableMessage) error {
+		if inner.MessageType() != message.MessageTypeUpdate {
+			return RangeDeleteEffects(ctx, inner, visitDelete)
+		}
+		update, err := message.AsImmutableUpdateMessageV2(inner)
+		if err != nil {
+			return err
+		}
+		body, err := update.Body(ctx)
+		if err != nil {
+			return err
+		}
+		visitUpdate(update.Header(), body)
+		return nil
+	}
+	if msg.MessageType() == message.MessageTypeTxn {
+		return message.AsImmutableTxnMessage(msg).RangeOver(visit)
+	}
+	return visit(msg)
+}
+
+// ReadTransformLogEntry builds independently owned blocks at the commit TimeTick.
+// A failure returns no partial entry.
 func ReadTransformLogEntry(ctx context.Context, msg message.ImmutableMessage, opt TransformEntryOption) (*streamingpb.TransformLogEntry, error) {
 	switch ClassifyTransformLogMessage(msg) {
 	case TransformLogKindNone:
@@ -122,16 +155,39 @@ func ReadTransformLogEntry(ctx context.Context, msg message.ImmutableMessage, op
 		return &streamingpb.TransformLogEntry{TimeTick: msg.TimeTick()}, nil
 	}
 	var blocks []*streamingpb.TransformDeleteBlock
-	err := RangeDeleteEffects(ctx, msg, func(partition int64, keys *schemapb.IDs) {
+	var updates []*streamingpb.TransformUpdateBlock
+	err := RangeMutationEffects(ctx, msg, func(partition int64, keys *schemapb.IDs) {
 		if opt.acceptDelete(partition, msg.TimeTick()) {
 			blocks = append(blocks, &streamingpb.TransformDeleteBlock{
 				PartitionId: partition,
 				PrimaryKeys: proto.Clone(keys).(*schemapb.IDs),
 			})
 		}
+	}, func(header *messagespb.UpdateMessageHeader, body *messagespb.UpdateMessageBody) {
+		payload := proto.Clone(body).(*messagespb.UpdateMessageBody)
+		block := &streamingpb.TransformUpdateBlock{
+			PartitionId: header.GetPartitionId(),
+			PrimaryKeys: payload.GetPrimaryKeys(),
+			Assignments: payload.GetAssignments(),
+		}
+		if header.SchemaVersion != nil {
+			block.SchemaVersion = proto.Int32(header.GetSchemaVersion())
+		}
+		updates = append(updates, block)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(updates) > 0 {
+		if len(blocks) > 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("mixed DELETE and UPDATE effects at TimeTick %d", msg.TimeTick())
+		}
+		return &streamingpb.TransformLogEntry{
+			TimeTick: msg.TimeTick(),
+			Entry: &streamingpb.TransformLogEntry_Update{
+				Update: &streamingpb.TransformUpdateEntry{Blocks: updates},
+			},
+		}, nil
 	}
 	if len(blocks) == 0 {
 		return nil, nil
@@ -144,7 +200,7 @@ func ReadTransformLogEntry(ctx context.Context, msg message.ImmutableMessage, op
 	}, nil
 }
 
-// PrimaryKeyCount counts the primary keys of a DeleteRequest.
+// PrimaryKeyCount counts the primary keys in an IDs list.
 func PrimaryKeyCount(ids *schemapb.IDs) int {
 	if ids == nil {
 		return 0

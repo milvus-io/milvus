@@ -1,0 +1,111 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package walsummary
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+)
+
+func schemaLookupUpdate(tt uint64, version int32) message.ImmutableMessage {
+	return message.NewUpdateMessageBuilderV2().WithVChannel("p_1v0").
+		WithHeader(&messagespb.UpdateMessageHeader{CollectionId: 1, PartitionId: 10, SchemaVersion: proto.Int32(version)}).
+		WithBody(&messagespb.UpdateMessageBody{
+			PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+			Assignments: []*messagespb.UpdateAssignment{{FieldId: 105, Literal: &schemapb.UpdateLiteral{
+				Value: &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 18}}},
+			}}},
+		}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+}
+
+func TestUpdateSummaryAndLiveBytes(t *testing.T) {
+	for _, stage := range []bool{true, false} {
+		for _, live := range []bool{true, false} {
+			m := NewManager(ManagerConfig{})
+			if !stage {
+				m.durableFrontiers["p_1v0"] = 100
+			}
+			stream := &DispatchStream{changed: make(chan struct{})}
+			sub := &dispatchSubscription{stream: stream, ctx: t.Context(), live: live}
+			m.transformSubscribers = map[string]map[*dispatchSubscription]struct{}{"p_1v0": {sub: {}}}
+			m.ObserveMessage(t.Context(), schemaLookupUpdate(100, 7))
+			q := sub.pending
+			bytes := stream.pendingBytes
+			if live {
+				q = stream.outgoing
+				bytes = stream.outgoingBytes
+			}
+			require.Len(t, q, 1)
+			entry := q[0].event.Entry
+			require.NotNil(t, entry)
+			wire, err := proto.Marshal(entry)
+			require.NoError(t, err)
+			require.Equal(t, len(wire)+32, bytes)
+			require.Equal(t, len(wire)+32, q[0].size)
+			rows, size := transformEntrySize(entry)
+			require.EqualValues(t, 1, rows)
+			require.EqualValues(t, len(wire), size)
+			if stage {
+				require.EqualValues(t, len(wire), m.pendingTransforms["p_1v0"].TotalSize)
+				require.Same(t, m.pending[0].entry, entry)
+			} else {
+				require.Empty(t, m.pendingTransforms)
+				require.Empty(t, m.pending)
+			}
+			m.ObserveQueryBarrier("p_1v0", 110)
+			if live {
+				require.Equal(t, len(wire)+64, stream.outgoingBytes)
+			} else {
+				require.Equal(t, len(wire)+32, stream.pendingBytes)
+				require.EqualValues(t, 110, sub.through)
+			}
+		}
+	}
+}
+
+func TestTransformFooterBytes(t *testing.T) {
+	ctx := t.Context()
+	m, store := newTransformTestManagerWithStore(t)
+	m.ObserveMessage(ctx, schemaLookupUpdate(100, 7))
+	m.ObserveMessage(ctx, newTestDeleteMessage(t, "other", 105, 10, 1))
+	m.ObserveMessage(ctx, newTestDeleteMessage(t, "p_1v0", 110, 10, 2, 3))
+	sealed := m.seal()
+	require.NoError(t, m.writeChunk(ctx, sealed))
+	sections, footer, err := store.ReadChunk(ctx, sealed.Generation, store.Term())
+	require.NoError(t, err)
+	require.Len(t, footer.GetChunks(), 2)
+	for _, index := range footer.GetChunks() {
+		var expected uint64
+		for _, entry := range sections[index.GetVchannel()].Transform {
+			wire, err := proto.Marshal(entry)
+			require.NoError(t, err)
+			expected += uint64(len(wire))
+		}
+		require.Equal(t, expected, index.GetTransform().GetTotalSize(), "wrong per-channel transform bytes")
+	}
+	// Re-encode without the sealed totals, before the store can reuse the original footer.
+	_, retry, err := marshalChunk(store.PChannel(), sealed.Generation, store.Term(), sections, sealed.Coverage)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(footer, retry), "fallback footer differs from sealed footer")
+}

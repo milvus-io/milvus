@@ -177,6 +177,9 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 	segmentStats *datapb.Statistics,
 	err error,
 ) {
+	if err = pack.validateMutationDelta(storage.StorageV3); err != nil {
+		return
+	}
 	bw.initialManifestPath = bw.manifestPath
 	bw.statsBlobSize = 0
 

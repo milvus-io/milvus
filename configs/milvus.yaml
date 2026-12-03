@@ -1993,6 +1993,7 @@ streaming:
       # The max size of l0 segment, 32m by default.
       # If the binary size of l0 segment is greater than this size, it will be flushed.
       maxSize: 32m
+      maxTaskBytes: 64m # Soft byte limit for one WAL L0 materialization task. The first message or transaction is always kept whole. Nonpositive values use 64 MiB.
   summary:
     maxRetentionBytes: 4GB # Retained WALSummary object capacity per PChannel. Regular GC runs only above this size and never removes a whole chunk if the remaining size would fall below it. Nonnegative integer with optional binary K/KB, M/MB or G/GB suffix. Zero disables only the capacity floor; invalid values prevent WAL opening. Applied when the WAL opens.
     maxRetentionDuration: 24h # Minimum age of Summary history for regular GC and of object modification time for orphan GC. DataView and idempotency recovery dependencies remain protected. Applied when the WAL opens.

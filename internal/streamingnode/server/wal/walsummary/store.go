@@ -549,7 +549,9 @@ func sanitizePathPart(value string) string {
 // on read by position, which holds because a record without a key still takes
 // its slot in the idempotency section.
 type ChunkSections struct {
-	Transform []*streamingpb.VChannelSummaryTransformRecord
+	Transform []*streamingpb.TransformLogEntry
+	// Only sealed chunks have a precomputed sum of logical entry sizes.
+	transformBytes uint64
 	// Idempotency and Inserts are the two halves of the idempotency consumer's
 	// view, stored in separate sections and paired by position: Idempotency[i]
 	// is the client key of the write Inserts[i] describes.
@@ -647,10 +649,11 @@ func marshalChunk(
 			if err != nil {
 				return nil, nil, err
 			}
-			var totalSize uint64
-			for _, record := range records {
-				_, size := transformEntrySize(&streamingpb.TransformLogEntry{TimeTick: record.GetTimeTick(), Entry: &streamingpb.TransformLogEntry_Delete{Delete: record.GetDelete()}})
-				totalSize += size
+			totalSize := sections.transformBytes
+			if totalSize == 0 {
+				for _, record := range records {
+					totalSize += uint64(proto.Size(record))
+				}
 			}
 			transformStart, transformEnd := transformRecordTimetickRange(records)
 			index.Transform = &streamingpb.VChannelSummaryTransformIndex{
@@ -1032,7 +1035,7 @@ func (s *Store) ReadTransformSection(
 	term int64,
 	vchannel string,
 	index *streamingpb.VChannelSummaryChunkIndex,
-) ([]*streamingpb.VChannelSummaryTransformRecord, error) {
+) ([]*streamingpb.TransformLogEntry, error) {
 	key := buildChunkKey(s.chunkManager, s.pchannel, generation, term)
 	payload, err := s.chunkManager.Read(ctx, key)
 	if err != nil {
@@ -1049,7 +1052,7 @@ func unmarshalTransformSection(
 	payload []byte,
 	payloadEnd uint64,
 	index *streamingpb.VChannelSummaryChunkIndex,
-) ([]*streamingpb.VChannelSummaryTransformRecord, error) {
+) ([]*streamingpb.TransformLogEntry, error) {
 	vchannel := index.GetVchannel()
 	ref := index.GetTransform().GetRef()
 	if ref == nil {
@@ -1066,6 +1069,13 @@ func unmarshalTransformSection(
 	if uint64(len(section.GetRecords())) != ref.GetRecordCount() {
 		return nil, storeCorruptedf("transform section record count mismatch for vchannel %s", vchannel)
 	}
+	// Only mutations are persisted. An unknown oneof arm decodes with its
+	// TimeTick intact and would otherwise advance replay without an effect.
+	for _, record := range section.GetRecords() {
+		if len(record.GetDelete().GetBlocks()) == 0 && len(record.GetUpdate().GetBlocks()) == 0 {
+			return nil, storeCorruptedf("missing transform mutation for vchannel %s at TimeTick %d", vchannel, record.GetTimeTick())
+		}
+	}
 	// Decoded records belong to this reader; neither sorting nor returning them
 	// can mutate the shared encoded chunk cache.
 	records := section.GetRecords()
@@ -1077,11 +1087,11 @@ func unmarshalTransformSection(
 	return records, nil
 }
 
-func sortedTransformRecords(records []*streamingpb.VChannelSummaryTransformRecord) []*streamingpb.VChannelSummaryTransformRecord {
+func sortedTransformRecords(records []*streamingpb.TransformLogEntry) []*streamingpb.TransformLogEntry {
 	if len(records) < 2 {
 		return records
 	}
-	sorted := make([]*streamingpb.VChannelSummaryTransformRecord, len(records))
+	sorted := make([]*streamingpb.TransformLogEntry, len(records))
 	copy(sorted, records)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		return sorted[i].GetTimeTick() < sorted[j].GetTimeTick()
@@ -1089,7 +1099,7 @@ func sortedTransformRecords(records []*streamingpb.VChannelSummaryTransformRecor
 	return sorted
 }
 
-func transformRecordTimetickRange(records []*streamingpb.VChannelSummaryTransformRecord) (uint64, uint64) {
+func transformRecordTimetickRange(records []*streamingpb.TransformLogEntry) (uint64, uint64) {
 	var start, end uint64
 	for _, record := range records {
 		tt := record.GetTimeTick()
