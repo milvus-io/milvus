@@ -183,6 +183,9 @@ func buildGroupByOrderByPipeline(
 	return b.Build(), nil
 }
 
+// orderTopK preserves typeutil.Unlimited when limit <= 0 because OrderByLimitOperator
+// truncates whenever topK > 0; adding a positive offset to Unlimited (-1) would
+// otherwise produce a positive topK and discard rows before OpSlice runs.
 func orderTopK(limit, offset int64) int64 {
 	if limit <= 0 {
 		return typeutil.Unlimited
