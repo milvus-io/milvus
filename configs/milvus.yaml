@@ -1044,6 +1044,9 @@ dataCoord:
       interval: 60 # Interval in seconds between manifest index backfill scans while work remains. Empty scans stop the timer; new catalog-backed finished index records wake the inspector.
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
+    multiScalarIndex:
+      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.

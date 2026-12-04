@@ -66,44 +66,6 @@ class SkipIndex;
 
 namespace exec {
 template <typename T>
-bool
-PhyUnaryRangeFilterExpr::CanUseIndexForArray() {
-    return selected_index_entry_.has_value() &&
-           selected_index_entry_->family != "hybrid" &&
-           selected_index_entry_->family != "bitmap";
-}
-
-template <>
-bool
-PhyUnaryRangeFilterExpr::CanUseIndexForArray<milvus::Array>() {
-    // Selection already fixed one exact entry; only check family compatibility.
-    switch (expr_->column_.element_type_) {
-        case DataType::BOOL:
-            return CanUseIndexForArray<bool>();
-        case DataType::INT8:
-            return CanUseIndexForArray<int8_t>();
-        case DataType::INT16:
-            return CanUseIndexForArray<int16_t>();
-        case DataType::INT32:
-            return CanUseIndexForArray<int32_t>();
-        case DataType::INT64:
-            return CanUseIndexForArray<int64_t>();
-        case DataType::FLOAT:
-        case DataType::DOUBLE:
-            // not accurate on floating point number, rollback to bruteforce.
-            return false;
-        case DataType::VARCHAR:
-        case DataType::STRING:
-            return CanUseIndexForArray<std::string_view>();
-        default:
-            ThrowInfo(UnexpectedError,
-                      "unsupported element type when execute array "
-                      "equal for index: {}",
-                      expr_->column_.element_type_);
-    }
-}
-
-template <typename T>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplArrayForIndex(EvalCtx& context) {
     return ExecRangeVisitorImplArray<T>(context);
@@ -2008,43 +1970,13 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
     return res_vec;
 }
 
-std::string
-PhyUnaryRangeFilterExpr::StringLiteralForCostGuard() const {
-    switch (expr_->op_type_) {
-        // Anchored pattern ops, LIKE and regex: FMINDEX's count-first guard
-        // uses the literal to decline degenerate high-hit patterns.
-        // Equality (Equal/IN) is intentionally NOT accelerated by FMINDEX
-        // (the FM reader has no predicate capability), so it needs no literal here.
-        case proto::plan::PrefixMatch:
-        case proto::plan::PostfixMatch:
-        case proto::plan::InnerMatch:
-        case proto::plan::Match:
-        case proto::plan::RegexMatch:
-            return GetValueFromProto<std::string>(expr_->val_);
-        default:
-            return "";
-    }
-}
-
-void
-PhyUnaryRangeFilterExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyUnaryRangeFilterExpr::GetIndexRequirement() const {
     if (IsTextIndexOpType(expr_->op_type_)) {
         auto req = MakeIndexRequirement(RequiredReader::TextMatch);
         req.value_type = field_type_;
-        SelectAndCreateIndexReader(req);
-        return;
+        return req;
     }
-
-    // PkIndex: use primary key index for compare operations on PK fields.
-    if (is_pk_field_ && IsCompareOp(expr_->op_type_)) {
-        exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    // JsonStats is not chosen here: EnsureExecPathDetermined() upgrades a
-    // RawData outcome to JsonStats when the segment has stats for the field,
-    // so a usable JSON path index selected below always wins over the
-    // shredded-column scan.
 
     // JSON array literals are only executable from raw data. Decide this
     // before the base selector pins a JSON index so a cold or failed index
@@ -2052,8 +1984,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     if (expr_->column_.data_type_ == DataType::JSON &&
         expr_->val_.val_case() ==
             proto::plan::GenericValue::ValCase::kArrayVal) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
 
     auto data_type = expr_->column_.data_type_;
@@ -2062,13 +1993,10 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
-        expr_->op_type_ != proto::plan::OpType::Equal &&
-        expr_->op_type_ != proto::plan::OpType::NotEqual &&
         expr_->val_.val_case() ==
             proto::plan::GenericValue::ValCase::kInt64Val &&
         !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
 
     if (data_type == DataType::ARRAY) {
@@ -2094,9 +2022,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                     break;
                 case DataType::FLOAT:
                 case DataType::DOUBLE:
-                    expected_case =
-                        proto::plan::GenericValue::ValCase::kFloatVal;
-                    break;
+                    return false;
                 case DataType::VARCHAR:
                 case DataType::STRING:
                     expected_case =
@@ -2112,13 +2038,13 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                                });
         };
         const auto can_use_array_index =
+            !is_native_list_array_ && has_data_rows_at_init_ &&
             val_case == proto::plan::GenericValue::ValCase::kArrayVal &&
             array.array_size() > 0 && literal_matches_index_type() &&
             (expr_->op_type_ == proto::plan::OpType::Equal ||
              expr_->op_type_ == proto::plan::OpType::NotEqual);
         if (!can_use_array_index) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
     }
 
@@ -2128,105 +2054,76 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         expr_->op_type_ == proto::plan::OpType::PostfixMatch ||
         expr_->op_type_ == proto::plan::OpType::InnerMatch ||
         expr_->op_type_ == proto::plan::OpType::RegexMatch;
-    auto req = MakeIndexRequirement(is_pattern ? RequiredReader::Ngram
+    auto req = MakeIndexRequirement(is_pattern ? RequiredReader::PatternMatch
                                                : RequiredReader::Predicate);
+    if (is_pattern) {
+        if (expr_->val_.val_case() !=
+            proto::plan::GenericValue::ValCase::kStringVal) {
+            return std::nullopt;
+        }
+        // The literal decides whether an NGRAM index can serve this query at
+        // all, so selection gets it up front instead of discovering it after a
+        // pin.
+        req.has_pattern = true;
+        req.pattern = expr_->val_.string_val();
+        req.pattern_op = ToIndexPatternOp(expr_->op_type_);
+        req.accepts_candidates = !has_offset_input_ &&
+                                 segment_->type() == SegmentType::Sealed &&
+                                 has_data_rows_at_init_;
+    } else {
+        const auto op = expr_->op_type_;
+        req.is_range = op == proto::plan::OpType::GreaterThan ||
+                       op == proto::plan::OpType::GreaterEqual ||
+                       op == proto::plan::OpType::LessThan ||
+                       op == proto::plan::OpType::LessEqual;
+    }
+    req.is_whole_array =
+        data_type == DataType::ARRAY &&
+        expr_->val_.val_case() == proto::plan::GenericValue::ValCase::kArrayVal;
     req.value_type =
         data_type == DataType::ARRAY
             ? expr_->column_.element_type_
             : (field_type_ == DataType::JSON ? value_type_ : data_type);
-    if (data_type == DataType::JSON &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
-    }
-    if (is_pattern && SelectAndCreateIndexReader(req) &&
-        ngram_reader_->CanHandle(GetValueFromProto<std::string>(expr_->val_),
-                                 ToIndexPatternOp(expr_->op_type_))) {
-        return;
-    }
-    if (is_pattern) {
-        ClearSelectedIndex();
-        req.reader = RequiredReader::PatternMatch;
-    }
-    SelectAndCreateIndexReader(req);
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
+    return req;
+}
+
+void
+PhyUnaryRangeFilterExpr::DetermineExecPath() {
+    // PkIndex: use primary key index for compare operations on PK fields.
+    if (!IsTextIndexOpType(expr_->op_type_) && is_pk_field_ &&
+        IsCompareOp(expr_->op_type_)) {
+        exec_path_ = ExprExecPath::PkIndex;
         return;
     }
 
-    // Refine: check if the index supports this specific operation/type.
-    // May downgrade from ScalarIndex to RawData.
-
-    bool can_use = false;
-    switch (data_type) {
-        case DataType::BOOL:
-            can_use = SegmentExpr::CanUseIndexForOp<bool>(expr_->op_type_);
-            break;
-        case DataType::INT8:
-            can_use = SegmentExpr::CanUseIndexForOp<int8_t>(expr_->op_type_);
-            break;
-        case DataType::INT16:
-            can_use = SegmentExpr::CanUseIndexForOp<int16_t>(expr_->op_type_);
-            break;
-        case DataType::INT32:
-            can_use = SegmentExpr::CanUseIndexForOp<int32_t>(expr_->op_type_);
-            break;
-        case DataType::INT64:
-        case DataType::TIMESTAMPTZ:
-            can_use = SegmentExpr::CanUseIndexForOp<int64_t>(expr_->op_type_);
-            break;
-        case DataType::FLOAT:
-            can_use = SegmentExpr::CanUseIndexForOp<float>(expr_->op_type_);
-            break;
-        case DataType::DOUBLE:
-            can_use = SegmentExpr::CanUseIndexForOp<double>(expr_->op_type_);
-            break;
-        case DataType::VARCHAR:
-        case DataType::TEXT: {
-            can_use = SegmentExpr::CanUseIndexForOp<std::string>(
-                expr_->op_type_, StringLiteralForCostGuard());
-            break;
-        }
-        case DataType::JSON: {
-            const auto val_case = expr_->val_.val_case();
-            auto val_type = FromValCase(val_case);
-            switch (val_type) {
-                case DataType::STRING:
-                case DataType::VARCHAR:
-                    // FMINDEX is VARCHAR-only in this release; JSON string
-                    // paths never carry it, so no cost-guard literal is needed
-                    // here (other JSON string indexes judge on the op alone).
-                    can_use = SegmentExpr::CanUseIndexForOp<std::string>(
-                        expr_->op_type_);
-                    break;
-                default:
-                    can_use = true;
-            }
-            break;
-        }
-        case DataType::ARRAY: {
-            auto val_type = expr_->val_.val_case();
-            switch (val_type) {
-                case proto::plan::GenericValue::ValCase::kArrayVal:
-                    can_use =
-                        expr_->val_.array_val().array_size() > 0 &&
-                        (expr_->op_type_ == proto::plan::OpType::Equal ||
-                         expr_->op_type_ == proto::plan::OpType::NotEqual) &&
-                        CanUseIndexForArray<milvus::Array>();
-                    break;
-                default:
-                    can_use = false;
-            }
-            break;
-        }
-        default:
-            can_use = false;
-    }
-    if (!can_use) {
-        ClearSelectedIndex();
+    // JsonStats is not chosen here: EnsureExecPathDetermined() upgrades a
+    // RawData outcome to JsonStats when the segment has stats for the field,
+    // so a usable JSON path index selected below always wins over the
+    // shredded-column scan.
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
         exec_path_ = ExprExecPath::RawData;
+        return;
     }
+    if (req->reader == RequiredReader::TextMatch) {
+        SelectAndCreateIndexReader(*req);
+        return;
+    }
+
+    SelectAndCreateIndexReader(*req, [&]() {
+        if (ngram_reader_ != nullptr) {
+            return (!selected_index_entry_.has_value() ||
+                    selected_index_entry_->params.ngram.min_gram == 0)
+                       ? ngram_reader_->CanHandle(req->pattern, req->pattern_op)
+                       : true;
+        }
+        if (req->has_pattern) {
+            return pattern_reader_ != nullptr &&
+                   pattern_reader_->ShouldUseForOp(req->pattern_op,
+                                                   req->pattern);
+        }
+        return true;
+    });
 }
 
 VectorPtr
@@ -2372,11 +2269,7 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
 
 bool
 PhyUnaryRangeFilterExpr::CanUseNgramIndex() const {
-    if (ngram_reader_ == nullptr || has_offset_input_) {
-        return false;
-    }
-    auto literal = GetValueFromProto<std::string>(expr_->val_);
-    return ngram_reader_->CanHandle(literal, ToIndexPatternOp(expr_->op_type_));
+    return ngram_reader_ != nullptr && !has_offset_input_;
 }
 
 void
@@ -2698,11 +2591,6 @@ PhyUnaryRangeFilterExpr::ExecNgramMatch(EvalCtx& context) {
 
     // Phase 1: Execute once for entire segment (no bitmap_input needed)
     if (cached_phase1_res_ == nullptr) {
-        if (!ngram_reader_->CanHandle(literal,
-                                      ToIndexPatternOp(expr_->op_type_))) {
-            return std::nullopt;
-        }
-
         auto total_count = static_cast<size_t>(selected_reader_->Count());
         TargetBitmap candidates(total_count, true);
         ngram_reader_->Candidates(

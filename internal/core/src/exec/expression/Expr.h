@@ -721,6 +721,14 @@ class SegmentExpr : public Expr {
                          : segment_->GetFieldSkipMetrics(field_id_);
     }
 
+    // Metadata-only index requirement shared by DetermineExecPath() and
+    // conjunction reordering. Returns nullopt when this expression cannot use
+    // an index-backed filter path (e.g. raw-data-only or value-lookup probes).
+    virtual std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const {
+        return std::nullopt;
+    }
+
     std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const {
         return snapshot_ ? snapshot_->GetStructElementOffsets(field_id)
@@ -2507,48 +2515,7 @@ class SegmentExpr : public Expr {
             return ScanValidity();
         } else {
             if (use_index) {
-                // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
-                // NOT ScalarIndex<ArrayView>
-                if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
-                    switch (element_type) {
-                        case DataType::BOOL: {
-                            return ProcessIndexChunksForValid<bool>();
-                        }
-                        case DataType::INT8: {
-                            return ProcessIndexChunksForValid<int8_t>();
-                        }
-                        case DataType::INT16: {
-                            return ProcessIndexChunksForValid<int16_t>();
-                        }
-                        case DataType::INT32: {
-                            return ProcessIndexChunksForValid<int32_t>();
-                        }
-                        case DataType::INT64: {
-                            return ProcessIndexChunksForValid<int64_t>();
-                        }
-                        case DataType::FLOAT: {
-                            return ProcessIndexChunksForValid<float>();
-                        }
-                        case DataType::DOUBLE: {
-                            return ProcessIndexChunksForValid<double>();
-                        }
-                        case DataType::STRING:
-                        case DataType::VARCHAR: {
-                            return ProcessIndexChunksForValid<std::string>();
-                        }
-                        case DataType::GEOMETRY: {
-                            return ProcessIndexChunksForValid<std::string>();
-                        }
-                        default:
-                            ThrowInfo(UnexpectedError,
-                                      "unsupported element type: {}",
-                                      element_type);
-                    }
-                } else {
-                    return ProcessIndexChunksForValid<T>();
-                }
+                return ProcessIndexChunksForValid();
             } else {
                 return ScanValidity();
             }
@@ -2592,58 +2559,12 @@ class SegmentExpr : public Expr {
             apply_field_valid_data();
         } else {
             if (use_index) {
-                // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
-                // NOT ScalarIndex<ArrayView>
-                if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
-                    switch (element_type) {
-                        case DataType::BOOL: {
-                            return ProcessChunksForValidByOffsets<bool>(
-                                use_index, input);
-                        }
-                        case DataType::INT8: {
-                            return ProcessChunksForValidByOffsets<int8_t>(
-                                use_index, input);
-                        }
-                        case DataType::INT16: {
-                            return ProcessChunksForValidByOffsets<int16_t>(
-                                use_index, input);
-                        }
-                        case DataType::INT32: {
-                            return ProcessChunksForValidByOffsets<int32_t>(
-                                use_index, input);
-                        }
-                        case DataType::INT64: {
-                            return ProcessChunksForValidByOffsets<int64_t>(
-                                use_index, input);
-                        }
-                        case DataType::FLOAT: {
-                            return ProcessChunksForValidByOffsets<float>(
-                                use_index, input);
-                        }
-                        case DataType::DOUBLE: {
-                            return ProcessChunksForValidByOffsets<double>(
-                                use_index, input);
-                        }
-                        case DataType::STRING:
-                        case DataType::VARCHAR: {
-                            return ProcessChunksForValidByOffsets<std::string>(
-                                use_index, input);
-                        }
-                        default:
-                            ThrowInfo(UnexpectedError,
-                                      "unsupported element type: {}",
-                                      element_type);
+                const auto& res = GetCachedIndexValidBitmap();
+                if (!cached_index_all_valid_) {
+                    for (auto i = 0; i < batch_size; ++i) {
+                        valid_result[i] = res[input[i]];
                     }
-                } else {
-                    const auto& res = GetCachedIndexValidBitmap();
-                    if (!cached_index_all_valid_) {
-                        for (auto i = 0; i < batch_size; ++i) {
-                            valid_result[i] = res[input[i]];
-                        }
-                    }  // else: valid_result is already all-set
-                }
+                }  // else: valid_result is already all-set
             } else {
                 apply_field_valid_data();
             }
@@ -2698,7 +2619,6 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
-    template <typename T>
     TargetBitmap
     ProcessIndexChunksForValid() {
         AssertInfo(num_index_chunk_ == 1,
@@ -2881,25 +2801,23 @@ class SegmentExpr : public Expr {
     }
 
     bool
-    SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
-        auto capabilities =
-            segment_->ResolveIndexCapability(op_ctx_, field_id_);
-        auto decision = exec::DetermineExecPath(req, capabilities);
-        exec_path_ = decision.path;
-        if (!decision.key.has_value()) {
-            return exec_path_ != ExprExecPath::RawData;
-        }
-
-        const auto* entry = capabilities.Find(*decision.key);
+    TryOpenSelectedIndexReader(
+        const ExprIndexRequirement& req,
+        const segcore::FieldIndexCapability& capabilities,
+        const segcore::IndexKey& key) {
+        auto fail = [&]() {
+            ClearSelectedIndex();
+            exec_path_ = ExprExecPath::RawData;
+            return false;
+        };
+        const auto* entry = capabilities.Find(key);
         AssertInfo(entry != nullptr,
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
             growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
             if (!growing_index_pin_) {
-                ClearSelectedIndex();
-                exec_path_ = ExprExecPath::RawData;
-                return false;
+                return fail();
             }
             selected_reader_ = &growing_index_pin_.Reader();
             selected_covered_row_end_ =
@@ -2907,62 +2825,52 @@ class SegmentExpr : public Expr {
             AssertInfo(segcore::SameCaps(entry->caps, selected_reader_->Caps()),
                        "growing index metadata does not match reader caps");
         } else {
-            selected_index_reader_ =
-                segment_->CreateIndexReader(op_ctx_, *decision.key);
+            selected_index_reader_ = segment_->CreateIndexReader(op_ctx_, key);
             if (!selected_index_reader_) {
-                ClearSelectedIndex();
-                exec_path_ = ExprExecPath::RawData;
-                return false;
+                return fail();
             }
             selected_reader_ = selected_index_reader_.get();
             selected_covered_row_end_ = active_count_;
+            AssertInfo(segcore::SameCaps(entry->caps, selected_reader_->Caps()),
+                       "sealed index metadata does not match reader caps");
         }
         selected_index_entry_ = *entry;
+        const bool has_json_paths = selected_index_entry_->caps.json_paths;
 
-        if (entry->caps.json_paths) {
+        if (has_json_paths) {
             json_reader_ =
                 dynamic_cast<const index::IJsonIndexReader*>(selected_reader_);
             if (json_reader_ == nullptr) {
-                ClearSelectedIndex();
-                exec_path_ = ExprExecPath::RawData;
-                return false;
+                return fail();
             }
             if (req.reader != RequiredReader::JsonPath && req.is_json_field) {
                 const auto cast = JsonCastForRequirement(req);
                 if (!cast.has_value()) {
-                    ClearSelectedIndex();
-                    exec_path_ = ExprExecPath::RawData;
-                    return false;
+                    return fail();
                 }
                 selected_json_view_ =
                     json_reader_->Resolve(req.json_path, *cast);
                 if (!selected_json_view_) {
-                    ClearSelectedIndex();
-                    exec_path_ = ExprExecPath::RawData;
-                    return false;
+                    return fail();
                 }
                 selected_reader_ = selected_json_view_.get();
             }
         }
 
         const auto interface_type =
-            entry->caps.json_paths
+            has_json_paths
                 ? index_path_detail::NormalizeJsonValueType(req.value_type)
                 : entry->value_type;
         const auto reader_caps = selected_reader_->Caps();
-        const bool needs_refine =
-            index_path_detail::NeedsCandidateRefine(req.reader, reader_caps);
+        const bool needs_refine = index_path_detail::NeedsCandidateRefine(
+            req, entry->family, reader_caps);
         selected_element_level_result_ =
             selected_reader_->CoordDomain() == index::Domain::Element;
         if (req.require_nested && !selected_element_level_result_) {
-            ClearSelectedIndex();
-            exec_path_ = ExprExecPath::RawData;
-            return false;
+            return fail();
         }
         if (needs_refine && !req.accepts_candidates) {
-            ClearSelectedIndex();
-            exec_path_ = ExprExecPath::RawData;
-            return false;
+            return fail();
         }
         bool predicate_available = false;
         bool value_available = false;
@@ -2970,7 +2878,7 @@ class SegmentExpr : public Expr {
             if (reader_caps.predicate) {
                 predicate_available =
                     ExposesPredicateReader(interface_type, selected_reader_);
-                if (!entry->caps.json_paths) {
+                if (!has_json_paths) {
                     AssertInfo(predicate_available,
                                "selected index reader does not expose "
                                "predicate type {}",
@@ -2980,7 +2888,7 @@ class SegmentExpr : public Expr {
             if (reader_caps.value_lookup) {
                 value_available =
                     ExposesValueReader(interface_type, selected_reader_);
-                if (!entry->caps.json_paths) {
+                if (!has_json_paths) {
                     AssertInfo(value_available,
                                "selected index reader does not expose value "
                                "type {}",
@@ -3013,11 +2921,10 @@ class SegmentExpr : public Expr {
                 case RequiredReader::Predicate:
                     return predicate_available;
                 case RequiredReader::PatternMatch:
-                    return pattern_reader_ != nullptr;
+                    return pattern_reader_ != nullptr ||
+                           ngram_reader_ != nullptr;
                 case RequiredReader::TextMatch:
                     return text_reader_ != nullptr;
-                case RequiredReader::Ngram:
-                    return ngram_reader_ != nullptr;
                 case RequiredReader::Spatial:
                     return spatial_reader_ != nullptr;
                 case RequiredReader::Null:
@@ -3032,10 +2939,8 @@ class SegmentExpr : public Expr {
         const bool needs_null = req.reader != RequiredReader::TextMatch &&
                                 req.reader != RequiredReader::JsonPath;
         if (!interface_available || (needs_null && null_reader_ == nullptr)) {
-            if (entry->caps.json_paths) {
-                ClearSelectedIndex();
-                exec_path_ = ExprExecPath::RawData;
-                return false;
+            if (has_json_paths) {
+                return fail();
             }
             AssertInfo(
                 interface_available,
@@ -3045,6 +2950,56 @@ class SegmentExpr : public Expr {
         }
         num_index_chunk_ = 1;
         return true;
+    }
+
+    template <typename Validator>
+    bool
+    SelectAndCreateIndexReader(const ExprIndexRequirement& base_req,
+                               Validator&& post_pin_validator) {
+        const segcore::CapabilityResolveOption resolve_option{
+            .json_path =
+                base_req.is_json_field
+                    ? std::optional<std::string_view>(base_req.json_path)
+                    : std::nullopt,
+        };
+        auto capabilities = segment_->ResolveIndexCapability(
+            op_ctx_, field_id_, resolve_option);
+        const auto decision = exec::DetermineExecPath(base_req, capabilities);
+        if (decision.candidates.empty()) {
+            exec_path_ = decision.path;
+            return exec_path_ != ExprExecPath::RawData;
+        }
+        for (const auto& candidate_key : decision.candidates) {
+            exec_path_ = decision.path;
+            if (TryOpenSelectedIndexReader(
+                    base_req, capabilities, candidate_key) &&
+                post_pin_validator()) {
+                // One line per leaf that commits to an index, naming the entry
+                // that was chosen: with several indexes on one field the choice
+                // is the only way to tell which one served a query.
+                LOG_DEBUG(
+                    "scalar index selected, fieldID:{}, indexID:{}, family:{}, "
+                    "reader:{}",
+                    field_id_.get(),
+                    selected_index_entry_->key.identity.ToString(),
+                    selected_index_entry_->family,
+                    static_cast<int>(base_req.reader));
+                return true;
+            }
+            ClearSelectedIndex();
+        }
+        exec_path_ = ExprExecPath::RawData;
+        LOG_DEBUG(
+            "scalar index fallback after post-pin guard, fieldID:{}, "
+            "reader:{}",
+            field_id_.get(),
+            static_cast<int>(base_req.reader));
+        return false;
+    }
+
+    bool
+    SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
+        return SelectAndCreateIndexReader(req, []() { return true; });
     }
 
     ExprIndexRequirement
@@ -3099,26 +3054,6 @@ class SegmentExpr : public Expr {
     CanUseNestedIndex() const override {
         EnsureExecPathDetermined();
         return SelectedIndexIsNested();
-    }
-
-    // Ask whether this selected reader should serve the concrete operator/literal.
-    // FM's count-first guard can decline costly high-hit patterns.
-    // TODO: separate metadata-only family support, checked before reader creation through
-    // ReaderCaps, from literal-dependent checks on the selected query interface.
-    // INgramReader::CanHandle and IPatternMatchReader::ShouldUseForOp express the
-    // latter; neither requires casting to a concrete index implementation.
-    template <typename T>
-    bool
-    CanUseIndexForOp(OpType op, const std::string& pattern = "") const {
-        if constexpr (!std::is_same_v<T, std::string> &&
-                      !std::is_same_v<T, std::string_view>) {
-            return true;
-        }
-        if (IsCompareOp(op)) {
-            return PredicateReader<std::string_view>() != nullptr;
-        }
-        return pattern_reader_ != nullptr &&
-               pattern_reader_->ShouldUseForOp(ToIndexPatternOp(op), pattern);
     }
 
     template <typename T>

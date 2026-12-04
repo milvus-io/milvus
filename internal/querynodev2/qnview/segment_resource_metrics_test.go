@@ -40,7 +40,10 @@ func TestSegmentResourceMetricsRetainsPhysicalBases(t *testing.T) {
 		mockey.Mock((*metricsTestSegment).Type).Return(segments.SegmentTypeSealed).Build()
 		mockey.Mock((*metricsTestSegment).ResourceGroup).Return("rg").Build()
 		mockey.Mock((*metricsTestSegment).InsertCount).Return(int64(100)).Build()
-		mockey.Mock((*metricsTestSegment).Indexes).Return([]*segments.IndexedFieldInfo{{IndexInfo: &querypb.FieldIndexInfo{FieldID: 101, IndexID: 20, BuildID: 30}, IsLoaded: true}}).Build()
+		mockey.Mock((*metricsTestSegment).Indexes).Return([]*segments.IndexedFieldInfo{
+			{IndexInfo: &querypb.FieldIndexInfo{FieldID: 101, IndexID: 20, BuildID: 30}, IsLoaded: true},
+			{IndexInfo: &querypb.FieldIndexInfo{FieldID: 101, IndexID: 21, BuildID: 30}, IsLoaded: true},
+		}).Build()
 		mockey.Mock((*metricsTestSegment).HasRawData).Return(true).Build()
 		entered, proceed := make(chan struct{}, 2), make(chan struct{})
 		mockey.Mock((*metricsTestSegment).MemSize).To(func(*metricsTestSegment) int64 { entered <- struct{}{}; <-proceed; return 50 }).Build()
@@ -71,8 +74,11 @@ func TestSegmentResourceMetricsRetainsPhysicalBases(t *testing.T) {
 		require.EqualValues(t, 100, got[0].MemSize)
 		require.EqualValues(t, 100, got[0].LoadedInsertRowCount, "do not multiply rows by View/base count")
 		require.EqualValues(t, 5, got[0].NodeID)
-		require.Len(t, got[0].IndexedFields, 1)
+		require.Len(t, got[0].IndexedFields, 2)
+		require.EqualValues(t, 20, got[0].IndexedFields[0].IndexID)
 		require.True(t, got[0].IndexedFields[0].HasRawData)
+		require.EqualValues(t, 21, got[0].IndexedFields[1].IndexID)
+		require.True(t, got[0].IndexedFields[1].HasRawData)
 		m.mu.Lock()
 		for _, base := range r.bases {
 			require.Zero(t, base.operationRefs)

@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <folly/synchronization/DistributedMutex.h>
@@ -51,16 +52,46 @@ class IndexInventory {
     // Runtime snapshots share entries and their initialization results.
     class Entry {
      public:
-        Entry(IndexCapabilityEntry meta, index::IndexPtr index);
-        Entry(IndexRegistration registration, Factory factory);
+        Entry(IndexCapabilityEntry meta,
+              index::IndexPtr index,
+              bool has_raw_data = false);
+        Entry(IndexRegistration registration,
+              Factory factory,
+              std::optional<StaticIndexCapability> static_capability =
+                  std::nullopt);
 
         const IndexRegistration&
         registration() const {
             return registration_;
         }
 
+        std::optional<StaticIndexCapability>
+        KnownCapability() const {
+            if (IsResolved()) {
+                if (resolved_->index == nullptr) {
+                    return std::nullopt;
+                }
+                return StaticIndexCapability{
+                    .family = resolved_->family,
+                    .value_type = resolved_->value_type,
+                    .caps = resolved_->caps,
+                };
+            }
+            return static_capability_;
+        }
+
         const ResolvedData&
         Resolve(milvus::OpContext* op_ctx) const;
+
+        bool
+        IsResolved() const {
+            return ready_.load(std::memory_order_acquire);
+        }
+
+        const std::optional<StaticIndexCapability>&
+        static_capability() const {
+            return static_capability_;
+        }
 
         index::IndexPtr
         Peek() const;
@@ -72,6 +103,7 @@ class IndexInventory {
      private:
         // Registration is immutable; resolved data is immutable once ready.
         IndexRegistration registration_;
+        std::optional<StaticIndexCapability> static_capability_;
         mutable std::optional<ResolvedData> resolved_;
         mutable Factory factory_;
         mutable folly::DistributedMutex init_mutex_;
@@ -90,17 +122,28 @@ class IndexInventory {
     Drop(const IndexKey& key);
 
     // Resolves this field's entries and assembles a fresh capability list.
-    // Lazy resolution may read artifact metadata but does not load readers.
-    // All entries must resolve; successful entries are reused after failures.
+    // Entries with complete static capability metadata avoid lazy I/O until
+    // CreateIndexReader pins the chosen candidate.
     FieldIndexCapability
-    ResolveCapability(milvus::OpContext* op_ctx, FieldId field_id) const;
+    ResolveCapability(milvus::OpContext* op_ctx,
+                      FieldId field_id,
+                      CapabilityResolveOption option = {}) const;
 
     // Copies registrations without resolving entries or exposing slots/readers.
+    bool
+    Contains(const IndexKey& key) const;
+
     std::vector<IndexRegistration>
     Entries() const;
 
     std::vector<IndexRegistration>
     Entries(FieldId field_id) const;
+
+    // Copies registrations together with any already-resolved or static
+    // capability without triggering lazy initialization.
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekCapabilities(FieldId field_id) const;
 
     // Retain all entries without resolving them, for post-publication retirement.
     std::vector<std::shared_ptr<Entry>>

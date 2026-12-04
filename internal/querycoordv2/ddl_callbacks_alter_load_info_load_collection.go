@@ -21,9 +21,6 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/samber/lo"
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
@@ -240,13 +237,13 @@ func (s *Server) generateAlterLoadConfigMessageForLoadCollection(
 		DbId:                     coll.DatabaseID,
 		CollectionId:             coll.ID,
 		PartitionIds:             sortedInt64s(expected.PartitionIDs),
-		LoadFields:               generateQViewsLoadFields(loadmgr.PreloadFieldIDsForSchema(coll.Schema, expected.LoadFields), expected.FieldIndexID),
+		LoadFields:               job.GenerateLoadFields(loadmgr.PreloadFieldIDsForSchema(coll.Schema, expected.LoadFields), expected.FieldIndexID),
 		RequiredFields:           loadmgr.FieldsToMessage(loadmgr.RequiredFieldsForSchema(coll.Schema)),
 		Replicas:                 replicas,
 		UserSpecifiedReplicaMode: expected.UserSpecifiedReplicaMode,
 		AutoLoad:                 expected.AutoLoad,
 	}
-	if proto.Equal(loadConfigIntoAlterLoadConfigHeader(current), header) {
+	if job.EqualAlterLoadConfigHeaders(loadConfigIntoAlterLoadConfigHeader(current), header) {
 		return nil, nil
 	}
 	return message.NewAlterLoadConfigMessageBuilderV2().
@@ -282,19 +279,6 @@ func loadConfigIntoAlterLoadConfigHeader(cfg *loadmgr.LoadConfig) *messagespb.Al
 		UserSpecifiedReplicaMode: cfg.UserSpecifiedReplicaMode,
 		AutoLoad:                 cfg.AutoLoad,
 	}
-}
-
-func generateQViewsLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
-	loadFields := lo.Map(loadedFields, func(fieldID int64, _ int) *messagespb.LoadFieldConfig {
-		return &messagespb.LoadFieldConfig{
-			FieldId: fieldID,
-			IndexId: fieldIndexID[fieldID],
-		}
-	})
-	sort.Slice(loadFields, func(i, j int) bool {
-		return loadFields[i].GetFieldId() < loadFields[j].GetFieldId()
-	})
-	return loadFields
 }
 
 func cloneAndSortLoadFields(fields []*viewpb.LoadFieldConfig) []*viewpb.LoadFieldConfig {

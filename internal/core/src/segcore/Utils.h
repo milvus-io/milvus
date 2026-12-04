@@ -216,7 +216,12 @@ CanLazyCreateSealedIndexSlot(const LoadIndexInfo& load_index_info);
 void
 PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info);
 
-IndexRegistration
+struct SealedIndexRegistration {
+    IndexRegistration registration;
+    std::optional<StaticIndexCapability> static_capability;
+};
+
+SealedIndexRegistration
 MakeSealedIndexRegistration(const LoadIndexInfo& info);
 
 IndexCapabilityEntry

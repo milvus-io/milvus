@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -59,6 +60,11 @@ class IndexIdentity {
     bool
     operator<(const IndexIdentity& other) const;
 
+    // Renders the identity for logs: the pre-built index id, or "local:<n>"
+    // for a segment-local registration.
+    std::string
+    ToString() const;
+
  private:
     explicit IndexIdentity(std::variant<int64_t, uint64_t> value);
 
@@ -86,6 +92,15 @@ struct IndexKeyHash {
     operator()(const IndexKey& key) const;
 };
 
+// Runtime parameters of one scalar index, grouped by family.
+struct ScalarIndexRuntimeParams {
+    struct Ngram {
+        // 0 means metadata did not carry min_gram; selection defers to the
+        // reader's post-pin check.
+        size_t min_gram{0};
+    } ngram;
+};
+
 // Resolved metadata for one index, used to select and validate its reader.
 struct IndexCapabilityEntry {
     IndexKey key;
@@ -110,6 +125,9 @@ struct IndexCapabilityEntry {
     // Metadata-derived caps must equal the opened reader's Caps(); the inventory
     // checks that invariant after pinning.
     index::ReaderCaps caps;
+
+    // Pre-pin runtime parameters (e.g. NGRAM min_gram) consulted by selection.
+    ScalarIndexRuntimeParams params;
 };
 
 // Index category available without initializing a lazy entry.
@@ -120,11 +138,26 @@ enum class IndexKind : uint8_t {
     Ngram,
 };
 
+struct StaticIndexCapability {
+    std::string family;
+    DataType value_type{DataType::NONE};
+    index::ReaderCaps caps;
+};
+
+struct CapabilityResolveOption {
+    // Target JSON path when selecting for a JSON expression; unrelated lazy
+    // typed JSON path entries stay cold instead of inspecting remote metadata.
+    std::optional<std::string_view> json_path;
+};
+
 struct IndexRegistration {
     IndexKey key;
     IndexKind kind{IndexKind::Scalar};
     std::string json_path;
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
+    ScalarIndexRuntimeParams params;
+    // Set for eager scalar indexes that can serve raw column values.
+    bool has_raw_data{false};
 };
 
 // Copies registration metadata and classifies the resolved family.

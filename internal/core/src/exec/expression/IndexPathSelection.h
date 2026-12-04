@@ -18,10 +18,16 @@
 
 #include <algorithm>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "common/Types.h"
+#include "index/Families.h"
+#include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/ISpatialReader.h"
@@ -60,9 +66,8 @@ enum class ExprExecPath {
 // Query interface required by this expression, from index/contracts/.
 enum class RequiredReader {
     Predicate,     // IScalarPredicateReader<T>: In / NotIn / Range
-    PatternMatch,  // IPatternMatchReader: the LIKE family
+    PatternMatch,  // IPatternMatchReader or INgramReader: LIKE / regex family
     TextMatch,     // ITextMatchReader
-    Ngram,         // INgramReader     — candidate family, caps.exact == false
     Spatial,       // ISpatialReader   — candidate family, caps.exact == false
     Null,  // INullReader      — checked after family-capability selection
     ValueLookup,  // IScalarValueReader<T>
@@ -96,10 +101,25 @@ struct ExprIndexRequirement {
     // caps.exact == false is unusable and selection must fall back to RawData.
     bool accepts_candidates{true};
 
-    // Short-circuit path that bypasses the inventory; do not pin unrelated
-    // scalar cells. JSON shredding is not selected here: it is the fallback
-    // SegmentExpr applies when this selector returns RawData for a JSON path.
-    bool is_pk_compare{false};
+    // Ordered comparison (>, >=, <, <=), as opposed to equality / IN / NotIn. Both
+    // arrive as RequiredReader::Predicate, but the family priority differs: a range
+    // wants SORT (binary search) over BITMAP, while equality wants BITMAP over the
+    // rest.
+    bool is_range{false};
+
+    // Pattern literals: what the index has to be able to answer. Filled by pattern
+    // leaves so selection can apply the same rule the reader would apply after a pin
+    // (an NGRAM index refuses a literal shorter than min_gram), keeping the pin a
+    // single attempt.
+    bool has_pattern{false};
+    index::PatternOp pattern_op{index::PatternOp::Match};
+    std::string pattern;
+
+    // Whole-array comparison (`arr == [1, 2]` / `arr != [1, 2]`). Exclude
+    // bitmap before pinning: ExecArrayEqualForIndex evaluates the whole
+    // segment without bitmap_input and verifies candidates via random Take,
+    // which underperforms masked sequential scan on low-cardinality columns.
+    bool is_whole_array{false};
 
     // The upstream operator already handed down candidate offsets
     // (`has_offset_input_`). Some paths are unavailable then — e.g. today's
@@ -115,10 +135,10 @@ struct ExprIndexRequirement {
 struct ExecPathDecision {
     ExprExecPath path{ExprExecPath::RawData};
 
-    // Which inventory entry to create a reader from. Present exactly when the selected path is
-    // index-backed. The caller passes this straight to
-    // `segcore::SegmentInterface::CreateIndexReader` — ONCE, for the whole expression node.
-    std::optional<segcore::IndexKey> key;
+    // All eligible inventory entries ordered best-first (preserving lowest
+    // IndexIdentity on ties). Callers with post-pin runtime guards walk this
+    // list once without re-running metadata selection.
+    std::vector<segcore::IndexKey> candidates;
 };
 
 // Pure function of requirements and metadata: no pin, cast, or exception probe.
@@ -143,25 +163,91 @@ NormalizeJsonValueType(DataType type) {
 }
 
 inline bool
+InvertedSupportsPatternOp(index::PatternOp op) {
+    return op == index::PatternOp::Match || op == index::PatternOp::PrefixMatch;
+}
+
+inline bool
+SupportsWholeArrayPredicate(std::string_view family,
+                            const index::ReaderCaps& caps) {
+    return caps.predicate && family != index::families::kBitmap;
+}
+
+inline bool
+SupportsPatternOp(std::string_view family,
+                  const index::ReaderCaps& caps,
+                  std::optional<index::PatternOp> op) {
+    if (caps.ngram_candidates) {
+        return true;
+    }
+    if (!caps.pattern_match) {
+        return false;
+    }
+    if (op.has_value() && family == index::families::kInverted &&
+        !InvertedSupportsPatternOp(*op)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool
+PatternOpNeedsCandidateRefine(std::string_view family,
+                              const index::ReaderCaps& caps,
+                              std::optional<index::PatternOp> op) {
+    if (!caps.exact) {
+        return true;
+    }
+    return op.has_value() && family == index::families::kFmIndex &&
+           (*op == index::PatternOp::Match ||
+            *op == index::PatternOp::RegexMatch);
+}
+
+// Single-phase exact pattern lookups worth promoting into the indexed tier
+// ahead of unindexed scalar predicates during conjunction reordering.
+inline bool
+SupportsFastExactPatternLookup(std::string_view family,
+                               const index::ReaderCaps& caps,
+                               index::PatternOp op) {
+    if (!SupportsPatternOp(family, caps, op) ||
+        PatternOpNeedsCandidateRefine(family, caps, op)) {
+        return false;
+    }
+    if (op == index::PatternOp::PrefixMatch) {
+        return true;
+    }
+    return (op == index::PatternOp::InnerMatch ||
+            op == index::PatternOp::PostfixMatch) &&
+           family == index::families::kFmIndex;
+}
+
+inline bool
 ReaderMatches(const ExprIndexRequirement& req,
               const segcore::IndexCapabilityEntry& entry) {
     const auto& caps = entry.caps;
+    if (req.is_whole_array &&
+        !SupportsWholeArrayPredicate(entry.family, caps)) {
+        return false;
+    }
     switch (req.reader) {
         case RequiredReader::Predicate:
             return caps.predicate;
         case RequiredReader::PatternMatch:
-            return caps.pattern_match;
+            return SupportsPatternOp(
+                entry.family,
+                caps,
+                req.has_pattern
+                    ? std::optional<index::PatternOp>(req.pattern_op)
+                    : std::nullopt);
         case RequiredReader::TextMatch:
             return caps.text_match;
-        case RequiredReader::Ngram:
-            return caps.ngram_candidates;
         case RequiredReader::Spatial:
             return caps.spatial;
         case RequiredReader::Null:
-            return caps.predicate || caps.pattern_match ||
-                   caps.ngram_candidates || caps.spatial || caps.json_paths;
+            return !caps.nested &&
+                   (caps.predicate || caps.pattern_match ||
+                    caps.ngram_candidates || caps.spatial || caps.json_paths);
         case RequiredReader::ValueLookup:
-            return caps.value_lookup;
+            return caps.value_lookup && caps.cheap_value_lookup;
         case RequiredReader::JsonPath:
             return caps.json_paths;
     }
@@ -215,11 +301,127 @@ ValueTypeMatches(const ExprIndexRequirement& req,
     return (cast_shape == JsonCastType::DataType::ARRAY) == req.json_array_cast;
 }
 
+// Whether this index can answer the specific literal of the query. Only families whose
+// reader refuses literals need an entry here; the rule is shared with the reader (see
+// AcceptsNgramLiteral) so selection and execution cannot drift apart.
 inline bool
-NeedsCandidateRefine(RequiredReader required, const index::ReaderCaps& caps) {
-    return !caps.exact && (required == RequiredReader::Predicate ||
-                           required == RequiredReader::Ngram ||
-                           required == RequiredReader::Spatial);
+LiteralSupported(const ExprIndexRequirement& req,
+                 const segcore::IndexCapabilityEntry& entry) {
+    if (!req.has_pattern || entry.family != index::families::kNgram ||
+        entry.params.ngram.min_gram == 0) {
+        return true;
+    }
+    return index::AcceptsNgramLiteral(
+        req.pattern, req.pattern_op, entry.params.ngram.min_gram);
+}
+
+inline bool
+NeedsCandidateRefine(const ExprIndexRequirement& req,
+                     std::string_view family,
+                     const index::ReaderCaps& caps) {
+    if (req.reader == RequiredReader::PatternMatch) {
+        return PatternOpNeedsCandidateRefine(
+            family,
+            caps,
+            req.has_pattern ? std::optional<index::PatternOp>(req.pattern_op)
+                            : std::nullopt);
+    }
+    return !caps.exact && (req.reader == RequiredReader::Predicate ||
+                           req.reader == RequiredReader::Spatial);
+}
+
+inline bool
+NeedsCandidateRefine(const ExprIndexRequirement& req,
+                     const segcore::IndexCapabilityEntry& entry) {
+    return NeedsCandidateRefine(req, entry.family, entry.caps);
+}
+
+// Static family preference within one capability class. It only breaks ties
+// between entries that are equally good by path specificity and exactness,
+// so it can never make the selector choose a reader for an operator it cannot
+// serve -- the capability filters above already ran.
+// Indexes are compared by the registry family key carried in the metadata, so
+// no payload is opened to answer this.
+inline int
+FamilyPriority(const ExprIndexRequirement& req, const std::string& family) {
+    const bool is_bitmap = family == index::families::kBitmap;
+    const bool is_inverted = family == index::families::kInverted;
+    const bool is_sort = family == index::families::kSort;
+    const bool is_marisa = family == index::families::kMarisa;
+    const bool is_fmindex = family == index::families::kFmIndex;
+    const bool is_ngram = family == index::families::kNgram;
+    switch (req.reader) {
+        case RequiredReader::Predicate:
+            if (req.is_range) {
+                // ordered comparison: sort > inverted > bitmap
+                if (is_sort)
+                    return 3;
+                if (is_inverted)
+                    return 1;
+                return 0;
+            }
+            // equality / IN / NotIn: bitmap > inverted > sort / marisa
+            if (is_bitmap)
+                return 3;
+            if (is_inverted)
+                return 2;
+            return 0;
+        case RequiredReader::ValueLookup:
+            // reverse lookup (retrieve / output_fields / group-by): prefer a
+            // stable order among cheap lookup readers.
+            if (is_sort)
+                return 3;
+            return 0;
+        case RequiredReader::PatternMatch:
+            if (req.has_pattern &&
+                req.pattern_op == index::PatternOp::PrefixMatch) {
+                // Prefix match: sort / marisa > inverted > fmindex > bitmap > ngram
+                if (is_sort || is_marisa)
+                    return 5;
+                if (is_inverted)
+                    return 4;
+                if (is_fmindex)
+                    return 3;
+                if (is_bitmap)
+                    return 2;
+                if (is_ngram)
+                    return 1;
+                return 0;
+            }
+            if (req.has_pattern &&
+                (req.pattern_op == index::PatternOp::InnerMatch ||
+                 req.pattern_op == index::PatternOp::PostfixMatch)) {
+                // Substring / suffix: single-phase exact FMINDEX first
+                // (falling through candidates to NGRAM when ShouldUseForOp
+                // declines high-hit literals), ahead of dictionary scans.
+                if (is_fmindex)
+                    return 4;
+                if (is_ngram)
+                    return 3;
+                if (is_bitmap || is_marisa)
+                    return 2;
+                if (is_sort || is_inverted)
+                    return 1;
+                return 0;
+            }
+            // General LIKE / regex (two-phase):
+            // ngram > fmindex > bitmap / marisa > sort / inverted
+            if (is_ngram)
+                return 4;
+            if (is_fmindex)
+                return 3;
+            if (is_bitmap || is_marisa)
+                return 2;
+            if (is_sort || is_inverted)
+                return 1;
+            return 0;
+        case RequiredReader::TextMatch:
+            return family == index::families::kText ? 3 : 0;
+        case RequiredReader::Spatial:
+            return family == index::families::kRTree ? 3 : 0;
+        default:
+            return 0;
+    }
 }
 
 }  // namespace index_path_detail
@@ -227,51 +429,81 @@ NeedsCandidateRefine(RequiredReader required, const index::ReaderCaps& caps) {
 inline ExecPathDecision
 DetermineExecPath(const ExprIndexRequirement& req,
                   const segcore::FieldIndexCapability& capabilities) {
-    if (req.is_pk_compare) {
-        return {.path = ExprExecPath::PkIndex};
-    }
+    using CandidateRank = std::tuple<int, int, size_t, int>;
+    struct RankedCandidate {
+        CandidateRank rank;
+        segcore::IndexKey key;
+    };
+    std::vector<RankedCandidate> ranked;
 
-    const segcore::IndexCapabilityEntry* selected = nullptr;
-    int selected_score = -1;
-    size_t selected_root_length = 0;
     for (const auto& entry : capabilities.entries()) {
-        const bool needs_refine =
-            index_path_detail::NeedsCandidateRefine(req.reader, entry.caps);
-        if (entry.key.field_id != req.field_id ||
-            (req.require_nested && !entry.caps.nested) ||
-            !index_path_detail::ReaderMatches(req, entry) ||
-            (needs_refine && !req.accepts_candidates) ||
-            (req.has_offset_input && req.reader == RequiredReader::Ngram) ||
-            !index_path_detail::ValueTypeMatches(req, entry)) {
+        if (entry.key.field_id != req.field_id) {
             continue;
         }
+        const bool needs_refine =
+            index_path_detail::NeedsCandidateRefine(req, entry);
         const auto [path_score, root_length] =
             index_path_detail::PathMatchScore(req, entry);
         if (path_score < 0) {
             continue;
         }
-        const int score = path_score * 4 + (!needs_refine ? 2 : 0) +
-                          (req.reader == RequiredReader::ValueLookup &&
-                                   entry.caps.cheap_value_lookup
-                               ? 1
-                               : 0);
-        // Preserve refine/cheap scoring before the stable identity order.
-        if (selected == nullptr || score > selected_score ||
-            (score == selected_score && root_length > selected_root_length)) {
-            selected = &entry;
-            selected_score = score;
-            selected_root_length = root_length;
+        if (req.require_nested && !entry.caps.nested) {
+            continue;
         }
+        if (!index_path_detail::ReaderMatches(req, entry)) {
+            continue;
+        }
+        if (needs_refine && !req.accepts_candidates) {
+            continue;
+        }
+        if (req.has_offset_input &&
+            req.reader == RequiredReader::PatternMatch &&
+            entry.caps.ngram_candidates) {
+            continue;
+        }
+        if (!index_path_detail::ValueTypeMatches(req, entry)) {
+            continue;
+        }
+        if (!index_path_detail::LiteralSupported(req, entry)) {
+            continue;
+        }
+        // Family preference is the last tie-break: path specificity, exactness,
+        // and JSON root prefix length precede it in lexicographic order.
+        const int exact_rank = (req.reader != RequiredReader::PatternMatch &&
+                                entry.caps.exact && !needs_refine)
+                                   ? 1
+                                   : 0;
+        const CandidateRank rank{
+            path_score,
+            exact_rank,
+            root_length,
+            index_path_detail::FamilyPriority(req, entry.family),
+        };
+        ranked.push_back(RankedCandidate{.rank = rank, .key = entry.key});
     }
-    if (selected == nullptr) {
-        return {};
+    if (ranked.empty()) {
+        LOG_DEBUG("scalar index fallback, fieldID:{}, reader:{}",
+                  req.field_id.get(),
+                  static_cast<int>(req.reader));
+        return {.path = ExprExecPath::RawData};
     }
 
+    std::stable_sort(
+        ranked.begin(),
+        ranked.end(),
+        [](const RankedCandidate& lhs, const RankedCandidate& rhs) {
+            return lhs.rank > rhs.rank;
+        });
+    std::vector<segcore::IndexKey> candidates;
+    candidates.reserve(ranked.size());
+    for (auto& item : ranked) {
+        candidates.push_back(std::move(item.key));
+    }
     return {
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
-        .key = selected->key,
+        .candidates = std::move(candidates),
     };
 }
 

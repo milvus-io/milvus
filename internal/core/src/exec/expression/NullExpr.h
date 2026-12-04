@@ -61,6 +61,9 @@ class PhyNullExpr : public SegmentExpr {
     bool
     CanExecuteAllAtOnce() const override;
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 

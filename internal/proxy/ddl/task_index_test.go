@@ -919,8 +919,7 @@ func Test_parseIndexParams(t *testing.T) {
 		})
 	})
 
-	// Compatible with the old version <= 2.3.0
-	t.Run("create marisa-trie index on VarChar field", func(t *testing.T) {
+	t.Run("create Trie index on VarChar field", func(t *testing.T) {
 		cit := &CreateIndexTask{
 			req: &milvuspb.CreateIndexRequest{
 				ExtraParams: []*commonpb.KeyValuePair{
@@ -942,8 +941,29 @@ func Test_parseIndexParams(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	// Compatible with the old version <= 2.3.0
-	t.Run("create Asceneding index on Arithmetic field", func(t *testing.T) {
+	t.Run("reject retired marisa-trie index on VarChar field", func(t *testing.T) {
+		cit := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{
+						Key:   common.IndexTypeKey,
+						Value: "marisa-trie",
+					},
+				},
+				IndexName: "",
+			},
+			fieldSchema: &schemapb.FieldSchema{
+				FieldID:      101,
+				Name:         "FieldID",
+				IsPrimaryKey: false,
+				DataType:     schemapb.DataType_VarChar,
+			},
+		}
+		err := cit.parseIndexParams(context.TODO())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("reject retired Asceneding index on Arithmetic field", func(t *testing.T) {
 		cit := &CreateIndexTask{
 			req: &milvuspb.CreateIndexRequest{
 				ExtraParams: []*commonpb.KeyValuePair{
@@ -962,7 +982,7 @@ func Test_parseIndexParams(t *testing.T) {
 			},
 		}
 		err := cit.parseIndexParams(context.TODO())
-		assert.NoError(t, err)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
 	t.Run("create unsupported index on Arithmetic field", func(t *testing.T) {

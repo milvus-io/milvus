@@ -19,6 +19,7 @@
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
 #include "common/LoadInfo.h"
+#include "segcore/indexing/FieldIndexCapability.h"
 #include "segcore/indexing/IndexLoadUtils.h"
 #include "index/contracts/Registry.h"
 #include "index/IndexCacheConfig.h"
@@ -70,6 +71,9 @@ class TextMatchIndexLoader {
     CacheMetadata() const noexcept {
         return meta_;
     }
+
+    static std::optional<StaticIndexCapability>
+    DeriveStaticCapability(DataType value_type);
 
  private:
     int64_t

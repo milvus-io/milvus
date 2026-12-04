@@ -374,8 +374,7 @@ NgramIndexReader::ConditionTreeCandidates(
 }
 
 bool
-NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
-    const auto [min_gram, max_gram] = index_->GramBounds();
+AcceptsNgramLiteral(std::string_view literal, PatternOp op, size_t min_gram) {
     const auto owned = OwnString(literal);
     switch (op) {
         case PatternOp::Match: {
@@ -399,6 +398,12 @@ NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
             return Utf8LiteralLength(owned) >= min_gram;
     }
     return false;
+}
+
+bool
+NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
+    const auto [min_gram, max_gram] = index_->GramBounds();
+    return AcceptsNgramLiteral(literal, op, min_gram);
 }
 
 bool
