@@ -163,15 +163,23 @@ func (s *Server) appendSplitFence(ctx context.Context, t *datapb.ShardSplitTaskI
 	}
 	v, err := s.splitTopology(ctx, repl)
 	expired := t.GetReplicateTopologyVersion() != 0 && time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis()
-	if expired || err == nil && v != t.GetReplicateTopologyVersion() {
-		return s.reconcileSplitFence(ctx, t, guard)
-	}
+	// An expired peer deadline only ends an unconfirmed fence attempt. Local
+	// preflush compaction may have exceeded it while every peer stayed ready.
 	if err != nil {
+		if expired {
+			return s.reconcileSplitFence(ctx, t, guard)
+		}
 		return err
+	}
+	if v != t.GetReplicateTopologyVersion() || expired && t.GetFenceAttempt() == datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued {
+		return s.reconcileSplitFence(ctx, t, guard)
 	}
 	if repl {
 		ready, err := s.splitSecondaries.CheckShardSplitSecondaries(ctx, t)
 		if err != nil || !ready {
+			if expired {
+				return s.reconcileSplitFence(ctx, t, guard)
+			}
 			return err
 		}
 	}

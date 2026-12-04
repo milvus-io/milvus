@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -34,8 +35,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -582,5 +586,47 @@ func TestUnloadedSplitPreflushCompletesWithoutPublishingTargetViews(t *testing.T
 	defer r.Deref()
 	for _, shard := range r.DataView().GetShards() {
 		require.False(t, shard.GetSplitPrewarm())
+	}
+}
+
+func TestSplitFenceAfterPeerDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		ready, issued, expectAppend bool
+		want                        datapb.ShardSplitTaskState
+		attempt                     datapb.ShardSplitFenceAttempt
+	}{
+		{"local bake outlasted deadline and peer is ready", true, false, true, datapb.ShardSplitTaskState_ShardSplitFencing, datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued},
+		{"peer unavailable until deadline", false, false, false, datapb.ShardSplitTaskState_ShardSplitAborting, datapb.ShardSplitFenceAttempt_ShardSplitFenceNotIssued},
+		{"ambiguous prior fence still needs reconciliation", true, true, false, datapb.ShardSplitTaskState_ShardSplitFencing, datapb.ShardSplitFenceAttempt_ShardSplitFenceReconciling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, task, _, _ := splitFixture(t)
+			ctx := t.Context()
+			task.State = datapb.ShardSplitTaskState_ShardSplitFencing
+			task.ReplicateTopologyVersion = 7
+			task.SecondaryWaitDeadlineUnixMillis = time.Now().Add(-time.Minute).UnixMilli()
+			if tc.issued {
+				task.FenceAttempt = datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued
+			}
+			require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+			guard := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&recoveryProbe{}, nil).Build()
+			defer guard.UnPatch()
+			role := mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, true, nil).Build()
+			defer role.UnPatch()
+			s.SetSplitSecondaries(&schedulerPeers{version: 7, ready: tc.ready})
+			wal := mock_streaming.NewMockWALAccesser(t)
+			stream := mockey.Mock(streaming.WAL).Return(wal).Build()
+			defer stream.UnPatch()
+			if tc.expectAppend {
+				wal.EXPECT().RawAppend(ctx, mock.MatchedBy(func(msg message.MutableMessage) bool {
+					return msg.MessageType() == message.MessageTypeFenceSplit && msg.VChannel() == task.SourceVchannel
+				})).Return(&streamtypes.AppendResult{}, nil).Once()
+			}
+			require.NoError(t, s.appendSplitFence(ctx, task))
+			found := activeSplitTask(t, s, task.CollectionId)
+			require.Equal(t, tc.want, found.State)
+			require.Equal(t, tc.attempt, found.FenceAttempt)
+		})
 	}
 }

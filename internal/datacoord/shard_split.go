@@ -341,9 +341,6 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			_, err := s.observeSplitFence(ctx, t)
 			return err
 		}
-		if t.GetPreflushCount() == 0 && time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis() && t.GetReplicateTopologyVersion() != 0 {
-			return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
-		}
 		version, err := s.splitTopology(ctx, repl)
 		if err != nil {
 			return err
