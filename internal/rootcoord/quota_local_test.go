@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"testing"
@@ -425,12 +426,60 @@ func (p *quotaSyncTestClient) SetRates(_ context.Context, request *proxypb.SetRa
 	return p.receiver.ApplyQuotaRequest(request), nil
 }
 
+func TestPublishQuotaRulesRetainsValidRates(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.DQLLimitEnabled, "true")
+	defaultRate := &Params.QuotaConfig.DQLMaxSearchRatePerCollection
+	setQuotaTestParam(t, defaultRate, "100")
+	for mode, full := range map[string]bool{"full": true, "patch": false} {
+		t.Run(mode, func(t *testing.T) {
+			manager := proxyutil.NewMockProxyClientManager(t)
+			manager.EXPECT().GetProxyCount().Return(1)
+			allocator := newMockTsoAllocator()
+			allocator.GenerateTSOF = func(uint32) (uint64, error) { return 100, nil }
+			q := NewQuotaCenter(manager, nil, allocator, quotaMetaForTest(1))
+			t.Cleanup(q.cancel)
+			local := &localQuotaState{full: full, calculationProxyCount: 1}
+			q.localQuota = local
+			local.config = Params.GetComponentConfigurations("rootcoord", "quota")
+			rate, ok := q.rateLimiter.GetRootLimiters().GetLimiters().Get(internalpb.RateType_DMLInsert)
+			require.True(t, ok)
+			require.NoError(t, q.publishQuotaRules())
+			rate.SetLimit(0)
+			require.NoError(t, q.publishQuotaRules())
+			require.Equal(t, quotasync.Version{Epoch: 100, Seq: 2}, q.publishedRules.Version)
+			snapshot := proto.Clone(q.publishedRules.Full())
+			delta := proto.Clone(q.publishedRules.Delta)
+			local.dirty[100] = true
+			checkRejected := func() {
+				t.Helper()
+				require.ErrorIs(t, q.publishQuotaRules(), merr.ErrServiceInternal)
+				require.True(t, proto.Equal(snapshot, q.publishedRules.Full()))
+				require.True(t, proto.Equal(delta, q.publishedRules.Delta))
+				require.Contains(t, local.dirty, int64(100))
+			}
+			rate.SetLimit(Limit(math.NaN()))
+			checkRejected()
+			rate.SetLimit(12)
+			setQuotaTestParam(t, defaultRate, "+Inf")
+			local.config = Params.GetComponentConfigurations("rootcoord", "quota")
+			checkRejected()
+			setQuotaTestParam(t, defaultRate, "100")
+			local.config = Params.GetComponentConfigurations("rootcoord", "quota")
+			require.NoError(t, q.publishQuotaRules())
+			require.Equal(t, quotasync.Version{Epoch: 100, Seq: 3}, q.publishedRules.Version)
+			require.Empty(t, local.dirty)
+		})
+	}
+}
+
 func TestQuotaLocalVersionedPublication(t *testing.T) {
 	setQuotaTestParam(t, &Params.QuotaConfig.QuotaAndLimitsEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.VersionedRatesEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.IncrementalRatesEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DMLLimitEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.DMLMaxInsertRatePerCollection, "10")
 	setQuotaTestParam(t, &Params.QuotaConfig.DiskProtectionEnabled, "true")
 	setQuotaTestParam(t, &Params.QuotaConfig.DiskQuotaPerCollection, "1")
 	setQuotaTestParam(t, &Params.QuotaConfig.TtProtectionEnabled, "false")
@@ -447,6 +496,8 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	allocator := newMockTsoAllocator()
 	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 100, nil }
 	meta := quotaMetaForTest(2)
+	meta.collID2Meta[100].Properties = []*commonpb.KeyValuePair{{Key: common.CollectionInsertRateMaxKey, Value: "invalid"}}
+	meta.collID2Meta[101].Properties = []*commonpb.KeyValuePair{{Key: common.CollectionInsertRateMaxKey, Value: "25"}}
 	catalog := metamocks.NewRootCoordCatalog(t)
 	meta.catalog = catalog
 	meta.partitionName2ID = make(map[int64]map[string]int64)
@@ -468,6 +519,13 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	require.Len(t, client.sent, 1)
 	require.Equal(t, proxypb.QuotaSyncMode_QUOTA_FULL, client.sent[0].GetQuotaMode())
 	require.EqualValues(t, quotasync.Protocol, client.sent[0].GetQuotaProtocol())
+	collections := client.sent[0].GetRootLimiter().GetChildren()[10].GetChildren()
+	for id, want := range map[int64]float64{100: 10 << 20, 101: 25 << 20} {
+		require.True(t, slices.ContainsFunc(collections[id].GetLimiter().GetRates(), func(rate *internalpb.Rate) bool {
+			return rate.GetRt() == internalpb.RateType_DMLInsert && rate.GetR() == want
+		}), "initial insert rate for collection %d", id)
+		require.NoError(t, client.receiver.Check(10, map[int64][]int64{id: nil}, internalpb.RateType_DMLInsert, 1))
+	}
 	round()
 	require.Len(t, client.sent, 1)
 

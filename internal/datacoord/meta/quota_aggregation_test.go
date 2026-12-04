@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func resetQuotaDisplayMetrics() {
@@ -42,6 +43,77 @@ func resetQuotaDisplayMetrics() {
 	metrics.DataCoordSegmentDeltalogFileCount.Reset()
 	metrics.DataCoordSegmentDeltalogSize.Reset()
 	metrics.DataCoordSegmentDeletedRowsRatio.Reset()
+}
+
+type quotaScanStore struct {
+	metacache.MetaStore
+	afterFirstSnapshot func()
+}
+
+func (s *quotaScanStore) GetAllSegments() map[int64]*datapb.SegmentInfo {
+	segments := s.MetaStore.GetAllSegments()
+	if publish := s.afterFirstSnapshot; publish != nil {
+		s.afterFirstSnapshot = nil
+		publish()
+	}
+	return segments
+}
+
+func newQuotaGaugeFixture(t *testing.T, store metacache.MetaStore) (*Meta, func() float64) {
+	t.Helper()
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "false")
+	previous := metrics.CollectionLevelMetricsMode()
+	metrics.SetCollectionLevelMetricsMode(metrics.CollectionLevelMetricsModeFull)
+	t.Cleanup(func() {
+		metrics.SetCollectionLevelMetricsMode(previous)
+		resetQuotaDisplayMetrics()
+	})
+	m := &Meta{MetaStore: store, Segments: NewSegmentsInfo(store)}
+	store.PutCollection(&CollectionInfo{ID: 1, DatabaseName: "db"})
+	segment := BuildSegment(1, 1, 1, "channel")
+	segment.Stats = &datapb.Statistics{InsertBinlogSize: 100}
+	m.Segments.SetSegment(1, segment)
+	return m, func() float64 {
+		return testutil.ToFloat64(metrics.DataCoordStoredBinlogSize.WithLabelValues("db", "1", segment.GetState().String()))
+	}
+}
+
+func TestQuotaScanPreservesCachedGauges(t *testing.T) {
+	store := &quotaScanStore{MetaStore: metacache.NewMetaStore(nil)}
+	m, storedBytes := newQuotaGaugeFixture(t, store)
+	store.afterFirstSnapshot = func() {
+		m.Segments.ModifyProto(1, func(p *datapb.SegmentInfo) { p.Stats.InsertBinlogSize = 200 })
+		setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+		require.EqualValues(t, 200, m.ReadQuotaSnapshot(true).TotalBytes)
+		require.EqualValues(t, 200, storedBytes())
+	}
+	require.EqualValues(t, 100, m.GetQuotaInfo().TotalBinlogSize)
+	require.EqualValues(t, 200, storedBytes())
+}
+
+func TestQuotaCacheReenabledBeforeReset(t *testing.T) {
+	m, storedBytes := newQuotaGaugeFixture(t, metacache.NewMetaStore(nil))
+	flag := &Params.QuotaConfig.CollectionStatsCacheEnabled
+	var delayedSnapshot *metricsinfo.QuotaSnapshot
+	var getBool func(*paramtable.ParamItem) bool
+	enableAfterRead := func(item *paramtable.ParamItem) bool {
+		enabled := getBool(item)
+		if item == flag && !enabled {
+			setQuotaTestParam(t, flag, "true")
+			delayedSnapshot = m.Segments.ReadQuotaSnapshot(true)
+			m.Segments.ModifyProto(1, func(p *datapb.SegmentInfo) { p.Stats.InsertBinlogSize = 200 })
+			require.EqualValues(t, 200, m.GetQuotaInfo().TotalBinlogSize)
+			require.EqualValues(t, 200, storedBytes())
+		}
+		return enabled
+	}
+	hook := mockey.Mock((*paramtable.ParamItem).GetAsBool).IncludeCurrentGoRoutine().Origin(&getBool).To(enableAfterRead).Build()
+	defer hook.UnPatch()
+
+	m.GetAllCollectionNumRows()
+	require.NotNil(t, delayedSnapshot)
+	m.recordQuotaChanges(delayedSnapshot)
+	require.EqualValues(t, 200, storedBytes())
 }
 
 func TestQuotaInfoAggregatePreservesControlData(t *testing.T) {
