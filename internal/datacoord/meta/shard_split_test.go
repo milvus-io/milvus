@@ -30,7 +30,9 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -84,6 +86,12 @@ func TestShardSplitAdoptionReloadCleanupAndGC(t *testing.T) {
 	require.NoError(t, m.SaveShardSplitTask(ctx, task, fence))
 	require.Error(t, m.AdoptShardSplit(ctx, fence))
 	require.NoError(t, m.UpdateChannelCheckpoint(ctx, "s", &msgpb.MsgPosition{ChannelName: "s", MsgID: []byte{1}, Timestamp: 60}))
+	wal := mock_metastore.NewMockStreamingNodeCataLog(t)
+	m.StreamingNodeCatalog = wal
+	local := &streamingpb.VChannelMeta{Split: &streamingpb.VChannelSplitState{SplitTaskId: fence.TaskId, FenceTimeTick: 60}}
+	wal.EXPECT().GetVChannelBase(ctx, "s", "s").Return(local, nil)
+	require.Error(t, m.AdoptShardSplit(ctx, fence))
+	local.TransformMaterializedTimeTick = 60
 	l0 := &datapb.SegmentInfo{ID: 33, CollectionID: 19, PartitionID: 7, InsertChannel: "s", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0}
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(l0)))
 	require.Error(t, m.AdoptShardSplit(ctx, fence))

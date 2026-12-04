@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -133,14 +132,11 @@ func (s *Server) rewriteSplitSource(ctx context.Context, t *datapb.ShardSplitTas
 func (s *Server) bakeSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
 	tick := t.GetFenceTimeTick()
 	src := t.GetSourceVchannel()
-	if tick == 0 || s.meta.GetChannelCheckpoint(src).GetTimestamp() < tick {
-		return false, nil
-	}
-	base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(src), src)
-	if err != nil {
+	ready, err := s.meta.ShardSplitFenceReady(ctx, t)
+	if err != nil || !ready {
 		return false, err
 	}
-	if base.GetTransformMaterializedTimeTick() < tick || s.hasSplitImports(ctx, t) || s.hasSplitCompactions(t) {
+	if s.hasSplitImports(ctx, t) || s.hasSplitCompactions(t) {
 		return false, nil
 	}
 	excluded := s.meta.SegmentChangeCompactionExclusions(t.GetCollectionId())

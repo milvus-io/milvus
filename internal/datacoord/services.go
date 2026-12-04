@@ -1659,6 +1659,9 @@ func (s *Server) UpdateChannelCheckpoint(ctx context.Context, req *datapb.Update
 		return merr.Status(err), nil
 	}
 
+	if req.GetSplitTaskId() != 0 && (req.GetVChannel() == "" || req.GetPosition() == nil) {
+		return merr.Status(merr.WrapErrServiceInternalMsg("split fence checkpoint requires one source position")), nil
+	}
 	nodeID := req.GetBase().GetSourceID()
 	// For compatibility with old client
 	if req.GetVChannel() != "" && req.GetPosition() != nil {
@@ -1668,6 +1671,9 @@ func (s *Server) UpdateChannelCheckpoint(ctx context.Context, req *datapb.Update
 			err := merr.WrapErrChannelNotFound(channel, fmt.Sprintf("for node %d", nodeID))
 			mlog.Warn(context.TODO(), "failed to get latest wal allocated", mlog.Err(err))
 			return merr.Status(err), nil
+		}
+		if req.GetSplitTaskId() != 0 {
+			return merr.Status(s.meta.ConfirmShardSplitCheckpoint(ctx, req.GetSplitTaskId(), channel, req.GetPosition())), nil
 		}
 		if err := s.meta.UpdateChannelCheckpoint(ctx, req.GetVChannel(), req.GetPosition()); err != nil {
 			mlog.Warn(context.TODO(), "failed to UpdateChannelCheckpoint", mlog.String("vChannel", req.GetVChannel()), mlog.Err(err))

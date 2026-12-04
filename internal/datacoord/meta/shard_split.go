@@ -23,10 +23,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -206,10 +209,68 @@ func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSpli
 	return qviews.FromProtoDataVersion(version), commit()
 }
 
+// ConfirmShardSplitCheckpoint accepts the source WAL owner's completed Fence.
+// PrepareFlush also considers unpublished segments and pending imports, which
+// can still pin W even after WAL materialization finished on this cluster.
+func (m *Meta) ConfirmShardSplitCheckpoint(ctx context.Context, taskID int64, channel string, pos *msgpb.MsgPosition) error {
+	collection := funcutil.GetCollectionIDFromVChannel(channel)
+	defer m.LockShardSplit(collection)()
+	t, err := m.ActiveShardSplit(ctx, collection)
+	if err != nil || t.GetTaskId() != taskID || t.GetCollectionDropping() || t.GetState() > datapb.ShardSplitTaskState_ShardSplitFencing {
+		return err
+	}
+	if t.GetSourceVchannel() != channel || pos.GetChannelName() != channel {
+		return merr.WrapErrChannelMisrouted(channel)
+	}
+	if t.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || t.GetFenceTimeTick() == 0 || t.GetFenceTimeTick() != pos.GetTimestamp() {
+		return merr.WrapErrServiceNotReadyMsg("split %d has not observed local fence %d", taskID, pos.GetTimestamp())
+	}
+	if err := m.UpdateChannelCheckpoint(ctx, channel, pos); err != nil {
+		return err
+	}
+	view, commit, abort, err := m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID: collection, GrowingTransformStarts: map[string]uint64{channel: pos.GetTimestamp()},
+	})
+	if err != nil {
+		return err
+	}
+	defer abort()
+	for _, shard := range view.GetShards() {
+		if shard.GetVchannel() == channel && shard.GetGrowingTransformStartAfterTimetick() >= pos.GetTimestamp() {
+			if err := m.Catalog.Update(ctx, metastore.SaveDataView(view)); err != nil {
+				return err
+			}
+			commit()
+			return nil
+		}
+	}
+	return merr.WrapErrServiceNotReadyMsg("source publication still pins split %d below its fence", taskID)
+}
+
+// ShardSplitFenceReady checks independent persisted proofs on this cluster.
+// The source reporter writes an actual seek position after all L1 commits,
+// while the Transform materializer owns the L0 watermark.
+func (m *Meta) ShardSplitFenceReady(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+	tick, channel := t.GetFenceTimeTick(), t.GetSourceVchannel()
+	cp := m.GetChannelCheckpoint(channel)
+	if tick == 0 || cp.GetTimestamp() < tick || funcutil.IsDroppedChannelCheckpoint(cp) {
+		return false, nil
+	}
+	base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
+	if err != nil {
+		return false, err
+	}
+	fence := base.GetSplit()
+	return fence.GetSplitTaskId() == t.GetTaskId() && fence.GetFenceTimeTick() == tick && base.GetTransformMaterializedTimeTick() >= tick, nil
+}
+
 func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
 	defer m.LockShardSplit(t.GetCollectionId())()
-	if t.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || t.GetFenceTimeTick() == 0 ||
-		m.GetChannelCheckpoint(t.GetSourceVchannel()).GetTimestamp() < t.GetFenceTimeTick() {
+	ready, err := m.ShardSplitFenceReady(ctx, t)
+	if err != nil {
+		return err
+	}
+	if t.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || !ready {
 		return merr.WrapErrServiceNotReadyMsg("source checkpoint has not covered split %d", t.GetTaskId())
 	}
 	base, next, commit, abort, err := m.DataViewManager.PrepareShardSplit(t.GetCollectionId())

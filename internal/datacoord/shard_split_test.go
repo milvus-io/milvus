@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	cp "github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
@@ -50,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -255,7 +257,9 @@ func TestShardSplitPlannerAndFencedDeleteCertificate(t *testing.T) {
 	done, err = s.bakeSplitDeletes(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done) // W still 12
-	s.meta.StreamingNodeCatalog.(*splitTestWAL).base.TransformMaterializedTimeTick = 20
+	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, FenceTimeTick: 20}
+	wal.TransformMaterializedTimeTick = 20
 	require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 42, CollectionID: 31, Vchannels: []string{src}, State: internalpb.ImportJobState_Uncommitted}, Tr: timerecord.NewTimeRecorder("split")}))
 	done, err = s.bakeSplitDeletes(ctx, task)
 	require.NoError(t, err)
@@ -458,4 +462,61 @@ func TestShardSplitAbortPrepareRegistration(t *testing.T) {
 			require.Nil(t, current)
 		}
 	}
+}
+
+func TestShardSplitCertifiedCheckpointOnIdleSource(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+	s.ctx = ctx
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	localNode := mockey.Mock((*snmanager.StreamingNodeManager).GetLatestWALLocated).Return(int64(7), nil).Build()
+	defer localNode.UnPatch()
+	src := task.SourceVchannel
+	manager := dataview.NewManager(s.meta.Catalog.(*dckv.Catalog), nil, dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+		return pendingTransformBounds(ctx, s.meta, s.importMeta, view)
+	}))
+	s.meta.DataViewManager = manager
+	s.dataViewManager = manager
+	_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: task.CollectionId, VChannels: []string{src}, TransformStarts: map[string]uint64{src: 10}})
+	require.NoError(t, err)
+	readSource := func() *viewpb.DataViewOfShard {
+		ref, err := manager.Latest(ctx, task.CollectionId)
+		require.NoError(t, err)
+		defer ref.Deref()
+		return proto.CloneOf(ref.DataView().GetShards()[0])
+	}
+	task.State = datapb.ShardSplitTaskState_ShardSplitFencing
+	task.FenceTimeTick = 20
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, FenceTimeTick: 20}
+	wal.TransformMaterializedTimeTick = 20
+	req := &datapb.UpdateChannelCheckpointRequest{Base: &commonpb.MsgBase{SourceID: 7}, VChannel: src, Position: &msgpb.MsgPosition{ChannelName: src, Timestamp: 20, MsgID: []byte{8}}}
+	report := func() error {
+		status, err := s.UpdateChannelCheckpoint(ctx, req)
+		return merr.CheckRPCCall(status, err)
+	}
+	require.NoError(t, report()) // An ordinary checkpoint has no growing publication proof.
+	require.EqualValues(t, 10, readSource().GetGrowingTransformStartAfterTimetick())
+	require.Error(t, s.meta.AdoptShardSplit(ctx, task))
+	req.SplitTaskId = task.TaskId
+	req.VChannel = ""
+	require.Error(t, report())
+	req.VChannel = src
+	req.Base.SourceID = 8
+	require.Error(t, report())
+	req.Base.SourceID = 7
+	req.Position.Timestamp = 21
+	require.Error(t, report())
+	req.Position.Timestamp = 20
+	require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 42, CollectionID: task.CollectionId, Vchannels: []string{src}, State: internalpb.ImportJobState_Uncommitted}, Tr: timerecord.NewTimeRecorder("split")}))
+	require.Error(t, report())
+	require.EqualValues(t, 10, readSource().GetGrowingTransformStartAfterTimetick())
+	require.NoError(t, s.importMeta.UpdateJob(ctx, 42, bulkimport.UpdateJobState(internalpb.ImportJobState_Completed)))
+	require.NoError(t, report())
+	require.EqualValues(t, 20, readSource().GetGrowingTransformStartAfterTimetick())
+	require.EqualValues(t, 20, readSource().GetCompactedTransformStartAfterTimetick())
+	require.NoError(t, report())
+	require.NoError(t, s.meta.AdoptShardSplit(ctx, task))
+	require.NoError(t, report()) // A replay after adoption never recreates the source.
 }
