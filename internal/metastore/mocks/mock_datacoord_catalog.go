@@ -1387,6 +1387,53 @@ func (_c *DataCoordCatalog_DropStatsTask_Call) RunAndReturn(run func(context.Con
 	return _c
 }
 
+// FinishShardSplitSeedGC provides a mock function with given fields: _a0, _a1
+func (_m *DataCoordCatalog) FinishShardSplitSeedGC(_a0 context.Context, _a1 *metastore.ShardSplitSeedGC) error {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FinishShardSplitSeedGC")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ShardSplitSeedGC) error); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_FinishShardSplitSeedGC_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FinishShardSplitSeedGC'
+type DataCoordCatalog_FinishShardSplitSeedGC_Call struct {
+	*mock.Call
+}
+
+// FinishShardSplitSeedGC is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *metastore.ShardSplitSeedGC
+func (_e *DataCoordCatalog_Expecter) FinishShardSplitSeedGC(_a0 interface{}, _a1 interface{}) *DataCoordCatalog_FinishShardSplitSeedGC_Call {
+	return &DataCoordCatalog_FinishShardSplitSeedGC_Call{Call: _e.mock.On("FinishShardSplitSeedGC", _a0, _a1)}
+}
+
+func (_c *DataCoordCatalog_FinishShardSplitSeedGC_Call) Run(run func(_a0 context.Context, _a1 *metastore.ShardSplitSeedGC)) *DataCoordCatalog_FinishShardSplitSeedGC_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*metastore.ShardSplitSeedGC))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_FinishShardSplitSeedGC_Call) Return(_a0 error) *DataCoordCatalog_FinishShardSplitSeedGC_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_FinishShardSplitSeedGC_Call) RunAndReturn(run func(context.Context, *metastore.ShardSplitSeedGC) error) *DataCoordCatalog_FinishShardSplitSeedGC_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GcConfirm provides a mock function with given fields: ctx, collectionID, partitionID
 func (_m *DataCoordCatalog) GcConfirm(ctx context.Context, collectionID int64, partitionID int64) bool {
 	ret := _m.Called(ctx, collectionID, partitionID)
@@ -2666,6 +2713,65 @@ func (_c *DataCoordCatalog_ListSegments_Call) RunAndReturn(run func(context.Cont
 	return _c
 }
 
+// ListShardSplitSeedGC provides a mock function with given fields: _a0, _a1
+func (_m *DataCoordCatalog) ListShardSplitSeedGC(_a0 context.Context, _a1 int64) ([]*metastore.ShardSplitSeedGC, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListShardSplitSeedGC")
+	}
+
+	var r0 []*metastore.ShardSplitSeedGC
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) ([]*metastore.ShardSplitSeedGC, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64) []*metastore.ShardSplitSeedGC); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*metastore.ShardSplitSeedGC)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// DataCoordCatalog_ListShardSplitSeedGC_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListShardSplitSeedGC'
+type DataCoordCatalog_ListShardSplitSeedGC_Call struct {
+	*mock.Call
+}
+
+// ListShardSplitSeedGC is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 int64
+func (_e *DataCoordCatalog_Expecter) ListShardSplitSeedGC(_a0 interface{}, _a1 interface{}) *DataCoordCatalog_ListShardSplitSeedGC_Call {
+	return &DataCoordCatalog_ListShardSplitSeedGC_Call{Call: _e.mock.On("ListShardSplitSeedGC", _a0, _a1)}
+}
+
+func (_c *DataCoordCatalog_ListShardSplitSeedGC_Call) Run(run func(_a0 context.Context, _a1 int64)) *DataCoordCatalog_ListShardSplitSeedGC_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListShardSplitSeedGC_Call) Return(_a0 []*metastore.ShardSplitSeedGC, _a1 error) *DataCoordCatalog_ListShardSplitSeedGC_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListShardSplitSeedGC_Call) RunAndReturn(run func(context.Context, int64) ([]*metastore.ShardSplitSeedGC, error)) *DataCoordCatalog_ListShardSplitSeedGC_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListShardSplitTasks provides a mock function with given fields: _a0
 func (_m *DataCoordCatalog) ListShardSplitTasks(_a0 context.Context) ([]*datapb.ShardSplitTaskInfo, error) {
 	ret := _m.Called(_a0)
@@ -2993,6 +3099,55 @@ func (_c *DataCoordCatalog_ReadAdoption_Call) Return(_a0 []*datapb.ShardSplitAdo
 }
 
 func (_c *DataCoordCatalog_ReadAdoption_Call) RunAndReturn(run func(context.Context, *datapb.ShardSplitTaskInfo) ([]*datapb.ShardSplitAdoptChunk, error)) *DataCoordCatalog_ReadAdoption_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RecordDroppedShardSplitSeeds provides a mock function with given fields: _a0, _a1, _a2, _a3
+func (_m *DataCoordCatalog) RecordDroppedShardSplitSeeds(_a0 context.Context, _a1 int64, _a2 *datapb.ShardSplitTaskInfo, _a3 map[string]uint64) error {
+	ret := _m.Called(_a0, _a1, _a2, _a3)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RecordDroppedShardSplitSeeds")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64, *datapb.ShardSplitTaskInfo, map[string]uint64) error); ok {
+		r0 = rf(_a0, _a1, _a2, _a3)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_RecordDroppedShardSplitSeeds_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RecordDroppedShardSplitSeeds'
+type DataCoordCatalog_RecordDroppedShardSplitSeeds_Call struct {
+	*mock.Call
+}
+
+// RecordDroppedShardSplitSeeds is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 int64
+//   - _a2 *datapb.ShardSplitTaskInfo
+//   - _a3 map[string]uint64
+func (_e *DataCoordCatalog_Expecter) RecordDroppedShardSplitSeeds(_a0 interface{}, _a1 interface{}, _a2 interface{}, _a3 interface{}) *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call {
+	return &DataCoordCatalog_RecordDroppedShardSplitSeeds_Call{Call: _e.mock.On("RecordDroppedShardSplitSeeds", _a0, _a1, _a2, _a3)}
+}
+
+func (_c *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call) Run(run func(_a0 context.Context, _a1 int64, _a2 *datapb.ShardSplitTaskInfo, _a3 map[string]uint64)) *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64), args[2].(*datapb.ShardSplitTaskInfo), args[3].(map[string]uint64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call) Return(_a0 error) *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call) RunAndReturn(run func(context.Context, int64, *datapb.ShardSplitTaskInfo, map[string]uint64) error) *DataCoordCatalog_RecordDroppedShardSplitSeeds_Call {
 	_c.Call.Return(run)
 	return _c
 }

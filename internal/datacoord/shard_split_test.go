@@ -311,7 +311,7 @@ func TestShardSplitPlannerAndFencedDeleteCertificate(t *testing.T) {
 	active, err := s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.True(t, active.CollectionDropping)
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, 31))
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, 31, nil))
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.Nil(t, active)
