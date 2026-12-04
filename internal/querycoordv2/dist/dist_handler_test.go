@@ -68,6 +68,7 @@ func (suite *DistHandlerSuite) SetupSuite() {
 	suite.dist = meta.NewDistributionManager(suite.nodeManager)
 
 	suite.target = meta.NewMockTargetManager(suite.T())
+	suite.broker = meta.NewMockBroker(suite.T())
 	suite.ctx = context.Background()
 
 	suite.target.EXPECT().GetSealedSegment(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -105,6 +106,7 @@ func (suite *DistHandlerSuite) TestBasic() {
 				Partition:  1,
 				Channel:    "test-channel-1",
 				Version:    1,
+				NumRows:    proto.Int64(10),
 			},
 		},
 
@@ -118,7 +120,7 @@ func (suite *DistHandlerSuite) TestBasic() {
 		LastModifyTs: 1,
 	}, nil)
 
-	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, func(collectionID ...int64) {}, nil)
+	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, suite.broker, func(collectionID ...int64) {}, nil)
 	defer suite.handler.stop()
 
 	time.Sleep(3 * time.Second)
@@ -138,7 +140,7 @@ func (suite *DistHandlerSuite) TestGetDistributionFailed() {
 	}))
 	suite.client.EXPECT().GetDataDistribution(mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("fake error"))
 
-	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, func(collectionID ...int64) {}, nil)
+	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, suite.broker, func(collectionID ...int64) {}, nil)
 	defer suite.handler.stop()
 
 	time.Sleep(3 * time.Second)
@@ -265,6 +267,7 @@ func (suite *DistHandlerSuite) TestHandlerWithSyncDelegatorChanges() {
 				Partition:  1,
 				Channel:    "test-channel-1",
 				Version:    1,
+				NumRows:    proto.Int64(10),
 			},
 		},
 		LeaderViews: []*querypb.LeaderView{
@@ -287,7 +290,7 @@ func (suite *DistHandlerSuite) TestHandlerWithSyncDelegatorChanges() {
 		notifyCounter.Inc()
 	}
 
-	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, notifyFunc, nil)
+	suite.handler = newDistHandler(suite.ctx, suite.nodeID, suite.client, suite.nodeManager, suite.scheduler, suite.dist, suite.target, suite.broker, notifyFunc, nil)
 	defer suite.handler.stop()
 
 	// Wait for distribution to be processed
@@ -369,29 +372,48 @@ func TestReportedSegmentRowCounts(t *testing.T) {
 	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(101), meta.CurrentTargetFirst).Return(targetInfo)
 	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(102), meta.CurrentTargetFirst).
 		Return(&datapb.SegmentInfo{ID: 102, NumOfRows: 20000})
-	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(103), meta.CurrentTargetFirst).Return(nil)
+	for _, id := range []int64{103, 104, 105, 106, 107} {
+		target.EXPECT().GetSealedSegment(ctx, int64(10), id, meta.CurrentTargetFirst).Return(nil).Once()
+	}
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetSegmentInfo(mock.Anything, int64(103)).Return([]*datapb.SegmentInfo{{ID: 103, NumOfRows: 1234}}, nil).Once()
+	broker.EXPECT().GetSegmentInfo(mock.Anything, int64(104), int64(106)).
+		Return(nil, merr.WrapErrSegmentNotFound(104)).Once()
 	distribution := meta.NewDistributionManager(nodes)
-	handler := &distHandler{nodeID: 1, nodeManager: nodes, dist: distribution, target: target}
+	handler := &distHandler{nodeID: 1, nodeManager: nodes, dist: distribution, target: target, broker: broker}
 	handler.handleDistResp(ctx, &querypb.GetDataDistributionResponse{
 		NodeID: 1, LastModifyTs: 1,
 		Segments: []*querypb.SegmentVersionInfo{
 			{ID: 100, Collection: 10, NumRows: proto.Int64(300000)},
 			{ID: 101, Collection: 10},
 			{ID: 102, Collection: 10},
+			{ID: 103, Collection: 10},
+			{ID: 105, Collection: 10, NumRows: proto.Int64(0)},
 		},
 	})
 	handler.handleDistResp(ctx, &querypb.GetDataDistributionResponse{
-		NodeID: 1, LastModifyTs: 2, IsDelta: true, TotalSegmentCount: 4,
+		NodeID: 1, LastModifyTs: 2, IsDelta: true, TotalSegmentCount: 8,
 		Segments: []*querypb.SegmentVersionInfo{
 			{ID: 101, Collection: 10, NumRows: proto.Int64(0)},
-			{ID: 103, Collection: 10, NumRows: proto.Int64(40000)},
+			{ID: 104, Collection: 10},
+			{ID: 106, Collection: 10},
+			{ID: 107, Collection: 10, NumRows: proto.Int64(40000)},
 		},
 	})
 	rows := make(map[int64]int64)
 	for _, segment := range distribution.SegmentDistManager.GetByFilter() {
 		rows[segment.GetID()] = segment.GetNumOfRows()
 	}
-	assert.Equal(t, map[int64]int64{100: 300000, 101: 500, 102: 20000, 103: 40000}, rows)
+	assert.Equal(t, map[int64]int64{
+		100: 300000,
+		101: 500,
+		102: 20000,
+		103: 1234,
+		104: 0,
+		105: 0,
+		106: 0,
+		107: 40000,
+	}, rows)
 	assert.Equal(t, int64(500), targetInfo.GetNumOfRows())
 }
 
@@ -424,7 +446,7 @@ func TestDeltaDistributionPatch(t *testing.T) {
 		NodeID:       nodeID,
 		LastModifyTs: 1,
 		Segments: []*querypb.SegmentVersionInfo{
-			{ID: 1, Collection: 10, Partition: 100, Channel: channel, Version: 1},
+			{ID: 1, Collection: 10, Partition: 100, Channel: channel, Version: 1, NumRows: proto.Int64(10)},
 		},
 		Channels: []*querypb.ChannelVersionInfo{
 			{Channel: channel, Collection: 10, Version: 1},
@@ -467,7 +489,7 @@ func TestDeltaDistributionPatch(t *testing.T) {
 		TotalSegmentCount: 2,
 		TotalChannelCount: 2,
 		Segments: []*querypb.SegmentVersionInfo{
-			{ID: 2, Collection: 10, Partition: 100, Channel: channel, Version: 2},
+			{ID: 2, Collection: 10, Partition: 100, Channel: channel, Version: 2, NumRows: proto.Int64(20)},
 		},
 		Channels: []*querypb.ChannelVersionInfo{
 			{Channel: channel, Collection: 10, Version: 1},
