@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -164,9 +165,13 @@ func (s *LoadConfigStore) normalize(ctx context.Context, cfg *LoadConfig) (*Load
 	}
 	if s.indexes != nil {
 		for _, index := range s.indexes(cfg.CollectionID) {
-			if _, required := fields[index.GetFieldID()]; required {
-				fields[index.GetFieldID()] = append(fields[index.GetFieldID()], index.GetIndexID())
+			if _, required := fields[index.GetFieldID()]; !required {
+				continue
 			}
+			if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+				continue
+			}
+			fields[index.GetFieldID()] = append(fields[index.GetFieldID()], index.GetIndexID())
 		}
 	}
 	for field, ids := range fields {

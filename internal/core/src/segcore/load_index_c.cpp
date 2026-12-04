@@ -144,16 +144,23 @@ EstimateLoadIndexResourceFromLoadInfo(
     // Keep admission estimation metadata-only: exact scalar V3 directory
     // inspection belongs to SealedIndexLoader, where the result is used
     // for the actual MCL loading reservation.
-    return milvus::index::IndexLoadResource(
-        field_type,
-        element_type,
-        load_index_info->index_engine_version,
-        load_index_info->index_size,
-        index_params,
-        load_index_info->enable_mmap,
-        load_index_info->num_rows,
-        load_index_info->dim,
-        load_index_info->encrypted);
+    auto request =
+        milvus::index::IndexLoadResource(field_type,
+                                         element_type,
+                                         load_index_info->index_engine_version,
+                                         load_index_info->index_size,
+                                         index_params,
+                                         load_index_info->enable_mmap,
+                                         load_index_info->num_rows,
+                                         load_index_info->dim,
+                                         load_index_info->encrypted);
+    // Cold lazy scalar slots do not serve raw data until pinned, so callers
+    // must keep raw field columns accounted for (matching BuildCache).
+    if (!milvus::IsVectorDataType(field_type) &&
+        milvus::segcore::CanLazyCreateSealedIndexSlot(*load_index_info)) {
+        request.has_raw_data = false;
+    }
+    return request;
 }
 
 }  // namespace

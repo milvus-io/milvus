@@ -26,6 +26,7 @@
 #include "pb/schema.pb.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
+#include "segcore/Utils.h"
 #include "segcore/default_fs.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -56,6 +57,74 @@ SegmentLoadInfo::PrepareForLoad(
     prepared.SetFieldSelection(*fields);
     prepared.BuildCache(fields);
     return {std::move(prepared), std::move(fields)};
+}
+
+void
+SegmentLoadInfo::BuildCache(const SealedFieldLayoutPtr& fields) {
+    BuildFieldBinlogCache();
+
+    // Single derivation point for index identity: field_index_id_cache_ (which
+    // indexes exist) and converted_field_index_cache_ (what they are, and where
+    // their files are). When the segment manifest carries the index files, this is
+    // the only place that has to learn to read them from there.
+
+    // Convert index infos to LoadIndexInfo and build per-field cache
+    converted_field_index_cache_.clear();
+    field_index_id_cache_.clear();
+    field_index_has_raw_data_.clear();
+    // per field: {number of indexes, number of them that can provide raw data}
+    std::unordered_map<FieldId, std::pair<size_t, size_t>> raw_data_counts;
+    const auto pk_fid = fields->get_primary_field_id().value_or(FieldId(-1));
+    for (int i = 0; i < info_.index_infos_size(); i++) {
+        const auto& index_info = info_.index_infos(i);
+        if (index_info.index_file_paths_size() == 0) {
+            continue;
+        }
+        auto field_id = FieldId(index_info.fieldid());
+        if (!HasFieldInSchema(field_id)) {
+            continue;
+        }
+        field_index_id_cache_[field_id].push_back(index_info.indexid());
+        auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
+            &index_info, info_.segmentid(), fields);
+        // Use metadata-only estimates for capabilities, not as an override
+        // of the translator's file-aware loading resource estimate.
+        auto request = milvus::index::IndexLoadResource(
+            load_index_info.field_type,
+            load_index_info.element_type,
+            load_index_info.index_engine_version,
+            load_index_info.index_size,
+            load_index_info.index_params,
+            load_index_info.enable_mmap,
+            load_index_info.num_rows,
+            load_index_info.dim);
+        // Count total indexes and indexes with raw data per non-primary
+        // field: primary key columns are always loaded for Delete and PK
+        // lookups, lazy scalar index slots register with has_raw_data=false
+        // until pinned, and only single-index fields skip raw columns below.
+        auto& counts = raw_data_counts[field_id];
+        ++counts.first;
+        const bool lazy_scalar_slot =
+            !IsVectorDataType(load_index_info.field_type) &&
+            CanLazyCreateSealedIndexSlot(load_index_info);
+        if (field_id != pk_fid && !lazy_scalar_slot &&
+            milvus::index::CanUseIndexRawDataForField(
+                load_index_info.field_type, request.has_raw_data)) {
+            ++counts.second;
+        }
+        converted_field_index_cache_[field_id].push_back(
+            std::move(load_index_info));
+    }
+
+    // Single-index rule: a field-level raw-data answer applies only when the
+    // field carries a single index that provides raw data. When a field has
+    // two or more indexes, keep it out of this set so the raw column stays
+    // loaded (matching NormalizePublishedState and StorageV3).
+    for (const auto& [field_id, counts] : raw_data_counts) {
+        if (counts.first == 1 && counts.second == 1) {
+            field_index_has_raw_data_.insert(field_id);
+        }
+    }
 }
 
 std::shared_ptr<milvus_storage::api::ColumnGroups>
@@ -321,33 +390,20 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
             new_index_ids.insert(index_id);
         }
     }
-    std::unordered_map<FieldId, std::unordered_set<std::string>>
-        new_json_index_paths;
-    for (const auto& [field_id, index_paths] :
-         new_info.json_index_path_cache_) {
-        if (!new_info.HasFieldInSchema(field_id)) {
-            continue;
-        }
-        for (const auto& index_path : index_paths) {
-            new_json_index_paths[field_id].insert(index_path.second);
-        }
-    }
-    // Find indexes to load/replace: indexes in new_info but not in current
-    // Only consider fields that exist in the current schema (skip dropped fields)
+    // Find indexes to load/replace: indexes in new_info but not in current.
+    // Scalar indexes always use indexes_to_load + indexes_to_drop by indexID;
+    // indexes_to_replace is reserved strictly for vector index replacement.
     for (const auto& [field_id, load_index_infos] :
          new_info.converted_field_index_cache_) {
-        // Schema-driven: skip indexes for fields not in current schema.
-        // Use the target field selection; the previous load may include
-        // fields dropped by this operation.
         if (!new_info.HasFieldInSchema(field_id)) {
             continue;
         }
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
                 current_index_ids.end()) {
-                // New index_id: check if field already has an index loaded
-                if (current_indexed_fields.find(field_id) !=
-                    current_indexed_fields.end()) {
+                if (IsVectorDataType(load_index_info.field_type) &&
+                    current_indexed_fields.find(field_id) !=
+                        current_indexed_fields.end()) {
                     diff.indexes_to_replace[field_id].push_back(
                         load_index_info);
                 } else {
@@ -357,25 +413,18 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         }
     }
 
-    // Find indexes to drop: fields that have indexes in current but not in new_info
+    // Find indexes to drop by indexID. Vector replacement retires the previous
+    // index inside LoadVecIndex rather than emitting a separate drop.
     for (const auto& [field_id, index_ids] : field_index_id_cache_) {
+        if (diff.indexes_to_replace.count(field_id) > 0) {
+            continue;
+        }
         for (auto index_id : index_ids) {
-            if (!new_info.HasFieldInSchema(field_id) ||
-                new_index_ids.find(index_id) == new_index_ids.end()) {
-                auto field_paths = json_index_path_cache_.find(field_id);
-                if (field_paths != json_index_path_cache_.end()) {
-                    auto path = field_paths->second.find(index_id);
-                    if (path != field_paths->second.end()) {
-                        if (new_json_index_paths[field_id].find(path->second) ==
-                            new_json_index_paths[field_id].end()) {
-                            diff.json_indexes_to_drop[field_id].insert(
-                                path->second);
-                        }
-                        continue;
-                    }
-                }
-                diff.indexes_to_drop.insert(field_id);
+            if (new_info.HasFieldInSchema(field_id) &&
+                new_index_ids.find(index_id) != new_index_ids.end()) {
+                continue;
             }
+            diff.indexes_to_drop[field_id].insert(index_id);
         }
     }
 }
@@ -451,15 +500,22 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             // field groups (whose group id is not itself a map key) and
             // spuriously classifies unchanged groups as moved.
             auto iter = current_fields.find(child_id);
-            // A binlog entry needs (re)loading when either
+            // A binlog entry needs (re)loading when
             //   (a) the group this child belongs to differs between
-            //       current and new, or
+            //       current and new,
             //   (b) the group maps the same way but the underlying log
-            //       files changed (e.g. compaction rewrote the segment).
+            //       files changed (e.g. compaction rewrote the segment), or
+            //   (c) the field previously relied on index raw data and no longer
+            //       does (index dropped, replaced by non-raw, or joined by a
+            //       second index).
             bool group_mapping_differs =
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
-            if (!group_mapping_differs && !group_files_changed) {
+            bool raw_data_lost =
+                field_index_has_raw_data_.count(child_field_id) > 0 &&
+                new_info.field_index_has_raw_data_.count(child_field_id) == 0;
+            if (!group_mapping_differs && !group_files_changed &&
+                !raw_data_lost) {
                 continue;
             }
             // Pre-existing children go to replace (to evict stale cached
@@ -480,7 +536,7 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
         }
     }
 
-    // Find field data to drop: fields in current but not in new_info
+    // Find field data to drop: fields in current but not in new_info.
     for (const auto& [field_id, group_id] : current_fields) {
         auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
@@ -580,11 +636,14 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             // cached chunks are stale.
             bool files_changed = cur_iter != cur_field_to_files.end() &&
                                  !same_files(*cur_iter->second, cg->files);
-            bool is_replace_field = was_default_filled || files_changed;
             bool index_has_raw_data =
                 new_info.field_index_has_raw_data_.count(fid) > 0;
             bool is_vector_field =
                 IsVectorDataType(fields->operator[](fid).get_data_type());
+            bool raw_data_lost =
+                field_index_has_raw_data_.count(fid) > 0 && !index_has_raw_data;
+            bool is_replace_field =
+                was_default_filled || files_changed || raw_data_lost;
             // When a VECTOR field's index already carries the raw data
             // (IVF_FLAT / DiskANN / HNSW-with-raw), the separate raw vector
             // column is redundant and must NOT be made resident — neither eager
@@ -671,83 +730,6 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
-        }
-    }
-}
-
-void
-SegmentLoadInfo::ComputeDiffReloadFields(LoadDiff& diff,
-                                         SegmentLoadInfo& new_info) {
-    // Find fields that were previously skipped (index had raw data)
-    // but now need loading (index no longer has raw data or was dropped).
-    // These fields need their raw data restored since the index no longer
-    // provides it. We put them into load paths (binlogs/column_groups) so
-    // that ApplyLoadDiff can rebuild the data from storage.
-    // Collect fields that need reload (index no longer has raw data)
-    std::set<FieldId> fields_to_reload;
-    for (const auto& field_id : field_index_has_raw_data_) {
-        if (!new_info.HasFieldInSchema(field_id)) {
-            continue;
-        }
-        if (new_info.field_index_has_raw_data_.find(field_id) ==
-            new_info.field_index_has_raw_data_.end()) {
-            fields_to_reload.emplace(field_id);
-        }
-    }
-
-    if (fields_to_reload.empty()) {
-        return;
-    }
-
-    if (!new_info.HasManifestPath()) {
-        // Binlog mode: find each field's binlog and add to binlogs_to_replace
-        for (const auto& field_id : fields_to_reload) {
-            for (int i = 0; i < new_info.GetBinlogPathCount(); i++) {
-                auto& binlog = new_info.GetBinlogPath(i);
-                std::vector<int64_t> child_fields(binlog.child_fields().begin(),
-                                                  binlog.child_fields().end());
-                if (child_fields.empty()) {
-                    child_fields.emplace_back(binlog.fieldid());
-                }
-                bool found = false;
-                for (auto child_id : child_fields) {
-                    if (FieldId(child_id) == field_id) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) {
-                    // Use replace since the field may still exist
-                    // (e.g. multi-field group where drop was skipped)
-                    diff.binlogs_to_replace.emplace_back(
-                        std::vector<FieldId>{field_id}, binlog);
-                    break;
-                }
-            }
-        }
-    } else {
-        if (external_) {
-            diff.load_external_manifest = true;
-        } else {
-            // Manifest mode: collect fields per column group, emplace each
-            // group index only once
-            auto column_groups = new_info.GetColumnGroups();
-            if (column_groups) {
-                std::map<int, std::vector<FieldId>> cg_fields;
-                for (size_t i = 0; i < column_groups->size(); i++) {
-                    auto cg = column_groups->at(i);
-                    for (const auto& column : cg->columns) {
-                        FieldId fid(std::stoll(column));
-                        if (fields_to_reload.count(fid) > 0) {
-                            cg_fields[static_cast<int>(i)].emplace_back(fid);
-                        }
-                    }
-                }
-                for (auto& [cg_idx, fids] : cg_fields) {
-                    diff.column_groups_to_replace.emplace_back(cg_idx,
-                                                               std::move(fids));
-                }
-            }
         }
     }
 }
@@ -878,7 +860,11 @@ SegmentLoadInfo::ComputeDiffDefaultFields(LoadDiff& diff,
                                           SegmentLoadInfo& new_info,
                                           const SealedFieldLayoutPtr& fields) {
     std::set<FieldId> new_info_fields = new_info.CollectDataFields();
-    std::set<FieldId> current_fields = CollectDataFields();
+    // Only fields with materialized row/column storage (or previously default-filled)
+    // already own a column in runtime->fields. Fields that previously relied solely on
+    // a raw-data-carrying index (e.g. STL_SORT) have no column in runtime->fields and
+    // must be default-filled if that index coverage disappears on reopen.
+    std::set<FieldId> current_fields = CollectRowColumnFields();
 
     // Build "current handled" set:
     // - Fields with data source in current
@@ -1112,9 +1098,6 @@ SegmentLoadInfo::ComputeDiff(SegmentLoadInfo& new_info,
     // Handle index changes
     ComputeDiffIndexes(diff, new_info);
 
-    // Compute fields that need to be reloaded due to index raw data changes
-    ComputeDiffReloadFields(diff, new_info);
-
     // Compute text index changes
     ComputeDiffTextIndexes(diff, new_info, fields);
 
@@ -1143,6 +1126,13 @@ SegmentLoadInfo::ComputeDiff(SegmentLoadInfo& new_info,
             for (const auto field_id : fields->get_field_ids()) {
                 if (new_info.HasFieldInSchema(field_id) &&
                     !HasFieldInSchema(field_id)) {
+                    diff.load_external_manifest = true;
+                    break;
+                }
+            }
+            for (const auto& field_id : field_index_has_raw_data_) {
+                if (new_info.HasFieldInSchema(field_id) &&
+                    new_info.field_index_has_raw_data_.count(field_id) == 0) {
                     diff.load_external_manifest = true;
                     break;
                 }

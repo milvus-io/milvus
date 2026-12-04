@@ -233,7 +233,7 @@ class TestIndexOperation(TestcaseBase):
         c_name = cf.gen_unique_str(prefix)
         collection_w = self.init_collection_wrap(name=c_name)
         self.index_wrap.init_index(collection_w.collection, default_field_name, default_index_params)
-        error = {ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 1100, ct.err_msg: "creating multiple indexes on a vector field is not supported"}
         self.index_wrap.init_index(
             collection_w.collection,
             default_field_name,
@@ -355,7 +355,7 @@ class TestIndexOperation(TestcaseBase):
         collection_w.collection.create_index(default_field_name, index_params, index_name=index_name)
 
         # create index with the same index name and different index params
-        error = {ct.err_code: 999, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 999, ct.err_msg: "creating multiple indexes on a vector field is not supported"}
         self.index_wrap.init_index(
             collection_w.collection,
             default_field_name,
@@ -389,7 +389,7 @@ class TestIndexOperation(TestcaseBase):
         vec_index_name = "my_index"
 
         # create same index name on different vector fields
-        error = {ct.err_code: 999, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 999, ct.err_msg: "index name is already used by another index in this collection"}
         collection_w.create_index(vec_field.name, vec_index, index_name=vec_index_name)
         collection_w.create_index(
             vec_field2.name, vec_index, index_name=vec_index_name, check_task=CheckTasks.err_res, check_items=error
@@ -643,7 +643,7 @@ class TestNewIndexBase(TestcaseBase):
             check_task=CheckTasks.err_res,
             check_items={
                 ct.err_code: 999,
-                ct.err_msg: "CreateIndex failed: creating multiple indexes on same field is not supported",
+                ct.err_msg: "creating multiple indexes on a vector field is not supported",
             },
         )
 
@@ -1790,7 +1790,10 @@ class TestIndexString(TestcaseBase):
             default_index_params,
             index_name=index_name2,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"},
+            check_items={
+                ct.err_code: 1100,
+                ct.err_msg: "index name is already used by another index in this collection",
+            },
         )
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -3198,6 +3201,7 @@ class TestBitmapIndex(TestcaseBase):
             ),
         )
 
+        bool_fields = {DataType.BOOL.name, f"{DataType.ARRAY.name}_{DataType.BOOL.name}"}
         for scalar_field in self.bitmap_support_dtype_names:
             # build scalar index
             self.collection_wrap.create_index(
@@ -3207,13 +3211,22 @@ class TestBitmapIndex(TestcaseBase):
             )
 
             # build scalar index with different `bitmap_cardinality_limit`
-            self.collection_wrap.create_index(
-                field_name=scalar_field,
-                index_name=scalar_field,
-                index_params={**index_params, "bitmap_cardinality_limit": 300},
-                check_task=CheckTasks.err_res,
-                check_items={ct.err_code: 65535, ct.err_msg: iem.OneIndexPerField},
-            )
+            if scalar_field in bool_fields:
+                # BOOL / ARRAY_BOOL AUTOINDEX resolves to BITMAP (not HYBRID),
+                # so bitmap_cardinality_limit does not change the build definition.
+                self.collection_wrap.create_index(
+                    field_name=scalar_field,
+                    index_name=scalar_field,
+                    index_params={**index_params, "bitmap_cardinality_limit": 300},
+                )
+            else:
+                self.collection_wrap.create_index(
+                    field_name=scalar_field,
+                    index_name=scalar_field,
+                    index_params={**index_params, "bitmap_cardinality_limit": 300},
+                    check_task=CheckTasks.err_res,
+                    check_items={ct.err_code: 1100, ct.err_msg: iem.DuplicateIndexName},
+                )
 
         self.drop_multi_index(self.bitmap_support_dtype_names)
 
