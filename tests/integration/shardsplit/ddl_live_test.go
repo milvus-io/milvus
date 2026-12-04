@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"path"
 	"strconv"
 	"testing"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -37,18 +39,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestLiveSplitDDLImportAndDrop(t *testing.T) {
-	c := connect(t, false, false)
+func splitImportRow(id, version int) object {
+	r := row(id, version, false)
+	delete(r, "document")
+	return r
+}
+
+func uploadSplitImport(t *testing.T, c *cluster, rows []object) string {
+	t.Helper()
 	ctx := t.Context()
-	_, err := c.do(ctx, "partitions/create", object{"partitionName": "before_split"}, "")
-	require.NoError(t, err)
-	dataRow := func(id int) object {
-		r := row(id, 1, false)
-		delete(r, "document")
-		return r
-	}
 	// Use the same object store settings as the test server (MILVUSCONF).
 	// The object belongs only to this newly-created collection.
 	paramtable.Init()
@@ -56,7 +58,7 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 	store, err := minio.New(cfg.Address.GetValue(), &minio.Options{Creds: credentials.NewStaticV4(cfg.AccessKeyID.GetValue(), cfg.SecretAccessKey.GetValue(), ""), Secure: cfg.UseSSL.GetAsBool()})
 	require.NoError(t, err)
 	key := path.Join("shardsplit-live-import", c.collection, "rows.json")
-	payload, err := json.Marshal(object{"rows": []object{dataRow(c.threshold*8 + 1), dataRow(c.threshold*8 + 2)}})
+	payload, err := json.Marshal(object{"rows": rows})
 	require.NoError(t, err)
 	_, err = store.PutObject(ctx, cfg.BucketName.GetValue(), key, bytes.NewReader(payload), int64(len(payload)), minio.PutObjectOptions{})
 	require.NoError(t, err)
@@ -65,14 +67,12 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 		defer cancel()
 		require.NoError(t, store.RemoveObject(clean, cfg.BucketName.GetValue(), key, minio.RemoveObjectOptions{}))
 	})
-	var rows []object
-	for id := 0; id < c.threshold+c.threshold/2; id++ {
-		rows = append(rows, dataRow(id))
-	}
-	_, err = c.do(ctx, "entities/insert", object{"data": rows}, "")
-	require.NoError(t, err)
-	c.flush(t)
+	return key
+}
 
+func waitForPreparedSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
+	t.Helper()
+	ctx := t.Context()
 	var prepared *datapb.ShardSplitTaskInfo
 	require.Eventually(t, func() bool {
 		tasks, err := c.tasks(ctx)
@@ -87,6 +87,24 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 		}
 		return false
 	}, 2*time.Minute, 25*time.Millisecond)
+	return prepared
+}
+
+func TestLiveSplitDDLImportAndDrop(t *testing.T) {
+	c := connect(t, false, false)
+	ctx := t.Context()
+	_, err := c.do(ctx, "partitions/create", object{"partitionName": "before_split"}, "")
+	require.NoError(t, err)
+	key := uploadSplitImport(t, c, []object{splitImportRow(c.threshold*8+1, 1), splitImportRow(c.threshold*8+2, 1)})
+	var rows []object
+	for id := 0; id < c.threshold+c.threshold/2; id++ {
+		rows = append(rows, splitImportRow(id, 1))
+	}
+	_, err = c.do(ctx, "entities/insert", object{"data": rows}, "")
+	require.NoError(t, err)
+	c.flush(t)
+
+	prepared := waitForPreparedSplit(t, c)
 	state := func(label string) *datapb.ShardSplitTaskInfo {
 		t.Helper()
 		tasks, err := c.tasks(ctx)
@@ -196,4 +214,98 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 		t.Logf("drop retired source and both targets; remaining segment rows marked Dropped: %d", len(rows.Kvs))
 		return true
 	}, 45*time.Second, 100*time.Millisecond)
+}
+
+func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
+	c := connect(t, false, false)
+	ctx := t.Context()
+	// A one-shard collection's first split owns residues 0 and 1.
+	keys := make(map[uint32]int, 2)
+	for pk := c.threshold * 8; len(keys) < 2; pk++ {
+		hash, err := typeutil.Hash32Int64(int64(pk))
+		require.NoError(t, err)
+		keys[hash%2] = pk
+	}
+	key := uploadSplitImport(t, c, []object{splitImportRow(keys[0], 81), splitImportRow(keys[1], 82)})
+	n := c.threshold + c.threshold/2
+	preexisting := make([]object, 0, n)
+	for pk := 0; pk < n; pk++ {
+		preexisting = append(preexisting, splitImportRow(pk, 0))
+	}
+	_, err := c.do(ctx, "entities/insert", object{"data": preexisting}, "")
+	require.NoError(t, err)
+	c.flush(t)
+	split := waitForPreparedSplit(t, c)
+	require.EqualValues(t, 2, split.GetNewShardModulus())
+	response, err := c.do(ctx, "jobs/import/create", object{"files": [][]string{{key}}, "options": object{"auto_commit": "false"}}, "")
+	require.NoError(t, err)
+	var job struct {
+		ID string `json:"jobId"`
+	}
+	require.NoError(t, json.Unmarshal(response, &job))
+	require.NotEmpty(t, job.ID)
+	awaitState := func(want string) {
+		t.Helper()
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			response, err := c.do(ctx, "jobs/import/describe", object{"jobId": job.ID}, "")
+			require.NoError(check, err)
+			var progress struct {
+				State  string      `json:"state"`
+				Rows   json.Number `json:"totalRows"`
+				Reason string      `json:"reason"`
+			}
+			require.NoError(check, json.Unmarshal(response, &progress))
+			require.Equal(check, want, progress.State, progress.Reason)
+			require.Equal(check, "2", progress.Rows.String())
+		}, 2*time.Minute, 150*time.Millisecond)
+	}
+	awaitState("Uncommitted")
+	record, err := c.etcd.Get(ctx, path.Join(c.root, "datacoord-meta/import-job", job.ID))
+	require.NoError(t, err)
+	require.Len(t, record.Kvs, 1)
+	var pinned datapb.ImportJob
+	require.NoError(t, proto.Unmarshal(record.Kvs[0].Value, &pinned))
+	require.ElementsMatch(t, split.TargetVchannels, pinned.GetShardRouting().GetLogicalVchannels())
+	require.Equal(t, []string{split.SourceVchannel, split.SourceVchannel}, pinned.GetShardRouting().GetPhysicalVchannels())
+	// The test's only import writes one row per target. Before commit its
+	// sorted segments must still belong to S, and each must identify a child.
+	segments, err := c.etcd.Get(ctx, path.Join(c.root, "datacoord-meta/s", strconv.FormatInt(c.id, 10))+"/", clientv3.WithPrefix())
+	require.NoError(t, err)
+	var tagged []string
+	for _, value := range segments.Kvs {
+		var seg datapb.SegmentInfo
+		require.NoError(t, proto.Unmarshal(value.Value, &seg))
+		if seg.GetNumOfRows() == 1 && seg.GetIsImporting() && seg.GetState() != commonpb.SegmentState_Dropped {
+			require.Equal(t, split.SourceVchannel, seg.GetInsertChannel())
+			tagged = append(tagged, seg.GetSplitTargetVchannel())
+		}
+	}
+	require.ElementsMatch(t, split.TargetVchannels, tagged)
+	t.Logf("uncommitted job %s produced one row for each target %v on source %s, task %d", job.ID, tagged, split.SourceVchannel, split.TaskId)
+	_, err = c.do(ctx, "jobs/import/commit", object{"jobId": job.ID}, "")
+	require.NoError(t, err)
+	awaitState("Completed")
+	done := c.await(t, 1, nil)[0]
+	require.Equal(t, split.TaskId, done.TaskId)
+	_, err = c.do(ctx, "indexes/create", object{"indexParams": []object{indexParams()}}, "")
+	require.NoError(t, err)
+	_, err = c.do(ctx, "collections/load", object{}, "")
+	require.NoError(t, err)
+	for _, target := range done.TargetVchannels {
+		residues := done.TargetResidues[target].GetValues()
+		require.Len(t, residues, 1)
+		residue := residues[0]
+		pk, ok := keys[residue]
+		require.True(t, ok)
+		result, err := c.query(ctx, fmt.Sprintf("id == %d", pk), "id", "version")
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, strconv.Itoa(pk), fmt.Sprint(result[0]["id"]))
+		require.Equal(t, strconv.Itoa(81+int(residue)), fmt.Sprint(result[0]["version"]))
+		t.Logf("completed job %s Strong query read PK %d on published target %s after Done", job.ID, pk, target)
+	}
+	count, err := c.query(ctx, "id >= 0", "count(*)")
+	require.NoError(t, err)
+	require.Len(t, count, 1)
+	require.Equal(t, strconv.Itoa(n+2), fmt.Sprint(count[0]["count(*)"]))
 }
