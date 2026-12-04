@@ -88,6 +88,7 @@ message DataViewOfShard {
     // A: minimum cursor of the exact Segment bases selected by this view.
     // Recomputed for every membership/base change, including Flush. Empty shards use W.
     uint64 compacted_transform_start_after_timetick = 4;
+    bool split_prewarm = 5; // Load target placements before routing any reads here.
 }
 
 message DataViewOfPartition {
@@ -138,6 +139,7 @@ message QueryViewMeta {
     uint64 transform_start_after_timetick = 7;
     int32 schema_version = 8; // Required logical collection schema revision.
     QueryViewControl control = 9;
+    bool split_prewarm = 10; // Prepared placement excluded from serving until activation.
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
