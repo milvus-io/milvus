@@ -61,6 +61,12 @@ func TestProxy_IsDQLQueueFull(t *testing.T) {
 	node.sched = sched
 	sched.dqQueue.setMaxTaskNum(1)
 	assert.False(t, node.IsDQLQueueFull())
+	assert.NoError(t, sched.dqQueue.Enqueue(&queryLoopTestTask{
+		mockDqlTask: newDefaultMockDqlTask(),
+		subTask:     true,
+		notified:    make(chan error, 1),
+	}))
+	assert.False(t, node.IsDQLQueueFull(), "REST admission checks only the ordinary DQL queue")
 	assert.NoError(t, sched.dqQueue.Enqueue(newDefaultMockDqlTask()))
 	assert.True(t, node.IsDQLQueueFull())
 }

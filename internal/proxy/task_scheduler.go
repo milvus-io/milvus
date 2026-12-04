@@ -425,31 +425,53 @@ func (queue *dmTaskQueue) getPChanStatsInfo() (map[pChan]*pChanStatistics, error
 
 // dqTaskQueue represents queue for DQL task such as search/query
 type dqTaskQueue struct {
+	// The main queue is also the admission check for external Search and Query.
 	*baseTaskQueue
+	subTasks  *baseTaskQueue
+	metricsMu sync.Mutex
 }
 
+// Enqueue routes tasks to independently bounded main and subtask queues.
+// Admitting a parent Search does not reserve subtask capacity; its
+// Requery or Highlight may still be rejected if the subtask queue is full.
 func (queue *dqTaskQueue) Enqueue(t task) error {
-	element, err := queue.enqueue(t)
+	lane := queue.baseTaskQueue
+	if t.IsSubTask() {
+		lane = queue.subTasks
+	}
+	element, err := lane.enqueue(t)
 	if err != nil {
 		return err
 	}
 
 	t.SetOnContextDone(func() {
-		queue.removeUnissuedTask(element)
+		lane.removeUnissuedTask(element)
 	})
 	return nil
 }
 
+func (queue *dqTaskQueue) getTaskByReqID(reqID UniqueID) task {
+	if task := queue.baseTaskQueue.getTaskByReqID(reqID); task != nil {
+		return task
+	}
+	return queue.subTasks.getTaskByReqID(reqID)
+}
+
 func (queue *dqTaskQueue) updateMetrics() {
-	queue.utLock.RLock()
-	unissuedTasksNum := queue.unissuedTasks.Len()
-	queue.utLock.RUnlock()
-	queue.atLock.RLock()
-	activateTaskNum := len(queue.activeTasks)
-	queue.atLock.RUnlock()
+	queue.metricsMu.Lock()
+	defer queue.metricsMu.Unlock()
+	var unissuedTasksNum, activeTaskNum int
+	for _, lane := range []*baseTaskQueue{queue.baseTaskQueue, queue.subTasks} {
+		lane.utLock.RLock()
+		unissuedTasksNum += lane.unissuedTasks.Len()
+		lane.utLock.RUnlock()
+		lane.atLock.RLock()
+		activeTaskNum += len(lane.activeTasks)
+		lane.atLock.RUnlock()
+	}
 
 	metrics.ProxyQueueTaskNum.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "dql", metrics.UnissuedIndexTaskLabel).Set(float64(unissuedTasksNum))
-	metrics.ProxyQueueTaskNum.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "dql", metrics.InProgressIndexTaskLabel).Set(float64(activateTaskNum))
+	metrics.ProxyQueueTaskNum.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "dql", metrics.InProgressIndexTaskLabel).Set(float64(activeTaskNum))
 }
 
 func (queue *ddTaskQueue) Enqueue(t task) error {
@@ -474,6 +496,7 @@ func newDmTaskQueue(tsoAllocatorIns tsoAllocator) *dmTaskQueue {
 func newDqTaskQueue(tsoAllocatorIns tsoAllocator) *dqTaskQueue {
 	return &dqTaskQueue{
 		baseTaskQueue: newBaseTaskQueue(tsoAllocatorIns),
+		subTasks:      newBaseTaskQueue(tsoAllocatorIns),
 	}
 }
 
@@ -525,10 +548,6 @@ func (sched *taskScheduler) scheduleDcTask() task {
 
 func (sched *taskScheduler) scheduleDmTask() task {
 	return sched.dmQueue.PopUnissuedTask()
-}
-
-func (sched *taskScheduler) scheduleDqTask() task {
-	return sched.dqQueue.PopUnissuedTask()
 }
 
 func (sched *taskScheduler) processTask(t task, q taskQueue) {
@@ -644,34 +663,27 @@ func (sched *taskScheduler) manipulationLoop() {
 	}
 }
 
-func (sched *taskScheduler) queryLoop() {
+func (sched *taskScheduler) queryLoop(queue *baseTaskQueue) {
 	defer sched.wg.Done()
 
 	poolSize := paramtable.Get().ProxyCfg.MaxTaskNum.GetAsInt()
 	pool := conc.NewPool[struct{}](poolSize, conc.WithExpiryDuration(time.Minute))
-	subTaskPool := conc.NewPool[struct{}](poolSize, conc.WithExpiryDuration(time.Minute))
 	defer pool.Release()
-	defer subTaskPool.Release()
 
 	for {
 		select {
 		case <-sched.ctx.Done():
 			return
-		case <-sched.dqQueue.utChan():
-			for t := sched.scheduleDqTask(); t != nil; t = sched.scheduleDqTask() {
+		case <-queue.utChan():
+			for t := queue.PopUnissuedTask(); t != nil; t = queue.PopUnissuedTask() {
 				task := t
-				p := pool
-				// if task is sub task spawned by another, use sub task pool in case of deadlock
-				if task.IsSubTask() {
-					p = subTaskPool
-				}
-				p.Submit(func() (struct{}, error) {
+				pool.Submit(func() (struct{}, error) {
 					// Submit may wait for a worker after the task has left the queue.
 					if err := task.TraceCtx().Err(); err != nil {
 						task.Notify(err)
 						return struct{}{}, nil
 					}
-					sched.processTask(task, sched.dqQueue)
+					sched.processTask(task, queue)
 					return struct{}{}, nil
 				})
 			}
@@ -690,8 +702,11 @@ func (sched *taskScheduler) Start() error {
 	sched.wg.Add(1)
 	go sched.manipulationLoop()
 
-	sched.wg.Add(1)
-	go sched.queryLoop()
+	// Search can wait for a nested DQL task while holding a worker. Each
+	// dispatcher waits only on its own pool so nested work can still run.
+	sched.wg.Add(2)
+	go sched.queryLoop(sched.dqQueue.baseTaskQueue)
+	go sched.queryLoop(sched.dqQueue.subTasks)
 
 	return nil
 }
@@ -705,21 +720,41 @@ func (sched *taskScheduler) getPChanStatistics() (map[pChan]*pChanStatistics, er
 	return sched.dmQueue.getPChanStatsInfo()
 }
 
-func (sched *taskScheduler) getTaskQueueMetrics(queue *baseTaskQueue, queueType string) metricsinfo.TaskQueueMetrics {
+func (sched *taskScheduler) getTaskQueueMetrics(queueType string, queues ...*baseTaskQueue) metricsinfo.TaskQueueMetrics {
 	pendingTaskStats := make(map[string]*TaskStatsTracker, 0)
 	executingTaskStats := make(map[string]*TaskStatsTracker, 0)
-	queue.atLock.RLock()
-	atNum := len(queue.activeTasks)
-	for _, task := range queue.activeTasks {
-		taskType := task.Name()
-		executingTime := task.GetDurationInExecuting().Milliseconds()
+	var atNum, utNum int64
+	for _, queue := range queues {
+		queue.atLock.RLock()
+		atNum += int64(len(queue.activeTasks))
+		for _, task := range queue.activeTasks {
+			taskType := task.Name()
+			executingTime := task.GetDurationInExecuting().Milliseconds()
 
-		tracker, ok := executingTaskStats[taskType]
-		if !ok {
-			tracker = NewTaskStatsTracker(taskType)
-			executingTaskStats[taskType] = tracker
+			tracker, ok := executingTaskStats[taskType]
+			if !ok {
+				tracker = NewTaskStatsTracker(taskType)
+				executingTaskStats[taskType] = tracker
+			}
+			tracker.AddSample(executingTime)
 		}
-		tracker.AddSample(executingTime)
+		queue.atLock.RUnlock()
+
+		queue.utLock.RLock()
+		utNum += int64(queue.unissuedTasks.Len())
+		for e := queue.unissuedTasks.Front(); e != nil; e = e.Next() {
+			task := e.Value.(task)
+			taskType := task.Name()
+			queueTimeMs := task.GetDurationInQueue().Milliseconds()
+
+			tracker, ok := pendingTaskStats[taskType]
+			if !ok {
+				tracker = NewTaskStatsTracker(taskType)
+				pendingTaskStats[taskType] = tracker
+			}
+			tracker.AddSample(queueTimeMs)
+		}
+		queue.utLock.RUnlock()
 	}
 	executingTaskMetrics := make([]metricsinfo.TaskMetrics, 0, len(executingTaskStats))
 	for _, tracker := range executingTaskStats {
@@ -731,26 +766,6 @@ func (sched *taskScheduler) getTaskQueueMetrics(queue *baseTaskQueue, queueType 
 			Count:        tracker.Count,
 		})
 	}
-	queue.atLock.RUnlock()
-
-	queue.utLock.RLock()
-	defer queue.utLock.RUnlock()
-	utNum := queue.unissuedTasks.Len()
-
-	for e := queue.unissuedTasks.Front(); e != nil; e = e.Next() {
-		task := e.Value.(task)
-		taskType := task.Name()
-		queueTimeMs := task.GetDurationInQueue().Milliseconds()
-
-		tracker, ok := pendingTaskStats[taskType]
-		if !ok {
-			tracker = NewTaskStatsTracker(taskType)
-			pendingTaskStats[taskType] = tracker
-		}
-
-		tracker.AddSample(queueTimeMs)
-	}
-
 	pendingTaskMetrics := make([]metricsinfo.TaskMetrics, 0, len(pendingTaskStats))
 	for _, tracker := range pendingTaskStats {
 		pendingTaskMetrics = append(pendingTaskMetrics, metricsinfo.TaskMetrics{
@@ -764,8 +779,8 @@ func (sched *taskScheduler) getTaskQueueMetrics(queue *baseTaskQueue, queueType 
 
 	return metricsinfo.TaskQueueMetrics{
 		Type:           queueType,
-		PendingCount:   int64(utNum),
-		ExecutingCount: int64(atNum),
+		PendingCount:   utNum,
+		ExecutingCount: atNum,
 		PendingTasks:   pendingTaskMetrics,
 		ExecutingTasks: executingTaskMetrics,
 	}
@@ -804,10 +819,10 @@ func (t *TaskStatsTracker) AvgQueueTime() int64 {
 }
 
 func (sched *taskScheduler) getMetrics() []metricsinfo.TaskQueueMetrics {
-	dmlQueueMetrics := sched.getTaskQueueMetrics(sched.dmQueue.baseTaskQueue, "dml")
-	ddlQueueMetrics := sched.getTaskQueueMetrics(sched.ddQueue.baseTaskQueue, "ddl")
-	dqlQueueMetrics := sched.getTaskQueueMetrics(sched.dqQueue.baseTaskQueue, "dql")
-	dcQueueMetrics := sched.getTaskQueueMetrics(sched.dcQueue.baseTaskQueue, "dc")
+	dmlQueueMetrics := sched.getTaskQueueMetrics("dml", sched.dmQueue.baseTaskQueue)
+	ddlQueueMetrics := sched.getTaskQueueMetrics("ddl", sched.ddQueue.baseTaskQueue)
+	dqlQueueMetrics := sched.getTaskQueueMetrics("dql", sched.dqQueue.baseTaskQueue, sched.dqQueue.subTasks)
+	dcQueueMetrics := sched.getTaskQueueMetrics("dc", sched.dcQueue.baseTaskQueue)
 	return []metricsinfo.TaskQueueMetrics{
 		dmlQueueMetrics,
 		ddlQueueMetrics,

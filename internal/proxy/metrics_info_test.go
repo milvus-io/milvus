@@ -87,9 +87,7 @@ func createMockDMQueue() *dmTaskQueue {
 }
 
 func createMockDQQueue() *dqTaskQueue {
-	q := &dqTaskQueue{
-		baseTaskQueue: newBaseTaskQueue(nil),
-	}
+	q := newDqTaskQueue(nil)
 	q.unissuedTasks.PushBack(&queryTask{
 		baseTask: baseTask{
 			onEnqueueTime: time.Now(),
