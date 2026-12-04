@@ -560,6 +560,51 @@ SortedStorageView<T>::ClearEqual(TargetBitmap& result, const T& value) const {
 }
 
 template <typename T>
+bool
+SortedStorageView<T>::Contain(const T& value) const {
+    if (data_.size == 0) {
+        return false;
+    }
+    const auto* begin = data_.data;
+    const auto* end = begin + data_.size;
+    const auto range = std::equal_range(begin, end, IndexStructure<T>(value));
+    return range.first != range.second;
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    // data_ is sorted by value; idx_ is the row offset, so a value-ordered
+    // scan IS a PK-ordered row scan (SORTED-segment find_first_n contract,
+    // design 20261119).
+    auto size = bitset.size();
+    int64_t cnt = static_cast<int64_t>(size) -
+                  static_cast<int64_t>(bitset.count());
+    if (limit <= 0) {
+        limit = cnt;
+    }
+    auto more_hit_than_limit = cnt > limit;
+    limit = std::min(limit, cnt);
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit);
+    int64_t hit_num = 0;
+    const auto* it = data_.data;
+    const auto* end = it + data_.size;
+    for (; hit_num < limit && it != end; ++it) {
+        auto seg_offset = static_cast<int64_t>(it->idx_);
+        if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+            continue;
+        }
+        if (!bitset[seg_offset]) {
+            seg_offsets.push_back(seg_offset);
+            hit_num++;
+        }
+    }
+    return {seg_offsets, more_hit_than_limit && it != end};
+}
+
+template <typename T>
 TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
@@ -946,6 +991,21 @@ SortedIndexReader<T>::Range(const T& lo,
 }
 
 template <typename T>
+bool
+SortedIndexReader<T>::Contain(const T& value) const {
+    const auto& storage = GetStorage();
+    return storage->values.Contain(value);
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedIndexReader<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    const auto& storage = GetStorage();
+    return storage->values.FindFirstN(limit, bitset);
+}
+
+template <typename T>
 std::optional<owned_t<T>>
 SortedIndexReader<T>::Lookup(int64_t offset) const {
     const auto& storage = GetStorage();
@@ -1076,6 +1136,53 @@ SortedStorageView<std::string_view>::ClearEqual(
     if (index < layout_->UniqueCount() && layout_->Value(index) == value) {
         ClearPosting(result, layout_->Posting(index));
     }
+}
+
+bool
+SortedStorageView<std::string_view>::Contain(
+    const std::string_view& value) const {
+    const auto index = LowerBound(*layout_, value);
+    return index < layout_->UniqueCount() &&
+           layout_->Value(index) == value && layout_->Posting(index).size > 0;
+}
+
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<std::string_view>::FindFirstN(
+    int64_t limit, const BitsetTypeView& bitset) const {
+    // layout_ stores unique values in PK order; each posting holds the row
+    // offsets of that value, so a value-ordered scan IS a PK-ordered row scan
+    // (SORTED-segment find_first_n contract, design 20261119).
+    auto size = bitset.size();
+    int64_t cnt = static_cast<int64_t>(size) -
+                  static_cast<int64_t>(bitset.count());
+    if (limit <= 0) {
+        limit = cnt;
+    }
+    auto more_hit_than_limit = cnt > limit;
+    limit = std::min(limit, cnt);
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit);
+    int64_t hit_num = 0;
+    bool stopped_early = false;
+    for (size_t i = 0; i < layout_->UniqueCount() && !stopped_early; ++i) {
+        const auto posting = layout_->Posting(i);
+        for (size_t k = 0; k < posting.size && !stopped_early; ++k) {
+            auto seg_offset = static_cast<int64_t>(posting.At(k));
+            if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+                continue;
+            }
+            if (!bitset[seg_offset]) {
+                if (hit_num < limit) {
+                    seg_offsets.push_back(seg_offset);
+                    hit_num++;
+                } else {
+                    // A passing row sits beyond the limit: stop and report.
+                    stopped_early = true;
+                }
+            }
+        }
+    }
+    return {seg_offsets, more_hit_than_limit && stopped_early};
 }
 
 TargetBitmap

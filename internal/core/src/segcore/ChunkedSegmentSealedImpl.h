@@ -60,6 +60,8 @@
 #include "folly/FBVector.h"
 #include "google/protobuf/message.h"
 #include "index/Families.h"
+#include "index/contracts/query/IPkLookupReader.h"
+#include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/indexing/IndexInventory.h"
@@ -2335,6 +2337,70 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      DataType data_type,
                      bool eager,
                      milvus::OpContext* op_ctx) const;
+
+    // PK lookup index (design 20261119): a scalar index registered on the PK
+    // field serves point/range lookups for physically-unsorted segments.
+    // DataSorted segments never register one (LoadScalarIndex skips the PK
+    // field), so the two access paths are exclusive at query time.
+    bool
+    HasPkIndex(
+        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+
+    // Opens a request reader for the PK lookup index; the caller must keep it
+    // alive while borrowing interfaces from it. Returns null when no scalar
+    // PK index is registered.
+    index::IIndexReaderBasePtr
+    CreatePkIndexReader(
+        milvus::OpContext* op_ctx,
+        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+
+    // STL_SORT scalar-index operators for PK lookups (design 20261119).
+    // Reader bitmaps live in the segment's row domain; OR only after a size
+    // match, otherwise the caller falls back to the lazy pk2offset path.
+    // The IPkLookupReader parameter enforces at compile time that only the
+    // DataCoord-declared PK lookup index reaches these paths.
+    template <typename PK>
+    bool
+    SearchPksViaIndex(const index::IPkLookupReader<PK>* reader,
+                      const std::vector<PK>& values,
+                      BitsetTypeView& bitset) const {
+        auto bitmap = reader->In(values.size(), values.data());
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
+
+    template <typename PK>
+    bool
+    SearchPkRangeViaIndex(const index::IPkLookupReader<PK>* reader,
+                          const PK& value,
+                          index::CompareOp op,
+                          BitsetTypeView& bitset) const {
+        auto bitmap = reader->Range(value, op);
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
+
+    template <typename PK>
+    bool
+    SearchPkBinaryRangeViaIndex(const index::IPkLookupReader<PK>* reader,
+                                const PK& lo,
+                                bool lo_inc,
+                                const PK& hi,
+                                bool hi_inc,
+                                BitsetTypeView& bitset) const {
+        auto bitmap = reader->Range(lo, lo_inc, hi, hi_inc);
+        if (bitmap.size() != bitset.size()) {
+            return false;
+        }
+        bitset |= bitmap;
+        return true;
+    }
 
  private:
     ChunkedSegmentSealedImpl(
