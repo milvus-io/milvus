@@ -364,6 +364,7 @@ func (s *Server) initQueryCoord() error {
 		s.nodeMgr,
 		s.dist,
 		s.targetMgr,
+		s.broker,
 		s.taskScheduler,
 		s.leaderCacheObserver.RegisterEvent,
 		func(collectionID int64) { s.targetObserver.TriggerUpdateCurrentTarget(collectionID) },

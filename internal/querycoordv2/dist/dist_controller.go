@@ -40,6 +40,7 @@ type ControllerImpl struct {
 	nodeManager *session.NodeManager
 	dist        *meta.DistributionManager
 	targetMgr   meta.TargetManagerInterface
+	broker      meta.Broker
 	scheduler   task.Scheduler
 
 	notifyFunc NotifyDelegatorChanges
@@ -54,7 +55,7 @@ func (dc *ControllerImpl) StartDistInstance(ctx context.Context, nodeID int64) {
 		mlog.Info(ctx, "node has started", mlog.FieldNodeID(nodeID))
 		return
 	}
-	h := newDistHandler(ctx, nodeID, dc.client, dc.nodeManager, dc.scheduler, dc.dist, dc.targetMgr, dc.notifyFunc, dc.triggerTargetCheck)
+	h := newDistHandler(ctx, nodeID, dc.client, dc.nodeManager, dc.scheduler, dc.dist, dc.targetMgr, dc.broker, dc.notifyFunc, dc.triggerTargetCheck)
 	dc.handlers[nodeID] = h
 }
 
@@ -104,6 +105,7 @@ func NewDistController(
 	nodeManager *session.NodeManager,
 	dist *meta.DistributionManager,
 	targetMgr meta.TargetManagerInterface,
+	broker meta.Broker,
 	scheduler task.Scheduler,
 	notifyFunc NotifyDelegatorChanges,
 	triggerTargetCheck TriggerUpdateTargetVersion,
@@ -114,6 +116,7 @@ func NewDistController(
 		nodeManager: nodeManager,
 		dist:        dist,
 		targetMgr:   targetMgr,
+		broker:      broker,
 		scheduler:   scheduler,
 		notifyFunc:  notifyFunc,
 
