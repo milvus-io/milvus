@@ -482,6 +482,9 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
         auto scalar_info = CopyScalarInfo(input);
         auto dataset = knowhere::GenDataSet(
             input.physical_rows, engine.Dim(), input.physical_values.data());
+        if (input.owned_tensor) {
+            dataset->SetTensor(std::move(input.owned_tensor));
+        }
         if constexpr (std::is_same_v<T, sparse_u32_f32>) {
             dataset->SetIsSparse(true);
         }

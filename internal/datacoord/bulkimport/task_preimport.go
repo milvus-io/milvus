@@ -101,7 +101,8 @@ func (p *PreImportTask) GetTaskResource() taskcommon.Resource {
 			return taskresource.PreImport(rowBytes + deleteBytes)
 		}
 	}
-	return taskresource.PreImport(taskresource.ImportBufferedBytes(p.GetFileStats(), base))
+	inputBytes := taskresource.ImportFileStatsBytes(p.GetFileStats())
+	return taskresource.PreImport(taskresource.BoundedSegmentMemory(inputBytes, 0))
 }
 
 // NodeMemoryShare implements task.NodeMemoryBounded. Only a snapshot-source

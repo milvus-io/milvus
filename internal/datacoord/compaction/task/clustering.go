@@ -90,16 +90,15 @@ func (t *ClusteringCompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource: a clustering compaction buckets its input in memory up to
-// a share of the worker, so it is priced by its input with that share as the
-// cap (see taskresource.ClusteringCompaction).
+// GetTaskResource budgets clustering compaction at 2 * outputSegmentSize
+// (from the task's MaxSize, falling back to SegmentMaxSizeBytes).
 func (t *ClusteringCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		inputSize, ok := compactionInputSize(t.meta, t.GetTaskProto())
 		if !ok {
 			return taskresource.Default(), false
 		}
-		return taskresource.ClusteringCompaction(inputSize), true
+		return taskresource.ClusteringCompaction(inputSize, t.GetTaskProto().GetMaxSize()), true
 	})
 }
 

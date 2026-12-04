@@ -12,6 +12,7 @@ package importv3
 // lists the old split had to re-merge are gone.
 
 import (
+	"github.com/apache/arrow/go/v17/arrow"
 	"sort"
 
 	"github.com/milvus-io/milvus/internal/storage"
@@ -22,8 +23,9 @@ import (
 // in-memory ones are always its tail: a spill moves the tail to disk as one
 // unsplittable piece, a cut drains them all.
 type piece struct {
-	mem  *storage.InsertData // set for an in-memory piece, nil when spilled
-	disk *SpillRange         // set for a spilled piece, nil when in memory
+	record arrow.Record        // compact, sorted Arrow rows; owned until cut or spill
+	mem    *storage.InsertData // set for an in-memory piece, nil when spilled
+	disk   *SpillRange         // set for a spilled piece, nil when in memory
 	// accounted is the memory-accounted size of an in-memory piece (decoded
 	// bytes plus the per-fragment structural overhead); zero for a spilled piece.
 	accounted int64
@@ -53,22 +55,6 @@ type bucket struct {
 	rows         int64
 }
 
-// append joins one non-empty routed chunk to the bucket's in-memory tail. Its
-// two sizes are measured once at routing time: mem drives resident accounting,
-// logical drives the flush trigger, the sort-group packing and the descriptor.
-func (b *bucket) append(data *storage.InsertData, mem, logical int64) {
-	rows := int64(data.GetRowNum())
-	b.pieces = append(b.pieces, piece{
-		mem:       data,
-		accounted: mem,
-		logical:   logical,
-		rows:      rows,
-	})
-	b.bytes += mem
-	b.logicalBytes += logical
-	b.rows += rows
-}
-
 // spill moves the bucket's in-memory tail to local disk as one unsplittable
 // piece and returns the accounted bytes freed. The bucket keeps its logicalBytes
 // and rows: the fragment it eventually flushes covers everything it ever
@@ -81,7 +67,7 @@ func (b *bucket) spill(spill *SpillManager, bucketOrdinal int64) (int64, error) 
 	}
 	items := make([]SpillBatch, 0, len(b.pieces)-head)
 	for i := head; i < len(b.pieces); i++ {
-		items = append(items, SpillBatch{Data: b.pieces[i].mem, Bytes: b.pieces[i].logical})
+		items = append(items, SpillBatch{Data: b.pieces[i].mem, Record: b.pieces[i].record, Bytes: b.pieces[i].logical})
 	}
 	spillRange, err := spill.Append(bucketOrdinal, items)
 	if err != nil {
@@ -93,6 +79,7 @@ func (b *bucket) spill(spill *SpillManager, bucketOrdinal int64) (int64, error) 
 	// InsertData reachable -- the GC scans the whole allocation, not the slice
 	// length. Clearing first keeps every slot in [len, cap) at its zero value,
 	// so the accounted bytes this spill reports as freed really leave the heap.
+	releasePieceRecords(b.pieces[head:])
 	clear(b.pieces[head:])
 	b.pieces = append(b.pieces[:head], piece{disk: &spillRange, logical: spillRange.Logical, rows: spillRange.Rows})
 	b.bytes = 0
@@ -196,14 +183,38 @@ func (t *bucketTable) memBytes() int64 { return t.bytes }
 // returns the fragments (in arrival order); the chunk then starts the next
 // segment.
 func (t *bucketTable) add(key bucketKey, data *storage.InsertData, mem, logical int64) []fragmentInput {
+	return t.addPiece(key, piece{mem: data, logical: logical, accounted: mem, rows: int64(data.GetRowNum())})
+}
+
+func releasePieceRecords(pieces []piece) {
+	for i := range pieces {
+		if pieces[i].record != nil {
+			pieces[i].record.Release()
+			pieces[i].record = nil
+		}
+	}
+}
+
+func (in fragmentInput) releaseRecords() { releasePieceRecords(in.pieces) }
+
+func (t *bucketTable) releaseRecords() {
+	for _, b := range t.buckets {
+		releasePieceRecords(b.pieces)
+	}
+}
+
+func (t *bucketTable) addPiece(key bucketKey, p piece) []fragmentInput {
 	b := t.buckets[key]
 	if b == nil {
 		b = &bucket{key: key}
 		t.buckets[key] = b
 	}
-	cut := t.cutIfCrossing(b, logical)
-	b.append(data, mem, logical)
-	t.bytes += mem
+	cut := t.cutIfCrossing(b, p.logical)
+	b.pieces = append(b.pieces, p)
+	b.logicalBytes += p.logical
+	b.bytes += p.accounted
+	b.rows += p.rows
+	t.bytes += p.accounted
 	return cut
 }
 

@@ -508,8 +508,8 @@ VectorDiskBuildMaterializer::AllocateInput() {
                              std::numeric_limits<size_t>::max() / row_bytes,
         "vector tensor size overflows size_t");
     if (!input_) {
-        input_ = std::make_unique_for_overwrite<uint8_t[]>(
-            size_t(expected_rows_) * row_bytes);
+        input_ = knowhere::DataSet::AllocateTensor(size_t(expected_rows_) *
+                                                   row_bytes);
     }
     return input_.get();
 }
@@ -1007,14 +1007,18 @@ VectorDiskBuildMaterializer::Build() && {
                           "disk vector builder variant is empty");
             } else {
                 using T = typename DiskBuilderValueType<BuilderType>::type;
+                const bool raw_file_complete = !input_;
                 index::PreparedVectorBuildFiles<T> input{
                     .raw_path = inputs.raw_path,
                     .validity_path = inputs.valid_path,
                     .embedding_offsets_path = inputs.offsets_path,
                     .scalar_info_path = inputs.scalar_info_path,
                     .op_context = op_context_,
-                    .tensor = input_.get(),
-                    .raw_file_complete = !input_,
+                    .dataset =
+                        input_ ? knowhere::GenDataSet(
+                                     physical_rows_, dim_, std::move(input_))
+                               : nullptr,
+                    .raw_file_complete = raw_file_complete,
                 };
                 auto builder = std::move(typed_builder);
                 AssertInfo(builder != nullptr,

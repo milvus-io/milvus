@@ -43,40 +43,58 @@ type SortTimings struct {
 	// predicate over every row. Splitting the two tells a read that is slow
 	// because of object storage from one that is slow because of the
 	// per-row work, which no amount of read concurrency changes.
-	FetchCost  time.Duration
-	SortCost   time.Duration
-	WriteCost  time.Duration
-	NumBatches int
-	NumRows    int
+	FetchCost   time.Duration
+	SortCost    time.Duration
+	ReorderCost time.Duration
+	WriteCost   time.Duration
+	NumBatches  int
+	NumRows     int
 }
 
 // Sort materializes the records from rr, stable-selects the rows for which
-// predicate returns true, sorts them by sortByFieldIDs, and writes them out
-// through rw in batches of roughly batchSize bytes.
-//
-// Performance notes (vs. the naive row-at-a-time approach):
-//   - The row selection is kept in a value slice ([]rowIndex) instead of a
-//     []*rowIndex, avoiding one heap allocation per row.
-//   - Sort keys are extracted into flat per-record slices once. A single int64
-//     key (the common PK case) is then sorted with an O(N) stable LSD radix
-//     sort; other keys use slices.SortFunc over the flat keys (plain slice
-//     indexing, no Column() map lookup per comparison).
-//   - When writing the output, each source column's array is resolved once per
-//     input record rather than once per row (RecordBuilder.Append would do the
-//     latter); rows are then emitted in order and flushed once the accumulated
-//     batch reaches batchSize bytes.
+// predicate returns true (or all rows when nil), sorts them by sortByFieldIDs,
+// and writes them out through rw in batches of roughly batchSize bytes.
+// Optional observers receive the reordered Arrow table before batches are emitted.
 func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader,
 	rw RecordWriter, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
+	onReady ...func(arrow.Table, map[FieldID]int),
 ) (int, *SortTimings, error) {
+	var observer func(arrow.Table, map[FieldID]int)
+	if len(onReady) > 0 {
+		observer = onReady[0]
+	}
+	return sortRecords(rr, predicate, sortByFieldIDs, func(records []Record, indices []rowIndex, releaseInput func()) (time.Duration, error) {
+		if len(indices) == 0 {
+			return 0, nil
+		}
+		return writeSortedColumns(schema, records, indices, batchSize, rw, func(table arrow.Table, fields map[FieldID]int) {
+			releaseInput()
+			if observer != nil {
+				observer(table, fields)
+			}
+		})
+	})
+}
+
+
+func sortRecords(rr []RecordReader, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
+	write func([]Record, []rowIndex, func()) (time.Duration, error),
+) (int, *SortTimings, error) {
+	if predicate == nil {
+		predicate = func(Record, int, int) bool { return true }
+	}
 	records := make([]Record, 0)
 	indices := make([]rowIndex, 0)
 
-	// release cgo records
-	defer func() {
+	// The column gather can release its inputs as soon as its output is independent.
+	releaseInput := func() {
 		for _, rec := range records {
 			rec.Release()
 		}
-	}()
+		clear(records)
+		records = nil
+	}
+	defer releaseInput()
 
 	phaseStart := time.Now()
 	var fetchCost time.Duration
@@ -174,64 +192,21 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	sortCost := time.Since(phaseStart)
 
 	phaseStart = time.Now()
-	rb := NewRecordBuilder(schema)
-	if err := rb.prepareAppendDefaults(); err != nil {
-		return 0, nil, err
-	}
-
-	// Resolve each output column's source array once per input record (instead
-	// of once per row, as RecordBuilder.Append would).
-	srcByField := make([][]arrow.Array, len(rb.builders))
-	for fi := range rb.builders {
-		fid := rb.fields[fi].FieldID
-		cols := make([]arrow.Array, len(records))
-		for ri := range records {
-			cols[ri] = records[ri].Column(fid)
-		}
-		srcByField[fi] = cols
-	}
-
-	writeRecord := func() error {
-		rec := rb.Build()
-		defer rec.Release()
-		if rec.Len() > 0 {
-			return rw.Write(rec)
-		}
-		return nil
-	}
-
-	for _, idx := range indices {
-		for fi, builder := range rb.builders {
-			size, err := appendValueAt(builder, srcByField[fi][idx.ri], int(idx.i), rb.fields[fi], rb.defaults[fi])
-			if err != nil {
-				return 0, nil, merr.Wrapf(err, "failed to append value at row %d for field %s", idx.i, rb.fields[fi].GetName())
-			}
-			rb.size += size
-		}
-		rb.nRows++
-
-		// Flush once the accumulated batch reaches batchSize bytes (exact, like
-		// the original) so a single output record never exceeds the target.
-		if rb.GetSize() >= batchSize {
-			if err := writeRecord(); err != nil {
-				return 0, nil, err
-			}
-		}
-	}
-
-	// write the last partial batch
-	if err := writeRecord(); err != nil {
+	numBatches := len(records)
+	reorderCost, err := write(records, indices, releaseInput)
+	if err != nil {
 		return 0, nil, err
 	}
 	writeCost := time.Since(phaseStart)
 
 	timings := &SortTimings{
-		ReadCost:   readCost,
-		FetchCost:  fetchCost,
-		SortCost:   sortCost,
-		WriteCost:  writeCost,
-		NumBatches: len(records),
-		NumRows:    len(indices),
+		ReadCost:    readCost,
+		FetchCost:   fetchCost,
+		SortCost:    sortCost,
+		ReorderCost: reorderCost,
+		WriteCost:   writeCost,
+		NumBatches:  numBatches,
+		NumRows:     len(indices),
 	}
 	return len(indices), timings, nil
 }
@@ -345,6 +320,31 @@ func radixSortByInt64(indices []rowIndex, keys [][]int64) {
 	}
 }
 
+func compareMergeKeys(keys [][]sortKeyCol, x, y rowIndex) int {
+	for fp := 0; fp < len(keys[x.ri]); fp++ {
+		cx, cy := &keys[x.ri][fp], &keys[y.ri][fp]
+		switch cx.kind {
+		case keyInt64:
+			xv, yv := cx.i64[x.i], cy.i64[y.i]
+			if xv != yv {
+				if xv < yv {
+					return -1
+				}
+				return 1
+			}
+		case keyString:
+			xv, yv := cx.str.Value(int(x.i)), cy.str.Value(int(y.i))
+			if xv != yv {
+				if xv < yv {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	return 0
+}
+
 // MergeSort merges rows from rr, which each yield records already sorted by
 // sortedByFieldIDs, into a single sorted stream written through rw in batches
 // of roughly batchSize bytes. Rows for which predicate returns false are
@@ -368,8 +368,12 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 	if len(rr) == 0 {
 		return 0, nil
 	}
+	if predicate == nil {
+		predicate = func(Record, int, int) bool { return true }
+	}
 
 	rb := NewRecordBuilder(schema)
+	defer rb.Release()
 	outputColumns := make([][]arrow.Array, len(rr))
 	for i := range outputColumns {
 		outputColumns[i] = make([]arrow.Array, len(rb.fields))
@@ -436,30 +440,7 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 	// compareKeys orders two rows that are both currently live in the heap.
 	// sortKeyCol is 40 bytes, so take it by pointer: this runs on both sides of
 	// every comparison.
-	compareKeys := func(x, y rowIndex) int {
-		for fp := 0; fp < nk; fp++ {
-			cx, cy := &keys[x.ri][fp], &keys[y.ri][fp]
-			switch cx.kind {
-			case keyInt64:
-				xv, yv := cx.i64[x.i], cy.i64[y.i]
-				if xv != yv {
-					if xv < yv {
-						return -1
-					}
-					return 1
-				}
-			case keyString:
-				xv, yv := cx.str.Value(int(x.i)), cy.str.Value(int(y.i))
-				if xv != yv {
-					if xv < yv {
-						return -1
-					}
-					return 1
-				}
-			}
-		}
-		return 0
-	}
+	compareKeys := func(x, y rowIndex) int { return compareMergeKeys(keys, x, y) }
 
 	h := &rowHeap{
 		items: make([]rowIndex, 0, len(rr)),

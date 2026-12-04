@@ -86,24 +86,16 @@ func (t *importTaskV3) GetTaskState() taskcommon.State {
 }
 func (t *importTaskV3) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *importTaskV3) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return importSlot(len(t.task.Load().GetFragments()), getImportV3Config(), job.GetSchema())
-	}
-	return 1
+	return importSlot(t.task.Load().GetFragments(), getImportV3Config())
 }
 
 func (t *importTaskV3) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices the final merge on the same reshardmem working set
-// the slot charge is derived from (importV3WorkingSet), so the two never
-// disagree. A job that is gone is priced at the floor so the task can be
-// retired.
 func (t *importTaskV3) GetTaskResource() taskcommon.Resource {
-	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
-	if job == nil {
+	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job == nil {
 		return taskresource.Default()
 	}
-	return taskresource.ImportV3(importV3WorkingSet(len(t.task.Load().GetFragments()), getImportV3Config(), job.GetSchema()))
+	return taskresource.ImportV3(importV3SourceBytes(t.task.Load().GetFragments()), 0)
 }
 
 func (t *importTaskV3) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }

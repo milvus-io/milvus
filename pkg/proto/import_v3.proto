@@ -41,6 +41,8 @@ message ReshardManifest {
 message FragmentRef {
   string path = 1;
   int64 rows = 2;
+  // Normalized decoded bytes from the reshard manifest, retained for admission.
+  int64 logical_bytes = 3;
 }
 
 message ColumnGroupSpec {

@@ -3,10 +3,12 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"go.opentelemetry.io/otel"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -17,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -72,38 +75,58 @@ func mergeSortMultipleSegments(ctx context.Context,
 	}()
 
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
+	mergeBudget := compactionReaderBufferSize(
+		compactionReadBasis(plan, binlogs...),
+		paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64(),
+		int64(len(binlogs)),
+		4<<20,
+		paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize(),
+	)
 	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
-	for i, s := range binlogs {
+	loadSegment := func(i int, s *datapb.CompactionSegmentBinlogs) error {
 		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, s, plan.GetSchema(), compactionParams.StorageConfig, textDecodeConfigs,
 			storage.WithCollectionID(collectionID),
 			storage.WithDownloader(binlogIO.Download),
 			storage.WithVersion(s.StorageVersion),
+			storage.WithBufferSize(mergeBudget),
 			storage.WithStorageConfig(compactionParams.StorageConfig),
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
 		if err != nil {
 			reader.Close()
-			return nil, err
+			return err
 		}
 		reader = newMaterializedRecordReader(reader, materializer)
 		if lineage != nil {
 			lineage.sources[i].present = existingFields
 		}
-		segmentReaders[i] = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
+		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
+		segmentReaders[i] = reader
 		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
 			storage.WithDownloader(binlogIO.Download),
 			storage.WithStorageConfig(compactionParams.StorageConfig))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		segmentFilters[i] = compaction.NewEntityFilter(delta, collectionTTL, currentTime, s.GetCommitTimestamp())
+		return nil
+	}
+	var loads errgroup.Group
+	loads.SetLimit(runtime.GOMAXPROCS(0))
+	for i, segment := range binlogs {
+		loads.Go(func() error {
+			return loadSegment(i, segment)
+		})
+	}
+	if err := loads.Wait(); err != nil {
+		return nil, err
 	}
 
 	var predicate func(r storage.Record, ri, i int) bool
@@ -157,8 +180,8 @@ func mergeSortMultipleSegments(ctx context.Context,
 			mlog.Int64s("segmentIDsByReaderIndex", segmentIDs),
 			mlog.Int64s("sortByFields", sortByFields),
 			mlog.Err(err))
-		if closeErr := writer.Close(); closeErr != nil {
-			log.Warn(ctx, "failed to close writer after merge sort error", mlog.Err(closeErr))
+		if abortErr := writer.Abort(); abortErr != nil {
+			log.Warn(ctx, "failed to abort writer after merge sort error", mlog.Err(abortErr))
 		}
 		return nil, err
 	}

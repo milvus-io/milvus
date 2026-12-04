@@ -61,6 +61,30 @@ func DefaultCPU() int64 {
 	return max(paramtable.Get().DataCoordCfg.TaskResourceDefaultCPU.GetAsInt64(), 1)
 }
 
+func ScalarIndexCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceScalarIndexCPU.GetAsInt64(), 1)
+}
+
+func MixCompactionCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceMixCompactionCPU.GetAsInt64(), 1)
+}
+
+func L0CompactionCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64(), 1)
+}
+
+func StatsCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64(), 1)
+}
+
+func ImportCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceImportCPU.GetAsInt64(), 1)
+}
+
+func ExternalRefreshCPU() int64 {
+	return max(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64(), 1)
+}
+
 // ClampMemory charges at least one byte, including when the configured floor is zero.
 func ClampMemory(memory int64) int64 {
 	return max(memory, paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), 1)
@@ -88,12 +112,35 @@ func Default() taskcommon.Resource {
 	return taskcommon.Resource{CPU: DefaultCPU(), Memory: ClampMemory(0)}
 }
 
-// Index: the worker (index/task_index.go) loads the whole indexed
-// field through cgo and builds the index beside it, so the field's bytes times
-// the factor. DiskANN builds against a DRAM budget equal to the worker's free
-// memory, so it is not priced lower than an in-memory build.
+// SegmentMaxSizeBytes returns the configured target segment byte budget.
+func SegmentMaxSizeBytes() int64 {
+	return paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+}
+
+// BoundedSegmentBasis returns t = min(dataSize, outputSegmentSize), falling back
+// to SegmentMaxSizeBytes() when maxSegmentSize <= 0 or dataSize <= 0.
+func BoundedSegmentBasis(dataSize, maxSegmentSize int64) int64 {
+	bound := maxSegmentSize
+	if bound <= 0 {
+		bound = SegmentMaxSizeBytes()
+	}
+	if dataSize > 0 {
+		return min(dataSize, bound)
+	}
+	return bound
+}
+
+// BoundedSegmentMemory returns 2 * t where t = BoundedSegmentBasis(dataSize, maxSegmentSize).
+func BoundedSegmentMemory(dataSize, maxSegmentSize int64) int64 {
+	return 2 * BoundedSegmentBasis(dataSize, maxSegmentSize)
+}
+
+// Index: the worker (index/task_index.go) streams the indexed field in bounded
+// windows and builds the index within fieldSize * indexMemoryFactor (not capped
+// by the pool's SegmentMaxSize, since source segments may target DiskANN 2GiB
+// or decoded TEXT sizes).
 func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
-	cpu := DefaultCPU()
+	cpu := ScalarIndexCPU()
 	if isVectorIndex {
 		cpu = max(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexCPU.GetAsInt64(), 1)
 	}
@@ -113,18 +160,17 @@ func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
 // in package index, which depends on this one.
 func FMIndex(peakBytes int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    ScalarIndexCPU(),
 		Memory: ClampMemory(peakBytes),
 	}
 }
 
-// Stats prices a stats task by the bytes it reads: the fields it
-// indexes (StatsInputSize) for text-match / json-key / bm25, and the whole
-// segment for a sort compaction, which holds every input record in memory
-// until the sort is done (storage.Sort).
+// Stats prices a stats task by the bytes it reads:
+// the fields it indexes (StatsInputSize) for text-match / json-key / bm25, and
+// the whole segment for a sort compaction.
 func Stats(inputSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    StatsCPU(),
 		Memory: ClampMemory(scaled(inputSize, paramtable.Get().DataCoordCfg.TaskResourceStatsMemoryFactor.GetAsFloat())),
 	}
 }
@@ -139,25 +185,12 @@ func SortCompaction(segmentSize int64) taskcommon.Resource {
 	return Stats(segmentSize)
 }
 
-// MixCompaction budgets the streaming writer at min(input, segment.maxSize).
-// mergeSplit reads one segment at a time. MergeSort instead keeps a reader
-// window for every input alive beside the writer; readerBytes sums those
-// windows and must not be capped at one output segment.
-//
-// The delete maps are not streamed and come on top: each input's deltalogs
-// are loaded into a pk -> ts map (compaction.ComposeDeleteFromDeltalogs) that
-// lives while that input is read, and on the merge-sort path the maps of all
-// inputs live until the merge ends. deleteMapBytes is what the caller worked
-// out the worker holds at once (DeleteMapBytes per input, summed or maxed).
-func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Resource {
-	bound := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
-	memory := bound
-	if inputSize > 0 {
-		memory = min(inputSize, bound)
-	}
+// MixCompaction budgets streaming merge/split compaction at
+// 2 * min(inputSize, outputSegmentSize).
+func MixCompaction(inputSize, maxSegmentSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(memory + readerBytes + deleteMapBytes),
+		CPU:    MixCompactionCPU(),
+		Memory: ClampMemory(BoundedSegmentMemory(inputSize, maxSegmentSize)),
 	}
 }
 
@@ -228,20 +261,27 @@ func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 // conservative across batches.
 func L0Compaction(deltaSize, statsSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    L0CompactionCPU(),
 		Memory: ClampMemory(scaled(deltaSize, paramtable.Get().DataCoordCfg.TaskResourceL0CompactionMemoryFactor.GetAsFloat()) + statsSize),
 	}
 }
 
-// ClusteringCompaction: the worker (compactor/clustering_compactor.go)
-// buckets its input in memory and flushes buckets once the buffer reaches
-// dataNode.clusteringCompaction.memoryBufferRatio of the machine, so it never
-// holds more than its input. The input is the estimate; the machine share is
-// not applied, so for an input larger than that share this is an upper bound.
-func ClusteringCompaction(inputSize int64) taskcommon.Resource {
+// ClusteringCompaction budgets multi-way clustering compaction at
+// 2 * outputSegmentSize under the shared bounded-window read model.
+func ClusteringCompaction(inputSize, maxSegmentSize int64) taskcommon.Resource {
+	if inputSize <= 0 {
+		return taskcommon.Resource{
+			CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceClusteringCompactionCPU.GetAsInt64(), 1),
+			Memory: ClampMemory(0),
+		}
+	}
+	bound := maxSegmentSize
+	if bound <= 0 {
+		bound = SegmentMaxSizeBytes()
+	}
 	return taskcommon.Resource{
 		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceClusteringCompactionCPU.GetAsInt64(), 1),
-		Memory: ClampMemory(inputSize),
+		Memory: ClampMemory(2 * bound),
 	}
 }
 
@@ -270,7 +310,7 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 // so it is not applied here but at placement (ImportTaskNodeMemoryShare).
 func Import(rowBytes, fixedBytes int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    ImportCPU(),
 		Memory: ClampMemory(scaled(rowBytes, paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()) + fixedBytes),
 	}
 }
@@ -282,7 +322,7 @@ func Import(rowBytes, fixedBytes int64) taskcommon.Resource {
 // bounds it too; a plain pre-import does not go through the allocator.
 func PreImport(bufferedBytes int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    ImportCPU(),
 		Memory: ClampMemory(bufferedBytes),
 	}
 }
@@ -327,15 +367,25 @@ func ImportBufferedBytes(fileStats []*datapb.ImportFileStats, perFileBuffer int6
 	return buffered
 }
 
-// ImportV3 prices a reshard or an import v3 merge on the working
-// set the reshardmem model computes for it (reshardWorkingSet /
-// importV3WorkingSet). The model is shared with the worker's own budgeting and
-// already carries its expansion factor, so no further factor is applied: the
-// worker books exactly what the model says it holds.
-func ImportV3(workingSet int64) taskcommon.Resource {
+// ImportFileStatsBytes sums known input bytes across ImportFileStats entries.
+func ImportFileStatsBytes(fileStats []*datapb.ImportFileStats) int64 {
+	var total int64
+	for _, stat := range fileStats {
+		if size := stat.GetTotalMemorySize(); size > 0 {
+			total += size
+		} else if size := stat.GetFileSize(); size > 0 {
+			total += size
+		}
+	}
+	return total
+}
+
+// ImportV3 budgets ImportV3 and ReshardV3 tasks uniformly at
+// 2 * min(sourceBytes, outputSegmentSize).
+func ImportV3(sourceBytes, maxSegmentSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
-		Memory: ClampMemory(workingSet),
+		CPU:    ImportCPU(),
+		Memory: ClampMemory(BoundedSegmentMemory(sourceBytes, maxSegmentSize)),
 	}
 }
 
@@ -353,7 +403,7 @@ func Lightweight() taskcommon.Resource {
 // configured budget rather than a formula.
 func ExternalRefresh() taskcommon.Resource {
 	return taskcommon.Resource{
-		CPU:    DefaultCPU(),
+		CPU:    ExternalRefreshCPU(),
 		Memory: ClampMemory(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemory.GetAsSize()),
 	}
 }

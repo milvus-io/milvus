@@ -76,7 +76,7 @@ class FileSink {
     WriteRawEntryFromLocalFile(std::string_view name,
                                const std::string& local_path) = 0;
 
-    // Retain one completed, unsliced object. Finish uploads the entry
+    // Submit a completed, unsliced object. Finish waits for the upload
     // and publishes its metadata together with the other entries.
     virtual void
     WriteRawEntry(std::string_view name, std::shared_ptr<arrow::Buffer> data);

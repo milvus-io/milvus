@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -62,9 +61,9 @@ func TestCompactionTaskResource_Mix(t *testing.T) {
 	})
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{10, 11}, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	// Streamed input: the sum of both segments, well under one output segment.
-	assert.Equal(t, taskresource.MixCompaction(200*mib, 0, 0), task.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 200 * mib}, task.GetTaskResource())
+	// Streamed input: 2 * min(input, outputSegmentSize).
+	assert.Equal(t, taskresource.MixCompaction(200*mib, 0), task.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 400 * mib}, task.GetTaskResource())
 	assert.Equal(t, 2, calls) // cached after the first walk
 }
 
@@ -78,11 +77,11 @@ func TestCompactionTaskResource_MixBoundedByOutput(t *testing.T) {
 	})
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{10, 11, 12}, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	// 2700MiB of input streams through one 1024MiB output segment at a time.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 1024 * mib}, task.GetTaskResource())
+	// 2700MiB of input is capped at 2 * segmentSize (2 * 1024MiB).
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 2 * 1024 * mib}, task.GetTaskResource())
 }
 
-func TestCompactionTaskResource_MergeSortResidentReaders(t *testing.T) {
+func TestCompactionTaskResource_MergeSortBounded(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	params.Save(params.DataNodeCfg.UseMergeSort.Key, "true")
@@ -97,93 +96,13 @@ func TestCompactionTaskResource_MergeSortResidentReaders(t *testing.T) {
 		mt.EXPECT().GetHealthySegment(mock.Anything, ids[i]).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: ids[i], IsSorted: true,
 			Stats: &datapb.Statistics{InsertBinlogSize: 64 * mib},
-			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{
-				{MemorySize: 64 * mib, LogSize: 32 * mib},
-			}}},
 		}}).Once()
 	}
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	// Every V1 reader retains a 32MiB binlog while decoding its 64MiB input.
-	// The sum alone exceeds segment.maxSize; the writer needs its own budget.
-	output := params.DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib
-	want := taskcommon.Resource{CPU: 1, Memory: 30*96*mib + output}
+	want := taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 2 * params.DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib}
 	assert.Equal(t, want, task.GetTaskResource())
 	assert.Equal(t, want, task.GetTaskResource()) // cached
-}
-
-// TestCompactionTaskResource_MixDeleteMaps: the delete maps are not streamed,
-// so they come on top of the streaming cap. On the merge-sort path every
-// input's map lives until the merge ends and they add up; mergeSplit holds one
-// input's map at a time, so only the largest counts.
-func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
-	paramtable.Init()
-	const deletes = int64(3_000_000)
-	perSegment := taskresource.DeleteMapBytes(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		Stats: &datapb.Statistics{DeleteNumRows: deletes},
-	}}, schemapb.DataType_Int64)
-	assert.Positive(t, perSegment)
-	maxSegment := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib
-
-	segments := func(sorted, sortedByNamespace bool) *MockCompactionMeta {
-		mt := NewDefaultMockCompactionMeta(t)
-		mt.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, id int64) *meta.SegmentInfo {
-			// Segment 10 has twice the deletes of the others.
-			n := deletes
-			if id == 10 {
-				n = 2 * deletes
-			}
-			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: id, NumOfRows: 100, IsSorted: sorted, IsSortedByNamespace: sortedByNamespace,
-				Stats: &datapb.Statistics{InsertBinlogSize: 900 * mib, DeleteNumRows: n},
-			}}
-		}).Maybe()
-		return mt
-	}
-	inputs := []int64{10, 11, 12}
-	mix := func(mt *MockCompactionMeta, schema *schemapb.CollectionSchema, ids []int64) taskcommon.Resource {
-		task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: schema},
-			nil, mt, nil, index.NewTestVersionManager())
-		return task.GetTaskResource()
-	}
-
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.UseMergeSort.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.UseMergeSort.Key)
-
-	// Merge sort keeps all reader windows (whole-input fallback without chunk metadata),
-	// the output writer, and 4 x perSegment of delete maps.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
-	// Unsorted inputs take mergeSplit: only the largest map, segment 10's.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(false, false), taskresource.FixtureSchema(), inputs))
-	// A namespace collection merges on IsSortedByNamespace, not IsSorted.
-	namespace := &schemapb.CollectionSchema{EnableNamespace: true, Fields: taskresource.FixtureSchema().GetFields()}
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), namespace, inputs))
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(false, true), namespace, inputs))
-
-	// More inputs than MaxSegmentMergeSort: mergeSplit.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.MaxSegmentMergeSort.Key, "2")
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
-	paramtable.Get().Reset(paramtable.Get().DataNodeCfg.MaxSegmentMergeSort.Key)
-
-	// Merge sort disabled: mergeSplit.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.UseMergeSort.Key, "false")
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.UseMergeSort.Key, "true")
-
-	// A VarChar primary key: its maps also keep the strings.
-	varchar := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_VarChar},
-	}}
-	mt := NewDefaultMockCompactionMeta(t)
-	mt.EXPECT().GetHealthySegment(mock.Anything, int64(10)).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		ID: 10, NumOfRows: 100, IsSorted: true,
-		Stats: &datapb.Statistics{InsertBinlogSize: 100 * mib, DeleteNumRows: deletes, DeltaBinlogSize: 64 * mib},
-	}})
-	// The segment size counts the deltalog bytes too (GetSegmentSize).
-	want := 3*(100+64)*mib + taskresource.DeleteMapBytes(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		Stats: &datapb.Statistics{DeleteNumRows: deletes, DeltaBinlogSize: 64 * mib},
-	}}, schemapb.DataType_VarChar)
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: want}, mix(mt, varchar, []int64{10}))
 }
 
 func TestCompactionTaskResource_MixSegmentMissing(t *testing.T) {
@@ -308,9 +227,9 @@ func TestCompactionTaskResource_ClusteringAndBump(t *testing.T) {
 	mt.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(segmentOf(4 * gib)).Times(3)
 	clustering := NewClusteringCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_ClusteringCompaction, InputSegments: []int64{10, 11, 12}},
 		nil, mt, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
-	// Its input, bounded by nothing else.
-	assert.Equal(t, taskresource.ClusteringCompaction(12*gib), clustering.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 12 * gib}, clustering.GetTaskResource())
+	maxSegment := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib
+	assert.Equal(t, taskresource.ClusteringCompaction(12*gib, 0), clustering.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * maxSegment}, clustering.GetTaskResource())
 	assert.Equal(t, clustering.GetTaskResource(), clustering.GetTaskResource()) // cached: Times(3) holds
 
 	missing := NewDefaultMockCompactionMeta(t)
@@ -324,9 +243,8 @@ func TestCompactionTaskResource_ClusteringAndBump(t *testing.T) {
 	bumpMeta.EXPECT().GetHealthySegment(mock.Anything, int64(10)).RunAndReturn(segmentOf(300 * mib)).Once()
 	bump := NewBumpSchemaVersionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_BumpSchemaVersionCompaction, InputSegments: []int64{10}, Schema: taskresource.FixtureSchema()},
 		nil, bumpMeta, nil, index.NewTestVersionManager())
-	// One segment streamed through the mix writer: priced by that segment.
-	assert.Equal(t, taskresource.MixCompaction(300*mib, 0, 0), bump.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 300 * mib}, bump.GetTaskResource())
+	assert.Equal(t, taskresource.MixCompaction(300*mib, 0), bump.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 600 * mib}, bump.GetTaskResource())
 
 	bumpMissing := NewDefaultMockCompactionMeta(t)
 	bumpMissing.EXPECT().GetHealthySegment(mock.Anything, int64(10)).Return(nil).Twice()
@@ -423,13 +341,6 @@ func TestCompactionTaskResource_RequestCarriesEstimate(t *testing.T) {
 	})
 }
 
-func TestMixCompactionInputsInvalidSchema(t *testing.T) {
-	for _, schema := range []*schemapb.CollectionSchema{nil, {Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}}}} {
-		_, _, _, ok := mixCompactionInputs(nil, &datapb.CompactionTask{Schema: schema})
-		assert.False(t, ok)
-	}
-}
-
 func TestCompactionTaskResourcePackedMergeReaders(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
@@ -451,9 +362,8 @@ func TestCompactionTaskResourcePackedMergeReaders(t *testing.T) {
 			}
 			mt.EXPECT().GetHealthySegment(mock.Anything, ids[i]).Return(segment).Once()
 		}
-		task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: taskresource.FixtureSchema()}, nil, mt, nil, index.NewTestVersionManager())
-		// Ten 512MiB inputs reserve ten streaming readers, not ten whole segments.
-		want := taskresource.MixCompaction(10*512*mib, 10*2*int64(packed.DefaultReadBufferSize), 0)
+		task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: taskresource.FixtureSchema(), MaxSize: 2 * gib}, nil, mt, nil, index.NewTestVersionManager())
+		want := taskresource.MixCompaction(10*512*mib, 2*gib)
 		assert.Equal(t, want, task.GetTaskResource())
 	}
 }

@@ -401,7 +401,7 @@ class V1DiskSink::Impl {
     knowhere::BinarySet memory_entries;
     std::set<std::string> entry_names;
     std::map<std::string, int64_t> raw_remote_files;
-    std::map<std::string, std::shared_ptr<arrow::Buffer>> raw_entries;
+    std::map<std::string, std::shared_ptr<RemoteOutputStream>> raw_outputs;
     int64_t raw_size{0};
     SinkState state{SinkState::Open};
     bool released{false};
@@ -559,7 +559,15 @@ V1DiskSink::WriteRawEntry(std::string_view name,
         impl_->AssertRemotePathAvailable(
             impl_->RemotePathFor(name),
             impl_->disk_manager->GetRemotePathsToFileSize());
-        impl_->raw_entries.emplace(entry_name, std::move(data));
+        auto output = impl_->disk_manager->CreateOutputStream(
+            entry_name,
+            impl_->storage_namespace == ArtifactStorageNamespace::Index);
+        AssertInfo(output != nullptr,
+                   "failed to create raw artifact output stream {}",
+                   entry_name);
+        output->Write(data);
+        impl_->raw_remote_files.emplace(impl_->RemotePathFor(name), 0);
+        impl_->raw_outputs.emplace(entry_name, std::move(output));
     } catch (...) {
         impl_->state = SinkState::Failed;
         throw;
@@ -570,17 +578,13 @@ ArtifactStats
 V1DiskSink::Finish() {
     AssertOpen(impl_->state);
     try {
-        for (auto& [name, data] : impl_->raw_entries) {
-            const auto size = data->size();
+        for (auto& [name, output] : impl_->raw_outputs) {
+            const auto size = output->Tell();
             AssertInfo(
                 size <= std::numeric_limits<int64_t>::max() - impl_->raw_size,
                 "artifact serialized size overflow");
-            auto output = impl_->disk_manager->CreateOutputStream(
-                name,
-                impl_->storage_namespace == ArtifactStorageNamespace::Index);
-            output->Write(data);
             output->Close();
-            data.reset();
+            output.reset();
             if (impl_->storage_namespace == ArtifactStorageNamespace::Index &&
                 !impl_->disk_manager->AddFileMeta(
                     FileMeta{name, static_cast<size_t>(size)})) {
@@ -588,9 +592,10 @@ V1DiskSink::Finish() {
                           "failed to register raw artifact entry {}",
                           name);
             }
-            impl_->raw_remote_files.emplace(impl_->RemotePathFor(name), size);
+            impl_->raw_remote_files[impl_->RemotePathFor(name)] = size;
             impl_->raw_size += size;
         }
+        impl_->raw_outputs.clear();
         impl_->PrepareMemoryEntries();
         if (!AddMemoryFiles(*impl_->memory_manager,
                             impl_->storage_namespace,
