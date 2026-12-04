@@ -434,6 +434,6 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 		futures = append(futures, future)
 	}
 
-	waitForDeleteResults(futures, cancel)
+	_ = conc.BlockOnAll(futures...)
 	return offlineSegments.Collect()
 }
