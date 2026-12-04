@@ -7,12 +7,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/mocks/util/streamingutil/service/mock_lazygrpc"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
@@ -97,8 +101,9 @@ func TestAssignmentService(t *testing.T) {
 		return resps[k-1], errs[k-1]
 	})
 
-	assignmentService := NewAssignmentService(s)
+	assignmentService := newAssignmentService(s)
 
+	assignmentService.watcher.updateSessions(map[int64]*sessionutil.SessionRaw{1: {Address: "one"}, 2: {Address: "two"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	var finalAssignments *types.VersionedStreamingNodeAssignments
@@ -107,11 +112,11 @@ func TestAssignmentService(t *testing.T) {
 		return nil
 	})
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.True(t, finalAssignments.Version.EQ(typeutil.VersionInt64Pair{Global: 2, Local: 3}))
+	assert.Len(t, finalAssignments.Assignments[2].Channels, 2)
 
 	assign, err := assignmentService.GetLatestAssignments(ctx)
 	assert.NoError(t, err)
-	assert.True(t, assign.Version.EQ(typeutil.VersionInt64Pair{Global: 2, Local: 3}))
+	assert.Equal(t, finalAssignments.Version, assign.Version)
 	assert.Len(t, assign.Assignments[1].Channels, 2)
 	assert.Equal(t, types.PChannelInfo{Name: "c1", Term: 1, AccessMode: types.AccessModeRW}, assign.Assignments[1].Channels["c1"])
 	assert.NotContains(t, assign.Assignments[1].Channels, "c1-ro")
@@ -165,17 +170,15 @@ func TestGetReplicateConfiguration_FreshRead(t *testing.T) {
 	newServiceWithoutResumeLoop := func(s *mock_lazygrpc.MockService[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 		ctx, cancel := context.WithCancel(context.Background())
 		svc := &AssignmentServiceImpl{
-			ctx:            ctx,
-			cancel:         cancel,
-			lifetime:       typeutil.NewLifetime(),
-			watcher:        newWatcher(),
-			service:        s,
-			resumingExitCh: make(chan struct{}),
-			cond:           syncutil.NewContextCond(&sync.Mutex{}),
-			discoverer:     nil,
-			logger:         mlog.With(),
+			ctx:        ctx,
+			cancel:     cancel,
+			lifetime:   typeutil.NewLifetime(),
+			watcher:    newWatcher(),
+			service:    s,
+			cond:       syncutil.NewContextCond(&sync.Mutex{}),
+			discoverer: nil,
+			logger:     mlog.With(),
 		}
-		close(svc.resumingExitCh)
 		return svc
 	}
 
@@ -300,7 +303,7 @@ func TestGetReplicateConfiguration_FreshRead(t *testing.T) {
 
 		c.EXPECT().AssignmentDiscover(mock.Anything).Return(bgCC, nil)
 
-		assignmentService := NewAssignmentService(s)
+		assignmentService := newAssignmentService(s)
 		defer func() {
 			close(bgDoneCh)
 			assignmentService.Close()
@@ -484,4 +487,95 @@ func TestWatcher_GetLatestReplicateConfiguration(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, config2, config)
 	})
+}
+
+func TestSessionWriterTermsAndLegacyFallback(t *testing.T) {
+	w := newWatcher()
+	w.Update(types.VersionedStreamingNodeAssignments{
+		Version: typeutil.VersionInt64Pair{Global: 1},
+		Assignments: map[int64]types.StreamingNodeAssignment{
+			1: {Channels: map[string]types.PChannelInfo{"p": {Name: "p", Term: 3}}},
+			2: {Channels: map[string]types.PChannelInfo{"q": {Name: "q", Term: 8}}},
+		},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := w.GetLatestDiscover(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	sessions := map[int64]*sessionutil.SessionRaw{1: {Address: "old"}, 2: {Address: "new", WAL: &sessionutil.WALRoutes{}}}
+	check := func(owner, term int64) {
+		t.Helper()
+		w.updateSessions(sessions)
+		snapshot, err := w.GetLatestDiscover(t.Context())
+		require.NoError(t, err)
+		var found int
+		for id, node := range snapshot.Assignments {
+			require.NotContains(t, node.Channels, "q", "a capable session must not inherit stale coordinator routes")
+			if ch, ok := node.Channels["p"]; ok {
+				found++
+				require.Equal(t, owner, id)
+				require.Equal(t, term, ch.Term)
+			}
+		}
+		if owner == 0 {
+			require.Zero(t, found)
+		} else {
+			require.Equal(t, 1, found)
+		}
+	}
+	check(1, 3)
+	sessions[2].WAL.WriterTerms = map[string]int64{"p": 4, "": 7, "bad": -1}
+	check(2, 4)
+	sessions[3] = &sessionutil.SessionRaw{Address: "duplicate", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 4}}}
+	check(0, 0)
+	delete(sessions, 3)
+	check(2, 4)
+	sessions[2].Stopping = true
+	check(0, 0)
+	delete(sessions, 2)
+	check(0, 0)
+	sessions[3] = &sessionutil.SessionRaw{Address: "next", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 5}}}
+	check(3, 5)
+}
+
+type pausedSessionWatch struct {
+	resolver.Resolver
+	canceled chan struct{}
+	resume   chan struct{}
+}
+
+func (w *pausedSessionWatch) Watch(ctx context.Context, cb func(resolver.VersionedState) error) error {
+	<-ctx.Done()
+	close(w.canceled)
+	<-w.resume
+	return cb(resolver.VersionedState{})
+}
+
+func TestCloseWaitsForSessionWatch(t *testing.T) {
+	defer mockey.Mock((*AssignmentServiceImpl).createNewAssignmentDiscoverClient).Return(nil, context.Canceled).Build().UnPatch()
+	w := &pausedSessionWatch{canceled: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(w.resume) })
+	defer resume()
+	s := NewAssignmentService(nil, w)
+	done := make(chan struct{})
+	go func() {
+		s.Close()
+		close(done)
+	}()
+	select {
+	case <-w.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("session watch did not receive cancellation")
+	}
+	select {
+	case <-done:
+		t.Fatal("Close returned while the session watch was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after the session watch exited")
+	}
 }

@@ -262,6 +262,7 @@ func (s *Server) initSession() error {
 	if err := s.session.Init(typeutil.StreamingNodeRole, s.listener.Address(), false); err != nil {
 		return merr.Wrap(err, "StreamingNode init session failed")
 	}
+	s.session.WAL = &sessionutil.WALRoutes{}
 	// Record the session so that the supervisor process (--run-with-subprocess) removes it as soon as
 	// this process exits abnormally. Otherwise the streamingnode session lingers until its lease
 	// expires, and every WAL owned by this node stays unavailable for up to common.session.ttl.
