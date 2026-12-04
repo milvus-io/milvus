@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
@@ -638,6 +639,11 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				info.GetInsertChannel())
 		}
 		if meta.SegmentEffectiveTs(info.SegmentInfo) < seekTs {
+			if info.Stats == nil {
+				if derived := info.EnsureStats(); derived != nil {
+					info.Stats = proto.Clone(derived).(*datapb.Statistics)
+				}
+			}
 			segmentInfos = append(segmentInfos, info.SegmentInfo)
 			tasks[info.GetID()] = records
 		}
@@ -659,7 +665,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	// get delta logs from compactTo segments
-	lo.ForEach(segmentInfos, func(segInfo *datapb.SegmentInfo, _ int) {
+	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
@@ -667,10 +673,13 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				mlog.Uint64("snapshotTs", snapshotTs),
 				mlog.FieldSegmentID(segInfo.GetID()),
 				mlog.Err(err))
-			return
+			continue
 		}
-		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
-	})
+		if len(deltalogs) > 0 {
+			segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
+			copysegment.MergeRestoreDeltaStats(segInfo.Stats, deltalogs)
+		}
+	}
 
 	var rootPath string
 	if h.s.meta.ChunkManager != nil {
@@ -691,6 +700,13 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		var fieldSizes *datapb.FieldLogicalSizes
 		if !collInfo.IsExternal() {
 			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
+		}
+		stats := segInfo.GetStats()
+		if stats != nil {
+			stats.FieldLogicalSizes = nil
+		}
+		if !copysegment.HasNonEmptyStats(stats) {
+			stats = nil
 		}
 		segDescList = append(segDescList, &datapb.SegmentDescription{
 			SegmentId:         segInfo.GetID(),
@@ -713,6 +729,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			ManifestPath:      segInfo.GetManifestPath(),
 			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
 			FieldLogicalSizes: fieldSizes,
+			Stats:             stats,
 		})
 	}
 

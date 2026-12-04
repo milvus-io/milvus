@@ -1440,6 +1440,69 @@ func copySegmentResultInstalled(segment *meta.SegmentInfo) bool {
 	return segment != nil && segment.GetState() == commonpb.SegmentState_Flushed
 }
 
+func applyInstalledV3Stats(
+	seg *meta.SegmentInfo,
+	preserved *datapb.Statistics,
+	result *datapb.CopySegmentResult,
+	schema *schemapb.CollectionSchema,
+) bool {
+	if seg == nil || seg.GetStorageVersion() < storage.StorageV3 {
+		return false
+	}
+	built := seg.Stats
+	if len(result.GetBinlogs()) > 0 {
+		if built == nil {
+			built = &datapb.Statistics{}
+			seg.Stats = built
+		}
+		complete := hasCompleteInsertBinlogCoverage(result.GetBinlogs(), schema, seg.GetNumOfRows()) &&
+			built.GetInsertBinlogSize() > 0
+		modified := false
+		if preserved != nil {
+			if mergeMissingStats(built, preserved) {
+				modified = true
+			}
+			if !complete && preserved.GetInsertBinlogSize() > built.GetInsertBinlogSize() {
+				built.InsertBinlogSize = preserved.GetInsertBinlogSize()
+				modified = true
+			}
+		}
+		if RequiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows()) &&
+			!complete && built.GetInsertBinlogSize() <= 0 {
+			if est := estimateRestoreInsertSize(schema, seg.GetNumOfRows()); est > 0 {
+				built.InsertBinlogSize = est
+				modified = true
+			}
+		}
+		return modified
+	}
+
+	if preserved != nil {
+		merged := clonePortableStats(preserved)
+		mergeMissingStats(merged, built)
+		if RequiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows()) &&
+			merged.GetInsertBinlogSize() <= 0 {
+			if est := estimateRestoreInsertSize(schema, seg.GetNumOfRows()); est > 0 {
+				merged.InsertBinlogSize = est
+			}
+		}
+		seg.Stats = merged
+		return true
+	}
+
+	if RequiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows()) &&
+		built.GetInsertBinlogSize() <= 0 {
+		if est := estimateRestoreInsertSize(schema, seg.GetNumOfRows()); est > 0 {
+			if seg.Stats == nil {
+				seg.Stats = &datapb.Statistics{}
+			}
+			seg.Stats.InsertBinlogSize = est
+			return true
+		}
+	}
+	return false
+}
+
 func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentResult, task CopySegmentTask,
 	copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta, publishedBuilds map[int64]int64, staging bool,
 ) error {
@@ -1467,6 +1530,25 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 	if job := copyMeta.GetJob(ctx, task.GetJobId()); job != nil && job.(*Job).GetCreatesCollection() {
 		op3 = meta.UpdateIsImporting(result.GetSegmentId(), true)
 	}
+	var fallbackSchema *schemapb.CollectionSchema
+	if mt.MetaStore != nil {
+		if coll := mt.GetCollection(segment.GetCollectionID()); coll != nil {
+			fallbackSchema = coll.Schema
+		}
+	}
+	opBinlogs := func(pack *meta.UpdateSegmentPack) bool {
+		current := pack.Peek(result.GetSegmentId())
+		var preserved *datapb.Statistics
+		if current.GetStorageVersion() >= storage.StorageV3 && HasNonEmptyStats(current.GetStats()) {
+			preserved = clonePortableStats(current.GetStats())
+		}
+		changed := op1(pack)
+		seg := pack.Get(result.GetSegmentId())
+		if applyInstalledV3Stats(seg, preserved, result, fallbackSchema) {
+			return true
+		}
+		return changed
+	}
 	operators := []meta.UpdateOperator{func(pack *meta.UpdateSegmentPack) bool {
 		// Recheck under the segment writer lock: segment retirement and external manifest
 		// adoption can bypass the manifest lock while indexes are installed.
@@ -1478,7 +1560,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 			return pack.Fail(meta.StaleSegmentManifestError(result.GetSegmentId(), segment.GetManifestPath(), current.GetManifestPath()))
 		}
 		return false
-	}, op1, op2, op3}
+	}, opBinlogs, op2, op3}
 	// A copy target is a freshly created, exclusively owned segment and the
 	// worker returns a complete manifest pointer - including the copied
 	// index entries, which it re-derives rather than inheriting from the
@@ -2223,11 +2305,11 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 			return nil, err
 		}
 		if expected := job.GetSnapshotFingerprint(); expected != "" {
-			actual, fingerprintErr := snapshotstorage.SnapshotFingerprint(loaded)
+			matched, fingerprintErr := snapshotstorage.VerifySnapshotFingerprint(loaded, expected)
 			if fingerprintErr != nil {
 				return nil, fingerprintErr
 			}
-			if actual != expected {
+			if !matched {
 				return nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
 			}
 		}

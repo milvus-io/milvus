@@ -53,6 +53,7 @@ import (
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -6520,4 +6521,80 @@ func TestSnapshotManager_ListSnapshots_DeterministicComparisons(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a", "b", "old"}, snapshotSummaryNames(infos))
 	}
+}
+
+func TestCreateRestoreJob_ResolvesV3Stats(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_restore",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	manifest := packed.MarshalManifestPath("files/insert_log/100/10/12", 2)
+	snapshotData := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap_v3", CollectionId: 100},
+		Collection:   &datapb.CollectionDescription{Schema: schema},
+		Segments: []*datapb.SegmentDescription{
+			{
+				SegmentId: 11, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				Stats:          &datapb.Statistics{InsertBinlogSize: 128 << 20},
+			},
+			{
+				SegmentId: 12, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3, ManifestPath: manifest,
+			},
+			{
+				SegmentId: 13, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 500, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+			},
+		},
+	}
+
+	localMeta := map[int64]*meta.SegmentInfo{
+		11: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11, StorageVersion: storage.StorageV3}),
+		12: meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 12, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+			NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{InsertBinlogSize: 256 << 20},
+		}),
+		13: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 13, StorageVersion: storage.StorageV3}),
+	}
+	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+		return localMeta[id]
+	}).Build().UnPatch()
+
+	added := make(map[int64]*meta.SegmentInfo)
+	defer mockey.Mock((*meta.Meta).AddSegment).To(func(_ *meta.Meta, _ context.Context, seg *meta.SegmentInfo) error {
+		added[seg.GetID()] = seg
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*meta.Meta).UpdateChannelCheckpoint).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*copysegment.Meta).AddJob).Return(nil).Build().UnPatch()
+
+	alloc := &restoreAllocatorTarget{}
+	defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(typeutil.UniqueID(3000), typeutil.UniqueID(3003), nil).Build().UnPatch()
+
+	sm := &Manager{
+		meta:            &meta.Meta{},
+		Allocator:       alloc,
+		handler:         meta.NewMockHandler(),
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	err := sm.createRestoreJob(ctx, 200, map[string]string{"src-ch": "dst-ch"}, map[int64]int64{10: 20}, snapshotData, 50, 7, false, "", "", "")
+	require.NoError(t, err)
+	require.Len(t, added, 3)
+	assert.Equal(t, int64(128<<20), added[3000].GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(256<<20), added[3001].GetStats().GetInsertBinlogSize())
+	// Int64 (8B) + FloatVector dim=128 (512B) = 520 B/row * 500 rows.
+	assert.Equal(t, int64(260_000), added[3002].GetStats().GetInsertBinlogSize())
 }

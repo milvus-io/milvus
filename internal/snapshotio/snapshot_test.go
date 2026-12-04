@@ -664,3 +664,155 @@ func TestIndexEncryptionSnapshotRoundTrip(t *testing.T) {
 	require.NotContains(t, AvroSchemaV5(), "encryption_state")
 	require.Equal(t, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN, AvroToIndexFilePathInfo(AvroIndexFilePathInfo{}).GetEncryptionState())
 }
+
+func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
+	stats := &datapb.Statistics{
+		InsertBinlogSize:   128 * 1024 * 1024,
+		StatsBinlogSize:    4096,
+		DeltaBinlogSize:    2048,
+		DeleteNumRows:      42,
+		InsertBinlogCount:  3,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{100, 200, 300, 400, 500},
+		TimestampFrom:      90,
+		TimestampTo:        510,
+		DeltaTimestampFrom: 520,
+		DeltaTimestampTo:   550,
+		NullCounts:         map[int64]int64{101: 5, 102: 0},
+		LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 64 * 1024 * 1024},
+				{GroupId: 101, FieldIds: []int64{101}, MemorySize: 64 * 1024 * 1024},
+			},
+		},
+		Formats:            []string{"parquet", "lance"},
+		ValidElementCounts: map[int64]int64{103: 999},
+	}
+	// Preserve protobuf unknown fields across OCF persistence.
+	// Field number 99, wire type 0 (varint), value 7 => tag (99<<3)|0 = 792 (0x98, 0x06), val 0x07.
+	stats.ProtoReflect().SetUnknown([]byte{0x98, 0x06, 0x07})
+
+	segment := &datapb.SegmentDescription{
+		SegmentId:        7001,
+		PartitionId:      10,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ChannelName:      "ch0",
+		NumOfRows:        50000,
+		StorageVersion:   3,
+		ManifestHasIndex: proto.Bool(true),
+		Stats:            stats,
+	}
+
+	data, err := MarshalSegmentManifest(segment)
+	require.NoError(t, err)
+	restored, err := ParseSegmentManifest(data, SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.NotNil(t, restored.GetStats())
+	assert.True(t, proto.Equal(stats, restored.GetStats()))
+	assert.Equal(t, []byte{0x98, 0x06, 0x07}, []byte(restored.GetStats().ProtoReflect().GetUnknown()))
+
+	// Distinguish Stats == nil (Avro null) from Stats == &datapb.Statistics{} (0-byte payload).
+	nilStatsSeg := &datapb.SegmentDescription{SegmentId: 7002, StorageVersion: 3}
+	nilData, err := MarshalSegmentManifest(nilStatsSeg)
+	require.NoError(t, err)
+	restoredNil, err := ParseSegmentManifest(nilData, SnapshotFormatVersion)
+	require.NoError(t, err)
+	assert.Nil(t, restoredNil.GetStats())
+
+	emptyStatsSeg := &datapb.SegmentDescription{SegmentId: 7003, StorageVersion: 3, Stats: &datapb.Statistics{}}
+	emptyData, err := MarshalSegmentManifest(emptyStatsSeg)
+	require.NoError(t, err)
+	restoredEmpty, err := ParseSegmentManifest(emptyData, SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.NotNil(t, restoredEmpty.GetStats())
+	assert.Zero(t, restoredEmpty.GetStats().GetInsertBinlogSize())
+
+	// Forward compat: an old OCF reader struct without Stats skips the nullable bytes field.
+	decoder, err := ocf.NewDecoder(bytes.NewReader(data))
+	require.NoError(t, err)
+	require.True(t, decoder.HasNext())
+	var legacy struct {
+		SegmentID      int64 `avro:"segment_id"`
+		NumOfRows      int64 `avro:"num_of_rows"`
+		StorageVersion int64 `avro:"storage_version"`
+	}
+	require.NoError(t, decoder.Decode(&legacy))
+	assert.Equal(t, int64(7001), legacy.SegmentID)
+	assert.Equal(t, int64(50000), legacy.NumOfRows)
+	assert.Equal(t, int64(3), legacy.StorageVersion)
+
+	// Backward compat: V0-V5 raw binary and V6 OCF written with V5 schema decode Stats == nil.
+	for version := 0; version <= 6; version++ {
+		t.Run(fmt.Sprintf("legacy_v%d", version), func(t *testing.T) {
+			writerVersion := version
+			if version == 6 {
+				writerVersion = 5
+			}
+			schema, err := ManifestSchemaByVersion(writerVersion)
+			require.NoError(t, err)
+			require.NotContains(t, schema.String(), `"name":"stats","type":["null","bytes"]`)
+			record := SegmentToManifestEntry(segment)
+			var raw []byte
+			if version == 6 {
+				var buf bytes.Buffer
+				enc, err := ocf.NewEncoderWithSchema(schema, &buf)
+				require.NoError(t, err)
+				require.NoError(t, enc.Encode(record))
+				require.NoError(t, enc.Close())
+				raw = buf.Bytes()
+			} else {
+				raw, err = avro.Marshal(schema, record)
+				require.NoError(t, err)
+			}
+			parsed, err := ParseSegmentManifest(raw, version)
+			require.NoError(t, err)
+			assert.Nil(t, parsed.GetStats())
+		})
+	}
+
+	// Corrupt protobuf payload in Avro stats field returns ErrDataIntegrity.
+	corruptBytes := []byte{0xff, 0xff, 0xff, 0xff}
+	corruptEntry := SegmentToManifestEntry(&datapb.SegmentDescription{SegmentId: 7004})
+	corruptEntry.Stats = &corruptBytes
+	schema, err := ManifestSchema()
+	require.NoError(t, err)
+	var corruptBuf bytes.Buffer
+	corruptEnc, err := ocf.NewEncoderWithSchema(schema, &corruptBuf, ocf.WithSchemaMarshaler(ocf.FullSchemaMarshaler))
+	require.NoError(t, err)
+	require.NoError(t, corruptEnc.Encode(corruptEntry))
+	require.NoError(t, corruptEnc.Close())
+	_, err = ParseSegmentManifest(corruptBuf.Bytes(), SnapshotFormatVersion)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// Negative statistics counters are rejected at the OCF deserialization boundary.
+	negativeCases := []*datapb.Statistics{
+		{InsertBinlogSize: -1},
+		{StatsBinlogSize: -1},
+		{DeltaBinlogSize: -1},
+		{DeleteNumRows: -1},
+		{InsertBinlogCount: -1},
+		{DeltaBinlogCount: -1},
+		{NullCounts: map[int64]int64{100: -1}},
+		{ValidElementCounts: map[int64]int64{101: -2}},
+		{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 0, MemorySize: -3}}}},
+	}
+	for _, badStats := range negativeCases {
+		rawBad, marshalErr := MarshalSegmentManifest(&datapb.SegmentDescription{SegmentId: 7004, Stats: badStats})
+		require.NoError(t, marshalErr)
+		_, parseErr := ParseSegmentManifest(rawBad, SnapshotFormatVersion)
+		require.ErrorIs(t, parseErr, merr.ErrDataIntegrity)
+	}
+
+	// Invalid UTF-8 in proto3 string field triggers MarshalSegmentManifest error.
+	badStatsSeg := &datapb.SegmentDescription{
+		SegmentId: 7005,
+		Stats:     &datapb.Statistics{Formats: []string{"\xff"}},
+	}
+	_, err = MarshalSegmentManifest(badStatsSeg)
+	require.Error(t, err)
+
+	// Convenience wrappers round-trip valid Stats and drop corrupt bytes cleanly.
+	wrapped := ManifestEntryToSegment(SegmentToManifestEntry(segment))
+	assert.True(t, proto.Equal(stats, wrapped.GetStats()))
+	assert.Nil(t, ManifestEntryToSegment(corruptEntry).GetStats())
+}

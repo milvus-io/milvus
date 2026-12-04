@@ -2158,6 +2158,10 @@ message SegmentDescription {
   // manifest index reads when false; old snapshots leave it absent.
   optional bool manifest_has_index = 19;
   FieldLogicalSizes field_logical_sizes = 20;
+  // Aggregate statistics captured from the source segment.
+  // Preserves insert/stats/delta byte counts and resource metadata for
+  // manifest-backed StorageV3 segments whose FieldBinlog arrays are empty.
+  Statistics stats = 21;
 }
 
 message CollectionDescription {
