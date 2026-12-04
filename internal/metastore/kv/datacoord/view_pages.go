@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"strconv"
-	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -33,6 +32,7 @@ import (
 // Zero is an illegal protobuf tag. Small historical and new DataViews remain
 // regular protobufs. A large snapshot is published by a single root write.
 const viewPageMagic = "\x00DV1"
+const retiredViewRoot = "\x00DV-GC"
 const viewPageBytes = 512 << 10
 
 func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, error) {
@@ -59,12 +59,10 @@ func (kc *Catalog) readViewPages(ctx context.Context, key string, root []byte) (
 	}
 	size := binary.BigEndian.Uint64(root[len(viewPageMagic):])
 	digest := root[len(viewPageMagic)+8:]
-	// WalkWithPrefix may include the MetaKv namespace. Load uses relative keys.
-	_, relative, ok := strings.Cut(key, DataViewPrefix+"/")
-	if !ok || size <= viewPageBytes {
+	if size <= viewPageBytes {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid paged DataView key or size at %s", key)
 	}
-	prefix := DataViewPrefix + "/" + relative + "/chunk/" + hex.EncodeToString(digest) + "/"
+	prefix := key + "/chunk/" + hex.EncodeToString(digest) + "/"
 	var data []byte
 	for offset := uint64(0); offset < size; {
 		value, err := kc.MetaKv.Load(ctx, prefix+strconv.FormatUint(offset/viewPageBytes, 10))

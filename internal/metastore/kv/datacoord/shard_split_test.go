@@ -97,3 +97,23 @@ func TestShardSplitPagedViewIntegrityAndCleanup(t *testing.T) {
 	require.NoError(t, c.DropDataView(ctx, 19, v.DataVersion))
 	require.Empty(t, store.values)
 }
+
+func TestRetiredPagedViewAfterInterruptedGC(t *testing.T) {
+	c, _ := newEtcdRecordCatalog(t)
+	ctx := t.Context()
+	v := &viewpb.DataViewOfCollection{CollectionId: 73, DataVersion: &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1}, Shards: []*viewpb.DataViewOfShard{{Vchannel: strings.Repeat("x", 800000)}}}
+	neighbor := proto.CloneOf(v)
+	neighbor.DataVersion.CompactVersion = 10
+	require.NoError(t, c.SaveDataView(ctx, v))
+	require.NoError(t, c.SaveDataView(ctx, neighbor))
+	key := buildDataViewVersionKey(73, 2, 1)
+	// Stop after the first durable transaction, before its final acknowledgement.
+	require.NoError(t, c.MetaKv.MultiSaveAndRemoveWithPrefix(ctx, map[string]string{key: retiredViewRoot}, []string{key + "/chunk/"}))
+	views, err := c.ListDataViews(ctx, 73)
+	require.NoError(t, err)
+	require.Len(t, views, 1)
+	require.True(t, proto.Equal(neighbor, views[0]))
+	_, err = c.MetaKv.Load(ctx, key)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	require.NoError(t, c.DropDataView(ctx, 73, neighbor.DataVersion))
+}
