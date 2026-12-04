@@ -888,6 +888,8 @@ message ShardSplitTaskInfo {
   // Source consuming-acked barrier issued after disallowing delayed Fence appends.
   uint64 fence_probe_time_tick = 22;
   uint64 local_replication_revision = 23; // Configuration revision pinned independently at replicated Prepare.
+  uint64 preflush_time_tick = 24; // Local ManualFlush receipt for preflush_count.
+  view.DataVersion preflush_dataview_version = 25; // Frozen target prewarm version for this batch.
 }
 
 // Immutable chunks are written before publishing their count and checksum in

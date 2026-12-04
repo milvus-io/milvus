@@ -393,6 +393,8 @@ message ManualFlushMessageHeader {
     int64 collection_id = 1;
     uint64 flush_ts     = 2;
     repeated int64 segment_ids   = 3; // the segment ids to be flushed, will be filled by wal shard manager.
+    int64 split_task_id = 4; // Local split preflush only.
+    uint32 split_preflush_round = 5;
 }
 
 // Only routing fields belong in the image. Other collection properties can change
