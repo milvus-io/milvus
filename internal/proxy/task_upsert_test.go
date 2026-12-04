@@ -3370,3 +3370,184 @@ func TestUpsertTask_GenNullableFieldData(t *testing.T) {
 		assert.Nil(t, result)
 	})
 }
+
+func TestUpsertTask_ArrayMaxCapacity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rc := mocks.NewMockRootCoordClient(t)
+	rc.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{
+		Status: merr.Status(nil),
+		ID:     1,
+		Count:  100,
+	}, nil).Maybe()
+	idAllocator, err := allocator.NewIDAllocator(ctx, rc, 0)
+	assert.NoError(t, err)
+	err = idAllocator.Start()
+	assert.NoError(t, err)
+	defer idAllocator.Close()
+
+	collectionName := "test_upsert_array_max_capacity"
+	schema := newSchemaInfo(&schemapb.CollectionSchema{
+		Name: collectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{
+				FieldID:     101,
+				Name:        "spaces",
+				DataType:    schemapb.DataType_Array,
+				ElementType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.MaxLengthKey, Value: "32"},
+					{Key: common.MaxCapacityKey, Value: "1"},
+				},
+			},
+			{
+				FieldID:  102,
+				Name:     "vector",
+				DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.DimKey, Value: "4"},
+				},
+			},
+		},
+	})
+
+	makeStringArrayField := func(values []string) *schemapb.FieldData {
+		return &schemapb.FieldData{
+			FieldName: "spaces",
+			FieldId:   101,
+			Type:      schemapb.DataType_Array,
+			Field: &schemapb.FieldData_Scalars{
+				Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_ArrayData{
+						ArrayData: &schemapb.ArrayArray{
+							ElementType: schemapb.DataType_VarChar,
+							Data: []*schemapb.ScalarField{
+								{
+									Data: &schemapb.ScalarField_StringData{
+										StringData: &schemapb.StringArray{Data: values},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	makePKField := func() *schemapb.FieldData {
+		return &schemapb.FieldData{
+			FieldName: "id",
+			FieldId:   100,
+			Type:      schemapb.DataType_Int64,
+			Field: &schemapb.FieldData_Scalars{
+				Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{
+						LongData: &schemapb.LongArray{Data: []int64{1}},
+					},
+				},
+			},
+		}
+	}
+
+	makeVectorField := func() *schemapb.FieldData {
+		return &schemapb.FieldData{
+			FieldName: "vector",
+			FieldId:   102,
+			Type:      schemapb.DataType_FloatVector,
+			Field: &schemapb.FieldData_Vectors{
+				Vectors: &schemapb.VectorField{
+					Dim: 4,
+					Data: &schemapb.VectorField_FloatVector{
+						FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}},
+					},
+				},
+			},
+		}
+	}
+
+	newTask := func(fields []*schemapb.FieldData, partial bool) *upsertTask {
+		return &upsertTask{
+			ctx:            ctx,
+			collectionName: collectionName,
+			schema:         schema,
+			req: &milvuspb.UpsertRequest{
+				CollectionName: collectionName,
+				FieldsData:     fields,
+				NumRows:        1,
+				PartialUpdate:  partial,
+			},
+			upsertMsg: &msgstream.UpsertMsg{
+				InsertMsg: &msgstream.InsertMsg{
+					InsertRequest: &msgpb.InsertRequest{
+						Base:           commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Insert)),
+						CollectionName: collectionName,
+						PartitionName:  Params.CommonCfg.DefaultPartitionName.GetValue(),
+						Version:        msgpb.InsertDataVersion_ColumnBased,
+						FieldsData:     fields,
+						NumRows:        1,
+					},
+				},
+				DeleteMsg: &msgstream.DeleteMsg{
+					DeleteRequest: &msgpb.DeleteRequest{
+						Base:           commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Delete)),
+						CollectionName: collectionName,
+						PartitionName:  Params.CommonCfg.DefaultPartitionName.GetValue(),
+					},
+				},
+			},
+			idAllocator: idAllocator,
+			node:        &Proxy{},
+			result:      &milvuspb.MutationResult{},
+		}
+	}
+
+	t.Run("full_upsert_within_capacity", func(t *testing.T) {
+		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a"}), makeVectorField()}, false)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
+		assert.NoError(t, err)
+	})
+
+	t.Run("full_upsert_exceeds_capacity", func(t *testing.T) {
+		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a", "b"}), makeVectorField()}, false)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+	})
+
+	t.Run("partial_upsert_within_capacity", func(t *testing.T) {
+		mockQueryResult := &milvuspb.QueryResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a"}), makeVectorField()},
+		}
+		mockRetrieve := mockey.Mock(retrieveByPKs).Return(mockQueryResult, segcore.StorageCost{}, nil).Build()
+		defer mockRetrieve.UnPatch()
+
+		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"b"})}, true)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
+		assert.NoError(t, err)
+	})
+
+	t.Run("partial_upsert_exceeds_capacity", func(t *testing.T) {
+		mockQueryResult := &milvuspb.QueryResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a"}), makeVectorField()},
+		}
+		mockRetrieve := mockey.Mock(retrieveByPKs).Return(mockQueryResult, segcore.StorageCost{}, nil).Build()
+		defer mockRetrieve.UnPatch()
+
+		task := newTask([]*schemapb.FieldData{makePKField(), makeStringArrayField([]string{"a", "b"})}, true)
+		err := task.prepareUpsert(ctx)
+		assert.NoError(t, err)
+		err = task.insertPreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+	})
+}
