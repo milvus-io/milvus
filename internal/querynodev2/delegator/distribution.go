@@ -18,6 +18,7 @@ package delegator
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/samber/lo"
@@ -217,7 +218,8 @@ func (d *distribution) PinReadableSegments(requiredLoadRatio float64, partitions
 			return SnapshotItem{
 				NodeID: item.NodeID,
 				Segments: lo.Filter(item.Segments, func(entry SegmentEntry, _ int) bool {
-					return d.queryView.sealedSegmentRowCount[entry.SegmentID] > 0
+					// Offline entries are represented once below, as unloaded.
+					return !entry.Offline && d.queryView.sealedSegmentRowCount[entry.SegmentID] > 0
 				}),
 			}
 		})
@@ -227,10 +229,19 @@ func (d *distribution) PinReadableSegments(requiredLoadRatio float64, partitions
 	}
 
 	if len(d.queryView.unloadedSealedSegments) > 0 {
+		unloaded := d.queryView.unloadedSealedSegments
+		if len(partitions) > 0 {
+			unloaded = lo.Filter(unloaded, func(entry SegmentEntry, _ int) bool {
+				known, ok := d.sealedSegments[entry.SegmentID]
+				// Truly missing segments have no known partition; retain them
+				// conservatively in the coverage denominator.
+				return !ok || slices.Contains(partitions, known.PartitionID)
+			})
+		}
 		// append distribution of unloaded segment
 		sealed = append(sealed, SnapshotItem{
 			NodeID:   -1,
-			Segments: d.queryView.unloadedSealedSegments,
+			Segments: unloaded,
 		})
 	}
 
