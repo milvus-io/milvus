@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -742,4 +743,229 @@ func TestEstimateSegmentLoadingResourceExternalTextMatchReads(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSkipRawDataBinlogsAndStorageV3Rule(t *testing.T) {
+	paramtable.Init()
+
+	schema := &schemapb.CollectionSchema{
+		Name: "multi_raw_and_v3_test",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+			{FieldID: 103, Name: "val2", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+		},
+	}
+
+	// Multi-field binlog group: skipped iff every child field can skip raw data,
+	// and never skipped when PreferFieldDataWhenIndexHasRawData is true.
+	mkGroup := func(groupMem int64, bothIndexed bool) *querypb.SegmentLoadInfo {
+		infos := []*querypb.FieldIndexInfo{
+			{
+				FieldID:        101,
+				IndexID:        1,
+				BuildID:        11,
+				IndexSize:      50,
+				IndexFilePaths: []string{"val_trie"},
+				IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+			},
+		}
+		if bothIndexed {
+			infos = append(infos, &querypb.FieldIndexInfo{
+				FieldID:        103,
+				IndexID:        4,
+				BuildID:        14,
+				IndexSize:      50,
+				IndexFilePaths: []string{"val2_trie"},
+				IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+			})
+		}
+		return &querypb.SegmentLoadInfo{
+			CollectionID: 1,
+			PartitionID:  2,
+			SegmentID:    3,
+			NumOfRows:    10,
+			BinlogPaths: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{101, 103}, Binlogs: []*datapb.Binlog{{MemorySize: groupMem, LogSize: groupMem, EntriesNum: 10}}},
+			},
+			IndexInfos: infos,
+		}
+	}
+	partialZero, err := EstimateSegmentFinalResource(context.Background(), schema, mkGroup(0, false), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	partialWithGroup, err := EstimateSegmentFinalResource(context.Background(), schema, mkGroup(500, false), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, partialWithGroup.MemoryBytes-partialZero.MemoryBytes, "partially covered group must keep raw column")
+
+	fullZero, err := EstimateSegmentFinalResource(context.Background(), schema, mkGroup(0, true), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	fullWithGroup, err := EstimateSegmentFinalResource(context.Background(), schema, mkGroup(500, true), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, fullZero.MemoryBytes, fullWithGroup.MemoryBytes, "fully covered group skips raw column")
+
+	preferWithGroup, err := EstimateSegmentFinalResource(context.Background(), schema, mkGroup(500, true), SegmentFinalEstimateOptions{PreferFieldDataWhenIndexHasRawData: true}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, preferWithGroup.MemoryBytes-fullZero.MemoryBytes, "PreferFieldDataWhenIndexHasRawData keeps raw column")
+
+	// Non-StorageV3: 1 scalar index with raw data skips column 101; >=2 scalar indexes keep column 101.
+	mkNonV3 := func(valMem int64, twoIndexes bool) *querypb.SegmentLoadInfo {
+		infos := []*querypb.FieldIndexInfo{
+			{
+				FieldID:        101,
+				IndexID:        1,
+				BuildID:        11,
+				IndexSize:      50,
+				IndexFilePaths: []string{"val_trie"},
+				IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+			},
+		}
+		if twoIndexes {
+			infos = append(infos, &querypb.FieldIndexInfo{
+				FieldID:        101,
+				IndexID:        2,
+				BuildID:        12,
+				IndexSize:      50,
+				IndexFilePaths: []string{"val_sort"},
+				IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+			})
+		}
+		return &querypb.SegmentLoadInfo{
+			CollectionID: 1,
+			PartitionID:  2,
+			SegmentID:    3,
+			NumOfRows:    10,
+			BinlogPaths: []*datapb.FieldBinlog{
+				{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 80, LogSize: 80, EntriesNum: 10}}},
+				{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: valMem, LogSize: valMem, EntriesNum: 10}}},
+			},
+			IndexInfos: infos,
+		}
+	}
+
+	singleZero, err := EstimateSegmentFinalResource(context.Background(), schema, mkNonV3(0, false), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	singleWithCol, err := EstimateSegmentFinalResource(context.Background(), schema, mkNonV3(600, false), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, singleZero.MemoryBytes, singleWithCol.MemoryBytes, "single scalar index with raw data skips non-StorageV3 column")
+
+	multiZero, err := EstimateSegmentFinalResource(context.Background(), schema, mkNonV3(0, true), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	multiWithCol, err := EstimateSegmentFinalResource(context.Background(), schema, mkNonV3(600, true), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	// VarChar doubles memory (600 * 2 = 1200) when >=2 indexes exist on field 101.
+	require.EqualValues(t, 1200, multiWithCol.MemoryBytes-multiZero.MemoryBytes)
+
+	multiLoadZero, err := EstimateSegmentLoadingResource(context.Background(), schema, mkNonV3(0, true), SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	multiLoadWithCol, err := EstimateSegmentLoadingResource(context.Background(), schema, mkNonV3(600, true), SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Greater(t, multiLoadWithCol.MemoryBytes, multiLoadZero.MemoryBytes)
+
+	// StorageV3: scalar column group is NEVER skipped even with a single index with raw data,
+	// whereas vector column group IS skipped when its vector index carries raw data (FLAT).
+	mkV3 := func(valMem, vecMem int64) *querypb.SegmentLoadInfo {
+		return &querypb.SegmentLoadInfo{
+			CollectionID:   1,
+			PartitionID:    2,
+			SegmentID:      3,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV3,
+			BinlogPaths: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{MemorySize: 80, LogSize: 80, EntriesNum: 10}}},
+				{FieldID: 1, ChildFields: []int64{101}, Binlogs: []*datapb.Binlog{{MemorySize: valMem, LogSize: valMem, EntriesNum: 10}}},
+				{FieldID: 2, ChildFields: []int64{102}, Binlogs: []*datapb.Binlog{{MemorySize: vecMem, LogSize: vecMem, EntriesNum: 10}}},
+			},
+			IndexInfos: []*querypb.FieldIndexInfo{
+				{
+					FieldID:        101,
+					IndexID:        1,
+					BuildID:        11,
+					IndexSize:      50,
+					IndexFilePaths: []string{"val_trie"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+				},
+				{
+					FieldID:             102,
+					IndexID:             3,
+					BuildID:             13,
+					IndexSize:           160,
+					CurrentIndexVersion: 1,
+					IndexFilePaths:      []string{"vec_flat"},
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: "FLAT"},
+						{Key: common.MetricTypeKey, Value: metric.L2},
+					},
+				},
+			},
+		}
+	}
+
+	v3Base, err := EstimateSegmentFinalResource(context.Background(), schema, mkV3(0, 0), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	v3WithVecOnly, err := EstimateSegmentFinalResource(context.Background(), schema, mkV3(0, 800), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, v3Base.MemoryBytes, v3WithVecOnly.MemoryBytes, "StorageV3 skips vector column group when vector index has raw data")
+
+	v3WithScalar, err := EstimateSegmentFinalResource(context.Background(), schema, mkV3(600, 800), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1200, v3WithScalar.MemoryBytes-v3WithVecOnly.MemoryBytes, "StorageV3 never skips scalar column group")
+}
+
+func TestPrimaryKeyColumnNeverSkippedEvenWhenAllIndexesHaveRawData(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Name: "pk_raw_test",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+		},
+	}
+	mkLoadInfo := func(pkMem, valMem int64) *querypb.SegmentLoadInfo {
+		return &querypb.SegmentLoadInfo{
+			CollectionID: 1,
+			PartitionID:  2,
+			SegmentID:    3,
+			NumOfRows:    10,
+			BinlogPaths: []*datapb.FieldBinlog{
+				{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: pkMem, LogSize: pkMem, EntriesNum: 10}}},
+				{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: valMem, LogSize: valMem, EntriesNum: 10}}},
+			},
+			IndexInfos: []*querypb.FieldIndexInfo{
+				{
+					FieldID:        100,
+					IndexID:        1,
+					BuildID:        11,
+					IndexSize:      50,
+					IndexFilePaths: []string{"pk_trie"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+				},
+				{
+					FieldID:        101,
+					IndexID:        2,
+					BuildID:        12,
+					IndexSize:      50,
+					IndexFilePaths: []string{"val_trie"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "TRIE"}},
+				},
+			},
+		}
+	}
+
+	baseFinal, err := EstimateSegmentFinalResource(context.Background(), schema, mkLoadInfo(0, 600), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	withPKFinal, err := EstimateSegmentFinalResource(context.Background(), schema, mkLoadInfo(400, 600), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	// Non-PK val (600) is skipped because TRIE provides raw data; changing valMem to 0 leaves usage unchanged.
+	zeroValFinal, err := EstimateSegmentFinalResource(context.Background(), schema, mkLoadInfo(400, 0), SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, zeroValFinal.MemoryBytes, withPKFinal.MemoryBytes)
+	// PK (400 * 2 for doubleMemoryDataField VarChar = 800) is NEVER skipped.
+	require.EqualValues(t, 800, withPKFinal.MemoryBytes-baseFinal.MemoryBytes)
+
+	baseLoading, err := EstimateSegmentLoadingResource(context.Background(), schema, mkLoadInfo(0, 600), SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	withPKLoading, err := EstimateSegmentLoadingResource(context.Background(), schema, mkLoadInfo(400, 600), SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 800, withPKLoading.MemoryBytes-baseLoading.MemoryBytes)
 }

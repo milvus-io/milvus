@@ -119,23 +119,42 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-void
-PhyNullExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyNullExpr::GetIndexRequirement() const {
     // Element validity is read from raw data; a field without null elements
     // is not read at all.
-    if (expr_->column_.element_level_ ||
-        IsVectorDataType(expr_->column_.data_type_)) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable || expr_->column_.element_level_ ||
+        IsVectorDataType(expr_->column_.data_type_) ||
+        expr_->column_.data_type_ == DataType::JSON) {
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
-    req.value_type = expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
-    if (SelectedIndexIsNested()) {
-        ClearSelectedIndex();
+    req.value_type = expr_->column_.data_type_ == DataType::ARRAY
+                         ? expr_->column_.element_type_
+                         : expr_->column_.data_type_;
+    return req;
+}
+
+void
+PhyNullExpr::DetermineExecPath() {
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable) {
+        is_constant_folded_ = true;
         exec_path_ = ExprExecPath::RawData;
+        return;
     }
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
 }
 
 void
@@ -162,6 +181,10 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
     if (expr_->column_.element_level_ ||
         IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
         return false;
+    }
+    if (!expr_->column_.nullable_) {
+        EnsureExecPathDetermined();
+        return true;
     }
     return SegmentExpr::CanExecuteAllAtOnce();
 }

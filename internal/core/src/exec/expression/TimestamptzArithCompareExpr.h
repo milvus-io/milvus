@@ -64,6 +64,18 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
         return false;
     }
 
+    void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            out.push_back(IndexAccess{
+                .field_id = field_id_,
+                .is_json = field_type_ == DataType::JSON,
+                .ran_selector = false,
+            });
+        }
+        Expr::CollectIndexAccesses(out);
+    }
+
     std::string
     ToString() const override;
 

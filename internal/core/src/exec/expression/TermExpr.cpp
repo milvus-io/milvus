@@ -1232,8 +1232,64 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     return res_vec;
 }
 
+std::optional<ExprIndexRequirement>
+PhyTermFilterExpr::GetIndexRequirement() const {
+    if ((expr_->column_.element_level_ ||
+         (expr_->column_.data_type_ == DataType::JSON &&
+          !expr_->is_in_field_)) &&
+        expr_->vals_.empty()) {
+        return std::nullopt;
+    }
+    if (expr_->column_.data_type_ == DataType::JSON &&
+        expr_->vals_.size() > 1) {
+        const auto expected_type = expr_->vals_[0].val_case();
+        for (size_t i = 1; i < expr_->vals_.size(); ++i) {
+            if (expr_->vals_[i].val_case() != expected_type) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    if (expr_->column_.data_type_ == DataType::JSON && expr_->is_in_field_) {
+        return std::nullopt;
+    }
+
+    auto data_type = expr_->column_.data_type_;
+    if (expr_->column_.element_level_) {
+        data_type = expr_->column_.element_type_;
+    }
+
+    // ARRAY type cannot use scalar index.
+    if (data_type == DataType::ARRAY) {
+        return std::nullopt;
+    }
+
+    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
+        expr_->vals_[0].val_case() ==
+            proto::plan::GenericValue::ValCase::kInt64Val) {
+        if (std::any_of(
+                expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                    return !IsInt64SafeForJsonDoubleIndex(val.int64_val());
+                })) {
+            return std::nullopt;
+        }
+    }
+
+    auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
+    return req;
+}
+
 void
 PhyTermFilterExpr::DetermineExecPath() {
+    if ((expr_->column_.element_level_ ||
+         (expr_->column_.data_type_ == DataType::JSON &&
+          !expr_->is_in_field_)) &&
+        expr_->vals_.empty()) {
+        is_constant_folded_ = true;
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
     // Validate before execution-path selection or asynchronous prefetch can
     // consume values using the type selected from vals_[0].
     if (expr_->column_.data_type_ == DataType::JSON &&
@@ -1252,47 +1308,24 @@ PhyTermFilterExpr::DetermineExecPath() {
     }
 
     // PkIndex
-    if (is_pk_field_) {
+    if (is_pk_field_ && !HasHintForField(index_hints_, field_id_)) {
         exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    if (expr_->column_.data_type_ == DataType::JSON && expr_->is_in_field_) {
-        exec_path_ = ExprExecPath::RawData;
         return;
     }
 
     // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
     // index below serves this expression; see SegmentExpr::
     // FallbackToJsonStatsIfEligible().
-
-    auto data_type = expr_->column_.data_type_;
-    if (expr_->column_.element_level_) {
-        data_type = expr_->column_.element_type_;
-    }
-
-    // ARRAY type cannot use scalar index.
-    if (data_type == DataType::ARRAY) {
-        exec_path_ = ExprExecPath::RawData;
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ =
+            is_pk_field_ ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
-
-    auto req = MakeIndexRequirement(RequiredReader::Predicate);
-    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
-        expr_->vals_[0].val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val) {
-        if (std::any_of(expr_->vals_.begin(),
-                        expr_->vals_.end(),
-                        [this](const auto& val) {
-                            return !IsInt64SafeForJsonDoubleIndex(
-                                val.int64_val());
-                        })) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
-        }
+    if (!SelectAndCreateIndexReader(*req, /*hinted_only=*/is_pk_field_) &&
+        is_pk_field_) {
+        exec_path_ = ExprExecPath::PkIndex;
     }
-    SelectAndCreateIndexReader(req);
 }
 
 void

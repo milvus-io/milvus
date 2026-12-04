@@ -287,12 +287,19 @@ class SegmentInterface {
     // inspect registrations must use IndexRegistrations instead.
     virtual FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
-                           FieldId field_id) const = 0;
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
 
     // Reads registrations without initializing lazy indexes. Used for lifecycle
     // operations, vector-index lookup, and feature accounting.
     virtual std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const = 0;
+
+    // Reads registrations with any already-known or static capability without
+    // initializing lazy indexes.
+    virtual std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const = 0;
 
     // Creates a sealed request reader. Missing keys return nullptr;
     // initialization failures propagate. The reader retains its Index version.

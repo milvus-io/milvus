@@ -207,22 +207,35 @@ class PhyMembershipFilterExpr : public SegmentExpr {
             exec_path_ = ExprExecPath::RawData;
             return;
         }
-        // No raw data. Try to select an index that can reverse-look-up the
-        // stored values. Selection is metadata-only, so both halves must be
-        // checked: the requirement pins one inventory entry exposing a typed
-        // value-lookup reader, and IndexSupportsReverseLookup() then confirms
-        // the reader really is typed for this column and that the entry
-        // advertises a cheap per-row lookup.
-        auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
-        req.value_type = expr_->column_.data_type_;
-        if (SelectAndCreateIndexReader(req) && IndexSupportsReverseLookup()) {
+        const auto dt = expr_->column_.data_type_;
+        const bool supported_type =
+            dt == DataType::INT8 || dt == DataType::INT16 ||
+            dt == DataType::INT32 || dt == DataType::INT64 ||
+            (dt == DataType::VARCHAR && ProbePolicy::kSupportsVarChar);
+        if (!supported_type) {
+            exec_path_ = ExprExecPath::RawData;
             return;
         }
-        ClearSelectedIndex();
-        // No raw data and no usable index: keep RawData. ExecVisitorImpl
-        // detects this (!has_data_rows_at_init_, not UseIndexCursor()) and throws
-        // a clear SegcoreError instead of asserting.
-        exec_path_ = ExprExecPath::RawData;
+        // No raw data: select an index that exposes typed stored values with a
+        // cheap (non-O(cardinality)) per-row reverse lookup before pinning.
+        auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
+        req.value_type = dt;
+        // No raw data and no usable index: SelectAndCreateIndexReader leaves
+        // exec_path_ on RawData; ExecVisitorImpl detects this and throws a
+        // clear SegcoreError instead of asserting.
+        SelectAndCreateIndexReader(req);
+    }
+
+    void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override {
+        if (index_hints_ != nullptr && !index_hints_->empty()) {
+            out.push_back(IndexAccess{
+                .field_id = field_id_,
+                .is_json = field_type_ == DataType::JSON,
+                .ran_selector = false,
+            });
+        }
+        Expr::CollectIndexAccesses(out);
     }
 
     bool
@@ -278,67 +291,14 @@ class PhyMembershipFilterExpr : public SegmentExpr {
 
     // Probe a JSON field at the column's nested path, hashing each value by
     // its runtime type. Data-path only: no scalar index offers a per-row
-    // reverse lookup for JSON paths, so IndexSupportsReverseLookup() is false
-    // for JSON and DetermineExecPath() never commits to ScalarIndex.
+    // reverse lookup for JSON paths, so DetermineExecPath() never commits to
+    // ScalarIndex for JSON.
     // Instantiated only for policies with kSupportsJson: as a member template
     // it is never implicitly instantiated when its call site was discarded,
     // nor by the class's explicit instantiations.
     template <typename Dummy = void>
     VectorPtr
     ExecVisitorImplJson(EvalCtx& context);
-
-    // True iff the selected index is usable for the per-row reverse-lookup
-    // probe: it must (1) expose the stored values through a typed
-    // IScalarValueReader AND (2) do so cheaply. A BITMAP index without its
-    // offset cache reverse-looks-up in O(cardinality) per row, which would
-    // turn the index-only probe into an O(rows * cardinality) scan — the
-    // inventory reports that as caps.cheap_value_lookup == false, so such an
-    // entry is excluded here and the filter falls through to the clear
-    // "no usable index" error instead of silently running billions of checks.
-    bool
-    IndexSupportsReverseLookup() const {
-        if (!selected_index_entry_.has_value() ||
-            !selected_index_entry_->caps.cheap_value_lookup) {
-            return false;
-        }
-        switch (expr_->column_.data_type_) {
-            case DataType::INT8:
-                return IndexUsableForReverseLookup<int8_t>();
-            case DataType::INT16:
-                return IndexUsableForReverseLookup<int16_t>();
-            case DataType::INT32:
-                return IndexUsableForReverseLookup<int32_t>();
-            case DataType::INT64:
-                return IndexUsableForReverseLookup<int64_t>();
-            case DataType::VARCHAR:
-                if constexpr (ProbePolicy::kSupportsVarChar) {
-                    return IndexUsableForReverseLookup<std::string>();
-                } else {
-                    return false;
-                }
-            default:
-                return false;
-        }
-    }
-
-    // Both gates for the reverse-lookup path: recoverable raw values through a
-    // typed value reader, and a cheap (non-O(cardinality)) per-row lookup.
-    // STL_SORT (O(1)) and MARISA (O(strlen)) advertise a cheap lookup;
-    // BITMAP-without-offset-cache (and a HYBRID wrapping it) do not.
-    template <typename T>
-    bool
-    IndexUsableForReverseLookup() const {
-        return IndexHasRawData<T>() && IndexSupportsFastReverseLookup<T>();
-    }
-
-    // Metadata-only half of the gate: the inventory entry's declared
-    // reverse-lookup cost, checked without touching the index object.
-    template <typename T>
-    bool
-    IndexSupportsFastReverseLookup() const {
-        return selected_index_entry_.has_value() &&
-               selected_index_entry_->caps.cheap_value_lookup;
-    }
 
  private:
     std::shared_ptr<const LogicalExpr> expr_;

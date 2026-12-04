@@ -1163,18 +1163,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
     return res;
 }
 
-void
-PhyBinaryRangeFilterExpr::DetermineExecPath() {
-    // PkIndex (binary range only supports PK on sealed segments)
-    if (is_pk_field_ && segment_->type() == SegmentType::Sealed) {
-        exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
-    // index below serves this expression; see SegmentExpr::
-    // FallbackToJsonStatsIfEligible().
-
+std::optional<ExprIndexRequirement>
+PhyBinaryRangeFilterExpr::GetIndexRequirement() const {
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         data_type = expr_->column_.element_type_;
@@ -1194,22 +1184,43 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
                  expr_->lower_val_) ||
              JsonNumericBoundRequiresPreciseInt64Comparison(expr_->upper_val_));
         if (requires_precise_int64_comparison) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
     }
 
     // ARRAY type cannot use scalar index.
     if (data_type == DataType::ARRAY) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.is_range = true;
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndCreateIndexReader(req);
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
+    return req;
+}
+
+void
+PhyBinaryRangeFilterExpr::DetermineExecPath() {
+    // PkIndex (binary range only supports PK on sealed segments)
+    const bool use_pk_fallback =
+        is_pk_field_ && segment_->type() == SegmentType::Sealed;
+    if (use_pk_fallback && !HasHintForField(index_hints_, field_id_)) {
+        exec_path_ = ExprExecPath::PkIndex;
         return;
+    }
+
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index below serves this expression; see SegmentExpr::
+    // FallbackToJsonStatsIfEligible().
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ =
+            use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
+        return;
+    }
+    if (!SelectAndCreateIndexReader(*req, /*hinted_only=*/use_pk_fallback) &&
+        use_pk_fallback) {
+        exec_path_ = ExprExecPath::PkIndex;
     }
 }
 

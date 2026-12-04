@@ -151,8 +151,6 @@ func cloneFieldConfigs(fields []*viewpb.LoadFieldConfig) []*viewpb.LoadFieldConf
 }
 
 // FieldsFromMessage converts WAL intent into independent QueryView requirements.
-// Publication resolves the complete selected index set from DataCoord, since the
-// historical WAL message expresses at most one index per field.
 func FieldsFromMessage(fields []*messagespb.LoadFieldConfig) []*viewpb.LoadFieldConfig {
 	if fields == nil {
 		return nil
@@ -168,9 +166,7 @@ func FieldsFromMessage(fields []*messagespb.LoadFieldConfig) []*viewpb.LoadField
 	return out
 }
 
-// FieldsToMessage projects load intent into the existing WAL message. Its scalar
-// index hint is not the authoritative QueryView index selection; publication
-// resolves every selected index from committed metadata.
+// FieldsToMessage projects QueryView load field configs into WAL messages.
 func FieldsToMessage(fields []*viewpb.LoadFieldConfig) []*messagespb.LoadFieldConfig {
 	if fields == nil {
 		return nil

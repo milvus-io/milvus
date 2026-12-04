@@ -173,12 +173,145 @@ SegmentExpr::~SegmentExpr() {
 }
 
 void
+ExprSet::ValidateStrictIndexHints() {
+    if (!NeedsStrictIndexHintValidation()) {
+        return;
+    }
+    strict_hints_validated_ = true;
+    if (query_context_ == nullptr || query_context_->get_active_count() <= 0 ||
+        query_context_->get_segment() == nullptr) {
+        return;
+    }
+    const auto& hints = query_context_->get_plan_options().index_hints;
+    if (hints.empty()) {
+        return;
+    }
+
+    std::vector<IndexAccess> accesses;
+    for (const auto& root : exprs_) {
+        if (root != nullptr) {
+            root->CollectIndexAccesses(accesses);
+        }
+    }
+    if (accesses.empty()) {
+        return;
+    }
+
+    auto matches_registration =
+        [](const IndexAccess& access,
+           const segcore::IndexRegistration& reg) -> bool {
+        if (reg.key.field_id != access.field_id) {
+            return false;
+        }
+        const bool reg_is_json =
+            reg.json_cast_type.data_type() != JsonCastType::DataType::UNKNOWN;
+        if (!access.is_json) {
+            return !reg_is_json;
+        }
+        return reg_is_json && reg.json_path == access.json_path;
+    };
+
+    auto is_hinted_id =
+        [&](const segcore::IndexRegistration& target_reg,
+            const std::vector<segcore::IndexRegistration>& field_regs,
+            const std::optional<int64_t>& id) -> bool {
+        if (!id.has_value()) {
+            return false;
+        }
+        const FieldId field_id = target_reg.key.field_id;
+        const bool in_hints = std::any_of(
+            hints.begin(), hints.end(), [&](const IndexHintOption& h) {
+                return h.field_id == field_id.get() && h.index_id == *id;
+            });
+        if (!in_hints) {
+            return false;
+        }
+        const bool target_is_json = target_reg.json_cast_type.data_type() !=
+                                    JsonCastType::DataType::UNKNOWN;
+        if (!target_is_json) {
+            return true;
+        }
+        const auto consumed_target = segcore::IndexIdentity::PreBuiltIndex(*id);
+        const auto consumed_it =
+            std::find_if(field_regs.begin(),
+                         field_regs.end(),
+                         [&](const segcore::IndexRegistration& r) {
+                             return r.key.identity == consumed_target;
+                         });
+        if (consumed_it == field_regs.end()) {
+            return false;
+        }
+        return consumed_it->json_path == target_reg.json_path;
+    };
+
+    // Strict mode enforces hint consumption on sealed segments that have loaded
+    // the hinted index; unloaded, growing, or small unindexed segments carry no
+    // matching PreBuiltIndex registration and pass through with normal selection.
+    const auto* segment = query_context_->get_segment();
+    for (const auto& hint : hints) {
+        const auto regs = segment->IndexRegistrations(FieldId(hint.field_id));
+        const auto target =
+            segcore::IndexIdentity::PreBuiltIndex(hint.index_id);
+        const auto reg_it =
+            std::find_if(regs.begin(), regs.end(), [&](const auto& reg) {
+                return reg.key.identity == target;
+            });
+        if (reg_it == regs.end()) {
+            continue;
+        }
+
+        bool any_matching_access = false;
+        bool consumed_hint = false;
+        bool saw_unindexed_raw_expr = false;
+        DeclineReason best_reason = DeclineReason::kNone;
+
+        for (const auto& access : accesses) {
+            if (!matches_registration(access, *reg_it)) {
+                continue;
+            }
+            any_matching_access = true;
+            if (is_hinted_id(*reg_it, regs, access.consumed_index_id)) {
+                consumed_hint = true;
+                break;
+            }
+            if (!access.ran_selector) {
+                saw_unindexed_raw_expr = true;
+            }
+            if (access.hint_reject_reason > best_reason) {
+                best_reason = access.hint_reject_reason;
+            }
+        }
+
+        if (!any_matching_access || consumed_hint) {
+            continue;
+        }
+
+        std::string_view reason_text;
+        if (best_reason != DeclineReason::kNone) {
+            reason_text = ToString(best_reason);
+        } else if (saw_unindexed_raw_expr) {
+            reason_text = "expression requires raw data scan";
+        } else {
+            reason_text = ToString(DeclineReason::kCapabilityMismatch);
+        }
+        ThrowInfo(InvalidParameter,
+                  "index_hints cannot be satisfied on field {} (strict mode): "
+                  "{}",
+                  hint.field_id,
+                  reason_text);
+    }
+}
+
+void
 ExprSet::Eval(int32_t begin,
               int32_t end,
               bool initialize,
               EvalCtx& context,
               std::vector<VectorPtr>& results) {
     tracer::AutoSpan span("ExprSet::Eval", tracer::GetRootSpan(), true);
+    if (NeedsStrictIndexHintValidation()) {
+        ValidateStrictIndexHints();
+    }
 
     results.resize(exprs_.size());
     auto* exec_ctx = context.get_exec_context();
@@ -229,37 +362,51 @@ CreateTTLFieldFilterExpression(QueryContext* query_context) {
 
     // The comparison and its enclosing OR depend on the request's physical
     // time. Skip their result-cache work, but leave the stable IS NULL child
-    // and the user filter under their normal cache policies.
+    // and the user filter under their normal cache policies. Internal TTL
+    // predicates also never inherit user index_hints / strict enforcement.
     ttl_greater_expr->SetResultCacheAllowed(false);
     ttl_or_expr->SetResultCacheAllowed(false);
+    ttl_or_expr->SetIndexHintsAllowed(false);
 
     return ttl_or_expr;
 }
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints);
 
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_candidate,
-                   bool enable_constant_folding) {
+                   bool enable_constant_folding,
+                   bool apply_index_hints) {
     std::vector<std::shared_ptr<Expr>> exprs;
     exprs.reserve(sources.size());
 
-    // Create TTL filter expression if schema has TTL field
-    auto ttl_expr =
-        CreateTTLFieldFilterExpression(context->get_query_context());
+    auto* query_context = context->get_query_context();
+    const auto& plan_hints = query_context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (apply_index_hints && !plan_hints.empty()) ? &plan_hints : nullptr;
 
-    // Merge TTL expression with the first source expression if TTL exists
+    // Create TTL filter expression if schema has TTL field.
+    auto ttl_expr = CreateTTLFieldFilterExpression(query_context);
+
+    // Merge TTL expression with the first source expression if TTL exists.
     for (size_t i = 0; i < sources.size(); ++i) {
         expr::TypedExprPtr expr_to_compile = sources[i];
         if (i == 0 && ttl_expr != nullptr) {
-            // Merge TTL expression with the first expression using AND
             expr_to_compile = std::make_shared<expr::LogicalBinaryExpr>(
                 expr::LogicalBinaryExpr::OpType::And, sources[i], ttl_expr);
         }
-        exprs.emplace_back(CompileExpression(expr_to_compile,
-                                             context->get_query_context(),
-                                             flatten_candidate,
-                                             enable_constant_folding));
+        exprs.emplace_back(CompileExpressionImpl(expr_to_compile,
+                                                 query_context,
+                                                 flatten_candidate,
+                                                 enable_constant_folding,
+                                                 index_hints));
     }
 
     if (OPTIMIZE_EXPR_ENABLED.load()) {
@@ -267,7 +414,6 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
     }
 
     if (ExprResCacheManager::IsEnabled()) {
-        auto* query_context = context->get_query_context();
         DecorateRawExprCache(exprs,
                              query_context->get_op_context(),
                              query_context->get_enable_sub_expr_cache_write());
@@ -313,7 +459,8 @@ static void
 FlattenInput(const expr::TypedExprPtr& input,
              const std::string& flatten_call,
              std::vector<expr::TypedExprPtr>& flat) {
-    if (IsCall(input, flatten_call) && AllInputTypeEqual(input)) {
+    if (IsCall(input, flatten_call) && AllInputTypeEqual(input) &&
+        input->IsIndexHintsAllowed()) {
         for (auto& child : input->inputs()) {
             FlattenInput(child, flatten_call, flat);
         }
@@ -322,10 +469,11 @@ FlattenInput(const expr::TypedExprPtr& input,
     }
 }
 
-std::vector<ExprPtr>
-CompileInputs(const expr::TypedExprPtr& expr,
-              QueryContext* context,
-              const std::unordered_set<std::string>& flatten_cadidates) {
+static std::vector<ExprPtr>
+CompileInputsImpl(const expr::TypedExprPtr& expr,
+                  QueryContext* context,
+                  const std::unordered_set<std::string>& flatten_cadidates,
+                  const std::vector<IndexHintOption>* index_hints) {
     std::vector<ExprPtr> compiled_inputs;
     auto flatten = ShouldFlatten(expr);
     for (auto& input : expr->inputs()) {
@@ -338,16 +486,31 @@ CompileInputs(const expr::TypedExprPtr& expr,
                 std::vector<expr::TypedExprPtr> flat_exprs;
                 FlattenInput(input, flatten.value(), flat_exprs);
                 for (auto& flat_input : flat_exprs) {
-                    compiled_inputs.push_back(CompileExpression(
-                        flat_input, context, flatten_cadidates, false));
+                    compiled_inputs.push_back(
+                        CompileExpressionImpl(flat_input,
+                                              context,
+                                              flatten_cadidates,
+                                              false,
+                                              index_hints));
                 }
             } else {
-                compiled_inputs.push_back(CompileExpression(
-                    input, context, flatten_cadidates, false));
+                compiled_inputs.push_back(CompileExpressionImpl(
+                    input, context, flatten_cadidates, false, index_hints));
             }
         }
     }
     return compiled_inputs;
+}
+
+std::vector<ExprPtr>
+CompileInputs(const expr::TypedExprPtr& expr,
+              QueryContext* context,
+              const std::unordered_set<std::string>& flatten_cadidates) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints =
+        (expr->IsIndexHintsAllowed() && !plan_hints.empty()) ? &plan_hints
+                                                             : nullptr;
+    return CompileInputsImpl(expr, context, flatten_cadidates, index_hints);
 }
 
 ExprPtr
@@ -355,8 +518,26 @@ CompileExpression(const expr::TypedExprPtr& expr,
                   QueryContext* context,
                   const std::unordered_set<std::string>& flatten_candidates,
                   bool enable_constant_folding) {
+    const auto& plan_hints = context->get_plan_options().index_hints;
+    const auto* index_hints = plan_hints.empty() ? nullptr : &plan_hints;
+    return CompileExpressionImpl(expr,
+                                 context,
+                                 flatten_candidates,
+                                 enable_constant_folding,
+                                 index_hints);
+}
+
+static ExprPtr
+CompileExpressionImpl(const expr::TypedExprPtr& expr,
+                      QueryContext* context,
+                      const std::unordered_set<std::string>& flatten_candidates,
+                      bool enable_constant_folding,
+                      const std::vector<IndexHintOption>* index_hints) {
+    const auto* node_hints =
+        expr->IsIndexHintsAllowed() ? index_hints : nullptr;
     ExprPtr result;
-    auto compiled_inputs = CompileInputs(expr, context, flatten_candidates);
+    auto compiled_inputs =
+        CompileInputsImpl(expr, context, flatten_candidates, node_hints);
 
     auto GetTypes = [](const std::vector<ExprPtr>& exprs) {
         std::vector<DataType> types;
@@ -592,11 +773,12 @@ CompileExpression(const expr::TypedExprPtr& expr,
         ThrowInfo(UnexpectedError, "unsupport expr: {}", expr->ToString());
     }
     // Bind the request-scoped sealed read snapshot (nullptr for growing /
-    // non-pinned paths) to this expression. Runs for the whole compiled tree
-    // because CompileExpression is recursive over inputs.
+    // non-pinned paths) and query index hints to this expression. Runs for the
+    // whole compiled tree because CompileExpressionImpl is recursive over inputs.
     result->SetSnapshot(context->get_read_snapshot().get());
     result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
     result->SetLogicalExpression(expr);
+    result->SetIndexHints(node_hints);
     if (plan_options.feature_recorder) {
         result->SetFeatureRecorder(plan_options.feature_recorder.get(),
                                    *context->get_read_schema());
@@ -727,6 +909,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl);
+            coarse->SetIndexHints(leaves.front()->GetIndexHints());
             // The coarse pass is where the R-Tree serves the group. The refine
             // pass always re-checks its candidates on raw data by design, so
             // it records nothing.
@@ -828,6 +1011,111 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     expr->RebuildInputs(std::move(rebuilt));
 }
 
+static bool
+CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
+                        const std::shared_ptr<Expr>& input) {
+    const auto* seg_expr = dynamic_cast<const SegmentExpr*>(input.get());
+    if (seg_expr == nullptr) {
+        return false;
+    }
+    const auto req = seg_expr->GetIndexRequirement();
+    if (!req.has_value()) {
+        return false;
+    }
+    const auto peeked = segment->PeekIndexCapabilities(req->field_id);
+    if (peeked.empty()) {
+        return false;
+    }
+
+    std::vector<segcore::IndexCapabilityEntry> entries;
+    entries.reserve(peeked.size());
+    for (const auto& [reg, cap] : peeked) {
+        if (cap.has_value()) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = cap->family,
+                .value_type = cap->value_type,
+                .caps = cap->caps,
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+            continue;
+        }
+        // Unresolved lazy entry without static capability (cold HYBRID, cold
+        // JSON path projection, or cold nested StructArray index): build a
+        // zero-I/O placeholder so first-query reordering matches warm state.
+        if (reg.kind == segcore::IndexKind::Vector) {
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Ngram) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = index::families::kNgram,
+                .value_type = DataType::VARCHAR,
+                .caps = {.ngram_candidates = true, .exact = false},
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Scalar) {
+            DataType placeholder_type = req->value_type;
+            index::ReaderCaps placeholder_caps{
+                .predicate = true,
+                .pattern_match = IsStringDataType(req->value_type),
+                .nested = req->require_nested,
+                .exact = !req->require_nested,
+            };
+            if (reg.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+                const auto elem = reg.json_cast_type.element_type();
+                placeholder_type = (elem == JsonCastType::DataType::BOOL ||
+                                    elem == JsonCastType::DataType::DOUBLE ||
+                                    elem == JsonCastType::DataType::VARCHAR)
+                                       ? reg.json_cast_type.ToMilvusDataType()
+                                       : DataType::NONE;
+                placeholder_caps.pattern_match =
+                    reg.json_cast_type.data_type() ==
+                    JsonCastType::DataType::VARCHAR;
+                placeholder_caps.nested = false;
+                placeholder_caps.json_paths = true;
+                placeholder_caps.exact = true;
+            }
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = {},
+                .value_type = placeholder_type,
+                .caps = placeholder_caps,
+                .params = reg.params,
+                .has_json_cast_function = reg.has_json_cast_function,
+            });
+        }
+    }
+
+    const segcore::FieldIndexCapability capabilities(req->field_id,
+                                                     std::move(entries));
+    const auto decision = exec::DetermineExecPath(*req, capabilities);
+    if (decision.candidates.empty()) {
+        return false;
+    }
+    if (req->reader == RequiredReader::PatternMatch) {
+        if (!req->has_pattern) {
+            return false;
+        }
+        const auto* top = capabilities.Find(decision.candidates.front());
+        return top != nullptr &&
+               index_path_detail::SupportsFastExactPatternLookup(
+                   top->family, top->caps, req->pattern_op);
+    }
+    return true;
+}
+
 void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
@@ -927,8 +1215,11 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if (CanPromoteToIndexedExpr(segment, input)) {
                 indexed_expr.push_back(i);
+                if (and_conjunction && IsLikeExpr(input)) {
+                    like_indices.push_back(i);
+                }
                 continue;
             }
 

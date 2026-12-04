@@ -16,16 +16,28 @@
 package typeutil
 
 import (
-	"strings"
-
-	"github.com/samber/lo"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// EscapeJSONPointerToken escapes a single JSON Pointer reference token per RFC 6901.
+func EscapeJSONPointerToken(token string) string {
+	return typeutil.EscapeJSONPointerToken(token)
+}
+
+// UnescapeJSONPointerToken unescapes a single JSON Pointer reference token per RFC 6901.
+func UnescapeJSONPointerToken(token string) string {
+	return typeutil.UnescapeJSONPointerToken(token)
+}
+
+// EncodeJSONPointer encodes nested path segments into an RFC 6901 JSON Pointer.
+// An empty segment slice returns "" because "/" is not a valid root JSON path for simdjson.
+func EncodeJSONPointer(segments []string) string {
+	return typeutil.EncodeJSONPointer(segments)
+}
 
 func ParseAndVerifyNestedPath(identifier string, schema *schemapb.CollectionSchema, fieldID int64) (string, error) {
 	helper, err := typeutil.CreateSchemaHelper(schema)
@@ -45,18 +57,5 @@ func ParseAndVerifyNestedPath(identifier string, schema *schemapb.CollectionSche
 		return "", merr.WrapErrParameterInvalidMsg("fieldID not match with field name")
 	}
 
-	nestedPath := identifierExpr.GetColumnExpr().GetInfo().GetNestedPath()
-	// escape the nested path to avoid the path being interpreted as a JSON Pointer
-	nestedPath = lo.Map(nestedPath, func(path string, _ int) string {
-		s := strings.ReplaceAll(path, "~", "~0")
-		s = strings.ReplaceAll(s, "/", "~1")
-		return s
-	})
-	if len(nestedPath) == 0 {
-		// if nested path is empty, it means the json path is the field name.
-		// Dont return "/" here, it not a valid json path for simdjson.
-		return "", nil
-	}
-	//nolint:gocritic // JSON pointer format requires leading slash and forward slashes
-	return "/" + strings.Join(nestedPath, "/"), nil
+	return EncodeJSONPointer(identifierExpr.GetColumnExpr().GetInfo().GetNestedPath()), nil
 }

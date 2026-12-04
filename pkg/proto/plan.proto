@@ -439,12 +439,27 @@ message ScoreOption{
   FunctionMode function_mode = 2;
 }
 
+// One scalar index the query is hinted to use, ordered by priority in PlanOption.
+// Carrying field_id alongside index_id lets each leaf skip hints for unrelated
+// fields without consulting segment index metadata.
+message IndexHint {
+   int64 field_id = 1;
+   int64 index_id = 2;
+}
+
 message PlanOption {
    bool expr_use_json_stats = 1;
    // Record which execution features (filter paths, scalar index types,
    // interim index, ...) the request used, for the feature usage report.
    // Set by the Proxy only on requests it counts.
    bool collect_feature_bits = 2;
+   // Ordered by priority: the first entry that is usable on a field wins.
+   repeated IndexHint index_hints = 3;
+   // strict: fail the query on sealed segments that have loaded a hinted index
+   // when no expression on that target consumes a hinted index; segments that
+   // have not loaded the hinted index (unloaded, growing, or small segments)
+   // pass through with normal selection.
+   bool index_hint_strict = 4;
 };
 
 message PlanNode {
