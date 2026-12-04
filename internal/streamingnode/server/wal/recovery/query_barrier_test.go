@@ -7,10 +7,14 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
@@ -47,6 +51,46 @@ func TestMVCCBarrierConsumptionIsPassiveAndScoped(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, other.CoveredThrough)
 	})
+}
+
+func TestQuietTargetTransformCursorUsesLocalOwner(t *testing.T) {
+	const target = "p_1v2"
+	metas := map[string]*streamingpb.VChannelMeta{}
+	for _, vc := range []string{target, "p_1v0"} {
+		metas[vc] = &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}}
+	}
+	metas[target].Split = &streamingpb.VChannelSplitState{SplitTaskId: 5, SourceVchannel: "s_1v0", State: etcdpb.ShardState_ShardPreparingTarget}
+	modules, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{PChannel: "p", VChannelMetas: metas})
+	require.NoError(t, err)
+	defer modules.Close()
+	owner := types.PChannelInfo{Name: "p", Term: 23}
+	r := &recoveryStorageImpl{channel: owner, vchannelManager: modules}
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	var calls []string
+	var tsoErr error
+	tso := mockey.Mock(mockey.GetMethod(resource.Resource().TSOAllocator(), "BarrierUntil")).To(func(ctx context.Context, cursor uint64) error {
+		require.EqualValues(t, 100, cursor)
+		calls = append(calls, "tso")
+		return tsoErr
+	}).Build()
+	defer tso.UnPatch()
+	barrier := mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "EnsureBarrier")).To(func(ctx context.Context, actual types.PChannelInfo, channel string, cursor uint64) error {
+		require.Equal(t, owner, actual)
+		require.Equal(t, target, channel)
+		require.EqualValues(t, 100, cursor)
+		calls = append(calls, "ordered")
+		return nil
+	}).Build()
+	defer barrier.UnPatch()
+	require.NoError(t, r.ensureQuietTargetTransformCursor(t.Context(), "p_1v0", 100))
+	require.NoError(t, r.ensureQuietTargetTransformCursor(t.Context(), "missing", 100))
+	require.Empty(t, calls)
+	require.NoError(t, r.ensureQuietTargetTransformCursor(t.Context(), target, 100))
+	require.Equal(t, []string{"tso", "ordered"}, calls)
+	tsoErr = context.Canceled
+	require.ErrorIs(t, r.ensureQuietTargetTransformCursor(t.Context(), target, 100), context.Canceled)
+	require.Equal(t, []string{"tso", "ordered", "tso"}, calls)
 }
 
 func TestPersistedMVCCBarrierKeepsCompletePrefixDispatch(t *testing.T) {
