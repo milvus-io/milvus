@@ -42,6 +42,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func healthyFileResourceCoord() commonpb.StateCode { return commonpb.StateCode_Healthy }
+
+var healthyFileResourceCoords = fileResourceCoordStates{
+	root: healthyFileResourceCoord, query: healthyFileResourceCoord, data: healthyFileResourceCoord,
+}
+
 type FileResourceObserverSuite struct {
 	suite.Suite
 
@@ -55,7 +61,7 @@ func (s *FileResourceObserverSuite) SetupSuite() {
 
 func (s *FileResourceObserverSuite) SetupTest() {
 	s.ctx = context.Background()
-	s.observer = NewFileResourceObserver(s.ctx)
+	s.observer = NewFileResourceObserver(s.ctx, healthyFileResourceCoord, healthyFileResourceCoord, healthyFileResourceCoord)
 }
 
 func (s *FileResourceObserverSuite) TearDownTest() {
@@ -65,7 +71,7 @@ func (s *FileResourceObserverSuite) TearDownTest() {
 }
 
 func (s *FileResourceObserverSuite) TestNewFileResourceObserver() {
-	observer := NewFileResourceObserver(s.ctx)
+	observer := NewFileResourceObserver(s.ctx, healthyFileResourceCoord, healthyFileResourceCoord, healthyFileResourceCoord)
 	s.NotNil(observer)
 	s.NotNil(observer.distribution)
 	s.NotNil(observer.notifyCh)
@@ -79,6 +85,7 @@ func (s *FileResourceObserverSuite) TestStartStop() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 		mockCluster := qcsession.NewMockCluster(s.T())
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			notifyCh:     make(chan struct{}, 1),
@@ -117,6 +124,7 @@ func (s *FileResourceObserverSuite) TestStartStop() {
 			return len(req.GetResources()) == 0 && req.GetVersion() == 2
 		})).Return(merr.Success(), nil).Once()
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			notifyCh:     make(chan struct{}, 1),
@@ -149,6 +157,7 @@ func (s *FileResourceObserverSuite) TestStartStop() {
 		mockCluster := qcsession.NewMockCluster(s.T())
 		mockCluster.EXPECT().SyncFileResource(mock.Anything, int64(1), mock.Anything).Return(merr.Success(), nil).Once()
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			notifyCh:     make(chan struct{}, 1),
@@ -175,6 +184,7 @@ func (s *FileResourceObserverSuite) TestStartStop() {
 
 	s.Run("start_with_download_mode", func() {
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			notifyCh:     make(chan struct{}, 1),
@@ -204,6 +214,7 @@ func (s *FileResourceObserverSuite) TestStartStop() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			notifyCh:     make(chan struct{}, 1),
@@ -247,7 +258,7 @@ func (s *FileResourceObserverSuite) TestNotify() {
 }
 
 func (s *FileResourceObserverSuite) TestIsEmpty() {
-	observer := &FileResourceObserver{ctx: s.ctx}
+	observer := &FileResourceObserver{ctx: s.ctx, states: healthyFileResourceCoords}
 	s.True(observer.IsEmpty())
 
 	mockMeta := mockrootcoord.NewIMetaTable(s.T())
@@ -427,6 +438,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, mocks.NewMockProxyClient(s.T()))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -457,6 +469,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -480,6 +493,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -505,6 +519,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -537,6 +552,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -564,6 +580,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -592,6 +609,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		qnManager.Add(qcsession.NewNodeInfo(qcsession.ImmutableNodeInfo{NodeID: 1}))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -618,6 +636,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		mockDNManager.EXPECT().GetClient(int64(100)).Return(mockDNClient, nil)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -647,6 +666,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		mockDNManager.EXPECT().GetClient(int64(100)).Return(nil, errors.New("client not found"))
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -670,6 +690,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -696,6 +717,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -721,6 +743,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -746,6 +769,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -772,6 +796,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(200, proxyClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -800,6 +825,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		proxyManager.GetProxyClients().Insert(201, outdatedClient)
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -828,6 +854,7 @@ func (s *FileResourceObserverSuite) TestSync() {
 		// Node 1 exists, Node 2 was removed
 
 		observer := &FileResourceObserver{
+			states:       healthyFileResourceCoords,
 			ctx:          s.ctx,
 			distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 			meta:         mockMeta,
@@ -898,6 +925,40 @@ func (s *FileResourceObserverSuite) TestRetryNotify() {
 	}
 }
 
+func TestFileResourceObserverCoordReadiness(t *testing.T) {
+	paramtable.Init()
+	root, query, data := commonpb.StateCode_Initializing, commonpb.StateCode_Initializing, commonpb.StateCode_Initializing
+	observer := NewFileResourceObserver(t.Context(),
+		func() commonpb.StateCode { return root },
+		func() commonpb.StateCode { return query },
+		func() commonpb.StateCode { return data },
+	)
+	observer.qnMode, observer.dnMode, observer.proxyMode = fileresource.SyncMode, fileresource.SyncMode, fileresource.CloseMode
+	meta := mockrootcoord.NewIMetaTable(t)
+	observer.InitMeta(meta)
+	observer.InitQueryCoord(qcsession.NewNodeManager(), qcsession.NewMockCluster(t))
+	observer.InitDataCoord(dcsession.NewMockNodeManager(t))
+
+	require.True(t, observer.IsEmpty())
+	require.ErrorIs(t, observer.Sync(), merr.ErrServiceNotReady)
+
+	root = commonpb.StateCode_Healthy
+	meta.EXPECT().ListFileResource(mock.Anything).Return(nil, uint64(0)).Once()
+	require.NoError(t, observer.Sync()) // No version to push to either coordinator.
+	meta.EXPECT().ListFileResource(mock.Anything).Return(nil, uint64(1))
+	checkNotReady := func(role string) {
+		t.Helper()
+		err := observer.Sync()
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		require.ErrorContains(t, err, role)
+	}
+	checkNotReady(typeutil.QueryCoordRole)
+	query = commonpb.StateCode_Healthy
+	checkNotReady(typeutil.DataCoordRole)
+	observer.dnMode = fileresource.RefMode
+	require.NoError(t, observer.Sync()) // Only QueryCoord participates in this push.
+}
+
 func TestFileResourceObserverSuite(t *testing.T) {
 	suite.Run(t, new(FileResourceObserverSuite))
 }
@@ -953,6 +1014,7 @@ func TestFileResourceObserverSharesSyncAttempts(t *testing.T) {
 						return merr.Success(), nil
 					}).Times(len(tc.expectedRPCs))
 				observer := &FileResourceObserver{
+					states:       healthyFileResourceCoords,
 					ctx:          context.Background(),
 					meta:         meta,
 					distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
