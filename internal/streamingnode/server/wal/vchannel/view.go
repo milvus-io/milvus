@@ -845,13 +845,16 @@ func (info *VChannelView) seedCleanupCandidateLocked() bool {
 	}
 }
 
-func (info *VChannelView) clearExpiredSeed(consumed uint64) bool {
+func (info *VChannelView) releaseExpiredSeed(consumed uint64) (changed bool, persistThrough uint64) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if !info.seedCleanupCandidateLocked() || consumed < info.meta.CheckpointTimeTick {
-		return false
+	if !info.seedCleanupCandidateLocked() {
+		return false, 0
+	}
+	if consumed < info.meta.CheckpointTimeTick {
+		return false, info.meta.CheckpointTimeTick
 	}
 	info.meta.IdempotencySeedRef = nil
 	info.dirty = true
-	return true
+	return true, 0
 }
