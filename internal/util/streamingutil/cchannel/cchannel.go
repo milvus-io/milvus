@@ -10,6 +10,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -17,7 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-const key = "streamingcoord-meta/cchannel"
+const key = streamingcatalog.CChannelMetaKey
 
 var local atomic.Pointer[loader]
 
@@ -38,12 +39,17 @@ func Register(ctx context.Context, store kv.MetaKv) func() {
 		delay := backoff.NewExponentialBackOff()
 		delay.MaxElapsedTime = 0
 		delay.MaxInterval = 3 * time.Second
+		reader := streamingcatalog.NewCChannelReader(store)
 		l.err = backoff.RetryNotify(func() error {
-			meta, err := load(ctx, store)
-			if err == nil {
-				l.name = funcutil.GetControlChannel(meta.Pchannel)
+			meta, err := reader.GetCChannel(ctx)
+			if err != nil {
+				return err
 			}
-			return err
+			if meta.GetPchannel() == "" {
+				return merr.WrapErrServiceNotReadyMsg("missing control PChannel binding")
+			}
+			l.name = funcutil.GetControlChannel(meta.Pchannel)
+			return nil
 		}, backoff.WithContext(delay, ctx), func(err error, _ time.Duration) {
 			mlog.RatedWarn(ctx, 10, "waiting for control channel binding", mlog.Err(err))
 		})

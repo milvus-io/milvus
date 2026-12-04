@@ -147,10 +147,10 @@ type observedStore struct {
 	read chan struct{}
 }
 
-func (s *observedStore) Load(ctx context.Context, key string) (string, error) {
-	data, err := s.MetaKv.Load(ctx, key)
+func (s *observedStore) LoadWithPrefix(ctx context.Context, key string) ([]string, []string, error) {
+	keys, data, err := s.MetaKv.LoadWithPrefix(ctx, key)
 	s.once.Do(func() { close(s.read) })
-	return data, err
+	return keys, data, err
 }
 
 func TestCChannelLoaderRetriesAfterRepair(t *testing.T) {

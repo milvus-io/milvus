@@ -12,7 +12,6 @@ import (
 	resumablereplicas "github.com/milvus-io/milvus/internal/distributed/streaming/internal/replicadiscovery"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -32,8 +31,10 @@ func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
 	streamingCoordClient := client.NewClient(c)
 	// Create a new streamingnode handler client.
 	handlerClient := handler.NewHandlerClient(streamingCoordClient.Assignment())
+	ctx, cancel := context.WithCancel(context.Background())
 	w := &walAccesserImpl{
-		controlChannel:       cchannel.NewLoader(context.Background()),
+		ctx:                  ctx,
+		cancel:               cancel,
 		lifetime:             typeutil.NewLifetime(),
 		clusterID:            paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
 		streamingCoordClient: streamingCoordClient,
@@ -54,10 +55,10 @@ func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
 // walAccesserImpl is the implementation of WALAccesser.
 type walAccesserImpl struct {
 	mlog.Binder
+	ctx       context.Context
+	cancel    context.CancelFunc
 	lifetime  *typeutil.Lifetime
 	clusterID string
-
-	controlChannel *cchannel.Loader
 
 	// All services
 	streamingCoordClient client.Client
@@ -154,8 +155,8 @@ func (w *walAccesserImpl) Broadcast() Broadcast {
 
 // Close closes all the wal accesser.
 func (w *walAccesserImpl) Close() {
-	if w.controlChannel != nil {
-		w.controlChannel.Close()
+	if w.cancel != nil {
+		w.cancel()
 	}
 	if w.schemaClient != nil {
 		w.schemaClient.close()

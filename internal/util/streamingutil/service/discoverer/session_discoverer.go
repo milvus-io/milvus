@@ -161,7 +161,8 @@ func (sw *sessionDiscoverer) handleETCDEvent(resp clientv3.WatchResponse) (bool,
 			logger = logger.With(mlog.String("sessionValue", string(ev.Kv.Value)))
 			session, err := sw.parseSession(ev.Kv.Value)
 			if err != nil {
-				delete(sw.peerSessions, string(ev.Kv.Key))
+				delete(sw.peerSessions, key)
+				changed = true
 				logger.Warn(context.TODO(), "failed to parse session", mlog.Err(err))
 				continue
 			}
@@ -214,7 +215,7 @@ func (sw *sessionDiscoverer) parseSession(value []byte) (*sessionutil.SessionRaw
 		return nil, err
 	}
 	if sw.ignoreWALRoutes {
-		session.WAL = nil
+		session.WALReplicas = nil
 	}
 	return session, nil
 }

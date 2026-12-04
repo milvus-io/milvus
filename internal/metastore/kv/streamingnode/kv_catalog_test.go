@@ -3,7 +3,6 @@ package streamingnode
 import (
 	"context"
 	"path"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -141,8 +140,15 @@ func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 
 	c := mockWriter(metaKV)
 
-	require.NoError(t, c.SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
-	assert.Equal(t, int32(2), attempts.Load())
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, c.SaveQueryViews(t.Context(), "p1", []*viewpb.QueryViewOfShard{view}))
+		require.Len(t, attempts, failures+1)
+		// Both the initial interval and the cap include up to 50% jitter.
+		require.LessOrEqual(t, attempts[1].Sub(attempts[0]), 15*time.Millisecond)
+		for i := 1; i < len(attempts); i++ {
+			require.LessOrEqual(t, attempts[i].Sub(attempts[i-1]), 1500*time.Millisecond)
+		}
+	})
 }
 
 func TestBuildQueryViewKeyRejectsMismatchedIdentity(t *testing.T) {

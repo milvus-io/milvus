@@ -22,10 +22,20 @@ import (
 )
 
 // NewAssignmentService creates a new assignment service.
-func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient], routes resolver.Resolver) *AssignmentServiceImpl {
+func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient], sessions resolver.Resolver) *AssignmentServiceImpl {
+	s := newAssignmentService(service)
+	s.workers.Go(func() {
+		_ = sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
+			s.watcher.updateSessions(state)
+			return nil
+		})
+	})
+	return s
+}
+
+func newAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AssignmentServiceImpl{
-		routes:     routes,
 		ctx:        ctx,
 		cancel:     cancel,
 		lifetime:   typeutil.NewLifetime(),
@@ -40,7 +50,6 @@ func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAss
 }
 
 type AssignmentServiceImpl struct {
-	routes     resolver.Resolver
 	ctx        context.Context
 	cancel     context.CancelFunc
 	lifetime   *typeutil.Lifetime
@@ -71,11 +80,7 @@ func (c *AssignmentServiceImpl) GetLatestAssignments(ctx context.Context) (*type
 
 	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
 	defer cancel()
-	state, err := c.routes.GetLatestState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return sessionAssignments(state), nil
+	return c.watcher.GetLatestDiscover(ctx)
 }
 
 func (c *AssignmentServiceImpl) UpdateWALBalancePolicy(ctx context.Context, req *streamingpb.UpdateWALBalancePolicyRequest) (*types.UpdateWALBalancePolicyResponse, error) {
@@ -100,9 +105,7 @@ func (c *AssignmentServiceImpl) AssignmentDiscover(ctx context.Context, cb func(
 
 	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
 	defer cancel()
-	return c.routes.Watch(ctx, func(state resolver.VersionedState) error {
-		return cb(sessionAssignments(state))
-	})
+	return c.watcher.AssignmentDiscover(ctx, cb)
 }
 
 // ReportAssignmentError reports the assignment error to server.

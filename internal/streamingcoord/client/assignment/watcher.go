@@ -6,7 +6,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -32,7 +32,6 @@ func newWatcher() *watcher {
 // watcher is the watcher for assignment discovery.
 type watcher struct {
 	cond                    *syncutil.ContextCond
-	sessions                map[int64]*sessionutil.SessionRaw
 	routes                  *types.VersionedStreamingNodeAssignments
 	highestTerm             map[string]int64
 	lastVersionedAssignment types.VersionedStreamingNodeAssignments
@@ -46,6 +45,18 @@ func (w *watcher) GetLatestStreamingVersion(ctx context.Context) (*streamingpb.S
 		}
 	}
 	last := w.lastVersionedAssignment.StreamingVersion
+	w.cond.L.Unlock()
+	return last, nil
+}
+
+func (w *watcher) GetLatestDiscover(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error) {
+	w.cond.L.Lock()
+	for w.routes == nil {
+		if err := w.cond.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
+	last := w.routes
 	w.cond.L.Unlock()
 	return last, nil
 }
@@ -68,19 +79,33 @@ func (w *watcher) GetLatestReplicateConfiguration(ctx context.Context) (*replica
 	return last.ReplicateConfigHelper, nil
 }
 
+// AssignmentDiscover watches the assignment discovery.
+func (w *watcher) AssignmentDiscover(ctx context.Context, cb func(*types.VersionedStreamingNodeAssignments) error) error {
+	w.cond.L.Lock()
+	for {
+		if w.routes != nil {
+			if err := cb(w.routes); err != nil {
+				w.cond.L.Unlock()
+				return err
+			}
+		}
+		if err := w.cond.Wait(ctx); err != nil {
+			return err
+		}
+	}
+}
+
 // Update updates the assignment.
 func (w *watcher) Update(assignments types.VersionedStreamingNodeAssignments) {
 	w.cond.LockAndBroadcast()
 	if assignments.Version.GT(w.lastVersionedAssignment.Version) {
 		w.lastVersionedAssignment = assignments
-		w.refreshRoutes()
 	}
 	w.cond.L.Unlock()
 }
 
-func (w *watcher) updateSessions(sessions map[int64]*sessionutil.SessionRaw) {
+func (w *watcher) updateSessions(state resolver.VersionedState) {
 	w.cond.LockAndBroadcast()
 	defer w.cond.L.Unlock()
-	w.sessions = sessions
-	w.refreshRoutes()
+	w.routes = sessionAssignments(state, w.highestTerm)
 }

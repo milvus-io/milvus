@@ -170,6 +170,8 @@ func (s *SessionRaw) GetResourceGroupName() string {
 // because the registration is used by server side, but the discovery is used by client side.
 // we should split the service registration and service diescovery.
 type Session struct {
+	walSessionMu       sync.Mutex
+	walAttemptRevision int64 // Highest revision against which a WAL session write was attempted.
 	mlog.Binder
 
 	ctx    context.Context
@@ -189,8 +191,6 @@ type Session struct {
 
 	registered         atomic.Value
 	registeredRevision atomic.Int64
-	walSessionMu       sync.Mutex
-	walSessionRevision int64 // Last known session key ModRevision, protected by walSessionMu.
 	disconnected       atomic.Value
 
 	isStandby           atomic.Value
@@ -837,7 +837,7 @@ func (s *Session) SetWALAdvertisement(ctx context.Context, pchannel string, adve
 		(advertisement.WriterTerm != nil && advertisement.GetWriterTerm() <= 0))) {
 		return merr.WrapErrServiceInternalMsg("invalid WAL advertisement for channel %q", pchannel)
 	}
-	return s.updateWALRegistration(ctx, func(record *SessionRaw) (bool, error) {
+	return s.updateWALRegistration(ctx, false, func(record *SessionRaw) (bool, error) {
 		i := slices.IndexFunc(record.WALReplicas, func(a *streamingpb.WALAdvertisement) bool { return a.Pchannel == pchannel })
 		if i < 0 {
 			if advertisement == nil {
@@ -858,13 +858,22 @@ func (s *Session) SetWALAdvertisement(ctx context.Context, pchannel string, adve
 
 // The revision comparison orders concurrent edits, including GoingStop. A lost
 // reply is resolved by reading the key again. The lease identifies this registration.
-func (s *Session) updateWALRegistration(ctx context.Context, update func(*SessionRaw) (bool, error)) error {
+func (s *Session) updateWALRegistration(ctx context.Context, stopping bool, update func(*SessionRaw) (bool, error)) error {
+	ctx, cancel := sessionRequestContext(ctx)
+	defer cancel()
+	return s.editWALSession(ctx, stopping, update)
+}
+
+func (s *Session) editWALSession(ctx context.Context, stopping bool, update func(*SessionRaw) (bool, error)) error {
 	key := s.getCompleteKey()
 	return retry.Do(ctx, func() error {
 		for {
 			resp, err := s.etcdCli.Get(ctx, key)
 			if err != nil {
 				return err
+			}
+			if stopping && len(resp.Kvs) == 0 {
+				return nil // An expired session is already out of discovery.
 			}
 			if len(resp.Kvs) != 1 || resp.Kvs[0].Lease != int64(*s.LeaseID) {
 				return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
@@ -875,14 +884,25 @@ func (s *Session) updateWALRegistration(ctx context.Context, update func(*Sessio
 				return err
 			}
 			changed, err := update(&record)
-			if err != nil || !changed {
+			if err != nil {
 				return err
+			}
+			// An earlier transaction against this revision could still commit after
+			// losing its reply. Fence it even when the desired record already matches.
+			s.walSessionMu.Lock()
+			write := changed || entry.ModRevision <= s.walAttemptRevision
+			if write {
+				s.walAttemptRevision = max(s.walAttemptRevision, entry.ModRevision)
+			}
+			s.walSessionMu.Unlock()
+			if !write {
+				return nil
 			}
 			value, err := json.Marshal(&record)
 			if err != nil {
 				return err
 			}
-			result, err := s.etcdCli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", entry.ModRevision)).
+			result, err := s.etcdCli.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(key), "=", entry.Lease), clientv3.Compare(clientv3.ModRevision(key), "=", entry.ModRevision)).
 				Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).Commit()
 			if err != nil || result.Succeeded {
 				return err
@@ -900,22 +920,19 @@ func (s *Session) GoingStop() error {
 		return merr.WrapErrServiceUnavailable("this session has disconnected")
 	}
 
-	completeKey := s.getCompleteKey()
-	ctx, cancel := sessionRequestContext(s.ctx)
-	defer cancel()
 	if s.ServerName == typeutil.StreamingNodeRole {
-		return s.updateWALRegistration(ctx, func(record *SessionRaw) (bool, error) {
+		return s.updateWALRegistration(s.ctx, true, func(record *SessionRaw) (bool, error) {
 			changed := !record.Stopping
 			record.Stopping = true
 			return changed, nil
 		})
 	}
-	// Publishing Stopping is idempotent, including when a successful Put loses
-	// its response. Bound the entire operation so graceful shutdown cannot
-	// wait indefinitely for etcd to recover.
 	completeKey := s.getCompleteKey()
 	ctx, cancel := sessionRequestContext(s.ctx)
 	defer cancel()
+	// Publishing Stopping is idempotent, including when a successful Put loses
+	// its response. Bound the entire operation so graceful shutdown cannot
+	// wait indefinitely for etcd to recover.
 	err := retry.Do(ctx, func() error {
 		resp, err := s.etcdCli.Get(ctx, completeKey, clientv3.WithCountOnly())
 		if err != nil {

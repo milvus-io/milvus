@@ -2,8 +2,6 @@ package walmanager
 
 import (
 	"context"
-	"sync"
-	"time"
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -32,9 +30,7 @@ func OpenManager() (*managerImpl, error) {
 	resource.Resource().Logger().Info(context.TODO(), "open wal manager with dynamic opener")
 	// Create dynamic opener directly with interceptors
 	opener := adaptor.NewOpenerAdaptor(newInterceptorBuilders())
-	m := newManager(opener)
-	m.startPublishing(publish)
-	return m, nil
+	return newManager(opener), nil
 }
 
 // newInterceptorBuilders keeps shard validation ahead of partial-update write
@@ -206,7 +202,6 @@ func (m *managerImpl) Close() {
 	m.lifetime.SetState(managerRemoveable)
 	// Cancel the in-progress wal open operations, so the Open calls waiting for them can return.
 	m.cancelOpening()
-	m.publisher.Wait()
 	m.lifetime.Wait()
 	// close all underlying walLifetime.
 	m.wltMap.Range(func(channel string, wlt *walLifetime) bool {
@@ -230,7 +225,7 @@ func (m *managerImpl) getWALLifetime(channel string) *walLifetime {
 	}
 
 	// Perform a cas here.
-	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger, m.routeChanged)
+	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger)
 	wlt, loaded := m.wltMap.GetOrInsert(channel, newWLT)
 	// if loaded, lifetime is exist, close the redundant lifetime.
 	if loaded {

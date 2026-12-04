@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 func TestOpenManager(t *testing.T) {
 	resource.InitForTest(t)
 
-	m, err := OpenManager(func(context.Context, map[string]int64) error { return nil })
+	m, err := OpenManager()
 	assert.NoError(t, err)
 	assert.NotNil(t, m)
 	m.Close()

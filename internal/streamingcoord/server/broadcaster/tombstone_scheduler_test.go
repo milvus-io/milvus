@@ -54,7 +54,7 @@ func saveGCCheckpoint(t *testing.T, catalog metastore.StreamingNodeCataLog, chan
 	writer, err := catalog.ClaimRecoveryWriter(t.Context(), channel, term)
 	require.NoError(t, err)
 	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), channel, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: tick, Term: term},
+		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: tick, Term: term, RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2},
 	}))
 }
 

@@ -193,6 +193,7 @@ func TestWriterOpenRequiresClaimAndPublishedCheckpoint(t *testing.T) {
 			case "load":
 				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).GetConsumeCheckpoint).Return(nil, expected).Build().UnPatch()
 			case "publish":
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ListQueryViews).Return(nil, nil).Build().UnPatch()
 				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).GetConsumeCheckpoint).Return(nil, nil).Build().UnPatch()
 				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).SaveRecoverySnapshot).Return(expected).Build().UnPatch()
 			}
@@ -200,7 +201,7 @@ func TestWriterOpenRequiresClaimAndPublishedCheckpoint(t *testing.T) {
 				return rmq.NewRmqID(1), nil
 			})
 			opener := &openerAdaptorImpl{idAllocator: typeutil.NewIDAllocator(), walInstances: typeutil.NewConcurrentMap[int64, wal.WAL]()}
-			handle, err := opener.openRWWAL(t.Context(), physical, &wal.OpenOption{Channel: physical.Channel()})
+			handle, err := opener.openWriter(t.Context(), physical, &wal.OpenOption{Channel: physical.Channel()}, nil, nil, nil)
 			require.Nil(t, handle)
 			require.ErrorIs(t, err, expected)
 			if stage != "publish" {

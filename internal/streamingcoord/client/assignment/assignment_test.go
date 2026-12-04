@@ -11,7 +11,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/mocks/util/streamingutil/service/mock_lazygrpc"
@@ -117,7 +116,6 @@ func TestAssignmentService(t *testing.T) {
 
 	assignmentService := NewAssignmentService(s, testSessionResolver{})
 
-	assignmentService.watcher.updateSessions(map[int64]*sessionutil.SessionRaw{1: {Address: "one"}, 2: {Address: "two"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	var finalAssignments *types.VersionedStreamingNodeAssignments
@@ -500,55 +498,6 @@ func TestWatcher_GetLatestReplicateConfiguration(t *testing.T) {
 	})
 }
 
-func TestSessionWriterTermsAndLegacyFallback(t *testing.T) {
-	w := newWatcher()
-	w.Update(types.VersionedStreamingNodeAssignments{
-		Version: typeutil.VersionInt64Pair{Global: 1},
-		Assignments: map[int64]types.StreamingNodeAssignment{
-			1: {Channels: map[string]types.PChannelInfo{"p": {Name: "p", Term: 3}}},
-			2: {Channels: map[string]types.PChannelInfo{"q": {Name: "q", Term: 8}}},
-		},
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err := w.GetLatestDiscover(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-	sessions := map[int64]*sessionutil.SessionRaw{1: {Address: "old"}, 2: {Address: "new", WAL: &sessionutil.WALRoutes{}}}
-	check := func(owner, term int64) {
-		t.Helper()
-		w.updateSessions(sessions)
-		snapshot, err := w.GetLatestDiscover(t.Context())
-		require.NoError(t, err)
-		var found int
-		for id, node := range snapshot.Assignments {
-			require.NotContains(t, node.Channels, "q", "a capable session must not inherit stale coordinator routes")
-			if ch, ok := node.Channels["p"]; ok {
-				found++
-				require.Equal(t, owner, id)
-				require.Equal(t, term, ch.Term)
-			}
-		}
-		if owner == 0 {
-			require.Zero(t, found)
-		} else {
-			require.Equal(t, 1, found)
-		}
-	}
-	check(1, 3)
-	sessions[2].WAL.WriterTerms = map[string]int64{"p": 4, "": 7, "bad": -1}
-	check(2, 4)
-	sessions[3] = &sessionutil.SessionRaw{Address: "duplicate", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 4}}}
-	check(0, 0)
-	delete(sessions, 3)
-	check(2, 4)
-	sessions[2].Stopping = true
-	check(0, 0)
-	delete(sessions, 2)
-	check(0, 0)
-	sessions[3] = &sessionutil.SessionRaw{Address: "next", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 5}}}
-	check(3, 5)
-}
-
 type pausedSessionWatch struct {
 	resolver.Resolver
 	canceled chan struct{}
@@ -559,7 +508,7 @@ func (w *pausedSessionWatch) Watch(ctx context.Context, cb func(resolver.Version
 	<-ctx.Done()
 	close(w.canceled)
 	<-w.resume
-	return cb(resolver.VersionedState{})
+	return cb(resolver.VersionedState{Version: typeutil.VersionInt64(1)})
 }
 
 func TestCloseWaitsForSessionWatch(t *testing.T) {

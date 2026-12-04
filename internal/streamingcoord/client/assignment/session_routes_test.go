@@ -46,7 +46,8 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	revision := put("b", b, clientv3.WithLease(lease.ID))
 	rb := resolver.NewSessionBuilder(etcd, discoverer.OptSDPrefix(prefix), discoverer.OptSDVersionRange(">=2.6.0-dev"))
 	defer rb.Close()
-	service := &AssignmentServiceImpl{ctx: ctx, lifetime: typeutil.NewLifetime(), routes: rb.Resolver()}
+	service := &AssignmentServiceImpl{ctx: ctx, lifetime: typeutil.NewLifetime(), watcher: newWatcher()}
+	go rb.Resolver().Watch(ctx, func(state resolver.VersionedState) error { service.watcher.updateSessions(state); return nil })
 	updates := make(chan *types.VersionedStreamingNodeAssignments, 16)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
@@ -98,6 +99,7 @@ func TestSessionRoutesFollowAdvertisements(t *testing.T) {
 	b.WALReplicas = append(b.WALReplicas, nil, &streamingpb.WALAdvertisement{Pchannel: "invalid", WalReplicaId: 23, WriterTerm: proto.Int64(0)})
 	s = at(put("b", b, clientv3.WithLease(lease.ID)))
 	require.Len(t, s.Assignments[2].Channels, 1)
+	a.WALReplicas[0].WriterTerm = proto.Int64(7)
 	a.Stopping = true
 	s = at(put("a", a))
 	require.Empty(t, s.Assignments[1].Channels)

@@ -114,6 +114,85 @@ func TestRecoveryWriterFencesDelayedTransactions(t *testing.T) {
 	require.Equal(t, "keep", v)
 }
 
+// Lose the response after etcd committed the claim, then exercise takeover
+// while an old request is paused immediately before its backend transaction.
+func TestRecoveryWriterLostReplyAndInFlightTakeover(t *testing.T) {
+	ctx := t.Context()
+	first := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	var original func(*kv.ReliableWriteMetaKv, context.Context, map[string]string, []string, ...predicates.Predicate) error
+	lost := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
+		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+			if err := original(k, ctx, saves, removes, guards...); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}).Build()
+	_, err := first.ClaimRecoveryWriter(ctx, "p1", 2)
+	lost.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	old := claimWriter(t, first, "p1", 2)
+	// Two delete batches precede the checkpoint. Suspend the second delete.
+	store := first.metaKV.(*kv.ReliableWriteMetaKv).MetaKv
+	defer mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(1).Build().UnPatch()
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	delayedKey := buildSegmentAssignmentKey("p1", 2)
+	put := func(w metastore.StreamingNodeCataLog, id int64) error {
+		return w.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+			SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{id: {SegmentId: id}},
+		})
+	}
+	require.NoError(t, put(old, 1))
+	require.NoError(t, put(old, 2))
+	block := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
+		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+			if len(removes) == 1 && removes[0] == delayedKey {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return original(k, ctx, saves, removes, guards...)
+		}).Build()
+	defer block.UnPatch()
+	done := make(chan error, 1)
+	go func() {
+		done <- old.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+			RemovedSegmentIDs: []int64{1, 2}, ConsumeCheckpoint: &streamingpb.WALCheckpoint{Term: 2},
+		})
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("snapshot finished before second batch: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second batch did not reach the backend")
+	}
+	next := claimWriter(t, first, "p1", 3)
+	require.NoError(t, put(next, 3))
+	close(release)
+	require.ErrorIs(t, <-done, metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, put(old, 4), metastore.ErrRecoveryWriterFenced)
+	segments, err := next.ListSegmentAssignment(ctx, "p1")
+	require.NoError(t, err)
+	var ids []int64
+	for _, segment := range segments {
+		ids = append(ids, segment.GetSegmentId())
+	}
+	require.ElementsMatch(t, []int64{2, 3}, ids)
+	cp, err := next.GetConsumeCheckpoint(ctx, "p1")
+	require.NoError(t, err)
+	require.Nil(t, cp)
+}
+
 func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
 	ctx := t.Context()
 	old := newTestEtcdCatalog(t, t.Name()).(*catalog)

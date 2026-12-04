@@ -295,6 +295,8 @@ func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views
 	}
 	// Retrying an idempotent view write cannot consume its own term predicate.
 	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = 10 * time.Millisecond
+	policy.MaxInterval = time.Second
 	policy.MaxElapsedTime = 0
 	return backoff.Retry(func() error {
 		err := w.MultiSaveAndRemove(ctx, saves, removals)

@@ -8,7 +8,7 @@ import (
 )
 
 // sessionAssignments projects the highest advertised writer term in one etcd revision.
-func sessionAssignments(state resolver.VersionedState) *types.VersionedStreamingNodeAssignments {
+func sessionAssignments(state resolver.VersionedState, highestTerm map[string]int64) *types.VersionedStreamingNodeAssignments {
 	result := &types.VersionedStreamingNodeAssignments{
 		Version:     typeutil.VersionInt64Pair{Global: int64(state.Version.(typeutil.VersionInt64))},
 		Assignments: make(map[int64]types.StreamingNodeAssignment),
@@ -23,6 +23,11 @@ func sessionAssignments(state resolver.VersionedState) *types.VersionedStreaming
 		writers.Observe(s)
 	}
 	for name, w := range writers {
+		term := w.Ad.GetWriterTerm()
+		if term < highestTerm[name] {
+			continue
+		}
+		highestTerm[name] = term
 		if w.Session == nil {
 			continue
 		}

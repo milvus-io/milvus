@@ -9,9 +9,8 @@ import (
 )
 
 const (
-	RecoveryMagicStreamingInitialized int64 = 1 // the vchannel info is set into the catalog.
-	RecoveryMagicRecoveryStorageV2    int64 = 2 // published component snapshots, aligned schemas and linked-WAL replay.
-
+	RecoveryMagicStreamingInitialized = streamingpb.RecoveryMagicStreamingInitialized
+	RecoveryMagicRecoveryStorageV2    = streamingpb.RecoveryMagicRecoveryStorageV2
 )
 
 // NewWALCheckpointFromProto creates a new WALCheckpoint from a protobuf message.

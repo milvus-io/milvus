@@ -97,15 +97,13 @@ func NewClient(etcdCli *clientv3.Client) Client {
 		)
 	})
 	assignmentService := lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingCoordAssignmentServiceClient)
-	snRoutes := resolver.NewSessionBuilder(etcdCli,
-		discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(typeutil.StreamingNodeRole)),
-		discoverer.OptSDVersionRange(">=2.6.0-dev"))
-	assignmentServiceImpl := assignment.NewAssignmentService(assignmentService, snRoutes.Resolver())
+	sessions := resolver.NewSessionBuilder(etcdCli, discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(typeutil.StreamingNodeRole)+"-"), discoverer.OptSDVersionRange(">=2.6.0-dev"))
+	assignmentServiceImpl := assignment.NewAssignmentService(assignmentService, sessions.Resolver())
 	broadcastService := lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingCoordBroadcastServiceClient)
 	return &clientImpl{
 		conn:              conn,
 		rb:                rb,
-		snRoutes:          snRoutes,
+		sessions:          sessions,
 		assignmentService: assignmentServiceImpl,
 		broadcastService:  broadcast.NewGRPCBroadcastService(broadcastService),
 	}
