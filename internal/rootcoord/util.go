@@ -383,6 +383,10 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot bool) error {
 	for _, fieldSchema := range fieldSchemas {
 		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
 			return err
@@ -435,7 +439,7 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData()); err != nil {
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), fromSnapshot); err != nil {
 					return err
 				}
 				continue

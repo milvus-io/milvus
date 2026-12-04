@@ -2351,6 +2351,58 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNumPerDB.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNumPerDB.Key)
 
+	t.Run("snapshot restores historical geometry defaults", func(t *testing.T) {
+		geometry := func(id int64, name, wkt string) *schemapb.FieldSchema {
+			return &schemapb.FieldSchema{
+				FieldID: id, Name: name, DataType: schemapb.DataType_Geometry,
+				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+			}
+		}
+		schema := &schemapb.CollectionSchema{
+			Name: "restored", Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+				geometry(102, "first", "POINT (1 1)"),
+				geometry(103, "second", "invalid WKT"),
+			},
+		}
+		for _, preserve := range []bool{false, true} {
+			task := &createCollectionTask{
+				Req:             &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+				preserveFieldID: preserve,
+				body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(schema)},
+			}
+			require.ErrorContains(t, task.prepareSchema(t.Context()), "invalid default value for geometry field")
+		}
+
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
+		restore := func(external bool) (*schemapb.CollectionSchema, error) {
+			t.Helper()
+			encoded, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			body, cleanup, err := core.PrepareRestoreCollection(t.Context(), &milvuspb.CreateCollectionRequest{
+				DbName: "default", CollectionName: schema.Name, Schema: encoded,
+			}, nil, external)
+			if err != nil {
+				return nil, err
+			}
+			defer cleanup()
+			return body.GetCollection().GetCollectionSchema(), nil
+		}
+		for _, external := range []bool{false, true} {
+			restored, err := restore(external)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(schema.Fields[3], restored.GetFields()[3]))
+		}
+		schema.Fields[3].TypeParams = []*commonpb.KeyValuePair{{Key: common.LocalFormatKey, Value: "unknown"}}
+		_, err := restore(true)
+		require.ErrorContains(t, err, "invalid local_format")
+		schema.Fields[3].TypeParams = nil
+		schema.Fields[3].DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 5}}
+		_, err = restore(true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
 	t.Run("failed to assign id", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
