@@ -4056,7 +4056,17 @@ TEST(test_chunk_segment, SplitViewsShareColumnsAndIsolateOldRowDeletes) {
     auto source = CreateColdVectorOutputSegment(schema, vector, 16);
     auto* physical =
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(source.get());
+    {
+        auto values = physical->chunk_data<int64_t>(nullptr, pk, 0);
+        auto column = values.get();
+        auto index = test::consumer::BuildScalarReader<int64_t>(
+            pk, DataType::INT64, index::INVERTED_INDEX_TYPE, 16, column.data());
+        auto load_index = test::consumer::MakeLoadIndexInfo(
+            std::move(index), DataType::INT64, pk.get());
+        physical->LoadIndex(load_index);
+    }
     auto old = physical->PinReadState();
+    ASSERT_TRUE(old->HasIndex(pk));
     segcore::ChunkedSegmentSealedImpl target(
         schema,
         nullptr,
@@ -4064,6 +4074,10 @@ TEST(test_chunk_segment, SplitViewsShareColumnsAndIsolateOldRowDeletes) {
         physical->get_segment_id());
     target.AdoptReadState(*old);
     auto moved = target.PinReadState();
+    EXPECT_EQ(old->TestGetPublishedStateSnapshot()->runtime,
+              moved->TestGetPublishedStateSnapshot()->runtime);
+    EXPECT_EQ(old->TestGetLoadInfoSnapshot(), moved->TestGetLoadInfoSnapshot());
+    EXPECT_TRUE(moved->HasIndex(pk));
     query::Plan plan(schema);
     plan.target_entries_ = {pk};
     auto result = MakeSearchResult({0});
