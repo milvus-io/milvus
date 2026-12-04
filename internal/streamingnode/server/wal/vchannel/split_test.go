@@ -72,3 +72,35 @@ func TestRetiredSourceRecoveryKeepsOnlyFence(t *testing.T) {
 	require.EqualValues(t, 5, state.Split.SplitTaskId)
 	require.Nil(t, state.Schema)
 }
+
+func TestSplitPreflushCapturesOwnerBatchOncePerRound(t *testing.T) {
+	const vc = "p_1v0"
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	meta := &streamingpb.VChannelMeta{Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 10}, Split: &streamingpb.VChannelSplitState{SplitTaskId: 21, State: etcdpb.ShardState_ShardPreparingSplit, SourceVchannel: vc}}
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{vc: meta}, SummaryManager: summary})
+	require.NoError(t, err)
+	defer manager.Close()
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	observe := func(round uint32, task int64, tick uint64, ids []int64) {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		msg := message.NewManualFlushMessageBuilderV2().WithVChannel(vc).WithHeader(&message.ManualFlushMessageHeader{CollectionId: 10, SplitTaskId: task, SplitPreflushRound: round, SegmentIds: ids}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmed(id).IntoImmutableMessage(id)
+		owner := tracker.Track(msg)
+		ref := owner.Clone()
+		manager.ObserveMessage(t.Context(), ref)
+		ref.Release()
+		owner.Release()
+	}
+	observe(1, 21, 30, []int64{4, 5})
+	captured := manager.Module(vc).vchannelView.AssignmentMeta()
+	require.EqualValues(t, 30, captured.GetSplit().GetPreflush().GetTimeTick())
+	require.Equal(t, []int64{4, 5}, captured.GetSplit().GetPreflush().GetSealedSegmentIds())
+	observe(1, 21, 35, []int64{6})
+	observe(2, 22, 38, []int64{7})
+	observe(0, 0, 39, nil)
+	require.Equal(t, captured.GetSplit().GetPreflush(), manager.Module(vc).vchannelView.AssignmentMeta().GetSplit().GetPreflush())
+	observe(2, 21, 40, []int64{8})
+	got := manager.Module(vc).vchannelView.AssignmentMeta().GetSplit().GetPreflush()
+	require.EqualValues(t, 40, got.GetTimeTick())
+	require.Equal(t, []int64{8}, got.GetSealedSegmentIds())
+	require.EqualValues(t, 30, captured.GetSplit().GetPreflush().GetTimeTick())
+}
