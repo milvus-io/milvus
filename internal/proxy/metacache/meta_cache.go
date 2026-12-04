@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/grpc/codes"
@@ -36,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -109,6 +112,9 @@ type Cache interface {
 }
 
 type CollectionInfo struct {
+	WriteRoute            *routing.WriteRoute
+	ReadVChannels         []string
+	ReadShardEpoch        uint64
 	CollID                typeutil.UniqueID
 	DBID                  typeutil.UniqueID
 	DBName                string
@@ -332,7 +338,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		return collInfo, nil
 	}
 
-	collection, err := m.describeCollection(ctx, database, collectionName, collectionID)
+	collection, image, err := m.describeCollection(ctx, database, collectionName, collectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +360,20 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		return nil, err
 	}
 
+	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
+	if image != nil {
+		route, err := routing.Compile(image.GetVirtualChannelNames(), image.GetShardInfos(), image.GetShardModulus())
+		if err != nil {
+			return nil, err
+		}
+		published := image.GetPublishedShardTopology()
+		if len(published.GetReadVchannels()) == 0 || published.GetReadShardEpoch() == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("collection %d is missing its published shard topology", collection.GetCollectionID())
+		}
+		info.WriteRoute = routing.NewWriteRoute(route)
+		info.ReadShardEpoch = published.GetReadShardEpoch()
+		info.ReadVChannels = published.GetReadVchannels()
+	}
 	bucketDB := collection.GetDbName()
 	if bucketDB == "" {
 		if collectionID != 0 {
@@ -363,13 +383,12 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 			// the response uncached instead of inventing a compat mechanism for
 			// an upgrade-window-only entry class -- repeat lookups just
 			// re-describe until the rootcoords are upgraded.
-			return newCollectionInfo(collection, schemaInfo, isolation, queryMode), nil
+			return info, nil
 		}
 		// By-name lookup: the request database is authoritative.
 		bucketDB = normalizeDBName(database)
 	}
 
-	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
 	if info.DBName == "" {
 		info.DBName = bucketDB // authoritative for by-name fills
 	}
@@ -381,6 +400,11 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	// previous name hint when either coordinate changed so nothing dangles (no
 	// background GC exists to catch it later).
 	if prev, ok := m.collections[collection.GetCollectionID()]; ok && prev.Schema != nil {
+		// A by-name and a by-ID fill may complete in reverse order. Every
+		// routing ACK advances the catalog timestamp, including Abort.
+		if prev.UpdateTimestamp > info.UpdateTimestamp {
+			return prev, nil
+		}
 		prevName := prev.Schema.GetName()
 		prevDB := normalizeDBName(prev.DBName)
 		if prevName != "" && (prevDB != bucketDB || prevName != collectionName) {
@@ -934,7 +958,7 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 }
 
 // Get the collection information from rootcoord.
-func (m *MetaCache) describeCollection(ctx context.Context, database, collectionName string, collectionID int64) (*milvuspb.DescribeCollectionResponse, error) {
+func (m *MetaCache) describeCollection(ctx context.Context, database, collectionName string, collectionID int64) (*milvuspb.DescribeCollectionResponse, *etcdpb.SplitRoutingImage, error) {
 	req := &milvuspb.DescribeCollectionRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_DescribeCollection),
@@ -945,13 +969,29 @@ func (m *MetaCache) describeCollection(ctx context.Context, database, collection
 	}
 	coll, err := m.mixCoord.DescribeCollection(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = merr.Error(coll.GetStatus())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return coll, nil
+	if coll.GetRoutingModulus() == 0 {
+		return coll, nil, nil
+	}
+	// Only split collections require the private preparation image. Throw away
+	// the probe response; catalog updates can race the second RPC.
+	snapshot, err := m.mixCoord.DescribeCollectionForRouting(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	desc := snapshot.GetCollection()
+	if err := merr.Error(desc.GetStatus()); err != nil {
+		return nil, nil, err
+	}
+	if desc.GetRoutingModulus() > 0 && snapshot.GetRouting().GetShardModulus() != uint32(desc.GetRoutingModulus()) {
+		return nil, nil, merr.WrapErrDataIntegrityMsg("incomplete shard routing snapshot for collection %d", desc.GetCollectionID())
+	}
+	return desc, snapshot.GetRouting(), nil
 }
 
 func (m *MetaCache) showPartitions(ctx context.Context, DBName string, collectionName string, collectionID typeutil.UniqueID) (*milvuspb.ShowPartitionsResponse, error) {
