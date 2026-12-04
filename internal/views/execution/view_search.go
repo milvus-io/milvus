@@ -444,6 +444,14 @@ func (h *ViewSearchHits) AssembleFields(ctx context.Context) error {
 			// Compute reuses its buffer. Consume this row before advancing the segment.
 			typeutil.AppendFieldData(out.FieldsData, fields, src.idx, indices[src.seg].Compute(src.idx)...)
 		}
+		// Sparse hits can come from segments with different dimensions.
+		// The assembled column already tracks the widest selected row.
+		for _, field := range out.FieldsData {
+			vectors := field.GetVectors()
+			if sparse := vectors.GetSparseFloatVector(); sparse != nil {
+				vectors.Dim = sparse.Dim
+			}
+		}
 	}
 	return nil
 }
