@@ -1,6 +1,8 @@
 package vchannel
 
 import (
+	"github.com/bytedance/mockey"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"testing"
 	"time"
 
@@ -117,7 +119,9 @@ func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
 	}
 	a, b := fresh("a"), fresh("b")
 	b.observeSeedWrite(tsoutil.ComposeTS(1100, 200))
-	require.False(t, b.clearExpiredSeed(tsoutil.ComposeTS(9000, 0)), "a physical checkpoint alone cannot expire a quiet sibling")
+	changed, through := b.releaseExpiredSeed(tsoutil.ComposeTS(9000, 0))
+	require.False(t, changed, "a physical checkpoint alone cannot expire a quiet sibling")
+	require.Zero(t, through)
 	a.observeSeedWrite(samePhysical)
 	require.True(t, a.HasCleanupCandidate())
 	snap, _ := a.ConsumeDirtyAndGetSnapshot()
@@ -127,8 +131,12 @@ func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
 	state, live := a.WritePathRecoveryState()
 	require.True(t, live)
 	require.Nil(t, state.Seed)
-	require.False(t, a.clearExpiredSeed(samePhysical-1))
-	require.True(t, a.clearExpiredSeed(samePhysical))
+	changed, through = a.releaseExpiredSeed(samePhysical - 1)
+	require.False(t, changed)
+	require.Equal(t, samePhysical, through)
+	changed, through = a.releaseExpiredSeed(samePhysical)
+	require.True(t, changed)
+	require.Zero(t, through)
 	require.Nil(t, a.AssignmentMeta().IdempotencySeedRef)
 	state, live = b.WritePathRecoveryState()
 	require.True(t, live)
@@ -138,9 +146,35 @@ func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
 		pinned := NewVChannelViewFromMeta(meta)
 		pinned.meta.Split = &streamingpb.VChannelSplitState{State: status, SourceVchannel: "a", SplitTaskId: 3}
 		clean := status == etcdpb.ShardState_ShardNormal || status == etcdpb.ShardState_ShardRetired
-		require.Equal(t, clean, pinned.clearExpiredSeed(samePhysical))
+		changed, through = pinned.releaseExpiredSeed(samePhysical)
+		require.Equal(t, clean, changed)
+		require.Zero(t, through)
 		if !clean {
 			require.Equal(t, int64(2), pinned.AssignmentMeta().GetIdempotencySeedRef().GetTaskId())
 		}
 	}
+}
+
+func TestIdleSeedExpiryDrivesCheckpointThroughLastLocalWrite(t *testing.T) {
+	expiry := tsoutil.ComposeTS(1100, 11)
+	write := tsoutil.ComposeTS(1101, 2)
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	module, err := NewModule(ModuleConfig{PChannel: "p", VChannel: "p_1v1", SummaryManager: summary, VChannelMeta: &streamingpb.VChannelMeta{
+		Vchannel: "p_1v1", CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1}, CheckpointTimeTick: write,
+		IdempotencySeedRef: &streamingpb.IdempotencySeedRef{TaskId: 10, ExpireTs: expiry},
+	}})
+	require.NoError(t, err)
+	var seals, writes []uint64
+	seal := mockey.Mock((*walsummary.Manager).RequestFlushThrough).To(func(m *walsummary.Manager, ts uint64) { require.Same(t, summary, m); seals = append(seals, ts) }).Build()
+	defer seal.UnPatch()
+	flush := mockey.Mock((*VChannelRecoveryModule).RequestPersistThrough).To(func(m *VChannelRecoveryModule, ts uint64) { require.Same(t, module, m); writes = append(writes, ts) }).Build()
+	defer flush.UnPatch()
+	module.ConsumeCleanupSnapshots(moduleapi.CleanupContext{PhysicalTimeTick: write - 1})
+	require.Equal(t, []uint64{write}, seals)
+	require.Equal(t, seals, writes)
+	require.NotNil(t, module.vchannelView.AssignmentMeta().IdempotencySeedRef)
+	module.ConsumeCleanupSnapshots(moduleapi.CleanupContext{PhysicalTimeTick: write})
+	require.Nil(t, module.vchannelView.AssignmentMeta().IdempotencySeedRef)
+	require.Len(t, seals, 1)
+	require.Len(t, writes, 1)
 }
