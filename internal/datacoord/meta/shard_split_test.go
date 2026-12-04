@@ -32,8 +32,10 @@ import (
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func splitFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
@@ -178,4 +180,83 @@ func TestShardSplitMembershipRejectsStaleSource(t *testing.T) {
 	require.Error(t, prepareSplitMembership(&viewpb.DataViewOfCollection{}, task, nil, true))
 	view.Shards = append(view.Shards, &viewpb.DataViewOfShard{Vchannel: "a"})
 	require.Error(t, prepareSplitMembership(view, task, nil, false))
+}
+
+func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	listed := m.ActiveShardSplits()
+	require.Len(t, listed, 1)
+	listed[0].TargetVchannels[0] = "different"
+	got, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
+	require.NoError(t, err)
+	require.Equal(t, "a", got)
+	for _, op := range []string{"CreatePartition", "CreateIndex", "DropIndex", "AlterIndex", "Import"} {
+		require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, op), op)
+	}
+	require.ErrorIs(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"), merr.ErrServiceNotReady)
+
+	for _, step := range []struct {
+		state                   datapb.ShardSplitTaskState
+		allowIndex, allowImport bool
+		segmentErr              error
+	}{
+		{datapb.ShardSplitTaskState_ShardSplitFencing, false, false, nil},
+		{datapb.ShardSplitTaskState_ShardSplitActivating, true, false, merr.ErrDataIntegrity},
+		{datapb.ShardSplitTaskState_ShardSplitCleaning, true, true, merr.ErrDataIntegrity},
+	} {
+		next := proto.CloneOf(task)
+		next.State = step.state
+		require.NoError(t, m.SaveShardSplitTask(ctx, task, next))
+		task = next
+		for op, allowed := range map[string]bool{"CreateIndex": step.allowIndex, "Import": step.allowImport} {
+			err := m.CheckShardSplitOperation(ctx, task.CollectionId, op)
+			if allowed {
+				require.NoError(t, err, "%v in %s", op, step.state)
+			} else {
+				require.ErrorIs(t, err, merr.ErrServiceNotReady, "%v in %s", op, step.state)
+			}
+		}
+		_, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "b")
+		require.ErrorIs(t, err, step.segmentErr)
+	}
+	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
+	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
+	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	require.ErrorIs(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "CreateIndex"), merr.ErrServiceNotReady)
+}
+
+func TestShardSplitIncomingTargetAcrossAbortAndReplay(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	abort := proto.CloneOf(task)
+	abort.State = datapb.ShardSplitTaskState_ShardSplitAborting
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, abort))
+	target, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
+	require.NoError(t, err)
+	require.Empty(t, target)
+	require.NoError(t, m.AbortShardSplit(ctx, abort))
+	require.NoError(t, m.DropShardSplit(ctx, abort))
+	require.Empty(t, m.ActiveShardSplits())
+	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"))
+
+	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	for _, tc := range []struct {
+		state   etcdpb.ShardState
+		target  string
+		wantErr error
+	}{
+		{etcdpb.ShardState_ShardNormal, "a", nil},
+		{etcdpb.ShardState_ShardPreparingSplit, "a", merr.ErrServiceNotReady},
+		{etcdpb.ShardState_ShardPreparingSplit, "old-target", nil},
+		{etcdpb.ShardState_ShardFenced, "a", merr.ErrDataIntegrity},
+		{etcdpb.ShardState_ShardRetired, "a", merr.ErrDataIntegrity},
+	} {
+		m.MetaStore.PutCollection(&CollectionInfo{ID: task.CollectionId, VChannelNames: []string{"s", "a"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: tc.state}, {}}})
+		target, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", tc.target)
+		require.ErrorIs(t, err, tc.wantErr, tc.state)
+		require.Empty(t, target)
+	}
 }
