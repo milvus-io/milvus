@@ -20,10 +20,14 @@ import (
 	"context"
 	"math/rand"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -37,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -275,6 +280,169 @@ func (s *StreamingForwardSuite) TestDirectStreamingForward() {
 		},
 	}, 100)
 	s.ElementsMatch([]int64{100, 101, 102}, deletedSegment.Collect())
+}
+
+func (s *StreamingForwardSuite) TestBFDeleteFailureChecksSegmentOwner() {
+	s.checkDeleteFailureOwner(StreamingForwardPolicyBF)
+}
+
+func (s *StreamingForwardSuite) TestDirectDeleteFailureChecksSegmentOwner() {
+	s.checkDeleteFailureOwner(StreamingForwardPolicyDirect)
+}
+
+func (s *StreamingForwardSuite) checkDeleteFailureOwner(policy string) {
+	key := paramtable.Get().QueryNodeCfg.StreamingDeltaForwardPolicy.Key
+	paramtable.Get().Save(key, policy)
+	defer paramtable.Get().Reset(key)
+
+	localNode := paramtable.GetNodeID()
+	const flushedSegment int64 = 101
+	dist := s.delegator.distribution
+	// Both copies are on the local worker during handoff. Only the growing delete fails.
+	dist.AddGrowing(SegmentEntry{
+		NodeID: localNode, SegmentID: flushedSegment, PartitionID: 1,
+		Candidate: pkoracle.NewCandidateKey(flushedSegment, 1, commonpb.SegmentState_Growing),
+	})
+	dist.AddDistributions(SegmentEntry{
+		NodeID: localNode, SegmentID: flushedSegment, PartitionID: 1, Version: 2,
+		Candidate: pkoracle.NewCandidateKey(flushedSegment, 1, commonpb.SegmentState_Sealed),
+	})
+	local := cluster.NewMockWorker(s.T())
+	s.workerManager.EXPECT().GetWorker(mock.Anything, localNode).Return(local, nil).Twice()
+	failing := cluster.NewMockWorker(s.T())
+	failedSegments := map[int64]int64{102: 2, 103: 3}
+	rows := map[int64]int64{flushedSegment: 1}
+	for segmentID, nodeID := range failedSegments {
+		rows[segmentID] = 1
+		dist.AddDistributions(SegmentEntry{
+			NodeID: nodeID, SegmentID: segmentID, PartitionID: 1,
+			Candidate: pkoracle.NewCandidateKey(segmentID, 1, commonpb.SegmentState_Sealed),
+		})
+		s.workerManager.EXPECT().GetWorker(mock.Anything, nodeID).Return(failing, nil).Once()
+	}
+	withScope := func(scope querypb.DataScope) any {
+		return mock.MatchedBy(func(req interface{ GetScope() querypb.DataScope }) bool { return req.GetScope() == scope })
+	}
+	if policy == StreamingForwardPolicyBF {
+		local.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Historical)).Return(nil).Once()
+		local.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Streaming)).Return(merr.ErrNodeNotFound).Once()
+		failing.EXPECT().Delete(mock.Anything, withScope(querypb.DataScope_Historical)).Return(merr.ErrNodeNotFound).Twice()
+	} else {
+		local.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Historical)).Return(&querypb.DeleteBatchResponse{}, nil).Once()
+		local.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Streaming)).
+			Return(&querypb.DeleteBatchResponse{
+				FailedIds: []int64{flushedSegment}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoPermissionDenied)},
+			}, nil).Once()
+		failing.EXPECT().DeleteBatch(mock.Anything, withScope(querypb.DataScope_Historical)).
+			RunAndReturn(func(_ context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
+				return &querypb.DeleteBatchResponse{
+					FailedIds: req.GetSegmentIds(), FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoPermissionDenied)},
+				}, nil
+			}).Twice()
+	}
+
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion: 1, SealedInTarget: lo.Keys(rows), SealedSegmentRowCount: rows,
+	}, []int64{1})
+	previousSnapshot := dist.current.Load()
+	var notifiedVersions []int64
+	dist.leaderViewUpdatedCallback = func(string) {
+		notifiedVersions = append(notifiedVersions, dist.current.Load().version)
+	}
+	s.delegator.ProcessDelete([]*DeleteData{{
+		PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(10)},
+		Timestamps: []uint64{10}, RowCount: 1,
+	}}, 10)
+	flushed := dist.sealedSegments[flushedSegment]
+	s.Equal(localNode, flushed.NodeID)
+	s.EqualValues(2, flushed.Version)
+	s.False(flushed.Offline)
+	for segmentID := range failedSegments {
+		s.True(dist.sealedSegments[segmentID].Offline)
+	}
+	currentVersion := dist.current.Load().version
+	s.Equal(previousSnapshot.version+1, currentVersion)
+	s.Equal([]int64{currentVersion}, notifiedVersions)
+}
+
+func TestDeleteWaitsForSiblingFailures(t *testing.T) {
+	for _, policy := range []string{StreamingForwardPolicyBF, StreamingForwardPolicyDirect} {
+		t.Run(policy, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				siblingStarted := make(chan struct{})
+				siblingCanceled := make(chan struct{})
+				releaseSibling := make(chan struct{})
+				// The second RPC is in flight when the first fails. Keep its reply pending after cancellation.
+				waitForTurn := func(rpcCtx context.Context, first bool) {
+					if first {
+						select {
+						case <-siblingStarted:
+						case <-ctx.Done():
+						}
+						return
+					}
+					close(siblingStarted)
+					<-rpcCtx.Done()
+					close(siblingCanceled)
+					<-releaseSibling
+				}
+
+				sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
+				worker := cluster.NewMockWorker(t)
+				entries := []SegmentEntry{{SegmentID: 101}, {SegmentID: 102}}
+				first := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, Timestamps: []uint64{1}, RowCount: 1}
+				done := make(chan []int64, 1)
+				if policy == StreamingForwardPolicyBF {
+					worker.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteRequest) error {
+						waitForTurn(rpcCtx, req.GetSegmentId() == 101)
+						return merr.ErrNodeNotFound
+					}).Twice()
+					go func() {
+						done <- sd.applyDelete(ctx, 10, worker, func(int64) (DeleteData, bool) { return first, true }, entries, querypb.DataScope_Historical)
+					}()
+				} else {
+					second := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(2)}, Timestamps: []uint64{2}, RowCount: 1}
+					firstAttempt := true
+					worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
+						firstRequest := req.GetTimestamps()[0] == 1
+						waitForTurn(rpcCtx, firstRequest)
+						if firstRequest {
+							if firstAttempt {
+								firstAttempt = false
+								return &querypb.DeleteBatchResponse{
+									FailedIds: []int64{101}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoTooManyRequests)},
+								}, nil
+							}
+							// Only the retryable subset belongs to this exhausted request.
+							assert.Equal(t, []int64{101}, req.GetSegmentIds())
+							return nil, merr.ErrServiceUnavailable
+						}
+						return &querypb.DeleteBatchResponse{
+							FailedIds: []int64{102}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoPermissionDenied)},
+						}, nil
+					})
+					go func() {
+						done <- sd.applyDeleteBatch(ctx, 10, worker, []*DeleteData{&first, &second}, entries, querypb.DataScope_Historical)
+					}()
+				}
+				select {
+				case <-siblingCanceled:
+				case <-ctx.Done():
+				}
+				synctest.Wait()
+				close(releaseSibling)
+				require.NoError(t, ctx.Err(), "the collector must cancel the sibling before the parent deadline")
+				select {
+				case failed := <-done:
+					require.ElementsMatch(t, []int64{101, 102}, failed)
+				case <-ctx.Done():
+					t.Fatal("delete did not finish after releasing the second RPC")
+				}
+			})
+		})
+	}
 }
 
 func TestStreamingForward(t *testing.T) {
