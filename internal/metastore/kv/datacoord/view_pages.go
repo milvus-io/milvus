@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -33,7 +34,7 @@ import (
 // regular protobufs. A large snapshot is published by a single root write.
 const viewPageMagic = "\x00DV1"
 const retiredViewRoot = "\x00DV-GC"
-const viewPageBytes = 512 << 10
+const viewPageBytes = metastore.DataCoordMetadataPageBytes
 
 func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, error) {
 	ver := v.GetDataVersion()

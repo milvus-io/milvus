@@ -294,21 +294,14 @@ func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 	if err := prepareSplitMembership(next, t, segments, true); err != nil {
 		return err
 	}
-	const maxSegmentsPerChunk = 256
-	var chunks []*datapb.ShardSplitAdoptChunk
+	chunks, err := buildShardSplitAdoptionChunks(ids, segments)
+	if err != nil {
+		return err
+	}
 	var updates []*SegmentInfo
-	for i, id := range ids {
-		if i%maxSegmentsPerChunk == 0 {
-			chunks = append(chunks, &datapb.ShardSplitAdoptChunk{ChunkIndex: uint32(len(chunks)), AdoptedSegmentIds: map[string]*datapb.Int64List{}, SegmentBases: map[int64]*datapb.ShardSplitSegmentBase{}})
-		}
-		c := chunks[len(chunks)-1]
+	for _, id := range ids {
 		s := segments[id]
 		target := s.GetSplitTargetVchannel()
-		if c.AdoptedSegmentIds[target] == nil {
-			c.AdoptedSegmentIds[target] = &datapb.Int64List{}
-		}
-		c.AdoptedSegmentIds[target].Values = append(c.AdoptedSegmentIds[target].Values, id)
-		c.SegmentBases[id] = &datapb.ShardSplitSegmentBase{DataVersion: s.GetDataVersion(), ManifestPath: s.GetManifestPath()}
 		updated := s.Clone()
 		updated.InsertChannel = target
 		updated.SplitTargetVchannel = ""
@@ -330,6 +323,42 @@ func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 	m.activeShardSplits.Store(activating.GetCollectionId(), activating)
 	m.Segments.PublishSegments(updates)
 	return commit()
+}
+
+// Both limits apply to each immutable page. The encoded manifest locator can
+// be several times longer than its object key because it is itself JSON.
+func buildShardSplitAdoptionChunks(ids []int64, segments map[int64]*SegmentInfo) ([]*datapb.ShardSplitAdoptChunk, error) {
+	const maxSegmentsPerChunk = 256
+	var chunks []*datapb.ShardSplitAdoptChunk
+	for len(ids) > 0 {
+		n := min(maxSegmentsPerChunk, len(ids))
+		for {
+			page := &datapb.ShardSplitAdoptChunk{
+				ChunkIndex:        uint32(len(chunks)),
+				AdoptedSegmentIds: make(map[string]*datapb.Int64List),
+				SegmentBases:      make(map[int64]*datapb.ShardSplitSegmentBase, n),
+			}
+			for _, id := range ids[:n] {
+				s := segments[id]
+				target := s.GetSplitTargetVchannel()
+				if page.AdoptedSegmentIds[target] == nil {
+					page.AdoptedSegmentIds[target] = &datapb.Int64List{}
+				}
+				page.AdoptedSegmentIds[target].Values = append(page.AdoptedSegmentIds[target].Values, id)
+				page.SegmentBases[id] = &datapb.ShardSplitSegmentBase{DataVersion: s.GetDataVersion(), ManifestPath: s.GetManifestPath()}
+			}
+			if proto.Size(page) <= metastore.DataCoordMetadataPageBytes {
+				chunks = append(chunks, page)
+				ids = ids[n:]
+				break
+			}
+			if n == 1 {
+				return nil, merr.Wrapf(merr.ErrServiceResourceInsufficient, "split adoption evidence for segment %d exceeds metadata page budget", ids[0])
+			}
+			n /= 2
+		}
+	}
+	return chunks, nil
 }
 
 func (m *Meta) CleanShardSplitAdoption(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {

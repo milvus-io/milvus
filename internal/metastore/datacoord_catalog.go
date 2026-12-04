@@ -67,6 +67,9 @@ func (m *BinlogsIncrement) cloneBinlogs(binlogs []*datapb.FieldBinlog) []*datapb
 	return res
 }
 
+// DataCoordMetadataPageBytes leaves room for etcd keys and transaction framing.
+const DataCoordMetadataPageBytes = 512 << 10
+
 //go:generate mockery --name=DataCoordCatalog --with-expecter
 type DataCoordCatalog interface {
 	DropShardSplitTask(context.Context, *datapb.ShardSplitTaskInfo) error
