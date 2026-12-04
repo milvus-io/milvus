@@ -16,11 +16,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 func TestLocalSeedRequiresCoverageAdoptionAndMatchingFence(t *testing.T) {
@@ -42,6 +44,23 @@ func TestLocalSeedRequiresCoverageAdoptionAndMatchingFence(t *testing.T) {
 	require.Len(t, records, 1)
 	require.Equal(t, "client", records[0].IdempotencyKey)
 	require.True(t, proto.Equal(result, records[0].InsertResult))
+	// A successor keeps the parent's entries up to its physical expiry. The
+	// allocator's logical component at that millisecond does not extend TTL.
+	parent := &streamingpb.IdempotencySeedRef{TaskId: 2, ExpireTs: tsoutil.ComposeTS(1100, 90)}
+	for _, tc := range []struct {
+		id        int64
+		fence     uint64
+		inherited bool
+	}{
+		{4, tsoutil.ComposeTS(1099, 200), true}, {5, tsoutil.ComposeTS(1100, 1), false},
+	} {
+		summary.InitLastAcked(tc.fence)
+		require.NoError(t, Export(ctx, store, summary, 1, tc.id, "a", tc.fence, time.Hour, parent))
+		child, e := Read(ctx, store, 1, tc.id)
+		require.NoError(t, e)
+		require.Equal(t, tc.inherited, len(child.Entries) > 0)
+	}
+
 	require.NoError(t, Export(ctx, store, summary, 1, 3, "new", 25, time.Hour, nil))
 	empty, err := Read(ctx, store, 1, 3)
 	require.NoError(t, err)

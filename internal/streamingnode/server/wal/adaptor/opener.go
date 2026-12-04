@@ -366,7 +366,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
 	snapshot.SplitSeeds = make(map[string]*streamingpb.IdempotencySeed)
 	for vc, channel := range snapshot.WritePathRecovery.VChannels {
-		if ref := channel.Seed; ref != nil && ref.ExpireTs > param.LastTimeTickMessage.TimeTick() {
+		if ref := channel.Seed; ref != nil {
 			seed, err := splitseed.Read(ctx, resource.Resource().ChunkManager(), channel.CollectionID, ref.TaskId)
 			if err != nil {
 				return nil, err

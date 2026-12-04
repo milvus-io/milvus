@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 type splitEvents chan wal.TransformLogStreamEvent
@@ -103,4 +104,43 @@ func TestSplitPreflushCapturesOwnerBatchOncePerRound(t *testing.T) {
 	require.EqualValues(t, 40, got.GetTimeTick())
 	require.Equal(t, []int64{8}, got.GetSealedSegmentIds())
 	require.EqualValues(t, 30, captured.GetSplit().GetPreflush().GetTimeTick())
+}
+
+func TestSeedReferenceRequiresTargetWriteAndConsumedCheckpoint(t *testing.T) {
+	expiry := tsoutil.ComposeTS(1101, 99)
+	samePhysical := tsoutil.ComposeTS(1101, 1)
+	fresh := func(name string) *VChannelView {
+		return NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+			Vchannel: name, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+			CheckpointTimeTick: tsoutil.ComposeTS(1000, 0), IdempotencySeedRef: &streamingpb.IdempotencySeedRef{TaskId: 2, ExpireTs: expiry},
+		})
+	}
+	a, b := fresh("a"), fresh("b")
+	b.observeSeedWrite(tsoutil.ComposeTS(1100, 200))
+	require.False(t, b.clearExpiredSeed(tsoutil.ComposeTS(9000, 0)), "a physical checkpoint alone cannot expire a quiet sibling")
+	a.observeSeedWrite(samePhysical)
+	require.True(t, a.HasCleanupCandidate())
+	snap, _ := a.ConsumeDirtyAndGetSnapshot()
+	require.NotNil(t, snap.GetIdempotencySeedRef())
+	require.Equal(t, samePhysical, snap.GetCheckpointTimeTick())
+	a = NewVChannelViewFromMeta(snap)
+	state, live := a.WritePathRecoveryState()
+	require.True(t, live)
+	require.Nil(t, state.Seed)
+	require.False(t, a.clearExpiredSeed(samePhysical-1))
+	require.True(t, a.clearExpiredSeed(samePhysical))
+	require.Nil(t, a.AssignmentMeta().IdempotencySeedRef)
+	state, live = b.WritePathRecoveryState()
+	require.True(t, live)
+	require.Equal(t, int64(2), state.Seed.GetTaskId())
+	for _, status := range []etcdpb.ShardState{etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardNormal, etcdpb.ShardState_ShardRetired} {
+		meta := snap
+		pinned := NewVChannelViewFromMeta(meta)
+		pinned.meta.Split = &streamingpb.VChannelSplitState{State: status, SourceVchannel: "a", SplitTaskId: 3}
+		clean := status == etcdpb.ShardState_ShardNormal || status == etcdpb.ShardState_ShardRetired
+		require.Equal(t, clean, pinned.clearExpiredSeed(samePhysical))
+		if !clean {
+			require.Equal(t, int64(2), pinned.AssignmentMeta().GetIdempotencySeedRef().GetTaskId())
+		}
+	}
 }

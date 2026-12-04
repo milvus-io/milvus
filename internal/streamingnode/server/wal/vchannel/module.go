@@ -291,6 +291,9 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {
 		return true, merr.Wrap(err, "admit L0 materialization")
 	}
+	if m.vchannelView != nil && msg.VChannel() == m.vchannel && !msg.IsPChannelLevel() && messageutil.AdvancesVChannelWriteMVCC(msg) {
+		m.vchannelView.observeSeedWrite(msg.TimeTick())
+	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
 	if m.queryResources != nil {
 		m.queryResources.ObserveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
@@ -750,7 +753,11 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		m.mu.Unlock()
 		return nil
 	}
-	vchannelChanged := m.vchannelView != nil && m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick)
+	vchannelChanged := false
+	if m.vchannelView != nil {
+		vchannelChanged = m.vchannelView.clearExpiredSeed(cleanup.PhysicalTimeTick)
+		vchannelChanged = m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick) || vchannelChanged
+	}
 	// Existing cleanup checks require physical > tombstone. A buffer at
 	// exactly the tombstone already excludes it from every replay window.
 	physical := cleanup.PhysicalTimeTick
