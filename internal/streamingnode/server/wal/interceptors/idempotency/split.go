@@ -2,7 +2,6 @@ package idempotency
 
 import (
 	"context"
-	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
@@ -19,12 +18,12 @@ import (
 // Both targets retain the complete source window until its absolute expiry.
 // Normal LRU pressure cannot silently discard a source AutoID retry result.
 type splitSeedWindow struct {
-	expiry  time.Time
+	expiry  uint64
 	entries map[IdempotencyKey]*idempotencyview.Record
 }
 
 func (m *windowManager) installSeed(vc string, seed *streamingpb.IdempotencySeed, expiry uint64) {
-	window := &splitSeedWindow{expiry: tsoutil.PhysicalTime(expiry), entries: make(map[IdempotencyKey]*idempotencyview.Record, len(seed.Entries))}
+	window := &splitSeedWindow{expiry: expiry, entries: make(map[IdempotencyKey]*idempotencyview.Record, len(seed.Entries))}
 	for _, record := range splitseed.Records(seed) {
 		window.entries[IdempotencyKey(record.IdempotencyKey)] = record
 	}
@@ -86,4 +85,14 @@ func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChan
 		}
 	}
 	return nil
+}
+
+// Expiration follows this target's own accepted writes, even when the clock
+// advances while the target is quiet or its WAL moves to a new owner.
+func (m *windowManager) expireSeedLocked(vc string, seed *splitSeedWindow) bool {
+	if tsoutil.CalculateDuration(m.seedMVCC(vc), seed.expiry) < 0 {
+		return false
+	}
+	delete(m.seeds, vc)
+	return true
 }

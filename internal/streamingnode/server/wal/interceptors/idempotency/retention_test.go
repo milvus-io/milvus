@@ -22,13 +22,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -227,6 +234,51 @@ func BenchmarkPChannelRetentionEviction(b *testing.B) {
 				begin := hot.Begin(key, nil)
 				hot.Complete(begin.Pending, CommitResult{}, nil)
 			}
+		})
+	}
+}
+
+func TestRecoveredSplitSeedExpiresIndependentlyAtLocalTargetMVCC(t *testing.T) {
+	for _, start := range []int64{900, 5000} {
+		t.Run(fmt.Sprint(start), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				before := tsoutil.ComposeTS(1100, 2)
+				expiry := tsoutil.ComposeTS(1101, 99)
+				atExpiry := tsoutil.ComposeTS(1101, 0)
+				// A fresh owner opens after the whole wall-clock TTL has elapsed.
+				opening := tsoutil.ComposeTS(start, 0)
+				atExpiry = max(atExpiry, opening+1)
+				cm := mvcc.NewMVCCManager(opening)
+				snapshot := &recovery.RecoverySnapshot{
+					WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{}},
+					SplitSeeds:        map[string]*streamingpb.IdempotencySeed{},
+				}
+				seed := &streamingpb.IdempotencySeed{Entries: []*streamingpb.IdempotencySeedEntry{{Idempotency: &streamingpb.VChannelSummaryIdempotencyRecord{Key: "client"}, Insert: &streamingpb.VChannelSummaryInsertRecord{SourceTimetick: 1}}}}
+				for _, vc := range []string{"a", "b"} {
+					cm.ApplyRecoveryBarrier(vc, opening)
+					snapshot.WritePathRecovery.VChannels[vc] = moduleapi.VChannelWritePathRecoveryState{Seed: &streamingpb.IdempotencySeedRef{TaskId: 1, ExpireTs: expiry}}
+					snapshot.SplitSeeds[vc] = seed
+				}
+				impl := newIdempotencyInterceptorWithParam(WindowConfig{TTL: time.Millisecond}, &interceptors.InterceptorBuildParam{MVCCManager: cm, InitialRecoverSnapshot: snapshot})
+				defer impl.Close()
+				a, b := impl.cache.newWindow("a"), impl.cache.newWindow("b")
+				time.Sleep(2 * time.Millisecond)
+				synctest.Wait()
+				for _, w := range []*Window{a, b} {
+					require.Equal(t, BeginDecisionDuplicate, w.Begin("client", nil).Decision)
+				}
+				if before > opening {
+					cm.UpdateMVCC(newIdempotentInsertMessage(t, "a", "prior").WithTimeTick(before))
+					require.Equal(t, BeginDecisionDuplicate, a.Begin("client", nil).Decision)
+				}
+				// A speculative body on b cannot expire its key.
+				cm.UpdateMVCC(newIdempotentInsertMessage(t, "b", "tentative").WithTimeTick(atExpiry).WithTxnContext(message.TxnContext{TxnID: 1}))
+				cm.UpdateMVCC(newIdempotentInsertMessage(t, "a", "at").WithTimeTick(atExpiry))
+				time.Sleep(2 * time.Millisecond)
+				synctest.Wait()
+				require.Equal(t, BeginDecisionOwner, a.Begin("client", nil).Decision)
+				require.Equal(t, BeginDecisionDuplicate, b.Begin("client", nil).Decision)
+			})
 		})
 	}
 }

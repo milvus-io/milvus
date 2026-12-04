@@ -44,7 +44,7 @@ func Export(ctx context.Context, cm storage.ChunkManager, summary *walsummary.Ma
 		return err
 	}
 	seed := &streamingpb.IdempotencySeed{TaskId: taskID, CollectionId: collectionID, SourceVchannel: source, FenceTimeTick: fence}
-	if parent != nil && parent.ExpireTs > fence {
+	if parent != nil && tsoutil.CalculateDuration(fence, parent.ExpireTs) < 0 {
 		previous, err := Read(ctx, cm, collectionID, parent.TaskId)
 		if err != nil {
 			return err

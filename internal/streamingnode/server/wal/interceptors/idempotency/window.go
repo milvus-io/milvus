@@ -123,9 +123,7 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 	}
 
 	if seed := w.manager.seeds[w.vchannel]; seed != nil {
-		if !now.Before(seed.expiry) {
-			delete(w.manager.seeds, w.vchannel)
-		} else if record := seed.entries[key]; record != nil {
+		if record := seed.entries[key]; !w.manager.expireSeedLocked(w.vchannel, seed) && record != nil {
 			observeWindowDuplicate(w.vchannel)
 			return BeginResult{Decision: BeginDecisionDuplicate, Entry: record}
 		}
