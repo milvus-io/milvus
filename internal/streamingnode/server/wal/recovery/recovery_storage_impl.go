@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"math"
 	"sync"
 
@@ -18,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
@@ -284,7 +284,7 @@ func (r *recoveryStorageImpl) prepareFenceSeed(ctx context.Context, msg message.
 	}
 	// Drop can finish the local source while this asynchronous ACK is queued.
 	// Its durable tombstone makes every source fence for this VChannel obsolete.
-	if splitstate.IsRetiredSource(meta) || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+	if metautil.IsRetiredSplitSource(meta) || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
 		return nil
 	}
 	module := r.vchannelManager.Module(msg.VChannel())

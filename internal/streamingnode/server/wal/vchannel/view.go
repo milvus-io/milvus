@@ -1,6 +1,7 @@
 package vchannel
 
 import (
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"math"
 	"slices"
 	"sync"
@@ -127,7 +128,7 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathRecoveryState, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if splitstate.IsRetiredSource(info.meta) {
+	if metautil.IsRetiredSplitSource(info.meta) {
 		return moduleapi.VChannelWritePathRecoveryState{VChannel: info.meta.Vchannel, CollectionID: info.meta.GetCollectionInfo().GetCollectionId(), Split: info.meta.Split}, true
 	}
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.meta.GetCollectionInfo() == nil {
