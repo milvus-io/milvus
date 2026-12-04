@@ -55,13 +55,15 @@ func (it *InsertTask) reassignAutoIDForIdempotencyIfNeeded(ctx context.Context, 
 	}
 
 	log := mlog.With(mlog.String("collectionName", it.insertMsg.GetCollectionName()))
-	channelNames, err := it.chMgr.GetVChannels(it.collectionID)
-	if err != nil {
-		log.Warn(ctx, "get vChannels for idempotent autoID assignment failed",
-			mlog.Int64("collectionID", it.collectionID),
-			mlog.Err(err))
-		return err
+	channelNames := it.vChannels
+	if len(channelNames) == 0 {
+		var err error
+		channelNames, err = it.chMgr.GetVChannels(it.collectionID)
+		if err != nil {
+			return err
+		}
 	}
+	it.generatedPK = primaryFieldSchema
 	it.vChannels = channelNames
 	if err := it.reassignAutoIDForStableIdempotency(primaryFieldSchema, channelNames); err != nil {
 		log.Warn(ctx, "stabilize idempotent autoID assignment failed", mlog.Err(err))

@@ -34,6 +34,7 @@ const (
 	RootCoord_AlterCollectionSchema_FullMethodName         = "/milvus.proto.rootcoord.RootCoord/AlterCollectionSchema"
 	RootCoord_HasCollection_FullMethodName                 = "/milvus.proto.rootcoord.RootCoord/HasCollection"
 	RootCoord_DescribeCollection_FullMethodName            = "/milvus.proto.rootcoord.RootCoord/DescribeCollection"
+	RootCoord_DescribeCollectionForRouting_FullMethodName  = "/milvus.proto.rootcoord.RootCoord/DescribeCollectionForRouting"
 	RootCoord_DescribeCollectionInternal_FullMethodName    = "/milvus.proto.rootcoord.RootCoord/DescribeCollectionInternal"
 	RootCoord_CreateAlias_FullMethodName                   = "/milvus.proto.rootcoord.RootCoord/CreateAlias"
 	RootCoord_DropAlias_FullMethodName                     = "/milvus.proto.rootcoord.RootCoord/DropAlias"
@@ -177,6 +178,7 @@ type RootCoordClient interface {
 	//
 	// @return CollectionSchema
 	DescribeCollection(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error)
+	DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*DescribeCollectionForRoutingResponse, error)
 	DescribeCollectionInternal(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error)
 	CreateAlias(ctx context.Context, in *milvuspb.CreateAliasRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
 	DropAlias(ctx context.Context, in *milvuspb.DropAliasRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
@@ -389,6 +391,15 @@ func (c *rootCoordClient) HasCollection(ctx context.Context, in *milvuspb.HasCol
 func (c *rootCoordClient) DescribeCollection(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
 	out := new(milvuspb.DescribeCollectionResponse)
 	err := c.cc.Invoke(ctx, RootCoord_DescribeCollection_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *rootCoordClient) DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*DescribeCollectionForRoutingResponse, error) {
+	out := new(DescribeCollectionForRoutingResponse)
+	err := c.cc.Invoke(ctx, RootCoord_DescribeCollectionForRouting_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1160,6 +1171,7 @@ type RootCoordServer interface {
 	//
 	// @return CollectionSchema
 	DescribeCollection(context.Context, *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error)
+	DescribeCollectionForRouting(context.Context, *milvuspb.DescribeCollectionRequest) (*DescribeCollectionForRoutingResponse, error)
 	DescribeCollectionInternal(context.Context, *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error)
 	CreateAlias(context.Context, *milvuspb.CreateAliasRequest) (*commonpb.Status, error)
 	DropAlias(context.Context, *milvuspb.DropAliasRequest) (*commonpb.Status, error)
@@ -1307,6 +1319,9 @@ func (UnimplementedRootCoordServer) HasCollection(context.Context, *milvuspb.Has
 }
 func (UnimplementedRootCoordServer) DescribeCollection(context.Context, *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DescribeCollection not implemented")
+}
+func (UnimplementedRootCoordServer) DescribeCollectionForRouting(context.Context, *milvuspb.DescribeCollectionRequest) (*DescribeCollectionForRoutingResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DescribeCollectionForRouting not implemented")
 }
 func (UnimplementedRootCoordServer) DescribeCollectionInternal(context.Context, *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DescribeCollectionInternal not implemented")
@@ -1748,6 +1763,24 @@ func _RootCoord_DescribeCollection_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(RootCoordServer).DescribeCollection(ctx, req.(*milvuspb.DescribeCollectionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RootCoord_DescribeCollectionForRouting_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(milvuspb.DescribeCollectionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RootCoordServer).DescribeCollectionForRouting(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RootCoord_DescribeCollectionForRouting_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RootCoordServer).DescribeCollectionForRouting(ctx, req.(*milvuspb.DescribeCollectionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3206,6 +3239,10 @@ var RootCoord_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DescribeCollection",
 			Handler:    _RootCoord_DescribeCollection_Handler,
+		},
+		{
+			MethodName: "DescribeCollectionForRouting",
+			Handler:    _RootCoord_DescribeCollectionForRouting_Handler,
 		},
 		{
 			MethodName: "DescribeCollectionInternal",
