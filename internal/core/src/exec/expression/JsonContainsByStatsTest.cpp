@@ -23,7 +23,6 @@
 #include <future>
 #include <filesystem>
 #include <thread>
-#include <folly/ScopeGuard.h>
 #include <memory>
 #include <string>
 #include <utility>
@@ -52,6 +51,7 @@
 #include "exec/expression/ExprCacheFlight.h"
 #include "index/Meta.h"
 #include "exec/expression/TermExpr.h"
+#include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/UnaryExpr.h"
 #include "exec/operator/FilterBitsNode.h"
 #include "exec/Task.h"
@@ -897,7 +897,9 @@ EventStringEquals(FieldId field,
 }
 
 void
-CheckStringPredicatePrefetch(StatsLoadFailure failure) {
+CheckStringPredicatePrefetch(StatsLoadFailure failure,
+                             bool explicit_wait = true,
+                             bool wrap_cache = false) {
     const auto segment_id = 3404 + static_cast<int>(failure);
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("json", DataType::JSON);
@@ -919,11 +921,31 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure) {
         3,
         3,
         0);
+    const bool cache_was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto restore_cache = folly::makeGuard(
+        [&] { exec::ExprResCacheManager::SetEnabled(cache_was_enabled); });
+    auto snapshot = segment->CaptureReadSnapshot();
+    std::shared_ptr<exec::Expr> evaluated = predicate;
+    if (wrap_cache) {
+        exec::ExprResCacheManager::SetEnabled(true);
+        predicate->SetSnapshot(snapshot.get());
+        evaluated = std::make_shared<exec::RawExprCacheAdapter>(
+            predicate, nullptr, true);
+    }
     auto workers = std::make_shared<folly::CPUThreadPoolExecutor>(1);
     ASSERT_EQ(counted.translator->LoadCount(), 0);
     counted.translator->FailLoads(failure != StatsLoadFailure::None);
-    predicate->PrefetchAsync(workers);
-    ASSERT_NO_THROW(predicate->WaitPrefetch());
+    evaluated->PrefetchAsync(workers);
+    if (explicit_wait) {
+        ASSERT_NO_THROW(evaluated->WaitPrefetch());
+        ASSERT_NO_THROW(evaluated->WaitPrefetch());
+    } else {
+        // Finish the speculative read without consuming its future. Eval must
+        // retry path selection even when it joins that future itself.
+        // A live Future keeps its executor alive, so joining the pool here
+        // would wait for the very future Eval still needs to consume.
+        folly::via(workers.get(), [] {}).get();
+    }
     EXPECT_EQ(counted.translator->LoadCount(), 1);
     if (failure == StatsLoadFailure::None) {
         auto stats = sealed->GetJsonStats(nullptr, field);
@@ -944,11 +966,14 @@ CheckStringPredicatePrefetch(StatsLoadFailure failure) {
     exec::EvalCtx context(&exec_context);
     VectorPtr rows;
     if (failure == StatsLoadFailure::Persistent) {
-        EXPECT_ANY_THROW(predicate->Eval(context, rows));
+        EXPECT_ANY_THROW(evaluated->Eval(context, rows));
+        EXPECT_EQ(counted.translator->LoadCount(), 2);
+        // A failed demand selection stays terminal for cleanup and later calls.
+        EXPECT_ANY_THROW(evaluated->WaitPrefetch());
         EXPECT_EQ(counted.translator->LoadCount(), 2);
         return;
     }
-    predicate->Eval(context, rows);
+    evaluated->Eval(context, rows);
     EXPECT_EQ(counted.translator->LoadCount(),
               failure == StatsLoadFailure::None ? 1 : 2);
     auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
@@ -1118,6 +1143,21 @@ TEST(JsonStatsLazyInitializationTest,
 
 TEST(JsonStatsLazyInitializationTest, DemandRetriesFailedSpeculativeStatsRead) {
     CheckStringPredicatePrefetch(StatsLoadFailure::Transient);
+}
+
+TEST(JsonStatsLazyInitializationTest,
+     DemandRetriesFailedStatsReadWithoutExplicitWait) {
+    CheckStringPredicatePrefetch(StatsLoadFailure::Transient, false);
+    CheckStringPredicatePrefetch(StatsLoadFailure::Persistent, false);
+}
+
+TEST(JsonStatsLazyInitializationTest, CachedPredicateRetriesFailedStatsRead) {
+    for (bool explicit_wait : {false, true}) {
+        CheckStringPredicatePrefetch(
+            StatsLoadFailure::Transient, explicit_wait, true);
+        CheckStringPredicatePrefetch(
+            StatsLoadFailure::Persistent, explicit_wait, true);
+    }
 }
 
 TEST(JsonStatsLazyInitializationTest, DemandReportsPersistentStatsReadFailure) {
@@ -2163,7 +2203,7 @@ TEST(JsonContainsByStatsTest, GroupByScalarReadersSurviveBuildUploadLoad) {
               -17);
 }
 
-TEST(JsonContainsByStatsTest, GroupByReaderRetainsEmptyStringRawFallback) {
+TEST(JsonContainsByStatsTest, GroupByReaderPreservesEmptyStrings) {
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("json", DataType::JSON);
     const std::vector<std::string> documents{
@@ -2179,7 +2219,8 @@ TEST(JsonContainsByStatsTest, GroupByReaderRetainsEmptyStringRawFallback) {
                                           1);
     auto reader = stats->CreateShreddingReader("/s", JSONType::STRING, 4);
     ASSERT_NE(reader, nullptr);
-    EXPECT_FALSE(reader->Get(0).has_value());
+    ASSERT_TRUE(reader->Get(0).has_value());
+    EXPECT_EQ(std::get<std::string>(*reader->Get(0)), "");
     ASSERT_TRUE(reader->Get(1).has_value());
     EXPECT_EQ(std::get<std::string>(*reader->Get(1)), "value");
     EXPECT_FALSE(reader->Get(2).has_value());
@@ -2886,6 +2927,825 @@ TEST(JsonStatsExistsTest, EmptyContainersMatchRawAfterReload) {
             }
         }
     }
+}
+
+TEST(JsonStatsEmptyStringTest, NewAndLegacyStatsAgreeWithRawFilters) {
+    const std::vector<std::string> pattern = {R"({"k":"","n":1})",
+                                              R"({"k":"x","n":2})",
+                                              R"({"k":"","n":3})",
+                                              R"({"k":null,"n":4})",
+                                              R"({"n":5})",
+                                              R"({"k":7,"n":6})",
+                                              R"({"k":"y","n":7})",
+                                              R"({"k":"","n":8})",
+                                              R"({"k":"z","n":9})",
+                                              R"({"k":"w","n":10})"};
+    // More than one legacy raw-recheck batch, with a partial final batch.
+    constexpr size_t row_count = 2 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 10;
+    std::vector<std::string> raw;
+    std::vector<uint8_t> valid((row_count + 7) / 8, 0);
+    for (size_t i = 0; i < row_count; ++i) {
+        raw.push_back(pattern[i % pattern.size()]);
+        if (i % pattern.size() != 7) {
+            valid[i / 8] |= 1 << (i % 8);
+        }
+    }
+    auto schema = std::make_shared<Schema>();
+    auto fid = schema->AddDebugField("json", DataType::JSON, true);
+    auto make_segment = [&] {
+        auto segment = segcore::CreateSealedSegment(schema);
+        auto field = std::make_shared<FieldData<Json>>(DataType::JSON, true);
+        field->FillFieldData(MakeNullableJsonArray(raw, valid));
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        segment->LoadFieldData(
+            PrepareSingleFieldInsertBinlog(0, 0, 0, fid.get(), {field}, cm));
+        return segment;
+    };
+    auto raw_segment = make_segment();
+    for (bool legacy : {false, true}) {
+        SCOPED_TRACE(legacy ? "legacy stats" : "new stats");
+        auto input = raw;
+        if (legacy) {
+            // Reproduce the old physical representation: empty strings became
+            // null in /k_STRING, while the original JSON remains unchanged.
+            for (size_t i = 0; i < input.size(); ++i) {
+                if (i % pattern.size() == 0) {
+                    input[i] = R"({"k":null,"n":1})";
+                } else if (i % pattern.size() == 2) {
+                    input[i] = R"({"k":null,"n":3})";
+                }
+            }
+        }
+        auto built = BuildJsonStatsIndex(input,
+                                         fid,
+                                         TestLocalPath,
+                                         1600 + legacy,
+                                         2600 + legacy,
+                                         3600 + legacy,
+                                         fid.get(),
+                                         5600 + legacy,
+                                         1,
+                                         &valid);
+        if (legacy) {
+            const auto path =
+                built.stats_base_path + "/" + JSON_STATS_META_FILE_NAME;
+            auto cm = built.ctx.chunkManagerPtr;
+            std::string content(cm->Size(path), '\0');
+            cm->Read(path, content.data(), content.size());
+            auto meta = nlohmann::json::parse(content);
+            meta.erase(META_KEY_PRESERVES_EMPTY_STRINGS);
+            content = meta.dump();
+            cm->Write(path, content.data(), content.size());
+        }
+        auto stats = LoadBuiltJsonStatsIndex(built);
+        ASSERT_FALSE(stats->GetShreddingField("/k", JSONType::STRING).empty());
+        EXPECT_EQ(stats->CanUseForPath("/k", false), !legacy);
+        EXPECT_TRUE(stats->CanUseForPath("/n", false));
+        EXPECT_TRUE(stats->CanUseForPath("/key", false));
+        EXPECT_TRUE(stats->CanUseForPath("", false));
+        EXPECT_EQ(stats->CanUseForPath("", true), !legacy);
+        auto segment = make_segment();
+        auto* sealed =
+            dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        sealed->SetJsonStatsForTesting(fid,
+                                       MakeTestJsonStatsSlot(std::move(stats)));
+
+        auto check = [&](const expr::TypedExprPtr& filter) {
+            milvus::test::ExprBatchSizeGuard batch_size_guard(37);
+            auto expected_batches = milvus::test::EvalExprInBatches(
+                filter, raw_segment.get(), raw.size());
+            auto actual_batches = milvus::test::EvalExprInBatches(
+                filter, segment.get(), raw.size());
+            EXPECT_EQ(actual_batches.batch_sizes, expected_batches.batch_sizes);
+            auto expected = expected_batches.result;
+            auto actual = actual_batches.result;
+            ASSERT_EQ(actual->size(), expected->size());
+            ASSERT_EQ(actual->size(), raw.size());
+            TargetBitmapView ev(expected->GetValidRawData(), expected->size());
+            TargetBitmapView av(actual->GetValidRawData(), actual->size());
+            TargetBitmapView er(expected->GetRawData(), expected->size());
+            TargetBitmapView ar(actual->GetRawData(), actual->size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+                EXPECT_EQ(av[i], ev[i]) << "validity, row " << i;
+                if (ev[i]) {
+                    EXPECT_EQ(ar[i], er[i]) << "result, row " << i;
+                }
+            }
+        };
+        auto column = expr::ColumnInfo(fid, DataType::JSON, {"k"});
+        check(std::make_shared<expr::ExistsExpr>(column));
+        proto::plan::GenericValue empty;
+        empty.set_string_val("");
+        auto probe = std::make_shared<expr::UnaryRangeFilterExpr>(
+            column,
+            proto::plan::OpType::Equal,
+            empty,
+            std::vector<proto::plan::GenericValue>());
+        exec::PhyUnaryRangeFilterExpr physical({},
+                                               probe,
+                                               "empty-string-path",
+                                               nullptr,
+                                               segment.get(),
+                                               raw.size(),
+                                               raw.size(),
+                                               0);
+        EXPECT_EQ(physical.GetExecPath(),
+                  legacy ? exec::ExprExecPath::RawData
+                         : exec::ExprExecPath::JsonStats);
+        proto::plan::GenericValue other;
+        other.set_string_val("y");
+        for (const auto* text : {"", "x"}) {
+            proto::plan::GenericValue value;
+            value.set_string_val(text);
+            for (auto op : {proto::plan::OpType::Equal,
+                            proto::plan::OpType::NotEqual,
+                            proto::plan::OpType::LessThan,
+                            proto::plan::OpType::GreaterEqual}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "value=" << text << " op=" << op);
+                auto unary = std::make_shared<expr::UnaryRangeFilterExpr>(
+                    column,
+                    op,
+                    value,
+                    std::vector<proto::plan::GenericValue>());
+                exec::PhyUnaryRangeFilterExpr physical({},
+                                                       unary,
+                                                       "legacy-string-path",
+                                                       nullptr,
+                                                       segment.get(),
+                                                       raw.size(),
+                                                       raw.size(),
+                                                       0);
+                const bool recheck = op == proto::plan::OpType::Equal &&
+                                     !value.string_val().empty();
+                EXPECT_EQ(physical.GetExecPath(),
+                          !legacy || recheck ? exec::ExprExecPath::JsonStats
+                                             : exec::ExprExecPath::RawData);
+                check(unary);
+                check(std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, unary));
+            }
+            auto term = std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{value, other},
+                false);
+            exec::PhyTermFilterExpr term_physical({},
+                                                  term,
+                                                  "legacy-term-path",
+                                                  nullptr,
+                                                  segment.get(),
+                                                  raw.size(),
+                                                  MAX_TIMESTAMP,
+                                                  raw.size(),
+                                                  0);
+            EXPECT_EQ(term_physical.GetExecPath(),
+                      !legacy || !value.string_val().empty()
+                          ? exec::ExprExecPath::JsonStats
+                          : exec::ExprExecPath::RawData);
+            check(term);
+            check(std::make_shared<expr::LogicalUnaryExpr>(
+                expr::LogicalUnaryExpr::OpType::LogicalNot, term));
+            // A surrounding NOT must see the repaired validity even through
+            // another logical operator, not only when directly wrapping IN.
+            for (auto op : {expr::LogicalBinaryExpr::OpType::And,
+                            expr::LogicalBinaryExpr::OpType::Or}) {
+                auto combined = std::make_shared<expr::LogicalBinaryExpr>(
+                    op, term, std::make_shared<expr::ExistsExpr>(column));
+                check(std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, combined));
+            }
+            auto mixed_term = std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{value, empty},
+                false);
+            exec::PhyTermFilterExpr mixed_physical({},
+                                                   mixed_term,
+                                                   "legacy-mixed-term-path",
+                                                   nullptr,
+                                                   segment.get(),
+                                                   raw.size(),
+                                                   MAX_TIMESTAMP,
+                                                   raw.size(),
+                                                   0);
+            EXPECT_EQ(mixed_physical.GetExecPath(),
+                      legacy ? exec::ExprExecPath::RawData
+                             : exec::ExprExecPath::JsonStats);
+            check(mixed_term);
+            check(std::make_shared<expr::BinaryRangeFilterExpr>(
+                column, value, value, true, true));
+        }
+    }
+}
+
+namespace {
+
+// Count the offsets handed to the production raw-column Take implementation.
+// A full raw scan is recorded separately so a routing regression cannot pass
+// merely because it avoided Take.
+class JsonStatsRawReadColumn : public ChunkedVariableColumn<Json> {
+ public:
+    JsonStatsRawReadColumn(std::shared_ptr<cachinglayer::CacheSlot<Chunk>> slot,
+                           const FieldMeta& meta,
+                           std::shared_ptr<ColumnInterface> source)
+        : ChunkedVariableColumn<Json>(std::move(slot), meta),
+          source_(std::move(source)) {
+    }
+
+    TakeResultPtr
+    Take(OpContext* ctx, TakeOptions options) const override {
+        batch_sizes.push_back(options.offsets.size);
+        for (int64_t i = 0; i < options.offsets.size; ++i) {
+            rows.push_back(options.offsets[i]);
+        }
+        return source_->Take(ctx, options);
+    }
+
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        ++scans;
+        return source_->Scan(ctx, options);
+    }
+
+    mutable std::vector<int64_t> rows;
+    mutable std::vector<int64_t> batch_sizes;
+    mutable int64_t scans = 0;
+
+ private:
+    std::shared_ptr<ColumnInterface> source_;
+};
+
+// Preserve the real sealed read snapshot, substituting only its raw column's
+// read counter. In particular, query compilation and cache generation remain
+// the same as an ordinary sealed query.
+class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
+ public:
+    JsonStatsReadSnapshot(
+        std::shared_ptr<const segcore::SegmentReadSnapshot> source,
+        FieldId field,
+        std::shared_ptr<JsonStatsRawReadColumn> column)
+        : source_(std::move(source)),
+          field_(field),
+          column_(std::move(column)) {
+    }
+    exec::ExprCacheGenerationPtr
+    GetExprCacheGeneration() const override {
+        return source_->GetExprCacheGeneration();
+    }
+    int64_t
+    get_row_count() const override {
+        return source_->get_row_count();
+    }
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+    GetDataScanResources(FieldId f) const override {
+        auto resources = source_->GetDataScanResources(f);
+        if (f == field_) {
+            resources.first = column_;
+        }
+        return resources;
+    }
+    std::shared_ptr<const IStructElementOffsets>
+    GetStructElementOffsets(FieldId f) const override {
+        return source_->GetStructElementOffsets(f);
+    }
+
+ private:
+    std::shared_ptr<const segcore::SegmentReadSnapshot> source_;
+    FieldId field_;
+    std::shared_ptr<JsonStatsRawReadColumn> column_;
+};
+
+struct JsonStatsReadFixture {
+    FieldId fid;
+    segcore::SegmentSealedUPtr segment;
+    segcore::SegmentSealedUPtr raw_segment;
+    std::shared_ptr<JsonStatsRawReadColumn> column;
+    std::shared_ptr<const segcore::SegmentReadSnapshot> snapshot;
+};
+
+JsonStatsReadFixture
+MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
+                         const std::vector<std::string>& stats_input,
+                         const std::vector<uint8_t>& valid,
+                         bool legacy,
+                         CountedJsonStatsSlot* counted_stats = nullptr) {
+    static std::atomic<int64_t> next_id{5597800};
+    const auto id = next_id++;
+    auto schema = std::make_shared<Schema>();
+    auto fid = schema->AddDebugField("json", DataType::JSON, true);
+    auto values = MakeNullableJsonArray(raw, valid);
+    auto make_segment = [&] {
+        auto segment = segcore::CreateSealedSegment(schema);
+        auto field = std::make_shared<FieldData<Json>>(DataType::JSON, true);
+        field->FillFieldData(values);
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        segment->LoadFieldData(
+            PrepareSingleFieldInsertBinlog(id, id, id, fid.get(), {field}, cm));
+        return segment;
+    };
+    auto raw_segment = make_segment();
+    auto segment = make_segment();
+    auto built = BuildJsonStatsIndex(
+        stats_input, fid, TestLocalPath, id, id, id, fid.get(), id, 1, &valid);
+    if (legacy) {
+        const auto path =
+            built.stats_base_path + "/" + JSON_STATS_META_FILE_NAME;
+        auto cm = built.ctx.chunkManagerPtr;
+        std::string content(cm->Size(path), '\0');
+        cm->Read(path, content.data(), content.size());
+        auto meta = nlohmann::json::parse(content);
+        meta.erase(META_KEY_PRESERVES_EMPTY_STRINGS);
+        content = meta.dump();
+        cm->Write(path, content.data(), content.size());
+    }
+    auto* sealed =
+        static_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    if (counted_stats != nullptr) {
+        *counted_stats = MakeCountedJsonStatsSlot(built, fid);
+        sealed->SetJsonStatsForTesting(fid, counted_stats->slot);
+    } else {
+        sealed->SetJsonStatsForTesting(
+            fid, MakeTestJsonStatsSlot(LoadBuiltJsonStatsIndex(built)));
+    }
+    auto snapshot = segment->CaptureReadSnapshot();
+    // The base class only needs row metadata; Take/Scan delegate to the loaded
+    // column retained by the real snapshot.
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.push_back(create_chunk((*schema)[fid], {values}, false));
+    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::make_unique<TestChunkTranslator>(
+            std::vector<int64_t>{static_cast<int64_t>(raw.size())},
+            fmt::format("legacy_exists_raw_{}", id),
+            std::move(chunks)),
+        nullptr);
+    auto column = std::make_shared<JsonStatsRawReadColumn>(
+        std::move(slot),
+        (*schema)[fid],
+        snapshot->GetDataScanResources(fid).first);
+    auto counted =
+        std::make_shared<JsonStatsReadSnapshot>(snapshot, fid, column);
+    return {fid,
+            std::move(segment),
+            std::move(raw_segment),
+            std::move(column),
+            std::move(counted)};
+}
+
+void
+CheckJsonStatsReads(JsonStatsReadFixture& fixture,
+                    const expr::TypedExprPtr& filter,
+                    const std::vector<int64_t>& expected_reads,
+                    bool null_rejecting = false) {
+    const auto rows = fixture.snapshot->get_row_count();
+    milvus::test::ExprBatchSizeGuard batch_size(37);
+    auto expected =
+        milvus::test::EvalExprInBatches(filter, fixture.raw_segment.get(), rows)
+            .result;
+    fixture.column->rows.clear();
+    fixture.column->batch_sizes.clear();
+    fixture.column->scans = 0;
+    exec::QueryContext query(
+        DEAFULT_QUERY_ID, fixture.segment.get(), rows, MAX_TIMESTAMP);
+    query.set_read_snapshot(fixture.snapshot);
+    exec::ExecContext exec_context(&query);
+    auto compiled =
+        exec::CompileExpressions({filter}, &exec_context, {}, false);
+    if (null_rejecting) {
+        compiled[0]->MarkNullRejecting();
+    }
+    exec::EvalCtx eval_context(&exec_context);
+    TargetBitmapView expected_res(expected->GetRawData(), rows);
+    TargetBitmapView expected_valid(expected->GetValidRawData(), rows);
+    int64_t seen = 0;
+    while (seen < rows) {
+        VectorPtr result;
+        compiled[0]->Eval(eval_context, result);
+        ASSERT_NE(result, nullptr);
+        auto column = milvus::test::GetColumnVectorForTest(result);
+        ASSERT_NE(column, nullptr);
+        ASSERT_GT(column->size(), 0);
+        ASSERT_LE(seen + column->size(), rows);
+        TargetBitmapView actual(column->GetRawData(), column->size());
+        TargetBitmapView valid(column->GetValidRawData(), column->size());
+        for (int64_t i = 0; i < column->size(); ++i) {
+            if (null_rejecting) {
+                EXPECT_EQ(actual[i] && valid[i],
+                          expected_res[seen + i] && expected_valid[seen + i])
+                    << seen + i;
+            } else {
+                EXPECT_EQ(valid[i], expected_valid[seen + i]) << seen + i;
+                if (expected_valid[seen + i]) {
+                    EXPECT_EQ(actual[i], expected_res[seen + i]) << seen + i;
+                }
+            }
+        }
+        seen += column->size();
+    }
+    EXPECT_EQ(fixture.column->scans, 0);
+    EXPECT_EQ(fixture.column->rows, expected_reads);
+    std::vector<int64_t> expected_batches;
+    for (int64_t remaining = expected_reads.size(); remaining > 0;) {
+        const auto size =
+            std::min(remaining, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+        expected_batches.push_back(size);
+        remaining -= size;
+    }
+    EXPECT_EQ(fixture.column->batch_sizes, expected_batches);
+}
+
+}  // namespace
+
+TEST(JsonStatsEmptyStringTest, NullRejectingFiltersSkipValidityOnlyRechecks) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+        exec::ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+
+    const std::vector<std::string> pattern{R"({"a":"foo"})",
+                                           R"({"a":"bar"})",
+                                           R"({"a":"foo"})",
+                                           R"({"a":"baz"})",
+                                           R"({"a":""})",
+                                           R"({})",
+                                           R"({"a":null})",
+                                           R"({"a":7})",
+                                           R"({"a":"foo"})",
+                                           R"({"a":""})"};
+    constexpr int64_t n = 2 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
+    std::vector<std::string> raw, legacy;
+    std::vector<uint8_t> valid((n + 7) / 8, 0);
+    std::vector<int64_t> unresolved, exists_unresolved;
+    for (int64_t row = 0; row < n; ++row) {
+        const auto kind = row % pattern.size();
+        raw.push_back(pattern[kind]);
+        legacy.push_back(kind == 4 || kind == 9 ? R"({"a":null})"
+                                                : pattern[kind]);
+        if (kind != 8) {
+            valid[row / 8] |= 1 << (row % 8);
+        }
+        if (kind >= 4) {
+            unresolved.push_back(row);
+            // Shared numeric values already establish existence.
+            if (kind != 7) {
+                exists_unresolved.push_back(row);
+            }
+        }
+    }
+    ASSERT_GT(unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+    ASSERT_NE(unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    for (bool old : {false, true}) {
+        auto fixture =
+            MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::STRING).empty());
+        const auto column =
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"});
+        proto::plan::GenericValue foo, bar;
+        foo.set_string_val("foo");
+        bar.set_string_val("bar");
+        const std::vector<expr::TypedExprPtr> filters{
+            std::make_shared<expr::UnaryRangeFilterExpr>(
+                column,
+                proto::plan::OpType::Equal,
+                foo,
+                std::vector<proto::plan::GenericValue>()),
+            std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{foo, bar},
+                false)};
+        for (bool cache_enabled : {false, true}) {
+            exec::ExprResCacheManager::SetEnabled(cache_enabled);
+            for (const auto& filter : filters) {
+                SCOPED_TRACE(::testing::Message()
+                             << "legacy=" << old << " cache=" << cache_enabled
+                             << " filter=" << filter->ToString());
+                cache.Clear();
+                auto has_cached_leaf = [&] {
+                    exec::ExprResCacheManager::Value cached;
+                    cached.active_count = n;
+                    return cache.Get(exec::ExprCacheHelper::MakeKey(
+                                         fixture.segment.get(),
+                                         fixture.snapshot.get(),
+                                         filter->CacheSignature()),
+                                     cached);
+                };
+                // A direct filter needs no raw JSON to recover FALSE vs UNKNOWN.
+                // Only complete new-format results may enter the shared cache.
+                CheckJsonStatsReads(fixture, filter, {}, true);
+                EXPECT_EQ(has_cached_leaf(), cache_enabled && !old);
+
+                // NOT must still repair empty-string validity after that filter.
+                // The null-rejecting mark stops at NOT, preserving its operand.
+                auto negated = std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, filter);
+                const auto repairs = old ? unresolved : std::vector<int64_t>{};
+                CheckJsonStatsReads(fixture, negated, repairs, true);
+                EXPECT_EQ(has_cached_leaf(), cache_enabled);
+
+                // Complete cached results are safe for both consumers, in either
+                // order. With caching disabled, NOT continues to repair validity.
+                CheckJsonStatsReads(fixture, filter, {}, true);
+                CheckJsonStatsReads(
+                    fixture,
+                    negated,
+                    cache_enabled ? std::vector<int64_t>{} : repairs,
+                    true);
+                CheckJsonStatsReads(
+                    fixture,
+                    filter,
+                    cache_enabled ? std::vector<int64_t>{} : repairs);
+            }
+            // EXISTS repairs can change matches, so the mark must not skip them.
+            cache.Clear();
+            auto exists = std::make_shared<expr::ExistsExpr>(column);
+            CheckJsonStatsReads(
+                fixture,
+                exists,
+                old ? exists_unresolved : std::vector<int64_t>{},
+                true);
+        }
+    }
+}
+
+TEST(JsonStatsEmptyStringTest, CachedFiltersDoNotLoadColdStats) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    const bool was_enabled = exec::ExprResCacheManager::IsEnabled();
+    auto cleanup = folly::makeGuard([&] {
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+        exec::ExprResCacheManager::SetEnabled(was_enabled);
+    });
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = 1;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(cache.SetConfig(config));
+    exec::ExprResCacheManager::SetEnabled(true);
+    milvus::test::ExprBatchSizeGuard batch_size(5);
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+
+    std::vector<std::string> raw(17, R"({"a":"foo"})");
+    raw[12] = R"({"a":""})";
+    raw[13] = R"({"a":"bar"})";
+    raw[14] = R"({})";
+    raw[15] = R"({"a":null})";
+    auto legacy = raw;
+    legacy[12] = R"({"a":null})";
+    for (bool old : {false, true}) {
+        SCOPED_TRACE(old ? "legacy stats" : "new stats");
+        CountedJsonStatsSlot counted;
+        auto fixture = MakeJsonStatsReadFixture(
+            raw, old ? legacy : raw, {0xff, 0xff, 0x00}, old, &counted);
+        ASSERT_EQ(counted.translator->LoadCount(), 0);
+        const auto column =
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"});
+        proto::plan::GenericValue foo, bar;
+        foo.set_string_val("foo");
+        bar.set_string_val("bar");
+        const std::vector<expr::TypedExprPtr> filters{
+            std::make_shared<expr::UnaryRangeFilterExpr>(
+                column,
+                proto::plan::OpType::Equal,
+                foo,
+                std::vector<proto::plan::GenericValue>()),
+            std::make_shared<expr::TermFilterExpr>(
+                column,
+                std::vector<proto::plan::GenericValue>{foo, bar},
+                false),
+            std::make_shared<expr::ExistsExpr>(column)};
+        for (const auto& filter : filters) {
+            SCOPED_TRACE(filter->ToString());
+            cache.Clear();
+            ColumnVectorPtr expected;
+            {
+                DisableExprCache disable_cache;
+                expected = milvus::test::EvalExprInBatches(
+                               filter, fixture.raw_segment.get(), raw.size())
+                               .result;
+            }
+            auto evaluate = [&](bool all_at_once) {
+                exec::QueryContext query(DEAFULT_QUERY_ID,
+                                         fixture.segment.get(),
+                                         raw.size(),
+                                         MAX_TIMESTAMP);
+                query.set_read_snapshot(fixture.snapshot);
+                exec::ExecContext exec_context(&query);
+                // Exercise the leaf's own cache, without the raw-cache adapter.
+                auto compiled =
+                    exec::CompileExpression(filter, &query, {}, false);
+                compiled->PrefetchAsync(pool);
+                compiled->WaitPrefetch();
+                if (all_at_once) {
+                    ASSERT_TRUE(compiled->CanExecuteAllAtOnce());
+                    compiled->SetExecuteAllAtOnce();
+                }
+                exec::EvalCtx eval_context(&exec_context);
+                TargetBitmapView expected_res(expected->GetRawData(),
+                                              raw.size());
+                TargetBitmapView expected_valid(expected->GetValidRawData(),
+                                                raw.size());
+                size_t seen = 0;
+                while (seen < raw.size()) {
+                    VectorPtr result;
+                    compiled->Eval(eval_context, result);
+                    ASSERT_NE(result, nullptr);
+                    auto actual = milvus::test::GetColumnVectorForTest(result);
+                    ASSERT_GT(actual->size(), 0);
+                    ASSERT_LE(seen + actual->size(), raw.size());
+                    TargetBitmapView res(actual->GetRawData(), actual->size());
+                    TargetBitmapView valid(actual->GetValidRawData(),
+                                           actual->size());
+                    for (size_t i = 0; i < actual->size(); ++i) {
+                        EXPECT_EQ(valid[i], expected_valid[seen + i]);
+                        if (expected_valid[seen + i]) {
+                            EXPECT_EQ(res[i], expected_res[seen + i]);
+                        }
+                    }
+                    seen += actual->size();
+                }
+            };
+
+            // A miss must load stats and, for legacy artifacts, repair results.
+            counted.slot->ManualEvictAll();
+            ASSERT_FALSE(counted.slot->IsCached(0));
+            const auto loads_before = counted.translator->LoadCount();
+            evaluate(false);
+            ASSERT_EQ(counted.translator->LoadCount(), loads_before + 1);
+            exec::ExprResCacheManager::Value cached;
+            cached.active_count = raw.size();
+            ASSERT_TRUE(cache.Get(
+                exec::ExprCacheHelper::MakeKey(fixture.segment.get(),
+                                               fixture.snapshot.get(),
+                                               filter->CacheSignature()),
+                cached));
+
+            // Keep the result bitmap cached while making the stats cell cold.
+            ASSERT_TRUE(counted.slot->ManualEvictAll());
+            ASSERT_FALSE(counted.slot->IsCached(0));
+            fixture.column->rows.clear();
+            fixture.column->scans = 0;
+            for (bool all_at_once : {false, true}) {
+                evaluate(all_at_once);
+                EXPECT_FALSE(counted.slot->IsCached(0));
+                EXPECT_EQ(counted.translator->LoadCount(), loads_before + 1);
+                EXPECT_TRUE(fixture.column->rows.empty());
+                EXPECT_EQ(fixture.column->scans, 0);
+            }
+        }
+    }
+}
+
+TEST(JsonStatsEmptyStringTest, ScalarParentIgnoresLegacyStringDescendants) {
+    DisableExprCache disable_cache;
+    std::vector<std::string> raw(17, R"({"a":{"b":"child"}})");
+    // The uncommon /a strings stay in lossless shared BSON; only /a/b is
+    // shredded. Include an empty descendant and an empty shared parent string.
+    raw[12] = R"({"a":{"b":""}})";
+    raw[13] = R"({"a":"foo"})";
+    raw[14] = R"({"a":"zoo"})";
+    raw[15] = R"({"a":""})";
+    raw[16] = R"({"a":null})";
+    auto legacy = raw;
+    legacy[12] = R"({"a":{"b":null}})";
+    auto fixture =
+        MakeJsonStatsReadFixture(raw, legacy, {0xff, 0xff, 0x01}, true);
+    auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+    ASSERT_TRUE(stats->GetShreddingField("/a", JSONType::STRING).empty());
+    ASSERT_FALSE(stats->GetShreddingField("/a/b", JSONType::STRING).empty());
+    EXPECT_TRUE(stats->CanUseForPath("/a", false));
+    EXPECT_FALSE(stats->CanUseForPath("/a", true));
+    auto column = expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"});
+    for (const auto* text : {"foo", ""}) {
+        proto::plan::GenericValue value;
+        value.set_string_val(text);
+        for (auto op :
+             {proto::plan::OpType::Equal, proto::plan::OpType::GreaterThan}) {
+            auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+                column, op, value, std::vector<proto::plan::GenericValue>());
+            exec::PhyUnaryRangeFilterExpr probe({},
+                                                filter,
+                                                "legacy-parent",
+                                                nullptr,
+                                                fixture.segment.get(),
+                                                raw.size(),
+                                                raw.size(),
+                                                0);
+            EXPECT_EQ(probe.GetExecPath(), exec::ExprExecPath::JsonStats);
+            CheckJsonStatsReads(fixture, filter, {});
+            CheckJsonStatsReads(
+                fixture,
+                std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, filter),
+                {});
+        }
+    }
+}
+
+TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
+    DisableExprCache disable_cache;
+    // More than one default-sized batch of unresolved rows and an odd tail.
+    constexpr int64_t n = 3 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
+    std::vector<std::string> raw, legacy;
+    std::vector<uint8_t> valid((n + 7) / 8, 0);
+    std::vector<int64_t> parent_unresolved, leaf_unresolved;
+    for (int64_t row = 0; row < n; ++row) {
+        const auto kind = row % 12;
+        nlohmann::json parent = {{"arr", nlohmann::json::array({nullptr})}};
+        if (kind < 4) {
+            parent["b"] = "hit";
+            parent["n"] = 1;
+        } else if (kind == 4 || kind == 6 || kind == 7 || kind == 8 ||
+                   kind == 9) {
+            parent["b"] = "";
+        } else if (kind == 5) {
+            parent["b"] = nullptr;
+        } else if (kind == 11) {
+            parent["b"] = nlohmann::json::object();
+        }
+        if (kind == 6)
+            parent["n"] = 1;
+        if (kind == 7)
+            parent["arr"] = nlohmann::json::array({1});
+        if (kind == 8)
+            parent["shared"] = 1;
+        raw.push_back(nlohmann::json({{"a", parent}}).dump());
+        if (parent.contains("b") && parent["b"] == "")
+            parent["b"] = nullptr;
+        legacy.push_back(nlohmann::json({{"a", parent}}).dump());
+        if (kind != 9)
+            valid[row / 8] |= 1 << (row % 8);
+        if (kind >= 4)
+            leaf_unresolved.push_back(row);
+        if (kind == 4 || kind == 5 || kind >= 9)
+            parent_unresolved.push_back(row);
+    }
+    ASSERT_GT(parent_unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+    ASSERT_NE(parent_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    ASSERT_NE(leaf_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    for (bool old : {false, true}) {
+        auto fixture =
+            MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(
+            stats->GetShreddingField("/a/b", JSONType::STRING).empty());
+        ASSERT_FALSE(stats->GetShreddingField("/a/n", JSONType::INT64).empty());
+        ASSERT_FALSE(
+            stats->GetShreddingField("/a/arr", JSONType::ARRAY).empty());
+        ASSERT_TRUE(stats->GetShreddingFields("/a/shared").empty());
+        for (bool leaf : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "legacy=" << old << " leaf=" << leaf);
+            auto exists = std::make_shared<expr::ExistsExpr>(
+                expr::ColumnInfo(fixture.fid,
+                                 DataType::JSON,
+                                 leaf ? std::vector<std::string>{"a", "b"}
+                                      : std::vector<std::string>{"a"}));
+            exec::PhyExistsFilterExpr probe({},
+                                            exists,
+                                            "legacy-exists",
+                                            nullptr,
+                                            fixture.segment.get(),
+                                            n,
+                                            37,
+                                            0);
+            EXPECT_EQ(probe.GetExecPath(), exec::ExprExecPath::JsonStats);
+            const auto expected =
+                old ? (leaf ? leaf_unresolved : parent_unresolved)
+                    : std::vector<int64_t>{};
+            CheckJsonStatsReads(fixture, exists, expected);
+            CheckJsonStatsReads(
+                fixture,
+                std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, exists),
+                expected);
+        }
+    }
+    // Legacy strings trigger the capability check, but complementary scalar
+    // descendants resolve every row: no raw-column access is needed at all.
+    std::vector<std::string> all_resolved;
+    for (int i = 0; i < 17; ++i) {
+        all_resolved.push_back(i % 2 ? R"({"a":{"b":"hit"}})"
+                                     : R"({"a":{"n":1}})");
+    }
+    auto fixture = MakeJsonStatsReadFixture(
+        all_resolved, all_resolved, {0xff, 0xff, 0x01}, true);
+    auto exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+    CheckJsonStatsReads(fixture, exists, {});
+    CheckJsonStatsReads(fixture,
+                        std::make_shared<expr::LogicalUnaryExpr>(
+                            expr::LogicalUnaryExpr::OpType::LogicalNot, exists),
+                        {});
 }
 
 namespace {

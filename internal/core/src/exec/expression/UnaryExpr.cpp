@@ -173,6 +173,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         SetHasOffsetInput(true);
     }
     WaitPrefetch();
+    EnsureExecPathDetermined();
     SetHasOffsetInput(input != nullptr);
     tracer::AutoSpan span(
         "PhyUnaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
@@ -1463,6 +1464,13 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
 
             index->ExecuteForSharedData(
                 op_ctx_, bson_index_, pointer, shared_executor);
+        }
+
+        if constexpr (std::is_same_v<ExprValueType, std::string>) {
+            RecheckLegacyJsonStatsNulls(
+                res_view, valid_res_view, [&val](std::string_view value) {
+                    return value == val;
+                });
         }
 
         // for NotEqual: flip the result

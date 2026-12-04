@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/Array.h"
+#include "common/Consts.h"
 #include "common/StructElementOffsets.h"
 #include "common/FeatureBits.h"
 #include "common/FieldDataInterface.h"
@@ -59,6 +60,7 @@
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/json_stats/JsonKeyStats.h"
 namespace milvus {
 namespace exec {
 
@@ -728,8 +730,8 @@ class SegmentExpr : public Expr {
     }
 
     ExprExecPath
-    GetExecPath(bool on_prefetch_thread = false) const {
-        EnsureExecPathDetermined(on_prefetch_thread);
+    GetExecPath() const {
+        EnsureExecPathDetermined();
         return exec_path_;
     }
 
@@ -1006,7 +1008,9 @@ class SegmentExpr : public Expr {
     // Call after full bitset computation completes.
     void
     CachePut(int64_t eval_duration_us) {
-        if (!ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
+        // Shared entries must preserve UNKNOWN for consumers such as NOT.
+        if (legacy_json_stats_validity_unrepaired_ ||
+            !ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
             return;
         }
         if (!cached_index_chunk_res_ || !cached_index_chunk_valid_res_) {
@@ -3160,6 +3164,90 @@ class SegmentExpr : public Expr {
         return false;
     }
 
+    // Scalar predicates depend only on their exact path. EXISTS overrides
+    // this because a nonempty descendant also establishes parent existence.
+    virtual bool
+    JsonStatsRequiresDescendants() const {
+        return false;
+    }
+
+    // Opt-in evaluators repair ambiguous stats results against raw JSON.
+    // Scalar validity-only repairs may be skipped for null-rejecting consumers,
+    // but incomplete validity must not enter the shared cache.
+    virtual bool
+    SupportsLegacyJsonStatsRecheck() const {
+        return false;
+    }
+
+    template <typename StringPredicate>
+    void
+    RecheckLegacyJsonStatsNulls(TargetBitmapView res,
+                                TargetBitmapView valid_res,
+                                StringPredicate matches) {
+        if (!recheck_legacy_json_stats_nulls_) {
+            return;
+        }
+        // Only nonempty string equality/IN opt into this scalar recheck: a
+        // recovered empty string cannot match, so only validity can change.
+        // Null-rejecting consumers discard both FALSE and UNKNOWN. Keep the
+        // incomplete validity local so a later NOT cannot reuse it from cache.
+        if (null_rejecting_) {
+            legacy_json_stats_validity_unrepaired_ = !valid_res.all();
+            return;
+        }
+        // Bound scratch space and raw reads. A legacy string column's NULLs
+        // include empty strings, missing paths, type mismatches and null rows.
+        // Only raw JSON can recover their three-valued predicate semantics.
+        // Keep a bounded default batch even when batch_size_ is the full segment.
+        constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
+        OffsetVector offsets;
+        offsets.reserve(kRecheckBatchSize);
+        auto pointer = milvus::Json::pointer(nested_path_);
+        auto evaluate = [&]<FilterType filter_type = FilterType::sequential>(
+            const milvus::Json* data,
+            ValidityView valid,
+            const int32_t* local_offsets,
+            int size,
+            TargetBitmapView result,
+            TargetBitmapView result_valid) {
+            for (int i = 0; i < size; ++i) {
+                const auto offset = local_offsets ? local_offsets[i] : i;
+                if (data == nullptr || (valid && !valid[offset])) {
+                    result[i] = result_valid[i] = false;
+                    continue;
+                }
+                auto value = data[offset].at<std::string_view>(pointer);
+                result_valid[i] = !value.error();
+                result[i] = !value.error() && matches(value.value());
+            }
+        };
+        auto recheck = [&] {
+            TargetBitmap result(offsets.size(), false);
+            TargetBitmap validity(offsets.size(), false);
+            ProcessDataByOffsets<milvus::Json>(evaluate,
+                                               nullptr,
+                                               &offsets,
+                                               TargetBitmapView(result),
+                                               TargetBitmapView(validity));
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                res[offsets[i]] = result[i];
+                valid_res[offsets[i]] = validity[i];
+            }
+            offsets.clear();
+        };
+        for (int64_t i = 0; i < active_count_; ++i) {
+            if (!valid_res[i]) {
+                offsets.push_back(static_cast<int32_t>(i));
+                if (offsets.size() == kRecheckBatchSize) {
+                    recheck();
+                }
+            }
+        }
+        if (!offsets.empty()) {
+            recheck();
+        }
+    }
+
     // JSON shredding is a typed column scan, not an index lookup: it still
     // visits every row of the segment on every query. A JSON path index that
     // serves this expression is preferred; the shredded columns are the
@@ -3167,12 +3255,51 @@ class SegmentExpr : public Expr {
     // decide index paths in DetermineExecPath() and leave RawData for the
     // paths they could not serve; this hook upgrades that RawData to
     // JsonStats when the segment has stats for the field.
-    void
-    FallbackToJsonStatsIfEligible() {
+    bool
+    FallbackToJsonStatsIfEligible(bool on_prefetch_thread) {
         if (exec_path_ == ExprExecPath::RawData &&
             SupportsJsonStatsExecPath() && CanUseJsonStatsAtInit()) {
+            // Numeric/bool predicates never read shredded string columns.
+            // Preserve their pin-free path selection. String predicates and
+            // EXISTS (which has no comparison value) need the capability check.
+            if (IsStringDataType(value_type_) ||
+                value_type_ == DataType::NONE) {
+                // A cached bitmap already includes any legacy recheck. Reuse
+                // it before pinning stats, which may have been evicted while
+                // the expression result stayed cached.
+                if (TryCacheGet()) {
+                    exec_path_ = ExprExecPath::JsonStats;
+                    return true;
+                }
+                std::shared_ptr<index::JsonKeyStats> stats;
+                try {
+                    stats = segment_->GetJsonStats(op_ctx_, field_id_);
+                } catch (const std::exception&) {
+                    // Capability reads are speculative on the prefetch worker,
+                    // just like projection reads. Leave the path unselected so
+                    // demand can retry and report its own error if still needed.
+                    if (on_prefetch_thread) {
+                        json_stats_path_deferred_.store(
+                            true, std::memory_order_release);
+                        return false;
+                    }
+                    throw;
+                }
+                if (stats == nullptr) {
+                    return true;
+                }
+                if (!stats->CanUseForPath(milvus::Json::pointer(nested_path_),
+                                          /*include_descendants=*/
+                                          JsonStatsRequiresDescendants())) {
+                    if (!SupportsLegacyJsonStatsRecheck()) {
+                        return true;
+                    }
+                    recheck_legacy_json_stats_nulls_ = true;
+                }
+            }
             exec_path_ = ExprExecPath::JsonStats;
         }
+        return true;
     }
 
     virtual bool
@@ -3202,29 +3329,41 @@ class SegmentExpr : public Expr {
         return exec_path_ == ExprExecPath::ScalarIndex;
     }
 
-    void
+    bool
     EnsureExecPathDetermined(bool on_prefetch_thread = false) const {
         if (!exec_path_ready_.load(std::memory_order_acquire)) {
             using Clock = std::chrono::steady_clock;
             const auto start =
                 on_prefetch_thread ? Clock::time_point{} : Clock::now();
             bool selected_here = false;
-            std::call_once(determine_exec_path_once_, [&]() {
+            std::lock_guard lock(determine_exec_path_mutex_);
+            if (!exec_path_ready_.load(std::memory_order_relaxed)) {
                 selected_here = true;
                 exec_path_selected_by_prefetch_ = on_prefetch_thread;
-                // Publish a terminal failure as well as a successful path. Letting
-                // an exception escape can leave pthread_once active on this runtime,
-                // so cleanup's second call would wait forever after prefetch fails.
-                try {
-                    auto self = const_cast<SegmentExpr*>(this);
-                    self->DetermineExecPath();
-                    self->FallbackToJsonStatsIfEligible();
-                    self->RecordExecPath();
-                } catch (...) {
-                    determine_exec_path_error_ = std::current_exception();
+                auto self = const_cast<SegmentExpr*>(this);
+                // Index selection remains one-shot, including terminal errors.
+                // Never let an exception escape pthread_once: cleanup must not
+                // wait forever after a failed prefetch.
+                std::call_once(determine_exec_path_once_, [&]() {
+                    try {
+                        self->DetermineExecPath();
+                    } catch (...) {
+                        determine_exec_path_error_ = std::current_exception();
+                    }
+                });
+                if (!determine_exec_path_error_) {
+                    try {
+                        if (!self->FallbackToJsonStatsIfEligible(
+                                on_prefetch_thread)) {
+                            return false;
+                        }
+                        self->RecordExecPath();
+                    } catch (...) {
+                        determine_exec_path_error_ = std::current_exception();
+                    }
                 }
                 exec_path_ready_.store(true, std::memory_order_release);
-            });
+            }
             // Only the foreground time spent waiting for path selection by
             // prefetch contributes to this metric. A later future join measures
             // only the remaining wait.
@@ -3238,6 +3377,7 @@ class SegmentExpr : public Expr {
         if (determine_exec_path_error_) {
             std::rethrow_exception(determine_exec_path_error_);
         }
+        return true;
     }
 
     // Whether this expression's execution path is a user-visible feature
@@ -3461,7 +3601,10 @@ class SegmentExpr : public Expr {
             op_ctx_->cancellation_token.isCancellationRequested()) {
             return;
         }
-        EnsureExecPathDetermined(/*on_prefetch_thread=*/true);
+        if (json_stats_path_deferred_.load(std::memory_order_acquire) ||
+            !EnsureExecPathDetermined(/*on_prefetch_thread=*/true)) {
+            return;
+        }
         if (exec_path_ == ExprExecPath::JsonStats) {
             PrefetchJsonStats();
             return;
@@ -3564,7 +3707,13 @@ class SegmentExpr : public Expr {
             JoinPrefetch(prefetch_future_);
             return;
         }
-        EnsureExecPathDetermined();
+        // Cleanup may join a skipped leaf through a cache wrapper that ran
+        // prefetch inline. Only Eval or a path consumer should retry its stats
+        // capability read; completed selections still report terminal errors.
+        if (exec_path_ready_.load(std::memory_order_acquire) ||
+            !json_stats_path_deferred_.load(std::memory_order_acquire)) {
+            EnsureExecPathDetermined();
+        }
     }
 
  protected:
@@ -3613,9 +3762,13 @@ class SegmentExpr : public Expr {
     // Execution path determined once, preferably by PrefetchAsync() on the
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
+    bool recheck_legacy_json_stats_nulls_{false};
+    bool legacy_json_stats_validity_unrepaired_{false};
+    std::atomic<bool> json_stats_path_deferred_{false};
+    mutable std::mutex determine_exec_path_mutex_;
     mutable std::once_flag determine_exec_path_once_;
     mutable std::atomic<bool> exec_path_ready_{false};
-    // Written by the once callback and read after std::call_once returns.
+    // Protected by determine_exec_path_mutex_ until exec_path_ready_ is set.
     mutable bool exec_path_selected_by_prefetch_{false};
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
