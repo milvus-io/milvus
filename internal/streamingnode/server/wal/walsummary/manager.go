@@ -101,6 +101,9 @@ type Manager struct {
 
 // ManagerConfig carries the wiring of one pchannel's summary manager.
 type ManagerConfig struct {
+	// EnsureFutureTransformCursor can request an ordered owner barrier for a
+	// quiet target. Only observation of that barrier can satisfy its subscriber.
+	EnsureFutureTransformCursor func(context.Context, string, uint64) error
 	// FetchDataViewRetention pulls the oldest retained DataView frontier before
 	// each GC round. An unavailable frontier must not authorize retirement.
 	FetchDataViewRetention func(context.Context) (map[string]uint64, error)

@@ -377,7 +377,7 @@ func (m *collectionUsageManager) collectionReady(collectionID int64) bool {
 		return false
 	}
 	runtime := m.s.qviewsRuntime
-	return loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, coll.VChannelNames).Ready()
+	return loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, coll.PublishedReadVChannels()).Ready()
 }
 
 // Both TTI and memory-pressure decisions use the scan snapshot. Once queued,

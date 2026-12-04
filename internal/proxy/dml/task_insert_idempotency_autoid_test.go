@@ -35,7 +35,7 @@ func TestReassignAutoIDByOffsetChannelsRoutesEachOffsetToStableBucket(t *testing
 		return begin, nextID, nil
 	}
 
-	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, channels, 0, alloc))
+	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, channels, 0, alloc, nil))
 	requireOffsetRoutesToModuloChannels(t, &schemapb.IDs{
 		IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: rowIDs}},
 	}, channels)
@@ -54,7 +54,7 @@ func TestReassignAutoIDByOffsetChannelsSupportsVarCharPrimary(t *testing.T) {
 		return begin, nextID, nil
 	}
 
-	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_VarChar, channels, 0, alloc))
+	require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_VarChar, channels, 0, alloc, nil))
 	ids, err := autoIDCandidatesToPrimaryIDs(rowIDs, schemapb.DataType_VarChar)
 	require.NoError(t, err)
 	requireOffsetRoutesToModuloChannels(t, ids, channels)
@@ -79,14 +79,14 @@ func TestReassignAutoIDByOffsetChannelsRoutesAgainstGivenChannelOrder(t *testing
 		schemapb.DataType_Int64,
 		channels,
 		0,
-		newRangeAlloc(100000),
+		newRangeAlloc(100000), nil,
 	))
 	require.NoError(t, reassignAutoIDByOffsetChannels(
 		secondRowIDs,
 		schemapb.DataType_Int64,
 		channels,
 		0,
-		newRangeAlloc(500000),
+		newRangeAlloc(500000), nil,
 	))
 
 	firstIDs := &schemapb.IDs{
@@ -111,7 +111,7 @@ func TestReassignAutoIDByOffsetChannelsNoop(t *testing.T) {
 			called = true
 			return 0, 0, nil
 		}
-		require.NoError(t, reassignAutoIDByOffsetChannels(nil, schemapb.DataType_Int64, []string{"ch0", "ch1"}, 0, alloc))
+		require.NoError(t, reassignAutoIDByOffsetChannels(nil, schemapb.DataType_Int64, []string{"ch0", "ch1"}, 0, alloc, nil))
 		require.False(t, called)
 	})
 
@@ -123,7 +123,7 @@ func TestReassignAutoIDByOffsetChannelsNoop(t *testing.T) {
 			called = true
 			return 0, 0, nil
 		}
-		require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, []string{"ch0"}, 0, alloc))
+		require.NoError(t, reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, []string{"ch0"}, 0, alloc, nil))
 		require.Equal(t, original, rowIDs)
 		require.False(t, called)
 	})
@@ -131,7 +131,7 @@ func TestReassignAutoIDByOffsetChannelsNoop(t *testing.T) {
 
 func TestReassignAutoIDByOffsetChannelsErrors(t *testing.T) {
 	t.Run("nil allocator", func(t *testing.T) {
-		err := reassignAutoIDByOffsetChannels([]int64{1, 2}, schemapb.DataType_Int64, []string{"ch0", "ch1"}, 0, nil)
+		err := reassignAutoIDByOffsetChannels([]int64{1, 2}, schemapb.DataType_Int64, []string{"ch0", "ch1"}, 0, nil, nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "id allocator is nil")
 	})
@@ -140,7 +140,7 @@ func TestReassignAutoIDByOffsetChannelsErrors(t *testing.T) {
 		err := reassignAutoIDByOffsetChannels([]int64{1, 2}, schemapb.DataType_Float, []string{"ch0", "ch1"}, 0,
 			func(uint32) (int64, int64, error) {
 				return 10, 20, nil
-			})
+			}, nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unsupported auto id primary field type")
 	})
@@ -152,7 +152,7 @@ func TestReassignAutoIDByOffsetChannelsErrors(t *testing.T) {
 		err := reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, channels, 0,
 			func(uint32) (int64, int64, error) {
 				return 0, 0, allocErr
-			})
+			}, nil)
 		require.ErrorIs(t, err, allocErr)
 	})
 
@@ -166,7 +166,7 @@ func TestReassignAutoIDByOffsetChannelsErrors(t *testing.T) {
 		err := reassignAutoIDByOffsetChannels(rowIDs, schemapb.DataType_Int64, channels, 0,
 			func(uint32) (int64, int64, error) {
 				return 100000, 100000, nil
-			})
+			}, nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "stabilize")
 	})

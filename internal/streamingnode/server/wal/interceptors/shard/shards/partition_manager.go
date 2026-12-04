@@ -42,7 +42,7 @@ func newPartitionSegmentManager(
 		vchannel:             vchannel,
 		collectionID:         collectionID,
 		partitionID:          paritionID,
-		onAllocating:         nil,
+		onAllocating:         make(map[string]chan struct{}),
 		segments:             segments,
 		fencedAssignTimeTick: fencedAssignTimeTick,
 		metrics:              metrics,
@@ -70,7 +70,7 @@ type partitionManager struct {
 	vchannel             string
 	collectionID         int64
 	partitionID          int64
-	onAllocating         chan struct{}                  // indicates that if the partition manager is on-allocating a new segment.
+	onAllocating         map[string]chan struct{}       // indicates that if the partition manager is on-allocating a new segment.
 	segments             map[int64]*segmentAllocManager // there will be very few segments in this list.
 	fencedAssignTimeTick uint64                         // the time tick that the assign operation is fenced.
 	metrics              *metricsutil.SegmentAssignMetrics
@@ -79,11 +79,11 @@ type partitionManager struct {
 
 // AddSegment adds a segment to the partition segment manager.
 func (m *partitionManager) AddSegment(s *segmentAllocManager) {
-	if m.onAllocating == nil {
+	if m.onAllocating[s.inner.SplitTargetVchannel] == nil {
 		panic("critical bug: onAllocating is nil when receive a create segment message")
 	}
-	close(m.onAllocating)
-	m.onAllocating = nil
+	close(m.onAllocating[s.inner.SplitTargetVchannel])
+	delete(m.onAllocating, s.inner.SplitTargetVchannel)
 	if s.CreateSegmentTimeTick() <= m.fencedAssignTimeTick {
 		panic("critical bug: create segment time tick is less than fenced assign time tick")
 	}
@@ -109,23 +109,27 @@ func (m *partitionManager) AssignSegment(req *AssignSegmentRequest) (*AssignSegm
 }
 
 // WaitPendingGrowingSegmentReady waits until the growing segment is ready.
-func (m *partitionManager) WaitPendingGrowingSegmentReady() <-chan struct{} {
-	if m.onAllocating != nil {
-		return m.onAllocating
+func (m *partitionManager) WaitPendingGrowingSegmentReady(target string) <-chan struct{} {
+	if pending := m.onAllocating[target]; pending != nil {
+		return pending
 	}
 	ready := make(chan struct{})
 	close(ready)
 	return ready
 }
 
+func (m *partitionManager) cancelPendingAllocations() {
+	for target, done := range m.onAllocating {
+		close(done)
+		delete(m.onAllocating, target)
+	}
+}
+
 // FlushAndDropPartition flushes all segments in the partition.
 // !!! caller should ensure that the returned segment is flushed by other message (not FlushMessage), such as DropPartition, DropCollection.
 func (m *partitionManager) FlushAndDropPartition(policy policy.SealPolicy) []int64 {
 	m.fencedAssignTimeTick = math.MaxInt64
-	if m.onAllocating != nil {
-		close(m.onAllocating)
-		m.onAllocating = nil
-	}
+	m.cancelPendingAllocations()
 
 	segmentIDs := make([]int64, 0, len(m.segments))
 	for _, segment := range m.segments {
@@ -202,6 +206,9 @@ func (m *partitionManager) assignSegment(req *AssignSegmentRequest) (*AssignSegm
 	// Alloc segment for insert at allocated segments.
 	var lastErr error
 	for _, segment := range m.segments {
+		if segment.inner.SplitTargetVchannel != req.SplitTargetVchannel {
+			continue
+		}
 		result, err := segment.AllocRows(req)
 		if err == nil {
 			return result, nil
@@ -217,6 +224,6 @@ func (m *partitionManager) assignSegment(req *AssignSegmentRequest) (*AssignSegm
 
 	// There is no segment can be allocated for the insert request.
 	// Ask a new pending segment to insert.
-	m.asyncAllocSegment()
+	m.asyncAllocSegment(req)
 	return nil, ErrWaitForNewSegment
 }

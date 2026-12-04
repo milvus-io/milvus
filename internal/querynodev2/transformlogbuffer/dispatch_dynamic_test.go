@@ -62,7 +62,7 @@ func TestDispatchDynamicConcurrency(t *testing.T) {
 	}()
 	for i := range segments {
 		segments[i] = &fakeSegment{id: int64(i), vchannel: "v"}
-		regs[i], err = buffer.RegisterSegment(ctx, segments[i])
+		regs[i], err = buffer.RegisterSegment(ctx, segments[i].VChannel(), segments[i])
 		require.NoError(t, err)
 	}
 	wait := func() {

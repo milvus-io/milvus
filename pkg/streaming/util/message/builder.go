@@ -82,6 +82,11 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
 	m.properties.Delete(messageWALTerm)
+	if m.MessageType() == MessageTypeActivateSplit {
+		// The receiving cluster must attach its own persisted source fence before
+		// admission. A primary TSO bound is meaningless in its allocator.
+		m.properties.Delete(messageBarrierTimeTick)
+	}
 	m.WithReplicateHeader(&ReplicateHeader{
 		ClusterID:              clustrID,
 		MessageID:              msg.MessageID(),
@@ -120,6 +125,10 @@ func newMutableMessageBuilder[H proto.Message, B proto.Message]() *mutableMesasg
 	properties := make(propertiesImpl)
 	properties.Set(messageTypeKey, messageType.MessageType.marshal())
 	properties.Set(messageVersion, messageType.Version.String())
+	if messageType.MessageType == MessageTypeRetireSplitShard {
+		// Each cluster retires the source after its own readers drain.
+		properties.Set(messageUnreplicable, "")
+	}
 	return &mutableMesasgeBuilder[H, B]{
 		properties: properties,
 	}
@@ -366,6 +375,15 @@ func (b *mutableMesasgeBuilder[H, B]) MustBuildMutable() MutableMessage {
 func (b *mutableMesasgeBuilder[H, B]) BuildBroadcast() (BroadcastMutableMessage, error) {
 	if !b.properties.Exist(messageBroadcastHeader) {
 		panic("a broadcast message builder not ready for vchannel field")
+	}
+
+	if header, ok := any(b.header).(*ActivateSplitMessageHeader); ok {
+		if header.GetFenceTimeTick() == 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("ActivateSplit requires a source fence timetick")
+		}
+		// Each split copy inherits this property. AllocateForAppend waits until
+		// the local allocator reaches the fence before assigning its next tick.
+		b.properties.Set(messageBarrierTimeTick, EncodeUint64(header.GetFenceTimeTick()))
 	}
 
 	msg, err := b.build()

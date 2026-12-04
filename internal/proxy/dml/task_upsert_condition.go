@@ -377,7 +377,7 @@ func (it *UpsertTask) recordPartialAppend(messages []message.MutableMessage, res
 			if _, deleted := deletes[typeutil.GetPK(ids, int64(offset))]; deleted {
 				s.deleteCount++
 			}
-		} else if isPartialUpdateCASRetry(outcome) {
+		} else if isPartialUpdateCASRetry(outcome) || isSplitRefusal(outcome) {
 			s.retryRows = append(s.retryRows, original)
 		}
 	}

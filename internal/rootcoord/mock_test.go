@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"math/rand"
 	"os"
 
@@ -44,6 +45,7 @@ import (
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -62,6 +64,7 @@ var _ IMetaTable = &mockMetaTable{}
 
 // TODO: remove mockMetaTable, use mockery instead
 type mockMetaTable struct {
+	ApplySplitRoutingFunc func(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error)
 	IMetaTable
 	ListDatabasesFunc                func(ctx context.Context, ts Timestamp) ([]*model.Database, error)
 	ListCollectionsFunc              func(ctx context.Context, ts Timestamp) ([]*model.Collection, error)
@@ -1097,4 +1100,8 @@ func withStorage(s storage.ChunkManager) Opt {
 	return func(c *Core) {
 		c.storage = s
 	}
+}
+
+func (m mockMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
+	return m.ApplySplitRoutingFunc(ctx, collectionID, source, image, ts)
 }

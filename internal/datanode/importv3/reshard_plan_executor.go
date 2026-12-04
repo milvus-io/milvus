@@ -236,7 +236,7 @@ func (r *reshardPlanExecutor) resident() int64 {
 // route hashes one prepared batch into buckets and applies the per-destination
 // cut and the run's whole-task spill ceiling.
 func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
-	hashed, err := importv2.HashDataBySchema(r.write.fragmentSchema, r.plan.GetVchannels(), r.plan.GetPartitionIds(), batch)
+	hashed, err := importv2.HashDataBySchemaWithRouting(r.write.fragmentSchema, r.plan.GetVchannels(), r.plan.GetPartitionIds(), batch, r.plan.GetShardRouting())
 	if err != nil {
 		return err
 	}

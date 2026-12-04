@@ -81,13 +81,12 @@ func (c *viewQueryClientImpl) Legacy() LegacyClient {
 // Search implements ViewQueryClient.Search.
 func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (result *SearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	// === Stage: Plan ===
+	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*SearchResult, error) {
+		return c.searchOnChannels(ctx, req, vchannels)
+	})
+}
 
-	// Resolve vchannels first — the provider reports the collection's shard layout;
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
-	if err != nil {
-		return nil, err
-	}
+func (c *viewQueryClientImpl) searchOnChannels(ctx context.Context, req *SearchRequest, vchannels []string) (*SearchResult, error) {
 
 	// Build reranker (nil if no reranking needed).
 	rnk, err := c.rerankerBuilder.Build(ctx, &reranker.BuildRequest{
@@ -181,13 +180,12 @@ func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (r
 // Query implements ViewQueryClient.Query.
 func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (result *QueryResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	// === Stage: Plan ===
+	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*QueryResult, error) {
+		return c.queryOnChannels(ctx, req, vchannels)
+	})
+}
 
-	// Resolve vchannels first — the provider reports the collection's shard layout;
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
-	if err != nil {
-		return nil, err
-	}
+func (c *viewQueryClientImpl) queryOnChannels(ctx context.Context, req *QueryRequest, vchannels []string) (*QueryResult, error) {
 
 	// Build renderer (no reranker for Query).
 	rnd, err := c.rendererBuilder.Build(ctx, &renderer.BuildRequest{

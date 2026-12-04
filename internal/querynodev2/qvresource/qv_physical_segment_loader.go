@@ -20,6 +20,14 @@ import (
 )
 
 func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, error) {
+	return l.load(ctx, info, collection, nil)
+}
+
+func (l *queryViewPhysicalSegmentLoader) LoadFromRead(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime, columns segments.ReadState) (qnview.TransformSegment, error) {
+	return l.load(ctx, info, collection, columns)
+}
+
+func (l *queryViewPhysicalSegmentLoader) load(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime, columns segments.ReadState) (qnview.TransformSegment, error) {
 	if info == nil {
 		return nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
 	}
@@ -61,7 +69,12 @@ func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb
 	})
 	g.Go(func() error {
 		startedAt := time.Now()
-		err := l.loader.LoadSegment(gctx, loaded, info)
+		var err error
+		if columns == nil {
+			err = l.loader.LoadSegment(gctx, loaded, info)
+		} else {
+			err = l.loader.LoadReadState(loaded, columns)
+		}
 		physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
 		if timing != nil {
 			timing.LoadSegment = time.Since(startedAt)
@@ -133,6 +146,14 @@ func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSe
 		return err
 	}
 	return local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
+}
+
+func (l realQVSegmentLoader) LoadReadState(segment qvLoadedSegment, columns segments.ReadState) error {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return err
+	}
+	return local.segment.(*segments.LocalSegment).LoadReadState(columns)
 }
 
 func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {

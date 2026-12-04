@@ -132,6 +132,8 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	}
 	defer p.lifetime.Done()
 
+	adoptionDelay := 100 * time.Millisecond
+
 	// Transport failures retry this same message. Only the server's business
 	// error decides whether the caller may replay a transaction with a new ID.
 	for {
@@ -160,6 +162,20 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
 		}
 		if sErr := status.AsStreamingError(err); sErr != nil {
+			if sErr.IsSplitAdoptionPending() {
+				// The target stream can overtake its source on a standby. Keep
+				// the same Activate in flight, outside every server admission lock.
+				select {
+				case <-ctx.Done():
+					return nil, errors.Mark(ctx.Err(), errs.ErrCanceledOrDeadlineExceed)
+				case <-time.After(adoptionDelay):
+				}
+				if p.lifetime.GetState() != typeutil.LifetimeStateWorking {
+					return nil, errs.ErrClosed
+				}
+				adoptionDelay = min(2*adoptionDelay, time.Second)
+				continue
+			}
 			if sErr.IsPartialUpdateRetryableCAS() {
 				// Proxy must re-query and rebuild the row instead of retrying the
 				// transaction with stale merged fields.

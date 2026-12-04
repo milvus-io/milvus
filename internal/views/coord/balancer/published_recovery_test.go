@@ -121,3 +121,46 @@ func TestPublishedRecoveryPreservesPartitionStats(t *testing.T) {
 	require.Equal(t, original.StreamingNode.PartitionStats, replacement.StreamingNode.PartitionStats)
 	require.Equal(t, []int64{4}, replacement.QueryNode[0].Partitions[0].SegmentManifestVersions)
 }
+
+func TestBalancerRecoversRemovedSourceAtPublishedVersion(t *testing.T) {
+	registry := emptyRegistry(t, func(_ context.Context, g syncer.SyncGroup) error {
+		for _, views := range g.ViewsByNode {
+			for _, view := range views {
+				reply := view.View.IntoProto()
+				if reply.Meta.State == viewpb.QueryViewState_QueryViewStatePreparing {
+					reply.Meta.State = viewpb.QueryViewState_QueryViewStateReady
+				}
+				view.OnSyncResponse(qviews.NewQueryViewAtWorkNodeFromProto(reply))
+			}
+		}
+		return nil
+	})
+	cache := newTestCache(cfgFor(1, 10, []int64{1}, nil))
+	id := cacheShard(1, 10)
+	data := cacheData(1, id.VChannel, 100)
+	cache.PublishDataView(1, data)
+	cache.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
+	t.Cleanup(registry.RegisterPublicationListener(cache.PublishShard))
+	cache.MarkReady()
+	controller := NewDefaultBalancer(cache, registry, nil, func(context.Context, int64) (int32, error) { return 0, nil })
+	controller.Trigger()
+	require.NoError(t, controller.Reconcile(t.Context()))
+	manager := registry.Get(id)
+	require.Eventually(t, func() bool { return manager.Stats().UpVersion != nil }, 5*time.Second, time.Millisecond)
+	manager.PublishSchema(0)
+	old := *manager.Stats().UpVersion
+	target := cacheData(1, "new_1v2", 100)
+	target.DataVersion.CompactVersion++
+	cache.PublishDataView(1, target)
+	cache.PublishNode(1, nil)
+	cache.PublishNode(2, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
+	controller.Trigger()
+	require.NoError(t, controller.Reconcile(t.Context()))
+	require.Eventually(t, func() bool {
+		recovery := manager.Stats().UpVersion
+		return recovery != nil && recovery.GT(old) && recovery.DataVersion == old.DataVersion
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, []int64{2}, manager.Stats().UpNodes)
+	require.NoError(t, manager.RequestRelease(t.Context()))
+	require.Nil(t, manager.RetainedShardRecovery())
+}

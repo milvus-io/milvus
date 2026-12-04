@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchantempstore"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -106,6 +107,7 @@ type resourceImpl struct {
 	timestampAllocator   idalloc.Allocator
 	idAllocator          idalloc.Allocator
 	etcdClient           *clientv3.Client
+	metaKV               kv.MetaKv
 	chunkManager         storage.ChunkManager
 	mixCoordClient       *syncutil.Future[types.MixCoordClient]
 	streamingNodeCatalog metastore.StreamingNodeCataLog
@@ -188,3 +190,7 @@ func assertNotNil(v interface{}) {
 		}
 	}
 }
+
+// OptMetaKV supplies the configured cluster metadata store used by split admission.
+func OptMetaKV(store kv.MetaKv) optResourceInit { return func(r *resourceImpl) { r.metaKV = store } }
+func (r *resourceImpl) MetaKV() kv.MetaKv       { return r.metaKV }

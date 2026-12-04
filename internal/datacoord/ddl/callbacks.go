@@ -168,6 +168,10 @@ func (c *Callbacks) StartRestoreSnapshotLock(
 		return nil, err
 	}
 
+	if err := c.Meta.CheckShardSplitOperation(ctx, sourceCollectionID, "RestoreSnapshot"); err != nil {
+		b.Close()
+		return nil, err
+	}
 	mlog.Info(ctx, "phase 0 restore lock acquired",
 		mlog.Int64("sourceCollectionID", sourceCollectionID),
 		mlog.String("snapshotName", snapshotName),

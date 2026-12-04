@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -37,6 +38,11 @@ type shardInterceptor struct {
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
+		message.MessageTypePrepareSplit:       impl.handleSplit,
+		message.MessageTypeAbortSplit:         impl.handleSplit,
+		message.MessageTypeFenceSplit:         impl.handleSplit,
+		message.MessageTypeActivateSplit:      impl.handleSplit,
+		message.MessageTypeRetireSplitShard:   impl.handleSplit,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
 		message.MessageTypeDropCollection:     impl.handleDropCollection,
 		message.MessageTypeCreatePartition:    impl.handleCreatePartition,
@@ -181,10 +187,21 @@ func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg messa
 	// Assign segment for insert message.
 	// !!! Current implementation a insert message only has one parition, but we need to merge the message for partition-key in future.
 	header := insertMsg.Header()
+	if msg.ReplicateHeader() != nil && header.SplitTargetOrdinal != nil {
+		target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), header.SplitTargetOrdinal, header.SplitTargetVchannel, true)
+		if err != nil {
+			return nil, err
+		}
+		header.SplitTargetVchannel = target
+		insertMsg.OverwriteHeader(header)
+	}
 	collectionID := header.GetCollectionId()
 	schemaVersion := header.GetSchemaVersion()
 	correctSchemaVersion, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(header)
 	if err != nil {
+		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
+			return nil, err
+		}
 		if errors.Is(err, shards.ErrCollectionNotFound) {
 			return nil, status.NewUnrecoverableError("collection %d not found", collectionID)
 		}
@@ -243,8 +260,10 @@ func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg messa
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
 		req := &shards.AssignSegmentRequest{
-			CollectionID: header.GetCollectionId(),
-			PartitionID:  partition.GetPartitionId(),
+			CollectionID:        header.GetCollectionId(),
+			PartitionID:         partition.GetPartitionId(),
+			SplitTargetVchannel: header.SplitTargetVchannel,
+			SplitTargetOrdinal:  header.SplitTargetOrdinal,
 			ModifiedMetrics: stats.ModifiedMetrics{
 				Rows:       partition.GetRows(),
 				BinarySize: partition.GetBinarySize(),
@@ -296,7 +315,17 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	impl.shardManager.ApplyDelete(deleteMessage)
+	if msg.ReplicateHeader() != nil && header.SplitTargetOrdinal != nil {
+		target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), header.SplitTargetOrdinal, header.SplitTargetVchannel, true)
+		if err != nil {
+			return nil, err
+		}
+		header.SplitTargetVchannel = target
+		deleteMessage.OverwriteHeader(header)
+	}
+	if err := impl.shardManager.ApplyDelete(deleteMessage); err != nil {
+		return nil, err
+	}
 	return appendOp(ctx, msg)
 }
 
@@ -388,7 +417,10 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleCreateSegment(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createSegmentMsg := message.MustAsMutableCreateSegmentMessageV2(msg)
 	h := createSegmentMsg.Header()
-	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}, h.GetSegmentId()); err != nil {
+	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId(), SplitTargetVchannel: h.SplitTargetVchannel}, h.GetSegmentId()); err != nil {
+		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
+			return nil, err
+		}
 		// The segment can not be created at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
 	}

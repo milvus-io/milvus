@@ -30,7 +30,11 @@ func TestInsertAppendReturnsMixedOutcomeWithoutReplay(t *testing.T) {
 	wal := &invalidationTestWAL{}
 	patch := mockey.Mock(streaming.WAL).Return(wal).Build()
 	defer patch.UnPatch()
-	patch = mockey.Mock(repackInsertDataForStreamingService).Return([]message.MutableMessage{}, nil).Build()
+	var msgs []message.MutableMessage
+	for _, channel := range task.vChannels {
+		msgs = append(msgs, message.NewInsertMessageBuilderV1().WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).WithVChannel(channel).MustBuildMutable())
+	}
+	patch = mockey.Mock(repackInsertDataForStreamingService).Return(msgs, nil).Build()
 	defer patch.UnPatch()
 	appends, invalidations := 0, 0
 	patch = mockey.Mock((*invalidationTestWAL).AppendMessagesWithOptions).To(func(_ *invalidationTestWAL, _ context.Context, _ []message.MutableMessage, _ ...streaming.AppendOption) streaming.AppendResponses {

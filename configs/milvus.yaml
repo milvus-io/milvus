@@ -908,6 +908,14 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
+  shardSplit:
+    enable: false # Enable automatic online shard splitting.
+    checkInterval: 10 # Seconds between checks for new shard splits.
+    maxShardSize: 107374182400 # Source shard byte threshold for starting an automatic split.
+    maxShardRows: 1000000000 # Source shard row threshold for starting an automatic split.
+    maxPartitions: 1024 # Maximum collection partitions admitted to a shard split.
+    secondaryWaitTimeout: 600 # Seconds to wait for all secondaries before aborting a prepared split.
+    maxResidualBytesBeforeFence: 33554432 # Maximum source growing and L0 bytes before fencing.
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
