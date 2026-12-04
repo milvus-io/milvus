@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -935,44 +933,5 @@ func observeSnapshotExportTerminal(job *datapb.ExportSnapshotJob) {
 }
 
 func sanitizeSnapshotExportReason(err error, externalSpec string) string {
-	if err == nil {
-		return ""
-	}
-	reason := strings.TrimSpace(err.Error())
-	for _, secret := range snapshotExportSecretValues(externalSpec) {
-		reason = strings.ReplaceAll(reason, secret, "<redacted>")
-	}
-	if len(reason) > snapshotExportFailureReasonLimit {
-		reason = reason[:snapshotExportFailureReasonLimit]
-	}
-	return reason
-}
-
-func snapshotExportSecretValues(externalSpec string) []string {
-	if strings.TrimSpace(externalSpec) == "" {
-		return nil
-	}
-	values := []string{externalSpec}
-	var spec struct {
-		Extfs map[string]json.RawMessage `json:"extfs"`
-	}
-	if err := json.Unmarshal([]byte(externalSpec), &spec); err != nil {
-		return values
-	}
-	for _, key := range []string{
-		externalspec.ExtfsKeyAccessKeyID,
-		externalspec.ExtfsKeyAccessKeyValue,
-		externalspec.ExtfsKeySSLCACert,
-		externalspec.ExtfsKeyExternalID,
-		"credential_json",
-		// Azure source-read SAS: SDK copy errors can echo the SAS-bearing
-		// source URL, so scrub the token from failure reasons too.
-		"source_sas_token",
-	} {
-		var value string
-		if err := json.Unmarshal(spec.Extfs[key], &value); err == nil && value != "" {
-			values = append(values, value)
-		}
-	}
-	return values
+	return snapshotstorage.SanitizeExternalErrorReason(err, externalSpec, snapshotExportFailureReasonLimit)
 }

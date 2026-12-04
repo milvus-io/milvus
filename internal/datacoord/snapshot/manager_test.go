@@ -4774,8 +4774,7 @@ func TestSnapshotExportManager_HelperBranches(t *testing.T) {
 	assert.False(t, hasDeadline)
 
 	assert.Equal(t, "", sanitizeSnapshotExportReason(nil, ""))
-	assert.Nil(t, snapshotExportSecretValues(""))
-	assert.Equal(t, []string{"{"}, snapshotExportSecretValues("{"))
+	assert.Equal(t, "copy failed: <redacted>", sanitizeSnapshotExportReason(errors.New("copy failed: {"), "{"))
 	observeSnapshotExportTerminal(nil)
 	observeSnapshotExportTerminal(&datapb.ExportSnapshotJob{State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting})
 
@@ -6510,4 +6509,184 @@ func TestSnapshotManager_ListSnapshots_DeterministicComparisons(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a", "b", "old"}, snapshotSummaryNames(infos))
 	}
+}
+
+func TestSnapshotManager_RestoreExternalData_PermanentReadErrorRedactsJobLogsAndPreservesCreatesCollection(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	rawErr := merr.WrapErrIoPermissionDenied(
+		"root/snapshots/100/metadata/1.json",
+		errors.New("S3 403 InvalidAccessKeyId access_key_id="+secretKey+" access_key_value="+secretVal),
+	)
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	var captured *datapb.CopySegmentJob
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+	mockAddJob := mockey.Mock((*copysegment.Meta).AddJob).To(
+		func(_ *copysegment.Meta, _ context.Context, job copysegment.CopySegmentJob) error {
+			captured = job.(*copysegment.Job).CopySegmentJob
+			return nil
+		}).Build()
+	defer mockAddJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.restoreData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		701,
+		0,
+		true,
+		externalSpec,
+		"",
+		&restorePublication{createsCollection: true},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, int64(701), jobID)
+	require.NotNil(t, captured)
+	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, captured.GetState())
+	assert.True(t, captured.GetCreatesCollection())
+	assert.NotContains(t, captured.GetReason(), secretKey)
+	assert.NotContains(t, captured.GetReason(), secretVal)
+	assert.Contains(t, captured.GetReason(), "<redacted>")
+
+	info := sm.buildRestoreInfo(&copysegment.Job{CopySegmentJob: captured})
+	assert.NotContains(t, info.GetReason(), secretKey)
+	assert.NotContains(t, info.GetReason(), secretVal)
+
+	logs := sink.String()
+	assert.NotContains(t, logs, secretKey)
+	assert.NotContains(t, logs, secretVal)
+}
+
+func TestSnapshotManager_RestoreExternalData_TransientReadErrorRedactsChainAndLogs(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	transientErr := merr.WrapErrIoTooManyRequests("s3://bucket/path", errors.New("503 timeout access_key_id="+secretKey+" access_key_value="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, transientErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.RestoreExternalData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		702,
+		externalSpec,
+		"",
+	)
+	require.Error(t, err)
+	assert.Zero(t, jobID)
+	assert.True(t, errors.Is(err, merr.ErrIoTooManyRequests))
+	assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(err))
+	assert.True(t, merr.IsRetryableErr(err))
+
+	wrappedForAck := merr.Wrap(err, "ack callback failed")
+	mlog.Warn(context.Background(), "ack callback retry", mlog.Err(wrappedForAck))
+
+	status := merr.Status(wrappedForAck)
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", err),
+		errors.Cause(err).Error(),
+		wrappedForAck.Error(),
+		fmt.Sprintf("%+v", wrappedForAck),
+		status.GetReason(),
+		status.GetDetail(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "preflight-access-id"
+	secretVal := "preflight-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	rawErr := merr.WrapErrIoPermissionDenied("root/snapshots/100/metadata/1.json", errors.New("403 ak="+secretKey+" sk="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta: &SnapshotMeta{},
+	}
+	mockAbsent := mockey.Mock((*Manager).validateRestoreTargetAbsent).Return(nil).Build()
+	defer mockAbsent.UnPatch()
+
+	_, err := sm.RestoreExternalSnapshot(
+		context.Background(),
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		"target_coll",
+		"default",
+		externalSpec,
+		func(_ context.Context, _, _ string) (broadcaster.BroadcastAPI, error) {
+			return &mockBroadcastAPI{closeFn: func() {}}, nil
+		},
+		nil,
+		nil,
+		nil,
+	)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, merr.ErrIoPermissionDenied))
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", merr.Wrap(err, "rpc failed")),
+		merr.Status(err).GetReason(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
 }

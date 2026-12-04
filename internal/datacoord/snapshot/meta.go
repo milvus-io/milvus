@@ -1000,8 +1000,6 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 	snapshotS3Location string,
 	includeSegments bool,
 ) (*snapshotstorage.SnapshotData, error) {
-	logger := mlog.With(mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)))
-
 	if cm == nil {
 		return nil, merr.WrapErrServiceInternalMsg("chunk manager cannot be nil")
 	}
@@ -1010,7 +1008,6 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 	}
 	snapshotData, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, snapshotS3Location, includeSegments)
 	if err != nil {
-		logger.Error(ctx, "failed to read external snapshot data from S3", mlog.Err(err))
 		return nil, err
 	}
 	if err := snapshotstorage.ValidateSnapshotMetadataLocation(snapshotS3Location, snapshotData.SnapshotInfo); err != nil {

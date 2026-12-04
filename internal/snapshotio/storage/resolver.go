@@ -149,7 +149,7 @@ func ResolveForeignStorage(
 	}
 	foreignCM, err := milvusstorage.NewRemoteChunkManager(ctx, metadataCfg)
 	if err != nil {
-		return nil, err
+		return nil, RedactExternalError(err, externalSpec)
 	}
 	var copier milvusstorage.CrossBucketCopier = foreignCM
 	if resolvedCfg.hasSpec && (direction == DirectionRestore || direction == DirectionCopySource) {
@@ -166,11 +166,11 @@ func ResolveForeignStorage(
 			copyCfg = restoreProviderCopyConfig(instanceCfg, resolvedCfg.foreignCfg)
 		}
 		if err != nil {
-			return nil, err
+			return nil, RedactExternalError(err, externalSpec)
 		}
 		copier, err = milvusstorage.NewRemoteChunkManager(ctx, copyCfg)
 		if err != nil {
-			return nil, err
+			return nil, RedactExternalError(err, externalSpec)
 		}
 	}
 

@@ -1452,3 +1452,29 @@ func TestAzureLegacyBrokerQuery(t *testing.T) {
 	extfs["credential_endpoint"] = endpoint + "&extra=1"
 	require.Error(t, validate())
 }
+
+func TestIsSecretExtfsKey(t *testing.T) {
+	for _, key := range []string{
+		ExtfsKeyAccessKeyID,
+		ExtfsKeyAccessKeyValue,
+		ExtfsKeySSLCACert,
+		ExtfsKeyExternalID,
+		"credential_json",
+		"source_sas_token",
+		"Access_Key_Id",
+		"ACCESS_KEY_VALUE",
+		"Source_Sas_Token",
+	} {
+		assert.True(t, IsSecretExtfsKey(key), key)
+	}
+	for _, key := range []string{
+		"",
+		ExtfsKeyRegion,
+		ExtfsKeyCloudProvider,
+		ExtfsKeyEndpointURL,
+		ExtfsKeyUseIAM,
+		"sas_token",
+	} {
+		assert.False(t, IsSecretExtfsKey(key), key)
+	}
+}

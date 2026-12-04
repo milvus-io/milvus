@@ -782,6 +782,80 @@ func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_TaskNotFoundOnWorkerResetsT
 		copyMeta.GetJob(context.Background(), 100).GetState())
 }
 
+func (s *CopySegmentTaskSuite) TestCreateTaskOnWorkerRedactsExternalAssembleError() {
+	const (
+		ak   = "copy-assemble-ak"
+		sk   = "copy-assemble-sk"
+		spec = `{"extfs":{"access_key_id":"copy-assemble-ak","access_key_value":"copy-assemble-sk"}}`
+	)
+	sink := mlog.CaptureGlobalLogs(s.T(), &mlog.Config{Level: "debug"})
+
+	task := CreateTestCopyTask(100, 2001).(*Task)
+	task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskPending
+	copyMeta, _ := NewCopySegmentTaskTestMeta(s.T(), task)
+	task.CopyMeta = copyMeta
+
+	job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	job.External = true
+	job.ExternalSpec = spec
+	s.NoError(copyMeta.AddJob(context.Background(), job))
+
+	assembleErr := merr.WrapErrIoPermissionDenied("s3://bucket/snap", errors.New("403 ak="+ak+" sk="+sk))
+	assembleMock := mockey.Mock(AssembleCopySegmentRequest).Return(nil, assembleErr).Build()
+	defer assembleMock.UnPatch()
+
+	task.CreateTaskOnWorker(10, &copySegmentClusterMock{}, task.GetTaskResource())
+
+	updatedTask := copyMeta.GetTask(context.Background(), task.GetTaskId())
+	s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskFailed, updatedTask.GetState())
+	updatedJob := copyMeta.GetJob(context.Background(), task.GetJobId())
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
+	for _, surface := range []string{updatedTask.GetReason(), updatedJob.GetReason(), sink.String()} {
+		s.NotContains(surface, ak)
+		s.NotContains(surface, sk)
+	}
+	s.Contains(updatedJob.GetReason(), "<redacted>")
+}
+
+func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_RedactsExternalWorkerFailureReason() {
+	const (
+		ak   = "worker-fail-ak"
+		sk   = "worker-fail-sk"
+		spec = `{"extfs":{"access_key_id":"worker-fail-ak","access_key_value":"worker-fail-sk"}}`
+	)
+	sink := mlog.CaptureGlobalLogs(s.T(), &mlog.Config{Level: "debug"})
+
+	cluster := session.NewMockCluster(s.T())
+	cluster.EXPECT().QueryCopySegment(mock.Anything, mock.Anything).Return(
+		&datapb.QueryCopySegmentResponse{
+			TaskID: 1001,
+			State:  datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+			Reason: "copy failed: ak=" + ak + " sk=" + sk,
+		},
+		nil,
+	)
+
+	task := CreateTestCopyTask(100, 2001).(*Task)
+	copyMeta, _ := NewCopySegmentTaskTestMeta(s.T(), task)
+	task.CopyMeta = copyMeta
+	job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	job.External = true
+	job.ExternalSpec = spec
+	s.NoError(copyMeta.AddJob(context.Background(), job))
+
+	task.QueryTaskOnWorker(cluster)
+
+	updatedTask := copyMeta.GetTask(context.Background(), 1001)
+	s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskFailed, updatedTask.GetState())
+	updatedJob := copyMeta.GetJob(context.Background(), 100)
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
+	for _, surface := range []string{updatedTask.GetReason(), updatedJob.GetReason(), sink.String()} {
+		s.NotContains(surface, ak)
+		s.NotContains(surface, sk)
+	}
+	s.Contains(updatedJob.GetReason(), "<redacted>")
+}
+
 func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_MarksFailedOnWorkerFailure() {
 	cluster := session.NewMockCluster(s.T())
 	cluster.EXPECT().QueryCopySegment(mock.Anything, mock.Anything).Return(
