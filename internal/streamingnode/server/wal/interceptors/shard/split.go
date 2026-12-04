@@ -2,15 +2,22 @@ package shard
 
 import (
 	"context"
+	"errors"
 	"slices"
 
-	"github.com/milvus-io/milvus/internal/util/function"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // The outer VChannel lock covers validation, sealing, append and installing the
@@ -27,6 +34,11 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		return appendOp(ctx, msg)
 	}
 	isSource := msg.VChannel() == control.GetSourceVchannel()
+	if isSource && msg.MessageType() == message.MessageTypeFenceSplit && msg.ReplicateHeader() == nil {
+		if err := checkOriginalSplitFence(ctx, resource.Resource().MetaKV(), control.GetCollectionId(), control.GetSplitTaskId(), msg.VChannel(), control.Targets); err != nil {
+			return nil, err
+		}
+	}
 	creating := msg.MessageType() == message.MessageTypePrepareSplit && !isSource
 	if creating {
 		body := message.MustAsMutablePrepareSplitMessageV2(msg).MustBody()
@@ -82,4 +94,25 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		function.GetManager().Release(control.GetCollectionId(), WALFunctionRunnerKey(msg.VChannel()))
 	}
 	return id, nil
+}
+
+// Check under the WAL's exclusive VChannel lock. Once DataCoord disarms the
+// attempt, an exclusive flush ordered after it drains any append that passed
+// this check, and later original Fence requests cannot enter the source WAL.
+func checkOriginalSplitFence(ctx context.Context, store kv.MetaKv, collection, taskID int64, source string, targets []string) error {
+	raw, err := store.Load(ctx, metautil.ShardSplitTaskKey(collection, taskID))
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return status.NewUnrecoverableError("shard split %d does not own the source fence", taskID)
+	}
+	if err != nil {
+		return err
+	}
+	var task datapb.ShardSplitTaskInfo
+	if err := proto.Unmarshal([]byte(raw), &task); err != nil {
+		return err
+	}
+	if task.GetTaskId() != taskID || task.GetCollectionId() != collection || task.GetSourceVchannel() != source || !slices.Equal(targets, task.GetTargetVchannels()) || task.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || task.GetCollectionDropping() || task.GetFenceAttempt() != datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued {
+		return status.NewUnrecoverableError("source fence for shard split %d is not armed", taskID)
+	}
+	return nil
 }
