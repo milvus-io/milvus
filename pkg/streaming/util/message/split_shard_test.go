@@ -7,6 +7,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
@@ -72,4 +75,23 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source,
 	}).WithBody(&message.RetireSplitShardMessageBody{}).WithVChannel(source).MustBuildMutable()
 	require.True(t, retire.IsUnreplicable())
+}
+
+func TestSplitPreflushProtocol(t *testing.T) {
+	key := message.NewSplitPreflushIdempotencyKey(17, 1)
+	require.Equal(t, key, message.NewSplitPreflushIdempotencyKey(17, 1))
+	require.NotEqual(t, key, message.NewCollectionScopedIdempotencyKey(17, "1"))
+	require.NotEqual(t, key, message.NewSplitPreflushIdempotencyKey(17, 2))
+	require.NotEqual(t, key, message.NewSplitPreflushIdempotencyKey(18, 1))
+	for _, msg := range []proto.Message{
+		&message.ManualFlushMessageHeader{CollectionId: 3, SplitTaskId: 17, SplitPreflushRound: 1, SegmentIds: []int64{9, 10}},
+		&streamingpb.VChannelSplitState{SplitTaskId: 17, Preflush: &streamingpb.ShardSplitPreflushCheckpoint{Round: 1, TimeTick: 91, SealedSegmentIds: []int64{9, 10}}},
+		&datapb.ShardSplitTaskInfo{PreflushCount: 1, PreflushTimeTick: 91, PreflushDataviewVersion: &viewpb.DataVersion{CompactVersion: 8}},
+	} {
+		raw, err := proto.Marshal(msg)
+		require.NoError(t, err)
+		decoded := msg.ProtoReflect().New().Interface()
+		require.NoError(t, proto.Unmarshal(raw, decoded))
+		require.True(t, proto.Equal(msg, decoded))
+	}
 }

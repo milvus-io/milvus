@@ -26,9 +26,10 @@ const idempotencyKeyFingerprintBytes = 16
 type IdempotencyScopeDomain int
 
 const (
-	IdempotencyScopeCluster    IdempotencyScopeDomain = 1
-	IdempotencyScopeDatabase   IdempotencyScopeDomain = 2
-	IdempotencyScopeCollection IdempotencyScopeDomain = 3
+	IdempotencyScopeCluster       IdempotencyScopeDomain = 1
+	IdempotencyScopeDatabase      IdempotencyScopeDomain = 2
+	IdempotencyScopeCollection    IdempotencyScopeDomain = 3
+	IdempotencyScopeSplitPreflush IdempotencyScopeDomain = 4
 )
 
 // IdempotencyKey is a client-supplied idempotency key together with the scope it
@@ -78,6 +79,12 @@ func NewCollectionScopedIdempotencyKey(collectionID int64, clientKey string) Ide
 
 // newIdempotencyKey encodes the scope onto the client key. The scope id is unused
 // for cluster scope and encoded as 0 there.
+// NewSplitPreflushIdempotencyKey identifies one source-local flush round across
+// coordinator retries, independently of collection-scoped client keys.
+func NewSplitPreflushIdempotencyKey(taskID int64, round uint32) IdempotencyKey {
+	return newIdempotencyKey(IdempotencyScopeSplitPreflush, taskID, strconv.FormatUint(uint64(round), 10))
+}
+
 func newIdempotencyKey(domain IdempotencyScopeDomain, scopeID int64, clientKey string) IdempotencyKey {
 	if clientKey == "" {
 		return ""

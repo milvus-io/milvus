@@ -888,6 +888,13 @@ message VChannelSplitState {
     uint64 prepare_time_tick = 5;
     uint64 fence_time_tick = 6;
     uint64 activate_time_tick = 7; // Per-channel genesis on a target, Strong-read fence on source.
+    ShardSplitPreflushCheckpoint preflush = 8;
+}
+
+message ShardSplitPreflushCheckpoint {
+    uint32 round = 1;
+    uint64 time_tick = 2;
+    repeated int64 sealed_segment_ids = 3; // Filled by the local WAL shard manager.
 }
 
 message IdempotencySeedRef {
