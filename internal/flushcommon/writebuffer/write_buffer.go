@@ -307,7 +307,6 @@ func (wb *writeBufferBase) triggerSync() (segmentIDs []int64) {
 }
 
 func (wb *writeBufferBase) sealSegments(ctx context.Context, segmentIDs []int64) error {
-	existingIDs := make([]int64, 0, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
 		_, ok := wb.metaCache.GetSegmentByID(segmentID)
 		if !ok {
@@ -316,12 +315,11 @@ func (wb *writeBufferBase) sealSegments(ctx context.Context, segmentIDs []int64)
 				mlog.String("channel", wb.channelName))
 			return merr.WrapErrSegmentNotFound(segmentID)
 		}
-		existingIDs = append(existingIDs, segmentID)
 	}
 	// mark segment flushing if segment was growing
-	if len(existingIDs) > 0 {
+	if len(segmentIDs) > 0 {
 		wb.metaCache.UpdateSegments(metacache.UpdateState(commonpb.SegmentState_Sealed),
-			metacache.WithSegmentIDs(existingIDs...),
+			metacache.WithSegmentIDs(segmentIDs...),
 			metacache.WithSegmentState(commonpb.SegmentState_Growing))
 	}
 	return nil
