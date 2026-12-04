@@ -134,6 +134,7 @@ func prepareRunner(ctx context.Context, preparation *function.PreparationRequire
 // waitUntilGrowingSegmentReady waits for the target of a row-bearing write.
 func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context, msg message.MutableMessage) error {
 	var collectionID int64
+	var splitTarget string
 	var partitions []*message.PartitionSegmentAssignment
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -143,22 +144,22 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 			if len(h.Partitions) != 1 {
 				panic("insert message should only have one partition")
 			}
-			collectionID, partitions = h.CollectionId, h.Partitions
+			collectionID, splitTarget, partitions = h.CollectionId, h.SplitTargetVchannel, h.Partitions
 		case message.VersionV2:
 			h := message.MustAsMutableInsertMessageV2(msg).Header()
-			collectionID, partitions = h.GetCollectionId(), h.GetPartitions()
+			collectionID, splitTarget, partitions = h.GetCollectionId(), h.GetSplitTargetVchannel(), h.GetPartitions()
 		default:
 			panic("unexpected Insert message version")
 		}
 	case message.MessageTypeUpsert:
 		h := message.MustAsMutableUpsertMessageV2(msg).Header()
-		collectionID, partitions = h.GetCollectionId(), h.GetPartitions()
+		collectionID, splitTarget, partitions = h.GetCollectionId(), h.GetSplitTargetVchannel(), h.GetPartitions()
 
 	default:
 		return nil
 	}
 	for _, partition := range partitions {
-		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId}
+		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId, SplitTargetVchannel: splitTarget}
 		ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
 		if err != nil {
 			if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {

@@ -484,6 +484,7 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+	shardManager.EXPECT().SplitState("vchannel").Return(nil)
 	shardManager.EXPECT().RecordDelete("vchannel", uint64(1), uint64(10), uint64(msg.EstimateSize())).Once()
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -888,6 +889,7 @@ func TestShardInterceptor(t *testing.T) {
 
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Unset()
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Return(nil)
+	shardManager.EXPECT().SplitState(vchannel).Return(nil)
 	shardManager.EXPECT().RecordDelete(vchannel, uint64(1), uint64(0), uint64(msg.EstimateSize())).Once()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)

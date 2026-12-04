@@ -91,6 +91,10 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 		// delivered to the delegator. Tracking them would require another tick
 		// to advance tSafe. The query-plan frontier is handled independently above.
 		return
+	case message.MessageTypeActivateSplit:
+		if msg.VChannel() != message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+			cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], tt)
+		}
 	case message.MessageTypeCreateCollection:
 		cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], tt)
 	case message.MessageTypeDropCollection:
