@@ -754,8 +754,9 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		return nil
 	}
 	vchannelChanged := false
+	var seedPersistThrough uint64
 	if m.vchannelView != nil {
-		vchannelChanged = m.vchannelView.clearExpiredSeed(cleanup.PhysicalTimeTick)
+		vchannelChanged, seedPersistThrough = m.vchannelView.releaseExpiredSeed(cleanup.PhysicalTimeTick)
 		vchannelChanged = m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick) || vchannelChanged
 	}
 	// Existing cleanup checks require physical > tombstone. A buffer at
@@ -861,6 +862,13 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		}
 	}
 	m.mu.Unlock()
+	if seedPersistThrough != 0 {
+		// A quiet target may have only one small record beyond expiry. Seal that
+		// WALSummary span and flush its data so the physical consume checkpoint
+		// can cover the observed write even when the client never writes again.
+		m.summaryManager.RequestFlushThrough(seedPersistThrough)
+		m.RequestPersistThrough(seedPersistThrough)
+	}
 	if vchannelChanged && m.runtime.Notifier != nil {
 		m.runtime.Notifier.NotifyModuleUpdated(moduleapi.ModuleNameVChannel)
 	}
