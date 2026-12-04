@@ -99,6 +99,11 @@ func (e *StreamingError) IsShardFenced() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_SHARD_FENCED
 }
 
+// IsSplitAdoptionPending indicates that the local task has yet to commit its target DataView.
+func (e *StreamingError) IsSplitAdoptionPending() bool {
+	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_SPLIT_ADOPTION_PENDING
+}
+
 // IsResourceAcquired returns true if the resource is acquired.
 func (e *StreamingError) IsResourceAcquired() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_RESOURCE_ACQUIRED
@@ -183,6 +188,11 @@ func NewRoutingStale(format string, args ...interface{}) *StreamingError {
 // NewShardFenced rejects DML for a preparing target or a fenced or retired source.
 func NewShardFenced(format string, args ...interface{}) *StreamingError {
 	return New(streamingpb.StreamingCode_STREAMING_CODE_SHARD_FENCED, format, args...)
+}
+
+// NewSplitAdoptionPending reports a retryable Activate that has not reached the WAL.
+func NewSplitAdoptionPending(format string, args ...interface{}) *StreamingError {
+	return New(streamingpb.StreamingCode_STREAMING_CODE_SPLIT_ADOPTION_PENDING, format, args...)
 }
 
 // NewSchemaVersionMismatch creates a new StreamingError with code STREAMING_CODE_SCHEMA_VERSION_MISMATCH.

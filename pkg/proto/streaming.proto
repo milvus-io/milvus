@@ -348,6 +348,7 @@ enum StreamingCode {
     STREAMING_CODE_TRANSACTION_NOT_FOUND = 18; // Transaction history is unavailable; does not authorize replay.
     STREAMING_CODE_ROUTING_STALE = 19; // Rebuild write batches from refreshed routing.
     STREAMING_CODE_SHARD_FENCED = 20; // Await published targets and replan at the proxy.
+    STREAMING_CODE_SPLIT_ADOPTION_PENDING = 21; // Retry the same Activate after local adoption advances.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
