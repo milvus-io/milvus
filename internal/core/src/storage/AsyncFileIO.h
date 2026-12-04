@@ -31,6 +31,8 @@ enum class Priority;
 
 namespace milvus::storage {
 
+class IoUringExecutor;
+
 /** @brief Owns the process-wide io_uring completion thread and request window.
  * Callers must drain their tasks before destroying file descriptors or buffers.
  * Unsupported platforms or unavailable kernels use the blocking local executor.
@@ -72,11 +74,12 @@ class AsyncFileIO {
     explicit AsyncFileIO(bool enable_io_uring,
                          int (*submit)(io_uring*) = nullptr);
 
-    struct Ring;
     static constexpr size_t kMaxRequests = 64;
     // Includes queued, submitted and not-yet-resumed requests.
     folly::fibers::Semaphore requests_{kMaxRequests};
-    std::unique_ptr<Ring> ring_;
+#ifdef __linux__
+    std::unique_ptr<IoUringExecutor> ring_;
+#endif
 };
 
 }  // namespace milvus::storage
