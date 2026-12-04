@@ -1885,7 +1885,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto& budget = LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, LoadSchedulingPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1996,7 +1996,7 @@ class IndexEntryStreamAdmissionTest
     ExpectReservationReleased() {
         auto& admission = LoadAdmissionController::GetInstance();
         const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2219,7 +2219,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, LoadSchedulingPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2613,7 +2613,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     for (bool positioned : {false, true}) {
         SCOPED_TRACE(positioned);
         folly::CancellationSource cancel;
-        budget.Acquire({0, 1}, LoadAdmissionPriority::High);
+        budget.Acquire({0, 1}, LoadSchedulingPriority::High);
         bool held = true;
         std::atomic<size_t> callbacks{0};
         auto task =
