@@ -707,7 +707,7 @@ message CopySegmentTask {
 
 **GC Protection Strategy**:
 - Only cleans up jobs in `Completed` or `Failed` state
-- GC is executed only after reaching `CleanupTs` (based on `ImportTaskRetention` configuration)
+- GC is executed only after reaching `CleanupTs` (based on `CopySegmentTaskRetention`, configured by `dataCoord.copySegmentTaskRetention`, default 3 hours)
 - **Protection Mechanisms**:
   - If target segments of failed job still exist in meta → Delay cleanup (requires manual intervention)
   - If task is still running on DataNode → Delay cleanup (wait for node release)

@@ -476,6 +476,36 @@ func (s *CopySegmentJobSuite) TestUpdateCopyJobState_CleanupTsCalculation() {
 		"cleanup time %v should be before or equal to %v", cleanupTime, expectedMax)
 }
 
+func (s *CopySegmentJobSuite) TestUpdateCopyJobState_PinnedDefersCleanupTs() {
+	retentionDuration := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+
+	for _, state := range []datapb.CopySegmentJobState{
+		datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		datapb.CopySegmentJobState_CopySegmentJobFailed,
+	} {
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId:     200,
+				State:     datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				PinId:     77,
+				CleanupTs: 12345, // cleared until pin release/expiry
+			},
+			Tr: timerecord.NewTimeRecorder("test job"),
+		}
+		UpdateCopyJobState(state)(job)
+		s.Equal(state, job.GetState())
+		s.Zero(job.GetCleanupTs(), "pinned terminal job must defer CleanupTs until pin becomes inactive")
+
+		before := time.Now()
+		UpdateCopyJobCleanupTs()(job)
+		after := time.Now()
+
+		cleanupTime := tsoutil.PhysicalTime(job.GetCleanupTs())
+		s.True(cleanupTime.After(before.Add(retentionDuration).Add(-time.Second)))
+		s.True(cleanupTime.Before(after.Add(retentionDuration).Add(time.Second)))
+	}
+}
+
 func (s *CopySegmentJobSuite) TestJobWithEmptyIdMappings() {
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{

@@ -70,20 +70,33 @@ func CopyJobTimeoutTs(timeout time.Duration) uint64 {
 
 type UpdateCopySegmentJobAction func(job CopySegmentJob)
 
+func UpdateCopyJobCleanupTs() UpdateCopySegmentJobAction {
+	return func(job CopySegmentJob) {
+		// Set cleanup ts based on copy segment task retention
+		dur := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+		cleanupTime := time.Now().Add(dur)
+		cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
+		job.(*Job).CleanupTs = cleanupTs
+		mlog.Info(context.TODO(), "set copy segment job cleanup ts",
+			mlog.FieldJobID(job.GetJobId()),
+			mlog.Time("cleanupTime", cleanupTime),
+			mlog.Uint64("cleanupTs", cleanupTs))
+	}
+}
+
 func UpdateCopyJobState(state datapb.CopySegmentJobState) UpdateCopySegmentJobAction {
 	return func(job CopySegmentJob) {
 		job.(*Job).State = state
 		if state == datapb.CopySegmentJobState_CopySegmentJobCompleted ||
 			state == datapb.CopySegmentJobState_CopySegmentJobFailed {
-			// Set cleanup ts based on copy segment task retention
-			dur := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
-			cleanupTime := time.Now().Add(dur)
-			cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
-			job.(*Job).CleanupTs = cleanupTs
-			mlog.Info(context.TODO(), "set copy segment job cleanup ts",
-				mlog.FieldJobID(job.GetJobId()),
-				mlog.Time("cleanupTime", cleanupTime),
-				mlog.Uint64("cleanupTs", cleanupTs))
+			// For pinned restore jobs, defer starting the GC retention countdown until
+			// the source snapshot pin is released (or expires) so callers always get
+			// the full retention window after the terminal state becomes visible.
+			if job.GetPinId() > 0 {
+				job.(*Job).CleanupTs = 0
+				return
+			}
+			UpdateCopyJobCleanupTs()(job)
 		}
 	}
 }

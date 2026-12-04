@@ -619,6 +619,20 @@ func (m *Meta) updateJobStateAndReleaseRef(ctx context.Context, jobID int64, tar
 		mlog.String("snapshot", snapshotName),
 		mlog.String("previousState", previousState.String()),
 		mlog.String("newState", newState.String()))
+
+	// Start the GC retention countdown now that the terminal state is visible.
+	// If persisting CleanupTs fails here (e.g. transient catalog error), checkGC
+	// will set it on a later tick before any GC removal can occur.
+	m.mu.Lock()
+	if cur := m.Jobs[jobID]; cur != nil && cur.GetCleanupTs() == 0 {
+		if _, _, err := m.updateJob(ctx, jobID, UpdateCopyJobCleanupTs()); err != nil {
+			mlog.Warn(ctx, "failed to set cleanup ts after unpinning source snapshot, checker will retry",
+				mlog.FieldJobID(jobID),
+				mlog.Int64("pinID", pinID),
+				mlog.Err(err))
+		}
+	}
+	m.mu.Unlock()
 	return nil
 }
 
