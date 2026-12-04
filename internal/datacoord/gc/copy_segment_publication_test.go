@@ -352,7 +352,7 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 			StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
 		}))
 	}
-	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
+	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
 	require.NoError(t, err)
 	require.Contains(t, paths, targetFile)
 	require.False(t, dm.IndexMeta.HasBuildInfo(51))
