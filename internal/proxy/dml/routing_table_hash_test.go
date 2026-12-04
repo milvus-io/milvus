@@ -44,7 +44,7 @@ func TestAssignChannelsByPKPreservesModuloRouting(t *testing.T) {
 	}
 	insertMsg := &msgstream.InsertMsg{}
 
-	got, err := assignChannelsByPK(ids, channelNames, insertMsg)
+	got, err := assignChannelsByPK(ids, channelNames, insertMsg, nil)
 
 	expectedHashes := expectedInt64ModuloHashes(t, pks, len(channelNames))
 	assert.NoError(t, err)
@@ -60,7 +60,7 @@ func TestAssignChannelsByPKReturnsRoutingErrorWithoutChannels(t *testing.T) {
 	}
 	insertMsg := &msgstream.InsertMsg{}
 
-	got, err := assignChannelsByPK(ids, nil, insertMsg)
+	got, err := assignChannelsByPK(ids, nil, insertMsg, nil)
 
 	assert.ErrorIs(t, err, common.ErrRoutingTableNoValues)
 	assert.Nil(t, got)
@@ -89,7 +89,7 @@ func TestRepackDeleteMsgByHashPreservesModuloRouting(t *testing.T) {
 		"partition",
 		"default",
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 
 	assert.NoError(t, err)
@@ -132,7 +132,7 @@ func TestRepackDeleteMsgByHashReturnsRoutingErrorWithoutChannels(t *testing.T) {
 		"partition",
 		"default",
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 
 	assert.ErrorIs(t, err, common.ErrRoutingTableNoValues)
@@ -160,7 +160,7 @@ func TestRepackDeleteMsgByHashHonorsMaxDeleteSize(t *testing.T) {
 			"partition",
 			"default",
 			nil,
-			nil,
+			nil, nil, nil,
 		)
 	}
 
@@ -210,7 +210,7 @@ func TestRepackDeleteMsgByHashSwitchesChunkOwner(t *testing.T) {
 	repack := func() map[uint32][]*msgstream.DeleteMsg {
 		result, rows, err := repackDeleteMsgByHash(
 			context.Background(), primaryKeys, []string{"vchan-0"}, allocator.NewLocalAllocator(100, 200),
-			1000, 1, "collection", 2, "partition", "default", nil, nil,
+			1000, 1, "collection", 2, "partition", "default", nil, nil, nil, nil,
 		)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), rows)

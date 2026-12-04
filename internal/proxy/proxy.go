@@ -548,7 +548,15 @@ func (node *Proxy) GetCollectionVChannels(ctx context.Context, collectionID int6
 	if err != nil {
 		return nil, err
 	}
+	if collInfo.ReadVChannels != nil {
+		return append([]string(nil), collInfo.ReadVChannels...), nil
+	}
 	return append([]string(nil), collInfo.VChannels...), nil
+}
+
+func (node *Proxy) RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	node.getMetaCache().RemoveCollectionsByID(ctx, collectionID)
+	return node.GetCollectionVChannels(ctx, collectionID)
 }
 
 // GetRateLimiter returns the rateLimiter in Proxy.

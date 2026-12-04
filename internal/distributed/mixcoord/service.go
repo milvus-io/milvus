@@ -507,6 +507,10 @@ func (s *Server) DescribeCollection(ctx context.Context, in *milvuspb.DescribeCo
 	return s.mixCoord.DescribeCollection(ctx, in)
 }
 
+func (s *Server) DescribeCollectionForRouting(ctx context.Context, in *milvuspb.DescribeCollectionRequest) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	return s.mixCoord.DescribeCollectionForRouting(ctx, in)
+}
+
 // DescribeCollectionInternal gets meta info of a collection
 func (s *Server) DescribeCollectionInternal(ctx context.Context, in *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
 	return s.mixCoord.DescribeCollectionInternal(ctx, in)
