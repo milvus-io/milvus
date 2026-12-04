@@ -10,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/internal/views/coord/readiness"
@@ -337,4 +338,72 @@ func TestSplitShardReleaseWaitsForLastSourceReplica(t *testing.T) {
 	require.NoError(t, <-done)
 	require.Nil(t, registry.Get(source))
 	require.Nil(t, registry.Get(source2))
+}
+
+type releaseWorkerSync chan syncer.SyncView
+
+func (pending releaseWorkerSync) SyncViews(_ context.Context, group syncer.SyncGroup) error {
+	for _, views := range group.ViewsByNode {
+		for _, view := range views {
+			pending <- view
+		}
+	}
+	return nil
+}
+
+func (releaseWorkerSync) Close() error { return nil }
+
+func TestSplitReleaseResumesAfterCancellationWithOutstandingWorker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	source := qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"}
+	old := testPersistedQueryView(100, source)
+	old.QueryNode = []*viewpb.QueryViewOfQueryNode{{NodeId: 7}}
+	old.StreamingNode = &viewpb.QueryViewOfStreamingNode{}
+	pending := make(releaseWorkerSync, 8)
+	registry, err := coordview.RecoverShardViewRegistry(ctx, &fakeQueryViewCatalog{views: []*viewpb.QueryViewOfShard{old}}, pending)
+	require.NoError(t, err)
+	defer registry.Close()
+	server := &Server{qviewsRuntime: &qviewsRuntime{shardViewRegistry: registry}}
+	next := func() syncer.SyncView {
+		t.Helper()
+		select {
+		case op := <-pending:
+			return op
+		case <-ctx.Done():
+			t.Fatal("source teardown did not reach worker")
+			return syncer.SyncView{}
+		}
+	}
+	result := make(chan error, 1)
+	first, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	go func() { result <- server.ReleaseSplitShard(first, 100, source.VChannel) }()
+	down := next()
+	require.Equal(t, qviews.QueryViewStateDown, down.View.State())
+	down.OnSyncResponse(down.View)
+	var worker syncer.SyncView
+	for i := 0; i < 2; i++ {
+		op := next()
+		require.Equal(t, qviews.QueryViewStateDropped, op.View.State())
+		if _, ok := op.View.(*qviews.QueryViewAtQueryNode); ok {
+			worker = op
+		} else {
+			op.OnSyncResponse(op.View)
+		}
+	}
+	require.NotNil(t, worker.View)
+	stop(merr.ErrServiceNotReady)
+	require.ErrorIs(t, <-result, merr.ErrServiceNotReady)
+	require.NotNil(t, registry.Get(source))
+	go func() { result <- server.ReleaseSplitShard(ctx, 100, source.VChannel) }()
+	assertReadinessBlocked(t, result)
+	worker.OnSyncResponse(worker.View)
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("last worker ACK did not release the source")
+	}
+	require.Nil(t, registry.Get(source))
 }

@@ -167,3 +167,58 @@ func TestStatisticsReplansCollectionAfterRetiredSource(t *testing.T) {
 	require.EqualValues(t, 60, n)
 	require.EqualValues(t, 2, unchangedReads.Load())
 }
+
+type refreshCallbackResolver struct {
+	legacyResolver
+	refresh func(context.Context, int64) ([]string, error)
+}
+
+func (s *refreshCallbackResolver) RefreshVChannels(ctx context.Context, id int64) ([]string, error) {
+	return s.refresh(ctx, id)
+}
+
+func TestStatisticsDiscardsPartialCountWhenTopologyRefreshCannotFinish(t *testing.T) {
+	setupTestReplicaRouting(t)
+	for _, cancelOnRefresh := range []bool{false, true} {
+		name := "Describe failed"
+		if cancelOnRefresh {
+			name = "caller cancelled after Describe"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			failure := errors.New("read topology unavailable")
+			directory := &refreshCallbackResolver{legacyResolver: legacyResolver{vchannels: []string{"p_1v0", "p_1v1"}}, refresh: func(context.Context, int64) ([]string, error) {
+				if cancelOnRefresh {
+					cancel(failure)
+					return []string{"p_1v0", "p_1v2", "p_1v3"}, nil
+				}
+				return nil, failure
+			}}
+			unchanged := make(chan struct{})
+			plan := &legacyPlanClient{getQueryPlan: func(ctx context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				switch id.VChannel {
+				case "p_1v0":
+					close(unchanged)
+					response := statisticsResponse(1, 100)
+					response.Plan.ShardId = id.IntoProto()
+					return response, nil
+				case "p_1v1":
+					select {
+					case <-unchanged:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return nil, viewerror.NewViewInvalidated("source retired")
+				default:
+					t.Errorf("unexpected post-failure plan for %s", id.VChannel)
+					return nil, failure
+				}
+			}}
+			client := &legacyClient{shardResolver: directory, shardClient: newShardViewQueryClient(1, plan, nil)}
+			n, err := client.Statistics(ctx, 1, &viewpb.StatisticsRequest{}, 0)
+			require.ErrorIs(t, err, failure)
+			require.Zero(t, n)
+		})
+	}
+}
