@@ -27,7 +27,7 @@ type SplitCoordinator interface {
 	ObserveShardSplitAck(context.Context, message.BasicMessage, uint64) error
 	CheckShardSplitOperation(context.Context, int64, string) error
 	CheckSplitActivation(context.Context, int64, int64) error
-	CompleteDroppedShardSplit(context.Context, int64) error
+	CompleteDroppedShardSplit(context.Context, int64, map[string]uint64) error
 }
 
 func (c *Core) SetSplitCoordinator(coord SplitCoordinator) { c.splitCoordinator = coord }
