@@ -272,7 +272,22 @@ func (s *Server) AbortSplitShard(ctx context.Context, collection int64) error {
 	if err != nil || t == nil {
 		return err
 	}
-	if t.GetState() == datapb.ShardSplitTaskState_ShardSplitPlanning {
+	if t.GetState() == datapb.ShardSplitTaskState_ShardSplitPreparing {
+		// Prepare registration owns the collection broadcast lock through its
+		// acknowledgement. Re-read after taking the same lock so a waiting
+		// issuer cannot create children after local cancellation.
+		guard, err := s.ddl.StartBroadcastWithCollectionID(ctx, collection)
+		if err != nil {
+			return err
+		}
+		defer guard.Close()
+		current, err := s.meta.ActiveShardSplit(ctx, collection)
+		if err != nil || current.GetTaskId() != t.GetTaskId() {
+			return err
+		}
+		t = current
+	}
+	if t.GetState() == datapb.ShardSplitTaskState_ShardSplitPlanning || t.GetState() == datapb.ShardSplitTaskState_ShardSplitPreparing {
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborted)
 	}
 	if t.GetState() == datapb.ShardSplitTaskState_ShardSplitAborting {

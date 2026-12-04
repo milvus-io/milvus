@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	ct "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datanode/compactor"
 	"github.com/milvus-io/milvus/internal/dataview"
@@ -41,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -424,5 +427,35 @@ func TestShardSplitAmbiguousFenceTopologyChange(t *testing.T) {
 				require.Equal(t, datapb.ShardSplitTaskState_ShardSplitAborting, current().State)
 			}
 		})
+	}
+}
+
+func TestShardSplitAbortPrepareRegistration(t *testing.T) {
+	for _, admitted := range []bool{false, true} {
+		s, task, _, _ := splitFixture(t)
+		ctx := t.Context()
+		s.ddl = &ddl.Callbacks{Deps: ddl.Deps{Meta: s.meta}}
+		task.State = datapb.ShardSplitTaskState_ShardSplitPreparing
+		require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+		guard := &recoveryProbe{}
+		lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(_ *ddl.Callbacks, _ context.Context, collection int64) (broadcaster.BroadcastAPI, error) {
+			require.Equal(t, task.CollectionId, collection)
+			if admitted {
+				require.NoError(t, s.saveSplitState(ctx, task, datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting))
+			}
+			return guard, nil
+		}).Build()
+		func() {
+			defer lock.UnPatch()
+			require.NoError(t, s.AbortSplitShard(ctx, task.CollectionId))
+		}()
+		require.Zero(t, guard.calls)
+		current, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+		require.NoError(t, err)
+		if admitted {
+			require.Equal(t, datapb.ShardSplitTaskState_ShardSplitAborting, current.State)
+		} else {
+			require.Nil(t, current)
+		}
 	}
 }
