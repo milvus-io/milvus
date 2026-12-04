@@ -198,6 +198,8 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 }
 
 func TestShardSplitReplicaPrepareAndRollback(t *testing.T) {
+	topology := mockey.Mock(ddl.GetReplicationTopology).Return(nil, uint64(8), nil).Build()
+	defer topology.UnPatch()
 	s, task, views, _ := splitFixture(t)
 	ctx := t.Context()
 	image, err := splitRoutingImage(task, datapb.ShardSplitTaskState_ShardSplitPreparing)
@@ -214,6 +216,7 @@ func TestShardSplitReplicaPrepareAndRollback(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 15, active.GetPrepareTimeTick())
 	require.EqualValues(t, 444, active.GetReplicateTopologyVersion())
+	require.EqualValues(t, 8, active.GetLocalReplicationRevision())
 	require.NotNil(t, active.GetSourceDataviewVersion())
 	require.NoError(t, s.stepShardSplit(ctx, active, false, true)) // no mixed rows
 	active, err = s.meta.ActiveShardSplit(ctx, 31)

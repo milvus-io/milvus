@@ -366,6 +366,11 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			n.State = datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting
 			n.PrepareTimeTick = tick
 			n.ReplicateTopologyVersion = b.GetReplicateTopologyVersion()
+			_, revision, err := ddl.GetReplicationTopology(ctx)
+			if err != nil {
+				return err
+			}
+			n.LocalReplicationRevision = revision
 			return s.meta.SaveShardSplitTask(ctx, nil, n)
 		}
 		if t.GetTaskId() != h.GetSplitTaskId() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing || t.GetCollectionDropping() {
