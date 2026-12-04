@@ -7,7 +7,7 @@ Related issue: [#55587](https://github.com/milvus-io/milvus/issues/55587).
 `proxy.replicaSelectionPolicy` (`round_robin`, `look_aside`, or `latency_weighted`;
 default `latency_weighted`) is refreshable (`refreshable: true`): live changes apply to
 new channel requests, while in-flight requests retain the policy and accounting
-captured at entry. `proxy.hedging` (`enabled: auto`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
+captured at entry. `proxy.hedging` (`enabled: true`, `minDelay: 200ms`) is orthogonal to `proxy.replicaSelectionPolicy` and
 applies to Search/Query regardless of which selection policy is active, sending
 at most one hedge per channel request across all retry rounds (orthogonal to
 `proxy.retryTimesOnReplica`). No wire protocol, storage format, persistent
@@ -122,9 +122,9 @@ These parameters are refreshable and apply to new channel requests.
 | `proxy.replicaSelectionPolicy` | `latency_weighted` | Selection policy |
 | `proxy.latencyWeighted.decay` | `10s` | Latency and penalty decay time constant |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum candidate share |
-| `proxy.hedging.enabled` | `auto` | Enable hedged Search and Query attempts |
+| `proxy.hedging.enabled` | `true` | Enable hedged Search and Query attempts |
 | `proxy.hedging.minDelay` | `200ms` | Minimum hedge delay |
-| `queryNode.scheduler.maxQueueWaitRatio` | `auto` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
 
 The hedge win-rate threshold is the internal constant
@@ -197,7 +197,7 @@ excess traffic into long queue latency. The following behavior bounds the wait o
 answered requests and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `auto`, resolving to `0` before version activation and `0.15` after; refreshable) limits how long a read task may wait in the
+(default `0.15`; refreshable) limits how long a read task may wait in the
 queue:
 
 ```
@@ -281,10 +281,11 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
 
-Latency-weighted selection is enabled by default. Queue wait protection and
-hedged reads default to separate `auto` version gates as described below. Explicit configuration overrides
-continue to apply. Near capacity, the queue limit can return overload refusals
-for requests that could otherwise succeed after a longer wait.
+Latency-weighted selection, hedged reads (`proxy.hedging.enabled=true`), and
+QueryNode queue-wait protection (`queryNode.scheduler.maxQueueWaitRatio=0.15`)
+are enabled by default. Explicit configuration overrides continue to apply. Near
+capacity, the queue limit can return overload refusals for requests that could
+otherwise succeed after a longer wait.
 
 With `maxQueueWaitRatio=0` and `proxy.hedging.enabled=false`, the new queue wait
 limit and concurrent hedging are off. Overload fail-fast and one serial alternate
@@ -316,37 +317,6 @@ requests toward the slow replica. This does not impose deterministic iteration
 order on the candidate map or change LookAside workload accounting.
 
 
-## One-time hedging activation during upgrades
-
-`proxy.hedging.enabled=auto` resolves to `false` until the MixCoord-driven
-`VersionGateSwitcher` observes online session versions at least `2.6.28`
-for one minute. It then writes `true` to the config center; Proxies pick up
-that value through normal config refresh. The release at this threshold must
-include merged-search cancellation isolation on QueryNodes. A build that still
-advertises an earlier version stays off, even if it contains the isolation fix.
-
-This is a one-time activation, not continuous capability enforcement. After
-activation, an older QueryNode rejoining or a rollback does not turn hedging
-off, including after MixCoord restarts. Before rolling back QueryNodes, set
-hedging to `false` in the effective config source, confirm all Proxies observe
-the change, and drain requests dispatched with hedging enabled. A persisted
-config-center value takes precedence over YAML; editing only YAML may not
-disable a previously activated gate. Explicit `true` bypasses the gate and
-requires cancellation isolation on every receiving QueryNode; explicit `false` in the effective config source keeps hedging off.
-Before activation, and while the config center has no overriding explicit value,
-a local YAML/env opt-out must cover MixCoord (including a replacement coordinator)
-as well as the target Proxies. Proxy-only `false` does not stop a MixCoord still
-using `auto` from publishing `true` to the higher-priority config center.
-Once the config center holds `true`, even cluster-wide YAML/env `false` cannot
-override it: set `false` in the config center and verify every Proxy observes it.
-An explicit config-center `false` prevents automatic activation.
-Existing explicit configurations are not migrated to `auto`.
-
-Embedded-etcd deployments activate immediately when their local version meets
-the threshold, without the stability delay. Without remote config or a usable
-etcd client, distributed `auto` remains off. Replica selection is independent of version activation. Queue wait protection
-uses its own gate below.
-
 ## Delete-by-expression queue wait
 
 QueryStream tasks labeled `DeleteQueryLabel` are exempt from the new queue-wait
@@ -360,35 +330,6 @@ Ordinary reads still receive overload refusals when their queue budget is
 exceeded. With only one eligible replica, no overload failover is available and
 the refusal reaches the client. Enabling this protection can reject requests
 that previously succeeded after a longer queue wait.
-
-
-## Queue wait activation and mixed-version configuration
-
-`queryNode.scheduler.maxQueueWaitRatio=auto` resolves to `0` until every online
-session reaches `2.6.28` and remains eligible for one minute. MixCoord then
-persists `0.15` in the config center and QueryNodes adopt it through normal
-refresh. This delays new early queue refusals while old Proxies or delegators
-still use their repeated overload retry loops. Explicit numeric values override
-the gate; existing explicit values are not migrated to `auto`. Embedded etcd
-uses its local version immediately; without remote config, `auto` stays `0`.
-
-Old binaries parse this parameter as a float and cannot read `auto`. During a
-rolling upgrade, keep shared YAML/env/config-center values numeric `0` until
-all readers support `auto`; deploy `auto` only to upgraded components or remove
-the explicit override after completing the upgrade. Before upgrading a cluster
-already using explicit or persisted `0.15`, first set the effective config-center
-value to `0` and verify every QueryNode has refreshed it. Once all readers are
-upgraded, set `auto` in the effective source and restart MixCoord to register
-the gate and start its stability window. Alternatively, explicitly set `0.15`
-after verifying every component supports the queue-wait behavior.
-
-Activation is one-shot: old nodes rejoining or coordinator restart do not reset
-a persisted `0.15`. Before rollback, explicitly set `0` in the config center,
-verify refresh on every QueryNode, and drain requests with captured queue budgets.
-A local YAML/env opt-out must include MixCoord as well as QueryNodes before
-activation; once a value is persisted, it overrides local YAML/env. These are
-existing `VersionGateSwitcher` semantics; this PR does not change the shared
-version-gate implementation or its session race behavior.
 
 ## Retry and discovery boundaries
 
@@ -405,7 +346,3 @@ retries or requests, but cannot hedge the already-running attempt. This
 intentional backport performance tradeoff keeps the single-replica path free of
 hedge timer/state overhead and avoids uncoalesced forced leader refreshes when
 the only alternative is heartbeat-unavailable.
-
-### Re-enabling automatic gates
-
-The gates are one-shot. After an explicit `false` (hedging) or `0` (queue wait) has resolved a gate, changing it to `auto` requires a MixCoord restart to register it again. Apply the intended effective configuration to MixCoord as well as the affected workers/Proxies. Alternatively, after verifying that every component supports these behaviors, explicitly set `true` / `0.15` in the configuration center. The gates do not automatically roll back after a downgrade.
