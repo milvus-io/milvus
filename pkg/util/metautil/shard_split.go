@@ -18,6 +18,8 @@ package metautil
 
 import (
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"slices"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -42,4 +44,17 @@ func HasCommittedSplitAdoption(task *datapb.ShardSplitTaskInfo, collectionID, ta
 	default:
 		return false
 	}
+}
+
+// IsRetiredSplitSource recognizes a terminal shard, including the interval in which
+// its sealed segment and historical schema references are still draining.
+func IsRetiredSplitSource(meta *streamingpb.VChannelMeta) bool {
+	s := meta.GetSplit()
+	return s.GetState() == etcdpb.ShardState_ShardRetired && s.GetSourceVchannel() == meta.GetVchannel() && s.GetActivateTimeTick() > 0 && s.GetFenceTimeTick() > 0
+}
+
+func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
+	return IsRetiredSplitSource(meta) && meta.GetSplit().GetSplitTaskId() > 0 && meta.GetCollectionInfo().GetCollectionId() > 0 &&
+		meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
+		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
 }

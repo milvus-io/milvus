@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"maps"
 	"math"
 	"slices"
@@ -15,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -658,7 +658,7 @@ func validateRecoveredViewMeta(
 			}
 		}
 		schemas := vchannel.GetCollectionInfo().GetSchemas()
-		if splitstate.IsCompactTombstone(vchannel) {
+		if metautil.IsCompactSplitTombstone(vchannel) {
 			continue
 		}
 		if len(schemas) == 0 {

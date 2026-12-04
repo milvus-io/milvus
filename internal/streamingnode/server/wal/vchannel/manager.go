@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"maps"
 	"slices"
 	"sort"
@@ -12,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -87,7 +87,7 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 		closeCh:                 make(chan struct{}),
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
-		if meta := config.VChannelMetas[vchannel]; splitstate.IsCompactTombstone(meta) {
+		if meta := config.VChannelMetas[vchannel]; metautil.IsCompactSplitTombstone(meta) {
 			manager.tombstones.Insert(vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
 			continue
 		}
@@ -383,7 +383,7 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 		return
 	}
 	meta := module.vchannelView.AssignmentMeta()
-	if splitstate.IsRetiredSource(meta) {
+	if metautil.IsRetiredSplitSource(meta) {
 		m.tombstones.Insert(module.vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: module.vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
 	}
 	m.modules.Remove(module.vchannel)

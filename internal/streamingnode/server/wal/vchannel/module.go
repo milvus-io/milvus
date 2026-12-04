@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -756,7 +757,7 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 			cleanup.SummaryRetired != nil && cleanup.SummaryRetired(m.vchannel, dropSnapshot.GetCheckpointTimeTick()) {
 			checkpointTimeTick := dropSnapshot.GetCheckpointTimeTick()
 			op := moduleapi.SnapshotOpDelete
-			if splitstate.IsRetiredSource(dropSnapshot) {
+			if metautil.IsRetiredSplitSource(dropSnapshot) {
 				if len(dropSnapshot.CollectionInfo.Schemas) > 0 {
 					snapshots = append(snapshots, newDirtySnapshot(moduleapi.ModuleNameVChannel,
 						moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel}, moduleapi.SnapshotOpDeleteSchemas,
