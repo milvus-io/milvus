@@ -1653,12 +1653,13 @@ func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int, fields []*schemapb.F
 		if allNull {
 			typeutil.SetFieldDataValidData(fieldsData[j], make([]bool, len(rowIdxs)))
 		}
-		// A prepared sparse column starts at Dim 0. AppendFieldData raises it
-		// to the widest appended row; the column append does not.
-		if sparse := fieldsData[j].GetVectors().GetSparseFloatVector(); sparse != nil {
+		// Both dimensions describe the widest selected row, as in row-by-row append.
+		vectors := fieldsData[j].GetVectors()
+		if sparse := vectors.GetSparseFloatVector(); sparse != nil {
 			for _, row := range sparse.GetContents() {
 				sparse.Dim = max(sparse.Dim, typeutil.SparseFloatRowDim(row))
 			}
+			vectors.Dim = sparse.Dim
 		}
 	}
 
