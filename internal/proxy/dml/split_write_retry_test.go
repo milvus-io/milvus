@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -106,6 +107,9 @@ func (w *splitRefusalWAL) AppendMessagesWithOptions(_ context.Context, msgs []me
 // Exercise the normal task and packer before and after a source fence. Both
 // children's messages go to one WAL transaction while the sibling can commit.
 func TestMutationsRepackAfterSourceFence(t *testing.T) {
+	mq := &paramtable.Get().MQCfg.Type
+	previous := mq.SwapTempValue("pulsar")
+	t.Cleanup(func() { mq.SwapTempValue(previous) })
 	names := []string{"s", "u", "a", "b"}
 	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}
 	table, err := routing.Compile(names, info, 4)
