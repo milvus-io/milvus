@@ -230,6 +230,7 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
+		&p.DataCoordCfg.MultiScalarIndexEnable,
 	}
 }
 
@@ -6965,6 +6966,8 @@ type dataCoordConfig struct {
 	ManifestIndexBackfillConcurrency    ParamItem `refreshable:"true"`
 	HybridIndexLowCardinalityIndexType  ParamItem `refreshable:"true"`
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
+	MultiScalarIndexEnable              ParamItem `refreshable:"true"`
+	MultiScalarIndexMaxNumPerField      ParamItem `refreshable:"true"`
 
 	// Clustering Compaction
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
@@ -7880,6 +7883,41 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       false,
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
+
+	p.MultiScalarIndexEnable = ParamItem{
+		Key:          "dataCoord.index.multiScalarIndex.enable",
+		Version:      "3.1.0",
+		DefaultValue: "auto",
+		Export:       true,
+		PanicIfEmpty: false,
+		Doc: "Whether one scalar field may carry several indexes. " +
+			"auto: enable once all registered online components reach 3.1.0 and the stability window elapses; " +
+			"false: disable outright; " +
+			"true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).",
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "3.1.0",
+			TargetValue:           "true",
+			SwitchDelay:           time.Minute,
+		},
+	}
+	p.MultiScalarIndexEnable.Init(base.mgr)
+
+	p.MultiScalarIndexMaxNumPerField = ParamItem{
+		Key:          "dataCoord.index.multiScalarIndex.maxNumPerField",
+		Version:      "3.1.0",
+		DefaultValue: "10",
+		Export:       true,
+		Doc:          "Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.",
+		Formatter: func(v string) string {
+			if n := getAsInt(v); n > 0 {
+				return strconv.Itoa(n)
+			}
+			return "10"
+		},
+	}
+	p.MultiScalarIndexMaxNumPerField.Init(base.mgr)
 
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",

@@ -3223,6 +3223,22 @@ func (t *LoadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
 	return loadPriority
 }
 
+// TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
+// fieldIndexIDByField builds the legacy one-index-per-field map, picking the smallest visible indexID per field.
+func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
+	fieldIndexIDs := make(map[int64]int64)
+	for _, index := range infos {
+		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		fid := index.GetFieldID()
+		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
+			fieldIndexIDs[fid] = index.GetIndexID()
+		}
+	}
+	return fieldIndexIDs
+}
+
 func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 
@@ -3268,11 +3284,7 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)
@@ -3539,11 +3551,7 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)

@@ -319,7 +319,7 @@ class TestMilvusClientIndexInvalid(TestMilvusClientV2Base):
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(field_name="vector", index_type="IVF_FLAT", metric_type="L2")
         # 3. create another index
-        error = {ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 1100, ct.err_msg: "creating multiple indexes on a vector field is not supported"}
         self.create_index(client, collection_name, index_params,
                           check_task=CheckTasks.err_res, check_items=error)
         self.drop_collection(client, collection_name)
@@ -1187,7 +1187,7 @@ class TestMilvusClientJsonPathIndexInvalid(TestMilvusClientV2Base):
                                index_type=supported_double_scalar_index,
                                params={"json_cast_type": "varchar", "json_path": f"{json_field_name}['a']"})
         # 5. create index
-        error = {ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 1100, ct.err_msg: "index name is already used by another index in this collection"}
         self.create_index(client, collection_name, index_params,
                           check_task=CheckTasks.err_res, check_items=error)
 
@@ -1226,8 +1226,7 @@ class TestMilvusClientJsonPathIndexInvalid(TestMilvusClientV2Base):
                                index_type=supported_varchar_scalar_index,
                                params={"json_cast_type": "varchar", "json_path": f"{json_field_name}['a']"})
         # 5. create index
-        error = {ct.err_code: 65535, ct.err_msg: "CreateIndex failed: creating multiple "
-                                                 "indexes on same field is not supported"}
+        error = {ct.err_code: 1100, ct.err_msg: 'already has index "json_index_1" with the same definition'}
         self.create_index(client, collection_name, index_params,
                           check_task=CheckTasks.err_res, check_items=error)
 
@@ -1276,7 +1275,7 @@ class TestMilvusClientJsonPathIndexInvalid(TestMilvusClientV2Base):
                                params={"json_cast_type": supported_json_cast_type,
                                        "json_path": f"{json_field_name}"})
         # 4. create index
-        error = {ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 1100, ct.err_msg: "index name is already used by another index in this collection"}
         self.create_index(client, collection_name, index_params,
                           check_task=CheckTasks.err_res, check_items=error)
 
