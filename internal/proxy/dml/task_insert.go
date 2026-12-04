@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -28,6 +30,8 @@ import (
 )
 
 type InsertTask struct {
+	generatedPK *schemapb.FieldSchema
+	writeRoute  *routing.WriteRoute
 	baseTask
 	// req *milvuspb.InsertRequest
 	Condition
@@ -204,6 +208,8 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
 		canonicalDBName = it.insertMsg.GetDbName()
