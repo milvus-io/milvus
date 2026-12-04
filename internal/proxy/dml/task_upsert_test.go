@@ -31,6 +31,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
@@ -1149,7 +1151,7 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1165,7 +1167,7 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{},
-		nil,
+		nil, nil, nil,
 	)
 	require.Error(t, err)
 
@@ -1179,7 +1181,7 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		nil,
+		nil, nil, nil,
 	)
 	require.Error(t, err)
 
@@ -1194,7 +1196,7 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
@@ -1225,7 +1227,7 @@ func TestRepackInsertDataForStreamingServiceProducesSingleMessageWithCASMetadata
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1264,7 +1266,7 @@ func TestRepackInsertDataForStreamingServiceSwitchesCASChunkOwner(t *testing.T) 
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, unsplit, 1)
@@ -1282,7 +1284,7 @@ func TestRepackInsertDataForStreamingServiceSwitchesCASChunkOwner(t *testing.T) 
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, proxySplit, 2)
@@ -1301,7 +1303,7 @@ func TestRepackInsertDataForStreamingServiceSwitchesCASChunkOwner(t *testing.T) 
 		nil,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, snSplit, 1)
@@ -1336,7 +1338,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceRejectsMisalignedSource(t
 		nil,
 		1,
 		nil,
-		nil,
+		nil, nil,
 	)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
@@ -1376,7 +1378,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1394,7 +1396,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{},
-		nil,
+		nil, nil, nil,
 	)
 	require.Error(t, err)
 
@@ -1410,7 +1412,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		nil,
+		nil, nil, nil,
 	)
 	require.Error(t, err)
 
@@ -1427,7 +1429,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
@@ -1467,7 +1469,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceProducesSingleMessag
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1537,11 +1539,11 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg,
 			result *milvuspb.MutationResult, _ *schemapb.FieldData, _ *streamingmessage.CipherConfig,
 			_ *schemapb.CollectionSchema, _ int32, _ map[string]*messagespb.PartialUpdateCAS,
-			_ *insertIdempotencyDecoration,
+			_ *insertIdempotencyDecoration, _ *routing.WriteRoute, _ *splitWriteRows,
 		) ([]streamingmessage.MutableMessage, error) {
 			require.Same(t, task.result, result)
 			require.Equal(t, []int64{20, 10}, result.GetIDs().GetIntId().GetData())
-			_, err := assignChannelsByPK(result.GetIDs(), channels, insert)
+			_, err := assignChannelsByPK(result.GetIDs(), channels, insert, nil)
 			return nil, err
 		},
 	).Build()
@@ -1574,7 +1576,7 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 			_ *streamingmessage.CipherConfig,
 			_ int32,
 			_ map[string]*messagespb.PartialUpdateCAS,
-			_ *insertIdempotencyDecoration,
+			_ *insertIdempotencyDecoration, _ *routing.WriteRoute, _ *splitWriteRows,
 		) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
 			routingIDs = result.GetIDs()

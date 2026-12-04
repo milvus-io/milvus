@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/protobuf/proto"
@@ -50,6 +52,8 @@ import (
 )
 
 type UpsertTask struct {
+	splitInserts, splitDeletes *splitWriteRows
+	writeRoute                 *routing.WriteRoute
 	baseTask
 	Condition
 
@@ -2118,6 +2122,8 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	it.collectionName = colInfo.Schema.GetName()
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {

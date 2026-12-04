@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -50,73 +52,96 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		}
 	}
 
-	mlog.Debug(ctx, "send insert request to virtual channels",
-		mlog.String("partition", it.insertMsg.GetPartitionName()),
-		mlog.FieldCollectionID(collID),
-		mlog.Strings("virtual_channels", channelNames),
-		mlog.FieldTaskID(it.ID()),
-		mlog.Bool("is_parition_key", it.partitionKeys != nil))
+	rows := &splitWriteRows{}
+	for attempt := 0; ; attempt++ {
+		channelNames = it.writeRoute.ChannelNames(channelNames)
+		mlog.Debug(ctx, "send insert request to virtual channels",
+			mlog.String("partition", it.insertMsg.GetPartitionName()),
+			mlog.FieldCollectionID(collID),
+			mlog.Strings("virtual_channels", channelNames),
+			mlog.FieldTaskID(it.ID()),
+			mlog.Bool("is_parition_key", it.partitionKeys != nil))
 
-	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
-	}
+		var ez *message.CipherConfig
+		if hookutil.IsClusterEncryptionEnabled() {
+			ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
+		}
 
-	// start to repack insert data
-	var msgs []message.MutableMessage
-	var err error
-	idempotency := it.idempotentInsertDecoration()
-	if it.partitionKeys == nil {
-		msgs, err = repackInsertDataForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, ez, it.schemaVersion, nil, idempotency)
-	} else {
-		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, it.partitionKeys, ez, it.schema, it.schemaVersion, nil, idempotency)
-	}
-	if err != nil {
-		mlog.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
-		it.result.Status = merr.Status(err)
-		return err
-	}
-	resp := streaming.WAL().AppendMessagesWithOptions(ctx, msgs, streaming.AppendOption{
-		IdempotencyKey: it.idempotencyKey,
-	})
-	invalidateMismatchedWriteSchema(ctx, it.GetMetaCache(), collID, resp)
-	if err := unwrapStreamingMutationError(resp, msgs); err != nil {
-		mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
-		if status.AsStreamingError(err).IsSchemaVersionMismatch() {
-			it.result.Status = merr.Status(merr.ErrCollectionSchemaMismatch)
+		// start to repack insert data
+		var msgs []message.MutableMessage
+		var err error
+		idempotency := it.idempotentInsertDecoration()
+		if it.partitionKeys == nil {
+			msgs, err = repackInsertDataForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, ez, it.schemaVersion, nil, idempotency, it.writeRoute, rows)
 		} else {
+			msgs, err = repackInsertDataWithPartitionKeyForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, it.partitionKeys, ez, it.schema, it.schemaVersion, nil, idempotency, it.writeRoute, rows)
+		}
+		if err != nil {
+			mlog.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
 			it.result.Status = merr.Status(err)
+			return err
+		}
+		resp := streaming.WAL().AppendMessagesWithOptions(ctx, msgs, streaming.AppendOption{
+			IdempotencyKey: it.idempotencyKey,
+		})
+		invalidateMismatchedWriteSchema(ctx, it.GetMetaCache(), collID, resp)
+		refused, appendErr := splitRejections(msgs, resp)
+		if appendErr != nil {
+			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
+				appendErr = merr.ErrCollectionSchemaMismatch
+			}
+			it.result.Status = merr.Status(appendErr)
+			return nil
+		}
+		if len(refused) > 0 {
+			info, err := refreshSplitRoute(ctx, it.GetMetaCache(), collID, attempt)
+			if err != nil {
+				return err
+			}
+			it.writeRoute = info.WriteRoute
+			channelNames = info.VChannels
+			it.result.Timestamp = max(it.result.Timestamp, resp.MaxTimeTick())
+			if it.idempotencyEnabled {
+				rows = &splitWriteRows{}
+				if it.generatedPK != nil {
+					if err = it.reassignAutoIDForStableIdempotency(it.generatedPK, channelNames); err != nil {
+						return err
+					}
+				}
+			} else {
+				rows.retry(refused)
+			}
+			continue
+		}
+		// Update result.Timestamp for session consistency.
+		it.result.Timestamp = max(it.result.Timestamp, resp.MaxTimeTick())
+
+		if it.idempotencyEnabled {
+			warnOnPartialIdempotentDuplicate(ctx, it.idempotencyKey, resp)
+			if err := mergeDuplicateInsertResults(it.result, resp); err != nil {
+				// The append itself already committed (or deduplicated) durably; the
+				// only reachable cause of a merge failure is an EXPLICIT idempotency
+				// key reused with a payload of a DIFFERENT SHAPE (row count / PK
+				// type), so the stored duplicate result does not line up with this
+				// request structurally (auto keys hash the payload and cannot
+				// diverge). Surface that as an input error naming the misuse —
+				// reporting an internal failure here would tell the client an insert
+				// failed when its data exists, deterministically on every retry. The
+				// mismatch detail goes to the log.
+				//
+				// NOTE: this is best-effort, not a payload-equality guarantee. The
+				// key is trusted by design (no request fingerprint is stored): a key
+				// reused with a same-shape but different payload merges cleanly and
+				// returns the original insert's result. Key uniqueness per logical
+				// request is the client's contract; see the WithIdempotencyKey docs.
+				mlog.Warn(ctx, "idempotent duplicate insert result does not match this request", mlog.Err(err))
+				it.result.Status = merr.Status(merr.WrapErrParameterInvalidMsg(
+					"idempotency key was reused with a different payload; the server kept the original insert result",
+				))
+			}
 		}
 		return nil
 	}
-	// Update result.Timestamp for session consistency.
-	it.result.Timestamp = resp.MaxTimeTick()
-
-	if it.idempotencyEnabled {
-		warnOnPartialIdempotentDuplicate(ctx, it.idempotencyKey, resp)
-		if err := mergeDuplicateInsertResults(it.result, resp); err != nil {
-			// The append itself already committed (or deduplicated) durably; the
-			// only reachable cause of a merge failure is an EXPLICIT idempotency
-			// key reused with a payload of a DIFFERENT SHAPE (row count / PK
-			// type), so the stored duplicate result does not line up with this
-			// request structurally (auto keys hash the payload and cannot
-			// diverge). Surface that as an input error naming the misuse —
-			// reporting an internal failure here would tell the client an insert
-			// failed when its data exists, deterministically on every retry. The
-			// mismatch detail goes to the log.
-			//
-			// NOTE: this is best-effort, not a payload-equality guarantee. The
-			// key is trusted by design (no request fingerprint is stored): a key
-			// reused with a same-shape but different payload merges cleanly and
-			// returns the original insert's result. Key uniqueness per logical
-			// request is the client's contract; see the WithIdempotencyKey docs.
-			mlog.Warn(ctx, "idempotent duplicate insert result does not match this request", mlog.Err(err))
-			it.result.Status = merr.Status(merr.WrapErrParameterInvalidMsg(
-				"idempotency key was reused with a different payload; the server kept the original insert result",
-			))
-		}
-	}
-	return nil
 }
 
 func repackInsertDataForStreamingService(
@@ -129,9 +154,11 @@ func repackInsertDataForStreamingService(
 	schemaVersion int32,
 	partialUpdateCASGroups map[string]*messagespb.PartialUpdateCAS,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
+	rows *splitWriteRows,
 ) ([]message.MutableMessage, error) {
 	messages := make([]message.MutableMessage, 0)
-	channel2RowOffsets, err := assignChannelsByPK(result.IDs, channelNames, insertMsg)
+	channel2RowOffsets, err := assignChannelsByPK(result.IDs, channelNames, insertMsg, route)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +169,21 @@ func repackInsertDataForStreamingService(
 	}
 
 	for channel, rowOffsets := range channel2RowOffsets {
-		partialUpdateCAS, err := getPartialUpdateCASForStreamingService(partialUpdateCASGroups, channel)
+		if rows != nil {
+			group := rowOffsets[:0]
+			physical := route.Target(channel).PhysicalWriteVChannel
+			for _, offset := range rowOffsets {
+				if rows.include(physical, offset) {
+					group = append(group, offset)
+				}
+			}
+			rowOffsets = group
+			if len(rowOffsets) == 0 {
+				continue
+			}
+		}
+
+		partialUpdateCAS, err := getPartialUpdateCASForStreamingService(partialUpdateCASGroups, route.Target(channel).PhysicalWriteVChannel)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +199,7 @@ func repackInsertDataForStreamingService(
 			ez,
 			schemaVersion,
 			partialUpdateCAS,
-			idempotency,
+			idempotency, route,
 		)
 		if err != nil {
 			return nil, err
@@ -180,6 +221,8 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 	schemaVersion int32,
 	partialUpdateCASGroups map[string]*messagespb.PartialUpdateCAS,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
+	rows *splitWriteRows,
 ) ([]message.MutableMessage, error) {
 	messages := make([]message.MutableMessage, 0)
 
@@ -188,7 +231,7 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 	if dql.NamespacePartitionKeyModeEnabled(schema) && insertMsg.Namespace != nil {
 		channel2RowOffsets, err = assignChannelsByNamespace(*insertMsg.Namespace, channelNames, insertMsg)
 	} else {
-		channel2RowOffsets, err = assignChannelsByPK(result.IDs, channelNames, insertMsg)
+		channel2RowOffsets, err = assignChannelsByPK(result.IDs, channelNames, insertMsg, route)
 	}
 	if err != nil {
 		return nil, err
@@ -223,7 +266,21 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 		return nil, err
 	}
 	for channel, rowOffsets := range channel2RowOffsets {
-		partialUpdateCAS, err := getPartialUpdateCASForStreamingService(partialUpdateCASGroups, channel)
+		if rows != nil {
+			group := rowOffsets[:0]
+			physical := route.Target(channel).PhysicalWriteVChannel
+			for _, offset := range rowOffsets {
+				if rows.include(physical, offset) {
+					group = append(group, offset)
+				}
+			}
+			rowOffsets = group
+			if len(rowOffsets) == 0 {
+				continue
+			}
+		}
+
+		partialUpdateCAS, err := getPartialUpdateCASForStreamingService(partialUpdateCASGroups, route.Target(channel).PhysicalWriteVChannel)
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +305,7 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 				ez,
 				schemaVersion,
 				partialUpdateCAS,
-				idempotency,
+				idempotency, route,
 			)
 			if err != nil {
 				return nil, err
@@ -287,6 +344,7 @@ func repackInsertDataByPartitionForStreamingService(
 	schemaVersion int32,
 	partialUpdateCAS *messagespb.PartialUpdateCAS,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
 ) ([]message.MutableMessage, error) {
 	if paramtable.Get().ProxyCfg.SplitChunkProxy.GetAsBool() {
 		return repackInsertDataAtProxyForStreamingService(
@@ -300,7 +358,7 @@ func repackInsertDataByPartitionForStreamingService(
 			schemaVersion,
 			partialUpdateCAS,
 			channelmgr.GetActiveWALName(),
-			idempotency,
+			idempotency, route,
 		)
 	}
 	return buildSingleInsertMessageForStreamingService(
@@ -312,7 +370,7 @@ func repackInsertDataByPartitionForStreamingService(
 		ez,
 		schemaVersion,
 		partialUpdateCAS,
-		idempotency,
+		idempotency, route,
 	)
 }
 
@@ -330,6 +388,7 @@ func buildSingleInsertMessageForStreamingService(
 	schemaVersion int32,
 	partialUpdateCAS *messagespb.PartialUpdateCAS,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
 ) ([]message.MutableMessage, error) {
 	if len(rowOffsets) == 0 {
 		return nil, nil
@@ -351,7 +410,7 @@ func buildSingleInsertMessageForStreamingService(
 		CollectionName: insertMsg.GetCollectionName(),
 		PartitionName:  partitionName,
 		SegmentID:      0, // segment id is assigned at StreamingNode.
-		ShardName:      channel,
+		ShardName:      route.Target(channel).PhysicalWriteVChannel,
 		NumRows:        uint64(len(rowOffsets)),
 		Version:        msgpb.InsertDataVersion_ColumnBased,
 		Namespace:      insertMsg.Namespace,
@@ -382,11 +441,16 @@ func buildSingleInsertMessageForStreamingService(
 	// The idempotency result is stamped on this path too: which layer splits the
 	// payload is a transport decision, while what a duplicate is answered with
 	// belongs to the write.
+	target := route.Target(channel)
+	if target.Preparing() {
+		header.SplitTargetOrdinal = &target.SplitTargetOrdinal
+		header.SplitTargetVchannel = target.LogicalVChannel
+	}
 	if err := idempotency.decorate(header, rowOffsets); err != nil {
 		return nil, err
 	}
 	builder := message.NewInsertMessageBuilderV1().
-		WithVChannel(channel).
+		WithVChannel(target.PhysicalWriteVChannel).
 		WithHeader(header).
 		WithBodyEncoder(encoder).
 		WithIdempotencyKey(idempotency.idempotencyKey())
@@ -416,6 +480,7 @@ func repackInsertDataAtProxyForStreamingService(
 	partialUpdateCAS *messagespb.PartialUpdateCAS,
 	walName message.WALName,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
 ) ([]message.MutableMessage, error) {
 	type pendingInsertPack struct {
 		rowOffsets []int
@@ -469,7 +534,7 @@ func repackInsertDataAtProxyForStreamingService(
 			ez,
 			partialUpdateCAS,
 			pack.rowOffsets,
-			idempotency,
+			idempotency, route,
 		)
 		if err != nil {
 			return nil, err
@@ -522,7 +587,9 @@ func buildInsertMessageForStreamingService(
 	partialUpdateCAS *messagespb.PartialUpdateCAS,
 	rowOffsets []int,
 	idempotency *insertIdempotencyDecoration,
+	route *routing.WriteRoute,
 ) (message.MutableMessage, error) {
+	insertRequest.ShardName = route.Target(channel).PhysicalWriteVChannel
 	header := &message.InsertMessageHeader{
 		CollectionId: collectionID,
 		Partitions: []*message.PartitionSegmentAssignment{
@@ -534,11 +601,16 @@ func buildInsertMessageForStreamingService(
 		},
 		SchemaVersion: &schemaVersion,
 	}
+	target := route.Target(channel)
+	if target.Preparing() {
+		header.SplitTargetOrdinal = &target.SplitTargetOrdinal
+		header.SplitTargetVchannel = target.LogicalVChannel
+	}
 	if err := idempotency.decorate(header, rowOffsets); err != nil {
 		return nil, err
 	}
 	builder := message.NewInsertMessageBuilderV1().
-		WithVChannel(channel).
+		WithVChannel(target.PhysicalWriteVChannel).
 		WithHeader(header).
 		WithBody(insertRequest).
 		WithIdempotencyKey(idempotency.idempotencyKey())

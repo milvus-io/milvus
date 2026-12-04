@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/routing"
+
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
@@ -43,6 +45,7 @@ import (
 type BaseDeleteTask = msgstream.DeleteMsg
 
 type DeleteTask struct {
+	writeRoute *routing.WriteRoute
 	baseTask
 	Condition
 	ctx context.Context
@@ -165,6 +168,8 @@ func repackDeleteMsgByHash(
 	dbName string,
 	namespace *string,
 	schema *schemapb.CollectionSchema,
+	route *routing.WriteRoute,
+	rows *splitWriteRows,
 ) (map[uint32][]*msgstream.DeleteMsg, int64, error) {
 	splitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.GetAsBool()
 	maxWALMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
@@ -183,7 +188,7 @@ func repackDeleteMsgByHash(
 			hashValues[i] = channelID
 		}
 	} else {
-		hashValues, err = typeutil.HashPK2Channels(primaryKeys, vChannels)
+		hashValues, err = route.HashIndexes(primaryKeys, vChannels)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -225,6 +230,9 @@ func repackDeleteMsgByHash(
 
 	for index, key := range hashValues {
 		vchannel := vChannels[key]
+		if !rows.include(route.Target(vchannel).PhysicalWriteVChannel, index) {
+			continue
+		}
 		msgs, ok := result[key]
 		if !ok {
 			result[key] = make([]*msgstream.DeleteMsg, 1)
@@ -275,6 +283,7 @@ func repackDeleteMsgByHash(
 }
 
 type DeleteRunner struct {
+	writeRoute      *routing.WriteRoute
 	initRequestOnce sync.Once
 	req             *milvuspb.DeleteRequest
 	result          *milvuspb.MutationResult
@@ -400,6 +409,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 		return ErrWithLog(log, "Failed to get collection info", err)
 	}
 
+	dr.writeRoute = colInfo.WriteRoute
 	dr.schema = colInfo.Schema
 	if err := dql.ValidateTextStorageV3Enabled(dr.schema.CollectionSchema); err != nil {
 		return ErrWithLog(log, "TEXT field requires StorageV3", err)
@@ -501,7 +511,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	// set vchannels from the collection info pinned above
-	dr.vChannels = colInfo.VChannels
+	dr.vChannels = dr.writeRoute.ChannelNames(colInfo.VChannels)
 
 	dr.result = &milvuspb.MutationResult{
 		Status: merr.Success(),
@@ -554,6 +564,7 @@ func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, 
 		collectionID: dr.collectionID,
 		partitionID:  partitionID,
 		vChannels:    dr.vChannels,
+		writeRoute:   dr.writeRoute,
 		primaryKeys:  primaryKeys,
 		dbID:         dr.dbID,
 	}
