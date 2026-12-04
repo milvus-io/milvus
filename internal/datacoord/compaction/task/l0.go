@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -70,14 +71,10 @@ func (t *L0CompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource prices an L0 compaction by what the worker holds in memory:
-// the delta logs of every input L0 segment, and the PK stats logs (bloom
-// filters) of every target segment the deletes are applied to. The worker's
-// l0_compactor.go loads these through loadBF in batches; summing all targets
-// is conservative across batches. On a large collection
-// the targets' stats logs usually outweigh the delta logs. The targets are
-// the segments the plan will select (targetSegments), read at pricing time;
-// a segment that flushes between pricing and dispatch is not counted.
+// GetTaskResource prices the largest active input file and all target PK stats.
+// The worker reads one file at a time and loads BFs in batches; summing target
+// stats is conservative. Legacy readers may still expand a whole input file.
+// Targets are sampled at pricing time and frozen before worker dispatch.
 func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		var deltaSize, statsSize int64
@@ -86,7 +83,16 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 			if segment == nil {
 				return taskresource.Default(), false
 			}
-			deltaSize += segment.EnsureStats().GetDeltaBinlogSize()
+			var fileBytes int64
+			for _, field := range segment.GetDeltalogs() {
+				for _, binlog := range field.GetBinlogs() {
+					fileBytes = max(fileBytes, binlog.GetMemorySize(), binlog.GetLogSize())
+				}
+			}
+			if fileBytes == 0 {
+				fileBytes = segment.EnsureStats().GetDeltaBinlogSize()
+			}
+			deltaSize = max(deltaSize, fileBytes)
 		}
 		targets, err := t.targetSegments()
 		if err != nil {
@@ -131,6 +137,10 @@ func (t *L0CompactionTask) GetTaskVersion() int64 {
 
 func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
+	if t.CanCompleteOnCoordinator() {
+		t.CompleteOnCoordinator(t.context(), cluster)
+		return
+	}
 	if t.restoreMutationApplied() {
 		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
 			log.Warn(t.context(), "retrying restored delete completion metadata", mlog.Err(err))
@@ -153,6 +163,18 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 		log.Info(context.TODO(), "l0CompactionTask fast finish: no target segments, directly marking L0 segments as dropped",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()))
 
+		if t.GetTaskProto().GetL0TargetsFrozen() {
+			err = t.UpdateAndSaveTaskMeta(func(task *datapb.CompactionTask) {
+				task.L0Result = &datapb.CompactionPlanResult{PlanID: task.GetPlanID(), State: datapb.CompactionTaskState_completed}
+			})
+			if err == nil {
+				err = t.publishL0Result()
+			}
+			if err != nil {
+				log.Warn(t.context(), "L0 empty-target publication will retry", mlog.Err(err))
+			}
+			return
+		}
 		// Save segment meta with empty output segments (marks L0 input segments as dropped)
 		if err = t.SaveSegmentMeta([]*datapb.CompactionSegment{}); err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask fast finish failed to save segment meta", mlog.Err(err))
@@ -197,6 +219,14 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 
 func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	log := mlog.With(mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
+	if t.GetTaskProto().GetL0Result() != nil {
+		if err := t.publishL0Result(); err != nil {
+			log.Warn(t.context(), "L0 saved-result publication will retry", mlog.Err(err))
+			return
+		}
+		t.processMetaSaved()
+		return
+	}
 	result, err := cluster.QueryCompaction(t.GetTaskProto().GetNodeID(), &datapb.CompactionStateRequest{
 		PlanID: t.GetTaskProto().GetPlanID(),
 	})
@@ -216,13 +246,25 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
+		if err := t.validateL0Result(result); err != nil {
+			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+			return
+		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			return
 		}
+		if t.GetTaskProto().GetL0TargetsFrozen() {
+			if err := t.UpdateAndSaveTaskMeta(func(task *datapb.CompactionTask) {
+				task.L0Result = proto.Clone(result).(*datapb.CompactionPlanResult)
+			}); err != nil {
+				log.Warn(t.context(), "L0 failed to persist worker result", mlog.Err(err))
+				return
+			}
+		}
 
-		if err = t.SaveSegmentMeta(result.GetSegments()); err != nil {
+		if err = t.SaveSegmentMeta(proto.Clone(result).(*datapb.CompactionPlanResult).GetSegments()); err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask failed to save segment meta", mlog.Err(err))
 			return
 		}
@@ -256,6 +298,57 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 	}
+}
+
+func (t *L0CompactionTask) validateL0Result(result *datapb.CompactionPlanResult) error {
+	task := t.GetTaskProto()
+	if !task.GetL0TargetsFrozen() {
+		return nil
+	}
+	if result == nil || result.GetPlanID() != task.GetPlanID() || len(result.GetSegments()) != len(task.GetL0TargetSegments()) {
+		return merr.WrapErrDataIntegrityMsg("L0 result does not cover the frozen target set")
+	}
+	remaining := make(map[int64]struct{}, len(task.GetL0TargetSegments()))
+	for _, id := range task.GetL0TargetSegments() {
+		remaining[id] = struct{}{}
+	}
+	for _, segment := range result.GetSegments() {
+		if _, ok := remaining[segment.GetSegmentID()]; !ok {
+			return merr.WrapErrDataIntegrityMsg("unexpected or repeated L0 target %d", segment.GetSegmentID())
+		}
+		delete(remaining, segment.GetSegmentID())
+	}
+	return nil
+}
+
+func (t *L0CompactionTask) publishL0Result() error {
+	result := t.GetTaskProto().GetL0Result()
+	if err := t.validateL0Result(result); err != nil {
+		return err
+	}
+	if err := t.SaveSegmentMeta(proto.Clone(result).(*datapb.CompactionPlanResult).GetSegments()); err != nil {
+		return err
+	}
+	if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
+		return err
+	}
+	UpdateCompactionSegmentSizeMetrics(result.GetSegments())
+	return nil
+}
+
+func (t *L0CompactionTask) CanCompleteOnCoordinator() bool {
+	return t.GetTaskProto().GetL0Result() != nil
+}
+
+func (t *L0CompactionTask) CompleteOnCoordinator(ctx context.Context, _ session.Cluster) globaltask.CoordinatorResult {
+	if !t.CanCompleteOnCoordinator() {
+		return globaltask.LocalNeedsWorker
+	}
+	if err := t.publishL0Result(); err != nil {
+		mlog.Warn(ctx, "L0 saved-result publication will retry", mlog.Err(err))
+		return globaltask.LocalRetry
+	}
+	return globaltask.LocalCompleted
 }
 
 func (t *L0CompactionTask) DropTaskOnWorker(cluster session.Cluster) {
@@ -370,6 +463,26 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 	if taskProto.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
 		return t.restoreTargets()
 	}
+	if taskProto.GetL0TargetsFrozen() {
+		targets := make([]*meta.SegmentInfo, 0, len(taskProto.GetL0TargetSegments()))
+		for _, id := range taskProto.GetL0TargetSegments() {
+			segment := t.meta.GetHealthySegment(t.context(), id)
+			if segment == nil {
+				return nil, merr.WrapErrSegmentNotFound(id)
+			}
+			if segment.GetCollectionID() != taskProto.GetCollectionID() || segment.GetInsertChannel() != taskProto.GetChannel() ||
+				taskProto.GetPartitionID() != common.AllPartitionsID && segment.GetPartitionID() != taskProto.GetPartitionID() ||
+				!meta.IsFlushed(segment) || segment.GetIsImporting() || segment.GetLevel() == datapb.SegmentLevel_L0 {
+				return nil, merr.WrapErrServiceInternalMsg("invalid frozen L0 target %d", id)
+			}
+			targets = append(targets, segment)
+		}
+		return targets, nil
+	}
+	boundary := taskProto.GetPos().GetTimestamp()
+	if taskProto.GetL0MaterializedTimeTick() != 0 {
+		boundary = taskProto.GetL0MaterializedTimeTick()
+	}
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
 	// Ordinary L0 compaction selects published bases older than the trigger position.
 	return t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
@@ -378,7 +491,7 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 			(info.GetState() == commonpb.SegmentState_Sealed || meta.IsFlushState(info.GetState())) &&
 			!info.GetIsImporting() &&
 			info.GetLevel() != datapb.SegmentLevel_L0 &&
-			meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp()
+			meta.SegmentEffectiveTs(info.SegmentInfo) < boundary
 	})), nil
 }
 
@@ -457,6 +570,17 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		log.Warn(context.TODO(), "invalid L0 compaction plan, unable to select flushed segments", mlog.Err(err))
 		return nil, err
 	}
+	if taskProto.GetL0MaterializedTimeTick() != 0 && !taskProto.GetL0TargetsFrozen() {
+		if err := t.UpdateAndSaveTaskMeta(func(task *datapb.CompactionTask) {
+			task.L0TargetSegments = make([]int64, 0, len(flushedSegments))
+			for _, segment := range flushedSegments {
+				task.L0TargetSegments = append(task.L0TargetSegments, segment.GetID())
+			}
+			task.L0TargetsFrozen = true
+		}); err != nil {
+			return nil, err
+		}
+	}
 	if len(flushedSegments) == 0 {
 		// Fast finish: no target segments to compact with, return plan with only L0 segments
 		log.Info(context.TODO(), "l0Compaction available non-L0 Segments is empty, will fast finish",
@@ -468,8 +592,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		return nil, err
 	}
 
-	segments = append(segments, flushedSegments...)
-	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, nil)
+	logIDRange, err := PreAllocateL0BinlogIDs(t.Allocator, segments, len(flushedSegments))
 	if err != nil {
 		return nil, err
 	}
@@ -676,21 +799,33 @@ func (t *L0CompactionTask) buildL0V3ManifestCommit(ctx context.Context, segmentI
 		return nil, merr.WrapErrServiceInternalMsg("L0 StorageV3 manifest commit requires a published manifest, segmentID=%d", segmentID)
 	}
 
-	// Drop deltalogs already registered on the in-memory segment before building
-	// the manifest transaction. Unlike the catalog half, packed manifest commits
-	// append delta-log entries without any deduplication, so a blind re-commit
-	// would leave duplicate entries in the manifest and bump a fresh revision on
-	// every retry. Filtering by (fieldID, logID) makes the re-commit idempotent
-	// for a saveSegmentMeta retry after a failed meta_saved task-state write: the
-	// catalog write already succeeded, so the in-memory Deltalogs reflect the
-	// committed manifest and a full duplicate short-circuits before any
-	// object-storage I/O (mirroring the catalog dedup in addDeltalogsToSegment).
-	// It does NOT cover a retry after the batch catalog write itself fails:
-	// CommitSegmentManifests installs the in-memory Deltalogs only after its catalog
-	// write succeeds, so on that path they are stale and the new entries survive this
-	// filter. Closing that window needs durable dedup (persisted deltalog identity /
-	// a key-based manifest add); tracked as a follow-up.
 	deltalogs = meta.FilterDuplicateFieldBinlogs(current.GetDeltalogs(), deltalogs)
+	if len(deltalogs) == 0 {
+		return nil, nil
+	}
+	// V3 omits per-file catalog KVs. After restart the published manifest is
+	// the durable source of already applied files, including partial batches.
+	paths, err := packed.GetDeltaLogPathsFromManifest(current.GetManifestPath(), compaction.CreateStorageConfig())
+	if err != nil {
+		return nil, err
+	}
+	published := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		published[path] = struct{}{}
+	}
+	pending := make([]*datapb.FieldBinlog, 0, len(deltalogs))
+	for _, field := range deltalogs {
+		remaining := &datapb.FieldBinlog{FieldID: field.GetFieldID()}
+		for _, file := range field.GetBinlogs() {
+			if _, exists := published[file.GetLogPath()]; !exists {
+				remaining.Binlogs = append(remaining.Binlogs, file)
+			}
+		}
+		if len(remaining.Binlogs) > 0 {
+			pending = append(pending, remaining)
+		}
+	}
+	deltalogs = pending
 	if len(deltalogs) == 0 {
 		return nil, nil
 	}
@@ -709,8 +844,9 @@ func (t *L0CompactionTask) buildL0V3ManifestCommit(ctx context.Context, segmentI
 	// batch whenever a benign commit (e.g. a stats publication) advanced any
 	// target's pointer between here and lock acquisition.
 	return &meta.SegmentManifestCommit{
-		SegmentID:     segmentID,
-		StorageConfig: compaction.CreateStorageConfig(),
+		SegmentID:         segmentID,
+		InspectedManifest: current.GetManifestPath(),
+		StorageConfig:     compaction.CreateStorageConfig(),
 		Mutation: meta.ManifestMutation{
 			Type:    meta.ManifestMutationCommitUpdates,
 			Updates: &packed.ManifestUpdates{DeltaLogs: entries},

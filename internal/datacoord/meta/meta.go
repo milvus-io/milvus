@@ -1140,33 +1140,26 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 		return false
 	}
 
-	// Drop deltalogs already present on the segment before merging or
-	// accumulating. The same L0 compaction output can reach here twice — a retry
-	// after the meta_saved task-state write failed and saveSegmentMeta re-ran, or
-	// a restart between the etcd write and the task-state transition. The
-	// committedV3Manifests cache only makes the manifest re-commit idempotent; the
-	// delta Stats accumulation below is now durable for V3 (its per-field deltalog
-	// KVs are skipped), so a blind re-add would permanently over-count deletes and
-	// inflate hasTooManyDeletions / GetResidualSegmentSize. Dedup by (fieldID,
-	// logID) keeps both the Deltalogs array and the delta Stats idempotent.
+	// V2 per-file KVs may land before the segment Stats in a split catalog
+	// write. Recompute from the complete array even when retrying the same files.
+	// V3 persists no per-file KVs, so retain its cumulative Stats and add only
+	// files not already registered in the published manifest.
 	deltalogs = FilterDuplicateFieldBinlogs(segment.GetDeltalogs(), deltalogs)
-	if len(deltalogs) == 0 {
+	if len(deltalogs) == 0 && segment.GetManifestPath() != "" {
 		return false
 	}
-
 	segment.Deltalogs = MergeFieldBinlogs(segment.GetDeltalogs(), deltalogs)
-	// Accumulate the incoming deltalogs onto the existing delta Stats instead
-	// of recomputing from segment.GetDeltalogs(). For V3 segments AlterSegments
-	// skips persisting per-FieldBinlog KVs, so after a DataCoord restart the
-	// in-memory Deltalogs array is empty and the cumulative deltas live only in
-	// the persisted Stats. A full recompute over the (post-restart empty array
-	// + new batch) would overwrite e.g. DeleteNumRows=1000 with just the new
-	// batch and permanently undercount deletes — feeding hasTooManyDeletions,
-	// GetResidualSegmentSize, view counts and getSegmentSize. Incremental
-	// addition is correct both within a process lifetime and across restart;
-	// the L0 compaction commit applies each batch exactly once.
 	if segment.Stats == nil {
 		segment.Stats = &datapb.Statistics{}
+	}
+	if segment.GetManifestPath() == "" {
+		segment.Stats.DeltaBinlogSize = 0
+		segment.Stats.DeltaBinlogCount = 0
+		segment.Stats.DeleteNumRows = 0
+		segment.Stats.UpdateNumRows = 0
+		segment.Stats.DeltaTimestampFrom = 0
+		segment.Stats.DeltaTimestampTo = 0
+		deltalogs = segment.GetDeltalogs()
 	}
 	for _, fb := range deltalogs {
 		for _, l := range fb.GetBinlogs() {

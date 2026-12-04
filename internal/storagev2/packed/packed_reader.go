@@ -68,6 +68,7 @@ func WithEagerPrebuffer() ReaderOption {
 	}
 }
 
+// A nil schema discovers the columns and footer metadata of a single packed file.
 func NewPackedReader(filePaths []string, schema *arrow.Schema, bufferSize int64, storageConfig *indexpb.StorageConfig, storagePluginContext *indexcgopb.StoragePluginContext) (*PackedReader, error) {
 	return NewPackedReaderWithExtfs(filePaths, schema, bufferSize, storageConfig, storagePluginContext, ExternalReaderContext{})
 }
@@ -83,6 +84,9 @@ func NewPackedReaderWithExtfs(
 	extfs ExternalReaderContext,
 	opts ...ReaderOption,
 ) (*PackedReader, error) {
+	if len(filePaths) == 0 || schema == nil && len(filePaths) != 1 {
+		return nil, merr.WrapErrServiceInternalMsg("packed reader requires paths; schema discovery requires one file")
+	}
 	options := &readerOptions{}
 	for _, opt := range opts {
 		opt(options)
@@ -130,7 +134,9 @@ func NewPackedReaderWithExtfs(
 	cNumPaths := C.int64_t(len(filePaths))
 
 	var cas cdata.CArrowSchema
-	cdata.ExportArrowSchema(schema, &cas)
+	if schema != nil {
+		cdata.ExportArrowSchema(schema, &cas)
+	}
 	cSchema := (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
 	defer cdata.ReleaseCArrowSchema(&cas)
 
@@ -207,8 +213,18 @@ func NewPackedReaderWithExtfs(
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
 	}
+	if schema == nil {
+		var err error
+		schema, err = cdata.ImportCArrowSchema(&cas)
+		if err != nil {
+			C.CloseReader(cPackedReader)
+			return nil, merr.WrapErrDataIntegrityMsg("invalid discovered packed schema: %v", err)
+		}
+	}
 	return &PackedReader{cPackedReader: cPackedReader, schema: schema}, nil
 }
+
+func (pr *PackedReader) Schema() *arrow.Schema { return pr.schema }
 
 func (pr *PackedReader) ReadNext() (arrow.Record, error) {
 	// return EOF if reader is closed
