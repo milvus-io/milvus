@@ -128,7 +128,7 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 	alloc := allocator.NewMockAllocator(t)
 	imports, err := bulkimport.NewImportMeta(ctx, catalog, alloc, m)
 	require.NoError(t, err)
-	server := &Server{meta: m, dataViewManager: manager, domainMetas: *dm, importMeta: imports, allocator: alloc, compactionInspector: queue}
+	server := &Server{meta: m, ddl: &ddl.Callbacks{Deps: ddl.Deps{Meta: m}}, dataViewManager: manager, domainMetas: *dm, importMeta: imports, allocator: alloc, compactionInspector: queue}
 	server.SetSplitQueryViews(views)
 	return server, task, views, queue
 }
@@ -308,6 +308,7 @@ func TestShardSplitPlannerAndFencedDeleteCertificate(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, done)
 	require.NoError(t, s.CheckShardSplitOperation(ctx, 31, "DropCollection"))
+	require.NoError(t, s.BeginDroppedShardSplit(ctx, 31))
 	active, err := s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.True(t, active.CollectionDropping)

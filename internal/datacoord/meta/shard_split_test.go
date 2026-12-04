@@ -222,7 +222,8 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 		require.ErrorIs(t, err, step.segmentErr)
 	}
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
-	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
+	require.NoError(t, m.BeginDroppedShardSplit(ctx, task.CollectionId))
+	require.NoError(t, m.BeginDroppedShardSplit(ctx, task.CollectionId))
 	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	require.ErrorIs(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "CreateIndex"), merr.ErrServiceNotReady)

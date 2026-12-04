@@ -259,6 +259,10 @@ func (s *Server) CheckShardSplitOperation(ctx context.Context, collection int64,
 	return s.meta.CheckShardSplitOperation(ctx, collection, op)
 }
 
+func (s *Server) BeginDroppedShardSplit(ctx context.Context, collection int64) error {
+	return s.meta.BeginDroppedShardSplit(ctx, collection)
+}
+
 func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64, dropTicks map[string]uint64) error {
 	return s.meta.CompleteDroppedShardSplit(ctx, collection, dropTicks)
 }

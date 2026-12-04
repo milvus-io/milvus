@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -38,6 +39,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -205,17 +208,30 @@ func TestShardSplitSeedGCWithWALCheckpointsAndMinIO(t *testing.T) {
 	gcAndCheck(key, false)
 	countReceipts(0)
 
-	// An interrupted cleanup can leave only its CAS receipt. A repeated
-	// Drop carries the same local results, even when no active task exists.
+	// The task root is gone and the object is already removed, but Drop
+	// failed to remove its adoption pages. GC must finish the outstanding
+	// work before retiring the last receipt.
 	done = proto.CloneOf(done)
-	done.TaskId = 104
-	pending := proto.CloneOf(done)
-	pending.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource
-	require.NoError(t, mt.SaveShardSplitTask(ctx, nil, pending))
-	require.NoError(t, mt.SaveShardSplitTask(ctx, pending, done))
-	key = saveSeed(104, source, 60)
-	require.NoError(t, mt.CompleteDroppedShardSplit(ctx, 31, drop))
+	done.TaskId, done.State = 104, datapb.ShardSplitTaskState_ShardSplitCleaning
+	require.NoError(t, mt.SaveShardSplitTask(ctx, nil, done))
+	cat := mt.Catalog.(*dckv.Catalog)
+	_, err = cat.StageAdoption(ctx, done, []*datapb.ShardSplitAdoptChunk{{}})
+	require.NoError(t, err)
+	key = saveSeed(done.TaskId, source, 60)
+	failure := merr.WrapErrServiceUnavailableMsg("interrupted adoption page removal")
+	fault := mockey.Mock((*dckv.Catalog).DropAdoption).Return(failure).Build()
+	func() {
+		defer fault.UnPatch()
+		require.ErrorIs(t, mt.CompleteDroppedShardSplit(ctx, 31, drop), failure)
+	}()
 	require.NoError(t, cm.Remove(ctx, key))
+	prefix := metautil.ShardSplitTaskKey(done.CollectionId, done.TaskId) + "/adopt-chunk/"
+	hasPages, err := kv.HasPrefix(ctx, prefix)
+	require.NoError(t, err)
+	require.True(t, hasPages)
 	gcAndCheck(key, false)
 	countReceipts(0)
+	hasPages, err = kv.HasPrefix(ctx, prefix)
+	require.NoError(t, err)
+	require.False(t, hasPages)
 }
