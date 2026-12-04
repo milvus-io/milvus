@@ -53,15 +53,15 @@ const (
 	minWALMessageSize = 256 * 1024
 
 	// MinWALRecordBudget leaves minimum physical record headroom for
-	// properties and chunk payloads after the framing reserve.
-	MinWALRecordBudget = 4 * 1024
+	// static properties and chunk payload budgets after the framing reserve.
+	MinWALRecordBudget = 16 * 1024
 
 	// defaultPulsarMessageReserveSize is the framing headroom kept outside the
 	// record budget (limit - reserve) for broker message framing, cipher
 	// expansion, and chunk markers. Encoded WAL message properties (including
-	// the streaming message header) are charged separately against the
-	// remaining record budget by RecordPayloadBudget, doubled for Pulsar batch
-	// metadata repetition.
+	// the streaming message header) are bounded against a static properties
+	// budget carved from (limit - reserve), doubled for Pulsar batch metadata
+	// repetition.
 	defaultPulsarMessageReserveSize = 64 * 1024
 
 	// minPulsarMessageReserveSize is the smallest framing headroom that can
@@ -1704,8 +1704,8 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
 		Doc: `The framing headroom reserved out of the active WAL backend's message-size limit (pulsar.maxMessageSize, kafka.producer.message.max.bytes, or woodpecker.maxMessageSize) for non-property envelope overhead outside the plaintext body. Unit: Byte.
-This reserve covers broker message framing, cipher expansion, and chunk markers. Encoded WAL message properties (including the streaming message header) are charged separately against the remaining record budget (active limit minus this value), doubled for Pulsar batch metadata repetition.
-Must be a 32-bit integer of at least 1024 bytes and leave at least 4096 bytes under the active WAL backend's message-size limit; do not set it close to the active limit because variable-size properties (such as multi-partition DML or flush segment-ID headers) must fit inside that remaining budget. Invalid or out-of-range values fall back to the default reserve size.`,
+This reserve covers broker message framing, cipher expansion, and chunk markers. The remaining record budget (active limit minus this value) is statically split into a fixed properties budget (up to 64 KiB, halved for primary replicable DML to reserve CDC headroom, doubled for Pulsar batch metadata repetition) and a static chunk payload size.
+Must be a 32-bit integer of at least 1024 bytes and leave at least 16384 bytes under the active WAL backend's message-size limit; do not set it close to the active limit because variable-size properties (such as multi-partition DML or flush segment-ID headers) must fit inside that remaining budget. Invalid or out-of-range values fall back to the default reserve size.`,
 		Export: true,
 		Formatter: func(value string) string {
 			reserveSize, err := strconv.ParseInt(value, 10, 32)

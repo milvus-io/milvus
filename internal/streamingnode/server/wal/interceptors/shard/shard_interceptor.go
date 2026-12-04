@@ -250,7 +250,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			return nil, status.NewUnrecoverableError("failed to materialize function fields before WAL append: %s", err.Error())
 		}
 	}
-	if _, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx)); err != nil {
+	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
 		return nil, err
 	}
 	for _, partition := range header.GetPartitions() {
@@ -314,7 +314,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if _, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx)); err != nil {
+	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
 		return nil, err
 	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
@@ -709,8 +709,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: segmentID}
 		}
 		mutable.overwriteHeader()
-		_, err := interceptors.RecordPayloadBudget(msg, interceptors.RecordBudget(ctx))
-		return err
+		return interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx))
 	})
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo

@@ -7,8 +7,9 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+const maxWALPropertiesBudget = 64 * 1024
 
 type recordBudgetKey struct{}
 
@@ -34,36 +35,60 @@ func RecordBudget(ctx context.Context) int {
 	return budget
 }
 
-// RecordPayloadBudget subtracts the properties repeated in Pulsar batch metadata
-// (and, on non-replicated replicable DML writes, headroom for the _rh property
-// attached by CDC replication so primary-admitted records remain admissible on a
-// secondary with the same record budget). A zero budget denotes an unbounded
-// backend. The caller supplies a stable backend/config snapshot; this
-// calculation does not access the adaptor cache.
-func RecordPayloadBudget(msg message.MutableMessage, budget int) (int, error) {
-	if budget <= 0 {
-		return 0, nil
+// PropertiesBudget returns the property-encoding budget carved out of a bounded
+// physical record budget (maxMessageSize - reserve). The remainder is reserved
+// exclusively for payload chunking.
+func PropertiesBudget(recordBudget int) int {
+	if recordBudget <= 0 {
+		return 0
 	}
-	for key, value := range msg.IntoMessageProto().GetProperties() {
-		budget -= propertyBudgetCost(len(key), len(value))
+	return min(recordBudget/2, maxWALPropertiesBudget)
+}
+
+// ChunkPayloadSize returns the payload chunk size for a bounded physical record
+// budget, independent of per-message properties.
+func ChunkPayloadSize(recordBudget int) int {
+	if recordBudget <= 0 {
+		return 0
 	}
-	if shouldReserveReplicationHeadroom(msg) {
-		budget -= replicationHeadroomCost(msg)
+	return recordBudget - PropertiesBudget(recordBudget)
+}
+
+// CheckProperties enforces the property budget on a bounded physical WAL
+// record. Primary replicable DML uses half of PropertiesBudget so that
+// secondary CDC replay (adding _rh and rewriting _vc) fits under the full
+// PropertiesBudget at the same record budget. Internal control messages may use
+// any portion of recordBudget not occupied by their own payload record. A zero
+// recordBudget denotes an unbounded backend.
+func CheckProperties(msg message.MutableMessage, recordBudget int) error {
+	if recordBudget <= 0 {
+		return nil
 	}
-	if budget <= 0 {
-		err := status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget")
-		// Internally generated confirmation/flush headers must fit one record.
-		// A normal rejection after schema/fence mutation would leave the live
-		// writer inconsistent with its WAL. Volatile confirmations bypass this.
-		switch msg.MessageType() {
-		case message.MessageTypeTimeTick, message.MessageTypeRecoveryBarrier, message.MessageTypeMVCCBarrier,
-			message.MessageTypeAlterCollection, message.MessageTypeSchemaChange,
-			message.MessageTypeManualFlush, message.MessageTypeTruncateCollection:
-			panic(err)
+	pb := msg.IntoMessageProto()
+	propCost := 0
+	for key, value := range pb.GetProperties() {
+		propCost += propertyBudgetCost(len(key), len(value))
+	}
+	propBudget := PropertiesBudget(recordBudget)
+	if isInternalControlMessage(msg.MessageType()) {
+		chunkSize := recordBudget - propBudget
+		payloadInRecord := min(len(pb.GetPayload()), chunkSize)
+		if propCost+payloadInRecord >= recordBudget {
+			// Internally generated confirmation/flush headers must fit one record.
+			// A normal rejection after schema/fence mutation would leave the live
+			// writer inconsistent with its WAL. Volatile confirmations bypass this.
+			panic(status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget"))
 		}
-		return 0, err
+		return nil
 	}
-	return budget, nil
+	limit := propBudget
+	if isPrimaryReplicableDML(msg) {
+		limit = propBudget / 2
+	}
+	if propCost > limit {
+		return status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget")
+	}
+	return nil
 }
 
 func propertyBudgetCost(keyLen, valueLen int) int {
@@ -71,7 +96,18 @@ func propertyBudgetCost(keyLen, valueLen int) int {
 	return 2 * (protowire.SizeTag(4) + protowire.SizeBytes(kv))
 }
 
-func shouldReserveReplicationHeadroom(msg message.MutableMessage) bool {
+func isInternalControlMessage(typ message.MessageType) bool {
+	switch typ {
+	case message.MessageTypeTimeTick, message.MessageTypeRecoveryBarrier, message.MessageTypeMVCCBarrier,
+		message.MessageTypeAlterCollection, message.MessageTypeSchemaChange,
+		message.MessageTypeManualFlush, message.MessageTypeTruncateCollection:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPrimaryReplicableDML(msg message.MutableMessage) bool {
 	if msg.ReplicateHeader() != nil || msg.IsUnreplicable() {
 		return false
 	}
@@ -81,17 +117,4 @@ func shouldReserveReplicationHeadroom(msg message.MutableMessage) bool {
 	default:
 		return false
 	}
-}
-
-func replicationHeadroomCost(msg message.MutableMessage) int {
-	clusterID := paramtable.Get().CommonCfg.ClusterPrefix.GetValue()
-	// ReplicateHeader protobuf: cluster_id (field 1), message_id (field 2),
-	// last_confirmed_message_id (field 3), time_tick (field 4), vchannel (field 5).
-	const fixedReplicateHeaderProtoBytes = 160 // covers both MessageIDs + uint64 time_tick
-	rhProtoBytes := protowire.SizeTag(1) + protowire.SizeBytes(len(clusterID)) +
-		protowire.SizeTag(5) + protowire.SizeBytes(len(msg.VChannel())) +
-		fixedReplicateHeaderProtoBytes
-	rhBase64 := ((rhProtoBytes + 2) / 3) * 4
-	const secondaryLocalMetadataDelta = 256
-	return propertyBudgetCost(len("_rh"), rhBase64) + secondaryLocalMetadataDelta
 }

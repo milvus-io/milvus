@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,7 +20,7 @@ import (
 
 func TestDMLRecordBudgetStableAcrossConfigRefresh(t *testing.T) {
 	persisted := 0
-	w, _ := newBudgetDDLWAL(t, 1, 8192, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	w, _ := newBudgetDDLWAL(t, 1, 2*paramtable.MinWALRecordBudget, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		persisted++
 		return finishFenceTestAppend(ctx, 2), nil
 	})
@@ -36,14 +37,14 @@ func TestDMLRecordBudgetStableAcrossConfigRefresh(t *testing.T) {
 		}
 		rows := upsertfixture.Body(&msgpb.InsertRequest{Version: msgpb.InsertDataVersion_ColumnBased, CollectionID: 10, PartitionID: 20, NumRows: 1, RowIDs: []int64{7}, FieldsData: []*schemapb.FieldData{primary}}, nil).Rows
 		msg := message.NewInsertMessageBuilderV2().WithVChannel("v").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10, SchemaVersion: &version, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 20, Rows: 1}}}).WithBody(&message.InsertMessageBody{Rows: rows}).MustBuildMutable().WithTimeTick(500).WithLastConfirmed(walimplstest.NewTestMessageID(1))
-		msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 2200)
+		msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 2500)
 		return msg
 	}
 	refresh := budgetTestInterceptor(func(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
 		require.Equal(t, budgetSegmentIDs(1)[0], message.MustAsMutableInsertMessageV2(msg).Header().Partitions[0].SegmentAssignment.SegmentId)
-		require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MessageReserveSize.Key, "258048"))
+		require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MessageReserveSize.Key, strconv.Itoa(262144-paramtable.MinWALRecordBudget)))
 		w.chunkPayloadSizeAt.Store(0)
-		_, err := interceptors.RecordPayloadBudget(msg, w.chunkPayloadSize())
+		err := interceptors.CheckProperties(msg, w.chunkPayloadSize())
 		require.Error(t, err, "the refreshed budget would reject after accounting")
 		return append(ctx, msg)
 	})

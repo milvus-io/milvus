@@ -22,7 +22,7 @@ import (
 
 func TestAlterWALInvalidatesChunkBudgetBeforeUnlock(t *testing.T) {
 	// Keep room for properties and interceptor metadata while forcing chunks.
-	const budget = 4096
+	const budget = paramtable.MinWALRecordBudget
 	gate := &fenceTestGateInterceptor{
 		insertEntered: make(chan struct{}), releaseInsert: make(chan struct{}),
 		alterAppended: make(chan struct{}), releaseAlter: make(chan struct{}),

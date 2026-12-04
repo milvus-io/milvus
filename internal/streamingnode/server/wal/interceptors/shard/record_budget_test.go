@@ -80,6 +80,7 @@ func TestReplicatedUpsertNearLimitAndOversizedLeavesAccountingUnchanged(t *testi
 	const (
 		vchannel  = "p_1v0"
 		segmentID = int64(450000000000000123)
+		budget    = paramtable.MinWALRecordBudget
 	)
 	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
 	old := gate.SwapTempValue("false")
@@ -102,37 +103,18 @@ func TestReplicatedUpsertNearLimitAndOversizedLeavesAccountingUnchanged(t *testi
 
 	longClusterID := strings.Repeat("c", 250)
 
-	// Measure the exact final encoded properties cost after segment assignment.
-	var finalCost int
-	t.Run("measure", func(t *testing.T) {
-		probeMgr := newRealBudgetShardManager(t, vchannel, segmentID)
-		probeInterceptor := &shardInterceptor{shardManager: probeMgr}
-		probeInterceptor.initOpTable()
-		probeMsg := buildReplicatedUpsert(longClusterID, 0)
-		const probeBudget = 1024 * 1024
-		_, err := probeInterceptor.DoAppend(recordBudgetContext(t.Context(), probeBudget), probeMsg, func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
-			rem, err := interceptors.RecordPayloadBudget(appended, probeBudget)
-			require.NoError(t, err)
-			finalCost = probeBudget - rem
-			return walimplstest.NewTestMessageID(10), nil
-		})
-		require.NoError(t, err)
-		require.Positive(t, finalCost)
-	})
-
-	// Case 1: Fitting replicated Upsert right at the physical limit (1 byte left)
-	// must be admitted even with a long ClusterID.
-	t.Run("fitting_near_limit", func(t *testing.T) {
+	// Case 1: Fitting replicated Upsert under the static PropertiesBudget must
+	// be admitted even with a long ClusterID, while leaving a full static chunk size.
+	t.Run("fitting_under_properties_budget", func(t *testing.T) {
 		fitMgr := newRealBudgetShardManager(t, vchannel, segmentID)
 		fitInterceptor := &shardInterceptor{shardManager: fitMgr}
 		fitInterceptor.initOpTable()
-		fitMsg := buildReplicatedUpsert(longClusterID, 0)
+		fitMsg := buildReplicatedUpsert(longClusterID, 2500)
 		appended := false
-		_, err := fitInterceptor.DoAppend(recordBudgetContext(t.Context(), finalCost+1), fitMsg, func(_ context.Context, appendedMsg message.MutableMessage) (message.MessageID, error) {
+		_, err := fitInterceptor.DoAppend(recordBudgetContext(t.Context(), budget), fitMsg, func(_ context.Context, appendedMsg message.MutableMessage) (message.MessageID, error) {
 			appended = true
-			rem, err := interceptors.RecordPayloadBudget(appendedMsg, finalCost+1)
-			require.NoError(t, err)
-			require.Equal(t, 1, rem)
+			require.NoError(t, interceptors.CheckProperties(appendedMsg, budget))
+			require.GreaterOrEqual(t, interceptors.ChunkPayloadSize(budget), budget/2)
 			return walimplstest.NewTestMessageID(11), nil
 		})
 		require.NoError(t, err)
@@ -142,16 +124,16 @@ func TestReplicatedUpsertNearLimitAndOversizedLeavesAccountingUnchanged(t *testi
 		require.Positive(t, statsAfterFit.Modified.BinarySize)
 	})
 
-	// Case 2 & 3: Oversized replicated Upsert at exact finalCost (0 bytes left)
-	// and genuinely oversized header with large padding must be rejected without
-	// mutating segment or delete accounting.
+	// Case 2: Oversized replicated Upsert exceeding PropertiesBudget must be
+	// rejected without mutating segment or delete accounting.
 	t.Run("oversized_rejected_without_accounting", func(t *testing.T) {
 		rejectMgr := newRealBudgetShardManager(t, vchannel, segmentID)
 		rejectInterceptor := &shardInterceptor{shardManager: rejectMgr}
 		rejectInterceptor.initOpTable()
-		oversizedMsg := buildReplicatedUpsert(longClusterID, 0)
 		statsBefore := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID)
-		_, err := rejectInterceptor.DoAppend(recordBudgetContext(t.Context(), finalCost), oversizedMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+
+		oversizedMsg := buildReplicatedUpsert(longClusterID, 4000)
+		_, err := rejectInterceptor.DoAppend(recordBudgetContext(t.Context(), budget), oversizedMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 			t.Fatal("oversized replicated Upsert must not reach append")
 			return nil, nil
 		})
@@ -159,15 +141,6 @@ func TestReplicatedUpsertNearLimitAndOversizedLeavesAccountingUnchanged(t *testi
 		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 		statsAfterReject := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID)
 		require.Equal(t, statsBefore, statsAfterReject, "rejected Upsert must leave segment accounting unchanged")
-
-		hugeMsg := buildReplicatedUpsert(longClusterID, 2500)
-		_, err = rejectInterceptor.DoAppend(recordBudgetContext(t.Context(), 4096), hugeMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-			t.Fatal("huge header must not reach append")
-			return nil, nil
-		})
-		require.ErrorContains(t, err, "properties")
-		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-		require.Equal(t, statsBefore, resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID))
 	})
 }
 
@@ -199,8 +172,8 @@ func TestDMLBudgetRejectsBeforeAccounting(t *testing.T) {
 				if replicated {
 					msg.WithReplicateHeader(&message.ReplicateHeader{ClusterID: "source", MessageID: walimplstest.NewTestMessageID(2), LastConfirmedMessageID: walimplstest.NewTestMessageID(1), TimeTick: 2})
 				}
-				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 2100)
-				_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), 4096), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 4100)
+				_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), paramtable.MinWALRecordBudget), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 					t.Fatal("rejected header reached downstream CAS tracking or append")
 					return nil, nil
 				})
@@ -215,101 +188,94 @@ func TestDMLBudgetRejectsBeforeAccounting(t *testing.T) {
 
 func TestPrimaryAdmittedDMLPassesSecondaryAdmissionAtSameBudget(t *testing.T) {
 	const (
-		vchannel  = "p_1v0"
-		segmentID = int64(450000000000000123)
+		sourceVChannel = "p_1v0"
+		segmentID      = int64(450000000000000123)
 	)
+	targetVChannel := strings.Repeat("target-", 30) + "p_1v0"
 	paramtable.Init()
 	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
 	oldGate := gate.SwapTempValue("false")
 	t.Cleanup(func() { gate.SwapTempValue(oldGate) })
 
-	for _, clusterID := range []string{"primary", strings.Repeat("c", 250)} {
-		for _, kind := range []string{"insert", "upsert", "delete"} {
-			t.Run(kind+"/clusterLen="+strconv.Itoa(len(clusterID)), func(t *testing.T) {
-				clusterParam := &paramtable.Get().CommonCfg.ClusterPrefix
-				oldCluster := clusterParam.SwapTempValue(clusterID)
-				defer clusterParam.SwapTempValue(oldCluster)
-
-				buildPrimary := func() message.MutableMessage {
-					if kind == "delete" {
-						return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{}).MustBuildMutable().WithTimeTick(10).WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
+	for _, budget := range []int{paramtable.MinWALRecordBudget, 2*1024*1024 - 64*1024} {
+		for _, clusterID := range []string{"primary", strings.Repeat("c", 250)} {
+			for _, kind := range []string{"insert", "upsert", "delete"} {
+				name := strconv.Itoa(budget) + "/" + kind + "/clusterLen=" + strconv.Itoa(len(clusterID))
+				t.Run(name, func(t *testing.T) {
+					buildPrimary := func(padding int) message.MutableMessage {
+						var msg message.MutableMessage
+						if kind == "delete" {
+							msg = message.NewDeleteMessageBuilderV1().WithVChannel(sourceVChannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{}).MustBuildMutable().WithTimeTick(10)
+						} else {
+							msg = upsertForTest(sourceVChannel)
+							if kind == "insert" {
+								u := message.MustAsMutableUpsertMessageV2(msg)
+								h := u.Header()
+								msg = message.NewInsertMessageBuilderV2().WithVChannel(sourceVChannel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}).WithBody(&message.InsertMessageBody{Rows: u.MustBody().Rows}).MustBuildMutable().WithTimeTick(10)
+							}
+						}
+						if padding > 0 {
+							msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", padding)
+						}
+						return msg.WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
 					}
-					msg := upsertForTest(vchannel)
-					if kind == "insert" {
-						u := message.MustAsMutableUpsertMessageV2(msg)
-						h := u.Header()
-						msg = message.NewInsertMessageBuilderV2().WithVChannel(vchannel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}).WithBody(&message.InsertMessageBody{Rows: u.MustBody().Rows}).MustBuildMutable().WithTimeTick(10)
-					}
-					return msg.WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
-				}
 
-				// Measure the exact final budget consumed on primary (including
-				// replication headroom reserved inside RecordPayloadBudget).
-				var primaryCost int
-				t.Run("measure", func(t *testing.T) {
-					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
-					interceptor := &shardInterceptor{shardManager: mgr}
-					interceptor.initOpTable()
-					const probe = 1024 * 1024
-					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), probe), buildPrimary(), func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
-						rem, err := interceptors.RecordPayloadBudget(appended, probe)
+					// Primary budget is PropertiesBudget(budget)/2; choose padding
+					// right near that limit (leaving room for base DML properties)
+					// and verify oversized padding is rejected without accounting.
+					primaryLimit := interceptors.PropertiesBudget(budget) / 2
+					nearLimitPadding := (primaryLimit - 1024) / 2
+					oversizedPadding := primaryLimit / 2
+
+					t.Run("primary_rejects_above_limit", func(t *testing.T) {
+						mgr := newRealBudgetShardManager(t, sourceVChannel, segmentID)
+						interceptor := &shardInterceptor{shardManager: mgr}
+						interceptor.initOpTable()
+						before := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID)
+						_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), buildPrimary(oversizedPadding), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+							t.Fatal("primary write above property limit must not reach append")
+							return nil, nil
+						})
+						require.ErrorContains(t, err, "properties")
+						require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+						require.Equal(t, before, resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID))
+					})
+
+					var persisted message.ImmutableMessage
+					t.Run("primary_admits_near_limit", func(t *testing.T) {
+						mgr := newRealBudgetShardManager(t, sourceVChannel, segmentID)
+						interceptor := &shardInterceptor{shardManager: mgr}
+						interceptor.initOpTable()
+						_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), buildPrimary(nearLimitPadding), func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
+							persisted = appended.IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+							return walimplstest.NewTestMessageID(2), nil
+						})
 						require.NoError(t, err)
-						primaryCost = probe - rem
-						return walimplstest.NewTestMessageID(2), nil
+						require.NotNil(t, persisted)
 					})
-					require.NoError(t, err)
-				})
 
-				budget := primaryCost + 1
-
-				// Primary rejects at budget-1 without mutating segment accounting.
-				t.Run("primary_rejects_below_threshold", func(t *testing.T) {
-					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
-					interceptor := &shardInterceptor{shardManager: mgr}
-					interceptor.initOpTable()
-					before := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID)
-					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget-1), buildPrimary(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-						t.Fatal("primary write below threshold must not reach append")
-						return nil, nil
-					})
-					require.ErrorContains(t, err, "properties")
-					require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-					require.Equal(t, before, resource.Resource().SegmentStatsManager().GetStatsOfSegment(segmentID))
-				})
-
-				// Primary admits at exact threshold budget, and secondary admits the
-				// replicated copy at the exact same budget.
-				var persisted message.ImmutableMessage
-				t.Run("primary_admits_at_threshold", func(t *testing.T) {
-					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
-					interceptor := &shardInterceptor{shardManager: mgr}
-					interceptor.initOpTable()
-					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), buildPrimary(), func(_ context.Context, appended message.MutableMessage) (message.MessageID, error) {
-						persisted = appended.IntoImmutableMessage(walimplstest.NewTestMessageID(2))
-						return walimplstest.NewTestMessageID(2), nil
-					})
-					require.NoError(t, err)
-					require.NotNil(t, persisted)
-				})
-
-				t.Run("secondary_admits_at_same_budget", func(t *testing.T) {
-					mgr := newRealBudgetShardManager(t, vchannel, segmentID)
-					interceptor := &shardInterceptor{shardManager: mgr}
-					interceptor.initOpTable()
-					replicated := message.MustNewReplicateMessage(clusterID, message.ImmutableMessageToMilvusMessage("test", persisted))
-					replicated.WithTimeTick(20).WithLastConfirmed(walimplstest.NewTestMessageID(10)).WithWALTerm(2)
-					appended := false
-					_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), replicated, func(_ context.Context, final message.MutableMessage) (message.MessageID, error) {
-						appended = true
-						rem, err := interceptors.RecordPayloadBudget(final, budget)
+					// Secondary remaps _vc to a much longer target VChannel and attaches
+					// _rh; it must still pass at the exact same record budget while
+					// preserving the static chunk payload size.
+					t.Run("secondary_admits_with_remapped_vchannel", func(t *testing.T) {
+						mgr := newRealBudgetShardManager(t, targetVChannel, segmentID)
+						interceptor := &shardInterceptor{shardManager: mgr}
+						interceptor.initOpTable()
+						replicated := message.MustNewReplicateMessage(clusterID, message.ImmutableMessageToMilvusMessage("test", persisted))
+						replicated.OverwriteReplicateVChannel(targetVChannel)
+						replicated.WithTimeTick(20).WithLastConfirmed(walimplstest.NewTestMessageID(10)).WithWALTerm(2)
+						appended := false
+						_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), replicated, func(_ context.Context, final message.MutableMessage) (message.MessageID, error) {
+							appended = true
+							require.NoError(t, interceptors.CheckProperties(final, budget))
+							require.GreaterOrEqual(t, interceptors.ChunkPayloadSize(budget), budget/2)
+							return walimplstest.NewTestMessageID(20), nil
+						})
 						require.NoError(t, err)
-						require.Positive(t, rem)
-						return walimplstest.NewTestMessageID(20), nil
+						require.True(t, appended)
 					})
-					require.NoError(t, err)
-					require.True(t, appended)
 				})
-			})
+			}
 		}
 	}
 }

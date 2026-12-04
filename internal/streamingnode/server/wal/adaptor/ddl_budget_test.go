@@ -92,10 +92,10 @@ func newBudgetDDLWAL(t *testing.T, localCount, budget int, persist func(context.
 func TestDDLReplacesSegmentIDsBeforePhysicalCheck(t *testing.T) {
 	for _, kind := range []message.MessageType{message.MessageTypeAlterCollection, message.MessageTypeSchemaChange, message.MessageTypeManualFlush, message.MessageTypeTruncateCollection} {
 		for _, replicated := range []bool{false, true} {
-			for _, localCount := range []int{0, 1, 300} {
+			for _, localCount := range []int{0, 1, 700} {
 				t.Run(kind.String()+"/replicated="+strconv.FormatBool(replicated)+"/local="+strconv.Itoa(localCount), func(t *testing.T) {
 					persisted := false
-					w, _ := newBudgetDDLWAL(t, localCount, 4096, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+					w, _ := newBudgetDDLWAL(t, localCount, paramtable.MinWALRecordBudget, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 						persisted = true
 						require.ElementsMatch(t, budgetSegmentIDs(localCount), budgetDDLIDs(msg))
 						return finishFenceTestAppend(ctx, 2), nil
@@ -104,11 +104,11 @@ func TestDDLReplacesSegmentIDsBeforePhysicalCheck(t *testing.T) {
 					if replicated {
 						// The source list itself exceeds the receiver's budget. Only the
 						// rebuilt local list is relevant, including an empty local list.
-						source := newBudgetDDL(kind, budgetSegmentIDs(300))
+						source := newBudgetDDL(kind, budgetSegmentIDs(700))
 						msg = message.MustNewReplicateMessage("primary", message.ImmutableMessageToMilvusMessage("test", source.IntoImmutableMessage(walimplstest.NewTestMessageID(2))))
 						msg.WithTimeTick(500).WithLastConfirmed(walimplstest.NewTestMessageID(1))
 					}
-					if localCount == 300 {
+					if localCount == 700 {
 						require.PanicsWithError(t, status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget").Error(), func() { _, _ = w.Append(t.Context(), msg) })
 						require.False(t, persisted)
 					} else {

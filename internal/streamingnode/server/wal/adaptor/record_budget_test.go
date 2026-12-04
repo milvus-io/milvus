@@ -31,14 +31,16 @@ func TestChunkBudgetAccountsForLargeProperties(t *testing.T) {
 		return id, nil
 	})}
 	w := newFenceTestWAL(t, backend)
-	raw := newOversizedTestInsertMessage(t, 130000).WithTimeTick(100).WithLastConfirmedUseMessageID()
-	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", 80000)
-	id, err := w.appendWithOptionalChunking(t.Context(), raw, w.chunkPayloadSize())
+	raw := newOversizedTestInsertMessage(t, 220000).WithTimeTick(100).WithLastConfirmedUseMessageID()
+	raw.Properties().ToRawMap()["large-property"] = strings.Repeat("p", 15000)
+	recordBudget := w.chunkPayloadSize()
+	id, err := w.appendWithOptionalChunking(t.Context(), raw, recordBudget)
 	require.NoError(t, err)
-	require.Greater(t, len(chunks), 2)
+	require.Greater(t, len(chunks), 1)
 	var assembler message.ChunkAssembler
 	var assembled message.ImmutableMessage
 	for _, chunk := range chunks {
+		require.LessOrEqual(t, len(chunk.Payload()), interceptors.ChunkPayloadSize(recordBudget))
 		require.Less(t, len(chunk.Payload())+2*len(chunk.Properties().ToRawMap()["large-property"]), 262144-1024)
 		candidate, handled, err := assembler.Push(chunk)
 		require.NoError(t, err)
@@ -80,7 +82,7 @@ func TestPersistedBarrierPropertyBudgetInvariant(t *testing.T) {
 			})})
 			params := paramtable.Get()
 			require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
-			require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, "258048"))
+			require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, strconv.Itoa(262144-paramtable.MinWALRecordBudget)))
 			t.Cleanup(func() {
 				require.NoError(t, params.Reset(params.PulsarCfg.MaxMessageSize.Key))
 				require.NoError(t, params.Reset(params.PulsarCfg.MessageReserveSize.Key))
@@ -88,19 +90,16 @@ func TestPersistedBarrierPropertyBudgetInvariant(t *testing.T) {
 			msg := message.NewMVCCBarrierMessageBuilderV2().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v"}}).
 				WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(2).WithLastConfirmed(walimplstest.NewTestMessageID(1))
 			if oversized {
-				message.MustAsMutableMVCCBarrierMessageV2(msg).OverwriteHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{strings.Repeat("v", 3000)}})
+				message.MustAsMutableMVCCBarrierMessageV2(msg).OverwriteHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{strings.Repeat("v", 10000)}})
 				require.PanicsWithError(t, status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget").Error(), func() {
 					_, _ = w.Append(t.Context(), msg)
 				})
 				require.False(t, persisted)
 			} else {
 				// Control messages with bounded padding still fit under MinWALRecordBudget.
-				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 1500)
-				remaining, err := interceptors.RecordPayloadBudget(msg, paramtable.MinWALRecordBudget)
-				require.NoError(t, err)
-				require.Positive(t, remaining)
-				require.Less(t, remaining, paramtable.MinWALRecordBudget)
-				_, err = w.Append(t.Context(), msg)
+				msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", 5000)
+				require.NoError(t, interceptors.CheckProperties(msg, paramtable.MinWALRecordBudget))
+				_, err := w.Append(t.Context(), msg)
 				require.NoError(t, err)
 				require.True(t, persisted)
 			}
@@ -133,7 +132,7 @@ func TestMinimumNormalizedBudgetAdmitsControlMessages(t *testing.T) {
 	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
 	defer params.Reset(params.PulsarCfg.MaxMessageSize.Key)
 	defer params.Reset(params.PulsarCfg.MessageReserveSize.Key)
-	for _, reserve := range []string{"261120", "258048"} {
+	for _, reserve := range []string{"261120", strconv.Itoa(262144 - paramtable.MinWALRecordBudget)} {
 		require.NoError(t, params.Save(params.PulsarCfg.MessageReserveSize.Key, reserve))
 		w.chunkPayloadSizeAt.Store(0)
 		id := walimplstest.NewTestMessageID(1)

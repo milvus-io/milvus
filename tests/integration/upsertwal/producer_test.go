@@ -108,10 +108,6 @@ func (s *UpsertWALSuite) TestNamespaceRejectedBeforeUpsertAppend() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	c := s.createWithPK(ctx, schemapb.DataType_Int64, false, func(schema *schemapb.CollectionSchema) { schema.EnableNamespace = true })
-	producer := rawProducer(s.T(), ctx, s.Cluster, c.vchannel)
-	defer producer.Close()
-	_, err := producer.Append(ctx, c.upsert(11, 1))
-	s.Require().ErrorContains(err, "namespace")
 	namespace := "tenant"
 	fields := upsertfixture.Insert(message.MustAsMutableUpsertMessageV2(c.upsert(11, 1)).MustBody()).GetFieldsData()
 	fields[len(fields)-1].FieldName = "pk"

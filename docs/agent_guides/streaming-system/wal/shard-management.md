@@ -39,14 +39,14 @@ See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/
 
 Before charging segment rows/bytes or delete accounting, the shard handler
 checks the message's final encoded properties against the append attempt's
-budget via `RecordPayloadBudget` (and, on non-replicated primary writes,
-reserves headroom for CDC `_rh` metadata based on `ClusterPrefix` and
-`VChannel` so a primary-admitted record fits on a secondary with the same
-budget). For Insert V2/Upsert, `AssignSegments` runs this check in its
-`beforeCommit` callback after choosing segment IDs and overwriting the header,
-before `AllocRowsBatch` or `RecordDelete` mutates accounting. Delete and legacy
-Insert run the same check before recording deletes or assigning segments.
-A rejected DML reaches neither accounting nor downstream CAS tracking.
+static property budget via `CheckProperties` (primary replicable DML uses half
+of `PropertiesBudget` so secondary CDC replay with `_rh` and remapped `_vc`
+fits under the full `PropertiesBudget` at the same record budget). For Insert
+V2/Upsert, `AssignSegments` runs this check in its `beforeCommit` callback
+after choosing segment IDs and overwriting the header, before `AllocRowsBatch`
+or `RecordDelete` mutates accounting. Delete and legacy Insert run the same
+check before recording deletes or assigning segments. A rejected DML reaches
+neither accounting nor downstream CAS tracking.
 
 Flush/schema DDL instead fills the complete local segment list normally, without
 pre-mutation size callbacks. AlterCollection schema changes overwrite source IDs

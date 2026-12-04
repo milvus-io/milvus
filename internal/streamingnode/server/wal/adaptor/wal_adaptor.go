@@ -295,10 +295,10 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		return w.appendOne(ctx, msg)
 	}
 
-	chunkPayloadSize, err := interceptors.RecordPayloadBudget(msg, recordBudget)
-	if err != nil {
+	if err := interceptors.CheckProperties(msg, recordBudget); err != nil {
 		return nil, err
 	}
+	chunkPayloadSize := interceptors.ChunkPayloadSize(recordBudget)
 	if chunkPayloadSize <= 0 || len(msg.IntoMessageProto().GetPayload()) <= chunkPayloadSize {
 		return w.appendOne(ctx, msg)
 	}
@@ -334,13 +334,14 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 // for newly arriving appends.
 const chunkPayloadSizeRefresh = time.Second
 
-// chunkPayloadSize reports the payload-size budget per WAL record: the active
-// backend's enforced limit, or Woodpecker's configured Milvus chunk threshold,
-// minus reserve headroom for framing and bounded metadata added during append.
-// RecordPayloadBudget separately charges the actual properties. A zero value
-// disables chunking because no limit/threshold is
-// configured (RocksMQ or an unrecognized WAL); bounded WAL configuration is
-// normalized to at least 256 KiB before reaching this path.
+// chunkPayloadSize reports the physical record budget per WAL record: the
+// active backend's enforced limit, or Woodpecker's configured Milvus chunk
+// threshold, minus reserve headroom for framing and bounded metadata added
+// during append. interceptors.PropertiesBudget and
+// interceptors.ChunkPayloadSize partition this budget into fixed property and
+// payload shares. A zero value disables chunking because no
+// limit/threshold is configured (RocksMQ or an unrecognized WAL); bounded WAL
+// configuration is normalized to at least 256 KiB before reaching this path.
 //
 // Served from a cache refreshed at most once per chunkPayloadSizeRefresh:
 // GetConfig traverses two concurrent lookup structures plus source resolution,
