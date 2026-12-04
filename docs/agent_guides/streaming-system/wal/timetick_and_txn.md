@@ -143,20 +143,28 @@ LCMID pin is introduced. Repeated lookups do not renew retention. A replicated B
 with a reused source TxnID clears the old failed-attempt record before registering
 the new session.
 
-Definite failure records are local to the current WAL instance. They are not persisted
-or reconstructed across handoff; nor can they cover uncommitted transactions already
-discarded by recovery before TxnManager construction. Once the evidence is evicted or
-absent after recovery, the server still returns NotFound. This bounded improvement
-does not authorize the producer to reinterpret NotFound or a transport failure as
-expiration.
+Definite failure records are local to the current WAL instance. Handoff discards
+these records, and recovery can discard uncommitted transactions before building
+the TxnManager. If earlier transaction history has been evicted or is missing
+after recovery, the server returns `TRANSACTION_NOT_FOUND`.
 
-Transport failures only retry the same message; the producer never infers a
-transaction outcome from a connection error. The server returns TransactionExpired
-only for a definite pre-commit expiration or rejection, allowing the existing
-whole-transaction retry, including CAS retry restrictions. A missing session
-returns the independent TRANSACTION_NOT_FOUND code, distinct from expiration and
-generic UNRECOVERABLE errors. The producer classifies it as terminal. Proxy maps
-this explicit server classification to the non-retriable
+On transport failure, the producer retries the same message, preserving any
+assigned TxnID. The server response and the stage of the VChannel transaction
+determine whether the producer can start a fresh attempt.
+
+- At Begin, only `TRANSACTION_EXPIRED` permits a fresh attempt.
+- During body append, either `TRANSACTION_EXPIRED` or `TRANSACTION_NOT_FOUND`
+  permits a fresh attempt. The producer waits for every body append to succeed
+  before constructing Commit, so this TxnID cannot have committed.
+- At Commit, only `TRANSACTION_EXPIRED` permits a fresh attempt. A
+  `TRANSACTION_NOT_FOUND` response leaves the write outcome unknown and ends
+  the producer's retry loop.
+
+For a fresh attempt, the producer replays ordinary messages on the affected
+VChannel with a new TxnID. If the batch contains a partial-update CAS message,
+it returns `PartialUpdateRetryable` so Proxy can re-read and rebuild the write.
+
+Proxy maps Commit-stage `TRANSACTION_NOT_FOUND` to the non-retriable
 system error `ErrServiceWriteOutcomeUnknown` (public code 13), telling the caller
 that the write result is unknown, the write may have succeeded, and retrying may
 result in duplicate data. The error includes the VChannel of the corresponding
@@ -169,18 +177,16 @@ and its VChannel. Thus clients may receive code 112 rather than code 13 on this 
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
 transport errors and explicit expiration are not reclassified based on text or
-connection history. This applies to missing body/rollback sessions as well; Begin
-admission is unchanged.
+connection history.
 
 `TxnSession` rejects another Commit on an admitted or committed session with
 `InvalidTransactionState` even after its lease elapses. For a native Commit retry
 on such a transaction, the TimeTick interceptor returns the retained result when
 available. If the tombstone is unavailable, it returns `TRANSACTION_NOT_FOUND`
-both before and after `CleanupTxnUntil`. Missing history does not authorize
-replay with a new TxnID. Older producers do not recognize the new
-code and can retry the same Commit until cancellation or timeout; this code does
-not trigger a new TxnID. Older servers still conflate missing sessions with
-expiration. Both sides need the corrected semantics for the new behavior.
+both before and after `CleanupTxnUntil`. Older producers that predate this code
+can retry the same Commit with its original TxnID until cancellation or timeout.
+Older servers still conflate missing sessions with expiration. Both sides need
+the corrected semantics for the new behavior.
 
 ## LastConfirmedMessageID
 

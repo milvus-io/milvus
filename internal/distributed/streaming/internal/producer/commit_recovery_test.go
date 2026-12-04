@@ -282,11 +282,12 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						guard, err := p.BeginProduce(ctx, msgs...)
 						require.NoError(t, err)
 						response := producer.BatchCommitProduce(ctx, guard).Responses[0]
-						if outcome == "not found" {
+						if phase == message.MessageTypeCommitTxn && outcome == "not found" {
 							require.ErrorContains(t, response.Error, "not found")
 							require.True(t, status.AsStreamingError(response.Error).IsTxnNotFound())
 							require.False(t, status.AsStreamingError(response.Error).IsTxnExpired())
 							require.True(t, status.AsStreamingError(response.Error).IsUnrecoverable())
+							require.False(t, status.AsStreamingError(response.Error).IsPartialUpdateRetryableCAS())
 							require.Equal(t, 1, begins)
 							require.Zero(t, commits)
 						} else if cas {
@@ -296,6 +297,7 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						} else {
 							require.NoError(t, response.Error)
 							require.Equal(t, 2, begins)
+							require.NotEqual(t, firstTxn, response.AppendResult.TxnCtx.TxnID)
 							require.Equal(t, 1, commits)
 						}
 						if disconnect {
