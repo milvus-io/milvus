@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -32,7 +33,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -68,7 +71,9 @@ func adaptiveTestConfig() ReplicaSelectionConfig {
 
 func adaptiveTestClient(planner QueryPlanClient, service ViewQueryServiceClient) *shardViewQueryClient {
 	client := newShardViewQueryClient(2, planner, service)
-	client.selection.rng = rand.New(rand.NewSource(2)) // First selection chooses replica 1.
+	for i := range client.selection.shards {
+		client.selection.shards[i].rng = rand.New(rand.NewSource(2)) // First selection chooses replica 1.
+	}
 	client.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
 	client.selectionConfig = adaptiveTestConfig
 	return client
@@ -325,14 +330,18 @@ func TestAdaptiveSearchHangingWorkerAndWinnerOwnership(t *testing.T) {
 				t.Fatal("loser was canceled instead of allowed to finish")
 			}
 			require.Eventually(t, func() bool {
-				client.selection.mu.Lock()
-				defer client.selection.mu.Unlock()
-				for _, stats := range client.selection.keys {
-					for _, replica := range stats.replicas {
-						if replica.inflight != 0 {
-							return false
+				for i := range client.selection.shards {
+					shard := &client.selection.shards[i]
+					shard.mu.Lock()
+					for _, stats := range shard.keys {
+						for _, replica := range stats.replicas {
+							if replica.inflight != 0 {
+								shard.mu.Unlock()
+								return false
+							}
 						}
 					}
+					shard.mu.Unlock()
 				}
 				return true
 			}, time.Second, time.Millisecond)
@@ -395,14 +404,18 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			require.True(t, proto.Equal(fixed, plan.Mvcc))
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {
-				client.selection.mu.Lock()
-				defer client.selection.mu.Unlock()
-				for _, stats := range client.selection.keys {
-					for _, replica := range stats.replicas {
-						if replica.inflight != 0 {
-							return false
+				for i := range client.selection.shards {
+					shard := &client.selection.shards[i]
+					shard.mu.Lock()
+					for _, stats := range shard.keys {
+						for _, replica := range stats.replicas {
+							if replica.inflight != 0 {
+								shard.mu.Unlock()
+								return false
+							}
 						}
 					}
+					shard.mu.Unlock()
 				}
 				return true
 			}, time.Second, time.Millisecond)
@@ -466,14 +479,18 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 	require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 	once.Do(func() { close(release) })
 	require.Eventually(t, func() bool {
-		client.selection.mu.Lock()
-		defer client.selection.mu.Unlock()
-		for _, stats := range client.selection.keys {
-			for _, replica := range stats.replicas {
-				if replica.inflight != 0 {
-					return false
+		for i := range client.selection.shards {
+			shard := &client.selection.shards[i]
+			shard.mu.Lock()
+			for _, stats := range shard.keys {
+				for _, replica := range stats.replicas {
+					if replica.inflight != 0 {
+						shard.mu.Unlock()
+						return false
+					}
 				}
 			}
+			shard.mu.Unlock()
 		}
 		return true
 	}, time.Second, time.Millisecond)
@@ -532,8 +549,10 @@ func TestAdaptiveExecutionAttributesOnlyQueryNodeErrors(t *testing.T) {
 			require.Error(t, err)
 			require.NotErrorIs(t, err, context.DeadlineExceeded)
 			key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
-			require.Contains(t, client.selection.keys, key)
-			for _, stats := range client.selection.keys[key].replicas {
+			shard := client.selection.shardFor(key)
+			shard.mu.Lock()
+			require.Contains(t, shard.keys, key)
+			for _, stats := range shard.keys[key].replicas {
 				expected := 0
 				if origin == "query node" {
 					expected = 1
@@ -541,6 +560,7 @@ func TestAdaptiveExecutionAttributesOnlyQueryNodeErrors(t *testing.T) {
 				require.Equal(t, expected, stats.failures)
 				require.Zero(t, stats.inflight)
 			}
+			shard.mu.Unlock()
 		})
 	}
 }
@@ -623,14 +643,18 @@ func TestAdaptiveConfigIsCapturedForOutstandingRequest(t *testing.T) {
 	require.False(t, client.replicaSelectionConfig().LatencyWeighted)
 	once.Do(func() { close(release) })
 	require.Eventually(t, func() bool {
-		client.selection.mu.Lock()
-		defer client.selection.mu.Unlock()
-		for _, stats := range client.selection.keys {
-			for _, replica := range stats.replicas {
-				if replica.inflight != 0 {
-					return false
+		for i := range client.selection.shards {
+			shard := &client.selection.shards[i]
+			shard.mu.Lock()
+			for _, stats := range shard.keys {
+				for _, replica := range stats.replicas {
+					if replica.inflight != 0 {
+						shard.mu.Unlock()
+						return false
+					}
 				}
 			}
+			shard.mu.Unlock()
 		}
 		return true
 	}, time.Second, time.Millisecond)
@@ -681,14 +705,18 @@ func TestAdaptiveWinnerExcludesPrimaryPartialResults(t *testing.T) {
 	require.Equal(t, uint64(200), plan.Mvcc.GrowingTimetick)
 	once.Do(func() { close(release) })
 	require.Eventually(t, func() bool {
-		client.selection.mu.Lock()
-		defer client.selection.mu.Unlock()
-		for _, stats := range client.selection.keys {
-			for _, replica := range stats.replicas {
-				if replica.inflight != 0 {
-					return false
+		for i := range client.selection.shards {
+			shard := &client.selection.shards[i]
+			shard.mu.Lock()
+			for _, stats := range shard.keys {
+				for _, replica := range stats.replicas {
+					if replica.inflight != 0 {
+						shard.mu.Unlock()
+						return false
+					}
 				}
 			}
+			shard.mu.Unlock()
 		}
 		return true
 	}, time.Second, time.Millisecond)
@@ -698,9 +726,11 @@ func TestAdaptiveWinnerExcludesPrimaryPartialResults(t *testing.T) {
 	for _, result := range results {
 		require.Equal(t, int64(2), result.NumQueries)
 	}
-	client.selection.mu.Lock()
-	defer client.selection.mu.Unlock()
-	require.Equal(t, 1, client.selection.keys[replicaPolicyKey{channel: "channel", class: "search/Strong"}].replicas[1].failures, "overtake plus late worker error is one negative observation")
+	key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
+	shard := client.selection.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	require.Equal(t, 1, shard.keys[key].replicas[1].failures, "overtake plus late worker error is one negative observation")
 }
 
 func TestAdaptiveSharedStallDoesNotPenalizeReplica(t *testing.T) {
@@ -749,15 +779,16 @@ func TestAdaptiveSharedStallDoesNotPenalizeReplica(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 			key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
-			client.selection.mu.Lock()
-			failures := client.selection.keys[key].replicas[1].failures
-			client.selection.mu.Unlock()
+			shard := client.selection.shardFor(key)
+			shard.mu.Lock()
+			failures := shard.keys[key].replicas[1].failures
+			shard.mu.Unlock()
 			require.Zero(t, failures)
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {
-				client.selection.mu.Lock()
-				defer client.selection.mu.Unlock()
-				return client.selection.keys[key].replicas[1].inflight == 0
+				shard.mu.Lock()
+				defer shard.mu.Unlock()
+				return shard.keys[key].replicas[1].inflight == 0
 			}, time.Second, time.Millisecond)
 		})
 	}
@@ -805,9 +836,10 @@ func TestHedgingDecoupledFromReplicaSelectionPolicy(t *testing.T) {
 	require.Equal(t, int64(3), plan2.ShardID.ReplicaID)
 
 	key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
-	client.selection.mu.Lock()
-	defer client.selection.mu.Unlock()
-	require.Empty(t, client.selection.keys[key].replicas, "non-latency_weighted policies must not maintain per-replica EWMA entries")
+	shard := client.selection.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	require.Empty(t, shard.keys[key].replicas, "non-latency_weighted policies must not maintain per-replica EWMA entries")
 }
 
 func TestAtMostOneHedgeAcrossRetries(t *testing.T) {
@@ -916,9 +948,10 @@ func TestAdaptiveOverloadGetsOneExtraAttempt(t *testing.T) {
 	require.NotEqual(t, nodes[0], nodes[1])
 
 	key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
-	client.selection.mu.Lock()
-	defer client.selection.mu.Unlock()
-	require.Zero(t, client.selection.keys[key].replicas[nodes[0]].failures)
+	shard := client.selection.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	require.Zero(t, shard.keys[key].replicas[nodes[0]].failures)
 }
 
 func TestAdaptiveOverloadTwiceEndsRequest(t *testing.T) {
@@ -1062,24 +1095,43 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 	}
 }
 
-// The default streaming setting must not silently bypass adaptive routing.
-func TestLegacyAdaptiveRoutingUsesBatchWithStreamingAllowed(t *testing.T) {
-	for _, operation := range []string{"search", "query"} {
+// Verify how AllowStreaming interacts with adaptive routing defaults:
+// streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without
+// latency-weighted selection or hedging, while batch Search and Query
+// (AllowStreaming=false) use adaptive execution.
+func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		operation      string
+		allowStreaming bool
+		expectAdaptive bool
+	}{
+		{name: "search/streaming", operation: "search", allowStreaming: true, expectAdaptive: false},
+		{name: "search/batch", operation: "search", allowStreaming: false, expectAdaptive: true},
+		{name: "query/streaming", operation: "query", allowStreaming: true, expectAdaptive: false},
+		{name: "query/batch", operation: "query", allowStreaming: false, expectAdaptive: true},
+	} {
 		for _, weighted := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/weighted=%v", operation, weighted), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/weighted=%v", tc.name, weighted), func(t *testing.T) {
 				planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					response := adaptiveTestPlan(shard)
-					if operation == "query" {
+					if tc.operation == "query" {
 						response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 					}
 					return response, nil
 				}}
-				service := &adaptiveTestService{
-					search: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+				service := &legacyServiceClient{
+					searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
 					},
-					query: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+						return &fakeSearchStream{}, nil
+					},
+					queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 						return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
+					},
+					queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+						return &fakeQueryStream{}, nil
 					},
 				}
 				client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: func() ReplicaSelectionConfig {
@@ -1087,23 +1139,160 @@ func TestLegacyAdaptiveRoutingUsesBatchWithStreamingAllowed(t *testing.T) {
 					cfg.LatencyWeighted, cfg.HedgeEnabled = weighted, !weighted
 					return cfg
 				}}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
-				client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
-				if operation == "search" {
-					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: true, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
+				client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+				if tc.operation == "search" {
+					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
 					require.NoError(t, err)
-					require.Nil(t, result.Stream)
-					require.Len(t, result.Results, 1)
+					if tc.allowStreaming {
+						require.NotNil(t, result.Stream)
+						require.Empty(t, result.Results)
+						require.NoError(t, result.Stream.Close())
+					} else {
+						require.Nil(t, result.Stream)
+						require.Len(t, result.Results, 1)
+					}
 				} else {
-					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, Req: &internalpb.RetrieveRequest{CollectionID: 100}})
+					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
 					require.NoError(t, err)
-					require.Nil(t, result.Stream)
-					require.Len(t, result.Results, 1)
+					if tc.allowStreaming {
+						require.NotNil(t, result.Stream)
+						require.Empty(t, result.Results)
+						require.NoError(t, result.Stream.Close())
+					} else {
+						require.Nil(t, result.Stream)
+						require.Len(t, result.Results, 1)
+					}
 				}
-				client.shardClient.selection.mu.Lock()
-				defer client.shardClient.selection.mu.Unlock()
-				require.NotEmpty(t, client.shardClient.selection.keys, "adaptive feedback must be recorded")
+				class := "search/Strong"
+				if tc.operation == "query" {
+					class = "query/Strong"
+				}
+				shard := client.shardClient.selection.shardFor(replicaPolicyKey{channel: "channel", class: class})
+				shard.mu.Lock()
+				defer shard.mu.Unlock()
+				if tc.expectAdaptive {
+					require.NotEmpty(t, shard.keys, "adaptive feedback must be recorded")
+				} else {
+					require.Empty(t, shard.keys, "streaming Search/Query stays on native stream without adaptive hedging")
+				}
 			})
 		}
+	}
+}
+
+func TestSingleReplicaSkipsPolicyStateAndHedges(t *testing.T) {
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		return adaptiveTestPlan(shard), nil
+	}}
+	service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
+	}}
+	client := adaptiveTestClient(planner, service)
+	client.replicas.channels["channel"] = &replicaRoute{
+		changed:  make(chan struct{}),
+		snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}},
+	}
+	client.selectionConfig = func() ReplicaSelectionConfig {
+		cfg := adaptiveTestConfig()
+		cfg.HedgeMinDelay = time.Millisecond
+		return cfg
+	}
+
+	idleKey := replicaPolicyKey{channel: "retired", class: "query"}
+	client.selection.shardFor(idleKey).statsLocked(idleKey, time.Now().Add(-4*time.Minute))
+	attemptCounter := metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts")
+	noReplicaCounter := metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica")
+	baseAttempts := testutil.ToFloat64(attemptCounter)
+	baseNoReplica := testutil.ToFloat64(noReplicaCounter)
+
+	plan, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), plan.ShardID.ReplicaID)
+	require.NotContains(t, client.selection.shardFor(idleKey).keys, idleKey)
+	require.Equal(t, 1.0, testutil.ToFloat64(attemptCounter)-baseAttempts)
+	require.Zero(t, testutil.ToFloat64(noReplicaCounter)-baseNoReplica)
+
+	shard := client.selection.shardFor(replicaPolicyKey{channel: "channel", class: "search/Strong"})
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	require.Empty(t, shard.keys, "single-replica requests must not retain policy state")
+}
+
+func TestAdaptiveSharesReadOnlyRequestPayload(t *testing.T) {
+	planBytes := []byte{1, 2, 3, 4}
+	var seenSearch *internalpb.SearchRequest
+	var seenQuery *internalpb.RetrieveRequest
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		response := adaptiveTestPlan(shard)
+		if req.GetLegacySearchRequest() != nil {
+			seenSearch = req.GetLegacySearchRequest()
+		}
+		if req.GetLegacyRetrieveRequest() != nil {
+			seenQuery = req.GetLegacyRetrieveRequest()
+			response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
+		}
+		return response, nil
+	}}
+	service := &adaptiveTestService{
+		search: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
+		},
+		query: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
+		},
+	}
+	client := adaptiveTestClient(planner, service)
+	client.selectionConfig = adaptiveTestConfig
+
+	searchReq := &internalpb.SearchRequest{CollectionID: 100, SerializedExprPlan: planBytes}
+	_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: searchReq, Reducer: newLegacySearchCollector()})
+	require.NoError(t, err)
+	require.Same(t, searchReq, seenSearch, "adaptive Search must not deep-copy SerializedExprPlan per attempt")
+
+	queryReq := &internalpb.RetrieveRequest{CollectionID: 100, SerializedExprPlan: planBytes}
+	_, err = client.Query(t.Context(), &ShardQueryRequest{VChannel: "channel", Req: queryReq, Reducer: newLegacyQueryCollector()})
+	require.NoError(t, err)
+	require.Same(t, queryReq, seenQuery, "adaptive Query must not deep-copy SerializedExprPlan per attempt")
+}
+
+func TestStreamingTrafficTriggersPolicyCleanup(t *testing.T) {
+	for _, op := range []string{"search", "query"} {
+		t.Run(op, func(t *testing.T) {
+			planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				response := adaptiveTestPlan(shard)
+				if op == "query" {
+					response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
+				}
+				return response, nil
+			}}
+			service := &legacyServiceClient{
+				searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+					return &fakeSearchStream{}, nil
+				},
+				queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+					return &fakeQueryStream{}, nil
+				},
+			}
+			client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: adaptiveTestConfig}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
+			client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+			idleKey := replicaPolicyKey{channel: "retired", class: op + "/Strong"}
+			client.shardClient.selection.shardFor(idleKey).statsLocked(idleKey, time.Now().Add(-4*time.Minute))
+
+			if op == "search" {
+				result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
+				require.NoError(t, err)
+				require.NoError(t, result.Stream.Close())
+			} else {
+				result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
+				require.NoError(t, err)
+				require.NoError(t, result.Stream.Close())
+			}
+
+			shard := client.shardClient.selection.shardFor(idleKey)
+			shard.mu.Lock()
+			defer shard.mu.Unlock()
+			require.NotContains(t, shard.keys, idleKey, "streaming traffic must also reclaim idle policy keys")
+		})
 	}
 }
 
@@ -1141,4 +1330,28 @@ func TestOverloadExtraAttemptBudgetSharedAcrossOpenCalls(t *testing.T) {
 	_, err = client.executeShard(t.Context(), "channel", params)
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Len(t, dispatched, 3, "a stream restart must not grant another overload failover")
+}
+
+func TestAdaptiveSamplesWhileHedgingDisabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			return adaptiveTestPlan(shard), nil
+		}}
+		calls := 0
+		service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			calls++
+			time.Sleep(500 * time.Millisecond)
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+		}}
+		client := adaptiveTestClient(planner, service)
+		cfg := adaptiveTestConfig()
+		cfg.HedgeEnabled = false
+		client.selectionConfig = func() ReplicaSelectionConfig { return cfg }
+		_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+		cfg.HedgeEnabled = true
+		key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
+		require.Equal(t, 500*time.Millisecond, client.selection.hedgeDelay(key, cfg), "live enabling must use latency observed while hedging was off")
+	})
 }

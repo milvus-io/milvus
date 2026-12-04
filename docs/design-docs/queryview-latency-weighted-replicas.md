@@ -18,20 +18,23 @@ attempt against another replica.
 Replica selection (`proxy.replicaSelectionPolicy`) and hedged execution
 (`proxy.hedging.*`) are configured orthogonally and cover shard Search and Query
 in both QueryView client entry points. Statistics and requery bound to retained
-Search plans keep their existing execution paths. Defaults remain unchanged
-(`proxy.replicaSelectionPolicy: look_aside`, which preserves QueryView's
-round-robin router, and `proxy.hedging.enabled: false`). Both can be toggled
-live for new shard requests without restarting the proxy. This is a local proxy
+Search plans keep their existing execution paths. Latency-weighted selection
+and hedging are enabled by default (`proxy.replicaSelectionPolicy: latency_weighted`
+and `proxy.hedging.enabled: true`). Both can be toggled live for new shard
+requests without restarting the proxy. This is a local proxy
 routing choice, with no durable metadata, WAL message, or cross-cluster
 replication change.
 
-When either latency-weighted selection or hedging is enabled, legacy Search and
-Query use Batch execution even if `proxy.queryView.enableReduceStream` is enabled.
-The streaming path does not yet implement adaptive attempt selection, isolated
-result publication, or replica feedback. Batch execution keeps these features
-effective, at the cost of buffering results instead of streaming their reduction.
-With both features disabled, the existing streaming configuration takes effect.
-Requery using retained plans keeps its existing path.
+When either latency-weighted selection or hedging is enabled, batch Search and
+batch Query (`proxy.queryView.enableReduceStream=false`, or unsupported streaming
+cases such as batch reranking) isolate attempt results until commit using unary
+adaptive execution. Supported streaming Search and Query requests
+(`proxy.queryView.enableReduceStream=true`, the default) stay on native
+`SearchOnViewStream`/`QueryOnViewStream` Streaming Reduce (preserving streaming
+memory bounds, chunked reduction, `maxOutputSize` enforcement, and first-`Recv()`
+overload failover) without latency-weighted selection or hedging; connecting
+QueryView streaming paths to latency-weighted replica selection and hedging is a
+dedicated follow-up. Requery using retained plans keeps its existing path.
 
 ## Selection and feedback
 
@@ -82,11 +85,12 @@ work is bounded by two mechanisms:
 2. **Win-rate guard**: Recent hedge outcomes cut unproductive hedges
    (win rate below 30% over at least 10 samples in 10s) to 10% recovery probes.
 
-Every attempt owns its GetQueryPlan request payload, plan, response buffers,
-and two-stage Search state. All workers must succeed before an attempt can
-publish. The first complete successful attempt adds its responses to the shard
-reducer and returns that same attempt's complete ShardPlan, including version,
-MVCC, work nodes, segment selections, and execution summary. If reducer
+Every attempt owns its outer GetQueryPlanRequest (sharing the immutable inner
+legacy Search/Retrieve request without deep-copying `SerializedExprPlan`), plan,
+response buffers, and two-stage Search state. All workers must succeed before an
+attempt can publish. The first complete successful attempt adds its responses to
+the shard reducer and returns that same attempt's complete ShardPlan, including
+version, MVCC, work nodes, segment selections, and execution summary. If reducer
 publication fails, the shard's partial publication is reset and the request
 fails. A loser never reaches the request reducer or replaces the retained plan.
 
@@ -125,7 +129,7 @@ excess traffic into long queue latency. Four pieces bound answered-request
 queue time and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `0`, off; refreshable) bounds how long a read task may wait in the
+(default `0.15`; refreshable) bounds how long a read task may wait in the
 queue (`min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)`,
 where `queryNode.scheduler.maxQueueWait` defaults to `1s` and also applies to
 tasks without a deadline). A new task is refused immediately with
@@ -134,15 +138,25 @@ has waited more than half of the new task's limit. Already-expired tasks fail
 as expired rather than overloaded, and tasks waiting beyond their limit by
 dequeue time are refused then (`read_task_queue_duration{outcome="overloaded"}`).
 
+Tasks whose context carries `DeleteQueryLabel` are exempt from this queue wait
+limit. This protects legacy delete-by-expression QueryStream tasks: another
+worker may already have published deletes while this task is still queued.
+Queue capacity, cancellation, and request deadlines still apply; this exemption
+does not make deletion atomic.
+The QueryView delete path collects the complete read batch before publishing
+deletes, so it does not share this streaming partial-delete failure mode.
+For ordinary reads without another eligible replica, including single-replica
+collections, a queue-wait refusal is returned to the caller.
+
 With a positive ratio, QueryNode also submits QueryView Search and Query tasks
 to its read scheduler. The view retains its selected segment handles until
 the task completes or the queue refuses it. The scheduler executes those
 exact handles and keeps each view's Search separate from other tasks. With
-the default zero ratio, QueryView continues to execute directly. StreamingNode
+an explicit zero ratio, QueryView executes directly. StreamingNode
 growing reads use their own executor.
 
 **One extra attempt, then the refusal goes to the client.** Across both the
-default router (`executeShard`) and the adaptive selector (`executeAdaptiveShard`),
+non-adaptive router (`executeShard`) and the adaptive selector (`executeAdaptiveShard`),
 a shard read gets at most one extra attempt on another replica across hedging
 and overload failover combined. When a replica refuses as overloaded, the
 client moves immediately (without retry backoff or waiting for hedge delay) to
@@ -172,12 +186,12 @@ requests:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `proxy.replicaSelectionPolicy` | `look_aside` | Replica selection policy (`round_robin`, `look_aside`, `refined_look_aside`, or `latency_weighted`); QueryView uses round-robin unless `latency_weighted` is selected. |
+| `proxy.replicaSelectionPolicy` | `latency_weighted` | Replica selection policy (`round_robin`, `look_aside`, `refined_look_aside`, or `latency_weighted`); QueryView uses round-robin unless `latency_weighted` is selected. |
 | `proxy.latencyWeighted.decay` | `10s` | Exponential decay time constant for replica latency samples and failure penalties. |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection share per eligible replica, capped by replica count. |
-| `proxy.hedging.enabled` | `false` | Enable hedged Search/Query attempts across replicas, independent of `replicaSelectionPolicy`. |
+| `proxy.hedging.enabled` | `true` | Enable hedged Search/Query attempts across replicas, independent of `replicaSelectionPolicy`. |
 | `proxy.hedging.minDelay` | `200ms` | Lower bound of the p99-based hedge trigger delay. |
-| `queryNode.scheduler.maxQueueWaitRatio` | `0` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait for any read task (and limit when without deadline). |
 
 `milvus_proxy_replica_hedge_total` uses only proxy node ID and decision labels:
@@ -214,17 +228,22 @@ pruned group does not add a separate observation for every rejected member. Pinn
 Unknown replica latency uses the candidate fallback before applying the current
 failure penalty. A recent penalty still suppresses a replica with no successes;
 a small decayed penalty cannot make an unknown replica appear faster than the
-fallback. Hedge-delay samples continue to be collected while hedging is disabled
-so live enabling can use the observed workload latency.
+fallback. With latency-weighted selection enabled, multi-replica requests continue
+collecting hedge-delay samples while hedging is disabled, so live enabling uses
+the observed workload latency. Single-replica requests retain no sample state.
+Sample and hedge-outcome timestamps use monotonic offsets in pointer-free rings.
+After warmup, p99 is cached for 250 ms and recomputed with shard-local scratch.
 
 ## Default behavior and streaming boundary
 
-Queue wait limiting remains disabled by default (`maxQueueWaitRatio=0`), and
-hedging remains disabled by default. Overload propagation and the bounded serial
-failover are active independently of those switches: existing queue-capacity
-refusals can therefore return sooner, with less retry amplification, than before
-this PR. A refusal is a transient capacity signal; bounded failover can trade
-requests that might have succeeded after a longer wait for lower queue latency.
+Latency-weighted selection, hedging, and queue wait limiting are enabled by
+default (`maxQueueWaitRatio=0.15`). Explicit configuration overrides continue
+to apply. Setting `maxQueueWaitRatio=0` disables the queue wait limit, and
+`proxy.hedging.enabled=false` disables hedging. Overload propagation and bounded
+serial failover remain active independently of those switches, including for
+existing queue-capacity refusals. A refusal is a transient capacity signal;
+bounded failover can trade requests that might have succeeded after a longer
+wait for lower queue latency.
 
 For ordinary Search and Query streams, an overload surfaced by the first
 `Recv()` is eligible for the same single extra attempt as an overload during
@@ -235,3 +254,9 @@ Search streams currently have no shard-local receive-phase restart: some child
 streams may already have published results. Their receive-phase overload is
 returned to the caller. Setup-phase failover and the adaptive batch path retain
 their existing bounded retry behavior.
+
+### Streaming and unary boundaries
+
+With `proxy.queryView.enableReduceStream=true` (the default), supported Search and Query requests stay on native `SearchOnViewStream` / `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without latency-weighted selection or hedging. Connecting QueryView streaming paths to `latency_weighted` replica selection and hedging is a separate follow-up. Batch Search and Query (`enableReduceStream=false`, or streaming-ineligible requests) use unary adaptive execution.
+
+A request dispatched with only one eligible replica does not arm a hedge timer or subscribe to later replica discovery. A replica published while that request is pending can be used by subsequent retries or requests, but cannot hedge the already-running attempt. Policy cleanup periodically scans all buckets during active traffic (including single-replica and streaming traffic), retains in-flight state, and does not require another request for an idle key to reclaim it.

@@ -3441,7 +3441,7 @@ please adjust in embedded Milvus: false`,
 	p.ReplicaSelectionPolicy = ParamItem{
 		Key:          "proxy.replicaSelectionPolicy",
 		Version:      "2.3.0",
-		DefaultValue: "look_aside",
+		DefaultValue: "latency_weighted",
 		Doc:          "Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.",
 		Export:       true,
 	}
@@ -3460,7 +3460,7 @@ please adjust in embedded Milvus: false`,
 	p.LatencyWeightedMinShare.Init(base.mgr)
 
 	p.HedgingEnabled = ParamItem{
-		Key: "proxy.hedging.enabled", DefaultValue: "false", Version: "3.0.0",
+		Key: "proxy.hedging.enabled", DefaultValue: "true", Version: "3.0.0",
 		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.", Export: true,
 	}
 	p.HedgingEnabled.Init(base.mgr)
@@ -3797,7 +3797,7 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
@@ -6050,9 +6050,10 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0",
+		DefaultValue: "0.15",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
