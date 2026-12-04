@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -328,11 +329,6 @@ func TestRepeatedLiveSplitWithWrites(t *testing.T) {
 	n := c.threshold + c.threshold/2
 	c.write(t, 0, n, false)
 	c.flush(t)
-	appendRequest := func() object {
-		return object{"data": []object{{"id": 1, "tags": []int{7}}}, "partialUpdate": true, "fieldOps": []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}}}
-	}
-	_, err := c.do(t.Context(), "entities/upsert", appendRequest(), c.collection+"_append")
-	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	var cycles atomic.Int64
 	const workers = 4
@@ -354,12 +350,27 @@ func TestRepeatedLiveSplitWithWrites(t *testing.T) {
 			t.Errorf("concurrent writer/Strong reader: %v", err)
 		}
 	}()
+	// Submit one logical relative update after the physical source fence. Its
+	// Strong read may still use the old topology while the WAL rejects writes.
+	// Verify the server's own handoff applies the operand exactly once.
+	var fenced *datapb.ShardSplitTaskInfo
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		tasks, err := c.tasks(ctx)
+		if assert.NoError(check, err) && assert.Len(check, tasks, 1) {
+			task := tasks[0]
+			if assert.NotZero(check, task.FenceTimeTick) &&
+				assert.Contains(check, []datapb.ShardSplitTaskState{datapb.ShardSplitTaskState_ShardSplitFencing, datapb.ShardSplitTaskState_ShardSplitActivating}, task.State) {
+				fenced = task
+			}
+		}
+	}, 4*time.Minute, 50*time.Millisecond)
+	t.Logf("submitting one ARRAY_APPEND during %s with source fence %d", fenced.State, fenced.FenceTimeTick)
+	_, err := c.do(ctx, "entities/upsert", object{"data": []object{{"id": 1, "tags": []int{7}}}, "partialUpdate": true, "fieldOps": []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}}}, "")
+	require.NoError(t, err)
 	first := c.await(t, 1, done)[0]
 	firstCycles := cycles.Load()
 	require.Positive(t, firstCycles, "no concurrent DML/query round trip before first split completed")
 	c.search(t)
-	_, err = c.do(t.Context(), "entities/upsert", appendRequest(), c.collection+"_append")
-	require.NoError(t, err)
 	r, err := c.query(t.Context(), "id == 1", "tags")
 	require.NoError(t, err)
 	require.Len(t, r, 1)
@@ -506,10 +517,8 @@ func TestFirstStrongReadAndPartialUpdateOnIdleSplitTarget(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Empty(t, rows[0]["tags"])
 	c.search(t)
-	for range 2 {
-		_, err = c.do(t.Context(), "entities/upsert", object{"data": []object{{"id": pk, "tags": []int{11}}}, "partialUpdate": true, "fieldOps": []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}}}, c.collection+"_first")
-		require.NoError(t, err)
-	}
+	_, err = c.do(t.Context(), "entities/upsert", object{"data": []object{{"id": pk, "tags": []int{11}}}, "partialUpdate": true, "fieldOps": []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}}}, "")
+	require.NoError(t, err)
 	rows, err = c.query(t.Context(), expr, "tags")
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
