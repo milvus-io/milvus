@@ -27,7 +27,7 @@ func TestDirectoryStreamDirectSubscription(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return sub.Snapshot().Valid }, time.Second, time.Millisecond)
-	d.Set("p_1v0", 7, &qviews.QueryViewVersion{QueryVersion: 10}, false)
+	d.Set("p_1v0", 7, &qviews.QueryViewVersion{QueryVersion: 10}, nil, false)
 	require.Eventually(t, func() bool {
 		s := sub.Snapshot()
 		return len(s.Replicas) == 1 && s.Replicas[0].MaxUpViewVersion.QueryVersion == 10
@@ -42,7 +42,7 @@ func TestDirectoryStreamDirectSubscription(t *testing.T) {
 	require.Eventually(t, func() bool { return sibling.Snapshot().Valid }, time.Second, time.Millisecond)
 	require.NoError(t, sub.Close())
 	before := callbacks.Load()
-	d.Set("p_1v0", 8, &qviews.QueryViewVersion{}, false)
+	d.Set("p_1v0", 8, &qviews.QueryViewVersion{}, nil, false)
 	require.Eventually(t, func() bool { return len(sibling.Snapshot().Replicas) == 2 }, time.Second, time.Millisecond)
 	require.Equal(t, before, callbacks.Load())
 	require.False(t, sub.Snapshot().Valid)
@@ -84,7 +84,7 @@ func TestDirectoryStreamSubscriptionValidation(t *testing.T) {
 func TestDirectoryStreamDefersInitialSnapshotDuringPreparation(t *testing.T) {
 	d := newReplicaDirectory()
 	defer d.Close()
-	d.Set("p_1v0", 1, nil, true)
+	d.Set("p_1v0", 1, nil, nil, true)
 	stream := d.AcquireStream(t.Context(), "p", nil)
 	defer stream.Close()
 	sub, err := stream.Subscribe(t.Context(), "p_1v0", func(qviews.ReplicaSnapshot) {})
@@ -95,19 +95,19 @@ func TestDirectoryStreamDefersInitialSnapshotDuringPreparation(t *testing.T) {
 	require.Eventually(t, func() bool { return other.Snapshot().Valid }, time.Second, time.Millisecond)
 	require.False(t, sub.Snapshot().Valid)
 	version := qviews.QueryViewVersion{QueryVersion: 10}
-	d.Set("p_1v0", 1, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
 	require.Eventually(t, func() bool { return len(sub.Snapshot().Replicas) == 1 }, time.Second, time.Millisecond)
 	require.Equal(t, version, sub.Snapshot().Replicas[0].MaxUpViewVersion)
 
 	// A later replacement preparing does not hide retirement from existing readers.
-	d.Set("p_1v0", 1, nil, true)
+	d.Set("p_1v0", 1, nil, nil, true)
 	require.Eventually(t, func() bool { s := sub.Snapshot(); return s.Valid && len(s.Replicas) == 0 }, time.Second, time.Millisecond)
 	// A new physical registration sharing that VChannel must still wait for its
 	// own initialization, even though its sibling already consumed an empty list.
 	next, err := stream.Subscribe(t.Context(), "p_1v0", func(qviews.ReplicaSnapshot) {})
 	require.NoError(t, err)
 	require.False(t, next.Snapshot().Valid)
-	d.Set("p_1v0", 1, nil, false) // preparation failed or was released
+	d.Set("p_1v0", 1, nil, nil, false) // preparation failed or was released
 	require.Eventually(t, func() bool { return next.Snapshot().Valid }, time.Second, time.Millisecond)
 	require.Empty(t, next.Snapshot().Replicas)
 }

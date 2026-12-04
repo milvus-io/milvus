@@ -118,7 +118,7 @@ func TestSegmentResourceExternalManifestMismatch(t *testing.T) {
 		}).Build()
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(error) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:

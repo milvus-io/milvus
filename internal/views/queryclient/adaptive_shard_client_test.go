@@ -1142,3 +1142,31 @@ func TestOverloadExtraAttemptBudgetSharedAcrossOpenCalls(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Len(t, dispatched, 3, "a stream restart must not grant another overload failover")
 }
+
+func TestAdaptivePreparationFailureTriesOtherReplica(t *testing.T) {
+	for _, allFail := range []bool{false, true} {
+		planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			if allFail || shard.ReplicaID == 1 {
+				return nil, viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(merr.ErrSegcoreUnsupported).Err())
+			}
+			return adaptiveTestPlan(shard), nil
+		}}
+		client := adaptiveTestClient(planner, &adaptiveTestService{search: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+		}})
+		client.selectionConfig = func() ReplicaSelectionConfig {
+			cfg := adaptiveTestConfig()
+			cfg.HedgeEnabled = false
+			return cfg
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+		cancel()
+		if allFail {
+			require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
+		} else {
+			require.NoError(t, err)
+			require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+		}
+	}
+}

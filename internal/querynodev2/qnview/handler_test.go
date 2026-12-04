@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ---------------------------------------------------------------------------
@@ -384,10 +385,11 @@ func TestQNHandler_SegmentManagerCallback_Unrecoverable(t *testing.T) {
 	key := view.QueryViewKey()
 	req, _ := mgr.getAcquired(key)
 
-	req.OnUnrecoverable()
+	req.OnUnrecoverable(merr.Wrap(merr.ErrSegcoreUnsupported, "backend is unavailable"))
 
 	require.Equal(t, 1, rc.count())
 	assert.Equal(t, qviews.QueryViewStateUnrecoverable, rc.last().State())
+	require.ErrorIs(t, merr.Error(rc.last().IntoProto().GetMeta().GetPreparationFailure()), merr.ErrSegcoreUnsupported)
 }
 
 // ---------------------------------------------------------------------------
@@ -708,7 +710,7 @@ func TestFailedPrepareReplacementAcquiresBeforeRelease(t *testing.T) {
 		h.ApplyViews([]handler.ApplyView{{View: old, OnReport: collector.onReport}})
 		req := requests[old.QueryViewKey()]
 		req.OnReady(map[int64][]int64{10: {1000, 1001}})
-		req.OnUnrecoverable()
+		req.OnUnrecoverable(nil)
 		require.Len(t, requests, 1, "failure alone must not release successful loads")
 		meta := buildHandlerTestMeta(1)
 		meta.Version.QueryVersion = 2 // Same materialization, different holder.

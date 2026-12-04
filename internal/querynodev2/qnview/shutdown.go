@@ -20,7 +20,7 @@ func (h *QNQueryViewHandler) beginStopping() []<-chan struct{} {
 		for _, entry := range shard.views {
 			dropped = append(dropped, entry.dropped)
 			if entry.sm.State() == qviews.QueryViewStatePreparing {
-				entry.sm.OnUnrecoverable()
+				entry.sm.OnUnrecoverable(nil)
 				shard.consumeReportAndCleanup(entry.View.QueryViewKey(), entry)
 				// Unrecoverable normally retains partial resources for a successor.
 				// A stopping node will not prepare successors, so release locally.

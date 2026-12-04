@@ -12,7 +12,46 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestQueryProgress(t *testing.T) {
+	ctx := context.Background()
+	store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	cfg := &loadmgr.LoadConfig{CollectionID: 1, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}, {ReplicaID: 11}}}
+	require.NoError(t, store.Put(ctx, cfg))
+	version := store.GetConfigVersion(1)
+	stats := map[qviews.ShardID]*coordview.ShardStats{}
+	var duringSnapshot func()
+	patch := mockey.Mock((*coordview.ShardViewRegistry).SnapshotForShards).To(func(_ *coordview.ShardViewRegistry, _ []qviews.ShardID) *coordview.ShardViewSnapshot {
+		if duringSnapshot != nil {
+			duringSnapshot()
+		}
+		return coordview.NewShardViewSnapshot(1, stats)
+	}).Build()
+	defer patch.UnPatch()
+	check := func(want bool) {
+		t.Helper()
+		require.Equal(t, want, GetForQuery(store, &coordview.ShardViewRegistry{}, 1, []string{"v0", "v1"}).Ready())
+		require.False(t, Get(store, &coordview.ShardViewRegistry{}, 1, []string{"v0", "v1"}).Ready(), "query routing must not mark full loading complete")
+	}
+	check(false)
+	stats[qviews.ShardID{ReplicaID: 10, VChannel: "v0"}] = &coordview.ShardStats{UpVersion: &qviews.QueryViewVersion{}, UpLoadInfoVersion: version}
+	stats[qviews.ShardID{ReplicaID: 10, VChannel: "v1"}] = &coordview.ShardStats{PreparationFailure: &coordview.ViewPreparationFailure{LoadInfoVersion: version}}
+	check(false) // The second replica may still serve v1.
+	stats[qviews.ShardID{ReplicaID: 11, VChannel: "v1"}] = &coordview.ShardStats{PreparationFailure: &coordview.ViewPreparationFailure{LoadInfoVersion: version + 1}}
+	check(false) // Failure for another load configuration is not applicable.
+	stats[qviews.ShardID{ReplicaID: 11, VChannel: "v1"}].PreparationFailure.LoadInfoVersion = version
+	check(true) // The query planner can now return v1's exact-schema failure.
+	stats[qviews.ShardID{ReplicaID: 11, VChannel: "v1"}] = &coordview.ShardStats{UpVersion: &qviews.QueryViewVersion{}, UpLoadInfoVersion: version}
+	check(true) // Different replicas may serve different channels.
+	duringSnapshot = func() {
+		cfg.LoadFields = []*viewpb.LoadFieldConfig{{FieldId: 100}}
+		require.NoError(t, store.Put(ctx, cfg))
+	}
+	check(false)
+}
 
 func TestProgress(t *testing.T) {
 	// Keep real persistence and versioning; mock the registry snapshot to
@@ -149,4 +188,31 @@ func TestProgress(t *testing.T) {
 	require.NoError(t, store.Put(ctx, cfg))
 	channels = []string{"v0"}
 	check(t, 0)
+}
+
+func TestLoadProgressPreservesFailureGeneration(t *testing.T) {
+	store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	cfg := &loadmgr.LoadConfig{CollectionID: 1, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10, ResourceGroup: "rg1"}}}
+	require.NoError(t, store.Put(t.Context(), cfg))
+	version := store.GetConfigVersion(1)
+	failure := &coordview.ViewPreparationFailure{LoadInfoVersion: version, SchemaVersion: 2, Version: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 3}}, Err: merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable")}
+	stat := &coordview.ShardStats{PreparationFailure: failure}
+	patch := mockey.Mock((*coordview.ShardViewRegistry).SnapshotForShards).To(func(_ *coordview.ShardViewRegistry, _ []qviews.ShardID) *coordview.ShardViewSnapshot {
+		return coordview.NewShardViewSnapshot(1, map[qviews.ShardID]*coordview.ShardStats{{ReplicaID: 10, VChannel: "v0"}: stat})
+	}).Build()
+	defer patch.UnPatch()
+	registry := &coordview.ShardViewRegistry{}
+	channels := []string{"v0"}
+	require.ErrorIs(t, Get(store, registry, 1, channels).Err, merr.ErrSegcoreUnsupported)
+	require.NoError(t, GetInResourceGroup(store, registry, 1, channels, "rg2").Err)
+	require.NoError(t, GetAtSchemaVersion(store, registry, 1, channels, 1).Err)
+	require.ErrorIs(t, GetAtSchemaVersion(store, registry, 1, channels, 2).Err, merr.ErrSegcoreUnsupported)
+	require.NoError(t, GetAtVersions(store, registry, 1, channels, 2, qviews.DataVersion{StreamingVersion: 4}).Err)
+	stat.UpVersion = &qviews.QueryViewVersion{}
+	stat.UpLoadInfoVersion = version
+	require.NoError(t, Get(store, registry, 1, channels).Err, "serving generation wins over a later preparation failure")
+	stat.UpVersion = nil
+	failure.LoadInfoVersion++
+	require.NoError(t, Get(store, registry, 1, channels).Err, "another configuration's failure must not leak")
 }

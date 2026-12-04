@@ -1,10 +1,13 @@
 package coordview
 
 import (
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // CoordQueryViewStateMachine manages the lifecycle state machine of a single
@@ -131,7 +134,9 @@ func RecoverCoordQueryViewStateMachineWithRef(view *viewpb.QueryViewOfShard, ref
 		// Re-push Down to SN.
 		sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateDown)
 	case qviews.QueryViewStateUnrecoverable:
-		// Stable state; wait for Manager to call EnterDropping.
+		if failure := view.GetMeta().GetPreparationFailure(); failure != nil && !merr.Ok(failure) {
+			sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateUnrecoverable)
+		}
 	default:
 		panic("coordview: invalid recovered state: " + recoveredState.String())
 	}
@@ -243,7 +248,7 @@ func (sm *CoordQueryViewStateMachine) OnNodeStateReported(report qviews.QueryVie
 func (sm *CoordQueryViewStateMachine) EnterUnrecoverable() {
 	switch sm.state {
 	case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady, qviews.QueryViewStateUp:
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(nil)
 	}
 }
 
@@ -258,8 +263,11 @@ func (sm *CoordQueryViewStateMachine) OnQueryNodeLost(node qviews.QueryNode) {
 	}
 
 	switch sm.state {
+	case qviews.QueryViewStateUp, qviews.QueryViewStateDown:
+		// Stop new plans targeting the lost session without interrupting held references.
+		sm.EnterDownWithControl(&viewpb.QueryViewControl{PreemptServingLease: true})
 	case qviews.QueryViewStatePreparing:
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(nil)
 	case qviews.QueryViewStateDropping:
 		sm.qnStates[node.ID] = qviews.QueryViewStateDropped
 		if sm.allNodesDropped() {
@@ -325,7 +333,7 @@ func (sm *CoordQueryViewStateMachine) ConsumeFlush() queryViewFlush {
 //   - All ready, SN=Up (recovery fast-forward) → Up (persist Up).
 func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtWorkNode) {
 	if report.State() == qviews.QueryViewStateUnrecoverable {
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(report.IntoProto().GetMeta().GetPreparationFailure())
 		return
 	}
 	if !sm.allNodesReady() {
@@ -348,7 +356,7 @@ func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtW
 //   - SN not Up → re-push Up.
 func (sm *CoordQueryViewStateMachine) handleReady(report qviews.QueryViewAtWorkNode) {
 	if report.State() == qviews.QueryViewStateUnrecoverable {
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(report.IntoProto().GetMeta().GetPreparationFailure())
 		return
 	}
 	if !sm.isSNReport(report) {
@@ -368,7 +376,7 @@ func (sm *CoordQueryViewStateMachine) handleReady(report qviews.QueryViewAtWorkN
 //   - Up → Down is handled by EnterDown, not node reports.
 func (sm *CoordQueryViewStateMachine) handleUp(report qviews.QueryViewAtWorkNode) {
 	if report.State() == qviews.QueryViewStateUnrecoverable {
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(report.IntoProto().GetMeta().GetPreparationFailure())
 	}
 }
 
@@ -380,7 +388,7 @@ func (sm *CoordQueryViewStateMachine) handleUp(report qviews.QueryViewAtWorkNode
 //   - SN not Down → re-push Down.
 func (sm *CoordQueryViewStateMachine) handleDown(report qviews.QueryViewAtWorkNode) {
 	if report.State() == qviews.QueryViewStateUnrecoverable {
-		sm.transitionToUnrecoverable()
+		sm.transitionToUnrecoverable(report.IntoProto().GetMeta().GetPreparationFailure())
 		return
 	}
 	if !sm.isSNReport(report) {
@@ -412,10 +420,20 @@ func (sm *CoordQueryViewStateMachine) handleDropping(report qviews.QueryViewAtWo
 
 // transitionToUnrecoverable persists Unrecoverable and stays.
 // The Manager must call EnterDropping to advance to Dropping.
-func (sm *CoordQueryViewStateMachine) transitionToUnrecoverable() {
+func (sm *CoordQueryViewStateMachine) transitionToUnrecoverable(failure *commonpb.Status) {
+	// A worker can abandon a view for a transient reason (for example,
+	// its manifest was replaced). Only publish the capability failure.
+	publishFailure := errors.Is(merr.Error(failure), merr.ErrSegcoreUnsupported)
+	if publishFailure {
+		sm.view = sm.viewWithState(qviews.QueryViewState(sm.view.Meta.State))
+		sm.view.Meta.PreparationFailure = proto.Clone(failure).(*commonpb.Status)
+	}
 	sm.state = qviews.QueryViewStateUnrecoverable
 	sm.pending.Persist = sm.viewWithState(qviews.QueryViewStateUnrecoverable)
 	sm.pending.Sync = nil
+	if publishFailure {
+		sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateUnrecoverable)
+	}
 }
 
 // --- Helpers ---
@@ -424,7 +442,7 @@ func (sm *CoordQueryViewStateMachine) transitionToUnrecoverable() {
 // SN is always included. QNs are included for Preparing and Dropped (states that
 // require all nodes to acknowledge), excluded for Up and Down (SN-only transitions).
 func (sm *CoordQueryViewStateMachine) syncViewsForState(state qviews.QueryViewState) []qviews.QueryViewAtWorkNode {
-	includeQN := state != qviews.QueryViewStateUp && state != qviews.QueryViewStateDown
+	includeQN := state != qviews.QueryViewStateUp && state != qviews.QueryViewStateDown && state != qviews.QueryViewStateUnrecoverable
 
 	meta := proto.Clone(sm.view.Meta).(*viewpb.QueryViewMeta)
 	meta.State = viewpb.QueryViewState(state)

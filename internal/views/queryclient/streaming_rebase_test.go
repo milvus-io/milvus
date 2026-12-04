@@ -81,10 +81,10 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 				channels := []string{"p_1v0", "p_1v1"}
 				version := qviews.QueryViewVersion{QueryVersion: 1}
 				for index, channel := range channels {
-					directory.Set(channel, 1, &version, false)
+					directory.Set(channel, 1, &version, nil, false)
 					replicas := 1
 					if index == 0 {
-						directory.Set(channel, 2, &version, false)
+						directory.Set(channel, 2, &version, nil, false)
 						replicas++
 					}
 					route, err := router.route(channel)
@@ -449,9 +449,9 @@ func TestStreamingProxyRetryPrefersUntriedReplica(t *testing.T) {
 			t.Run(fmt.Sprintf("query_%t/alternative_%t", query, alternative), func(t *testing.T) {
 				router, directory := newTestReplicaRouter(t)
 				version := qviews.QueryViewVersion{QueryVersion: 1}
-				directory.Set("p_1v0", 1, &version, false)
+				directory.Set("p_1v0", 1, &version, nil, false)
 				if alternative {
-					directory.Set("p_1v0", 2, &version, false)
+					directory.Set("p_1v0", 2, &version, nil, false)
 				}
 				route, err := router.route("p_1v0")
 				require.NoError(t, err)
@@ -695,7 +695,7 @@ func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 			router, directory := newTestReplicaRouter(t)
 			version := qviews.QueryViewVersion{QueryVersion: 1}
 			for _, replica := range []int64{1, 2} {
-				directory.Set("p_1v0", replica, &version, false)
+				directory.Set("p_1v0", replica, &version, nil, false)
 			}
 			route, err := router.route("p_1v0")
 			require.NoError(t, err)
@@ -834,8 +834,8 @@ func TestStreamingShardFailsOverDiscoveredReplicas(t *testing.T) {
 			query := scenario.query
 			router, directory := newTestReplicaRouter(t)
 			version := qviews.QueryViewVersion{QueryVersion: 1}
-			directory.Set("p_1v0", 1, &version, false)
-			directory.Set("p_1v0", 2, &version, false)
+			directory.Set("p_1v0", 1, &version, nil, false)
+			directory.Set("p_1v0", 2, &version, nil, false)
 			route, err := router.route("p_1v0")
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)

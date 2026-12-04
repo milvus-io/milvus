@@ -109,7 +109,7 @@ a replacement when DataVersion advances, even if membership is unchanged.
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
-| Down | Higher-version view of the same schema confirms Up / published read schema supersedes this generation / ReleaseCollection | Persist Down to ETCD; push Down to SN |
+| Down | Higher-version view of the same schema confirms Up / published read schema supersedes this generation / ReleaseCollection / assigned QN session is lost | Persist Down to ETCD; push Down to SN |
 | Unrecoverable | Any node reports Unrecoverable | Persist Unrecoverable to ETCD |
 
 **Possible Peer States (and Coord's reaction):**
@@ -171,11 +171,18 @@ a replacement when DataVersion advances, even if membership is unchanged.
 - Manager calls `EnterUnrecoverable` from Preparing, Ready, or Up, for example
   when preempting an in-flight view or handling RequestRelease.
 
-> Note: QueryNode loss is delivered to Coord only for active QN-targeted syncs via `OnQueryNodeLost`. In Preparing it makes the view Unrecoverable; in Dropping it counts that QN cleanup as complete. SN is bound to the vchannel and never experiences "node lost" from Coord's per-view perspective; SN unavailability is handled at the channel assignment level.
+QueryCoord watches QueryNode sessions independently of active syncs so recovered
+Up views are covered. A lost session disables new leases for its Up or Down views
+while existing references drain. In Preparing it makes the view Unrecoverable.
+In Dropping the syncer counts the missing QueryNode's cleanup as complete.
+StreamingNode loss is handled by channel assignment.
 
 **Automatic Behavior:**
 1. Persist Unrecoverable to ETCD (if not already persisted).
-2. If the shard has already received RequestRelease, the Manager immediately advances to Dropping, including when a node reports a failure after the release started. Otherwise, wait for the Manager to generate a replacement view before releasing protected resources.
+2. For a reported unsupported capability, persist the original status and send it
+   to SN. Keep the notification available for replay if SN changes owners. SN can
+   report the failure during planning without acquiring the failed view's resources.
+3. If the shard has already received RequestRelease, the Manager immediately advances to Dropping, including when a node reports a failure after the release started. Otherwise, wait for the Manager to generate a replacement view before releasing protected resources.
 
 **Transitions:**
 

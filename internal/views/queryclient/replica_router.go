@@ -100,11 +100,11 @@ func (r *replicaRoute) hasAvailableReplica(ctx context.Context) (bool, error) {
 // A permanently unavailable candidate is retried only after its advertised
 // maximum or QN session directory changes. The caller additionally rejects
 // plans containing dead nodes.
-func (r *replicaRoute) nextReplica(ctx context.Context, tried map[qviews.Replica]bool, sessionChanged <-chan struct{}, checkLoad func(context.Context) (time.Time, error)) (qviews.Replica, bool, error) {
-	return r.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, nil)
+func (r *replicaRoute) nextReplica(ctx context.Context, tried map[qviews.Replica]bool, sessionChanged <-chan struct{}, checkLoad func(context.Context) (time.Time, error), failures map[qviews.Replica]error) (qviews.Replica, bool, error) {
+	return r.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, nil, failures)
 }
 
-func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qviews.Replica]bool, sessionChanged <-chan struct{}, checkLoad func(context.Context) (time.Time, error), selectReplica func([]qviews.Replica) qviews.Replica) (qviews.Replica, bool, error) {
+func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qviews.Replica]bool, sessionChanged <-chan struct{}, checkLoad func(context.Context) (time.Time, error), selectReplica func([]qviews.Replica) qviews.Replica, failures map[qviews.Replica]error) (qviews.Replica, bool, error) {
 	for {
 		select {
 		case <-sessionChanged:
@@ -120,6 +120,10 @@ func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qv
 			return qviews.Replica{}, false, merr.Wrap(merr.ErrServiceNotReady, "replica router closed")
 		}
 		snapshot, changed := r.snapshot, r.changed
+		if err := allCandidatesFailed(snapshot, failures); err != nil {
+			r.mu.Unlock()
+			return qviews.Replica{}, false, err
+		}
 		retry := false
 		if snapshot.Valid {
 			var eligible []qviews.Replica
@@ -227,4 +231,22 @@ func (r *replicaRoute) hasUntried(tried map[qviews.Replica]bool) bool {
 		}
 	}
 	return false
+}
+
+// A transiently unavailable or newly published candidate still gets a chance.
+func allCandidatesFailed(snapshot qviews.ReplicaSnapshot, failures map[qviews.Replica]error) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	if !snapshot.Valid || len(snapshot.Replicas) == 0 {
+		return nil
+	}
+	var failure error
+	for _, candidate := range snapshot.Replicas {
+		failure = failures[candidate]
+		if failure == nil {
+			return nil
+		}
+	}
+	return failure
 }

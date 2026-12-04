@@ -303,7 +303,7 @@ func (s *EventStream) handleCreate(resp *streamingpb.CreateReplicaWatchSubscript
 
 func (s *EventStream) handleSnapshot(resp *streamingpb.ReplicaWatchSnapshot) {
 	if sub := s.getSubscription(resp.GetSubscriptionId()); sub != nil {
-		sub.handle(qviews.ReplicaSnapshot{Valid: true, Replicas: qviews.ReplicasFromProto(resp.GetSnapshot().GetReplicas())})
+		sub.handle(qviews.ReplicaSnapshot{Valid: true, Replicas: qviews.ReplicasFromProto(resp.GetSnapshot())})
 	}
 }
 

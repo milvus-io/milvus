@@ -41,7 +41,7 @@ func TestLazyQNSegmentManagerNilCallbacksUseNodeScheduler(t *testing.T) {
 	mgr := &lazyQNSegmentManager{scheduler: scheduler}
 	unrecoverable := make(chan struct{}, 1)
 	dropped := make(chan struct{}, 1)
-	mgr.Acquire(qnview.AcquireSegments{OnUnrecoverable: func() { unrecoverable <- struct{}{} }})
+	mgr.Acquire(qnview.AcquireSegments{OnUnrecoverable: func(error) { unrecoverable <- struct{}{} }})
 	mgr.Release(qnview.ReleaseSegments{OnDropped: func() { dropped <- struct{}{} }})
 
 	select {

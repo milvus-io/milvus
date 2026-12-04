@@ -266,6 +266,7 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		UpBySchema:      make(map[int32]SchemaUpView),
 	}
 	resident := make(map[int64]struct{})
+	var failedVersion *qviews.QueryViewVersion
 
 	for _, sm := range m.views {
 		for _, node := range sm.View().GetQueryNode() {
@@ -278,6 +279,11 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 
 		version := sm.Version()
 		switch sm.State() {
+		case qviews.QueryViewStateUnrecoverable:
+			if failure := sm.View().GetMeta().GetPreparationFailure(); failure != nil && !merr.Ok(failure) && (failedVersion == nil || version.GT(*failedVersion)) {
+				failedVersion = &version
+				stats.PreparationFailure = &ViewPreparationFailure{Version: version, LoadInfoVersion: sm.View().GetMeta().GetLoadInfoVersion(), SchemaVersion: sm.View().GetMeta().GetSchemaVersion(), Err: merr.Error(failure)}
+			}
 		case qviews.QueryViewStateUp:
 			schema := sm.View().GetMeta().GetSchemaVersion()
 			if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {
@@ -576,8 +582,8 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 		m.processStateMachine(preparing)
 	}
 
-	// Advance all Unrecoverable views (preempted or naturally failed) to
-	// Dropping so their Dropped sync is batched with the new Preparing sync.
+	// Batch obsolete views' cleanup with the new Preparing sync.
+	// Keep explicit failures visible until a replacement has a result.
 	m.views[sm.Version()] = sm
 	m.advanceUnrecoverableToDropping()
 	qvobserve.Observe(ctx, qvobserve.CoordViewCreatedEvent{CollectionID: m.collectionIDForStateMachine(sm), View: m.keyForStateMachine(sm), State: sm.State()})
@@ -721,10 +727,7 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		if m.upView == sm {
 			m.refreshNewestUpLocked()
 		}
-		// A late failure must not strand an explicitly released view.
-		// Loaded shards retain Unrecoverable views until AddPreparing can
-		// batch their cleanup with the replacement.
-		if m.releaseRequested {
+		if failure := sm.View().GetMeta().GetPreparationFailure(); m.releaseRequested || (failure != nil && !merr.Ok(failure)) {
 			m.advanceUnrecoverableToDropping()
 		}
 
@@ -739,18 +742,36 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 	}
 }
 
-// advanceUnrecoverableToDropping advances all Unrecoverable views to Dropping.
-// This batches the Dropped sync with whatever operation triggered it
-// (AddPreparing or RequestRelease), reducing the number of sync round-trips.
+// advanceUnrecoverableToDropping retires obsolete failed views. Keep the newest
+// explicit result per schema until replacement succeeds or fails, so directory
+// snapshot coalescing cannot erase a failure during repeated preparation.
 //
 // Must be called under m.mu.
 func (m *ShardViewManager) advanceUnrecoverableToDropping() {
 	latest := m.latestViewLocked()
+	results := make(map[int32]*CoordQueryViewStateMachine)
+	if !m.releaseRequested && latest != nil {
+		for _, sm := range m.views {
+			meta := sm.View().GetMeta()
+			if meta.GetLoadInfoVersion() != latest.View().GetMeta().GetLoadInfoVersion() || (m.publishedSchema != nil && meta.GetSchemaVersion() < *m.publishedSchema) {
+				continue
+			}
+			failure := meta.GetPreparationFailure()
+			explicitFailure := sm.State() == qviews.QueryViewStateUnrecoverable && failure != nil && !merr.Ok(failure)
+			if sm.State() != qviews.QueryViewStateUp && !explicitFailure {
+				continue
+			}
+			previous := results[meta.GetSchemaVersion()]
+			if previous == nil || sm.Version().GT(previous.Version()) {
+				results[meta.GetSchemaVersion()] = sm
+			}
+		}
+	}
 	for _, sm := range m.views {
 		if sm.State() == qviews.QueryViewStateUnrecoverable {
 			// Keep the latest failed version until its replacement is registered.
 			// A delayed Up report for an older view must not discard this base.
-			if !m.releaseRequested && sm == latest {
+			if !m.releaseRequested && (sm == latest || results[sm.View().GetMeta().GetSchemaVersion()] == sm) {
 				continue
 			}
 			key := m.keyForStateMachine(sm)
@@ -919,6 +940,11 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 }
 
 func syncResponseCompletesTarget(target, reported qviews.QueryViewState) bool {
+	// SN keeps the preparation failure in memory. Replay it on a new owner
+	// until a Dropped command replaces this entry.
+	if target == qviews.QueryViewStateUnrecoverable {
+		return false
+	}
 	if reported == qviews.QueryViewStateUnrecoverable {
 		return true
 	}
@@ -934,6 +960,21 @@ func syncResponseCompletesTarget(target, reported qviews.QueryViewState) bool {
 		return reported == qviews.QueryViewStateDropped
 	default:
 		return false
+	}
+}
+
+// OnQueryNodeLost also covers recovered Up views that have no pending sync.
+func (m *ShardViewManager) OnQueryNodeLost(node qviews.QueryNode) {
+	m.mu.Lock()
+	versions := make([]qviews.QueryViewVersion, 0, len(m.views))
+	for version, sm := range m.views {
+		if _, contains := sm.qnStates[node.ID]; contains {
+			versions = append(versions, version)
+		}
+	}
+	m.mu.Unlock()
+	for _, version := range versions {
+		m.makeOnQueryNodeLost(version)(node)
 	}
 }
 

@@ -522,14 +522,14 @@ func newDQLRetryClient(t *testing.T, phase string, loadInfo queryclient.LoadInfo
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	directory := snview.NewReplicaDirectoryForTest()
-	publishReplica := func() { directory.Set("v0", 1, &qviews.QueryViewVersion{}, false) }
+	publishReplica := func() { directory.Set("v0", 1, &qviews.QueryViewVersion{}, nil, false) }
 	client := &dqlRetryClient{server: server, publishReplica: publishReplica}
 	switch phase {
 	case "unloaded":
 		server.loaded.Store(false)
 	case "initializing":
 		client.subscribed = make(chan struct{})
-		directory.Set("v0", 1, nil, true)
+		directory.Set("v0", 1, nil, nil, true)
 	default:
 		publishReplica()
 	}

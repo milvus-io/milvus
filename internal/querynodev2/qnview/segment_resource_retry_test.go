@@ -71,6 +71,25 @@ func TestSegmentResourceRetryBackoff(t *testing.T) {
 	}
 }
 
+func TestUnsupportedPreparationFailsViewWithoutRetry(t *testing.T) {
+	runResourceSchedulingTest(t, "unsupported node capability fails this view", func(t *testing.T, f *resourceSchedulingFixture) {
+		binding := f.r.bindings[0]
+		cause := merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable")
+		var reported error
+		binding.view.req.OnUnrecoverable = func(err error) { reported = err }
+		f.onPrepare = func(*segmentBinding) error { return cause }
+		f.wake()
+		f.runNext()
+		require.ErrorIs(t, reported, merr.ErrSegcoreUnsupported)
+		require.True(t, binding.view.failed)
+		require.False(t, binding.reported)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 1, f.prepares)
+		require.Nil(t, f.r.retryTimer)
+	})
+}
+
 func TestSegmentResourceRetryBackoffIsolation(t *testing.T) {
 	runResourceSchedulingTest(t, "a new binding does not inherit another binding's capped delay", func(t *testing.T, f *resourceSchedulingFixture) {
 		first := f.r.bindings[0]

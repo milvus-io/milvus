@@ -133,6 +133,38 @@ func receiveReadinessSync(t *testing.T, s *readinessSyncer, state qviews.QueryVi
 	}
 }
 
+func TestEnsureCollectionReadyAllowsExplicitFailurePlanning(t *testing.T) {
+	channel := "by-dev-rootcoord-dml_100v0"
+	view := testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1000, VChannel: channel})
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+	view.Meta.PreparationFailure = merr.Status(merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable"))
+	s, _, _ := newReadinessTestServer(t, view)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	status, err := s.EnsureCollectionReady(ctx, readinessRequest(channel))
+	require.NoError(t, merr.CheckRPCCall(status, err), "query planning must be allowed to return the exact-schema failure")
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().DescribeCollection(mock.Anything, int64(100)).Return(testDescribeCollection(100, []string{channel}), nil).Times(4)
+	s.broker = broker
+	previousCache := meta.GlobalFailedLoadCache
+	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
+	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
+	collections, err := s.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{CollectionIDs: []int64{100}})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(collections.Status), merr.ErrSegcoreUnsupported)
+	partitions, err := s.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{CollectionID: 100, PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(partitions.Status), merr.ErrSegcoreUnsupported)
+	allCollections, err := s.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{})
+	require.NoError(t, merr.CheckRPCCall(allCollections, err))
+	allPartitions, err := s.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{CollectionID: 100})
+	require.NoError(t, merr.CheckRPCCall(allPartitions, err))
+	// Schema/refresh readiness still requires a serving view.
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelLoad()
+	require.ErrorIs(t, s.waitCollectionReadyAtSchemaVersion(loadCtx, readinessRequest(channel), view.Meta.SchemaVersion), context.DeadlineExceeded)
+}
+
 func TestEnsureCollectionReadyWakesFromStreamingNodeUp(t *testing.T) {
 	first, second := "by-dev-rootcoord-dml_100v0", "by-dev-rootcoord-dml_100v1"
 	s, _, syncer := newReadinessTestServer(t, testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1000, VChannel: first}))

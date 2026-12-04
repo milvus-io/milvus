@@ -15,7 +15,97 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestPreparationFailureTriesOtherReplicas(t *testing.T) {
+	for _, mode := range []string{"healthy", "recovering", "all_failed"} {
+		t.Run(mode, func(t *testing.T) {
+			r, d := newTestReplicaRouter(t)
+			version := qviews.QueryViewVersion{QueryVersion: 1}
+			d.Set("p_1v0", 1, nil, &version, false)
+			if mode == "all_failed" {
+				d.Set("p_1v0", 2, nil, &version, false)
+			} else {
+				d.Set("p_1v0", 2, &version, nil, false)
+			}
+			route, err := r.route("p_1v0")
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)
+			route.mu.Lock()
+			for i, replica := range route.snapshot.Replicas {
+				if replica.ReplicaID == 1 {
+					route.next = uint64(i)
+				}
+			}
+			route.mu.Unlock()
+			attempts := map[int64]int{}
+			failure := viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(merr.Wrap(merr.ErrSegcoreUnsupported, "backend unavailable")).Err())
+			planPatch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				attempts[id.ReplicaID]++
+				if id.ReplicaID == 1 || mode == "all_failed" {
+					return nil, failure
+				}
+				if mode == "recovering" && attempts[id.ReplicaID] == 1 {
+					return nil, viewerror.NewViewNotFound("recovering")
+				}
+				return &viewpb.GetQueryPlanResponse{Plan: newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})}, nil
+			}).Build()
+			defer planPatch.UnPatch()
+			rpcPatch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).Return(&viewpb.SearchOnViewResponse{}, nil).Build()
+			defer rpcPatch.UnPatch()
+			client := newShardViewQueryClient(0, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
+			client.replicas = r
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
+			if mode == "all_failed" {
+				require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
+				require.Equal(t, 1, attempts[2])
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+			}
+			require.Equal(t, 1, attempts[1], "the failed view must not be retried unchanged")
+		})
+	}
+}
+
+func TestReplicaFailureRecheckedWhenOtherCandidateDisappears(t *testing.T) {
+	r, d := newTestReplicaRouter(t)
+	version := qviews.QueryViewVersion{QueryVersion: 1}
+	d.Set("p_1v0", 1, nil, &version, false)
+	d.Set("p_1v0", 2, &version, nil, false)
+	route, err := r.route("p_1v0")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)
+	tried := make(map[qviews.Replica]bool)
+	failures := make(map[qviews.Replica]error)
+	route.mu.Lock()
+	for _, candidate := range route.snapshot.Replicas {
+		tried[candidate] = true
+		if candidate.ReplicaID == 1 {
+			failures[candidate] = merr.ErrSegcoreUnsupported
+		}
+	}
+	route.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, _, err := route.nextReplica(ctx, tried, nil, testCollectionLoaded, failures); result <- err }()
+	d.Set("p_1v0", 2, nil, nil, false)
+	require.ErrorIs(t, <-result, merr.ErrSegcoreUnsupported)
+	version.QueryVersion++
+	d.Set("p_1v0", 1, &version, nil, false)
+	require.Eventually(t, func() bool {
+		route.mu.Lock()
+		defer route.mu.Unlock()
+		return len(route.snapshot.Replicas) == 1 && route.snapshot.Replicas[0].MaxUpViewVersion == version
+	}, time.Second, time.Millisecond)
+	candidate, _, err := route.nextReplica(ctx, tried, nil, testCollectionLoaded, failures)
+	require.NoError(t, err)
+	require.Equal(t, version, candidate.MaxUpViewVersion, "new view must not inherit the failed attempt")
+}
 
 // Existing reducer/MVCC tests isolate discovery while keeping explicit routing.
 func setupTestReplicaRouting(t *testing.T) {
@@ -50,35 +140,35 @@ func TestReplicaRouterWaitsForNonemptyAndRotates(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, route, same)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded)
+	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded, nil)
 	cancel()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	version := qviews.QueryViewVersion{QueryVersion: 1}
-	d.Set("p_1v0", 1, &version, false)
-	d.Set("p_1v0", 2, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
+	d.Set("p_1v0", 2, &version, nil, false)
 	require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)
 	tried := make(map[qviews.Replica]bool)
-	first, _, err := route.nextReplica(t.Context(), tried, nil, testCollectionLoaded)
+	first, _, err := route.nextReplica(t.Context(), tried, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	tried[first] = true
-	second, _, err := route.nextReplica(t.Context(), tried, nil, testCollectionLoaded)
+	second, _, err := route.nextReplica(t.Context(), tried, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	require.NotEqual(t, first.ReplicaID, second.ReplicaID)
 	tried[second] = true
 	ctx, cancel = context.WithTimeout(t.Context(), 2*replicaRetryInterval)
-	_, _, err = route.nextReplica(ctx, tried, nil, testCollectionLoaded)
+	_, _, err = route.nextReplica(ctx, tried, nil, testCollectionLoaded, nil)
 	cancel()
 	require.ErrorIs(t, err, context.DeadlineExceeded, "dead candidates must not be retried on timer")
 	version.QueryVersion++
-	d.Set("p_1v0", first.ReplicaID, &version, false)
+	d.Set("p_1v0", first.ReplicaID, &version, nil, false)
 	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	next, _, err := route.nextReplica(ctx, tried, nil, testCollectionLoaded)
+	next, _, err := route.nextReplica(ctx, tried, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	require.Equal(t, first.ReplicaID, next.ReplicaID)
 	require.Equal(t, version, next.MaxUpViewVersion)
 	r.Close()
-	_, _, err = route.nextReplica(t.Context(), tried, nil, testCollectionLoaded)
+	_, _, err = route.nextReplica(t.Context(), tried, nil, testCollectionLoaded, nil)
 	require.Error(t, err)
 	_, err = r.route("p_1v0")
 	require.Error(t, err)
@@ -87,15 +177,15 @@ func TestReplicaRouterWaitsForNonemptyAndRotates(t *testing.T) {
 func TestReplicaRouterTransientFailureRetriesWithoutDirectoryChange(t *testing.T) {
 	r, d := newTestReplicaRouter(t)
 	version := qviews.QueryViewVersion{QueryVersion: 1}
-	d.Set("p_1v0", 1, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
 	route, err := r.route("p_1v0")
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	candidate, _, err := route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded)
+	candidate, _, err := route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	start := time.Now()
-	next, _, err := route.nextReplica(ctx, map[qviews.Replica]bool{candidate: false}, nil, testCollectionLoaded)
+	next, _, err := route.nextReplica(ctx, map[qviews.Replica]bool{candidate: false}, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	require.Equal(t, candidate, next)
 	require.GreaterOrEqual(t, time.Since(start), replicaRetryInterval)
@@ -104,7 +194,7 @@ func TestReplicaRouterTransientFailureRetriesWithoutDirectoryChange(t *testing.T
 func TestShardFailoverRechecksDeadNodesAfterVersionChange(t *testing.T) {
 	r, d := newTestReplicaRouter(t)
 	version := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}
-	d.Set("p_1v0", 1, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
 	source := &fakeQueryPlanClient{}
 	service := &fakeViewQueryServiceClient{}
 	plans, calls := 0, 0
@@ -116,7 +206,7 @@ func TestShardFailoverRechecksDeadNodesAfterVersionChange(t *testing.T) {
 		if plans == 2 {
 			next := version
 			next.QueryVersion = 3
-			d.Set("p_1v0", 1, &next, false)
+			d.Set("p_1v0", 1, &next, nil, false)
 		}
 		if plans == 3 {
 			node = 12
@@ -131,7 +221,7 @@ func TestShardFailoverRechecksDeadNodesAfterVersionChange(t *testing.T) {
 		if node.(qviews.QueryNode).ID == 11 {
 			next := version
 			next.QueryVersion = 2
-			d.Set("p_1v0", 1, &next, false)
+			d.Set("p_1v0", 1, &next, nil, false)
 			return nil, picker.ErrSubConnNotExist
 		}
 		return &viewpb.SearchOnViewResponse{}, nil
@@ -152,8 +242,8 @@ func TestShardFailoverTriesHealthyReplica(t *testing.T) {
 		t.Run(failure.Error(), func(t *testing.T) {
 			r, d := newTestReplicaRouter(t)
 			version := qviews.QueryViewVersion{QueryVersion: 1}
-			d.Set("p_1v0", 1, &version, false)
-			d.Set("p_1v0", 2, &version, false)
+			d.Set("p_1v0", 1, &version, nil, false)
+			d.Set("p_1v0", 2, &version, nil, false)
 			route, err := r.route("p_1v0")
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { route.mu.Lock(); defer route.mu.Unlock(); return len(route.snapshot.Replicas) == 2 }, time.Second, time.Millisecond)
@@ -189,7 +279,7 @@ func TestShardFailoverTriesHealthyReplica(t *testing.T) {
 func TestShardReconsidersMissingSessionOnResolverUpdate(t *testing.T) {
 	r, d := newTestReplicaRouter(t)
 	version := qviews.QueryViewVersion{QueryVersion: 1}
-	d.Set("p_1v0", 1, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
 	source := &fakeQueryPlanClient{}
 	service := &fakeViewQueryServiceClient{}
 	changed := make(chan struct{})
@@ -225,18 +315,18 @@ func TestReplicaRouterRejectsInvalidSubscriptionAndCancelsBackoff(t *testing.T) 
 	require.Error(t, err)
 	require.Empty(t, r.channels)
 	version := qviews.QueryViewVersion{QueryVersion: 1}
-	d.Set("p_1v0", 1, &version, false)
+	d.Set("p_1v0", 1, &version, nil, false)
 	route, err := r.route("p_1v0")
 	require.NoError(t, err)
-	candidate, _, err := route.nextReplica(t.Context(), map[qviews.Replica]bool{}, nil, testCollectionLoaded)
+	candidate, _, err := route.nextReplica(t.Context(), map[qviews.Replica]bool{}, nil, testCollectionLoaded, nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{candidate: false}, nil, testCollectionLoaded)
+	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{candidate: false}, nil, testCollectionLoaded, nil)
 	cancel()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	ctx, cancel = context.WithCancel(t.Context())
 	cancel()
-	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded)
+	_, _, err = route.nextReplica(ctx, map[qviews.Replica]bool{}, nil, testCollectionLoaded, nil)
 	require.ErrorIs(t, err, context.Canceled, "cached replicas cannot bypass caller cancellation")
 }
 
@@ -288,7 +378,7 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 	defer cancel()
 	exited := make(chan error, 2)
 	for _, route := range []*replicaRoute{staged, legacy} {
-		go func() { _, _, err := route.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
+		go func() { _, _, err := route.nextReplica(ctx, nil, nil, testCollectionLoaded, nil); exited <- err }()
 	}
 	client.Close()
 	for range 2 {
