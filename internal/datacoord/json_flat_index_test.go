@@ -187,48 +187,65 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, typed))
 	s := seedCollections(&Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}, &meta.CollectionInfo{ID: 1, Schema: jsonFlatTestSchema(), Partitions: []int64{2}})
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	base := t.TempDir()
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 100, CollectionID: 1, PartitionID: 2, InsertChannel: "ch-1", StorageVersion: storage.StorageV3,
-		State: commonpb.SegmentState_Flushed, ManifestPath: packed.MarshalManifestPath(t.TempDir(), 1),
+		State: commonpb.SegmentState_Flushed, ManifestPath: packed.MarshalManifestPath(base, 1),
 		ManifestHasIndex: true, CommitTimestamp: 10, TransformStartAfterTimetick: 17,
 		IndexSummaries: []*datapb.SegmentIndexSummary{
 			{IndexId: 10, FieldId: 101, BuildId: 1000, HasArtifact: true},
 			{IndexId: 11, FieldId: 101, BuildId: 1001},
 		},
 	})))
-	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
+	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return([]packed.ManifestIndexInfo{{
+		IndexID: 10, FieldID: 101, BuildID: 1000, IndexVersion: 1, IndexName: flat.IndexName, IndexType: "INVERTED",
+		Path: base + "/_index/1000/1", IndexFileKeys: []string{"flat.bin"},
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}}, nil).Build()
 	defer read.UnPatch()
 
 	t.Run("index files", func(t *testing.T) {
+		reads := read.Times()
 		response, err := s.GetIndexInfos(ctx, &indexpb.GetIndexInfoRequest{CollectionID: 1, SegmentIDs: []int64{100}})
 		require.NoError(t, merr.CheckRPCCall(response, err))
-		require.Len(t, response.GetSegmentInfo()[100].GetIndexInfos(), 1)
-		require.EqualValues(t, 11, response.GetSegmentInfo()[100].GetIndexInfos()[0].GetIndexID())
+		require.Empty(t, response.GetSegmentInfo()[100].GetIndexInfos())
+		require.Equal(t, reads+1, read.Times())
 	})
 	t.Run("resource estimate", func(t *testing.T) {
+		reads := read.Times()
 		response, err := s.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: []int64{100}, IndexResourceCollectionId: 1})
 		require.NoError(t, merr.CheckRPCCall(response, err))
 		require.Len(t, response.GetIndexResourceInfo()[100].GetIndexInfos(), 1)
 		require.EqualValues(t, 11, response.GetIndexResourceInfo()[100].GetIndexInfos()[0].GetIndexID())
+		require.Equal(t, reads, read.Times())
 	})
 	t.Run("query view", func(t *testing.T) {
 		for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexFull, types.QueryViewIndexMetadataOnly, types.QueryViewIndexResolveLocally} {
+			reads := read.Times()
 			results, definitions, err := s.GetQueryViewSegmentLoadInfos(ctx, 1, []int64{100}, mode)
 			require.NoError(t, err)
 			require.Len(t, definitions, 1)
 			require.EqualValues(t, 11, definitions[0].GetIndexID())
 			require.Len(t, results, 1)
 			require.NoError(t, merr.Error(results[0].GetStatus()))
-			if mode == types.QueryViewIndexResolveLocally {
-				require.Len(t, results[0].GetManifestIndexes().GetSummaries(), 1)
-				require.EqualValues(t, 11, results[0].GetManifestIndexes().GetSummaries()[0].GetIndexId())
-			} else {
+			switch mode {
+			case types.QueryViewIndexResolveLocally:
+				require.NotNil(t, results[0].GetManifestIndexes())
+				require.Equal(t, packed.MarshalManifestPath(base, 1), results[0].GetLoadInfo().GetManifestPath())
+				require.Empty(t, results[0].GetManifestIndexes().GetSummaries())
+				require.Empty(t, results[0].GetManifestIndexes().GetFinishedTasks())
+			case types.QueryViewIndexFull:
+				require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
+				reads++
+			default:
 				require.Len(t, results[0].GetLoadInfo().GetIndexInfos(), 1)
 				require.EqualValues(t, 11, results[0].GetLoadInfo().GetIndexInfos()[0].GetIndexID())
 			}
+			require.Equal(t, reads, read.Times(), "only full QueryView opens the manifest")
 		}
 	})
 	t.Run("snapshot", func(t *testing.T) {
+		reads := read.Times()
 		snapshot, err := (&ServerHandler{s: s}).GenSnapshot(ctx, 1, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
 		require.NoError(t, err)
 		require.Len(t, snapshot.Indexes, 2, "logical definitions survive in snapshots")
@@ -236,8 +253,8 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 		require.Len(t, snapshot.Segments, 1)
 		require.Len(t, snapshot.Segments[0].GetIndexFiles(), 1)
 		require.EqualValues(t, 11, snapshot.Segments[0].GetIndexFiles()[0].GetIndexID())
+		require.Equal(t, reads, read.Times(), "snapshot capture uses inventory without opening the manifest")
 	})
-	require.Zero(t, read.Times(), "retired artifacts must not trigger manifest reads")
 }
 
 func TestJSONFlatPinnedQueryViewClassification(t *testing.T) {

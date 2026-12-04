@@ -51,6 +51,30 @@ func (gc *GarbageCollector) removeIndexRecordLocked(ctx context.Context, record 
 	return gc.Option.IndexMeta.RemoveSegmentIndex(ctx, record.BuildID)
 }
 
+// v0SummaryVersions records the published version of each candidate with
+// artifacts. Forward migration preserves IndexVersion and the V0 alias uses
+// the same version as the segment-rooted manifest entry.
+func (gc *GarbageCollector) v0SummaryVersions(ctx context.Context, builds map[int64]struct{}) map[int64]int64 {
+	if len(builds) == 0 || ctx.Err() != nil || gc.Meta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
+		return nil
+	}
+	versions := make(map[int64]int64)
+	gc.Meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		for _, summary := range segment.GetIndexSummaries() {
+			id := summary.GetBuildId()
+			if _, candidate := builds[id]; candidate && summary.GetHasArtifact() {
+				versions[id] = summary.GetIndexVersion()
+				delete(builds, id)
+			}
+		}
+		return len(builds) != 0
+	})
+	return versions
+}
+
 // Each orphan traversal keeps only the most recently read manifest revision.
 type indexManifestCache struct {
 	path    string
@@ -88,7 +112,11 @@ func (gc *GarbageCollector) referencedSummaryBuild(ctx context.Context, cache *i
 			return nil, false
 		}
 		if files == nil {
-			files = make(map[string]struct{}, len(info.GetIndexFilePaths()))
+			files = gc.getRetainedIndexFilesOfIndex(&model.SegmentIndex{
+				SegmentID: segment.GetID(), CollectionID: segment.GetCollectionID(), PartitionID: segment.GetPartitionID(),
+				BuildID: buildID, IndexVersion: entry.IndexVersion, IndexStorePathVersion: entry.IndexStorePathVersion,
+				IndexFileKeys: entry.IndexFileKeys,
+			})
 		}
 		for _, file := range info.GetIndexFilePaths() {
 			files[file] = struct{}{}

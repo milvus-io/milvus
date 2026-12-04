@@ -2,15 +2,13 @@ package pulsar
 
 import (
 	"context"
-	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
-	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
-	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -25,48 +23,52 @@ type walProducer struct {
 	producer pulsar.Producer
 }
 
-// newWALProducer creates the producer of topic on a new client from newClient with backoff retry,
-// until the creation succeeds, ctx is done or pulsar.producerCreateTimeout elapses.
+// newWALProducer makes one producer creation attempt on a dedicated client.
+// StreamingCoord owns retries after a failed WAL open.
 func newWALProducer(ctx context.Context, newClient clientFactory, topic string, logger *mlog.Logger) (*walProducer, error) {
-	if timeout := paramtable.Get().PulsarCfg.ProducerCreateTimeout.GetAsDurationByParse(); timeout > 0 {
+	config := &paramtable.Get().PulsarCfg
+	if timeout := config.ProducerCreateTimeout.GetAsDurationByParse(); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	accessModeValue := paramtable.Get().PulsarCfg.ProducerAccessMode.GetValue()
+	if err := ctx.Err(); err != nil {
+		return nil, merr.Wrap(err, "create pulsar producer")
+	}
+	accessModeValue := config.ProducerAccessMode.GetValue()
 	accessMode, ok := producerAccessModeFromConfig(accessModeValue)
 	if !ok {
 		logger.Warn(ctx, "unknown pulsar producer access mode, use exclusive", mlog.String("producerAccessMode", accessModeValue))
+		accessModeValue = paramtable.PulsarProducerAccessModeExclusive
 	}
 
 	client, err := newClient()
 	if err != nil {
-		return nil, errors.Wrap(err, "create pulsar client for producer")
+		return nil, merr.Wrap(err, "create pulsar client for producer")
 	}
-	bo := backoff.NewExponentialBackOff()
-	bo.InitialInterval = 10 * time.Millisecond
-	bo.MaxInterval = time.Second
-	bo.MaxElapsedTime = 0
-	bo.Reset()
-	for {
-		producer, err := client.CreateProducer(pulsar.ProducerOptions{
-			Topic: topic,
-			// The go pulsar client does not support ProducerAccessModeExclusiveWithFencing.
-			// In ProducerAccessModeExclusive, the creation fails while another producer is connected to the topic.
-			ProducerAccessMode: accessMode,
-		})
-		if err == nil {
-			logger.Info(ctx, "pulsar create producer done", mlog.String("producerAccessMode", accessModeValue))
-			return &walProducer{client: client, producer: producer}, nil
-		}
-		logger.RatedWarn(ctx, rate.Every(10*time.Second), "create producer failed", mlog.String("producerAccessMode", accessModeValue), mlog.Err(err))
-		select {
-		case <-time.After(bo.NextBackOff()):
-		case <-ctx.Done():
-			client.Close()
-			return nil, errors.Wrap(ctx.Err(), "create pulsar producer")
-		}
+	if err := ctx.Err(); err != nil {
+		client.Close()
+		return nil, merr.Wrap(err, "create pulsar producer")
 	}
+	producer, err := client.CreateProducer(pulsar.ProducerOptions{
+		Topic: topic,
+		// Exclusive rejects the creation while another producer is connected.
+		// ExclusiveWithFencing lets the SDK preempt that producer on a supported direct broker.
+		ProducerAccessMode: accessMode,
+	})
+	if err != nil {
+		client.Close()
+		return nil, merr.Wrap(err, "create pulsar producer")
+	}
+	// The SDK does not accept a context for CreateProducer. Discard a producer
+	// returned after this open was canceled or its creation deadline expired.
+	if err := ctx.Err(); err != nil {
+		producer.Close()
+		client.Close()
+		return nil, merr.Wrap(err, "create pulsar producer")
+	}
+	logger.Info(ctx, "pulsar create producer done", mlog.String("producerAccessMode", accessModeValue))
+	return &walProducer{client: client, producer: producer}, nil
 }
 
 // Send sends msg, and marks the error walimpls.ErrFenced if the producer can never write again.

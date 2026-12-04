@@ -121,7 +121,6 @@ type IndexMeta struct {
 	// Coalesced placement notifications after records are installed in memory.
 	// They carry no backlog state; recovery and scans derive that from records.
 	manifestIndexBackfillNotify chan struct{}
-	manifestIndexRollbackNotify chan struct{}
 }
 
 func newIndexTaskStats(s *model.SegmentIndex) *metricsinfo.IndexTaskStats {
@@ -203,7 +202,6 @@ func NewIndexMeta(ctx context.Context, catalog metastore.DataCoordCatalog, colle
 		SegmentBuildInfo:            NewSegmentIndexBuildInfo(),
 		SegmentIndexes:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
 		manifestIndexBackfillNotify: make(chan struct{}, 1),
-		manifestIndexRollbackNotify: make(chan struct{}, 1),
 	}
 	err := mt.reloadFromKV(collectionIDs)
 	if err != nil {
@@ -379,7 +377,8 @@ func (m *IndexMeta) forgetSupersededBuild(segIdx *model.SegmentIndex) {
 // remains the durable task record while a build is active or failed. Only a successful
 // publication retires its Finished etcd row.
 func WriteSegmentIndexToManifest() bool {
-	return !meta.ManifestIndexRollbackEnabled() && paramtable.Get().DataCoordCfg.WriteSegmentIndexToManifest.GetAsBool()
+	return paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool() &&
+		paramtable.Get().DataCoordCfg.WriteSegmentIndexToManifest.GetAsBool()
 }
 
 func (m *IndexMeta) alterSegmentIndexes(segIdxes []*model.SegmentIndex) error {
@@ -406,40 +405,19 @@ func (m *IndexMeta) alterSegmentIndexesWithContext(ctx context.Context, segIdxes
 	return nil
 }
 
-// updateSegmentIndexManifestPublished changes placement after catalog publication.
-// The caller holds keyLock for this build. Clone the record for concurrent readers
-// and preserve a replacement build's current (segment, index) slot.
-func (m *IndexMeta) updateSegmentIndexManifestPublished(segIdx *model.SegmentIndex, published bool) {
-	updated := model.CloneSegmentIndex(segIdx)
-	updated.ManifestPublished = published
-	locks := m.getSegmentIndexMapLocks()
-	locks.Lock(updated.SegmentID)
-	defer locks.Unlock(updated.SegmentID)
-	if indexes, ok := m.SegmentIndexes.Get(updated.SegmentID); ok {
-		if current, exists := indexes.Get(updated.IndexID); exists && current.BuildID == updated.BuildID {
-			indexes.Insert(updated.IndexID, updated)
-		}
-	}
-	m.SegmentBuildInfo.buildID2SegmentIndex.Insert(updated.BuildID, updated)
-	m.NotifyManifestIndexMigration(updated)
-}
-
 // Publication precedes notification so an idle inspector cannot observe an
 // empty backlog and then miss the record that woke it. Never block a metadata
 // writer: one buffered notification is enough to request a fresh scan.
 func (m *IndexMeta) NotifyManifestIndexMigration(record *model.SegmentIndex) {
-	if record.ManifestPublished {
-		// Invalidate readiness before waking an idle rollback inspector.
-		if meta.ManifestIndexRollbackEnabled() {
-			metrics.DataCoordManifestIndexRollbackReady.Set(0)
-		}
-		select {
-		case m.manifestIndexRollbackNotify <- struct{}{}:
-		default:
-		}
+	if !catalogBackfillCandidate(record) {
 		return
 	}
-	if !segmentIndexNeedsManifestBackfill(record) {
+	m.WakeManifestIndexBackfill()
+}
+
+// WakeManifestIndexBackfill requests a scan after a segment becomes eligible.
+func (m *IndexMeta) WakeManifestIndexBackfill() {
+	if m == nil {
 		return
 	}
 	select {
@@ -755,26 +733,6 @@ func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.Segment
 	case indexUnknown:
 		return merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
 	}
-	return m.addSegmentIndex(ctx, segIndex, true)
-}
-
-// AddSegmentIndexFromManifest installs a completed index already made durable
-// by a copied segment's published manifest. Copy targets use fresh build IDs,
-// so there is no prior etcd task row to retire.
-// Retain ownership even for retired or currently unclassifiable definitions:
-// these files already exist, unlike a new build admitted by AddSegmentIndex.
-func (m *IndexMeta) AddSegmentIndexFromManifest(ctx context.Context, segIndex *model.SegmentIndex) error {
-	if segIndex == nil {
-		return merr.WrapErrServiceInternalMsg("manifest-resident segment index is nil")
-	}
-	if segIndex.IndexState != commonpb.IndexState_Finished || len(segIndex.IndexFileKeys) == 0 {
-		return merr.WrapErrServiceInternalMsg(
-			"manifest-resident segment index must be finished and carry artifact files, buildID=%d", segIndex.BuildID)
-	}
-	return m.addSegmentIndex(ctx, segIndex, false)
-}
-
-func (m *IndexMeta) addSegmentIndex(ctx context.Context, segIndex *model.SegmentIndex, persist bool) error {
 	buildID := segIndex.BuildID
 
 	m.KeyLock.Lock(buildID)
@@ -789,15 +747,13 @@ func (m *IndexMeta) addSegmentIndex(ctx context.Context, segIndex *model.Segment
 	if segIndex.IndexState == commonpb.IndexState_IndexStateNone {
 		segIndex.IndexState = commonpb.IndexState_Unissued
 	}
-	if persist {
-		if err := m.Catalog.CreateSegmentIndex(ctx, segIndex); err != nil {
-			mlog.Warn(ctx, "meta update: adding segment index failed",
-				mlog.Int64("segmentID", segIndex.SegmentID), mlog.Int64("indexID", segIndex.IndexID),
-				mlog.Int64("buildID", segIndex.BuildID), mlog.String("indexType", segIndex.IndexType), mlog.Err(err))
-			return err
-		}
+	if err := m.Catalog.CreateSegmentIndex(ctx, segIndex); err != nil {
+		mlog.Warn(ctx, "meta update: adding segment index failed",
+			mlog.Int64("segmentID", segIndex.SegmentID), mlog.Int64("indexID", segIndex.IndexID),
+			mlog.Int64("buildID", segIndex.BuildID), mlog.String("indexType", segIndex.IndexType), mlog.Err(err))
+		return err
 	}
-	segIndex.ManifestPublished = !persist
+	segIndex.ManifestPublished = false
 
 	// Resident publication must be serialized with collection-index mutation and
 	// QueryView index snapshots. The gauge write can wait for a Prometheus scrape,
@@ -1238,8 +1194,10 @@ func (m *IndexMeta) GetSegmentsIndexTasks(collectionID UniqueID, segIDs []Unique
 // GetQueryViewIndexSnapshot returns collection index definitions and segment
 // index records from the same field-index metadata snapshot. Callers must use
 // the returned collection definitions to build FieldIndexInfo instead of
-// looking the definitions up again after this method returns.
-func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs []UniqueID) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+// looking the definitions up again after this method returns. If supplied,
+// captureSegment reads the segment under its writer lock and invokes the task
+// read under that same lock. Neither read may open a manifest.
+func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs []UniqueID, captureSegment func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
@@ -1252,7 +1210,14 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 	}
 	segmentIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
-		segmentIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID, classify)
+		readTasks := func() {
+			segmentIndexes[segmentID] = m.getSegmentIndexTasksLocked(collectionID, segmentID, classify)
+		}
+		if captureSegment != nil {
+			captureSegment(segmentID, readTasks)
+		} else {
+			readTasks()
+		}
 	}
 	return indexes, segmentIndexes
 }
@@ -1325,6 +1290,11 @@ func (m *IndexMeta) GetSegmentIndexTasks(collectionID, segmentID UniqueID) map[U
 }
 
 func (m *IndexMeta) getSegmentIndexTasksLocked(collectionID, segmentID UniqueID, classify func(*model.Index) indexKind) map[UniqueID]*model.SegmentIndex {
+	return m.GetSegmentIndexTasksLocked(collectionID, segmentID, func(index *model.Index) bool { return classify(index) == indexPhysical })
+}
+
+// GetSegmentIndexTasksLocked returns detached live records. Hold RLockFieldIndexes.
+func (m *IndexMeta) GetSegmentIndexTasksLocked(collectionID, segmentID UniqueID, physical func(*model.Index) bool) map[UniqueID]*model.SegmentIndex {
 	if m.SegmentIndexes == nil {
 		return nil
 	}
@@ -1340,7 +1310,7 @@ func (m *IndexMeta) getSegmentIndexTasksLocked(collectionID, segmentID UniqueID,
 	}
 
 	for _, segIdx := range tasks.Values() {
-		if index, ok := fieldIndexes[segIdx.IndexID]; ok && !index.IsDeleted && !segIdx.IsDeleted && classify(index) == indexPhysical {
+		if index, ok := fieldIndexes[segIdx.IndexID]; ok && !index.IsDeleted && !segIdx.IsDeleted && physical(index) {
 			ret[segIdx.IndexID] = model.CloneSegmentIndex(segIdx)
 		}
 	}
@@ -1724,7 +1694,7 @@ func (m *IndexMeta) removeSegmentIndexRecordInMemory(segIdx *model.SegmentIndex)
 // that transaction commits. The lock is held from projection through install,
 // so a persisted value can never be built from a read that predates it.
 //
-// A missing record abandons upsert, backfill, and rollback publication. Only
+// A missing record abandons upsert and backfill publication. Only
 // removal may still retract an entry after its record has already disappeared.
 //
 // Precondition: the caller holds keyLock(mut.BuildID) across this projection,
@@ -1745,7 +1715,7 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 			return nil, merr.WrapErrServiceInternalMsg("finished task buildID %d does not match segment index mutation buildID %d",
 				mut.FinishedTask.GetBuildID(), mut.BuildID)
 		}
-	case meta.SegmentIndexRemove, meta.SegmentIndexBackfill, meta.SegmentIndexRollback:
+	case meta.SegmentIndexRemove, meta.SegmentIndexBackfill:
 		if mut.FinishedTask != nil {
 			return nil, merr.WrapErrServiceInternalMsg("segment index mutation %d cannot carry a finished task, buildID=%d", mut.Type, mut.BuildID)
 		}
@@ -1776,32 +1746,6 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		if mut.Type == meta.SegmentIndexBackfill {
 			return staged, meta.ErrSegmentIndexBackfillSkipped
 		}
-		if mut.Type == meta.SegmentIndexRollback {
-			return staged, meta.ErrSegmentIndexRollbackSkipped
-		}
-		return staged, nil
-	}
-
-	if mut.Type == meta.SegmentIndexRollback {
-		if !previous.ManifestPublished {
-			return staged, meta.ErrSegmentIndexRollbackSkipped
-		}
-		// Restore only records still known to have no catalog row.
-		// BuildID is locked until the atomic pointer + record PUT completes.
-		destination := model.CloneSegmentIndex(previous)
-		if metautil.IsSegmentRooted(destination.IndexStorePathVersion) {
-			destination.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-		}
-		staged.Source = previous
-		action := metastore.SaveSegmentIndex(destination)
-		staged.Action = &action
-		staged.Record = destination
-		staged.Summary = model.SummarizeSegmentIndex(destination)
-		staged.Install = func() func() {
-			// A replacement build may own the current (segment,index) slot.
-			m.updateSegmentIndexManifestPublished(destination, false)
-			return func() { metrics.DataCoordManifestIndexRollbackRecords.Inc() }
-		}
 		return staged, nil
 	}
 
@@ -1818,12 +1762,36 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		return staged, nil
 	}
 
+	var replacedSummary *model.SegmentIndexSummary
+	if m.UsesSegmentSummaries() {
+		if segment, exists := m.summarySource.GetSegment(previous.SegmentID); exists {
+			for _, summary := range segment.GetIndexSummaries() {
+				if summary.GetIndexId() != previous.IndexID || summary.GetBuildId() == previous.BuildID {
+					continue
+				}
+				if summary.GetBuildId() > previous.BuildID {
+					if mut.Type == meta.SegmentIndexBackfill {
+						return staged, meta.ErrSegmentIndexBackfillSkipped
+					}
+					action := metastore.DropSegmentIndex(previous)
+					staged.Action = &action
+					staged.Summary = model.SummarizeSegmentIndex(previous)
+					staged.Obsolete = true
+					staged.Install = func() func() {
+						m.removeSegmentIndexRecordInMemory(previous)
+						return m.taskCounts.publishStoredSizes
+					}
+					return staged, nil
+				}
+				replacedSummary = model.SegmentIndexSummaryFromProto(segment, summary)
+			}
+		}
+	}
 	if mut.Type == meta.SegmentIndexBackfill {
 		// The catalog row is the migration marker in the exclusive-placement
 		// design. Once it is absent, this build is already manifest-resident and
 		// republishing it would create a new revision on every inspector tick.
-		if previous.ManifestPublished || previous.IsDeleted ||
-			previous.IndexState != commonpb.IndexState_Finished || len(previous.IndexFileKeys) == 0 {
+		if !catalogBackfillCandidate(previous) {
 			return staged, meta.ErrSegmentIndexBackfillSkipped
 		}
 		if m.indexMigrationClassifier()(previous.CollectionID, previous.IndexID) != indexPhysical {
@@ -1855,34 +1823,16 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		staged.Record = destination
 		staged.Summary = model.SummarizeSegmentIndex(destination)
 		staged.Install = func() func() {
-			m.updateSegmentIndexManifestPublished(destination, true)
-			return func() {}
+			if replacedSummary != nil {
+				m.taskCounts.adjustSummary(replacedSummary, -1)
+			}
+			destination.ManifestPublished = true
+			m.updateSegmentIndex(destination)
+			return m.taskCounts.publishStoredSizes
 		}
 		return staged, nil
 	}
 
-	var replacedSummary *model.SegmentIndexSummary
-	if m.UsesSegmentSummaries() {
-		if segment, exists := m.summarySource.GetSegment(previous.SegmentID); exists {
-			for _, summary := range segment.GetIndexSummaries() {
-				if summary.GetIndexId() != previous.IndexID || summary.GetBuildId() == previous.BuildID {
-					continue
-				}
-				if summary.GetBuildId() > previous.BuildID {
-					action := metastore.DropSegmentIndex(previous)
-					staged.Action = &action
-					staged.Summary = model.SummarizeSegmentIndex(previous)
-					staged.Obsolete = true
-					staged.Install = func() func() {
-						m.removeSegmentIndexRecordInMemory(previous)
-						return m.taskCounts.publishStoredSizes
-					}
-					return staged, nil
-				}
-				replacedSummary = model.SegmentIndexSummaryFromProto(segment, summary)
-			}
-		}
-	}
 	finished, err := m.buildFinishedSegmentIndex(previous, mut.FinishedTask)
 	if err != nil {
 		return staged, err

@@ -78,8 +78,8 @@ vector/scalar index builds select `IndexStorePathVersion=2` and write to
 `<manifest base>/_index/<build>/<version>/<file>`. This includes new indexes on
 legacy local segments: they follow that existing manifest base. Disabling the
 switch preserves the existing version-0/1 layout selection for new tasks.
-New or updated index entries must stay inside that `_index` directory; parent
-traversal and external namespaces are errors. Existing entries are not migrated.
+New or updated index entries must stay inside that `_index` directory. Parent
+traversal and external namespaces are errors.
 Builds retain their creation-time publication mode across switch changes and
 restarts: version 2 finishes in the manifest, while version 0/1 finishes in etcd.
 Readers and cleanup use each artifact's persisted version.
@@ -123,31 +123,54 @@ leftovers. Reclamation of those leftovers is not guaranteed during that process'
 lifetime. Cache files are never restored across
 restarts and are not manifests or DataCoord GC objects.
 
-## New-cluster index summary mode
+## Segment index summaries
 
-`dataCoord.index.segmentIndexSummariesEnabled` selects an immutable mode at
-initial startup of an empty cluster. Completed vector/scalar index inventory
-lives in `SegmentInfo.index_summaries`; file lists remain in segment manifests
-and are read on demand. Active and pending-cleanup tasks retain catalog rows.
-Manifest publication updates the pointer and summary and retires the task in
-one catalog transaction. An artifact-free completion retains a summary without
-creating a manifest index entry. GC must consult the current manifest after an
-active-task lookup misses; absence from the task table does not prove orphanhood.
-A new snapshot blocks index reclamation in its collection from revision selection
-through pin publication. Queued deletes check snapshot pins again before removing
-files. Dropped-segment GC clears completed index readiness before deleting files
-and retains the manifest and any task rows for retry.
-Referenced snapshots in summary mode record the selected manifest revisions and
-build IDs without opening segment manifests. Restore and export resolve the
-selected build IDs using those revisions. Exported bundles carry explicit index
-file paths.
-To restore a summary-mode snapshot on an older reader without manifest-backed
-snapshot support, export it on the source version and use the self-contained
-bundle. Older readers can ignore the deferred-file marker in referenced
-snapshots and rebuild the indexes.
-Historical migration, rollback, incompatible snapshot restore and direct manifest
-version adoption are unsupported in this mode. See the
-[index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
+DataCoord recovers completed vector and scalar index inventory from catalog
+rows and SegmentInfo summaries. Manifest-backed completions publish the pointer
+and summary and retire the task in one catalog transaction. An artifact-free
+completion records a summary without creating a manifest entry. The write
+switch chooses placement for newly created tasks. Forward migration also
+requires `dataCoord.index.manifestIndexBackfill.enabled`, which defaults to false.
+Inventory consumers combine existing records and summaries independently of
+both settings. Full QueryView and `GetIndexInfos` resolve load files from live
+catalog tasks and the pinned manifest when its index marker is set. Local
+QueryView resolves files from live catalog tasks and the manifest it already
+opened for preparation.
+
+The prepared-version form of `CommitBackfillResult` publishes the requested
+forward revision without opening either manifest. A supplied source version
+must match the current revision. The manifest producer must preserve the
+segment's published index entries and the indexed data. The deprecated
+`BatchUpdateManifest` keeps its existing broadcast and pointer-update behavior
+with the obsolete summary-mode guard removed.
+
+GC checks the current manifest after a task lookup misses. A new snapshot
+blocks index reclamation from revision selection through pin publication.
+Queued deletes check pins again before removing files. Dropped-segment GC
+clears index readiness before removing files and keeps the manifest and task
+rows for retry.
+
+V0 orphan GC freezes its listed directories before reading Copy ownership once.
+It then checks installed rows and scans published summaries once. A live
+summary retains the published V0 version and leaves older attempts eligible
+for exact-key cleanup. A recovered
+v3.0.7 Copy task has only its destination partition and segment IDs. While
+that task can still publish, GC keeps directories containing matching or
+unrecognized objects. GC classifies each remaining directory and rechecks
+installed ownership and snapshot protection before deleting its listed keys.
+When a persisted dispatch plan exists, Copy checks every returned V0 index
+artifact against its exact planned directory before publishing any target.
+A result outside the plan fails the task and job so the restore can be retried.
+
+Referenced snapshots retain explicit catalog-backed index files and the
+selected revision and BuildID of each manifest-backed artifact. Restore and
+export resolve those BuildIDs from their pinned manifests. Exported bundles
+carry explicit paths. For a target without manifest-backed snapshot support,
+export the snapshot on the source version. The target DataNode must support
+every physical index layout in the export. Export preserves the layout, so
+v3.0.7 cannot restore an export containing layout-v2 (segment-rooted) index files.
+
+See the [index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
 
 ## Local upgrade compatibility
 
@@ -282,10 +305,10 @@ test. Report which versions, layouts, and failure cases were actually exercised.
 
 Backfill copies the explicit index files from path version 0/1 into the existing
 segment manifest base's `_index/<build>/<version>` and atomically publishes path
-version 2 with catalog-row retirement. Rollback copies v2 files to the
-collection-rooted `index_v1` namespace before restoring a path-version-1 catalog
-row and retracting the manifest entry. Existing v0/v1 rollback records keep their
-layout. Build IDs and file keys are unchanged.
+version 2 and its summary with catalog-row retirement. Build IDs and file keys
+are unchanged. Forward migration requires both manifest publication and
+explicit backfill enablement at DataCoord startup. Existing layouts remain
+readable with either setting disabled.
 
 Copies use object-storage server-side Copy operations, concurrently with a shared
 bounded budget; no download/upload or local migration fallback is permitted.
@@ -294,3 +317,32 @@ and all three layout aliases of a retained V3 build's recorded keys/version stay
 protected from orphan scans until build retirement, subject to snapshot guards.
 This also protects partial destinations across failed attempts and restarts.
 See the [migration design](../../design-docs/design_docs/20260901-storagev3-manifest-index-backfill.md).
+
+## Analyzer and file resource sources
+
+New file-resource registrations use `common.fileResource.allowedPath` as their
+source boundary. Remote keys remain complete keys, defaulting to
+`<storage-root>/file_resource`; local sources default to
+`<localStorage.path>/file_resource`. Local relative paths resolve to absolute
+paths before registration is persisted. Admission rejects out-of-range paths
+before backend probes and bounds actual reads as well as size metadata.
+Registered resource downloads retain their recorded path across operator policy
+changes and remain bounded by the object's reported size, with atomic cache
+publication only after a complete download.
+
+New analyzer local dictionaries use `function.analyzer.local_resource_path`
+(default `<localStorage.path>/analyzer`) and `function.analyzer.max_dict_size`.
+Request-selected TLS files use the separate generic `tls.allowedPath`
+(default `<localStorage.path>/tls`) and a fixed 1 MiB admission limit per file.
+New relative dictionary/TLS paths are resolved in the schema before validation
+and WAL publication. Existing schema restoration uses the recorded definition
+without applying the current directory/size policy. Legacy relative paths retain
+their process-working-directory meaning. Inline requests and changed definitions
+always pass current admission. Error redaction applies to both paths.
+
+These are admission rules, not immutable content snapshots. Operators must retain
+admitted files and protect them from replacement; changing policy does not revoke
+existing definitions. Source directories and TLS credentials must remain separate
+from disposable caches and from each other. CDC replays recorded schema and
+resource paths through existing WAL messages, so corresponding files must be
+provisioned on every cluster.

@@ -14,7 +14,7 @@ add a logical state transition or WAL/CDC message.
 
 ## Deletion and retry
 
-The dropped-segment pipeline marks index tasks deleted, removes exact file
+The dropped-segment pipeline marks index tasks deleted, retires dropped-segment readiness summaries, removes exact file
 keys, removes V3 segment directories, deletes segment-index metadata, then
 removes the segment metadata. Only candidates that complete a stage enter the
 next. Exact files go before V3 directories so an index deletion failure retains
@@ -63,7 +63,7 @@ Metric names and label sets are unchanged.
 ## Verification boundaries
 
 Regression coverage includes partial and missing object results, prefix failures,
-NotFound, cancellation, paused collections, stale metadata, manifest rollback,
+NotFound, cancellation, paused collections, stale metadata, manifest publication,
 snapshot protection, exact-key sibling preservation, both catalog failure phases
 and idempotent retries. A real SDK HTTP test verifies request splitting and
 per-object error mapping. Local fault injection and allocation/request-count
