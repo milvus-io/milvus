@@ -63,37 +63,130 @@ func ResolveCloudProvider(c *Config) string {
 }
 
 func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
+	if c.BucketName == "" {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid empty bucket name")
+	}
+	var minVer uint16
+	if c.UseSSL && c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
+		var err error
+		minVer, err = parseTLSMinVersion(c.SslTLSMinVersion)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// We must set the cert path by os environment variable "SSL_CERT_FILE",
+	// because the minio.DefaultTransport() need this path to read the file content,
+	// we shouldn't read this file by ourself.
+	if c.UseSSL && len(c.SslCACert) > 0 {
+		if err := os.Setenv("SSL_CERT_FILE", c.SslCACert); err != nil {
+			return nil, err
+		}
+	}
+
+	provider := ResolveCloudProvider(c)
+	client, tr, err := buildMinioClient(c, provider, minVer)
+	if err != nil {
+		return nil, err
+	}
+	if c.SkipBucketCheck {
+		return client, nil
+	}
+
+	needRebuild := false
+	handleBucketErr := func(message string, err error) error {
+		needRebuild = c.UseIAM && isAccessDeniedError(err)
+		if needRebuild {
+			tr.CloseIdleConnections()
+		}
+		fields := []mlog.Field{
+			mlog.String("bucket", c.BucketName),
+			mlog.Err(err),
+			mlog.Bool("rebuildClient", needRebuild),
+		}
+		var response minio.ErrorResponse
+		if errors.As(err, &response) {
+			fields = append(fields,
+				mlog.Int("statusCode", response.StatusCode),
+				mlog.String("errorCode", response.Code),
+				mlog.String("requestID", response.RequestID),
+				mlog.String("region", response.Region),
+			)
+		}
+		mlog.Warn(ctx, message, fields...)
+		return err
+	}
+
+	checkBucketFn := func() error {
+		if needRebuild {
+			// Rebuild after retry.Do backoff so IAM propagation can settle before re-fetching credentials.
+			nextClient, nextTransport, err := buildMinioClient(c, provider, minVer)
+			if err != nil {
+				mlog.Warn(ctx, "failed to rebuild minio client", mlog.String("bucket", c.BucketName), mlog.Err(err))
+				return err
+			}
+			client, tr = nextClient, nextTransport
+			needRebuild = false
+		}
+		exists, err := client.BucketExists(ctx, c.BucketName)
+		if err != nil {
+			return handleBucketErr("failed to check blob bucket exist", err)
+		}
+		if exists {
+			return nil
+		}
+		if !c.CreateBucket {
+			return merr.WrapErrParameterInvalidMsg("bucket %s not Existed", c.BucketName)
+		}
+		mlog.Info(ctx, "blob bucket not exist, create bucket.", mlog.String("bucket name", c.BucketName))
+		if err := client.MakeBucket(ctx, c.BucketName, minio.MakeBucketOptions{}); err != nil {
+			return handleBucketErr("failed to create blob bucket", err)
+		}
+		return nil
+	}
+	if err := retry.Do(ctx, checkBucketFn, retry.Attempts(CheckBucketRetryAttempts)); err != nil {
+		tr.CloseIdleConnections()
+		return nil, err
+	}
+	return client, nil
+}
+
+func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client, *http.Transport, error) {
 	var creds *credentials.Credentials
 	newMinioFn := minio.New
 	bucketLookupType := minio.BucketLookupAuto
-
 	if c.UseVirtualHost {
 		bucketLookupType = minio.BucketLookupDNS
 	}
 
-	switch ResolveCloudProvider(c) {
+	secure := c.UseSSL
+	switch provider {
 	case CloudProviderAliyun:
 		// auto doesn't work for aliyun, so we set to dns deliberately
 		bucketLookupType = minio.BucketLookupDNS
 		if c.UseIAM {
 			newMinioFn = aliyun.NewMinioClient
+			secure = secure || c.Address == ""
 		} else {
 			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
 		}
 	case CloudProviderGCP:
 		newMinioFn = gcp.NewMinioClient
+		secure = secure || c.Address == ""
 		if !c.UseIAM {
 			creds = credentials.NewStaticV2(c.AccessKeyID, c.SecretAccessKeyID, "")
 		}
 	case CloudProviderTencent:
 		bucketLookupType = minio.BucketLookupDNS
 		newMinioFn = tencent.NewMinioClient
+		secure = secure || c.Address == ""
 		if !c.UseIAM {
 			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
 		}
 	case CloudProviderHuawei:
 		bucketLookupType = minio.BucketLookupDNS
 		newMinioFn = huawei.NewMinioClient
+		secure = secure || c.Address == ""
 		if !c.UseIAM {
 			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
 		}
@@ -105,74 +198,34 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		}
 	}
 
-	// We must set the cert path by os environment variable "SSL_CERT_FILE",
-	// because the minio.DefaultTransport() need this path to read the file content,
-	// we shouldn't read this file by ourself.
-	if c.UseSSL && len(c.SslCACert) > 0 {
-		err := os.Setenv("SSL_CERT_FILE", c.SslCACert)
-		if err != nil {
-			return nil, err
-		}
+	tr, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	minioOpts := &minio.Options{
-		BucketLookup: bucketLookupType,
-		Creds:        creds,
-		Secure:       c.UseSSL,
-		Region:       c.Region,
-	}
-
-	if c.UseSSL && c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
-		tr, err := minio.DefaultTransport(true)
-		if err != nil {
-			return nil, err
-		}
-		minVer, err := parseTLSMinVersion(c.SslTLSMinVersion)
-		if err != nil {
-			return nil, err
+	if minVer != 0 {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{}
 		}
 		tr.TLSClientConfig.MinVersion = minVer
-		minioOpts.Transport = tr
 	}
 
-	minIOClient, err := newMinioFn(c.Address, minioOpts)
-	// options nil or invalid formatted endpoint, don't need to retry
+	client, err := newMinioFn(c.Address, &minio.Options{
+		BucketLookup: bucketLookupType,
+		Creds:        creds,
+		Secure:       secure,
+		Region:       c.Region,
+		Transport:    tr,
+	})
 	if err != nil {
-		return nil, err
+		tr.CloseIdleConnections()
+		return nil, nil, err
 	}
-	if c.BucketName == "" {
-		return nil, merr.WrapErrParameterInvalidMsg("invalid empty bucket name")
-	}
-	if c.SkipBucketCheck {
-		return minIOClient, nil
-	}
-	var bucketExists bool
-	// check valid in first query
-	checkBucketFn := func() error {
-		bucketExists, err = minIOClient.BucketExists(ctx, c.BucketName)
-		if err != nil {
-			mlog.Warn(ctx, "failed to check blob bucket exist", mlog.String("bucket", c.BucketName), mlog.Err(err))
-			return err
-		}
-		if !bucketExists {
-			if c.CreateBucket {
-				mlog.Info(ctx, "blob bucket not exist, create bucket.", mlog.String("bucket name", c.BucketName))
-				err := minIOClient.MakeBucket(ctx, c.BucketName, minio.MakeBucketOptions{})
-				if err != nil {
-					mlog.Warn(ctx, "failed to create blob bucket", mlog.String("bucket", c.BucketName), mlog.Err(err))
-					return err
-				}
-			} else {
-				return merr.WrapErrParameterInvalidMsg("bucket %s not Existed", c.BucketName)
-			}
-		}
-		return nil
-	}
-	err = retry.Do(ctx, checkBucketFn, retry.Attempts(CheckBucketRetryAttempts))
-	if err != nil {
-		return nil, err
-	}
-	return minIOClient, nil
+	return client, tr, nil
+}
+
+func isAccessDeniedError(err error) bool {
+	var response minio.ErrorResponse
+	return errors.As(err, &response) && (response.StatusCode == http.StatusForbidden || response.Code == "AccessDenied")
 }
 
 func NewAzureObjectStorageClient(ctx context.Context, c *Config) (*service.Client, error) {

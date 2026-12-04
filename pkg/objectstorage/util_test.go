@@ -3,17 +3,23 @@ package objectstorage
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/cockroachdb/errors"
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/googleapi"
@@ -636,4 +642,244 @@ func TestNewAzureClientWITakesPriorityOverSPN(t *testing.T) {
 	// not from SPN validation (which would say "SPN authentication requires...").
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "SPN authentication requires")
+}
+
+func TestIsAccessDeniedError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "non_minio_error", err: errors.New("boom"), want: false},
+		{name: "http_403", err: minio.ErrorResponse{StatusCode: http.StatusForbidden}, want: true},
+		{name: "code_access_denied", err: minio.ErrorResponse{StatusCode: http.StatusBadRequest, Code: "AccessDenied"}, want: true},
+		{name: "wrapped_403", err: errors.Wrap(minio.ErrorResponse{StatusCode: http.StatusForbidden, Code: "AccessDenied"}, "head bucket"), want: true},
+		{name: "http_500", err: minio.ErrorResponse{StatusCode: http.StatusInternalServerError, Code: "InternalError"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isAccessDeniedError(tc.err))
+		})
+	}
+}
+
+func TestNewMinioClientBucketRetry(t *testing.T) {
+	tests := []struct {
+		name         string
+		useIAM       bool
+		createBucket bool
+		status       int
+		rebuild      bool
+		attempts     uint
+	}{
+		{name: "iam_head_forbidden", useIAM: true, status: http.StatusForbidden, rebuild: true, attempts: 2},
+		{name: "static_head_forbidden", useIAM: false, status: http.StatusForbidden, rebuild: false, attempts: 2},
+		{name: "iam_head_server_error", useIAM: true, status: http.StatusInternalServerError, rebuild: false, attempts: 2},
+		{name: "iam_final_forbidden", useIAM: true, status: http.StatusForbidden, rebuild: false, attempts: 1},
+		{name: "iam_put_forbidden", useIAM: true, createBucket: true, status: http.StatusForbidden, rebuild: true, attempts: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origAttempts, origMaxRetry := CheckBucketRetryAttempts, minio.MaxRetry
+			CheckBucketRetryAttempts, minio.MaxRetry = tc.attempts, 1
+			t.Cleanup(func() { CheckBucketRetryAttempts, minio.MaxRetry = origAttempts, origMaxRetry })
+
+			var credentialCalls atomic.Int32
+			iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
+					credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+			}))
+			defer iam.Close()
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+			t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+			t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+			t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+
+			type recordedRequest struct {
+				method        string
+				path          string
+				addr          string
+				authorization string
+			}
+			var mu sync.Mutex
+			var requests []recordedRequest
+			var calls atomic.Int32
+			s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.createBucket && r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				mu.Lock()
+				requests = append(requests, recordedRequest{
+					method:        r.Method,
+					path:          strings.TrimSuffix(r.URL.Path, "/"),
+					addr:          r.RemoteAddr,
+					authorization: r.Header.Get("Authorization"),
+				})
+				mu.Unlock()
+				if calls.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if tc.rebuild && !strings.Contains(r.Header.Get("Authorization"), "Credential=iam-key-2/") {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer s3.Close()
+
+			client, err := NewMinioClient(context.Background(), &Config{
+				Address:           strings.TrimPrefix(s3.URL, "http://"),
+				BucketName:        "bucket",
+				Region:            "us-east-1",
+				UseIAM:            tc.useIAM,
+				CreateBucket:      tc.createBucket,
+				AccessKeyID:       "static-key",
+				SecretAccessKeyID: "secret",
+			})
+
+			expectedMethod := http.MethodHead
+			if tc.createBucket {
+				expectedMethod = http.MethodPut
+			}
+			mu.Lock()
+			gotRequests := append([]recordedRequest(nil), requests...)
+			mu.Unlock()
+			for _, req := range gotRequests {
+				assert.Equal(t, "/bucket", req.path)
+				assert.Equal(t, expectedMethod, req.method)
+			}
+
+			if tc.attempts == 1 {
+				var response minio.ErrorResponse
+				require.ErrorAs(t, err, &response)
+				assert.Equal(t, http.StatusForbidden, response.StatusCode)
+				assert.Nil(t, client)
+				assert.EqualValues(t, 1, credentialCalls.Load())
+				require.Len(t, gotRequests, 1)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, client)
+			require.Len(t, gotRequests, 2)
+			first, second := gotRequests[0], gotRequests[1]
+			switch {
+			case tc.rebuild:
+				assert.EqualValues(t, 2, credentialCalls.Load())
+				assert.Contains(t, first.authorization, "Credential=iam-key-1/")
+				assert.Contains(t, second.authorization, "Credential=iam-key-2/")
+				assert.NotEqual(t, first.addr, second.addr)
+			case tc.useIAM:
+				assert.EqualValues(t, 1, credentialCalls.Load())
+				assert.Equal(t, first.addr, second.addr)
+				assert.Contains(t, second.authorization, "Credential=iam-key-1/")
+			default:
+				assert.Zero(t, credentialCalls.Load())
+				assert.Equal(t, first.addr, second.addr)
+				assert.Contains(t, second.authorization, "Credential=static-key/")
+			}
+		})
+	}
+}
+
+func TestNewMinioClientBucketRetryRebuildFailureRecovers(t *testing.T) {
+	origAttempts, origMaxRetry := CheckBucketRetryAttempts, minio.MaxRetry
+	CheckBucketRetryAttempts, minio.MaxRetry = 3, 1
+	t.Cleanup(func() { CheckBucketRetryAttempts, minio.MaxRetry = origAttempts, origMaxRetry })
+
+	origTransport := minio.DefaultTransport
+	var transportCalls atomic.Int32
+	minio.DefaultTransport = func(secure bool) (*http.Transport, error) {
+		if transportCalls.Add(1) == 2 {
+			return nil, errors.New("transient transport build failure")
+		}
+		return origTransport(secure)
+	}
+	t.Cleanup(func() { minio.DefaultTransport = origTransport })
+
+	var credentialCalls atomic.Int32
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
+			credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}))
+	defer iam.Close()
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+
+	var s3Calls atomic.Int32
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s3Calls.Add(1) == 1 || !strings.Contains(r.Header.Get("Authorization"), "Credential=iam-key-2/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+
+	client, err := NewMinioClient(context.Background(), &Config{
+		Address:    strings.TrimPrefix(s3.URL, "http://"),
+		BucketName: "bucket",
+		Region:     "us-east-1",
+		UseIAM:     true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	assert.EqualValues(t, 3, transportCalls.Load())
+	assert.EqualValues(t, 2, credentialCalls.Load())
+	assert.EqualValues(t, 2, s3Calls.Load())
+}
+
+func TestNewMinioClientDefaultCloudEndpointTLS(t *testing.T) {
+	origTransport := minio.DefaultTransport
+	var transport *http.Transport
+	minio.DefaultTransport = func(secure bool) (*http.Transport, error) {
+		tr, err := origTransport(secure)
+		transport = tr
+		return tr, err
+	}
+	t.Cleanup(func() { minio.DefaultTransport = origTransport })
+
+	// minio.DefaultTransport only loads RootCAs when SSL_CERT_FILE is set.
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	certFile := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: server.Certificate().Raw,
+	}), 0o600))
+	t.Setenv("SSL_CERT_FILE", certFile)
+	t.Setenv("ALIBABA_CLOUD_ROLE_ARN", "roleArn")
+	t.Setenv("ALIBABA_CLOUD_OIDC_PROVIDER_ARN", "oidcProviderArn")
+	t.Setenv("ALIBABA_CLOUD_OIDC_TOKEN_FILE", "oidcTokenFilePath")
+
+	for _, provider := range []string{CloudProviderGCP, CloudProviderTencent, CloudProviderHuawei, CloudProviderAliyun} {
+		t.Run(provider, func(t *testing.T) {
+			transport = nil
+			client, err := NewMinioClient(context.Background(), &Config{
+				CloudProvider:     provider,
+				BucketName:        "bucket",
+				Region:            "ap-singapore",
+				SkipBucketCheck:   true,
+				UseIAM:            provider == CloudProviderAliyun,
+				AccessKeyID:       "static-key",
+				SecretAccessKeyID: "secret",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "https", client.EndpointURL().Scheme)
+			require.NotNil(t, transport)
+			require.NotNil(t, transport.TLSClientConfig)
+			assert.EqualValues(t, tls.VersionTLS12, transport.TLSClientConfig.MinVersion)
+			require.NotNil(t, transport.TLSClientConfig.RootCAs)
+			_, err = server.Certificate().Verify(x509.VerifyOptions{Roots: transport.TLSClientConfig.RootCAs})
+			assert.NoError(t, err)
+		})
+	}
 }
