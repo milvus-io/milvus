@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -118,6 +119,7 @@ type IMetaTable interface {
 	DescribeAlias(ctx context.Context, dbName string, alias string, ts Timestamp) (string, error)
 	ListAliases(ctx context.Context, dbName string, collectionName string, ts Timestamp) ([]string, error)
 
+	ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error)
 	AlterCollection(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error
 	// Deprecated: will be removed in the 3.0 after implementing ack sync up semantic.
 	// It will be used to forbid the compaction of current collection when truncate collection operation is in progress.

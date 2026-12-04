@@ -79,11 +79,22 @@ type segmentBinding struct {
 	refreshSnapshot bool
 	prepared        *preparedSegmentRead
 	reported        bool
+	transform       *bindingTransform
 	retryAfter      time.Time
 	retryBackoff    *backoff.ExponentialBackOff
 }
 
+// A binding retains its subscription through every outstanding query. The
+// prepared read's native delete record is shared only within its own vchannel.
+type bindingTransform struct {
+	done         chan struct{}
+	registration TransformRegistration
+	caughtUp     bool
+	err          error
+}
+
 type preparedSegmentRead struct {
+	cursor   uint64
 	schema   int32
 	load     uint64
 	manifest int64
@@ -93,16 +104,11 @@ type preparedSegmentRead struct {
 }
 
 type segmentBase struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	anchor         *preparedSegmentRead
-	operationRefs  int // Query handles and metrics pins that prevent base pruning.
-	segment        TransformSegment
-	snapshot       SegmentLoadInfoSnapshot
-	registration   TransformRegistration
-	caughtUp       bool
-	catchupRunning bool
-	catchupErr     error
+	vchannel      string
+	anchor        *preparedSegmentRead
+	operationRefs int // Query handles and metrics pins that prevent base pruning.
+	segment       TransformSegment
+	snapshot      SegmentLoadInfoSnapshot
 }
 
 // A resource remains in the registry through Closing. Bindings arriving during
@@ -152,7 +158,9 @@ func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 	// Bind only registers in-memory range ownership; it never performs I/O.
 	// Admission and ownership accounting must precede Close's drain.
 	var bindErr error
-	v.buffer, bindErr = m.buffer.Bind(qviews.NewQueryViewAtQueryNode(req.Meta, req.View).(*qviews.QueryViewAtQueryNode))
+	if !req.Meta.GetSplitPrewarm() {
+		v.buffer, bindErr = m.buffer.Bind(qviews.NewQueryViewAtQueryNode(req.Meta, req.View).(*qviews.QueryViewAtQueryNode))
+	}
 	m.drain.Add(1)
 	m.views[req.Key] = v
 	m.viewsByCollection[req.Meta.GetCollectionId()]++
@@ -208,7 +216,9 @@ func (m *SegmentResourceManager) prepareView(v *viewResources) {
 			}
 			continue
 		}
-		retryable, err = v.buffer.Prepare(v.ctx)
+		if !v.req.Meta.GetSplitPrewarm() {
+			retryable, err = v.buffer.Prepare(v.ctx)
+		}
 		if err != nil {
 			collection.Release()
 			if v.ctx.Err() != nil {
@@ -356,7 +366,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
+		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || r.snapshot.LoadInfo.GetTransformStartAfterTimetick() < b.minCursor() || (b.manifest == 0 && b.snapshot == nil)) {
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 			fetchTimer := loadInfoFetch.Begin()
@@ -373,6 +383,8 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			if err == nil {
 				if snapshotManifestVersion(snapshot) < b.manifest {
 					err = merr.WrapErrServiceNotReadyMsg("segment %d manifest is behind required version %d", r.id, b.manifest)
+				} else if snapshot.LoadInfo.GetTransformStartAfterTimetick() < b.minCursor() {
+					err = merr.WrapErrServiceNotReadyMsg("segment %d replay cursor is behind view frontier %d", r.id, b.minCursor())
 				} else {
 					b.refreshSnapshot = false
 				}
@@ -464,23 +476,26 @@ func (r *segmentResource) publishReadyLocked() {
 	}
 	m := r.manager
 	for _, b := range r.bindings {
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
-			continue
-		}
-		if b.prepared != nil && b.prepared.base.catchupErr != nil {
-			go m.failView(b.view, b.prepared.base.catchupErr)
+		if b.view.collection == nil || b.view.failed {
 			continue
 		}
 		if b.prepared == nil {
 			for _, read := range r.reads {
-				if readMatchesBinding(read, b) && read.base.caughtUp && read.base.catchupErr == nil {
+				if readMatchesBinding(read, b) {
 					b.prepared = read
 					b.resetRetryLocked()
+					if !b.view.req.Meta.GetSplitPrewarm() {
+						r.startCatchupLocked(b, read)
+					}
 					break
 				}
 			}
 		}
-		if b.prepared != nil && !b.reported {
+		if b.transform != nil && b.transform.err != nil {
+			go m.failView(b.view, b.transform.err)
+			continue
+		}
+		if b.prepared != nil && !b.reported && (b.transform == nil || b.transform.caughtUp) {
 			b.reported = true
 			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
 			if cb != nil {
@@ -501,19 +516,7 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
 		b := r.bindings[i]
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil {
-			continue
-		}
-		waiting := false
-		for _, read := range r.reads {
-			if readMatchesBinding(read, b) {
-				waiting = true
-				if read.base.catchupErr != nil {
-					go m.failView(b.view, read.base.catchupErr)
-				}
-			}
-		}
-		if waiting {
+		if b.view.collection == nil || b.view.failed || b.prepared != nil {
 			continue
 		}
 		if time.Now().Before(b.retryAfter) {
@@ -547,7 +550,17 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 	return r.bindings[selected], retryAt
 }
 
+func (b *segmentBinding) minCursor() uint64 {
+	if b.view.req.Meta.GetSplitPrewarm() {
+		return 0
+	}
+	return b.view.req.Meta.GetTransformStartAfterTimetick()
+}
+
 func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
+	if read.base.vchannel != b.view.req.Meta.GetVchannel() || read.cursor < b.minCursor() {
+		return false
+	}
 	if b.manifest == 0 {
 		if read.snapshot == nil || b.snapshot == nil ||
 			!proto.Equal(read.snapshot.LoadInfo, b.snapshot.LoadInfo) ||
@@ -648,15 +661,22 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		}
 	}
 	var base *segmentBase
-	var reuse segments.ReadState
+	var reuse, sharedColumns segments.ReadState
 	// Normal sealed same-ID additive manifests preserve the row domain. External
 	// snapshots may replace it, so they require the same manifest revision to share.
 	m.mu.Lock()
 	for _, candidate := range r.bases {
 		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
 		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
-			base = candidate
-			break
+			if candidate.vchannel == b.view.req.Meta.GetVchannel() {
+				base = candidate
+				break
+			}
+			for _, read := range r.reads {
+				if read.base == candidate {
+					sharedColumns = read.read
+				}
+			}
 		}
 	}
 	if base != nil {
@@ -670,7 +690,13 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if base == nil {
 		physicalLoadDetail := &segments.PhysicalLoadTiming{}
 		physicalLoadStartedAt := time.Now()
-		segment, err := m.loader.Load(segments.WithPhysicalLoadTiming(ctx, physicalLoadDetail), info, collection)
+		loadCtx := segments.WithPhysicalLoadTiming(ctx, physicalLoadDetail)
+		var segment TransformSegment
+		if sharedColumns != nil {
+			segment, err = m.loader.LoadFromRead(loadCtx, info, collection, sharedColumns)
+		} else {
+			segment, err = m.loader.Load(loadCtx, info, collection)
+		}
 		timing.physicalLoad = time.Since(physicalLoadStartedAt)
 		segmentPhysical.Observe(timing.physicalLoad, stage.Outcome(err))
 		timing.physicalDetail = *physicalLoadDetail
@@ -678,14 +704,10 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return nil, err
 		}
 		segment = &transformStartSegment{TransformSegment: segment, startAfter: info.GetTransformStartAfterTimetick()}
-		baseCtx, cancel := context.WithCancel(r.ctx) //nolint:gosec // Ownership transfers to the base; resource closure or base retirement cancels it.
-		base = &segmentBase{segment: segment, snapshot: snapshot, ctx: baseCtx, cancel: cancel}
+		base = &segmentBase{segment: segment, snapshot: snapshot, vchannel: b.view.req.Meta.GetVchannel()}
 		m.mu.Lock()
 		r.bases = append(r.bases, base)
-		r.operations.Add(1)
-		base.catchupRunning = true
 		m.mu.Unlock()
-		go r.catchup(base)
 	}
 	// Only this operation uses the filtered copy; the base retains the immutable source snapshot.
 	snapshot.LoadInfo = info
@@ -696,42 +718,46 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if err != nil {
 		return nil, err
 	}
-	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+	return &preparedSegmentRead{cursor: info.GetTransformStartAfterTimetick(), schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
 }
 
-func (r *segmentResource) catchup(base *segmentBase) {
-	defer r.operations.Done()
-	reg, err := r.manager.buffer.RegisterSegment(base.ctx, base.segment)
-	if err == nil {
-		err = reg.WaitCatchup(base.ctx)
-	}
-	m := r.manager
-	if err == nil {
-		// OnFailure can replay a terminal error before returning.
-		reg.OnFailure(func(err error) {
-			m.mu.Lock()
-			if base.ctx.Err() == nil {
-				base.catchupErr = err
-				if !base.catchupRunning {
+// Registration starts only after historical deltas from this exact snapshot
+// were installed. Prewarming can therefore reuse columns prepared far before
+// the target channel's first retained tick without replaying the source stream.
+func (r *segmentResource) startCatchupLocked(b *segmentBinding, read *preparedSegmentRead) {
+	t := &bindingTransform{done: make(chan struct{})}
+	b.transform = t
+	read.base.operationRefs++
+	r.operations.Add(1) // released after Unregister joins native application
+	go func() {
+		defer close(t.done)
+		segment := &transformStartSegment{TransformSegment: read.base.segment, startAfter: read.cursor}
+		reg, err := r.manager.buffer.RegisterSegment(b.view.ctx, b.view.req.Meta.GetVchannel(), segment)
+		if err == nil {
+			err = reg.WaitCatchup(b.view.ctx)
+		}
+		if err == nil {
+			reg.OnFailure(func(err error) {
+				r.manager.mu.Lock()
+				if !b.view.released {
+					t.err = err
 					r.wakeLocked()
 				}
-			}
-			m.mu.Unlock()
-		})
-	}
-	m.mu.Lock()
-	base.registration = reg
-	if err != nil {
-		base.catchupErr = err
-	}
-	base.caughtUp = base.catchupErr == nil && base.ctx.Err() == nil
-	base.catchupRunning = false
-	if base.caughtUp {
-		// Catch-up can publish an already prepared read without waiting for a worker.
-		r.publishReadyLocked()
-	}
-	r.wakeLocked()
-	m.mu.Unlock()
+				r.manager.mu.Unlock()
+			})
+		}
+		r.manager.mu.Lock()
+		t.registration = reg
+		if err != nil {
+			t.err = err
+		}
+		t.caughtUp = t.err == nil
+		if t.caughtUp {
+			r.publishReadyLocked()
+		}
+		r.wakeLocked()
+		r.manager.mu.Unlock()
+	}()
 }
 
 // closeLocked closes a resource nothing binds or queries any more. It does not
@@ -754,11 +780,6 @@ func (r *segmentResource) close() {
 	// running reconcile holds an operation while it admits catch-up goroutines,
 	// so no operation can be added once Wait has seen zero.
 	r.operations.Wait()
-	for _, base := range r.bases {
-		if base.registration != nil {
-			base.registration.Unregister()
-		}
-	}
 	for _, read := range r.reads {
 		read.read.ReleaseReadState()
 	}
@@ -893,6 +914,19 @@ func (m *SegmentResourceManager) cleanupView(v *viewResources) {
 		v.cleanupOnce.Do(func() {
 			defer m.drain.Done()
 			defer close(v.cleanupDone)
+			for _, b := range v.bindings {
+				if t := b.transform; t != nil {
+					<-t.done
+					if t.registration != nil {
+						t.registration.Unregister()
+					}
+					m.mu.Lock()
+					b.prepared.base.operationRefs--
+					b.resource.wakeLocked()
+					m.mu.Unlock()
+					b.resource.operations.Done()
+				}
+			}
 			if v.buffer != nil {
 				v.buffer.Release()
 			}
@@ -947,17 +981,6 @@ func (r *segmentResource) pruneReadsLocked() []segments.ReadState {
 			if b.prepared == nil && !b.view.failed && (b.view.collection == nil || !typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || b.manifest == read.manifest) {
 				keep[read] = true
 				break
-			}
-		}
-	}
-	// A result awaiting catch-up is still the outcome of a live demand.
-	for _, read := range r.reads {
-		if read.base.caughtUp {
-			continue
-		}
-		for _, b := range r.bindings {
-			if read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() {
-				keep[read] = true
 			}
 		}
 	}
@@ -1027,7 +1050,7 @@ func (r *segmentResource) pruneBasesLocked() []*segmentBase {
 				break
 			}
 		}
-		if used[base] || base.operationRefs > 0 || base.catchupRunning || pending {
+		if used[base] || base.operationRefs > 0 || pending {
 			kept = append(kept, base)
 		} else {
 			retired = append(retired, base)
@@ -1040,10 +1063,6 @@ func (r *segmentResource) pruneBasesLocked() []*segmentBase {
 
 func (r *segmentResource) releaseBases(bases []*segmentBase) {
 	for _, base := range bases {
-		base.cancel()
-		if base.registration != nil {
-			base.registration.Unregister()
-		}
 		_ = base.segment.Release(context.WithoutCancel(r.ctx))
 	}
 }
@@ -1065,7 +1084,7 @@ func (r *segmentResource) pendingPriorityLocked() int32 {
 	found := false
 	now := time.Now()
 	for _, b := range r.bindings {
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil || now.Before(b.retryAfter) {
+		if b.view.collection == nil || b.view.failed || b.prepared != nil || now.Before(b.retryAfter) {
 			continue
 		}
 		waiting := false

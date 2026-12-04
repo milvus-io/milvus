@@ -178,3 +178,7 @@ func TestProxyReplicaSelectionConfiguration(t *testing.T) {
 	require.False(t, provider().LatencyWeighted)
 	require.True(t, captured.LatencyWeighted, "previous requests retain their captured mode")
 }
+
+func (p fakeViewQueryClientProxy) RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return p.GetCollectionVChannels(ctx, collectionID)
+}

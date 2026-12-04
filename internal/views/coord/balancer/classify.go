@@ -58,6 +58,10 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 		// Topology changes will revisit this desired replica when it has a target.
 		return actionNone
 	}
+	// A removed source remains a published read obligation until explicit release.
+	if coll := snap.GetCollection(desired.CollectionID); stats != nil && stats.PublishedSchema != nil && coll.DataView() != nil && coll.DataView().Shard(shardID.VChannel) == nil {
+		return actionNone
+	}
 	hasUpView := stats != nil && stats.UpVersion != nil
 	hasPreparing := stats != nil && stats.PreparingVersion != nil
 	// Supersede an in-flight view after DataView certifies a newer schema. This

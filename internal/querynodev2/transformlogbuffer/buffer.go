@@ -143,15 +143,15 @@ func (b *Buffer) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode)
 	return g, nil
 }
 
-func (b *Buffer) RegisterSegment(ctx context.Context, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
-	if segment == nil || segment.VChannel() == "" {
+func (b *Buffer) RegisterSegment(ctx context.Context, vchannel string, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
+	if segment == nil || vchannel == "" {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
 	b.mu.Lock()
-	buf := b.channels[segment.VChannel()]
+	buf := b.channels[vchannel]
 	b.mu.Unlock()
 	if buf == nil {
-		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", segment.VChannel())
+		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", vchannel)
 	}
 	return buf.registerSegment(ctx, segment)
 }

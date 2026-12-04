@@ -8,6 +8,7 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	milvuspb "github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	featureusage "github.com/milvus-io/milvus/internal/featureusage"
+	metacache "github.com/milvus-io/milvus/internal/metacache"
 	model "github.com/milvus-io/milvus/internal/metastore/model"
 	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	messagespb "github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -404,6 +405,68 @@ func (_c *IMetaTable_AlterRole_Call) Return(_a0 error) *IMetaTable_AlterRole_Cal
 }
 
 func (_c *IMetaTable_AlterRole_Call) RunAndReturn(run func(context.Context, string, *milvuspb.RoleEntity) error) *IMetaTable_AlterRole_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ApplySplitRouting provides a mock function with given fields: ctx, collectionID, source, image, ts
+func (_m *IMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
+	ret := _m.Called(ctx, collectionID, source, image, ts)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ApplySplitRouting")
+	}
+
+	var r0 *metacache.CollectionInfo
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64, string, *messagespb.SplitRoutingImage, uint64) (*metacache.CollectionInfo, error)); ok {
+		return rf(ctx, collectionID, source, image, ts)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64, string, *messagespb.SplitRoutingImage, uint64) *metacache.CollectionInfo); ok {
+		r0 = rf(ctx, collectionID, source, image, ts)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*metacache.CollectionInfo)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64, string, *messagespb.SplitRoutingImage, uint64) error); ok {
+		r1 = rf(ctx, collectionID, source, image, ts)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// IMetaTable_ApplySplitRouting_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ApplySplitRouting'
+type IMetaTable_ApplySplitRouting_Call struct {
+	*mock.Call
+}
+
+// ApplySplitRouting is a helper method to define mock.On call
+//   - ctx context.Context
+//   - collectionID int64
+//   - source string
+//   - image *messagespb.SplitRoutingImage
+//   - ts uint64
+func (_e *IMetaTable_Expecter) ApplySplitRouting(ctx interface{}, collectionID interface{}, source interface{}, image interface{}, ts interface{}) *IMetaTable_ApplySplitRouting_Call {
+	return &IMetaTable_ApplySplitRouting_Call{Call: _e.mock.On("ApplySplitRouting", ctx, collectionID, source, image, ts)}
+}
+
+func (_c *IMetaTable_ApplySplitRouting_Call) Run(run func(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64)) *IMetaTable_ApplySplitRouting_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64), args[2].(string), args[3].(*messagespb.SplitRoutingImage), args[4].(uint64))
+	})
+	return _c
+}
+
+func (_c *IMetaTable_ApplySplitRouting_Call) Return(_a0 *metacache.CollectionInfo, _a1 error) *IMetaTable_ApplySplitRouting_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *IMetaTable_ApplySplitRouting_Call) RunAndReturn(run func(context.Context, int64, string, *messagespb.SplitRoutingImage, uint64) (*metacache.CollectionInfo, error)) *IMetaTable_ApplySplitRouting_Call {
 	_c.Call.Return(run)
 	return _c
 }

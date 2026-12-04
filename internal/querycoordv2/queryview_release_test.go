@@ -276,3 +276,65 @@ func TestQueryViewReleaseIsolatesCollectionErrors(t *testing.T) {
 	require.True(t, registry.HasCollectionShards(100))
 	require.False(t, registry.HasCollectionShards(200))
 }
+
+func TestSplitShardReleaseOnlyRetiresRequestedChannel(t *testing.T) {
+	server := newReleaseTestServer(t)
+	reg := server.qviewsRuntime.shardViewRegistry
+	for _, replica := range []int64{1, 2} {
+		reg.Ensure(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v0"})
+		reg.Ensure(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v1"})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, server.ReleaseSplitShard(ctx, 100, "p_100v0"))
+	require.NoError(t, server.ReleaseSplitShard(ctx, 100, "p_100v0"))
+	for _, replica := range []int64{1, 2} {
+		require.Nil(t, reg.Get(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v0"}))
+		require.NotNil(t, reg.Get(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v1"}))
+	}
+}
+
+func TestSplitShardReleaseWaitsForLastSourceReplica(t *testing.T) {
+	server := newReleaseTestServer(t)
+	registry := server.qviewsRuntime.shardViewRegistry
+	source := qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"}
+	source2 := qviews.ShardID{ReplicaID: 2, VChannel: source.VChannel}
+	other := qviews.ShardID{ReplicaID: 1, VChannel: "p_200v1"}
+	first, second := registry.Ensure(source), registry.Ensure(source2)
+	registry.Ensure(other)
+
+	// Hold the source workers' teardown acknowledgments until each reader drains.
+	requested := make(chan *coordview.ShardViewManager, 4)
+	var release func(*coordview.ShardViewManager, context.Context) error
+	patch := mockey.Mock((*coordview.ShardViewManager).RequestRelease).Origin(&release).To(func(manager *coordview.ShardViewManager, ctx context.Context) error {
+		if manager == first || manager == second {
+			requested <- manager
+			return nil
+		}
+		return release(manager, ctx)
+	}).Build()
+	defer patch.UnPatch()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- server.ReleaseSplitShard(ctx, 100, source.VChannel) }()
+	seen := make(map[*coordview.ShardViewManager]bool)
+	for len(seen) < 2 {
+		select {
+		case mgr := <-requested:
+			seen[mgr] = true
+		case <-ctx.Done():
+			t.Fatal("release was not requested on both source replicas")
+		}
+	}
+	require.NoError(t, server.ReleaseSplitShard(ctx, 200, other.VChannel))
+	require.Nil(t, registry.Get(other))
+	require.NoError(t, release(first, ctx))
+	assertReadinessBlocked(t, done)
+	require.Same(t, second, registry.Get(source2))
+	require.NoError(t, release(second, ctx))
+	require.NoError(t, <-done)
+	require.Nil(t, registry.Get(source))
+	require.Nil(t, registry.Get(source2))
+}

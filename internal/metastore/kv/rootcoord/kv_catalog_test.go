@@ -1067,6 +1067,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		}
 		newSpec := `{"format":"parquet","my_extra":{"k":"v"}}`
 		newC := &model.Collection{
+			ShardModulus: 2, NextVChannelIndex: 3, PublishedShardTopology: &pb.PublishedShardTopology{ReadShardEpoch: 4, ReadVchannels: []string{"target-a", "target-b"}},
 			CollectionID:    collectionID,
 			State:           pb.CollectionState_CollectionCreated,
 			UpdateTimestamp: rand.Uint64(),
@@ -1083,6 +1084,9 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		assert.NoError(t, err)
 		got := model.UnmarshalCollectionModel(&collPb)
 		assert.Equal(t, pb.CollectionState_CollectionCreated, got.State)
+		assert.Equal(t, newC.ShardModulus, got.ShardModulus)
+		assert.Equal(t, newC.NextVChannelIndex, got.NextVChannelIndex)
+		assert.True(t, proto.Equal(newC.PublishedShardTopology, got.PublishedShardTopology))
 		assert.Equal(t, newC.UpdateTimestamp, got.UpdateTimestamp)
 		assert.Equal(t, newC.ExternalSource, got.ExternalSource)
 		assert.Equal(t, newSpec, got.ExternalSpec)

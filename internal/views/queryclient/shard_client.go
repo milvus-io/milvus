@@ -980,6 +980,11 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 	}
 	var source *types.PChannelInfoAssigned
 	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), targetShardID, planReq)
+	if err != nil && viewerror.AsViewError(err).IsViewInvalidated() {
+		if changed := refreshReadTopology(ctx); changed != nil {
+			return nil, nil, changed
+		}
+	}
 	return resp, source, err
 }
 

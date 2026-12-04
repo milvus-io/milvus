@@ -153,6 +153,11 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 			return merr.Wrap(err, "failed to drop virtual channel")
 		}
 	}
+	if c.splitCoordinator != nil {
+		if err := c.splitCoordinator.CompleteDroppedShardSplit(ctx, header.CollectionId); err != nil {
+			return err
+		}
+	}
 	// add the collection tombstone to the sweeper.
 	c.tombstoneSweeper.AddTombstone(newCollectionTombstone(c.meta, c.broker, header.CollectionId))
 	// DropCollection already deleted grants for the dropped collection.

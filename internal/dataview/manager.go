@@ -996,6 +996,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 		nativeShard := &api.ShardDataView{
 			VChannel:                             shard.GetVchannel(),
 			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
+			SplitPrewarm:                         shard.GetSplitPrewarm(),
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),

@@ -1175,3 +1175,7 @@ func TestPercentileShardMergeAboveWorkerOutputLimit(t *testing.T) {
 	words := merged[0].GetFieldsData()[0].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData()
 	require.Equal(t, slices.Concat(summary, summary), words)
 }
+
+func (r *legacyResolver) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return r.ResolveVChannels(ctx, collectionID)
+}
