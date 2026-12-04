@@ -279,3 +279,132 @@ func TestPrimaryAdmittedDMLPassesSecondaryAdmissionAtSameBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiPartitionDMLFitsDefaultRecordBudget(t *testing.T) {
+	const (
+		defaultBudget  = 2*1024*1024 - 64*1024
+		partitionCount = 1024
+		sourceVChannel = "by-dev-rootcoord-dml_0_470897097226212322v0"
+		targetVChannel = "secondary-cluster-rootcoord-dml_0_470897097226212322v0"
+		baseID         = int64(470897097226212323)
+	)
+	partitions := make([]*message.PartitionSegmentAssignment, partitionCount)
+	for i := range partitions {
+		partitions[i] = &message.PartitionSegmentAssignment{
+			PartitionId:       baseID + int64(i),
+			Rows:              10,
+			BinarySize:        5120,
+			SegmentAssignment: &message.SegmentAssignment{SegmentId: baseID + 100000 + int64(i)},
+		}
+	}
+	version := int32(1)
+	for _, kind := range []string{"insert", "upsert"} {
+		t.Run(kind, func(t *testing.T) {
+			var msg message.MutableMessage
+			if kind == "insert" {
+				msg = message.NewInsertMessageBuilderV2().
+					WithVChannel(sourceVChannel).
+					WithHeader(&message.InsertMessageHeaderV2{CollectionId: baseID, SchemaVersion: &version, Partitions: partitions}).
+					WithBody(&message.InsertMessageBody{}).
+					MustBuildMutable()
+			} else {
+				msg = message.NewUpsertMessageBuilderV2().
+					WithVChannel(sourceVChannel).
+					WithHeader(&message.UpsertMessageHeader{CollectionId: baseID, SchemaVersion: &version, Partitions: partitions, DeleteRows: 1024}).
+					WithBody(&message.UpsertMessageBody{}).
+					MustBuildMutable()
+			}
+			msg.WithTimeTick(10).WithLastConfirmed(walimplstest.NewTestMessageID(1)).WithWALTerm(1)
+			require.NoError(t, interceptors.CheckProperties(msg, defaultBudget))
+
+			replicated := message.MustNewReplicateMessage(strings.Repeat("c", 250), message.ImmutableMessageToMilvusMessage("test", msg.IntoImmutableMessage(walimplstest.NewTestMessageID(2))))
+			replicated.OverwriteReplicateVChannel(targetVChannel)
+			replicated.WithTimeTick(20).WithLastConfirmed(walimplstest.NewTestMessageID(10)).WithWALTerm(2)
+			require.NoError(t, interceptors.CheckProperties(replicated, defaultBudget))
+		})
+	}
+}
+
+func TestCreateSnapshotRejectsOversizedBeforeFencing(t *testing.T) {
+	base := mock_shards.NewMockShardManager(t)
+	interceptor := &shardInterceptor{shardManager: base}
+	interceptor.initOpTable()
+
+	msg := message.NewCreateSnapshotMessageBuilderV2().
+		WithVChannel("p_1v0").
+		WithHeader(&message.CreateSnapshotMessageHeader{
+			CollectionId: 1,
+			Name:         "snap",
+			Description:  strings.Repeat("d", 10*1024),
+		}).
+		WithBody(&message.CreateSnapshotMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(10)
+
+	// FlushAndFenceSegmentAllocUntil has no mock expectation, so fencing before
+	// rejecting fails the test immediately.
+	_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), paramtable.MinWALRecordBudget), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("oversized CreateSnapshot must not reach append")
+		return nil, nil
+	})
+	require.ErrorContains(t, err, "properties")
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}
+
+func TestLegacyInsertChecksAssignedHeaderBeforeAccounting(t *testing.T) {
+	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	old := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(old) })
+
+	const budget = paramtable.MinWALRecordBudget // PropertiesBudget=8192, primary DML limit=4096
+	buildLegacy := func(padding int) message.MutableMessage {
+		msg := message.NewInsertMessageBuilderV1().
+			WithVChannel("p_1v0").
+			WithHeader(&message.InsertMessageHeader{
+				CollectionId: 1,
+				Partitions: []*message.PartitionSegmentAssignment{
+					{PartitionId: 2, Rows: 1},
+				},
+			}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 1, PartitionID: 2, NumRows: 1}).
+			MustBuildMutable().
+			WithTimeTick(10)
+		msg.Properties().ToRawMap()["padding"] = strings.Repeat("p", padding)
+		return msg
+	}
+
+	// Find a padding value that passes before SegmentAssignment is filled,
+	// but exceeds the primary DML limit once the worst-case SegmentId is written.
+	var boundaryPadding int
+	for p := 1800; p < 2048; p++ {
+		raw := buildLegacy(p)
+		if interceptors.CheckProperties(raw, budget) != nil {
+			continue
+		}
+		assigned := buildLegacy(p)
+		typed := message.MustAsMutableInsertMessageV1(assigned)
+		h := typed.Header()
+		h.Partitions[0].BinarySize = uint64(assigned.EstimateSize())
+		h.Partitions[0].SegmentAssignment = &message.SegmentAssignment{SegmentId: 470897097226151296}
+		typed.OverwriteHeader(h)
+		if interceptors.CheckProperties(assigned, budget) != nil {
+			boundaryPadding = p
+			break
+		}
+	}
+	require.Positive(t, boundaryPadding, "must find a boundary padding whose assigned header overflows budget")
+
+	base := mock_shards.NewMockShardManager(t)
+	base.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(0), nil).Once()
+	// AssignSegment has no expectation: rejection must happen before charging stats.
+	interceptor := &shardInterceptor{shardManager: base}
+	interceptor.initOpTable()
+
+	_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), budget), buildLegacy(boundaryPadding), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("legacy Insert overflowing after assignment must not reach append")
+		return nil, nil
+	})
+	require.ErrorContains(t, err, "properties")
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}

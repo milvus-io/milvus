@@ -2,6 +2,7 @@ package shard
 
 import (
 	"context"
+	"math"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -250,9 +251,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			return nil, status.NewUnrecoverableError("failed to materialize function fields before WAL append: %s", err.Error())
 		}
 	}
-	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
-		return nil, err
-	}
 	for _, partition := range header.GetPartitions() {
 		if partition.BinarySize == 0 {
 			// Proxy does not estimate binary size today. Use the payload size;
@@ -260,6 +258,17 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			// version gate is off (matching pre-feature behavior).
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
+	}
+	if budget := interceptors.RecordBudget(ctx); budget > 0 {
+		for _, partition := range header.GetPartitions() {
+			partition.SegmentAssignment = &message.SegmentAssignment{SegmentId: math.MaxInt64}
+		}
+		insertMsg.OverwriteHeader(header)
+		if err := interceptors.CheckProperties(msg, budget); err != nil {
+			return nil, err
+		}
+	}
+	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
 			PartitionID:  partition.GetPartitionId(),
@@ -353,6 +362,9 @@ func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg 
 // handleCreateSnapshotMessage seals the old segments so later inserts cannot
 // change the snapshot's L1 data. The consuming-side Ack waits for their output.
 func (impl *shardInterceptor) handleCreateSnapshotMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
+		return nil, err
+	}
 	header := message.MustAsMutableCreateSnapshotMessageV2(msg).Header()
 	if _, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick()); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())

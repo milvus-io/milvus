@@ -25,6 +25,25 @@ func ForEachSegmentInsertMessage(
 	segmentID int64,
 	visit func(SegmentInsertMessage) error,
 ) error {
+	var match func(*messagespb.PartitionSegmentAssignment) bool
+	if segmentID != 0 {
+		match = func(assignment *messagespb.PartitionSegmentAssignment) bool {
+			return assignment.GetSegmentAssignment().GetSegmentId() == segmentID
+		}
+	}
+	return ForEachInsertMessageMatching(ctx, raw, match, visit)
+}
+
+// ForEachInsertMessageMatching expands Insert, Upsert, or Txn WAL messages and
+// visits only header assignments satisfying match (or all assignments when match
+// is nil). When match is non-nil and no header assignment matches, body decode
+// and decryption are skipped completely.
+func ForEachInsertMessageMatching(
+	ctx context.Context,
+	raw message.ImmutableMessage,
+	match func(*messagespb.PartitionSegmentAssignment) bool,
+	visit func(SegmentInsertMessage) error,
+) error {
 	if raw == nil {
 		return merr.WrapErrServiceInternalMsg("nil insert WAL message")
 	}
@@ -33,7 +52,7 @@ func ForEachSegmentInsertMessage(
 		return forEachSegmentInsertMessageFromInsert(
 			ctx,
 			raw,
-			segmentID,
+			match,
 			raw.TimeTick(),
 			visit,
 		)
@@ -46,7 +65,7 @@ func ForEachSegmentInsertMessage(
 			return forEachSegmentInsertMessageFromInsert(
 				ctx,
 				inner,
-				segmentID,
+				match,
 				raw.TimeTick(),
 				visit,
 			)
@@ -59,7 +78,7 @@ func ForEachSegmentInsertMessage(
 func forEachSegmentInsertMessageFromInsert(
 	ctx context.Context,
 	raw message.ImmutableMessage,
-	segmentID int64,
+	match func(*messagespb.PartitionSegmentAssignment) bool,
 	timeTick uint64,
 	visit func(SegmentInsertMessage) error,
 ) error {
@@ -67,10 +86,10 @@ func forEachSegmentInsertMessageFromInsert(
 	if !ok {
 		return nil
 	}
-	if segmentID != 0 {
+	if match != nil {
 		found := false
 		for _, assignment := range assignments {
-			if assignment.GetSegmentAssignment().GetSegmentId() == segmentID {
+			if match(assignment) {
 				found = true
 				break
 			}
@@ -88,7 +107,7 @@ func forEachSegmentInsertMessageFromInsert(
 		if selections != nil {
 			rows = selections[index]
 		}
-		if segmentID != 0 && assignment.GetSegmentAssignment().GetSegmentId() != segmentID {
+		if match != nil && !match(assignment) {
 			continue
 		}
 		if err := visit(SegmentInsertMessage{

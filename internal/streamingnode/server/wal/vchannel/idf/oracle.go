@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -658,10 +659,10 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 		}
 		r.mu.Unlock()
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
-		return walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(insert walview.SegmentInsertMessage) error {
-			if !r.includesPartition(insert.Assignment.GetPartitionId()) {
-				return nil
-			}
+		match := func(assignment *messagespb.PartitionSegmentAssignment) bool {
+			return r.includesPartition(assignment.GetPartitionId())
+		}
+		return walview.ForEachInsertMessageMatching(ctx, msg, match, func(insert walview.SegmentInsertMessage) error {
 			stats, err := r.collectLiveInsertStats(ctx, insert)
 			if err != nil {
 				return err

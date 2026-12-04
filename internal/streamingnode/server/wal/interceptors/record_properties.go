@@ -9,7 +9,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
-const maxWALPropertiesBudget = 64 * 1024
+const maxWALPropertiesBudget = 256 * 1024
 
 type recordBudgetKey struct{}
 

@@ -47,3 +47,38 @@ func TestIDFOracleCollectInsertStatsRespectsCallerCancellation(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 }
+
+func TestIDFOracleSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T) {
+	r, _ := newTestOracle(t)
+	r.partitionIDs = []int64{10}
+
+	makeCorruptV2 := func(partitionID int64) message.ImmutableMessage {
+		version := int32(1)
+		valid := message.NewInsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeaderV2{
+				CollectionId:  1,
+				SchemaVersion: &version,
+				Partitions: []*message.PartitionSegmentAssignment{
+					{PartitionId: partitionID, Rows: 1, SegmentAssignment: &message.SegmentAssignment{SegmentId: 20}},
+				},
+			}).
+			WithBody(&message.InsertMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(10).
+			WithLastConfirmedUseMessageID()
+		props := valid.IntoMessageProto().GetProperties()
+		return message.NewImmutableMesasge(
+			bm25Insert(t, 20, 2).MessageID(),
+			[]byte{0xff, 0xff, 0xff},
+			props,
+		)
+	}
+
+	// Out-of-scope partition must be skipped from header alone without decoding payload.
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: makeCorruptV2(999)}))
+	require.Empty(t, r.growingStore.segments)
+
+	// In-scope partition still attempts decode and surfaces the corrupt payload error.
+	require.Error(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: makeCorruptV2(10)}))
+}
