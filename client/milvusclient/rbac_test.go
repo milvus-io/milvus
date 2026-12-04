@@ -617,6 +617,17 @@ func (s *PrivilegeGroupSuite) TestListPrivilegeGroups() {
 		_, err := s.client.ListPrivilegeGroups(ctx, NewListPrivilegeGroupsOption())
 		s.Error(err)
 	})
+
+	s.Run("server_error_status", func() {
+		s.mock.EXPECT().ListPrivilegeGroups(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, r *milvuspb.ListPrivilegeGroupsRequest) (*milvuspb.ListPrivilegeGroupsResponse, error) {
+			return &milvuspb.ListPrivilegeGroupsResponse{
+				Status: merr.Status(merr.WrapErrServiceInternal("mocked")),
+			}, nil
+		}).Once()
+
+		_, err := s.client.ListPrivilegeGroups(ctx, NewListPrivilegeGroupsOption())
+		s.Error(err)
+	})
 }
 
 func (s *PrivilegeGroupSuite) TestOperatePrivilegeGroup() {

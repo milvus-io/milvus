@@ -478,37 +478,28 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 		enoughRows = int64(10000)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
-
-	mt := &meta.Meta{
-		// A real meta always has a collection cache; task pricing reads it.
-		MetaStore: metacache.NewMetaStore(nil),
-		Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
-			s.segID: {
-				SegmentInfo: &datapb.SegmentInfo{
-					ID:            s.segID,
-					CollectionID:  s.collID,
-					PartitionID:   s.partID,
-					InsertChannel: "ch1",
-					NumOfRows:     enoughRows,
-					State:         commonpb.SegmentState_Flushed,
-					MaxRowNum:     enoughRows,
-					Level:         datapb.SegmentLevel_L2,
-					SchemaVersion: 0,
-				},
-			},
-		}),
+	ctx := s.T().Context()
+	mt, dm, err := NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+	im := dm.IndexMeta
+	s.Require().True(im.UsesSegmentSummaries())
+	s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: s.segID, CollectionID: s.collID, PartitionID: s.partID,
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2,
+		StorageVersion: storage.StorageV2, NumOfRows: enoughRows,
+	})))
+	s.Require().NoError(im.CreateIndex(ctx, &model.Index{
+		CollectionID: s.collID, FieldID: s.fieldID, IndexID: s.indexID,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "HNSW"},
+			{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+		},
+	}))
+	segIndex := &model.SegmentIndex{
+		CollectionID: s.collID, PartitionID: s.partID, SegmentID: s.segID,
+		IndexID: s.indexID, BuildID: s.taskID, NumRows: enoughRows,
 	}
-	im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
-	mt.IndexCatalog = im
-	im.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
-		{Key: common.IndexTypeKey, Value: "HNSW"},
-		{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
-	}
-	segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
-	s.True(ok)
-	segIndex.NumRows = enoughRows
+	s.Require().NoError(im.AddSegmentIndex(ctx, segIndex))
 
 	handler := meta.NewNMockHandler(s.T())
 	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
@@ -536,6 +527,13 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 
 	s.Equal(indexpb.JobState_JobStateFinished, indexpb.JobState(it.IndexState))
 	s.Equal("fake finished index success", it.FailReason)
+	rows, err := mt.Catalog.ListSegmentIndexes(ctx, s.collID)
+	s.Require().NoError(err)
+	s.Require().Len(rows, 1)
+	s.Equal(s.taskID, rows[0].BuildID)
+	s.Equal(commonpb.IndexState_Finished, rows[0].IndexState)
+	s.Empty(rows[0].IndexFileKeys)
+	s.Equal("fake finished index success", rows[0].FailReason)
 }
 
 func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayManifestBackedProceeds() {

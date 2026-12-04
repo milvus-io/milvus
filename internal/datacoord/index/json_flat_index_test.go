@@ -32,12 +32,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -143,228 +143,114 @@ func TestJSONFlatIndexUsesBoundCollectionSchemaCache(t *testing.T) {
 	assert.Len(t, im.GetIndexesForCollection(1, "json_flat"), 1)
 }
 
-func TestJSONFlatIndexManifestMigrationDirections(t *testing.T) {
+func TestJSONFlatIndexManifestBackfillEligibility(t *testing.T) {
 	paramtable.Init()
-	for _, published := range []bool{false, true} {
-		name := "backfill"
-		if published {
-			name = "rollback"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			im := NewSegmentIndexMeta(nil)
-			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
-			flat := jsonFlatDefinition()
-			typed := model.CloneIndex(flat)
-			typed.IndexID, typed.IndexName = 11, "typed"
-			typed.IndexParams[1].Value = "DOUBLE"
-			scalar := model.CloneIndex(flat)
-			scalar.IndexID, scalar.FieldID, scalar.IndexName = 12, 102, "scalar"
-			for _, definition := range []*model.Index{flat, typed, scalar} {
-				im.updateCollectionIndex(definition)
-				// Historical records must remain available to ordinary GC.
-				im.updateSegmentIndex(&model.SegmentIndex{
-					CollectionID: 1, SegmentID: 100, IndexID: definition.IndexID,
-					BuildID: definition.IndexID + 1000, IndexState: commonpb.IndexState_Finished,
-					IndexFileKeys: []string{"old-file"}, ManifestPublished: published,
-				})
-			}
-			store := metacache.NewMetaStore(nil)
-			mt := &meta.Meta{IndexCatalog: im, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
-			mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed,
-				StorageVersion: storage.StorageV3,
-			}})
-			mutation := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: 1010}
-			wantErr := meta.ErrSegmentIndexBackfillSkipped
-			if published {
-				work, pending := NewManifestIndexRollbackInspector(ctx, mt, im).scan(ctx)
-				require.Len(t, work, 1)
-				assert.Equal(t, 3, pending)
-				assert.ElementsMatch(t, []int64{1010, 1011, 1012}, work[0].buildIDs)
-				mutation.Type = meta.SegmentIndexRollback
-				wantErr = nil
-			} else {
-				work, pending := NewManifestIndexBackfillInspector(ctx, mt, im).scan(ctx)
-				require.Len(t, work, 1)
-				assert.Equal(t, 2, pending)
-				require.Len(t, work[0].records, 2)
-				assert.EqualValues(t, 11, work[0].records[0].IndexID)
-				assert.EqualValues(t, 12, work[0].records[1].IndexID)
-			}
-			// Backfill rejects flat; rollback restores its ownership record.
-			im.LockBuildIDs([]int64{1010})
-			_, err := im.StageSegmentIndexMutation(mutation)
-			im.UnlockBuildIDs([]int64{1010})
-			assert.ErrorIs(t, err, wantErr)
-			assert.Len(t, im.GetAllSegmentIndexSummaries(100), 3)
-			assert.Len(t, im.GetIndexesForCollection(1, ""), 3)
-			// Ordinary typed and scalar indexes still have a migratable artifact.
-			for _, buildID := range []int64{1011, 1012} {
-				mutation.BuildID = buildID
-				im.LockBuildIDs([]int64{buildID})
-				_, err = im.StageSegmentIndexMutation(mutation)
-				im.UnlockBuildIDs([]int64{buildID})
-				assert.NoError(t, err)
-			}
+	ctx := context.Background()
+	im := NewSegmentIndexMeta(nil)
+	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
+	flat := jsonFlatDefinition()
+	typed := model.CloneIndex(flat)
+	typed.IndexID, typed.IndexName = 11, "typed"
+	typed.IndexParams[1].Value = "DOUBLE"
+	scalar := model.CloneIndex(flat)
+	scalar.IndexID, scalar.FieldID, scalar.IndexName = 12, 102, "scalar"
+	for _, definition := range []*model.Index{flat, typed, scalar} {
+		im.updateCollectionIndex(definition)
+		// Historical records must remain available to ordinary GC.
+		im.updateSegmentIndex(&model.SegmentIndex{
+			CollectionID: 1, SegmentID: 100, IndexID: definition.IndexID,
+			BuildID: definition.IndexID + 1000, IndexState: commonpb.IndexState_Finished,
+			IndexFileKeys: []string{"old-file"},
 		})
+	}
+	store := metacache.NewMetaStore(nil)
+	mt := &meta.Meta{IndexCatalog: im, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
+	mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+	}})
+	mutation := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: 1010}
+	work, pending := NewManifestIndexBackfillInspector(ctx, mt, im).scan(ctx)
+	require.Len(t, work, 1)
+	assert.Equal(t, 2, pending)
+	require.Len(t, work[0].records, 2)
+	assert.EqualValues(t, 11, work[0].records[0].IndexID)
+	assert.EqualValues(t, 12, work[0].records[1].IndexID)
+	// Backfill retains the flat index's catalog ownership.
+	im.LockBuildIDs([]int64{1010})
+	_, err := im.StageSegmentIndexMutation(mutation)
+	im.UnlockBuildIDs([]int64{1010})
+	assert.ErrorIs(t, err, meta.ErrSegmentIndexBackfillSkipped)
+	assert.Len(t, im.GetAllSegmentIndexSummaries(100), 3)
+	assert.Len(t, im.GetIndexesForCollection(1, ""), 3)
+	// Ordinary typed and scalar indexes still have a migratable artifact.
+	for _, buildID := range []int64{1011, 1012} {
+		mutation.BuildID = buildID
+		im.LockBuildIDs([]int64{buildID})
+		_, err = im.StageSegmentIndexMutation(mutation)
+		im.UnlockBuildIDs([]int64{buildID})
+		assert.NoError(t, err)
 	}
 }
 
 func TestJSONFlatIndexManifestMigrationRetriesColdSchema(t *testing.T) {
 	paramtable.Init()
-	for _, published := range []bool{false, true} {
-		name := "backfill"
-		if published {
-			name = "rollback"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-			im := NewSegmentIndexMeta(catalog)
-			var schema *schemapb.CollectionSchema
-			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
-			scalar := jsonFlatDefinition()
-			scalar.IndexID, scalar.FieldID, scalar.IndexName = 11, 102, "scalar"
-			for _, definition := range []*model.Index{jsonFlatDefinition(), scalar} {
-				im.updateCollectionIndex(definition)
-				im.updateSegmentIndex(&model.SegmentIndex{
-					CollectionID: 1, SegmentID: 100, IndexID: definition.IndexID,
-					BuildID: definition.IndexID + 1000, IndexState: commonpb.IndexState_Finished,
-					IndexFileKeys: []string{"old-file"}, ManifestPublished: published,
-				})
-			}
-			store := metacache.NewMetaStore(nil)
-			mt := &meta.Meta{IndexCatalog: im, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
-			mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
-			}})
-			WithManifestIndexRollback(t, published)
-			meta.WithSegmentIndexManifestWrites(t, !published)
-			WithManifestIndexBackfillEnabled(t, !published)
-			backfill := NewManifestIndexBackfillInspector(ctx, mt, im)
-			rollback := NewManifestIndexRollbackInspector(ctx, mt, im)
-			if published {
-				work, pending := rollback.scan(ctx)
-				require.Len(t, work, 1)
-				assert.ElementsMatch(t, []int64{1010, 1011}, work[0].buildIDs)
-				assert.Equal(t, 2, pending)
-			} else {
-				work, pending := backfill.scan(ctx)
-				assert.Empty(t, work)
-				assert.Equal(t, 2, pending)
-				assert.True(t, backfill.runOnce(ctx), "unresolved records must stay on the retry loop")
-			}
-			assert.Len(t, im.GetAllSegmentIndexSummaries(100), 2)
-			schema = jsonFlatTestSchema()
-			if published {
-				work, pending := rollback.scan(ctx)
-				require.Len(t, work, 1)
-				assert.ElementsMatch(t, []int64{1010, 1011}, work[0].buildIDs)
-				assert.Equal(t, 2, pending)
-			} else {
-				work, pending := backfill.scan(ctx)
-				require.Len(t, work, 1)
-				require.Len(t, work[0].records, 1)
-				assert.EqualValues(t, 1011, work[0].records[0].BuildID)
-				assert.Equal(t, 1, pending)
-			}
-			mutation := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: 1011}
-			if published {
-				mutation.Type = meta.SegmentIndexRollback
-			}
-			im.LockBuildIDs([]int64{1011})
-			_, err := im.StageSegmentIndexMutation(mutation)
-			im.UnlockBuildIDs([]int64{1011})
-			assert.NoError(t, err, "an ordinary scalar with JSON extras resumes migration")
-			// Explicit GC retirement also removes a schema-less record from the backlog.
-			schema = nil
-			require.NoError(t, im.RemoveSegmentIndex(ctx, 1010))
-			require.NoError(t, im.RemoveSegmentIndex(ctx, 1011))
-			if published {
-				work, pending := rollback.scan(ctx)
-				assert.Empty(t, work)
-				assert.Zero(t, pending)
-				assert.False(t, rollback.runOnce(ctx))
-			} else {
-				work, pending := backfill.scan(ctx)
-				assert.Empty(t, work)
-				assert.Zero(t, pending)
-				assert.False(t, backfill.runOnce(ctx))
-			}
+	ctx := context.Background()
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().DropSegmentIndex(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	im := NewSegmentIndexMeta(catalog)
+	var schema *schemapb.CollectionSchema
+	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+	scalar := jsonFlatDefinition()
+	scalar.IndexID, scalar.FieldID, scalar.IndexName = 11, 102, "scalar"
+	for _, definition := range []*model.Index{jsonFlatDefinition(), scalar} {
+		im.updateCollectionIndex(definition)
+		im.updateSegmentIndex(&model.SegmentIndex{
+			CollectionID: 1, SegmentID: 100, IndexID: definition.IndexID,
+			BuildID: definition.IndexID + 1000, IndexState: commonpb.IndexState_Finished,
+			IndexFileKeys: []string{"old-file"},
 		})
 	}
-}
-
-func TestJSONFlatHistoricalRollbackPreservesOwnership(t *testing.T) {
-	for _, scenario := range []string{"flat", "cold schema", "missing field", "deleted definition", "missing definition"} {
-		t.Run(scenario, func(t *testing.T) {
-			mt, catalog, manifests, kv := RollbackFixture(t)
-			ctx := context.Background()
-			im := mt.IndexCatalog.(*IndexMeta)
-			record, ok := im.GetIndexJob(meta.RestartBuildID)
-			require.True(t, ok)
-			flat := jsonFlatDefinition()
-			flat.CollectionID, flat.FieldID, flat.IndexID = meta.RestartCollID, meta.RestartFieldID, meta.RestartIndexID
-			im.updateCollectionIndex(flat)
-			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: flat.FieldID, DataType: schemapb.DataType_JSON}}}
-			switch scenario {
-			case "cold schema":
-				schema = nil
-			case "missing field":
-				schema = &schemapb.CollectionSchema{}
-			case "deleted definition":
-				require.NoError(t, im.MarkIndexAsDeleted(ctx, flat.CollectionID, []int64{flat.IndexID}))
-			case "missing definition":
-				delete(im.Indexes[flat.CollectionID], flat.IndexID)
-			}
-			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
-			before := mt.GetSegment(ctx, record.SegmentID).GetManifestPath()
-			// Model the retired physical artifact, including its original file keys.
-			record.IndexType = "INVERTED"
-			im.updateSegmentIndex(record)
-			manifests.Revisions[before][0].IndexType = record.IndexType
-			inspector := NewMigrationRollbackInspector(ctx, mt)
-			kv.FailAtomicUpdate = true
-			require.True(t, inspector.runOnce(ctx))
-			assert.False(t, inspector.ready)
-			assert.Equal(t, before, mt.GetSegment(ctx, record.SegmentID).GetManifestPath())
-			rows, err := catalog.ListSegmentIndexes(ctx, record.CollectionID)
-			require.NoError(t, err)
-			assert.Empty(t, rows)
-			retained, _ := im.GetIndexJob(record.BuildID)
-			assert.Equal(t, record, retained)
-			assert.Len(t, manifests.BackfillEntriesAt(before), 1)
-
-			kv.FailAtomicUpdate = false
-			require.True(t, inspector.runOnce(ctx))
-			assert.False(t, inspector.ready, "a successful batch is not a complete scan")
-			require.False(t, inspector.runOnce(ctx))
-			assert.True(t, inspector.ready)
-			rows, err = catalog.ListSegmentIndexes(ctx, record.CollectionID)
-			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			record.ManifestPublished = false
-			record.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-			assert.Equal(t, record, rows[0])
-			assert.Empty(t, manifests.BackfillEntriesAt(mt.GetSegment(ctx, record.SegmentID).GetManifestPath()))
-			manifests.FailReadsFrom()
-			restarted := BootMigrationMeta(t, catalog, record.CollectionID)
-			recovered, found := restarted.IndexCatalog.GetIndexJob(record.BuildID)
-			require.True(t, found)
-			assert.Equal(t, record, recovered)
-		})
-	}
+	store := metacache.NewMetaStore(nil)
+	mt := &meta.Meta{IndexCatalog: im, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
+	mt.Segments.SetSegment(100, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
+	}})
+	meta.WithSegmentIndexManifestWrites(t, true)
+	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
+	backfill := NewManifestIndexBackfillInspector(ctx, mt, im)
+	work, pending := backfill.scan(ctx)
+	assert.Empty(t, work)
+	assert.Equal(t, 2, pending)
+	assert.True(t, backfill.runOnce(ctx), "unresolved records must stay on the retry loop")
+	assert.Len(t, im.GetAllSegmentIndexSummaries(100), 2)
+	schema = jsonFlatTestSchema()
+	work, pending = backfill.scan(ctx)
+	require.Len(t, work, 1)
+	require.Len(t, work[0].records, 1)
+	assert.EqualValues(t, 1011, work[0].records[0].BuildID)
+	assert.Equal(t, 1, pending)
+	mutation := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, BuildID: 1011}
+	im.LockBuildIDs([]int64{1011})
+	_, err := im.StageSegmentIndexMutation(mutation)
+	im.UnlockBuildIDs([]int64{1011})
+	assert.NoError(t, err, "an ordinary scalar with JSON extras resumes migration")
+	// Explicit GC retirement also removes a schema-less record from the backlog.
+	schema = nil
+	require.NoError(t, im.RemoveSegmentIndex(ctx, 1010))
+	require.NoError(t, im.RemoveSegmentIndex(ctx, 1011))
+	work, pending = backfill.scan(ctx)
+	assert.Empty(t, work)
+	assert.Zero(t, pending)
+	assert.False(t, backfill.runOnce(ctx))
 }
 
 func TestJSONFlatBackfillFieldLifecycle(t *testing.T) {
-	mt, catalog, _, _ := RollbackFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	mt := BootMigrationMeta(t, catalog, meta.RestartCollID)
+	SeedLegacyBackfillRecord(t, mt, meta.RestartSegID, meta.RestartBuildID)
 	im := mt.IndexCatalog.(*IndexMeta)
-	// Restore the historical artifact to etcd before testing forward migration.
-	_, err := mt.RollbackSegmentIndexes(ctx, newMigrationManifestReadIO(t), meta.RestartSegID, meta.RestartBuildID)
-	require.NoError(t, err)
 	flat := jsonFlatDefinition()
 	flat.CollectionID, flat.FieldID, flat.IndexID = meta.RestartCollID, meta.RestartFieldID, meta.RestartIndexID
 	im.updateCollectionIndex(flat)
@@ -496,7 +382,7 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 				assert.Equal(t, physical, len(im.GetSegmentIndexTasks(1, 100)) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentsIndexTasks(1, []int64{100})[100]) == 1)
 				assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
-				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100})
+				defs, records := im.GetQueryViewIndexSnapshot(1, []int64{100}, nil)
 				if physical {
 					require.Len(t, defs, 1)
 					assert.Same(t, im.Indexes[1][definition.IndexID], defs[0])
@@ -520,7 +406,7 @@ func TestJSONFlatClassificationVisibility(t *testing.T) {
 func TestJSONFlatFilterInIndexedSegments(t *testing.T) {
 	paramtable.Init()
 	for _, forceAll := range []bool{false, true} {
-		SetRollbackTestParam(t, &Params.DataCoordCfg.DVForceAllIndexReady, strconv.FormatBool(forceAll))
+		SetMigrationTestParam(t, &Params.DataCoordCfg.DVForceAllIndexReady, strconv.FormatBool(forceAll))
 		for _, withScalar := range []bool{false, true} {
 			im := NewSegmentIndexMeta(nil)
 			var schema *schemapb.CollectionSchema
@@ -559,7 +445,7 @@ func TestJSONFlatFilterInIndexedSegmentsWithVector(t *testing.T) {
 	paramtable.Init()
 	for _, forceAll := range []bool{false, true} {
 		t.Run(strconv.FormatBool(forceAll), func(t *testing.T) {
-			SetRollbackTestParam(t, &Params.DataCoordCfg.DVForceAllIndexReady, strconv.FormatBool(forceAll))
+			SetMigrationTestParam(t, &Params.DataCoordCfg.DVForceAllIndexReady, strconv.FormatBool(forceAll))
 			im := NewSegmentIndexMeta(nil)
 			im.updateCollectionIndex(jsonFlatDefinition())
 			warm := jsonFlatTestSchema()
@@ -815,15 +701,16 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 			if schemaVisible {
 				im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
 			}
-			record := &model.SegmentIndex{
-				CollectionID: 1, SegmentID: 100, IndexID: 10, BuildID: 1000,
-				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"flat.bin"},
-			}
-			require.NoError(t, im.AddSegmentIndexFromManifest(context.Background(), record))
-			owned, ok := im.GetIndexJob(1000)
-			require.True(t, ok)
-			require.True(t, owned.ManifestPublished)
-			require.Equal(t, record.IndexFileKeys, owned.IndexFileKeys)
+			store := metacache.NewMetaStore(nil)
+			store.LoadSegments([]*datapb.SegmentInfo{{
+				ID: 100, CollectionID: 1,
+				IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 101, BuildId: 1000, HasArtifact: true}},
+			}})
+			require.NoError(t, im.UseSegmentSummaries(store))
+			owned := im.GetAllSegmentIndexSummaries(100)
+			require.Len(t, owned, 1)
+			require.True(t, owned[0].HasArtifact)
+			require.EqualValues(t, 1000, owned[0].BuildID)
 			require.Empty(t, im.GetPhysicalIndexesForCollection(1))
 			pending := &model.SegmentIndex{CollectionID: 1, SegmentID: 101, IndexID: 10, BuildID: 1001}
 			err := im.AddSegmentIndex(context.Background(), pending)
@@ -834,9 +721,6 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 			}
 			_, exists := im.GetIndexJob(1001)
 			require.False(t, exists, "ownership recovery must not enable new flat builds")
-			require.Error(t, im.AddSegmentIndexFromManifest(context.Background(), pending))
-			pending.IndexState = commonpb.IndexState_Finished
-			require.Error(t, im.AddSegmentIndexFromManifest(context.Background(), pending), "no fake-finished manifest records")
 		})
 	}
 }

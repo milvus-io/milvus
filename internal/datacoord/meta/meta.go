@@ -25,7 +25,6 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -104,9 +103,6 @@ type Meta struct {
 	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
 
 	Segments *SegmentsInfo // segment id to segment info
-	// manifestIndexRecheck collects collections while startup recovers manifest
-	// indexes; see BeginManifestIndexRecovery.
-	manifestIndexRecheck atomic.Pointer[typeutil.ConcurrentSet[int64]]
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
 	// Onces initialize them and segmentManifestLocks for a meta built without
 	// newMeta.
@@ -184,11 +180,8 @@ func (m *Meta) CloseManifestCommitExecutor() {
 	}
 }
 
-// NewMetaWithoutManifestIndexes creates meta from provided `kv.TxnKV`, without
-// recovering the segment indexes recorded in segment manifests, which needs only
-// the segments and the index meta it recovers. The caller must run
-// ReloadSegmentIndexesFromManifests before the meta is used.
-func NewMetaWithoutManifestIndexes(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
+// NewMeta creates meta from provided `kv.TxnKV`
+func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
 	// RootCoord has loaded the collection view before DataCoord starts, so
 	// its IDs (Dropping included) drive per-collection loading in both
 	// MetaStore.LoadFromCatalog and indexMeta.
@@ -267,17 +260,11 @@ func NewMetaWithoutManifestIndexes(ctx context.Context, catalog metastore.DataCo
 		mt.CompactionProtection = protection
 	}
 
-	// Recovery follows the durable storage location, not the current write
-	// mode. A segment marked manifest_has_index may contain records published
-	// while the switch was previously on, so it must still be loaded after the
-	// switch is turned off. Unmarked clusters perform no manifest reads.
-	if paramtable.Get().DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
-		source, ok := mt.IndexCatalog.(interface {
-			UseSegmentSummaries(metacache.MetaView) error
-		})
-		if !ok {
-			return nil, merr.Wrap(merr.ErrServiceUnimplemented, "index catalog does not support segment summaries")
-		}
+	// Index inventory is recovered from catalog rows and segment summaries in
+	// both write modes. Manifest files are opened only by artifact consumers.
+	if source, ok := mt.IndexCatalog.(interface {
+		UseSegmentSummaries(metacache.MetaView) error
+	}); ok {
 		if err := source.UseSegmentSummaries(mt.MetaStore); err != nil {
 			return nil, err
 		}
@@ -611,9 +598,6 @@ func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
 
 // AddSegment records segment info, persisting info into kv store
 func (m *Meta) AddSegment(ctx context.Context, segment *SegmentInfo) error {
-	if paramtable.Get().DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() && segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetStorageVersion() != storage.StorageV3 {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require StorageV3 segments")
-	}
 	mlog.Info(ctx, "meta update: adding segment - Start", mlog.Int64("segmentID", segment.GetID()))
 	defer m.LockSegments(segment.GetID())()
 	if info := m.Segments.GetSegment(segment.GetID()); info != nil {
@@ -1802,19 +1786,6 @@ func UpdateManifestHasIndex(segmentID int64) UpdateOperator {
 	}
 }
 
-// clearEmptyManifestIndexMarker applies a verified empty index section only to
-// the pointer that was read. A changed pointer must retain its own marker.
-func ClearEmptyManifestIndexMarker(segmentID int64, expectedManifest string) UpdateOperator {
-	return func(pack *UpdateSegmentPack) bool {
-		segment := pack.Get(segmentID)
-		if segment == nil || !packed.SameManifestPath(segment.GetManifestPath(), expectedManifest) || !segment.GetManifestHasIndex() {
-			return false
-		}
-		segment.ManifestHasIndex = false
-		return true
-	}
-}
-
 func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		// Inspect the pending value without registering a write for a stale/no-op
@@ -2102,9 +2073,27 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
-	m.Segments.PublishSegments(committedUpdates)
+	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
 	return committedUpdates, nil
+}
+
+// publishUpdatedSegments installs a durable update under the segment writer
+// locks. A finished legacy index may have appeared while its segment was still
+// importing, when the migration inspector deliberately skips it.
+func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
+	wakeBackfill := m.IndexCatalog != nil && slices.ContainsFunc(updates, func(segment *SegmentInfo) bool {
+		if segment.GetIsImporting() || segment.GetStorageVersion() != storage.StorageV3 ||
+			segment.GetState() != commonpb.SegmentState_Flushed || segment.GetLevel() == datapb.SegmentLevel_L0 {
+			return false
+		}
+		previous := m.Segments.GetSegment(segment.GetID())
+		return previous != nil && (previous.GetIsImporting() || previous.GetState() == commonpb.SegmentState_Importing)
+	})
+	m.Segments.PublishSegments(updates)
+	if wakeBackfill {
+		m.IndexCatalog.WakeManifestIndexBackfill()
+	}
 }
 
 // UpdateSegmentsInfoAndDataView persists SegmentMeta and its DataView before
@@ -2169,7 +2158,7 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 	if updatePack != nil {
 		// update memory status
 		updates = lo.Values(updatePack.Segments)
-		m.Segments.PublishSegments(updates)
+		m.publishUpdatedSegments(updates)
 	}
 	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
 	return true, nil

@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -193,7 +192,6 @@ type Server struct {
 	statsInspector                   *stats.Inspector
 	indexInspector                   *index.IndexInspector
 	manifestIndexBackfillInspector   *index.ManifestIndexBackfillInspector
-	manifestIndexRollbackInspector   *index.ManifestIndexRollbackInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
 	talonPrewarmInspector            *TalonPrewarmInspector
 	segmentChangeInspector           *segmentChangeInspector
@@ -413,7 +411,6 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.initIndexInspector(storageCli)
 	mlog.Info(s.ctx, "init task scheduler done")
 
-	s.manifestIndexRollbackInspector = index.NewManifestIndexRollbackInspector(s.ctx, s.meta, s.indexMeta)
 	s.initManifestIndexBackfillInspector()
 	mlog.Info(s.ctx, "init manifest index backfill inspector done")
 
@@ -648,6 +645,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
+		CopyMeta:             s.copySegmentMeta,
 		ImportJobAlive: func(ctx context.Context, jobID int64) bool {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},
@@ -871,29 +869,6 @@ func loadDomainMetas(catalog metastore.DataCoordCatalog, chunkManager storage.Ch
 	}
 }
 
-func (s *Server) initIndexMetadataMode() error {
-	mode := &Params.DataCoordCfg.SegmentIndexSummariesEnabled
-	summaryMode, err := strconv.ParseBool(mode.GetValue())
-	if err != nil {
-		return merr.WrapErrServiceInternalMsg("%s requires a boolean value", mode.Key)
-	}
-	if summaryMode && !Params.CommonCfg.UseLoonFFI.GetAsBool() {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require common.storage.useLoonFFI=true")
-	}
-	if summaryMode && (!index.WriteSegmentIndexToManifest() || Params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool()) {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require manifest publication with backfill and rollback disabled")
-	}
-	if modeCatalog, ok := s.catalog.(interface {
-		EnsureIndexMetadataMode(context.Context, bool, bool) error
-	}); ok {
-		return modeCatalog.EnsureIndexMetadataMode(s.ctx, summaryMode, len(s.metaStore.GetCollectionIDs()) != 0)
-	}
-	if summaryMode {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "catalog cannot persist index metadata mode")
-	}
-	return nil
-}
-
 func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
@@ -905,9 +880,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	}
 	if s.meta != nil {
 		return nil
-	}
-	if err := s.initIndexMetadataMode(); err != nil {
-		return err
 	}
 	// DataView persistence lives on the concrete KV catalog, not on the
 	// DataCoordCatalog interface.
@@ -944,7 +916,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			err error
 			dm  domainMetas
 		)
-		recoveredMeta, err = meta.NewMetaWithoutManifestIndexes(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
+		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
@@ -961,25 +933,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	// Recover the segment indexes recorded in segment manifests while the
-	// import and DataView phases below run: it needs only the recovered segments
-	// and index meta. Of those phases only DataView projections read index
-	// states; one that could not settle a segment the scan may still install an
-	// index for records its collection, and RecoverManager reconciles those once
-	// more after the scan, before its worker starts. A failed later phase
-	// cancels and joins the scan, since it writes through the shared MetaStore.
-	recoveredMeta.BeginManifestIndexRecovery()
-	manifestIndexCtx, cancelManifestIndexes := context.WithCancel(s.ctx)
-	var manifestIndexes errgroup.Group
-	manifestIndexes.Go(func() error {
-		return recoveredMeta.ReloadSegmentIndexesFromManifests(manifestIndexCtx)
-	})
-	defer func() {
-		cancelManifestIndexes()
-		_ = manifestIndexes.Wait()
-	}()
-	// Retry each recovery phase independently: a later metadata error must
-	// not repeat the successful object-storage manifest scan.
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -1015,14 +968,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			}),
 			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
-			}),
-			dataview.WithReconcileBarrier(func(context.Context) ([]int64, error) {
-				if err := manifestIndexes.Wait(); err != nil {
-					// Object-store reads have already retried per segment. Retrying
-					// initMeta would reread every successful manifest.
-					return nil, retry.Unrecoverable(err)
-				}
-				return recoveredMeta.EndManifestIndexRecovery(), nil
 			}),
 		}
 		if firstAttempt {
@@ -1282,9 +1227,6 @@ func (s *Server) startTaskScheduler() {
 	s.indexInspector.Start()
 	if s.manifestIndexBackfillInspector != nil {
 		s.manifestIndexBackfillInspector.Start()
-	}
-	if s.manifestIndexRollbackInspector != nil {
-		s.manifestIndexRollbackInspector.Start()
 	}
 	s.analyzeInspector.Start()
 	s.segmentChangeInspector.Start()
@@ -1628,10 +1570,6 @@ func (s *Server) Stop() error {
 		s.manifestIndexBackfillInspector.Stop()
 	}
 	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
-	if s.manifestIndexRollbackInspector != nil {
-		s.manifestIndexRollbackInspector.Stop()
-	}
-	mlog.Info(s.ctx, "datacoord manifest index rollback inspector stopped")
 
 	s.analyzeInspector.Stop()
 	mlog.Info(s.ctx, "datacoord analyze inspector stopped")

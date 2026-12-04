@@ -84,34 +84,24 @@ type ManifestIndexInfo struct {
 	Properties                map[string]string
 }
 
-// ManifestIndexUsable checks whether an entry can produce a safe file list.
-func ManifestIndexUsable(manifestIndex ManifestIndexInfo) bool {
-	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
-		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
-		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 ||
-		len(manifestIndex.IndexFileKeys) == 0 {
-		return false
-	}
-	for _, fileKey := range manifestIndex.IndexFileKeys {
-		// Index file keys are plain file names under Path. Reject anything that
-		// could escape the artifact directory of a manifest we did not write.
-		if fileKey == "" || path.IsAbs(fileKey) || path.Base(fileKey) != fileKey || fileKey == "." || fileKey == ".." {
-			return false
-		}
-	}
-	return true
-}
-
 // ManifestIndexFilePathInfo projects one manifest index entry into the load
 // metadata QueryNode consumes. It returns false for an entry that cannot
 // produce a safe file list, which the caller treats as "no manifest artifact".
 func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if !ManifestIndexUsable(manifestIndex) {
+	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
+		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
+		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 ||
+		len(manifestIndex.IndexFileKeys) == 0 {
 		return nil, false
 	}
 
 	filePaths := make([]string, 0, len(manifestIndex.IndexFileKeys))
 	for _, fileKey := range manifestIndex.IndexFileKeys {
+		// Index file keys are plain file names under Path. Reject anything that
+		// could escape the artifact directory of a manifest we did not write.
+		if fileKey == "" || path.IsAbs(fileKey) || path.Base(fileKey) != fileKey || fileKey == "." || fileKey == ".." {
+			return nil, false
+		}
 		if metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) {
 			filePaths = append(filePaths, strings.TrimRight(manifestIndex.Path, "/")+"/"+fileKey)
 		} else {
@@ -145,34 +135,17 @@ func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo)
 func ManifestIndexFilePathInfoForSegment(rootPath string, manifestPath string, collectionID, partitionID, segmentID int64,
 	entry ManifestIndexInfo,
 ) (*indexpb.IndexFilePathInfo, bool) {
-	if !manifestIndexPathOwnedBySegment(rootPath, manifestPath, collectionID, partitionID, segmentID, entry) {
-		return nil, false
-	}
-	return ManifestIndexFilePathInfo(segmentID, entry)
-}
-
-// ManifestIndexUsableForSegment validates an entry without allocating file metadata.
-func ManifestIndexUsableForSegment(rootPath string, manifestPath string, collectionID, partitionID, segmentID int64,
-	entry ManifestIndexInfo,
-) bool {
-	return manifestIndexPathOwnedBySegment(rootPath, manifestPath, collectionID, partitionID, segmentID, entry) &&
-		ManifestIndexUsable(entry)
-}
-
-func manifestIndexPathOwnedBySegment(rootPath string, manifestPath string, collectionID, partitionID, segmentID int64,
-	entry ManifestIndexInfo,
-) bool {
 	expected := metautil.NewIndexPathBuilder(rootPath, entry.IndexStorePathVersion,
 		collectionID, partitionID, segmentID,
 		entry.BuildID, entry.IndexVersion).WithManifestPath(manifestPath).BuildPrefix()
 	if metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
 		if entry.Path != expected {
-			return false
+			return nil, false
 		}
 	} else if path.Clean(entry.Path) != expected {
-		return false
+		return nil, false
 	}
-	return true
+	return ManifestIndexFilePathInfo(segmentID, entry)
 }
 
 // IndexEncryptionProperties records facts about this artifact, not collection configuration.

@@ -494,7 +494,7 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 		// A build can publish a summary and retire its task while the response
 		// is assembled. Read tasks first so the later segment snapshot sees
 		// the summary whenever the task has already retired.
-		indexes, tasks = s.indexMeta.GetQueryViewIndexSnapshot(collectionID, req.GetSegmentIDs())
+		indexes, tasks = s.indexMeta.GetQueryViewIndexSnapshot(collectionID, req.GetSegmentIDs(), nil)
 	}
 	infos := make([]*datapb.SegmentInfo, 0, len(req.GetSegmentIDs()))
 	channelCPs := make(map[string]*msgpb.MsgPosition)
@@ -1948,10 +1948,6 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 	resp := &internalpb.ImportResponse{
 		Status: merr.Success(),
 	}
-	if err := importutilv2.ValidateImportSchema(in.GetSchema(), in.GetOptions()); err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
 
 	mlog.Info(ctx, "receive import request from proxy",
 		mlog.Int("fileNum", len(in.GetFiles())),
@@ -2185,10 +2181,9 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 	// config flip between broadcast and ack) is terminally failed below instead
 	// of running ungated or returning an error (which would retry forever).
 	l0ImportDisabled := importutilv2.IsL0Import(options) && !Params.DataCoordCfg.EnableL0Import.GetAsBool()
-	unsupportedSchemaErr := importutilv2.ValidateImportSchema(body.GetSchema(), options)
 
 	isBackup := importutilv2.IsBackup(options)
-	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil && unsupportedSchemaErr == nil {
+	if isBackup && !importutilv2.IsSnapshotSource(options) && !l0ImportDisabled && sourceErr == nil {
 		files, err = bulkimport.ListBinlogImportRequestFiles(ctx, s.meta.ChunkManager, files, options)
 		if err != nil {
 			resp.Status = merr.Status(err)
@@ -2262,10 +2257,6 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// context as a terminal job instead of retrying or omitting deletes.
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
 		bulkimport.UpdateJobReason(sourceErr.Error())(job)
-	}
-	if unsupportedSchemaErr != nil {
-		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
-		bulkimport.UpdateJobReason(unsupportedSchemaErr.Error())(job)
 	}
 	err = s.importMeta.AddJob(ctx, job)
 	if err != nil {
@@ -2544,10 +2535,6 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 }
 
 func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdateManifestRequest) (*commonpb.Status, error) {
-	if Params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
-		return merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "direct manifest version adoption is unsupported in segment index summary mode; use structured backfill")), nil
-	}
-
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
@@ -3285,6 +3272,20 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 		return err
 	}
 	defer broadcaster.Close()
+	// DropCollection holds the collection-name lock until its ack callback
+	// marks the collection Dropping, so a drop that finished before this lock
+	// was taken is visible here. Once the collection is gone, only a commit
+	// that may already be durable goes on: a job with the commit fence, or one
+	// already Committing or Completed. Any other job is rejected, and the
+	// import checker fails it.
+	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		current := s.importMeta.GetJob(ctx, job.GetJobID())
+		mayBeDurable := current != nil &&
+			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
+		if !mayBeDurable {
+			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
+		}
+	}
 	if err := s.prepareImportPublication(ctx, job); err != nil {
 		return err
 	}

@@ -23,17 +23,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -139,15 +135,6 @@ func ManifestIndexFilePathInfoForSegment(rootPath string, segment *datapb.Segmen
 		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
 }
 
-func manifestIndexUsable(entry packed.ManifestIndexInfo) bool {
-	return packed.ManifestIndexUsable(entry)
-}
-
-func manifestIndexUsableForSegment(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) bool {
-	return packed.ManifestIndexUsableForSegment(rootPath, segment.GetManifestPath(),
-		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
-}
-
 // Bound outstanding reads by both the configured scan concurrency and the
 // storage connection budget.
 func SegmentIndexManifestReadConcurrency() int {
@@ -159,7 +146,8 @@ func SegmentIndexManifestReadConcurrency() int {
 	return max(1, limit)
 }
 
-// readManifestIndexesWithIO shares a read budget across startup, restore and GC.
+// ReadManifestIndexesWithIO shares a read budget with runtime readers, including
+// snapshot export and restore, index loading, and GC.
 // Waiting for admission is cancellable and does not enter cgo.
 func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
 	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })
@@ -182,28 +170,11 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 // releases admission on the executor, so a submitting coordinator never needs
 // another goroutine to consume completions just to unblock admission.
 func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func([]packed.ManifestIndexInfo, error)) error {
-	return m.admitManifestIndexRead(ctx, complete, func(complete func([]packed.ManifestIndexInfo, error)) error {
-		return packed.SubmitManifestIndexInfos(ctx, io, manifestPath, config, complete)
-	})
-}
-
-// submitManifestIndexReadWithProperties is submitManifestIndexRead with the
-// storage properties prebuilt for a series of reads.
-func (m *Meta) submitManifestIndexReadWithProperties(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, properties *packed.ManifestReadProperties, complete func([]packed.ManifestIndexInfo, error)) error {
-	return m.admitManifestIndexRead(ctx, complete, func(complete func([]packed.ManifestIndexInfo, error)) error {
-		return packed.SubmitManifestIndexInfosWithProperties(ctx, io, manifestPath, properties, complete)
-	})
-}
-
-// admitManifestIndexRead holds one unit of the shared read budget from
-// admission until the read that submit starts completes, or until submit
-// rejects it.
-func (m *Meta) admitManifestIndexRead(ctx context.Context, complete func([]packed.ManifestIndexInfo, error), submit func(func([]packed.ManifestIndexInfo, error)) error) error {
 	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })
 	if err := m.manifestReadSlots.Acquire(ctx, 1); err != nil {
 		return err
 	}
-	err := submit(func(entries []packed.ManifestIndexInfo, err error) {
+	err := packed.SubmitManifestIndexInfos(ctx, io, manifestPath, config, func(entries []packed.ManifestIndexInfo, err error) {
 		defer m.manifestReadSlots.Release(1)
 		complete(entries, err)
 	})
@@ -214,172 +185,18 @@ func (m *Meta) admitManifestIndexRead(ctx context.Context, complete func([]packe
 }
 
 // validateManifestIndexPublishable is the writer-side twin of
-// manifestIndexFilePathInfo: an entry the fail-closed readers (GC's
-// retraction resolve, the startup reload) would refuse can neither be served
+// manifestIndexFilePathInfo: an entry the fail-closed readers (GC and
+// index load) would refuse can neither be served
 // nor retired, so no writer may commit one. It applies the exact reader
 // predicate rather than restating the field checks, so writer and readers
 // cannot drift apart.
 func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.ManifestIndexInfo) error {
-	if !manifestIndexUsable(manifestIndex) {
+	if _, ok := packed.ManifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
 		return merr.WrapErrServiceInternalMsg(
 			"refusing to publish unusable index entry for segment %d: indexID %d buildID %d indexName %q",
 			segmentID, manifestIndex.IndexID, manifestIndex.BuildID, manifestIndex.IndexName)
 	}
 	return nil
-}
-
-// BeginManifestIndexRecovery starts collecting the collections whose DataView
-// projection found an unfinished index on a segment whose manifest records
-// indexes. Until the manifest scan ends that may only mean the scan has not
-// installed the record yet.
-func (m *Meta) BeginManifestIndexRecovery() {
-	m.manifestIndexRecheck.Store(typeutil.NewConcurrentSet[int64]())
-}
-
-// EndManifestIndexRecovery stops collecting and returns the collections to
-// project again now that every manifest index is installed.
-func (m *Meta) EndManifestIndexRecovery() []int64 {
-	if collections := m.manifestIndexRecheck.Swap(nil); collections != nil {
-		return collections.Collect()
-	}
-	return nil
-}
-
-func (m *Meta) recheckAfterManifestIndexRecovery(collectionID int64) {
-	if collections := m.manifestIndexRecheck.Load(); collections != nil {
-		collections.Insert(collectionID)
-	}
-}
-
-// ReloadSegmentIndexesFromManifests rebuilds completed index records from
-// retained StorageV3 manifests marked manifest_has_index. Dropped compaction
-// parents still need their indexes for query fallback and orphan-GC protection.
-// Recovery is independent of the current write-mode switch: records published
-// while the switch was on must remain visible after it is turned off. Existing
-// etcd rows win on buildID conflicts, so active, failed, fake-finished, and
-// record-resident results stay authoritative.
-//
-// A manifest that cannot be read fails startup. Skipping it would
-// leave meta silently incomplete, and a silently incomplete indexMeta is not
-// merely "that segment looks unindexed": garbage collection treats an absent
-// SegmentIndex as proof the artifact is garbage. recycleUnusedIndexFilesV0's
-// CheckCleanSegmentIndex miss path deletes the whole buildID prefix with no
-// time tolerance, and the default storePathVersion 0 puts index files exactly
-// under the index_files/ prefix it walks. One transient object-store error
-// would therefore destroy live index files that the manifest still references.
-// Failing to start is recoverable; that is not.
-func (m *Meta) ReloadSegmentIndexesFromManifests(ctx context.Context) error {
-	if paramtable.Get().DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
-		return nil // Completed inventory was recovered with the segment summaries.
-	}
-	record := timerecord.NewTimeRecorder("indexMeta-reloadFromManifests")
-	segments := m.SelectSegments(ctx, SegmentFilterFunc(func(segment *SegmentInfo) bool {
-		return (IsSegmentHealthy(segment) || segment.GetState() == commonpb.SegmentState_Dropped) &&
-			segment.GetStorageVersion() >= storage.StorageV3 &&
-			segment.GetManifestHasIndex() && segment.GetLevel() != datapb.SegmentLevel_L0
-	}))
-	for _, segment := range segments {
-		if segment.GetManifestPath() == "" {
-			return merr.Wrapf(merr.ErrDataIntegrity,
-				"segment %d is marked manifest_has_index but has no manifest path", segment.GetID())
-		}
-	}
-	if len(segments) == 0 {
-		mlog.Info(ctx, "no segment manifests to recover indexes from")
-		return nil
-	}
-
-	storageConfig := CreateStorageConfig()
-	rootPath := storageConfig.GetRootPath()
-	if m.ChunkManager != nil {
-		rootPath = m.ChunkManager.RootPath()
-	}
-	concurrency := min(len(segments), SegmentIndexManifestReadConcurrency())
-	reader := m.newManifestIndexReader(ctx, segments, concurrency, storageConfig, rootPath)
-	defer reader.Close()
-	recovery := m.IndexCatalog.NewManifestIndexRecovery()
-	// Publish what was installed on every return, including when a later manifest
-	// fails startup.
-	defer recovery.Finish()
-	var emptyMarkers []UpdateOperator
-	flushMarkers := func(markers []UpdateOperator) error {
-		if len(markers) == 0 {
-			return nil
-		}
-		return m.UpdateSegmentsInfo(ctx, markers...)
-	}
-	for {
-		result, err := reader.next()
-		if err != nil {
-			return merr.Wrap(err, "recover segment indexes from manifests")
-		}
-		if result == nil {
-			break
-		}
-		indexes, removed, err := m.recoverManifestIndexes(ctx, result)
-		if err != nil {
-			return merr.Wrap(err, "recover segment indexes from manifests")
-		}
-		if len(indexes) == 0 && !removed {
-			emptyMarkers = append(emptyMarkers, ClearEmptyManifestIndexMarker(result.request.segment.GetID(), result.request.segment.GetManifestPath()))
-			if len(emptyMarkers) == reader.limit {
-				if err := flushMarkers(emptyMarkers); err != nil {
-					return merr.Wrap(err, "persist empty manifest index markers")
-				}
-				emptyMarkers = nil
-			}
-		}
-		for _, segIdx := range indexes {
-			recovery.Install(segIdx)
-		}
-	}
-	if err := flushMarkers(emptyMarkers); err != nil {
-		return merr.Wrap(err, "persist empty manifest index markers")
-	}
-	recovery.Finish()
-
-	mlog.Info(ctx, "recovered segment indexes from manifests",
-		mlog.Int("manifestsRead", len(segments)), mlog.Int("recoveredIndexes", recovery.Installed()),
-		mlog.Duration("duration", record.ElapseSpan()))
-	return nil
-}
-
-// recoverManifestIndexes interprets a completed read; the reader has already
-// validated and projected a decoded manifest. Missing dropped manifests retain
-// their catalog row for GC; any other unreadable manifest fails startup.
-func (m *Meta) recoverManifestIndexes(ctx context.Context, result *manifestIndexReadResult) ([]*model.SegmentIndex, bool, error) {
-	segment := result.request.segment
-	if err := result.err; err != nil {
-		if segment.GetState() == commonpb.SegmentState_Dropped && m.ChunkManager != nil {
-			manifestFile, pathErr := packed.ManifestFilePath(segment.GetManifestPath())
-			if pathErr != nil {
-				return nil, false, merr.Wrap(pathErr, "resolve dropped segment manifest during recovery")
-			}
-			exists, existErr := m.ChunkManager.Exist(ctx, manifestFile)
-			if existErr != nil {
-				return nil, false, merr.Wrap(existErr, "check dropped segment manifest during recovery")
-			}
-			if !exists {
-				return nil, true, nil
-			}
-		}
-		return nil, false, retry.Unrecoverable(merr.Wrapf(err, "recover segment %d indexes from manifest %s", segment.GetID(), segment.GetManifestPath()))
-	}
-	return result.indexes, false, result.invalid
-}
-
-// projectManifestIndexes validates a decoded manifest and projects its
-// entries into the records startup installs. It runs on the read executor.
-func projectManifestIndexes(rootPath string, segment *SegmentInfo, entries []packed.ManifestIndexInfo) ([]*model.SegmentIndex, error) {
-	indexes := make([]*model.SegmentIndex, 0, len(entries))
-	for _, entry := range entries {
-		if !manifestIndexUsableForSegment(rootPath, segment.SegmentInfo, entry) {
-			return nil, merr.Wrapf(merr.ErrDataIntegrity,
-				"segment %d manifest holds an unusable index entry: indexID %d buildID %d", segment.GetID(), entry.IndexID, entry.BuildID)
-		}
-		indexes = append(indexes, segmentIndexFromManifest(segment, entry))
-	}
-	return indexes, nil
 }
 
 // segmentIndexFromManifest projects a manifest index entry back into the

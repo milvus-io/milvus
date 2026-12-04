@@ -3,9 +3,11 @@ package pulsar
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -48,6 +50,9 @@ func TestPulsar(t *testing.T) {
 }
 
 func TestPulsarExclusiveProducer(t *testing.T) {
+	accessMode := &paramtable.Get().PulsarCfg.ProducerAccessMode
+	defer accessMode.SwapTempValue(accessMode.SwapTempValue(producerAccessModeExclusive))
+
 	opener, err := (&builderImpl{}).Build()
 	require.NoError(t, err)
 	defer opener.Close()
@@ -67,12 +72,18 @@ func TestPulsarExclusiveProducer(t *testing.T) {
 	}()
 
 	pchannel.Term = 2
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	second, err := opener.Open(ctx, &walimpls.OpenOption{Channel: pchannel})
 	cancel()
-	require.ErrorIs(t, err, context.DeadlineExceeded, "the second open should keep failing while the first producer is connected")
+	require.Error(t, err, "the second open should fail while the first producer is connected")
+	require.False(t, errors.Is(err, context.DeadlineExceeded), "producer creation should fail without waiting for the open deadline")
 	require.ErrorContains(t, err, "create pulsar producer")
 	require.Nil(t, second)
+
+	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	_, err = first.Append(ctx, message.CreateTestEmptyInsertMesage(1, map[string]string{}))
+	cancel()
+	require.NoError(t, err, "the first producer should keep write access")
 
 	first.Close()
 	firstClosed = true
@@ -82,6 +93,47 @@ func TestPulsarExclusiveProducer(t *testing.T) {
 	second, err = opener.Open(ctx, &walimpls.OpenOption{Channel: pchannel})
 	require.NoError(t, err)
 	defer second.Close()
-	_, err = second.Append(ctx, message.CreateTestEmptyInsertMesage(1, map[string]string{}))
+	_, err = second.Append(ctx, message.CreateTestEmptyInsertMesage(2, map[string]string{}))
 	require.NoError(t, err)
+}
+
+func TestPulsarExclusiveWithFencingProducer(t *testing.T) {
+	if os.Getenv("PULSAR_TEST_SUPPORTS_EXCLUSIVE_WITH_FENCING") != "true" {
+		t.Skip("requires an explicitly configured direct broker supporting exclusiveWithFencing")
+	}
+	accessMode := &paramtable.Get().PulsarCfg.ProducerAccessMode
+	defer accessMode.SwapTempValue(accessMode.SwapTempValue(producerAccessModeExclusiveWithFencing))
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+	pchannel := types.PChannelInfo{
+		Name:       fmt.Sprintf("test-fencing-producer-%d", time.Now().UnixNano()),
+		Term:       1,
+		AccessMode: types.AccessModeRW,
+	}
+	first, err := opener.Open(t.Context(), &walimpls.OpenOption{Channel: pchannel})
+	require.NoError(t, err)
+	defer first.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	_, err = first.Append(ctx, message.CreateTestEmptyInsertMesage(1, map[string]string{}))
+	cancel()
+	require.NoError(t, err)
+
+	pchannel.Term = 2
+	ctx, cancel = context.WithTimeout(t.Context(), 30*time.Second)
+	second, err := opener.Open(ctx, &walimpls.OpenOption{Channel: pchannel})
+	cancel()
+	require.NoError(t, err)
+	defer second.Close()
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := first.Append(ctx, message.CreateTestEmptyInsertMesage(2, map[string]string{}))
+		return errors.Is(err, walimpls.ErrFenced)
+	}, 30*time.Second, 100*time.Millisecond, "the previous producer should lose write access")
+
+	ctx, cancel = context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err = second.Append(ctx, message.CreateTestEmptyInsertMesage(3, map[string]string{}))
+	require.NoError(t, err, "the new producer should retain write access after the old producer reconnects")
 }

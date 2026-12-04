@@ -601,18 +601,22 @@ func TestIndexInspector_StartRequeuesUnindexedSegments(t *testing.T) {
 
 func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *testing.T) {
 	for _, tc := range []struct {
-		name, enabled  string
+		name           string
+		manifestWrites bool
+		backfill       string
 		storageVersion int64
 		expected       int32
 	}{
-		{"v3 manifest", "true", 3, 2},
-		{"v3 legacy", "false", 3, 0},
-		{"v2 manifest switch", "true", 2, 0},
+		{"v3 manifest with backfill disabled", true, "false", 3, 2},
+		{"v3 manifest with backfill enabled", true, "true", 3, 2},
+		{"v3 legacy with backfill disabled", false, "false", 3, 0},
+		{"v3 legacy with backfill enabled", false, "true", 3, 0},
+		{"v2 manifest switch", true, "false", 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pt := paramtable.Get()
-			assert.NoError(t, pt.Save(pt.DataCoordCfg.WriteSegmentIndexToManifest.Key, tc.enabled))
-			defer pt.Reset(pt.DataCoordCfg.WriteSegmentIndexToManifest.Key)
+			meta.WithSegmentIndexManifestWrites(t, tc.manifestWrites)
+			SetMigrationTestParam(t, &pt.DataCoordCfg.ManifestIndexBackfillEnabled, tc.backfill)
 
 			workerSlotKey := pt.DataNodeCfg.WorkerSlotUnit.Key
 			buildParallelKey := pt.DataNodeCfg.BuildParallel.Key

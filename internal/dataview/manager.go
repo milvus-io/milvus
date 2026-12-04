@@ -65,12 +65,6 @@ type FrontierProjector func(ctx context.Context, collectionID int64) (map[string
 // the candidate snapshot, such as a pending Import. It must not reenter Manager.
 type PendingTransformProjector func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error)
 
-// ReconcileBarrier runs after RecoverManager's reconciliation pass, before its
-// worker starts. It returns the live Collections to reconcile once more because
-// an input their projection read was still being recovered; an error fails the
-// recovery.
-type ReconcileBarrier func(ctx context.Context) ([]int64, error)
-
 // Option configures a Manager, or how RecoverManager recovers one.
 type Option func(*managerOptions)
 
@@ -80,7 +74,6 @@ type managerOptions struct {
 	listedViews               []*viewpb.DataViewOfCollection
 	hasListedViews            bool
 	recoveryConcurrency       int
-	reconcileBarrier          ReconcileBarrier
 }
 
 func collectOptions(options []Option) managerOptions {
@@ -97,12 +90,6 @@ func WithFrontierProjector(project FrontierProjector) Option {
 
 func WithPendingTransformProjector(project PendingTransformProjector) Option {
 	return func(o *managerOptions) { o.pendingTransformProjector = project }
-}
-
-// WithReconcileBarrier makes RecoverManager call barrier after its
-// reconciliation pass and reconcile the Collections it returns again.
-func WithReconcileBarrier(barrier ReconcileBarrier) Option {
-	return func(o *managerOptions) { o.reconcileBarrier = barrier }
 }
 
 // WithListedDataViews hands RecoverManager the result of a ListAllDataViews
@@ -390,10 +377,6 @@ func (m *dataViewManager) Recompute(ctx context.Context, collectionID int64) err
 //     through the declared vchannel skeleton (collectionVChannels), so empty
 //     channels and channels without loadable segments are present instead of
 //     waiting for the first loadable Segment;
-//   - with WithReconcileBarrier, the live Collections the barrier returns are
-//     reconciled once more after it;
-//   - the async Recompute worker is started, bounded by ctx (canceling ctx
-//     stops the worker).
 //
 // The per-Collection passes run on a bounded worker pool (see
 // WithRecoveryConcurrency), and each pass completes before the next starts. A
@@ -553,33 +536,11 @@ func RecoverManager(
 				mlog.Int64("collectionID", collection.id), mlog.Err(err))
 		}
 	}
-	reconcileAll := func(pending []*recoveredCollection) {
-		// reconcile logs and skips every failure, so no task fails.
-		_ = runRecoveryTasks(workers, len(pending), func(i int) error {
-			reconcile(pending[i])
-			return nil
-		})
-	}
-	reconcileAll(live)
-	if opts.reconcileBarrier != nil {
-		ids, err := opts.reconcileBarrier(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) > 0 {
-			recheck := make(map[int64]struct{}, len(ids))
-			for _, id := range ids {
-				recheck[id] = struct{}{}
-			}
-			again := make([]*recoveredCollection, 0, len(recheck))
-			for _, collection := range live {
-				if _, ok := recheck[collection.id]; ok {
-					again = append(again, collection)
-				}
-			}
-			reconcileAll(again)
-		}
-	}
+	// Reconciliation logs and skips failures.
+	_ = runRecoveryTasks(workers, len(live), func(i int) error {
+		reconcile(live[i])
+		return nil
+	})
 	// Publish what reconciliation did not. Nothing drops a state before
 	// RecoverManager returns, so a prepared latest entry is already published.
 	for _, state := range manager.states {

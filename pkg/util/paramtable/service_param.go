@@ -95,6 +95,7 @@ func walMessageSizeFormatter(key string, defaultSize int) func(string) string {
 
 // ServiceParam is used to quickly and easily access all basic service configurations.
 type ServiceParam struct {
+	TLSAllowedPath  ParamItem `refreshable:"false"`
 	LocalStorageCfg LocalStorageConfig
 	MetaStoreCfg    MetaStoreConfig
 	EtcdCfg         EtcdConfig
@@ -110,6 +111,25 @@ type ServiceParam struct {
 
 func (p *ServiceParam) init(bt *BaseTable) {
 	p.LocalStorageCfg.Init(bt)
+	localStoragePath := p.LocalStorageCfg.Path.GetValue()
+	p.TLSAllowedPath = ParamItem{
+		Key:          "tls.allowedPath",
+		Version:      "2.6.0",
+		DefaultValue: "",
+		Forbidden:    true,
+		Export:       true,
+		Doc:          "Admission base for request-selected TLS files, used by the gRPC tokenizer. Empty uses localStorage.path/tls. Existing schemas retain their paths. Keep separate from dictionary and file-resource directories. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "tls")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("tls.allowedPath must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
+	}
+	p.TLSAllowedPath.Init(bt.mgr)
 	p.MetaStoreCfg.Init(bt)
 	p.EtcdCfg.Init(bt)
 	p.TiKVCfg.Init(bt)
@@ -1504,6 +1524,12 @@ Valid values: [auto, enable, disable]`,
 }
 
 // /////////////////////////////////////////////////////////////////////////////
+// PulsarProducerAccessModeExclusive is the default producer access mode for Pulsar WALs.
+const PulsarProducerAccessModeExclusive = "exclusive"
+
+// PulsarProducerAccessModeExclusiveWithFencing opts in to fencing on supported direct brokers.
+const PulsarProducerAccessModeExclusiveWithFencing = "exclusiveWithFencing"
+
 // --- pulsar ---
 type PulsarConfig struct {
 	Address            ParamItem `refreshable:"false"`
@@ -1785,11 +1811,14 @@ If this option is zero or negative, it will be ignored and the default value (10
 	p.ProducerAccessMode = ParamItem{
 		Key:          "pulsar.producerAccessMode",
 		Version:      "3.0.2",
-		DefaultValue: "exclusive",
-		Doc: `The access mode of the pulsar producer that a streaming node creates for a wal topic, shared or exclusive.
-exclusive: the producer creation fails while another producer is connected to the topic, and the streaming node retries it.
+		DefaultValue: PulsarProducerAccessModeExclusive,
+		Doc: `The access mode of the pulsar producer that a streaming node creates for a wal topic, shared, exclusive or exclusiveWithFencing.
+exclusive: the producer creation fails while another producer is connected to the topic, and the streaming coord retries the assignment.
+exclusiveWithFencing: opt in to evicting the current producer. The SDK uses fencing only on a direct broker confirmed to run Pulsar 2.11.0 or later; older or unknown versions and proxy connections use exclusive.
+An established fencing producer reconnects with exclusive access and its existing epoch so it cannot evict a newer owner.
 shared: multiple producers can write to the topic at the same time.
-exclusive access is enforced by pulsar broker 2.8.0 or later.`,
+exclusive access is enforced by pulsar broker 2.8.0 or later.
+Use the same mode on streaming coord and streaming nodes. Requires restart.`,
 		Export: true,
 	}
 	p.ProducerAccessMode.Init(base.mgr)
@@ -1798,9 +1827,10 @@ exclusive access is enforced by pulsar broker 2.8.0 or later.`,
 		Key:          "pulsar.producerCreateTimeout",
 		Version:      "3.0.2",
 		DefaultValue: "1m",
-		Doc: `The max time that a streaming node retries creating the pulsar producer when it opens a wal, 1m by default.
+		Doc: `The deadline for creating the pulsar producer when opening a wal, 1m by default.
 It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
-When it is exceeded, the wal open fails and the streaming coord retries the assignment later. 0 disables the limit.`,
+Checked before and after a single creation attempt; the SDK call may return after this deadline.
+A failed or expired open is retried by the streaming coord with a new assignment. 0 disables the deadline.`,
 		Export: true,
 	}
 	p.ProducerCreateTimeout.Init(base.mgr)

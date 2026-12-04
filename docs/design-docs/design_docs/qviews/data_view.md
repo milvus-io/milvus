@@ -494,9 +494,8 @@ reconcile keeps it converged. A per-Collection failure is logged and skipped so
 one anomalous Collection cannot brick Coordinator startup.
 
 DataCoord retries SegmentMeta loading, Collection detail loading, and DataView
-recovery independently. A failure in a later phase does not repeat a successful
-manifest scan. It publishes the recovered metadata only after all phases
-succeed. `RecoverManager` starts its async worker only after recovery succeeds,
+recovery independently. It reads completed index summaries from SegmentMeta
+and publishes the recovered metadata only after all phases succeed. `RecoverManager` starts its async worker only after recovery succeeds,
 so failed attempts do not retain workers or their metadata snapshots.
 
 The first DataView listing runs concurrently with the earlier phases: no

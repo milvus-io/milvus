@@ -655,7 +655,7 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 
 			selected := readyBuffers[winner].front()
 			if candidate.score() > selected.score() ||
-				(candidate.score() == selected.score() && typeutil.ComparePK(candidate.pk(), selected.pk())) {
+				(candidate.score() == selected.score() && typeutil.CompareSearchResultTieKey(candidate.data, candidate.rowIndex, selected.data, selected.rowIndex)) {
 				winner = i
 			}
 		}

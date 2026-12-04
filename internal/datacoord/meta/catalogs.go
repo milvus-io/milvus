@@ -53,10 +53,11 @@ type SegmentIndexCatalog interface {
 	// GetIndexNameByID returns the name of the index.
 	GetIndexNameByID(collID, indexID UniqueID) string
 
+	// HasBuildInfo reports whether a SegmentIndex record for the build ID is in memory.
+	HasBuildInfo(buildID int64) bool
 	GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool)
-	// PublishStoredIndexSizes refreshes gauges after retiring index summaries.
-	PublishStoredIndexSizes()
 	NotifyManifestIndexMigration(record *model.SegmentIndex)
+	WakeManifestIndexBackfill()
 	// LockBuildIDs takes the write lock of each build ID, in ascending order
 	// after removing duplicates, so overlapping callers cannot deadlock.
 	// Callers must not hold a segment writer lock. Lock order: segment manifest
@@ -65,9 +66,10 @@ type SegmentIndexCatalog interface {
 	// UnlockBuildIDs releases the locks taken by LockBuildIDs. buildIDs must
 	// not contain duplicates.
 	UnlockBuildIDs(buildIDs []int64)
-	// NewManifestIndexRecovery returns the installer of the SegmentIndex records
-	// startup recovers from segment manifests.
-	NewManifestIndexRecovery() ManifestIndexRecovery
+	// PublishStoredIndexSizes writes the stored index size of every collection
+	// whose size changed to the gauge. A write can wait for a Prometheus scrape,
+	// so callers must not hold a segment writer lock or fieldIndexLock.
+	PublishStoredIndexSizes()
 	// StageSegmentIndexMutation projects mut against the SegmentIndex record
 	// for mut.BuildID, and returns the catalog action to compose into the
 	// caller's transaction. The caller must hold LockBuildIDs for mut.BuildID
@@ -115,20 +117,6 @@ type CompactionProtection interface {
 	IsCollectionCompactionBlocked(collectionID int64) bool
 }
 
-// ManifestIndexRecovery installs the SegmentIndex records startup recovers from
-// segment manifests.
-type ManifestIndexRecovery interface {
-	// Install adds segIdx unless a catalog row or an earlier manifest already
-	// holds its build ID, which then stays authoritative.
-	Install(segIdx *model.SegmentIndex)
-	// Finish publishes the stored sizes and fills the task-stats LRU from the
-	// records installed so far. Later calls do nothing.
-	Finish()
-	// Installed returns the number of records installed so far.
-	Installed() int
-}
-
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel
-// with segment loading and installs the returned catalog and protection
-// before reloading segment indexes from manifests.
+// with segment loading and binds index summary reads to the loaded segment metadata.
 type DomainMetaLoader func(ctx context.Context, collectionIDs []int64) (SegmentIndexCatalog, CompactionProtection, error)

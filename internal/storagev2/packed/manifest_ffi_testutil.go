@@ -29,10 +29,31 @@ import "C"
 
 import (
 	"runtime"
+	"testing"
 	"unsafe"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
+
+// HoldManifestFFIForTest occupies all manifest slots until cleanup and reports
+// the number of subsequent admission attempts. Run only in a nonparallel test.
+func HoldManifestFFIForTest(t *testing.T) func() int {
+	t.Helper()
+	require.NoError(t, acquireManifestFFI(t.Context()))
+	held := int64(1)
+	for manifestFFI.slots.TryAcquire(1) {
+		held++
+	}
+	admission := mockey.Mock(acquireManifestFFI).Build()
+	t.Cleanup(func() {
+		manifestFFI.slots.Release(held)
+		admission.UnPatch()
+	})
+	return admission.Times
+}
 
 func testManifestFieldIDsFromColumns(columnNames []*string, numColumns int) (map[int64]struct{}, error) {
 	var group C.LoonColumnGroup

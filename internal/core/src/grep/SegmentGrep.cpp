@@ -161,29 +161,39 @@ class GrepResultBuilder {
     arrow::Int64Builder positions_;
 };
 
-// Keeps either borrowed chunk views pinned or bulk-read strings owned until
+// Keeps borrowed data pinned or bulk-read strings owned until
 // matching and result copying for this read batch have finished.
 struct GrepInputBatch {
-    using Views =
-        PinWrapper<std::pair<std::vector<std::string_view>, FixedVector<bool>>>;
     int64_t count = 0;
-    std::optional<Views> pinned;
+    TakeResultPtr taken;
+    const std::string_view* values = nullptr;
+    ValidityView validity;
     std::unique_ptr<DataArray> owned;
     std::vector<int64_t> owned_positions;
-    std::vector<Views> text_pins;
     std::vector<std::optional<std::string_view>> inline_text;
+
+    void
+    NextTakeBatch(int64_t first_offset, int64_t remaining, int64_t rows) {
+        AssertInfo(first_offset >= 0 && first_offset < rows,
+                   "grep offset out of range");
+        TakeBatch data;
+        AssertInfo(taken && taken->NextBatch(&data) && data.size > 0 &&
+                       data.size <= remaining,
+                   "incomplete grep take batch");
+        count = data.size;
+        values = data.values.data_as<std::string_view>();
+        validity = data.validity;
+    }
 
     std::optional<std::string_view>
     Text(int64_t index) const {
         if (!inline_text.empty()) {
             return inline_text[index];
         }
-        if (pinned) {
-            const auto& [views, validity] = pinned->get();
-            if (!validity.empty() && !validity[index]) {
-                return std::nullopt;
-            }
-            return views[index];
+        if (values) {
+            return validity && !validity[index]
+                       ? std::nullopt
+                       : std::optional<std::string_view>(values[index]);
         }
         if (!owned_positions.empty()) {
             index = owned_positions[index];
@@ -195,112 +205,6 @@ struct GrepInputBatch {
         return owned->scalars().string_data().data(index);
     }
 };
-
-// Borrow only self-contained inline TEXT. If any non-null value is a LOB
-// reference, leave the entire batch to the existing bulk reader so file-group
-// batching and prefetch/error behavior stay unchanged. Keep every chunk pinned
-// until matching and Arrow result copying have both completed.
-bool
-TryReadInlineTextBatch(const ChunkedColumnInterface* column,
-                       milvus::OpContext* op_ctx,
-                       const int64_t* offsets,
-                       GrepInputBatch& batch) {
-    const auto& boundaries = column->GetNumRowsUntilChunk();
-    batch.inline_text.resize(batch.count);
-    int64_t begin = 0;
-    while (begin < batch.count) {
-        const auto end = std::upper_bound(
-            boundaries.begin(), boundaries.end(), offsets[begin]);
-        AssertInfo(end != boundaries.begin() && end != boundaries.end(),
-                   "grep offset out of column range");
-        const int64_t chunk = std::distance(boundaries.begin(), end) - 1;
-        const int64_t chunk_begin = *(end - 1), chunk_end = *end;
-        auto stop = begin + 1;
-        while (stop < batch.count && offsets[stop] >= chunk_begin &&
-               offsets[stop] < chunk_end) {
-            ++stop;
-        }
-        FixedVector<int32_t> local_offsets(stop - begin);
-        for (auto i = begin; i < stop; ++i) {
-            const auto relative = offsets[i] - chunk_begin;
-            AssertInfo(relative <= std::numeric_limits<int32_t>::max(),
-                       "grep chunk offset exceeds int32");
-            local_offsets[i - begin] = relative;
-        }
-        auto pinned =
-            column->StringViewsByOffsets(op_ctx, chunk, local_offsets);
-        const auto& [views, validity] = pinned.get();
-        for (auto i = begin; i < stop; ++i) {
-            const auto local = i - begin;
-            if (!validity.empty() && !validity[local])
-                continue;
-            const auto encoded = views[local];
-            if (encoded.empty()) {
-                batch.inline_text[i] = std::string_view{};
-                continue;
-            }
-            const auto* data = reinterpret_cast<const uint8_t*>(encoded.data());
-            if (!milvus_storage::lob_column::IsInlineData(data)) {
-                batch.inline_text.clear();
-                batch.text_pins.clear();
-                return false;
-            }
-            const uint8_t* payload = nullptr;
-            size_t length = 0;
-            milvus_storage::lob_column::DecodeInlineData(
-                data, encoded.size(), &payload, &length);
-            batch.inline_text[i] =
-                length == 0
-                    ? std::string_view{}
-                    : std::string_view(reinterpret_cast<const char*>(payload),
-                                       length);
-        }
-        batch.text_pins.push_back(std::move(pinned));
-        begin = stop;
-    }
-    return true;
-}
-
-// Compute the original read window before pruning. In particular, keep
-// read-ahead offset validation and chunk boundaries independent of candidates.
-int64_t
-GrepReadCount(const SegmentInternalInterface* segment,
-              const FieldMeta& meta,
-              const int64_t* offsets,
-              int64_t max_rows,
-              int64_t rows,
-              bool use_views,
-              const ChunkedColumnInterface* view_column) {
-    AssertInfo(offsets[0] >= 0 && offsets[0] < rows,
-               "grep offset out of range");
-    const auto field = meta.get_id();
-    int64_t chunk_begin = 0, chunk_end = rows;
-    if (view_column && meta.get_data_type() != DataType::TEXT) {
-        const auto& boundaries = view_column->GetNumRowsUntilChunk();
-        const auto end =
-            std::upper_bound(boundaries.begin(), boundaries.end(), offsets[0]);
-        AssertInfo(end != boundaries.begin() && end != boundaries.end(),
-                   "grep offset out of column range");
-        chunk_begin = *(end - 1);
-        chunk_end = *end;
-    }
-    const auto chunk =
-        !view_column && use_views
-            ? segment->get_chunk_by_offset(field, offsets[0]).first
-            : 0;
-    int64_t count = 1;
-    while (count < max_rows) {
-        const auto offset = offsets[count];
-        AssertInfo(offset >= 0 && offset < rows, "grep offset out of range");
-        if (offset < chunk_begin || offset >= chunk_end ||
-            (!view_column && use_views &&
-             segment->get_chunk_by_offset(field, offset).first != chunk)) {
-            break;
-        }
-        ++count;
-    }
-    return count;
-}
 
 // LOB take can coalesce repeated row references. Fetch each input row once,
 // then expose repeated views in input order without copying large documents.
@@ -347,60 +251,6 @@ ReadOwnedGrepBatch(const SegmentInternalInterface* segment,
     if (unique_offsets.size() == static_cast<size_t>(batch.count)) {
         batch.owned_positions.clear();
     }
-}
-
-GrepInputBatch
-ReadGrepBatch(const SegmentInternalInterface* segment,
-              const std::shared_ptr<const SegmentReadSnapshot>& snapshot,
-              milvus::OpContext* op_ctx,
-              const FieldMeta& meta,
-              const int64_t* offsets,
-              int64_t count,
-              bool use_views,
-              const ChunkedColumnInterface* view_column) {
-    const auto field = meta.get_id();
-    GrepInputBatch batch;
-    batch.count = count;
-    if (view_column != nullptr && meta.get_data_type() == DataType::TEXT) {
-        if (!TryReadInlineTextBatch(view_column, op_ctx, offsets, batch)) {
-            ReadOwnedGrepBatch(segment, snapshot, op_ctx, meta, offsets, batch);
-        }
-        return batch;
-    }
-    if (view_column != nullptr) {
-        const auto& boundaries = view_column->GetNumRowsUntilChunk();
-        const auto end =
-            std::upper_bound(boundaries.begin(), boundaries.end(), offsets[0]);
-        AssertInfo(end != boundaries.begin() && end != boundaries.end(),
-                   "grep offset out of column range");
-        const int64_t chunk = std::distance(boundaries.begin(), end) - 1;
-        const int64_t chunk_begin = *(end - 1);
-        FixedVector<int32_t> local_offsets(count);
-        for (int64_t i = 0; i < count; ++i) {
-            const auto relative = offsets[i] - chunk_begin;
-            AssertInfo(relative <= std::numeric_limits<int32_t>::max(),
-                       "grep chunk offset exceeds int32");
-            local_offsets[i] = relative;
-        }
-        batch.pinned.emplace(
-            view_column->StringViewsByOffsets(op_ctx, chunk, local_offsets));
-    } else if (use_views) {
-        const auto chunk =
-            segment->get_chunk_by_offset(field, offsets[0]).first;
-        FixedVector<int32_t> local_offsets(count);
-        for (int64_t i = 0; i < count; ++i) {
-            auto relative =
-                segment->get_chunk_by_offset(field, offsets[i]).second;
-            AssertInfo(relative <= std::numeric_limits<int32_t>::max(),
-                       "grep chunk offset exceeds int32");
-            local_offsets[i] = relative;
-        }
-        batch.pinned.emplace(segment->chunk_views_by_offsets<std::string_view>(
-            op_ctx, field, chunk, local_offsets));
-    } else {
-        ReadOwnedGrepBatch(segment, snapshot, op_ctx, meta, offsets, batch);
-    }
-    return batch;
 }
 
 // Retain a request reader while deciding whether to query it. Preparation does not
@@ -508,7 +358,7 @@ BuildGrepCandidates(const GrepIndex& index,
                     int64_t rows) {
     TargetBitmap candidates(static_cast<size_t>(rows), false);
     for (int64_t i = 0; i < size; ++i) {
-        // Invalid offsets remain subject to original read-window validation.
+        // Invalid offsets are rejected before candidate lookup or data access.
         // Include repeated row IDs when they occur again in the unread suffix.
         if (offsets[i] >= 0 && offsets[i] < rows) {
             candidates.set(offsets[i]);
@@ -638,14 +488,14 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     const bool borrow_inline_text =
         snapshot && meta.get_data_type() == DataType::TEXT &&
         !meta.is_external_field() && segment->HasFieldData(field);
-    const auto* view_column =
-        snapshot && (meta.get_data_type() == DataType::VARCHAR ||
-                     borrow_inline_text)
-            ? snapshot->GetColumn(field)
-            : nullptr;
-    const bool use_views = meta.get_data_type() == DataType::VARCHAR &&
-                           segment->HasFieldData(field) &&
-                           (!snapshot || view_column != nullptr);
+    const bool varchar = meta.get_data_type() == DataType::VARCHAR &&
+                         segment->HasFieldData(field);
+    const auto growing_column =
+        varchar && !snapshot ? segment->GetColumn(field) : nullptr;
+    const auto* view_column = snapshot && (varchar || borrow_inline_text)
+                                  ? snapshot->GetColumn(field)
+                                  : growing_column.get();
+    const bool use_views = varchar && view_column;
 
     auto index = PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
     // A borrowed view lets Probe check byte lengths without materializing an
@@ -675,11 +525,14 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     int64_t begin = 0;
     int64_t window_end = 0;
     int64_t scanned_rows = 0;
+    const auto scan_limit_reached = [&] {
+        return opt.max_scan_rows > 0 && scanned_rows >= opt.max_scan_rows;
+    };
     while (begin < size && output.MatchedUnits() < opt.limit) {
         check();
         // Preserve complete input positions. NGRAM-rejected rows and NULLs
         // do not consume the threshold; Probe scans share the same counter.
-        if (opt.max_scan_rows > 0 && scanned_rows >= opt.max_scan_rows) {
+        if (scan_limit_reached()) {
             LOG_WARN(
                 "Grep scan reached row threshold; results may be incomplete: "
                 "segmentID={}, maxScanRows={}, scannedRows={}, begin={}, "
@@ -692,16 +545,8 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
             break;
         }
         if (begin == window_end) {
-            // Validate the original window before any smaller probe reads.
-            // Keep this boundary even when a probe switches to the index.
-            window_end = begin + GrepReadCount(segment,
-                                               meta,
-                                               offsets + begin,
-                                               std::min<int64_t>(opt.batch_size,
-                                                                 size - begin),
-                                               rows,
-                                               use_views,
-                                               read_column);
+            window_end =
+                begin + std::min<int64_t>(opt.batch_size, size - begin);
         }
         if (mode == GrepMode::Index && !candidates) {
             // Switch once. Do not repeat postings queries per window.
@@ -720,34 +565,128 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
             selected_offsets.clear();
             original_positions.clear();
             for (int64_t i = 0; i < input_count; ++i) {
-                if ((*candidates)[offsets[begin + i]]) {
-                    selected_offsets.push_back(offsets[begin + i]);
+                const auto offset = offsets[begin + i];
+                AssertInfo(offset >= 0 && offset < rows,
+                           "grep offset out of range");
+                if ((*candidates)[offset]) {
+                    selected_offsets.push_back(offset);
                     original_positions.push_back(begin + i);
                 }
             }
             read_offsets = selected_offsets.data();
             read_count = selected_offsets.size();
+        } else if (!use_views) {
+            // Owned/TEXT readers consume the complete logical read batch.
+            for (int64_t i = 0; i < input_count; ++i) {
+                AssertInfo(read_offsets[i] >= 0 && read_offsets[i] < rows,
+                           "grep offset out of range");
+            }
         }
         if (read_count != 0) {
-            auto batch = ReadGrepBatch(segment,
-                                       snapshot,
-                                       &op_ctx,
-                                       meta,
-                                       read_offsets,
-                                       read_count,
-                                       use_views,
-                                       read_column);
-            if (mode == GrepMode::Probe) {
-                probe.TrimAndCharge(batch);
-                input_count = batch.count;
+            GrepInputBatch batch;
+            batch.count = read_count;
+            if (read_column != nullptr) {
+                const bool is_text = meta.get_data_type() == DataType::TEXT;
+                // TEXT already retains the whole read batch until the inline/LOB
+                // decision. VARCHAR consumes each borrowed batch before advancing.
+                batch.taken = read_column->Take(
+                    &op_ctx,
+                    {OffsetView::From(read_offsets, read_count),
+                     TargetType::StringView,
+                     nullptr,
+                     is_text ? TakePinPolicy::Batch
+                             : TakePinPolicy::CurrentCell});
+                AssertInfo(batch.taken != nullptr,
+                           "grep column does not support Take");
+                batch.NextTakeBatch(read_offsets[0], read_count, rows);
+                if (growing_column) {
+                    // Growing historically validates one block run (including
+                    // its lookahead) against the row count captured at entry.
+                    const auto checked =
+                        batch.count + (batch.count < read_count);
+                    for (int64_t i = 1; i < checked; ++i) {
+                        AssertInfo(
+                            read_offsets[i] >= 0 && read_offsets[i] < rows,
+                            "grep offset out of range");
+                    }
+                    // The next configured window starts at the first unread
+                    // offset, as before. No caller needs the physical block id.
+                    read_count = input_count = batch.count;
+                    window_end = begin + input_count;
+                }
+                if (is_text) {
+                    AssertInfo(batch.count == read_count,
+                               "incomplete grep TEXT take batch");
+                    batch.inline_text.resize(read_count);
+                    for (int64_t i = 0; i < read_count; ++i) {
+                        if (batch.validity && !batch.validity[i])
+                            continue;
+                        const auto encoded = batch.values[i];
+                        if (encoded.empty()) {
+                            batch.inline_text[i] = std::string_view{};
+                            continue;
+                        }
+                        const auto* data =
+                            reinterpret_cast<const uint8_t*>(encoded.data());
+                        if (!milvus_storage::lob_column::IsInlineData(data)) {
+                            // Keep whole-batch LOB reads and their failures before
+                            // matching, even when the first inline value meets limit.
+                            batch.inline_text.clear();
+                            batch.values = nullptr;
+                            batch.validity = {};
+                            batch.taken.reset();
+                            ReadOwnedGrepBatch(segment,
+                                               snapshot,
+                                               &op_ctx,
+                                               meta,
+                                               read_offsets,
+                                               batch);
+                            break;
+                        }
+                        const uint8_t* payload = nullptr;
+                        size_t length = 0;
+                        milvus_storage::lob_column::DecodeInlineData(
+                            data, encoded.size(), &payload, &length);
+                        batch.inline_text[i] =
+                            length == 0
+                                ? std::string_view{}
+                                : std::string_view(
+                                      reinterpret_cast<const char*>(payload),
+                                      length);
+                    }
+                }
+            } else {
+                ReadOwnedGrepBatch(
+                    segment, snapshot, &op_ctx, meta, read_offsets, batch);
             }
-            scanned_rows +=
-                MatchGrepBatch(batch,
-                               begin,
-                               candidates ? original_positions.data() : nullptr,
-                               session,
-                               opt,
-                               output);
+            int64_t consumed = 0;
+            while (true) {
+                if (mode == GrepMode::Probe) {
+                    probe.TrimAndCharge(batch);
+                }
+                scanned_rows += MatchGrepBatch(
+                    batch,
+                    begin + consumed,
+                    candidates ? original_positions.data() + consumed : nullptr,
+                    session,
+                    opt,
+                    output);
+                consumed += batch.count;
+                if (consumed == read_count ||
+                    output.MatchedUnits() >= opt.limit ||
+                    (mode == GrepMode::Probe && probe.exhausted) ||
+                    scan_limit_reached()) {
+                    break;
+                }
+                check();
+                batch.NextTakeBatch(
+                    read_offsets[consumed], read_count - consumed, rows);
+            }
+            if (consumed < read_count) {
+                // Resume at the next original input, not the compact candidate index.
+                input_count = candidates ? original_positions[consumed] - begin
+                                         : consumed;
+            }
         }
         begin += input_count;
         if (mode == GrepMode::Probe && probe.exhausted) {

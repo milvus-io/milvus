@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -49,8 +50,7 @@ const (
 // manifestIndexBackfillInspector migrates historical finished StorageV3
 // SegmentIndex rows to the exclusive manifest placement used by foreground
 // publication. Each segment batch moves in one CommitSegmentManifest transaction:
-// the new revision and the catalog-row deletion become visible together, while
-// the existing in-memory record remains available to readers.
+// the new revision, summary, and catalog-row deletion become visible together.
 //
 // There is intentionally no second prune phase. In the exclusive-placement
 // design, a catalog row is both the backlog marker and the record being
@@ -86,18 +86,9 @@ func NewManifestIndexBackfillInspector(ctx context.Context, mt *meta.Meta, im *I
 	}
 }
 
-// Start launches no goroutine unless both operator choices are active. The
-// backfill switch opts into the background migration; manifest publication
-// selects its destination. Both are restart-scoped configuration.
+// Start runs forward migration when backfill and manifest publication are enabled.
 func (i *ManifestIndexBackfillInspector) Start() {
-	if !manifestIndexBackfillEnabled() {
-		mlog.Info(i.ctx, "manifest index backfill is disabled, not starting",
-			mlog.String("switch", Params.DataCoordCfg.ManifestIndexBackfillEnabled.Key))
-		return
-	}
-	if !WriteSegmentIndexToManifest() {
-		mlog.Info(i.ctx, "manifest index backfill requires manifest publication, not starting",
-			mlog.String("switch", Params.DataCoordCfg.WriteSegmentIndexToManifest.Key))
+	if !manifestIndexBackfillActive() {
 		return
 	}
 	if i.mt == nil || i.indexMeta == nil {
@@ -117,8 +108,8 @@ func (i *ManifestIndexBackfillInspector) backfillLoop(ctx context.Context) {
 	runManifestIndexMigrationLoop(ctx, i.indexMeta.manifestIndexBackfillNotify, manifestIndexBackfillInterval, i.runOnce)
 }
 
-// Both migration directions scan on startup, retry while work remains, and
-// wait for record notifications once their completion checks pass.
+// The inspector scans on startup, retries while work remains, and waits for
+// record notifications once the backlog is empty.
 func runManifestIndexMigrationLoop(ctx context.Context, updates <-chan struct{}, interval func() time.Duration, runOnce func(context.Context) bool) {
 	timer := time.NewTimer(interval())
 	timer.Stop()
@@ -221,7 +212,7 @@ func (i *ManifestIndexBackfillInspector) scan(ctx context.Context) ([]segmentMan
 		if ctx.Err() != nil {
 			return false
 		}
-		if !segmentIndexNeedsManifestBackfill(record) ||
+		if !i.canBackfillRecord(record) ||
 			!i.indexMeta.IsIndexExist(record.CollectionID, record.IndexID) {
 			return true
 		}
@@ -291,11 +282,26 @@ func (i *ManifestIndexBackfillInspector) scan(ctx context.Context) ([]segmentMan
 	return work, pending
 }
 
-func segmentIndexNeedsManifestBackfill(segIdx *model.SegmentIndex) bool {
-	return segIdx != nil && !segIdx.IsDeleted &&
-		segIdx.IndexState == commonpb.IndexState_Finished &&
-		len(segIdx.IndexFileKeys) > 0 &&
-		!segIdx.ManifestPublished
+func catalogBackfillCandidate(record *model.SegmentIndex) bool {
+	// The legacy row-domain marker must stay in the catalog until compaction rebuilds the index.
+	return record != nil && !record.LegacyRowDomain && !record.IsDeleted &&
+		!record.ManifestPublished && record.IndexState == commonpb.IndexState_Finished
+}
+
+func (i *ManifestIndexBackfillInspector) canBackfillRecord(record *model.SegmentIndex) bool {
+	if !catalogBackfillCandidate(record) {
+		return false
+	}
+	if current, ok := i.indexMeta.completedIndexSummaryForIndex(record.SegmentID, record.IndexID); ok {
+		if current.BuildID > record.BuildID || current.HasArtifact && len(record.IndexFileKeys) == 0 {
+			return false
+		}
+	}
+	if len(record.IndexFileKeys) == 0 {
+		return true
+	}
+	_, local := i.mt.ChunkManager.(*storage.LocalChunkManager)
+	return !local || metautil.IsSegmentRooted(record.IndexStorePathVersion)
 }
 
 func countManifestIndexBackfillRecords(work []segmentManifestIndexBackfill) int {
@@ -350,16 +356,29 @@ func (i *ManifestIndexBackfillInspector) backfillSegment(ctx context.Context, it
 		batch := item.records[offset:min(offset+limit, len(item.records))]
 		buildIDs := make([]int64, 0, len(batch))
 		for _, candidate := range batch {
+			record, ok := i.indexMeta.GetIndexJob(candidate.BuildID)
+			if ok && len(record.IndexFileKeys) == 0 {
+				if err := i.mt.MigrateIndexWithoutArtifact(ctx, record); err != nil {
+					i.recordFailure(ctx, candidate, err)
+				} else {
+					succeeded++
+					metrics.DataCoordManifestIndexBackfillRecords.WithLabelValues(manifestIndexBackfillSucceeded).Inc()
+				}
+				continue
+			}
 			buildIDs = append(buildIDs, candidate.BuildID)
 		}
+		if len(buildIDs) == 0 {
+			continue
+		}
 		if err := i.backfillIndexes(ctx, item.segment.GetID(), buildIDs...); err != nil {
-			for _, candidate := range batch {
-				i.recordFailure(ctx, candidate, err)
+			for _, buildID := range buildIDs {
+				i.recordFailure(ctx, manifestIndexBackfillCandidate{SegmentID: item.segment.GetID(), BuildID: buildID}, err)
 			}
 			continue
 		}
-		succeeded += len(batch)
-		metrics.DataCoordManifestIndexBackfillRecords.WithLabelValues(manifestIndexBackfillSucceeded).Add(float64(len(batch)))
+		succeeded += len(buildIDs)
+		metrics.DataCoordManifestIndexBackfillRecords.WithLabelValues(manifestIndexBackfillSucceeded).Add(float64(len(buildIDs)))
 	}
 	return succeeded
 }
@@ -379,7 +398,7 @@ func (i *ManifestIndexBackfillInspector) backfillIndexes(ctx context.Context, se
 	mutations := make([]meta.SegmentIndexMutation, 0, len(buildIDs))
 	for _, buildID := range buildIDs {
 		segIdx, ok := i.indexMeta.GetIndexJob(buildID)
-		if !ok || !segmentIndexNeedsManifestBackfill(segIdx) ||
+		if !ok || len(segIdx.IndexFileKeys) == 0 || !i.canBackfillRecord(segIdx) ||
 			!i.indexMeta.IsIndexExist(segIdx.CollectionID, segIdx.IndexID) {
 			return meta.ErrSegmentIndexBackfillSkipped
 		}
@@ -439,12 +458,8 @@ func (i *ManifestIndexBackfillInspector) reportPending(ctx context.Context, pend
 	i.lastPending = pending
 }
 
-func manifestIndexBackfillEnabled() bool {
-	return Params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool()
-}
-
 func manifestIndexBackfillActive() bool {
-	return manifestIndexBackfillEnabled() && WriteSegmentIndexToManifest()
+	return WriteSegmentIndexToManifest() && Params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool()
 }
 
 func manifestIndexBackfillInterval() time.Duration {

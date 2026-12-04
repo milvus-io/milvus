@@ -714,7 +714,6 @@ queryNode:
     multipleChunkedEnable: true # Deprecated. Enable multiple chunked search
     enableGeometryCache: false # Enable geometry cache for geometry data
     enableGISSplitFusion: true # Enable GIS filter coarse/refine split + same-column fusion optimization
-    scanCursorOwnsPin: false # Use cursor-owned rather than result-owned Cell pins for scalar Scan
     tieredStorage:
       warmup:
         # options: sync, async, disable.
@@ -1808,11 +1807,6 @@ streaming:
     # The timeout of wal balancer operation, 30m by default.
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
-    # The wait time before assigning the pchannels of a streaming node that has left the session view to another streaming node, 5s by default.
-    # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
-    # It gives the old streaming node time to exit before another streaming node writes to the same wal.
-    # It lowers the chance of two writers on one wal but does not rule it out. 0 disables the wait.
-    nodeLostGracePeriod: 5s
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.

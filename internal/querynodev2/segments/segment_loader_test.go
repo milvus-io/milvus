@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -1030,6 +1031,11 @@ func (suite *SegmentLoaderSuite) TestLoadWithIndexSkipsFieldDataByDefault() {
 }
 
 func (suite *SegmentLoaderSuite) TestLoadBloomFilter() {
+	params := paramtable.Get()
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	suite.Require().NoError(params.Save(lazyConfig.Key, "true"))
+	defer params.Reset(lazyConfig.Key)
+
 	ctx := context.Background()
 	loadInfos := make([]*querypb.SegmentLoadInfo, 0, suite.segmentNum)
 
@@ -1062,12 +1068,217 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilter() {
 	suite.NoError(err)
 
 	for _, bf := range bfs {
+		suite.Positive(bf.MemSize(), "legacy loader still reads stats during preparation")
 		for pk := 0; pk < 100; pk++ {
 			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
 			exist := bf.MayPkExist(lc)
 			suite.Require().True(exist)
 		}
 	}
+}
+
+func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	require.False(t, lazyConfig.GetAsBool())
+	require.NoError(t, params.Save(lazyConfig.Key, "true"))
+	t.Cleanup(func() { params.Reset(lazyConfig.Key) })
+
+	ctx := context.Background()
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	pk := storage.NewInt64PrimaryKey(42)
+	stat, err := storage.NewPrimaryKeyStats(pkFieldID, int64(schemapb.DataType_Int64), 1)
+	require.NoError(t, err)
+	stat.Update(pk)
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.Generate(stat))
+
+	path := filepath.Join(t.TempDir(), "100")
+	info := &querypb.SegmentLoadInfo{
+		SegmentID:   1,
+		PartitionID: 2,
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: pkFieldID,
+			Binlogs: []*datapb.Binlog{{LogPath: path}},
+		}},
+	}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(ctx, schema, info)
+	require.NoError(t, err)
+	require.Len(t, bfs, 1)
+	t.Cleanup(bfs[0].Refund)
+	require.Zero(t, bfs[0].MemSize())
+
+	// No stats file exists during preparation. The first check reads the
+	// stats file created after preparation returns.
+	require.NoError(t, cm.Write(ctx, path, writer.GetBuffer()))
+	require.False(t, bfs[0].PkCandidateExist())
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond)
+	require.True(t, bfs[0].IsResourceCharged())
+	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLazyBloomFilterUsesPreparedV3Manifest(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	key := fmt.Sprintf("bloom_filter.%d", pkFieldID)
+	statsPath := filepath.Join(dir, "_stats", key, "100")
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{statsPath}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(ctx, pointer, config)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(packed.WithLoadManifest(ctx, manifest), schema,
+		&querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer})
+	manifest.Close()
+	require.NoError(t, err)
+	require.Len(t, bfs, 1)
+	t.Cleanup(bfs[0].Refund)
+
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(ctx, statsPath, writer.GetBuffer()))
+	packed.HoldManifestFFIForTest(t)
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond,
+		"a prepared segment must load its Bloom stats without reopening its manifest")
+	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(42), storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	for _, tc := range []struct {
+		name         string
+		manifestPath string
+		payload      []byte
+	}{
+		{name: "invalid manifest", manifestPath: "invalid-manifest-path"},
+		{name: "missing file"},
+		{name: "empty file", payload: []byte{}},
+		{name: "incomplete JSON", payload: []byte(`{"fieldID":1}`)},
+		{name: "missing field ID", payload: []byte(`{}`)},
+		{name: "missing bloom filter", payload: []byte(`{"fieldID":1,"min":42,"max":42}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "100")
+			if tc.payload != nil {
+				require.NoError(t, cm.Write(ctx, path, tc.payload))
+			}
+			info := &querypb.SegmentLoadInfo{
+				ManifestPath: tc.manifestPath,
+				Statslogs: []*datapb.FieldBinlog{{
+					FieldID: pkFieldID,
+					Binlogs: []*datapb.Binlog{{LogPath: path}},
+				}},
+			}
+			err := loader.loadLazyBloomFilter(ctx, info, pkFieldID, func([]*storage.PkStatistics) {
+				t.Fatal("unreadable stats were published")
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestReleasedV3BloomLoadsFreeWorkersForV2(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+	storageType := &params.CommonCfg.StorageType
+	oldStorageType := storageType.SwapTempValue("local")
+	t.Cleanup(func() { storageType.SwapTempValue(oldStorageType) })
+
+	const workers = 4
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	dir := t.TempDir()
+	var infos []*querypb.SegmentLoadInfo
+	for i := range workers {
+		infos = append(infos, &querypb.SegmentLoadInfo{
+			SegmentID:    int64(i + 1),
+			ManifestPath: packed.MarshalManifestPath(dir, 1),
+		})
+	}
+	statsPath := filepath.Join(dir, "100")
+	infos = append(infos, &querypb.SegmentLoadInfo{
+		SegmentID: workers + 1,
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: pkFieldID,
+			Binlogs: []*datapb.Binlog{{LogPath: statsPath}},
+		}},
+	})
+	cm := storage.NewLocalChunkManager()
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(t.Context(), statsPath, writer.GetBuffer()))
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(t.Context(), schema, infos...)
+	require.NoError(t, err)
+	for _, bf := range bfs {
+		t.Cleanup(bf.Refund)
+	}
+
+	attempts := packed.HoldManifestFFIForTest(t)
+	for _, bf := range bfs[:workers] {
+		require.False(t, bf.PkCandidateExist())
+	}
+	require.Eventually(t, func() bool { return attempts() == workers }, 5*time.Second, time.Millisecond,
+		"all V3 workers must reach manifest admission before release")
+	for _, bf := range bfs[:workers] {
+		bf.Refund()
+	}
+	v2 := bfs[workers]
+	require.Eventually(t, v2.PkCandidateExist, 5*time.Second, time.Millisecond,
+		"V2 Bloom filter should load while manifest slots remain occupied")
+}
+
+func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
+	paramtable.Init()
+	path := filepath.Join(t.TempDir(), "100")
+	loader := &segmentLoader{cm: storage.NewLocalChunkManager()}
+	reserveErr := merr.WrapErrSegmentRequestResourceFailed("memory", "injected admission failure")
+	reserve := mockey.Mock(reserveBloomFilterMemory).To(func(_ context.Context, size int64, timeout time.Duration) (func(), error) {
+		assert.EqualValues(t, 64, size)
+		assert.Zero(t, timeout)
+		return nil, reserveErr
+	}).Build()
+	defer reserve.UnPatch()
+
+	info := &querypb.SegmentLoadInfo{
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogPath: path, MemorySize: 64}},
+		}},
+	}
+	err := loader.loadLazyBloomFilter(t.Context(), info, 100, func([]*storage.PkStatistics) {
+		t.Fatal("stats were published after failed admission")
+	})
+	require.ErrorIs(t, err, reserveErr)
+	require.Equal(t, 1, reserve.Times())
 }
 
 func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {
@@ -1859,6 +2070,11 @@ func (suite *SegmentLoaderSuite) makeExternalRealPKBFLoadInfo(ctx context.Contex
 }
 
 func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKUsesExternalStats() {
+	params := paramtable.Get()
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	suite.Require().NoError(params.Save(lazyConfig.Key, "true"))
+	defer params.Reset(lazyConfig.Key)
+
 	ctx := context.Background()
 	loadInfo, externalStatsPaths, payload := suite.makeExternalRealPKBFLoadInfo(ctx)
 
@@ -1875,7 +2091,7 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKUsesExterna
 		}).Build()
 	defer patchRead.UnPatch()
 
-	bfs, err := suite.loader.LoadBloomFilterSet(ctx, suite.collectionID, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
 
 	suite.NoError(err)
 	suite.Len(bfs, 1)

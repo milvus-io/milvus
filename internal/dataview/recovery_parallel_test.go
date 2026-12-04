@@ -449,60 +449,6 @@ func TestRecoverManagerParallelFailuresMatchSerial(t *testing.T) {
 	}
 }
 
-// The barrier stands for the manifest index scan: projections after it select
-// the compaction output whose index the scan installed.
-func TestRecoverManagerReconcilesBarrierCollectionsAgain(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var (
-		mu          sync.Mutex
-		projections = make(map[int64]int)
-		scanned     atomic.Bool
-	)
-	project := func(_ context.Context, id int64, _ *viewpb.DataViewOfCollection) ([]LoadableSegment, error) {
-		mu.Lock()
-		projections[id]++
-		mu.Unlock()
-		a, b := fixtureBases(id)
-		if scanned.Load() {
-			return []LoadableSegment{a, fixtureSegment(id, 3, 1)}, nil
-		}
-		return []LoadableSegment{a, b}, nil
-	}
-	newCatalog := func() *recoveryTestCatalog {
-		catalog := &recoveryTestCatalog{saveErrs: make(map[int64]error), dropErrs: make(map[int64]error)}
-		// Collection 2 has no snapshot yet and is bootstrapped.
-		catalog.views = []*viewpb.DataViewOfCollection{fixtureUpToDateView(1), fixtureUpToDateView(3)}
-		return catalog
-	}
-	live := []int64{1, 2, 3}
-	vchannels := map[int64][]string{1: {"c1-v0"}, 2: {"c2-v0"}, 3: {"c3-v0"}}
-
-	manager, err := RecoverManager(ctx, newCatalog(), recoverAllCollections, project, live, vchannels,
-		WithRecoveryConcurrency(4),
-		WithReconcileBarrier(func(context.Context) ([]int64, error) {
-			mu.Lock()
-			require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1}, projections, "the barrier runs after the first pass")
-			mu.Unlock()
-			scanned.Store(true)
-			// Duplicates and Collections that are not live are ignored.
-			return []int64{2, 1, 1, 99}, nil
-		}))
-	require.NoError(t, err)
-	require.Equal(t, map[int64]int{1: 2, 2: 2, 3: 1}, projections)
-	segments := func(id int64) []int64 {
-		return latestViewState(manager, id).GetShards()[0].GetPartitions()[0].GetSegmentIds()
-	}
-	require.Equal(t, []int64{101, 103}, segments(1), "a recovered snapshot is rebuilt")
-	require.Equal(t, []int64{201, 203}, segments(2), "a bootstrapped snapshot is rebuilt")
-	require.Equal(t, []int64{301, 302}, segments(3), "a Collection the barrier did not return keeps the first pass")
-
-	errBarrier := errors.New("barrier failure")
-	_, err = RecoverManager(ctx, newCatalog(), recoverAllCollections, project, live, vchannels,
-		WithReconcileBarrier(func(context.Context) ([]int64, error) { return nil, errBarrier }))
-	require.ErrorIs(t, err, errBarrier)
-}
-
 func TestRunRecoveryTasks(t *testing.T) {
 	failAt := func(i int) error { return fmt.Errorf("task %d failed", i) }
 	for _, workers := range []int{0, 1, 2, 3, 64} {
