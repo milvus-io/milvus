@@ -84,12 +84,7 @@ func (m *Meta) CheckShardSplitOperation(ctx context.Context, collection int64, o
 		return err
 	}
 	if op == "DropCollection" {
-		if t.GetCollectionDropping() {
-			return nil
-		}
-		n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
-		n.CollectionDropping = true
-		return m.SaveShardSplitTask(ctx, t, n)
+		return nil
 	}
 	if !t.GetCollectionDropping() {
 		switch op {
@@ -104,4 +99,16 @@ func (m *Meta) CheckShardSplitOperation(ctx context.Context, collection int64, o
 		}
 	}
 	return merr.WrapErrServiceNotReadyMsg("collection %d is splitting (task %d, %s): retry %s", collection, t.GetTaskId(), t.GetState(), op)
+}
+
+// BeginDroppedShardSplit preempts the split only after the ordinary Drop has
+// reached its replayable WAL acknowledgement. A failed admission has no effect.
+func (m *Meta) BeginDroppedShardSplit(ctx context.Context, collection int64) error {
+	t, err := m.ActiveShardSplit(ctx, collection)
+	if err != nil || t == nil || t.GetCollectionDropping() {
+		return err
+	}
+	n := proto.CloneOf(t)
+	n.CollectionDropping = true
+	return m.SaveShardSplitTask(ctx, t, n)
 }

@@ -79,6 +79,13 @@ func (kc *Catalog) RecordDroppedShardSplitSeeds(ctx context.Context, collection 
 		records = append(records, seedGCRecord(active))
 	}
 	for _, r := range records {
+		// The previous Drop attempt may have removed the active task root
+		// before removing its pages. The receipt retains their exact identity.
+		if r.Dropped && (active == nil || r.TaskID != active.TaskId) {
+			if err := kc.dropSeedAdoptionPages(ctx, r); err != nil {
+				return err
+			}
+		}
 		r.Dropped = true
 		if r.DropTicks == nil {
 			r.DropTicks = make(map[string]uint64)
@@ -100,10 +107,20 @@ func (kc *Catalog) RecordDroppedShardSplitSeeds(ctx context.Context, collection 
 }
 
 func (kc *Catalog) FinishShardSplitSeedGC(ctx context.Context, r *metastore.ShardSplitSeedGC) error {
+	// A scan can overtake the retry of the original Drop acknowledgement.
+	if r.Dropped {
+		if err := kc.dropSeedAdoptionPages(ctx, r); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
 	key := seedGCKey(r)
 	return kc.MetaKv.MultiSaveAndRemove(ctx, nil, []string{key}, predicates.ValueEqual(key, string(raw)))
+}
+
+func (kc *Catalog) dropSeedAdoptionPages(ctx context.Context, r *metastore.ShardSplitSeedGC) error {
+	return kc.DropAdoption(ctx, &datapb.ShardSplitTaskInfo{CollectionId: r.CollectionID, TaskId: r.TaskID})
 }

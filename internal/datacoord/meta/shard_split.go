@@ -483,11 +483,10 @@ func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64, 
 	if err := m.Catalog.RecordDroppedShardSplitSeeds(ctx, collection, t, dropTicks); err != nil {
 		return err
 	}
-	if t == nil {
-		return nil
-	}
-	if err := m.Catalog.DropShardSplitTask(ctx, t); err != nil {
-		return err
+	if t != nil {
+		if err := m.Catalog.DropShardSplitTask(ctx, t); err != nil {
+			return err
+		}
 	}
 	m.activeShardSplits.Delete(collection)
 	return nil

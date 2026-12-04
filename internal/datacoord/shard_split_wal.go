@@ -25,7 +25,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -140,9 +139,9 @@ func (s *Server) appendSplitFence(ctx context.Context, t *datapb.ShardSplitTaskI
 	if ok, err := s.observeSplitFence(ctx, t); err != nil || ok {
 		return err
 	}
-	// RawAppend has no collection broadcast lock. A shared cluster resource
-	// keeps the checked replication configuration stable across the append.
-	guard, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedClusterResourceKey())
+	// The ordinary Drop retains this collection key through its durable ACK.
+	// The broadcaster also takes the shared cluster key to fence topology changes.
+	guard, err := s.ddl.StartBroadcastWithCollectionID(ctx, t.GetCollectionId())
 	if err != nil {
 		return err
 	}
