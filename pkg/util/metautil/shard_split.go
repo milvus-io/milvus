@@ -18,11 +18,11 @@ package metautil
 
 import (
 	"fmt"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"slices"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
 const ShardSplitTaskPrefix = "datacoord-meta/shard-split-task/"

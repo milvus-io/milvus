@@ -2,7 +2,6 @@ package recovery
 
 import (
 	"context"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"maps"
 	"math"
 	"slices"
@@ -25,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
