@@ -116,17 +116,17 @@ func (c *ChannelChecker) Check(ctx context.Context) []task.Task {
 
 			replicas := c.meta.GetByCollection(ctx, cid)
 			hasTask := false
+			unplaced := false
 			for _, r := range replicas {
-				replicaTasks := c.checkReplica(ctx, r, projectedLoad)
+				replicaTasks, replicaUnplaced := c.checkReplica(ctx, r, projectedLoad)
+				unplaced = unplaced || replicaUnplaced
 				if len(replicaTasks) > 0 {
 					hasTask = true
 					tasks = append(tasks, replicaTasks...)
 				}
 			}
 
-			// Only update version cache if no tasks were generated
-			// If tasks were generated, we need to re-check next time
-			if !hasTask {
+			if !hasTask && !unplaced {
 				c.updateVersionCache(cid, currentTargetVersion, currentDistVersion)
 			}
 		}
@@ -193,11 +193,12 @@ func (c *ChannelChecker) cleanVersionCache(activeCollections []int64) {
 	}
 }
 
-func (c *ChannelChecker) checkReplica(ctx context.Context, replica *meta.Replica, projectedLoad map[int64]int) []task.Task {
+func (c *ChannelChecker) checkReplica(ctx context.Context, replica *meta.Replica, projectedLoad map[int64]int) ([]task.Task, bool) {
 	ret := make([]task.Task, 0)
 
 	lacks, redundancies := c.getDmChannelDiff(ctx, replica.GetCollectionID(), replica.GetID())
 	tasks := c.createChannelLoadTask(c.getTraceCtx(ctx, replica.GetCollectionID()), lacks, replica, projectedLoad)
+	unplaced := len(tasks) < len(lacks)
 	task.SetReason("lacks of channel", tasks...)
 	ret = append(ret, tasks...)
 
@@ -212,7 +213,7 @@ func (c *ChannelChecker) checkReplica(ctx context.Context, replica *meta.Replica
 
 	// All channel related tasks should be with high priority
 	task.SetPriority(task.TaskPriorityHigh, tasks...)
-	return ret
+	return ret, unplaced
 }
 
 // GetDmChannelDiff get channel diff between target and dist
