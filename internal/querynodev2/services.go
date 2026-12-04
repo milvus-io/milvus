@@ -390,9 +390,7 @@ func (node *QueryNode) UnsubDmChannel(ctx context.Context, req *querypb.UnsubDmC
 		return merr.Status(err), nil
 	}
 
-	if err := node.unsubscribeChannelLocked(ctx, req.GetCollectionID(), req.GetChannelName()); err != nil {
-		return merr.Status(err), nil
-	}
+	node.unsubscribeChannelLocked(ctx, req.GetCollectionID(), req.GetChannelName())
 	node.distDeltaTracker.markChannelRemove(req.GetChannelName())
 	log.Info(ctx, "unsubscribed channel")
 
@@ -401,7 +399,7 @@ func (node *QueryNode) UnsubDmChannel(ctx context.Context, req *querypb.UnsubDmC
 
 // unsubscribeChannelLocked tears down the channel's delegator, pipeline and
 // growing segments. The caller must hold the channel's operation gate.
-func (node *QueryNode) unsubscribeChannelLocked(ctx context.Context, collectionID int64, channel string) error {
+func (node *QueryNode) unsubscribeChannelLocked(ctx context.Context, collectionID int64, channel string) {
 	log := mlog.With(
 		mlog.Int64("collectionID", collectionID),
 		mlog.String("channel", channel),
@@ -410,7 +408,7 @@ func (node *QueryNode) unsubscribeChannelLocked(ctx context.Context, collectionI
 	delegator, ok := node.delegators.GetAndRemove(channel)
 	if !ok {
 		log.Info(ctx, "channel already unsubscribed")
-		return nil
+		return
 	}
 	node.pipelineManager.Remove(channel)
 	// close the delegator first to block all coming query/search requests
@@ -418,7 +416,6 @@ func (node *QueryNode) unsubscribeChannelLocked(ctx context.Context, collectionI
 
 	node.manager.Segment.RemoveBy(ctx, segments.WithChannel(channel), segments.WithType(segments.SegmentTypeGrowing))
 	node.manager.Collection.Unref(collectionID, 1)
-	return nil
 }
 
 func (node *QueryNode) LoadPartitions(ctx context.Context, req *querypb.LoadPartitionsRequest) (*commonpb.Status, error) {
