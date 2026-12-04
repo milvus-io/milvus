@@ -73,8 +73,6 @@ type benefitEvaluator interface {
 // These are reusable implementations that can be shared across different policies
 // ============================================================================
 
-// commonSegmentNodeFilter is a reusable node filter for segment assignment
-// It filters out nodes that are not in normal state
 type commonSegmentNodeFilter struct {
 	nodeManager *session.NodeManager
 }
@@ -84,19 +82,23 @@ func newCommonSegmentNodeFilter(nodeManager *session.NodeManager) nodeFilter {
 	return &commonSegmentNodeFilter{nodeManager: nodeManager}
 }
 
-// FilterNodes filters the input nodes and returns nodes in normal state
 func (f *commonSegmentNodeFilter) FilterNodes(ctx context.Context, nodes []int64, forceAssign bool) []int64 {
-	if forceAssign {
-		return nodes
-	}
+	return filterAssignmentNodes(f.nodeManager, nodes, forceAssign)
+}
+
+func filterAssignmentNodes(nodeManager *session.NodeManager, nodes []int64, forceAssign bool) []int64 {
 	return lo.Filter(nodes, func(node int64, _ int) bool {
-		info := f.nodeManager.Get(node)
-		return info != nil && info.GetState() == session.NodeStateNormal && !f.nodeManager.IsResourceExhausted(node)
+		if nodeManager.IsResourceExhausted(node) {
+			return false
+		}
+		if forceAssign {
+			return true
+		}
+		info := nodeManager.Get(node)
+		return info != nil && info.GetState() == session.NodeStateNormal
 	})
 }
 
-// commonChannelNodeFilter is a reusable node filter for channel assignment
-// It filters out SQN nodes (if enabled), nodes with version < 2.4, and non-normal nodes
 type commonChannelNodeFilter struct {
 	nodeManager *session.NodeManager
 }
@@ -106,19 +108,10 @@ func newCommonChannelNodeFilter(nodeManager *session.NodeManager) nodeFilter {
 	return &commonChannelNodeFilter{nodeManager: nodeManager}
 }
 
-// FilterNodes filters nodes for channel assignment considering SQN, version, and state
 func (f *commonChannelNodeFilter) FilterNodes(ctx context.Context, nodes []int64, forceAssign bool) []int64 {
-	// Filter SQN if streaming service is enabled
 	nodes = filterSQNIfStreamingServiceEnabled(nodes)
 
-	if forceAssign {
-		return nodes
-	}
-
-	return lo.Filter(nodes, func(node int64, _ int) bool {
-		info := f.nodeManager.Get(node)
-		return info != nil && info.GetState() == session.NodeStateNormal && !f.nodeManager.IsResourceExhausted(node)
-	})
+	return filterAssignmentNodes(f.nodeManager, nodes, forceAssign)
 }
 
 // commonScoreBasedBenefitEvaluator is a reusable benefit evaluator
