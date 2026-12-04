@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -144,8 +145,31 @@ func TestMinimumNormalizedBudgetAdmitsControlMessages(t *testing.T) {
 	}
 }
 
-func TestEmptyPayloadNonDMLUsesFullRecordBudget(t *testing.T) {
-	msg := message.NewCreateSnapshotMessageBuilderV2().
+func TestNonDMLBroadcastMessagesNotRejectedByCheckProperties(t *testing.T) {
+	// Non-DML broadcast messages (CreateCollection, CreateSnapshot) must not be
+	// rejected by CheckProperties so persisted broadcaster tasks cannot enter
+	// infinite retry loops while holding resource-key locks.
+	makeCreateCollection := func(partitions int) message.MutableMessage {
+		ids := make([]int64, partitions)
+		for i := range ids {
+			ids[i] = 470897097226212323 + int64(i)
+		}
+		return message.NewCreateCollectionMessageBuilderV1().
+			WithVChannel("v").
+			WithHeader(&message.CreateCollectionMessageHeader{
+				CollectionId: 470897097226212322,
+				PartitionIds: ids,
+				DbId:         1,
+			}).
+			WithBody(&msgpb.CreateCollectionRequest{CollectionName: "c", Schema: []byte(strings.Repeat("s", 2048))}).
+			MustBuildMutable().
+			WithTimeTick(2).
+			WithLastConfirmed(walimplstest.NewTestMessageID(1))
+	}
+	require.NoError(t, interceptors.CheckProperties(makeCreateCollection(1024), 32*1024))
+	require.NoError(t, interceptors.CheckProperties(makeCreateCollection(4096), 192*1024))
+
+	snap := message.NewCreateSnapshotMessageBuilderV2().
 		WithVChannel("v").
 		WithHeader(&message.CreateSnapshotMessageHeader{
 			CollectionId: 10,
@@ -156,13 +180,5 @@ func TestEmptyPayloadNonDMLUsesFullRecordBudget(t *testing.T) {
 		MustBuildMutable().
 		WithTimeTick(2).
 		WithLastConfirmed(walimplstest.NewTestMessageID(1))
-	require.Empty(t, msg.IntoMessageProto().GetPayload())
-	// Encoded 30 KiB description exceeds the 64 KiB chunkable PropertiesBudget,
-	// but fits comfortably in the default 2 MiB physical record budget.
-	require.NoError(t, interceptors.CheckProperties(msg, 2*1024*1024-64*1024))
-	// When the physical record budget itself is smaller than the encoded header,
-	// CheckProperties rejects with UnrecoverableError rather than panicking.
-	err := interceptors.CheckProperties(msg, 64*1024)
-	require.ErrorContains(t, err, "properties")
-	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	require.NoError(t, interceptors.CheckProperties(snap, paramtable.MinWALRecordBudget))
 }

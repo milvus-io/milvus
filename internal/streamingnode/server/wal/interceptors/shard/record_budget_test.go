@@ -325,32 +325,6 @@ func TestMultiPartitionDMLFitsDefaultRecordBudget(t *testing.T) {
 	}
 }
 
-func TestCreateSnapshotRejectsOversizedBeforeFencing(t *testing.T) {
-	base := mock_shards.NewMockShardManager(t)
-	interceptor := &shardInterceptor{shardManager: base}
-	interceptor.initOpTable()
-
-	msg := message.NewCreateSnapshotMessageBuilderV2().
-		WithVChannel("p_1v0").
-		WithHeader(&message.CreateSnapshotMessageHeader{
-			CollectionId: 1,
-			Name:         "snap",
-			Description:  strings.Repeat("d", 10*1024),
-		}).
-		WithBody(&message.CreateSnapshotMessageBody{}).
-		MustBuildMutable().
-		WithTimeTick(10)
-
-	// FlushAndFenceSegmentAllocUntil has no mock expectation, so fencing before
-	// rejecting fails the test immediately.
-	_, err := interceptor.DoAppend(recordBudgetContext(t.Context(), paramtable.MinWALRecordBudget), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("oversized CreateSnapshot must not reach append")
-		return nil, nil
-	})
-	require.ErrorContains(t, err, "properties")
-	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-}
-
 func TestLegacyInsertChecksAssignedHeaderBeforeAccounting(t *testing.T) {
 	paramtable.Init()
 	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization

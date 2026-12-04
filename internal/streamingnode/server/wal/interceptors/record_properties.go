@@ -57,12 +57,18 @@ func ChunkPayloadSize(recordBudget int) int {
 // CheckProperties enforces the property budget on a bounded physical WAL
 // record. Primary replicable DML uses half of PropertiesBudget so that
 // secondary CDC replay (adding _rh and rewriting _vc) fits under the full
-// PropertiesBudget at the same record budget. Empty-payload non-DML messages
-// (e.g. CreateSnapshot) never chunk and may use the full recordBudget, while
-// internal control messages panic if they exceed recordBudget. A zero
-// recordBudget denotes an unbounded backend.
+// PropertiesBudget at the same record budget. Internal control messages panic
+// if they exceed recordBudget. Other non-DML broadcast messages (e.g.
+// CreateCollection, CreateSnapshot) are not rejected here so persisted
+// broadcaster tasks do not retry forever while holding resource-key locks.
+// A zero recordBudget denotes an unbounded backend.
 func CheckProperties(msg message.MutableMessage, recordBudget int) error {
 	if recordBudget <= 0 {
+		return nil
+	}
+	typ := msg.MessageType()
+	isControl := isInternalControlMessage(typ)
+	if !isControl && !isDMLMessage(typ) {
 		return nil
 	}
 	pb := msg.IntoMessageProto()
@@ -71,7 +77,7 @@ func CheckProperties(msg message.MutableMessage, recordBudget int) error {
 		propCost += propertyBudgetCost(len(key), len(value))
 	}
 	propBudget := PropertiesBudget(recordBudget)
-	if isInternalControlMessage(msg.MessageType()) {
+	if isControl {
 		chunkSize := recordBudget - propBudget
 		payloadInRecord := min(len(pb.GetPayload()), chunkSize)
 		if propCost+payloadInRecord >= recordBudget {
@@ -79,12 +85,6 @@ func CheckProperties(msg message.MutableMessage, recordBudget int) error {
 			// A normal rejection after schema/fence mutation would leave the live
 			// writer inconsistent with its WAL. Volatile confirmations bypass this.
 			panic(status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget"))
-		}
-		return nil
-	}
-	if !isDMLMessage(msg.MessageType()) && len(pb.GetPayload()) == 0 {
-		if propCost >= recordBudget {
-			return status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget")
 		}
 		return nil
 	}

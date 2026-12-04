@@ -362,9 +362,6 @@ func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg 
 // handleCreateSnapshotMessage seals the old segments so later inserts cannot
 // change the snapshot's L1 data. The consuming-side Ack waits for their output.
 func (impl *shardInterceptor) handleCreateSnapshotMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
-		return nil, err
-	}
 	header := message.MustAsMutableCreateSnapshotMessageV2(msg).Header()
 	if _, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick()); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
