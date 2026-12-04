@@ -445,3 +445,215 @@ func TestHybridGroupReduceStreamBatchParity(t *testing.T) {
 	}
 	require.Equal(t, []int64{6, 6}, gotResults[0].GetResults().GetTopks(), "grouped candidates must not be clipped before fusion")
 }
+
+type testLeaderQueryStream struct {
+	grpc.ClientStream
+	ctx    context.Context
+	send   func(*querypb.QueryReduceStreamRequest)
+	chunks []*internalpb.RetrieveResults
+	err    error
+}
+
+func (s *testLeaderQueryStream) Send(request *querypb.QueryReduceStreamRequest) error {
+	if s.send != nil {
+		s.send(request)
+	}
+	return nil
+}
+
+func (s *testLeaderQueryStream) CloseSend() error { return nil }
+
+func (s *testLeaderQueryStream) Recv() (*internalpb.RetrieveResults, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(s.chunks) == 0 {
+		if s.err != nil {
+			return nil, s.err
+		}
+		return nil, io.EOF
+	}
+	chunk := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return chunk, nil
+}
+
+func TestSearchStreamMidStreamRetry(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.ProxyCfg.EnableReduceStream.Key, "true")
+	params.Save(params.ProxyCfg.ReduceStreamChunkBytes.Key, "1")
+	t.Cleanup(func() {
+		params.Reset(params.ProxyCfg.EnableReduceStream.Key)
+		params.Reset(params.ProxyCfg.ReduceStreamChunkBytes.Key)
+	})
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, "test"))
+	first := &internalpb.SearchResults{
+		Status: merr.Success(), MetricType: "L2", NumQueries: 1, TopK: 2,
+		ResultData: genSearchResultData(1, 2, []int64{1}, []float32{0.9}),
+	}
+	first.ResultData.Topks = []int64{1}
+	second := &internalpb.SearchResults{
+		Status: merr.Success(), MetricType: "L2", NumQueries: 1, TopK: 2,
+		ResultData: genSearchResultData(1, 2, []int64{2}, []float32{0.8}),
+	}
+	second.ResultData.Topks = []int64{1}
+
+	t.Run("retries_unavailable_and_keeps_captured_chunk_bytes", func(t *testing.T) {
+		qn := mocks.NewMockQueryNodeClient(t)
+		lb := shardclient.NewMockLBPolicy(t)
+		mgr := shardclient.NewMockShardClientManager(t)
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 2,
+				SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		attempts := 0
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			attempts++
+			if attempts == 1 {
+				return &testLeaderSearchStream{
+					ctx:    rpcCtx,
+					chunks: []*internalpb.SearchResults{proto.CloneOf(first)},
+					err:    status.Error(codes.Unavailable, "leader restarted mid-stream"),
+					send: func(open *querypb.SearchStreamRequest) {
+						require.EqualValues(t, 1, open.GetChunkBytes())
+						params.Save(params.ProxyCfg.ReduceStreamChunkBytes.Key, "64")
+					},
+				}, nil
+			}
+			return &testLeaderSearchStream{
+				ctx:    rpcCtx,
+				chunks: []*internalpb.SearchResults{proto.CloneOf(first), proto.CloneOf(second)},
+				send: func(open *querypb.SearchStreamRequest) {
+					require.EqualValues(t, 1, open.GetChunkBytes())
+				},
+			}, nil
+		}).Twice()
+		mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Once()
+		lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Twice()
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			return w.Exec(ctx, 1, qn, "ch")
+		}).Twice()
+
+		require.NoError(t, task.Execute(t.Context()))
+		require.Equal(t, 2, attempts)
+		collected := task.resultBuf.Collect()
+		require.Len(t, collected, 1)
+		require.Equal(t, []int64{1, 2}, collected[0].GetResultData().GetIds().GetIntId().GetData())
+	})
+
+	t.Run("does_not_retry_non_retryable_or_open_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			opened bool
+			err    error
+		}{
+			{"non_retryable_mid_stream", true, merr.WrapErrParameterInvalidMsg("bad query")},
+			{"open_failure", false, status.Error(codes.Unavailable, "all leaders failed open")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				qn := mocks.NewMockQueryNodeClient(t)
+				lb := shardclient.NewMockLBPolicy(t)
+				task := &SearchTask{
+					ctx: t.Context(), schema: schema, lb: lb,
+					SearchRequest: &internalpb.SearchRequest{
+						Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 2,
+						SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+					},
+					request:           &milvuspb.SearchRequest{},
+					resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+					queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+				}
+				if tc.opened {
+					qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+						return &testLeaderSearchStream{ctx: rpcCtx, chunks: []*internalpb.SearchResults{proto.CloneOf(first)}, err: tc.err}, nil
+					}).Once()
+					lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Once()
+					lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+						return w.Exec(ctx, 1, qn, "ch")
+					}).Once()
+				} else {
+					lb.EXPECT().Execute(mock.Anything, mock.Anything).Return(tc.err).Once()
+				}
+				err := task.Execute(t.Context())
+				require.ErrorIs(t, err, tc.err)
+				require.Empty(t, task.resultBuf.Collect())
+			})
+		}
+	})
+}
+
+func TestQueryStreamMidStreamRetry(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.ProxyCfg.EnableReduceStream.Key, "true")
+	params.Save(params.ProxyCfg.ReduceStreamChunkBytes.Key, "1")
+	t.Cleanup(func() {
+		params.Reset(params.ProxyCfg.EnableReduceStream.Key)
+		params.Reset(params.ProxyCfg.ReduceStreamChunkBytes.Key)
+	})
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, "test"))
+	first := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		FieldsData: []*schemapb.FieldData{
+			getFieldData("int64", 100, schemapb.DataType_Int64, []int64{10}, 1),
+		},
+	}
+	second := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}},
+		FieldsData: []*schemapb.FieldData{
+			getFieldData("int64", 100, schemapb.DataType_Int64, []int64{20}, 1),
+		},
+	}
+
+	qn := mocks.NewMockQueryNodeClient(t)
+	lb := shardclient.NewMockLBPolicy(t)
+	mgr := shardclient.NewMockShardClientManager(t)
+	task := &QueryTask{
+		ctx: t.Context(), schema: schema, lb: lb, shardclientMgr: mgr,
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7, Limit: 10},
+		request:         &milvuspb.QueryRequest{},
+		resultBuf:       typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+	}
+	attempts := 0
+	qn.EXPECT().QueryReduceStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_QueryReduceStreamClient, error) {
+		attempts++
+		if attempts == 1 {
+			return &testLeaderQueryStream{
+				ctx:    rpcCtx,
+				chunks: []*internalpb.RetrieveResults{proto.CloneOf(first)},
+				err:    status.Error(codes.Unavailable, "leader restarted mid-stream"),
+				send: func(open *querypb.QueryReduceStreamRequest) {
+					require.EqualValues(t, 1, open.GetChunkBytes())
+					params.Save(params.ProxyCfg.ReduceStreamChunkBytes.Key, "64")
+				},
+			}, nil
+		}
+		return &testLeaderQueryStream{
+			ctx:    rpcCtx,
+			chunks: []*internalpb.RetrieveResults{proto.CloneOf(first), proto.CloneOf(second)},
+			send: func(open *querypb.QueryReduceStreamRequest) {
+				require.EqualValues(t, 1, open.GetChunkBytes())
+			},
+		}, nil
+	}).Twice()
+	mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Once()
+	lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Twice()
+	lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+		return w.Exec(ctx, 1, qn, "ch")
+	}).Twice()
+
+	require.NoError(t, task.Execute(t.Context()))
+	require.Equal(t, 2, attempts)
+	collected := task.resultBuf.Collect()
+	require.Len(t, collected, 1)
+	require.Equal(t, []int64{1, 2}, collected[0].GetIds().GetIntId().GetData())
+}

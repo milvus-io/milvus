@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/types"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
@@ -39,6 +40,17 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 	if err != nil {
 		return err
 	}
+	invalidate := func() {
+		if t.shardClientMgr != nil {
+			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
+	}
+	return runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
+		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes)
+	})
+}
+
+func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64) (bool, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -62,7 +74,7 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 		for _, stream := range streams {
 			_ = stream.Close()
 		}
-		return err
+		return false, err
 	}
 
 	maxOutput := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
@@ -77,7 +89,7 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 			if req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0 {
 				newReducer = searchreducestream.NewHybridGroupReduceStream
 			}
-			chunk, err := consumeSearchResultStream(ctx, newReducer(req, inputs, pk.GetDataType(), maxOutput, int(chunkBytes)))
+			chunk, err := consumeSearchResultStream(ctx, newReducer(req, inputs, pkType, maxOutput, int(chunkBytes)))
 			if err != nil {
 				return nil, err
 			}
@@ -91,25 +103,61 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 		if err == nil {
 			t.resultBuf.Insert(result)
 		}
-		return err
+		return true, err
 	}
 	if t.GetIsAdvanced() {
 		results, err := searchreducestream.DrainSearchStreams(ctx, streams)
 		if err != nil {
-			return err
+			return true, err
 		}
 		for _, result := range results {
 			t.resultBuf.Insert(result)
 		}
-		return nil
+		return true, nil
 	}
-	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pk.GetDataType(), maxOutput, int(chunkBytes)))
+	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)))
 	if err == nil && t.resultBuf != nil {
 		// The pipeline receives the bounded candidates in merge order. For
 		// grouped Search it applies the group offset, output order and aggregation.
 		t.resultBuf.Insert(result)
 	}
-	return err
+	return true, err
+}
+
+// runReduceStreamWithRetry retries a streaming execution only after all
+// vchannel streams open and a subsequent receive fails with a retryable error.
+func runReduceStreamWithRetry(ctx context.Context, invalidate func(), attempt func() (opened bool, err error)) error {
+	maxAttempts := max(1, 1+paramtable.Get().ProxyCfg.RetryTimesOnReplica.GetAsInt())
+	var lastErr error
+	for range maxAttempts {
+		opened, err := attempt()
+		if err == nil {
+			return nil
+		}
+		if !opened || !isStreamRetryableErr(ctx, err) {
+			return err
+		}
+		if invalidate != nil {
+			invalidate()
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func isStreamRetryableErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if merr.IsRetryableErr(err) {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if status.Code(e) == codes.Unavailable {
+			return true
+		}
+	}
+	return false
 }
 
 func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.OrderedReduceStream) (result *internalpb.SearchResults, err error) {

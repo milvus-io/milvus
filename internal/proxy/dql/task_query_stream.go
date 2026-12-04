@@ -39,6 +39,17 @@ import (
 )
 
 func (t *QueryTask) executeQueryStream(ctx context.Context, workload shardclient.CollectionWorkLoad, chunkBytes int64) error {
+	invalidate := func() {
+		if t.shardclientMgr != nil {
+			t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
+	}
+	return runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
+		return t.executeQueryStreamAttempt(ctx, workload, chunkBytes)
+	})
+}
+
+func (t *QueryTask) executeQueryStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, chunkBytes int64) (bool, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -53,13 +64,13 @@ func (t *QueryTask) executeQueryStream(ctx context.Context, workload shardclient
 		ctx = retry.WithMaxAttemptsContext(ctx, 1)
 		first, stream, err := queryutil.OpenQueryReduceStream(ctx, qn, req, int32(min(chunkBytes, math.MaxInt32)), false)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && t.shardclientMgr != nil {
 				t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 			}
 			return err
 		}
 		if err := merr.Error(first.GetStatus()); err != nil {
-			if first.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader || errors.Is(err, merr.ErrCollectionNotLoaded) {
+			if (first.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader || errors.Is(err, merr.ErrCollectionNotLoaded)) && t.shardclientMgr != nil {
 				t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 			}
 			return err
@@ -78,29 +89,29 @@ func (t *QueryTask) executeQueryStream(ctx context.Context, workload shardclient
 			_ = stream.Close()
 		}
 		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
-			return cause
+			return false, cause
 		}
-		return err
+		return false, err
 	}
 
 	if !queryutil.CanMergeQueryStream(t.RetrieveRequest) {
 		results, err := queryutil.DrainRetrieveStreams(ctx, streams)
 		if err != nil {
-			return err
+			return true, err
 		}
 		for _, result := range results {
 			t.resultBuf.Insert(result)
 		}
-		return nil
+		return true, nil
 	}
 	stream := queryutil.NewOrderedReduceStream(t.RetrieveRequest, t.schema.CollectionSchema, streams, false, chunkBytes)
 	result, err := consumeQueryResultStream(ctx, stream, t.RetrieveRequest)
 	if err != nil {
-		return err
+		return true, err
 	}
 	// Keep output field organization, geometry conversion and offset in PostExecute.
 	t.resultBuf.Insert(result)
-	return nil
+	return true, nil
 }
 
 // The final SDK result is unary. Append selected rows immediately so consumed
