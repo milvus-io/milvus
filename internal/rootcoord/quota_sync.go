@@ -32,6 +32,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func validateQuotaRates[K comparable](policies map[K]*proxypb.Limiter) error {
+	for scope, policy := range policies {
+		for _, rate := range policy.GetRates() {
+			if !validQuotaRate(rate.GetR()) {
+				return merr.WrapErrServiceInternalMsg("invalid quota rate %v for %s at scope %v", rate.GetR(), rate.GetRt(), scope)
+			}
+		}
+	}
+	return nil
+}
+
 func (q *QuotaCenter) publishQuotaRules() error {
 	proxyCount := q.proxies.GetProxyCount()
 	if proxyCount == 0 {
@@ -79,6 +90,12 @@ func (q *QuotaCenter) publishQuotaRules() error {
 		visit(quotasync.Key{Scope: internalpb.RateScope_Cluster}, q.rateLimiter.GetRootLimiters())
 	}
 	defaults := quotasync.ScopeDefaults()
+	if err := validateQuotaRates(policies); err != nil {
+		return err
+	}
+	if err := validateQuotaRates(defaults); err != nil {
+		return err
+	}
 	if err := q.validateLocalQuotaInputs(); err != nil {
 		return err
 	}
