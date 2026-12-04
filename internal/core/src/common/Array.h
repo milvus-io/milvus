@@ -70,6 +70,13 @@ class Array {
  public:
     Array() = default;
 
+    explicit Array(DataType element_type) : element_type_(element_type) {
+        AssertInfo(array_detail::ExpectedLiteralValCase(element_type_) !=
+                       proto::plan::GenericValue::ValCase::VAL_NOT_SET,
+                   "unsupported ARRAY element type {}",
+                   element_type_);
+    }
+
     ~Array() = default;
 
     Array(char* data,

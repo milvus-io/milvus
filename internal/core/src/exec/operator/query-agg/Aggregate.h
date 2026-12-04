@@ -23,10 +23,18 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
+#include "folly/CancellationToken.h"
 #include "folly/Range.h"
 
 namespace milvus {
 namespace exec {
+struct AggregateFunctionContext {
+    const QueryConfig& query_config;
+    std::string field_name;
+    folly::CancellationToken cancellation_token;
+    std::shared_ptr<const proto::plan::PercentileScan> percentile;
+};
+
 class Aggregate {
  protected:
     explicit Aggregate(DataType result_type) : result_type_(result_type) {
@@ -54,7 +62,7 @@ class Aggregate {
     static std::unique_ptr<Aggregate>
     create(const std::string& name,
            const std::vector<DataType>& argTypes,
-           const QueryConfig& query_config);
+           const AggregateFunctionContext& context);
 
     void
     setOffsets(int32_t offset,
@@ -82,6 +90,20 @@ class Aggregate {
 
     virtual void
     extractValues(char** groups, int32_t numGroups, VectorPtr* result) = 0;
+
+    // Candidate percentile scans only need groups selected by the Proxy after
+    // the summary round.  GroupingSet uses these hooks to avoid exporting
+    // empty ARRAY cells for every other group before the retrieve-size quota
+    // is applied.  Other aggregates retain their normal output behavior.
+    virtual bool
+    isCandidateScan() const {
+        return false;
+    }
+
+    virtual bool
+    hasCandidateOutput(char* /*group*/) const {
+        return true;
+    }
 
     // Release resources owned by one accumulator before its row is freed.
     // Rows start zero-initialized: cleanup must also accept state whose
@@ -169,7 +191,8 @@ class Aggregate {
 };
 
 using AggregateFunctionFactory = std::function<std::unique_ptr<Aggregate>(
-    const std::vector<DataType>& argTypes, const QueryConfig& config)>;
+    const std::vector<DataType>& argTypes,
+    const AggregateFunctionContext& context)>;
 
 const AggregateFunctionFactory*
 getAggregateFunctionEntry(const std::string& name);

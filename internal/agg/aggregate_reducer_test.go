@@ -212,6 +212,55 @@ func TestGroupAggBufferOwnsAccumulation(t *testing.T) {
 	require.Error(t, reducer.NewBuffer().Merge([]*PartialAggregationResult{nil}))
 }
 
+func TestReduceMergesSignedZeroFloatGroupsAcrossSources(t *testing.T) {
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		t.Run(dataType.String(), func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "group", DataType: dataType},
+				{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+			}}
+			makeResult := func(negative bool, value int64) *PartialAggregationResult {
+				group := &schemapb.FieldData{Type: dataType}
+				if dataType == schemapb.DataType_Float {
+					zero := float32(0)
+					if negative {
+						zero = float32(math.Copysign(0, -1))
+					}
+					group.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{zero}}},
+					}}
+				} else {
+					zero := float64(0)
+					if negative {
+						zero = math.Copysign(0, -1)
+					}
+					group.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{zero}}},
+					}}
+				}
+				return newPartialAggregationResult([]*schemapb.FieldData{
+					group,
+					genEmptyLongFieldData(schemapb.DataType_Int64, []int64{value}),
+				}, 1)
+			}
+
+			reducer := NewGroupAggReducer(
+				[]int64{100},
+				[]*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}},
+				-1,
+				schema,
+			)
+			result, err := reducer.Merge(context.Background(), []*PartialAggregationResult{
+				makeResult(true, 1),
+				makeResult(false, 2),
+			})
+			require.NoError(t, err)
+			require.Len(t, result.GetFieldDatas()[1].GetScalars().GetLongData().GetData(), 1)
+			require.Equal(t, []int64{3}, result.GetFieldDatas()[1].GetScalars().GetLongData().GetData())
+		})
+	}
+}
+
 // TestReduceEmptyResults verifies that reduce returns an empty result for empty input.
 func TestGroupAggBufferPreservesGroupLimit(t *testing.T) {
 	for _, limit := range []int64{-1, 0, 1} {

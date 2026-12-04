@@ -301,6 +301,8 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "m2";
         case planpb::mean:
             return "mean";
+        case planpb::exact_percentile:
+            return "exact_percentile";
         default:
             ThrowInfo(OpTypeInvalid, "Unknown op type for aggregation");
     }
@@ -474,6 +476,12 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
         auto agg_name = getAggregateOpName(aggregate.op());
         agg_names.emplace_back(agg_name);
         auto input_agg_field_id = aggregate.field_id();
+        if (aggregate.op() == planpb::exact_percentile &&
+            input_agg_field_id <= 0) {
+            ThrowInfo(DataFormatBroken,
+                      "Invalid exact percentile field ID {}",
+                      input_agg_field_id);
+        }
         if (input_agg_field_id == 0) {
             // count(*) do not need input project columns
             auto call = std::make_shared<const expr::CallExpr>(
@@ -491,12 +499,38 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
             auto field_name = schema->GetFieldName(field_id);
             auto agg_input = std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id);
+            std::vector<expr::TypedExprPtr> inputs{agg_input};
+            if (aggregate.has_percentile() &&
+                aggregate.percentile().targets_size() > 0) {
+                for (auto id : query.group_by_field_ids()) {
+                    FieldId key(id);
+                    inputs.emplace_back(
+                        std::make_shared<const expr::FieldAccessTypeExpr>(
+                            schema->GetFieldType(key),
+                            schema->GetFieldName(key),
+                            key));
+                }
+            }
             auto call = std::make_shared<const expr::CallExpr>(
-                agg_name, std::vector<expr::TypedExprPtr>{agg_input}, nullptr);
+                agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
-            aggregates.back().resultType_ =
-                GetAggResultType(agg_name, field_type);
+            if (aggregate.op() == planpb::exact_percentile) {
+                if (aggregate.input_type() !=
+                    static_cast<proto::schema::DataType>(field_type)) {
+                    ThrowInfo(DataFormatBroken,
+                              "Invalid exact percentile plan for field {}",
+                              input_agg_field_id);
+                }
+                aggregates.back().percentile_ =
+                    std::make_shared<proto::plan::PercentileScan>(
+                        aggregate.percentile());
+                aggregates.back().resultElementType_ = DataType::INT64;
+                aggregates.back().resultType_ = DataType::ARRAY;
+            } else {
+                aggregates.back().resultType_ =
+                    GetAggResultType(agg_name, field_type);
+            }
             insert_project_field_if_not_exist(field_id, field_name, field_type);
         }
     }
@@ -655,7 +689,7 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
     std::vector<expr::FieldAccessTypeExprPtr> sorting_keys;
     std::vector<plan::SortOrder> sorting_orders;
     sorting_keys.reserve(order_by_field_count);
-    sorting_orders.reserve(order_by_field_count);
+    sorting_orders.reserve(sorting_keys.capacity());
 
     for (int i = 0; i < order_by_field_count; i++) {
         auto& order_by_field = query.order_by_fields(i);
@@ -966,6 +1000,12 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
+        plan_node->has_percentile_ = std::any_of(
+            query.aggregates().begin(),
+            query.aggregates().end(),
+            [](const auto& aggregate) {
+                return aggregate.op() == planpb::exact_percentile;
+            });
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;

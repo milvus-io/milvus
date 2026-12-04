@@ -92,6 +92,14 @@ class SortBuffer {
                const std::vector<SortKeyInfo>& sort_keys,
                int64_t limit = -1);
 
+    /// Element-type-aware constructor used when payload columns include ARRAY.
+    /// ARRAY columns require a concrete element type; all other columns use
+    /// DataType::NONE. The legacy overload above is for non-ARRAY schemas.
+    SortBuffer(const std::vector<DataType>& column_types,
+               const std::vector<DataType>& column_element_types,
+               const std::vector<SortKeyInfo>& sort_keys,
+               int64_t limit = -1);
+
     ~SortBuffer() = default;
 
     // Disable copy
@@ -288,6 +296,7 @@ class SortBuffer {
 
     // Schema and configuration
     std::vector<DataType> column_types_;
+    std::vector<DataType> column_element_types_;
     std::vector<SortKeyInfo> sort_keys_;
     int64_t limit_;
 

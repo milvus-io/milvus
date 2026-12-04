@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -377,7 +378,9 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 					}
 				}
 				response := adaptiveTestPlan(shard)
-				response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
+				effective := proto.Clone(req.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)
+				effective.CollectionTtlTimestamps = uint64(shard.ReplicaID * 100)
+				response.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: effective}
 				response.Plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
 				return response, nil
 			}}
@@ -398,10 +401,16 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			}}
 			client := adaptiveTestClient(planner, service)
 			collector := newLegacyQueryCollector()
-			plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100}, MVCC: fixed, Reducer: collector})
+			request := &internalpb.RetrieveRequest{
+				CollectionID: 100,
+				Aggregates:   []*planpb.Aggregate{{Op: planpb.AggregateOp_exact_percentile, FieldId: 101}},
+			}
+			plan, err := client.Query(ctx, &ShardQueryRequest{VChannel: "channel", Req: request, MVCC: fixed, Reducer: collector})
 			require.NoError(t, err)
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 			require.True(t, proto.Equal(fixed, plan.Mvcc))
+			require.NotNil(t, plan.plannedRetrieve)
+			require.EqualValues(t, 200, plan.plannedRetrieve.GetCollectionTtlTimestamps())
 			once.Do(func() { close(release) })
 			require.Eventually(t, func() bool {
 				for i := range client.selection.shards {

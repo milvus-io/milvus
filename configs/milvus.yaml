@@ -1534,6 +1534,8 @@ common:
     maxFileSize: 64m # Maximum bytes accepted by a new AddFileResource registration, including actual reads. Existing registrations are not rechecked; must be positive.
     downloadTimeout: 5m # Timeout for reading a single file resource during registration or download. It accepts duration strings such as 30s or 5m.
     cacheTtl: 15m # Idle lease for on-demand analyzer resource files after their last consumer releases them. Accepts duration strings such as 30s or 15m; 0s disables retention. Takes effect on restart.
+  percentile:
+    defaultBuckets: 1024 # Equal-depth summary buckets per segment, group and input field.
   groupBy:
     maxGroups: 100000 # Maximum number of groups allowed in GROUP BY aggregation, enforced both per segment and during cross-segment merge. Exceeding this limit fails the query.
 

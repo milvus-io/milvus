@@ -113,6 +113,8 @@ func FromPB(pb *planpb.Aggregate) (AggregateBase, error) {
 		return &varianceSlotAggregate{fieldID: pb.GetFieldId(), mean: true}, nil
 	case planpb.AggregateOp_m2:
 		return &varianceSlotAggregate{fieldID: pb.GetFieldId()}, nil
+	case planpb.AggregateOp_exact_percentile:
+		return &PercentileAggregate{fieldID: pb.GetFieldId(), inputType: pb.GetInputType()}, nil
 	default:
 		return nil, merr.WrapErrParameterInvalidMsg("invalid Aggregation operator %d", pb.Op)
 	}
@@ -163,9 +165,17 @@ func AccumulateFieldValue(target *FieldValue, new *FieldValue) error {
 }
 
 func AggregatesToPB(aggregates []AggregateBase) []*planpb.Aggregate {
-	ret := make([]*planpb.Aggregate, len(aggregates))
-	for idx, agg := range aggregates {
-		ret[idx] = agg.ToPB()
+	ret := make([]*planpb.Aggregate, 0, len(aggregates))
+	seen := make(map[int64]bool)
+	for _, agg := range aggregates {
+		pb := agg.ToPB()
+		if pb.GetOp() == planpb.AggregateOp_exact_percentile {
+			if seen[pb.GetFieldId()] {
+				continue
+			}
+			seen[pb.GetFieldId()] = true
+		}
+		ret = append(ret, pb)
 	}
 	return ret
 }

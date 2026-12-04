@@ -87,7 +87,8 @@ class RowColumn {
 class RowContainer {
  public:
     RowContainer(const std::vector<DataType>& keyTypes,
-                 const std::vector<Accumulator>& accumulators);
+                 const std::vector<Accumulator>& accumulators,
+                 const std::vector<DataType>& keyElementTypes = {});
 
     ~RowContainer();
 
@@ -98,6 +99,11 @@ class RowContainer {
     const std::vector<DataType>&
     KeyTypes() const {
         return keyTypes_;
+    }
+
+    const std::vector<DataType>&
+    KeyElementTypes() const {
+        return keyElementTypes_;
     }
 
     const RowColumn&
@@ -129,6 +135,12 @@ class RowContainer {
     static inline const std::string*&
     strAt(const char* group, int32_t offset) {
         return *reinterpret_cast<const std::string**>(
+            const_cast<char*>(group + offset));
+    }
+
+    static inline const Array*&
+    arrayAt(const char* group, int32_t offset) {
+        return *reinterpret_cast<const Array**>(
             const_cast<char*>(group + offset));
     }
 
@@ -209,14 +221,21 @@ class RowContainer {
                   int32_t offset,
                   int32_t nullByte,
                   uint8_t nullMask) {
-        static std::string null_string_val = "";
-        static std::string* null_string_val_ptr = &null_string_val;
-        if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
-                      Type == DataType::JSON || Type == DataType::ARRAY) {
+        if constexpr (Type == DataType::ARRAY) {
+            if (!column->ValidAt(index)) {
+                row[nullByte] |= nullMask;
+                *reinterpret_cast<Array**>(row + offset) = nullptr;
+                return;
+            }
+            storeNoNulls<Type>(column, index, row, offset);
+        } else if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
+                             Type == DataType::JSON) {
             ThrowInfo(UnexpectedError,
-                      "Cannot support complex data type:[ROW/JSON/ARRAY] in "
+                      "Cannot support complex data type:[ROW/JSON] in "
                       "rows container for now");
         } else {
+            static std::string null_string_val = "";
+            static std::string* null_string_val_ptr = &null_string_val;
             using T = typename milvus::TypeTraits<Type>::NativeType;
             if (!column->ValidAt(index)) {
                 row[nullByte] |= nullMask;
@@ -238,13 +257,21 @@ class RowContainer {
                  vector_size_t index,
                  char* group,
                  int32_t offset) {
-        using T = typename milvus::TypeTraits<Type>::NativeType;
-        if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
-                      Type == DataType::JSON || Type == DataType::ARRAY) {
+        if constexpr (Type == DataType::ARRAY) {
+            const auto& array = column->ValueAtRef<Array>(index);
+            AssertInfo(array.get_element_type() == column->element_type(),
+                       "ARRAY value element type {} does not match column "
+                       "element type {}",
+                       array.get_element_type(),
+                       column->element_type());
+            *reinterpret_cast<Array**>(group + offset) = new Array(array);
+        } else if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
+                             Type == DataType::JSON) {
             ThrowInfo(UnexpectedError,
-                      "Cannot support complex data type:[ROW/JSON/ARRAY] in "
+                      "Cannot support complex data type:[ROW/JSON] in "
                       "rows container for now");
         } else {
+            using T = typename milvus::TypeTraits<Type>::NativeType;
             auto raw_val_ptr = column->RawValueAt(index, sizeof(T));
             if constexpr (std::is_same_v<T, std::string>) {
                 // the string object and also the underlying char array are both allocated on the heap
@@ -323,6 +350,34 @@ class RowContainer {
         }
     }
 
+    static void
+    extractArrayValues(const char* const* rows,
+                       int32_t numRows,
+                       RowColumn column,
+                       const VectorPtr& result) {
+        auto result_column_vec =
+            std::dynamic_pointer_cast<ColumnVector>(result);
+        AssertInfo(result_column_vec != nullptr,
+                   "Input column to extract ARRAY result must be ColumnVector");
+        AssertInfo(result_column_vec->type() == DataType::ARRAY,
+                   "ARRAY extraction requires ARRAY result ColumnVector");
+        AssertInfo(numRows == result_column_vec->size(),
+                   "extracted rows number should equal ARRAY result size");
+        for (auto i = 0; i < numRows; ++i) {
+            const char* row = rows[i];
+            if (row == nullptr ||
+                isNullAt(row, column.nullByte(), column.nullMask())) {
+                result_column_vec->nullAt(i);
+                continue;
+            }
+            const auto* array = arrayAt(row, column.offset());
+            AssertInfo(
+                array != nullptr, "non-null ARRAY row {} has null storage", i);
+            result_column_vec->SetValueAt<Array>(i, *array);
+            result_column_vec->clearNullAt(i);
+        }
+    }
+
     template <DataType Type>
     static void
     extractColumnTypedInternal(const char* const* rows,
@@ -330,10 +385,12 @@ class RowContainer {
                                RowColumn column,
                                const VectorPtr& result) {
         result->resize(numRows);
-        if constexpr (Type == DataType::ROW || Type == DataType::JSON ||
-                      Type == DataType::ARRAY || Type == DataType::NONE) {
+        if constexpr (Type == DataType::ARRAY) {
+            extractArrayValues(rows, numRows, column, result);
+        } else if constexpr (Type == DataType::ROW || Type == DataType::JSON ||
+                             Type == DataType::NONE) {
             ThrowInfo(UnexpectedError,
-                      "Not Support Extract types:[ROW/JSON/ARRAY/NONE]");
+                      "Not Support Extract types:[ROW/JSON/NONE]");
         } else {
             using T = typename milvus::TypeTraits<Type>::NativeType;
             auto nullMask = column.nullMask();
@@ -351,13 +408,24 @@ class RowContainer {
     static ColumnVectorPtr
     extractColumnVectorTypedInternal(const char* const* rows,
                                      int32_t numRows,
-                                     RowColumn column) {
-        if constexpr (Type == DataType::ROW || Type == DataType::JSON ||
-                      Type == DataType::ARRAY || Type == DataType::NONE) {
+                                     RowColumn column,
+                                     DataType element_type) {
+        if constexpr (Type == DataType::ARRAY) {
+            AssertInfo(element_type != DataType::NONE,
+                       "ARRAY extraction requires an element type");
+            auto result = std::make_shared<ColumnVector>(
+                DataType::ARRAY, numRows, std::nullopt, element_type);
+            extractArrayValues(rows, numRows, column, result);
+            return result;
+        } else if constexpr (Type == DataType::ROW || Type == DataType::JSON ||
+                             Type == DataType::NONE) {
             ThrowInfo(UnexpectedError,
-                      "Not Support Extract types:[ROW/JSON/ARRAY/NONE]");
+                      "Not Support Extract types:[ROW/JSON/NONE]");
             return nullptr;
         } else {
+            AssertInfo(element_type == DataType::NONE,
+                       "non-ARRAY extraction must not specify element type {}",
+                       element_type);
             using T = typename milvus::TypeTraits<Type>::NativeType;
             FixedVector<T> values(numRows);
             TargetBitmap valid_values(numRows, true);
@@ -399,8 +467,10 @@ class RowContainer {
     static ColumnVectorPtr
     extractColumnVectorTyped(const char* const* rows,
                              int32_t numRows,
-                             RowColumn column) {
-        return extractColumnVectorTypedInternal<Type>(rows, numRows, column);
+                             RowColumn column,
+                             DataType element_type) {
+        return extractColumnVectorTypedInternal<Type>(
+            rows, numRows, column, element_type);
     }
 
     static void
@@ -413,13 +483,27 @@ class RowContainer {
     extractColumnVector(const char* const* rows,
                         int32_t num_rows,
                         RowColumn column,
-                        DataType data_type);
+                        DataType data_type,
+                        DataType element_type = DataType::NONE);
 
     void
     extractColumn(const char* const* rows,
                   int32_t numRows,
                   int32_t column_idx,
                   const VectorPtr& result) {
+        auto result_column = std::dynamic_pointer_cast<ColumnVector>(result);
+        AssertInfo(result_column != nullptr,
+                   "RowContainer extraction requires ColumnVector result");
+        AssertInfo(result_column->type() == keyTypes_[column_idx],
+                   "RowContainer result type {} does not match column type {}",
+                   result_column->type(),
+                   keyTypes_[column_idx]);
+        AssertInfo(
+            result_column->element_type() == keyElementTypes_[column_idx],
+            "RowContainer result element type {} does not match column "
+            "element type {}",
+            result_column->element_type(),
+            keyElementTypes_[column_idx]);
         extractColumn(rows, numRows, columnAt(column_idx), result);
     }
 
@@ -427,8 +511,11 @@ class RowContainer {
     extractColumnVector(const char* const* rows,
                         int32_t numRows,
                         int32_t column_idx) {
-        return extractColumnVector(
-            rows, numRows, columnAt(column_idx), keyTypes_[column_idx]);
+        return extractColumnVector(rows,
+                                   numRows,
+                                   columnAt(column_idx),
+                                   keyTypes_[column_idx],
+                                   keyElementTypes_[column_idx]);
     }
 
     const std::vector<char*>&
@@ -451,14 +538,21 @@ class RowContainer {
         for (auto row : rows_) {
             for (auto i = 0; i < variable_offsets_.size(); i++) {
                 auto& off = variable_offsets_[i];
-                auto& row_col = columnAt(variable_idxes_[i]);
-                bool isStrNull =
+                auto column_idx = variable_idxes_[i];
+                auto& row_col = columnAt(column_idx);
+                bool is_null =
                     isNullAt(row, row_col.nullByte(), row_col.nullMask());
-                auto str = *reinterpret_cast<std::string**>(row + off);
-                if (!isStrNull && str) {
+                if (is_null) {
+                    continue;
+                }
+                if (IsStringDataType(keyTypes_[column_idx])) {
+                    auto*& str = *reinterpret_cast<std::string**>(row + off);
                     delete str;
                     str = nullptr;
-                    *reinterpret_cast<std::string**>(row + off) = nullptr;
+                } else if (keyTypes_[column_idx] == DataType::ARRAY) {
+                    auto*& array = *reinterpret_cast<Array**>(row + off);
+                    delete array;
+                    array = nullptr;
                 }
             }
             delete[] row;
@@ -467,19 +561,24 @@ class RowContainer {
         numRows_ = 0;
     }
 
-    /// Frees the strings owned by 'row' (same per-row logic as clear()) and
+    /// Frees the variable-width values owned by 'row' and
     /// re-initializes it, so the row can be reused for another store(). The
     /// row stays owned by the container.
     void
     resetRow(char* row) {
         for (auto i = 0; i < variable_offsets_.size(); i++) {
             auto& off = variable_offsets_[i];
-            auto& row_col = columnAt(variable_idxes_[i]);
-            bool isStrNull =
+            auto column_idx = variable_idxes_[i];
+            auto& row_col = columnAt(column_idx);
+            bool is_null =
                 isNullAt(row, row_col.nullByte(), row_col.nullMask());
-            auto str = *reinterpret_cast<std::string**>(row + off);
-            if (!isStrNull && str) {
-                delete str;
+            if (is_null) {
+                continue;
+            }
+            if (IsStringDataType(keyTypes_[column_idx])) {
+                delete *reinterpret_cast<std::string**>(row + off);
+            } else if (keyTypes_[column_idx] == DataType::ARRAY) {
+                delete *reinterpret_cast<Array**>(row + off);
             }
         }
         initializeRow(row);
@@ -490,6 +589,7 @@ class RowContainer {
 
  private:
     const std::vector<DataType> keyTypes_;
+    std::vector<DataType> keyElementTypes_;
     std::vector<int> variable_offsets_{};
     std::vector<int> variable_idxes_{};
     std::vector<uint32_t> offsets_;
@@ -520,9 +620,14 @@ inline ColumnVectorPtr
 RowContainer::extractColumnVector(const char* const* rows,
                                   int32_t num_rows,
                                   milvus::exec::RowColumn column,
-                                  DataType data_type) {
-    return MILVUS_DYNAMIC_TYPE_DISPATCH(
-        extractColumnVectorTyped, data_type, rows, num_rows, column);
+                                  DataType data_type,
+                                  DataType element_type) {
+    return MILVUS_DYNAMIC_TYPE_DISPATCH(extractColumnVectorTyped,
+                                        data_type,
+                                        rows,
+                                        num_rows,
+                                        column,
+                                        element_type);
 }
 }  // namespace exec
 }  // namespace milvus

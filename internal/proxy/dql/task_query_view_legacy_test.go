@@ -305,7 +305,7 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 					legacy.queryResult = &queryclient.LegacyQueryResult{Stream: stream}
 					require.NoError(t, task.Execute(t.Context()))
 					require.True(t, legacy.lastQueryRequest.AllowStreaming)
-					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100})
+					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100}, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -1012,7 +1012,7 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 						require.Equal(t, len(worker.recv), worker.next)
 						require.Equal(t, 1, worker.closeCalls)
 					}
-					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil)
+					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -1134,7 +1134,7 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 						}
 						ordering, err := orderby.ConvertFromPlanOrderByFields(orderFields, schema)
 						require.NoError(t, err)
-						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil)
+						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil, nil)
 						require.NoError(t, err)
 						want, err := pipeline.Execute(t.Context(), batches)
 						require.NoError(t, err)
@@ -1196,7 +1196,7 @@ func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	require.NoError(t, err)
 	ordering, err := orderby.ConvertFromPlanOrderByFields(task.OrderByFields, testSchema())
 	require.NoError(t, err)
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil)
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(t.Context(), []*internalpb.RetrieveResults{output})
 	require.NoError(t, err)

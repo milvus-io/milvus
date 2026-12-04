@@ -36,7 +36,7 @@ registerM2Aggregate() {
             name,
             [emitMean, name](
                 const std::vector<DataType>& argumentTypes,
-                const QueryConfig& /*config*/) -> std::unique_ptr<Aggregate> {
+                const AggregateFunctionContext& /*context*/) -> std::unique_ptr<Aggregate> {
                 AssertInfo(argumentTypes.size() == 1,
                            "function:{} only accept one argument",
                            name);

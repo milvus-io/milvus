@@ -83,56 +83,120 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 		return []any{result}, nil
 	}
 
-	// Resolve field positions by FieldID if not explicitly set.
-	// This handles plain query (OrderBy PK) where PK can be at any position.
-	if op.fieldPositions == nil {
-		op.fieldPositions = make([]int, len(op.orderByFields))
-		for i, f := range op.orderByFields {
-			op.fieldPositions[i] = -1
-			for j, fd := range result.GetFieldsData() {
-				if fd.GetFieldId() == f.FieldID {
-					op.fieldPositions[i] = j
-					break
-				}
-			}
-			if op.fieldPositions[i] < 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' (ID=%d) not found in result FieldsData", f.FieldName, f.FieldID)
-			}
-		}
+	indices, err := op.selectTopKRowIndices(result)
+	if err != nil {
+		return nil, err
 	}
-
-	rowCount := getRowCount(result)
-	if rowCount <= 1 {
+	if len(indices) == getRowCount(result) && len(indices) <= 1 {
 		return []any{result}, nil
 	}
 
-	k := int(op.topK)
-	if k > 0 && k < rowCount {
-		// Partial sort: use max-heap to select top-K indices, then sort them.
-		// O(N log K) instead of O(N log N).
-		indices := op.partialSort(result, rowCount, k)
-		sorted, err := op.reorderResult(result, indices)
-		if err != nil {
-			return nil, err
-		}
-		return []any{sorted}, nil
+	sorted, err := SliceRetrieveResultRows(result, indices)
+	if err != nil {
+		return nil, err
+	}
+	return []any{sorted}, nil
+}
+
+// SelectTopKRowIndices returns input-relative row indices in ORDER BY order.
+// A positive topK returns at most the first topK rows. A non-positive topK
+// returns every row in sorted order. Callers can use the returned indices to
+// select ordinary result columns and transient per-row finalize references in
+// lockstep without first materializing all aggregate payloads.
+func SelectTopKRowIndices(
+	result *internalpb.RetrieveResults,
+	orderByFields []*orderby.OrderByField,
+	fieldPositions []int,
+	topK int64,
+) ([]int, error) {
+	op := &OrderByLimitOperator{
+		orderByFields:  orderByFields,
+		fieldPositions: fieldPositions,
+		topK:           topK,
+	}
+	return op.selectTopKRowIndices(result)
+}
+
+func (op *OrderByLimitOperator) selectTopKRowIndices(result *internalpb.RetrieveResults) ([]int, error) {
+	if result == nil {
+		return nil, nil
 	}
 
-	// Full sort fallback: K >= N or no limit specified.
-	// SliceStable preserves original order for equal elements.
+	positions, err := resolveOrderByFieldPositions(result, op.orderByFields, op.fieldPositions)
+	if err != nil {
+		return nil, err
+	}
+
+	rowCount := getRowCount(result)
+	if rowCount == 0 {
+		return []int{}, nil
+	}
+	if len(op.orderByFields) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("cannot select top-K rows without sort keys")
+	}
+
+	selector := &OrderByLimitOperator{
+		orderByFields:  op.orderByFields,
+		fieldPositions: positions,
+		topK:           op.topK,
+	}
+	if op.topK > 0 && op.topK < int64(rowCount) {
+		// The conversion is safe because topK is positive and smaller than an int row count.
+		return selector.partialSort(result, rowCount, int(op.topK)), nil
+	}
+
 	indices := make([]int, rowCount)
 	for i := range indices {
 		indices[i] = i
 	}
 	sort.SliceStable(indices, func(i, j int) bool {
-		return op.compareRowsAt(result, indices[i], indices[j]) < 0
+		return selector.compareRowsAt(result, indices[i], indices[j]) < 0
 	})
+	return indices, nil
+}
 
-	sorted, err := op.reorderResult(result, indices)
-	if err != nil {
-		return nil, err
+func resolveOrderByFieldPositions(
+	result *internalpb.RetrieveResults,
+	orderByFields []*orderby.OrderByField,
+	fieldPositions []int,
+) ([]int, error) {
+	fieldsData := result.GetFieldsData()
+	if fieldPositions != nil {
+		if len(fieldPositions) != len(orderByFields) {
+			return nil, merr.WrapErrServiceInternalMsg(
+				"ORDER BY field/position count mismatch: %d fields, %d positions",
+				len(orderByFields), len(fieldPositions))
+		}
+		positions := append([]int(nil), fieldPositions...)
+		for i, position := range positions {
+			if position < 0 || position >= len(fieldsData) {
+				return nil, merr.WrapErrServiceInternalMsg(
+					"ORDER BY field %d position %d is outside result column range [0, %d)",
+					i, position, len(fieldsData))
+			}
+		}
+		return positions, nil
 	}
-	return []any{sorted}, nil
+
+	positions := make([]int, len(orderByFields))
+	for i, field := range orderByFields {
+		if field == nil {
+			return nil, merr.WrapErrServiceInternalMsg("ORDER BY field %d is nil", i)
+		}
+		positions[i] = -1
+		for j, fd := range fieldsData {
+			if fd.GetFieldId() == field.FieldID {
+				positions[i] = j
+				break
+			}
+		}
+		if positions[i] < 0 {
+			return nil, merr.WrapErrServiceInternalMsg(
+				"ORDER BY field '%s' (ID=%d) is missing from result columns",
+				field.FieldName, field.FieldID)
+		}
+	}
+	return positions, nil
 }
 
 // partialSort selects the top-K smallest row indices using a max-heap,
@@ -263,8 +327,21 @@ func compareFieldDataRows(left *schemapb.FieldData, leftIndex int, right *schema
 	return cmp
 }
 
-// reorderResult reorders result rows by given indices.
-func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults, indices []int) (*internalpb.RetrieveResults, error) {
+// SliceRetrieveResultRows selects complete result rows by input-relative index.
+// ARRAY payloads move as whole cells; their elements are never independently
+// sliced by this operation.
+func SliceRetrieveResultRows(result *internalpb.RetrieveResults, indices []int) (*internalpb.RetrieveResults, error) {
+	if result == nil {
+		return nil, nil
+	}
+	rowCount := getRowCount(result)
+	for _, idx := range indices {
+		if idx < 0 || idx >= rowCount {
+			return nil, merr.WrapErrServiceInternalMsg(
+				"result row index %d is outside row range [0, %d)", idx, rowCount)
+		}
+	}
+
 	var computed []*schemapb.FieldData
 	if result.GetComputedResults() != nil {
 		refs := make([]rowRef, len(indices))
@@ -279,16 +356,39 @@ func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults
 	}
 
 	newResult := &internalpb.RetrieveResults{
-		ComputedResults: computed,
-		FieldsData:      make([]*schemapb.FieldData, len(result.GetFieldsData())),
+		ComputedResults:           computed,
+		Base:                      result.GetBase(),
+		Status:                    result.GetStatus(),
+		ReqID:                     result.GetReqID(),
+		FieldsData:                make([]*schemapb.FieldData, len(result.GetFieldsData())),
+		SealedSegmentIDsRetrieved: result.GetSealedSegmentIDsRetrieved(),
+		ChannelIDsRetrieved:       result.GetChannelIDsRetrieved(),
+		GlobalSealedSegmentIDs:    result.GetGlobalSealedSegmentIDs(),
+		CostAggregation:           result.GetCostAggregation(),
+		AllRetrieveCount:          result.GetAllRetrieveCount(),
+		HasMoreResult:             result.GetHasMoreResult(),
+		ScannedRemoteBytes:        result.GetScannedRemoteBytes(),
+		ScannedTotalBytes:         result.GetScannedTotalBytes(),
+		ElementLevel:              result.GetElementLevel(),
+		MvccTimestamp:             result.GetMvccTimestamp(),
 	}
 
 	if result.GetIds() != nil {
-		newResult.Ids = sliceIDs(result.GetIds(), indices)
+		if len(indices) == 0 {
+			newResult.Ids = rangeSliceIDs(result.GetIds(), 0, 0)
+		} else {
+			newResult.Ids = sliceIDs(result.GetIds(), indices)
+		}
 	}
 
 	for i, fd := range result.GetFieldsData() {
-		sliced, err := sliceFieldData(fd, indices)
+		var sliced *schemapb.FieldData
+		var err error
+		if len(indices) == 0 {
+			sliced, err = rangeSliceFieldData(fd, 0, 0)
+		} else {
+			sliced, err = sliceFieldData(fd, indices)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -298,8 +398,12 @@ func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults
 	// Propagate element-level metadata (defensive: ORDER BY and element-level
 	// are currently mutually exclusive, but this prevents silent data loss
 	// if the two features overlap in the future).
-	newResult.ElementLevel = result.GetElementLevel()
 	if len(result.GetElementIndices()) > 0 {
+		if len(result.GetElementIndices()) != rowCount {
+			return nil, merr.WrapErrServiceInternalMsg(
+				"element-index row count %d does not match result row count %d",
+				len(result.GetElementIndices()), rowCount)
+		}
 		newElemIndices := make([]*internalpb.ElementIndices, len(indices))
 		for i, idx := range indices {
 			newElemIndices[i] = result.GetElementIndices()[idx]
