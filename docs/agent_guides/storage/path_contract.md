@@ -44,6 +44,9 @@ Explore is a separate layout: local temporary manifests live under
   consuming boundary.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+- Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
+  sparse filesystem unlinks its pathname on release; retained readers and
+  buffers keep the open descriptor/mapping alive until their own release.
 
 ## Ordinary import source overrides
 
@@ -80,6 +83,18 @@ traversal and external namespaces are errors. Existing entries are not migrated.
 Builds retain their creation-time publication mode across switch changes and
 restarts: version 2 finishes in the manifest, while version 0/1 finishes in etcd.
 Readers and cleanup use each artifact's persisted version.
+
+Copy-result admission retains ownership for every verified artifact already
+published in the target manifest, including historical JSON flat builds. Query
+load filtering must not remove those records: orphan GC needs them until the
+artifact is retired, and restart can recover them from the manifest.
+
+Index encryption state describes the completed artifact. Catalog records and
+segment summaries store its tri-state enum; manifest index properties store
+`milvus.index.encryption_state` as `plain` or `encrypted`. Missing or unknown
+values retain conservative admission estimates. Copy/restore and metadata
+migration preserve this fact without inspecting file contents.
+
 Resolving v2 index files requires the owning segment's manifest base; load and
 snapshot consumers report missing or invalid metadata instead of guessing the
 canonical base. Snapshot generation uses its selected segment metadata.
@@ -88,13 +103,25 @@ See [design and compatibility](../../design-docs/design_docs/20261019-segment-ro
 ## Expression cache files
 
 Sealed expression caches are disposable local files under
-`<localStorage.path>/cache/<nodeID>/expr_cache/seg_<segment_id>_<generation>.cache`.
-The process-local generation belongs to a published sealed snapshot. Retirement
-uses the file object's original path and unlinks after publication/cache locks
-are released; it must never reconstruct a path from only the segment ID.
-Generation-zero backend/legacy entries retain `seg_<segment_id>.cache`.
-The cache manager removes `.cache` files on rebuild and does not restore them
-across restarts. These files are not manifests or DataCoord GC objects.
+`<localStorage.path>/cache/<nodeID>/expr_cache/` with names
+`seg_<segment_id>_<generation>_p<pid>_<process_nonce>_<file_sequence>.cache`.
+The generation belongs to a published sealed snapshot; the process/file suffix
+also distinguishes replacement files after eviction or reconfiguration.
+Retirement and eviction detach shared file owners. The last owner closes and
+attempts to unlink its exact original path outside publication/cache locks, so outstanding
+reads/writes can finish without deleting a newer file. File headers and allocated
+slot reservations remain charged through this last-owner cleanup, including
+retired files held by in-flight reads/writes; detachment does not reclaim disk
+budget. Unlink failures other than an already absent file emit a warning with
+the path and errno. Cleanup is best-effort: destruction still releases the
+reservation, with no retry queue, so leftover files are no longer charged.
+Offset batches retain decoded bitmaps, not file owners.
+Missing generations and
+growing segments are ineligible. Rebuild cleans old-process `.cache` files while
+excluding all files tagged with the current process, including failed-unlink
+leftovers. Reclamation of those leftovers is not guaranteed during that process's
+lifetime. Cache files are never restored across
+restarts and are not manifests or DataCoord GC objects.
 
 ## New-cluster index summary mode
 
@@ -106,6 +133,18 @@ Manifest publication updates the pointer and summary and retires the task in
 one catalog transaction. An artifact-free completion retains a summary without
 creating a manifest index entry. GC must consult the current manifest after an
 active-task lookup misses; absence from the task table does not prove orphanhood.
+A new snapshot blocks index reclamation in its collection from revision selection
+through pin publication. Queued deletes check snapshot pins again before removing
+files. Dropped-segment GC clears completed index readiness before deleting files
+and retains the manifest and any task rows for retry.
+Referenced snapshots in summary mode record the selected manifest revisions and
+build IDs without opening segment manifests. Restore and export resolve the
+selected build IDs using those revisions. Exported bundles carry explicit index
+file paths.
+To restore a summary-mode snapshot on an older reader without manifest-backed
+snapshot support, export it on the source version and use the self-contained
+bundle. Older readers can ignore the deferred-file marker in referenced
+snapshots and rebuild the indexes.
 Historical migration, rollback, incompatible snapshot restore and direct manifest
 version adoption are unsupported in this mode. See the
 [index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
@@ -250,3 +289,32 @@ and all three layout aliases of a retained V3 build's recorded keys/version stay
 protected from orphan scans until build retirement, subject to snapshot guards.
 This also protects partial destinations across failed attempts and restarts.
 See the [migration design](../../design-docs/design_docs/20260901-storagev3-manifest-index-backfill.md).
+
+## Analyzer and file resource sources
+
+New file-resource registrations use `common.fileResource.allowedPath` as their
+source boundary. Remote keys remain complete keys, defaulting to
+`<storage-root>/file_resource`; local sources default to
+`<localStorage.path>/file_resource`. Local relative paths resolve to absolute
+paths before registration is persisted. Admission rejects out-of-range paths
+before backend probes and bounds actual reads as well as size metadata.
+Registered resource downloads retain their recorded path across operator policy
+changes and remain bounded by the object's reported size, with atomic cache
+publication only after a complete download.
+
+New analyzer local dictionaries use `function.analyzer.local_resource_path`
+(default `<localStorage.path>/analyzer`) and `function.analyzer.max_dict_size`.
+Request-selected TLS files use the separate generic `tls.allowedPath`
+(default `<localStorage.path>/tls`) and a fixed 1 MiB admission limit per file.
+New relative dictionary/TLS paths are resolved in the schema before validation
+and WAL publication. Existing schema restoration uses the recorded definition
+without applying the current directory/size policy. Legacy relative paths retain
+their process-working-directory meaning. Inline requests and changed definitions
+always pass current admission. Error redaction applies to both paths.
+
+These are admission rules, not immutable content snapshots. Operators must retain
+admitted files and protect them from replacement; changing policy does not revoke
+existing definitions. Source directories and TLS credentials must remain separate
+from disposable caches and from each other. CDC replays recorded schema and
+resource paths through existing WAL messages, so corresponding files must be
+provisioned on every cluster.

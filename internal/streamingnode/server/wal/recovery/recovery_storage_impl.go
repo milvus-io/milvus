@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -25,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -71,6 +71,9 @@ func RecoverRecoveryStorage(
 		rs.closeRecoveryResources()
 		return nil, nil, err
 	}
+	if rs.recoveryComplete != nil {
+		rs.recoveryComplete(snapshot)
+	}
 	// Register recovered QueryView references before background cleanup can
 	// advance the segment-version floor or reclaim their bootstrap resources.
 	if rs.recoverQueryViews != nil {
@@ -86,12 +89,18 @@ func RecoverRecoveryStorage(
 	rs.truncator = recoveryStreamBuilder.RWWALImpls()
 	go rs.backgroundTask()
 	rs.startAckTracker()
-	rs.startSummaryBacklog()
+	rs.startSummaryWorkers()
 	rs.startLiveScanner()
 	return rs, snapshot, nil
 }
 
 type RecoveryStorageOption func(*recoveryStorageImpl)
+
+// WithRecoveryComplete installs the live WAL only after bounded replay succeeds,
+// before starting persistence, truncation or live consumption.
+func WithRecoveryComplete(complete func(*RecoverySnapshot)) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) { r.recoveryComplete = complete }
+}
 
 // WithQueryViewRecovery installs query references at the startup barrier, before
 // background persistence and cleanup begin. The callback must not block on I/O.
@@ -179,6 +188,8 @@ type recoveryStorageImpl struct {
 	currentClusterID        string
 	channel                 types.PChannelInfo
 	checkpoint              *WALCheckpoint
+	minimumRecoveryMagic    int64
+	walSwitchReady          chan struct{}
 	pchannelControl         *streamingpb.PChannelRecoveryControlMeta
 	ackTracker              *messageack.Tracker
 	tailController          *recoveryTailController
@@ -198,6 +209,7 @@ type recoveryStorageImpl struct {
 	pendingPersistSnapshot *dirtyPersistSnapshot
 	scannerWG              sync.WaitGroup
 	recoveryStream         RecoveryStream
+	recoveryComplete       func(*RecoverySnapshot)
 	ackTrackerWG           sync.WaitGroup
 	summaryWG              sync.WaitGroup
 	// pendingSalvageCheckpoint holds the salvage checkpoint captured during force promote.
@@ -304,7 +316,11 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 
 // newSummaryManager creates the pchannel-scoped WALSummary manager and wires
 // it to the recovery runtime.
-func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) *walsummary.Manager {
+func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*walsummary.Manager, error) {
+	retentionBytes, err := parseSummaryRetentionBytes(paramtable.Get().StreamingCfg.SummaryMaxRetentionBytes.GetValue())
+	if err != nil {
+		return nil, err
+	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
 		PChannel: r.channel.Name,
 		Term:     r.channel.Term,
@@ -313,17 +329,22 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) *wals
 			r.channel.Name,
 			r.channel.Term,
 		),
-		Runtime:           runtime,
-		FlushMaxBytes:     uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
-		CacheMaxBytes:     uint64(max(0, paramtable.Get().StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())),
-		RetentionMaxBytes: uint64(paramtable.Get().StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize()),
-		Logger:            r.Logger(),
+		Runtime:                runtime,
+		FlushMaxBytes:          uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
+		CacheMaxBytes:          uint64(max(0, paramtable.Get().StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())),
+		MaxRetentionBytes:      retentionBytes,
+		MaxRetentionDuration:   max(0, paramtable.Get().StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse()),
+		GCInterval:             paramtable.Get().StreamingCfg.SummaryGCIntervalDuration.GetAsDurationByParse(),
+		OrphanGCInterval:       paramtable.Get().StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse(),
+		IdempotencyRetention:   idempotencyview.LoadRetentionConfig(),
+		FetchDataViewRetention: r.fetchDataViewRetention,
+		Logger:                 r.Logger(),
 		OnFatal: func(err error) {
 			if r.backgroundTaskNotifier.Context().Err() == nil && r.onFatal != nil {
 				r.onFatal(merr.Wrap(err, "WAL summary persistence stopped"))
 			}
 		},
-	})
+	}), nil
 }
 
 func (r *recoveryStorageImpl) NotifyModuleUpdated(moduleapi.ModuleName) {
@@ -400,11 +421,15 @@ func (r *recoveryStorageImpl) startAckTracker() {
 	}()
 }
 
-func (r *recoveryStorageImpl) startSummaryBacklog() {
+func (r *recoveryStorageImpl) startSummaryWorkers() {
 	if r.summaryManager == nil {
 		return
 	}
-	r.summaryWG.Add(1)
+	r.summaryWG.Add(2)
+	go func() {
+		defer r.summaryWG.Done()
+		r.summaryManager.RunGC(r.backgroundTaskNotifier.Context())
+	}()
 	go func() {
 		defer r.summaryWG.Done()
 		var shouldFlush func() bool
@@ -456,7 +481,7 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	frozenCheckpoint := &WALCheckpoint{
 		MessageID: completedPoint.MessageID,
 		TimeTick:  completedPoint.TimeTick,
-		Magic:     r.checkpoint.Magic,
+		Magic:     max(r.checkpoint.Magic, r.minimumRecoveryMagic),
 		Term:      r.channel.Term,
 	}
 	// Freeze the latest control state with its own applied frontier. Its
@@ -511,8 +536,7 @@ func consumeCheckpointEqual(left, right *utility.WALCheckpoint) bool {
 		return false
 	}
 	if !proto.Equal(left.ReplicateConfig, right.ReplicateConfig) ||
-		!proto.Equal(left.ReplicateCheckpoint, right.ReplicateCheckpoint) ||
-		!proto.Equal(left.AlterWalState, right.AlterWalState) {
+		!proto.Equal(left.ReplicateCheckpoint, right.ReplicateCheckpoint) {
 		return false
 	}
 	if left.MessageID == nil || right.MessageID == nil {
@@ -539,7 +563,7 @@ func (r *recoveryStorageImpl) observeMessage(ctx context.Context, msg message.Im
 	// confirmations enter the recovery tracker and dirty a snapshot.
 	defer func() {
 		r.observeQueryBarriers(ctx, msg)
-		if r.consumedThrough != nil && messageutil.IsTimeTickConfirmBarrier(msg.MessageType()) {
+		if r.consumedThrough != nil && (message.IsTimeTickConfirmBarrier(msg)) {
 			r.consumedThrough(msg.TimeTick())
 		}
 	}()
@@ -676,19 +700,6 @@ func (r *recoveryStorageImpl) updatePChannelControl(msg message.ImmutableMessage
 					changed = true
 				}
 			}
-		}
-	}
-	if msg.MessageType() == message.MessageTypeAlterWAL {
-		alterWAL := message.MustAsImmutableAlterWALMessageV2(msg)
-		header := alterWAL.Header()
-		if r.pchannelControl.AlterWalState == nil || r.pchannelControl.AlterWalState.Stage == streamingpb.AlterWALStage_NONE {
-			r.pchannelControl.AlterWalState = &streamingpb.AlterWALState{
-				TargetWalName: header.TargetWalName,
-				TimeTick:      msg.TimeTick(),
-				Configs:       header.Config,
-				Stage:         streamingpb.AlterWALStage_FLUSHING,
-			}
-			changed = true
 		}
 	}
 	// update the replicate checkpoint.

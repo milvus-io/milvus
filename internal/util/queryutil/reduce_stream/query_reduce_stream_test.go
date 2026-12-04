@@ -555,9 +555,12 @@ func TestOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
 		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
 	}}
-	req := &internalpb.RetrieveRequest{Limit: typeutil.Unlimited, GroupByFieldIds: []int64{100},
-		Aggregates:    []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
-		OrderByFields: []*planpb.OrderByField{{FieldId: 100, Ascending: true}}}
+	req := &internalpb.RetrieveRequest{
+		Limit:           typeutil.Unlimited,
+		GroupByFieldIds: []int64{100},
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
+		OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
+	}
 	batch := agg.NewGroupAggReducer(req.GroupByFieldIds, req.Aggregates, req.Limit, schema)
 	partials, err := batch.DecodeInternalResults([]*internalpb.RetrieveResults{childA.recv[0].chunk, childA.recv[1].chunk, childB.recv[0].chunk})
 	require.NoError(t, err)
@@ -592,9 +595,12 @@ func TestOrderedGroupsStopWithoutReadingTail(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
 	}}
-	req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Limit: 2,
-		Aggregates:    []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 100}},
-		OrderByFields: []*planpb.OrderByField{{FieldId: 100, Ascending: true}}}
+	req := &internalpb.RetrieveRequest{
+		GroupByFieldIds: []int64{100},
+		Limit:           2,
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 100}},
+		OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
+	}
 	for _, budget := range []int{1, 1 << 20} {
 		var workers []*queryTestStream
 		var shards []ReduceStream
@@ -640,8 +646,11 @@ func TestOrderedGroupsStopWithoutReadingTail(t *testing.T) {
 
 func TestOrderedGroupsOversizedLastUnit(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "key", DataType: schemapb.DataType_VarChar}}}
-	req := &internalpb.RetrieveRequest{Limit: 2, GroupByFieldIds: []int64{100},
-		OrderByFields: []*planpb.OrderByField{{FieldId: 100, Ascending: true}}}
+	req := &internalpb.RetrieveRequest{
+		Limit:           2,
+		GroupByFieldIds: []int64{100},
+		OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
+	}
 	keys := []string{"a", "b much larger than the chunk"}
 	field := &schemapb.FieldData{Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
 		Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: keys}},
@@ -886,6 +895,112 @@ func TestOrderedGroupReduceStreamPartialContracts(t *testing.T) {
 			}
 			require.Len(t, seen, 3)
 			require.Equal(t, int64(7), count)
+		})
+	}
+}
+
+// TestUnOrderedReduceStreamMergesVarianceState streams the (mean, count, m2)
+// state of var_pop in 1-row chunks through 2 shards, global and grouped, and
+// checks the merged variance, including a group whose only state is empty.
+func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Double, Nullable: true},
+	}}
+	double := func(fieldID int64, data []float64, valid []bool) *schemapb.FieldData {
+		field := &schemapb.FieldData{
+			Type: schemapb.DataType_Double, FieldId: fieldID,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: data}},
+			}},
+		}
+		typeutil.SetFieldDataValidData(field, valid)
+		return field
+	}
+	// payload encodes 1 (mean, count, m2) state per group. A group with count 0
+	// has NULL mean and m2.
+	payload := func(groupBy bool, groups []int64, means []float64, counts []int64, m2s []float64) *internalpb.RetrieveResults {
+		valid := make([]bool, len(counts))
+		for i, n := range counts {
+			valid[i] = n > 0
+		}
+		result := newGroupQueryTestChunk(groups, counts)
+		fields := []*schemapb.FieldData{double(101, means, valid), result.FieldsData[1], double(101, m2s, valid)}
+		if groupBy {
+			fields = append([]*schemapb.FieldData{result.FieldsData[0]}, fields...)
+		}
+		result.FieldsData = fields
+		return result
+	}
+	for _, mode := range []string{"global", "grouped", "ordered_grouped"} {
+		t.Run(mode, func(t *testing.T) {
+			groupBy := mode != "global"
+			ordered := mode == "ordered_grouped"
+			request := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{
+				{Op: planpb.AggregateOp_mean, FieldId: 101},
+				{Op: planpb.AggregateOp_count, FieldId: 101},
+				{Op: planpb.AggregateOp_m2, FieldId: 101},
+			}}
+			// Values: group 7 holds 1, 2 on shard 0 and 3, 4 on shard 1, group 8
+			// holds 10, and group 9 has no values. The global query sees 1 to 4.
+			inputs := [][]*internalpb.RetrieveResults{
+				{payload(groupBy, []int64{7}, []float64{1.5}, []int64{2}, []float64{0.5})},
+				{
+					payload(groupBy, []int64{9}, []float64{0}, []int64{0}, []float64{0}),
+					payload(groupBy, []int64{7}, []float64{3.5}, []int64{2}, []float64{0.5}),
+				},
+			}
+			want := map[int64]float64{0: 1.25}
+			if groupBy {
+				request.GroupByFieldIds = []int64{100}
+				request.Limit = typeutil.Unlimited
+				inputs[0] = append(inputs[0], payload(groupBy, []int64{8}, []float64{10}, []int64{1}, []float64{0}))
+				want = map[int64]float64{7: 1.25, 8: 0}
+			}
+			if ordered {
+				request.OrderByFields = []*planpb.OrderByField{{FieldId: 100, Ascending: true}}
+				inputs[1][0], inputs[1][1] = inputs[1][1], inputs[1][0]
+			}
+			shards := make([]ReduceStream, 0, len(inputs))
+			for _, chunks := range inputs {
+				worker := &queryTestStream{}
+				for _, chunk := range chunks {
+					split, err := SplitRetrieveResult(chunk, 1)
+					require.NoError(t, err)
+					for _, part := range split {
+						worker.recv = append(worker.recv, queryTestRecv{chunk: part})
+					}
+				}
+				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				require.NoError(t, err)
+				shards = append(shards, shard)
+			}
+			root, err := NewReduceStream(request, schema, shards, 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, root.Close()) })
+			got := map[int64]float64{}
+			nulls := 0
+			for {
+				chunk, err := root.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				cols := chunk.GetFieldsData()
+				varPop, err := agg.ComputeVarianceFromCountAndM2("var_pop", cols[len(cols)-2], cols[len(cols)-1])
+				require.NoError(t, err)
+				group := int64(0)
+				if groupBy {
+					group = cols[0].GetScalars().GetLongData().GetData()[0]
+				}
+				if !typeutil.GetFieldDataValidData(varPop)[0] {
+					nulls++
+					continue
+				}
+				got[group] = varPop.GetScalars().GetDoubleData().GetData()[0]
+			}
+			require.Equal(t, want, got)
+			require.Equal(t, map[bool]int{false: 0, true: 1}[groupBy], nulls)
 		})
 	}
 }

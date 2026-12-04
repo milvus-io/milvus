@@ -1148,7 +1148,7 @@ type coordinatorTestTask struct {
 }
 
 func (t *coordinatorTestTask) CanCompleteOnCoordinator() bool { return !t.needsWorker }
-func (t *coordinatorTestTask) CompleteOnCoordinator(ctx context.Context) CoordinatorResult {
+func (t *coordinatorTestTask) CompleteOnCoordinator(ctx context.Context, _ session.Cluster) CoordinatorResult {
 	t.complete(ctx)
 	if t.needsWorker {
 		return LocalNeedsWorker

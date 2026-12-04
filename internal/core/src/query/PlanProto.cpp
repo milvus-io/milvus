@@ -217,6 +217,7 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         search_info.group_size_ = query_info_proto.group_size() > 0
                                       ? query_info_proto.group_size()
                                       : 1;
+        search_info.max_group_size_ = query_info_proto.max_group_size();
         search_info.strict_group_size_ = query_info_proto.strict_group_size();
         // Always set json_path to distinguish between unset and empty string
         // Empty string means accessing the entire JSON object
@@ -265,6 +266,19 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
             search_info.iterator_v2_info_->last_bound =
                 iterator_v2_info_proto.last_bound();
         }
+        if (iterator_v2_info_proto.has_last_primary_key()) {
+            search_info.iterator_v2_info_->last_primary_key =
+                iterator_v2_info_proto.last_primary_key();
+        }
+        if (iterator_v2_info_proto.has_primary_key_type()) {
+            search_info.iterator_v2_info_->primary_key_type =
+                static_cast<milvus::DataType>(
+                    iterator_v2_info_proto.primary_key_type());
+        }
+        if (iterator_v2_info_proto.has_last_element_index()) {
+            search_info.iterator_v2_info_->last_element_index =
+                iterator_v2_info_proto.last_element_index();
+        }
     }
 
     return search_info;
@@ -283,6 +297,10 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "min";
         case planpb::max:
             return "max";
+        case planpb::m2:
+            return "m2";
+        case planpb::mean:
+            return "mean";
         default:
             ThrowInfo(OpTypeInvalid, "Unknown op type for aggregation");
     }

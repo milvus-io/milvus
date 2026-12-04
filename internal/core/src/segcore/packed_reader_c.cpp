@@ -39,8 +39,8 @@
 #include "monitor/scope_metric.h"
 #include "storage/KeyRetriever.h"
 #include "storage/PluginLoader.h"
-#include "storage/StorageV2FSCache.h"
 #include "storage/Util.h"
+#include "storage/loon_ffi/util.h"
 #include "storage/plugin/PluginInterface.h"
 #include "storage/StatusToErrorCode.h"
 
@@ -59,55 +59,10 @@ ConvertLoonProperties(const LoonProperties* properties) {
     return converted;
 }
 
-void
-UpdateCipherPluginIfNeeded(CPluginContext* c_plugin_context) {
-    auto plugin_ptr =
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-    if (plugin_ptr != nullptr && c_plugin_context != nullptr) {
-        plugin_ptr->Update(c_plugin_context->ez_id,
-                           c_plugin_context->collection_id,
-                           std::string(c_plugin_context->key));
-    }
-}
-
 milvus_storage::ArrowFileSystemPtr
 GetFsFromStorageConfig(const CStorageConfig& c_storage_config) {
-    return milvus::storage::StorageV2FSCache::Instance().Get({
-        std::string(c_storage_config.address),
-        std::string(c_storage_config.bucket_name),
-        std::string(c_storage_config.access_key_id),
-        std::string(c_storage_config.access_key_value),
-        std::string(c_storage_config.root_path),
-        std::string(c_storage_config.storage_type),
-        std::string(c_storage_config.cloud_provider),
-        std::string(c_storage_config.iam_endpoint),
-        std::string(c_storage_config.log_level),
-        std::string(c_storage_config.region),
-        c_storage_config.useSSL,
-        std::string(c_storage_config.sslCACert),
-        c_storage_config.useIAM,
-        c_storage_config.useVirtualHost,
-        c_storage_config.requestTimeoutMs,
-        false,
-        std::string(c_storage_config.gcp_credential_json),
-        c_storage_config.use_custom_part_upload,
-        c_storage_config.max_connections,
-        c_storage_config.tls_min_version != nullptr
-            ? std::string(c_storage_config.tls_min_version)
-            : "",
-        c_storage_config.use_crc32c_checksum,
-        c_storage_config.talon_mode,
-        c_storage_config.talon_enabled_stages,
-        c_storage_config.talon_small_read_threshold,
-        c_storage_config.talon_coordinator != nullptr
-            ? c_storage_config.talon_coordinator
-            : "",
-        c_storage_config.talon_block_size,
-        c_storage_config.talon_max_idle_per_addr,
-        c_storage_config.talon_namespace != nullptr
-            ? c_storage_config.talon_namespace
-            : "",
-    });
+    return milvus::storage::InitArrowFileSystem(
+        MakeStorageProperties(c_storage_config));
 }
 
 }  // namespace
@@ -142,14 +97,15 @@ NewPackedReaderWithStorageConfig(char** paths,
                 schema_result.status().ToString());
         }
         auto trueSchema = schema_result.ValueUnsafe();
-        UpdateCipherPluginIfNeeded(c_plugin_context);
+        auto reader_properties =
+            milvus::storage::GetReaderProperties(c_plugin_context);
 
         auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
-            milvus::storage::GetReaderProperties(),
+            reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
         *c_packed_reader = reader.release();
         return milvus::SuccessCStatus();
@@ -195,14 +151,15 @@ NewPackedReaderWithProperties(char** paths,
                 schema_result.status().ToString());
         }
         auto trueSchema = schema_result.ValueUnsafe();
-        UpdateCipherPluginIfNeeded(c_plugin_context);
+        auto reader_properties =
+            milvus::storage::GetReaderProperties(c_plugin_context);
 
         auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
-            milvus::storage::GetReaderProperties(),
+            reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
         *c_packed_reader = reader.release();
         return milvus::SuccessCStatus();
@@ -239,14 +196,15 @@ NewPackedReader(char** paths,
         }
         auto trueSchema = schema_result.ValueUnsafe();
 
-        UpdateCipherPluginIfNeeded(c_plugin_context);
+        auto reader_properties =
+            milvus::storage::GetReaderProperties(c_plugin_context);
 
         auto reader = std::make_unique<milvus_storage::PackedRecordBatchReader>(
             trueFs,
             truePaths,
             trueSchema,
             buffer_size,
-            milvus::storage::GetReaderProperties(),
+            reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
         *c_packed_reader = reader.release();
         return milvus::SuccessCStatus();
@@ -323,14 +281,15 @@ GetPackedFileFieldIDs(char** paths,
                 milvus::ErrorCode::FileReadFailed,
                 "[StorageV2] Failed to get filesystem");
         }
-        UpdateCipherPluginIfNeeded(c_plugin_context);
+        auto reader_properties =
+            milvus::storage::GetReaderProperties(c_plugin_context);
 
         std::vector<int64_t> ids;
         std::vector<int64_t> counts;
         counts.reserve(num_paths);
         for (int64_t i = 0; i < num_paths; ++i) {
-            auto file_ids =
-                milvus::storage::GetPackedFileColumnFieldIDs(fs, paths[i]);
+            auto file_ids = milvus::storage::GetPackedFileColumnFieldIDs(
+                fs, paths[i], reader_properties);
             ids.insert(ids.end(), file_ids.begin(), file_ids.end());
             counts.push_back(static_cast<int64_t>(file_ids.size()));
         }

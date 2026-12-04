@@ -119,7 +119,7 @@ PkIndexCell::bulk_get_int64_pks_by_offsets(const int64_t* offsets,
 
 TimestampIndexTranslator::TimestampIndexTranslator(
     int64_t segment_id,
-    std::shared_ptr<ChunkedColumnInterface> column,
+    std::shared_ptr<ChunkStorage> column,
     int64_t num_rows,
     const std::string& warmup_policy)
     : segment_id_(segment_id),
@@ -223,11 +223,10 @@ TimestampIndexTranslator::meta() {
     return &meta_;
 }
 
-PkIndexTranslator::PkIndexTranslator(
-    int64_t segment_id,
-    std::shared_ptr<ChunkedColumnInterface> column,
-    DataType data_type,
-    bool is_sorted_by_pk)
+PkIndexTranslator::PkIndexTranslator(int64_t segment_id,
+                                     std::shared_ptr<ChunkStorage> column,
+                                     DataType data_type,
+                                     bool is_sorted_by_pk)
     : segment_id_(segment_id),
       column_(std::move(column)),
       data_type_(data_type),

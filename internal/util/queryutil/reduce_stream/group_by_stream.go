@@ -132,17 +132,15 @@ func (g *orderedGroups) appendNext(ready []*orderedChildBuffer, out *internalpb.
 			}
 			return agg.NewFieldValue(a.ValAt(int(b.cursor)))
 		}
+		values := make([]*agg.FieldValue, len(b.groupColumns))
+		for i := range values {
+			values[i] = value(i)
+		}
+		row := agg.NewRow(values)
 		if merged == nil {
-			values := make([]*agg.FieldValue, len(b.groupColumns))
-			for i := range values {
-				values[i] = value(i)
-			}
-			merged = agg.NewRow(values)
-		} else {
-			for i, op := range g.ops {
-				col := len(b.groupColumns) - len(g.ops) + i
-				op.Update(merged.FieldValueAt(col), value(col))
-			}
+			merged = row
+		} else if err := merged.Merge(row, len(b.groupColumns)-len(g.ops), g.ops); err != nil {
+			return err
 		}
 		b.pop()
 	}

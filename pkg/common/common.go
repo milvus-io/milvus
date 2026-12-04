@@ -522,6 +522,10 @@ const (
 	// internal/util/schemautil/struct_subfield_origin.go.
 	StructSubFieldAddedKey = "__struct_sub_field_added__"
 
+	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
+	// under 2.6 row-domain semantics so 3.0+ skips loading and rebuilds them.
+	LegacyRowDomainKey = "legacy_row_domain"
+
 	// query mode
 	QueryModeKey       = "query_mode"
 	QueryModeLargeTopK = "large_topk"
@@ -878,6 +882,12 @@ func IsNamespaceModePartitionKey(kvs ...*commonpb.KeyValuePair) bool {
 
 func IsNamespaceModePartition(kvs ...*commonpb.KeyValuePair) bool {
 	return GetNamespaceMode(kvs...) == NamespaceModePartition
+}
+
+// UsesNamespacePartitionKey reports whether rows carry the namespace as a partition
+// key. In partition mode the physical partition identifies the namespace instead.
+func UsesNamespacePartitionKey(schema *schemapb.CollectionSchema) bool {
+	return schema.GetEnableNamespace() && IsNamespaceModePartitionKey(schema.GetProperties()...)
 }
 
 func ValidateNamespaceMode(kvs ...*commonpb.KeyValuePair) error {
