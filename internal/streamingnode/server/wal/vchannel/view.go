@@ -809,6 +809,24 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	return closing
 }
 
+// Capture the segment set chosen by the owner while holding the ManualFlush
+// allocation fence. Later writes and a replay of this round cannot change it.
+func (info *VChannelView) observeSplitPreflush(msg message.ImmutableManualFlushMessageV2) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	h, split := msg.Header(), info.meta.GetSplit()
+	if split.GetState() != etcdpb.ShardState_ShardPreparingSplit || split.GetSourceVchannel() != msg.VChannel() ||
+		split.GetSplitTaskId() != h.GetSplitTaskId() || h.GetSplitPreflushRound() <= split.GetPreflush().GetRound() {
+		return
+	}
+	info.meta.Split = proto.CloneOf(split)
+	info.meta.Split.Preflush = &streamingpb.ShardSplitPreflushCheckpoint{
+		Round: h.GetSplitPreflushRound(), TimeTick: msg.TimeTick(), SealedSegmentIds: slices.Clone(h.GetSegmentIds()),
+	}
+	info.meta.CheckpointTimeTick = max(info.meta.GetCheckpointTimeTick(), msg.TimeTick())
+	info.dirty = true
+}
+
 // IsPreparingSplitTarget also reads the restored split state after reassignment.
 func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
 	m.mu.Lock()

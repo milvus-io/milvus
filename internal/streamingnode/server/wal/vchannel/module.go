@@ -280,6 +280,12 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeFlush:
 		m.handleFlushMessage(ctx, retained)
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+		if msg.MessageType() == message.MessageTypeManualFlush && m.vchannelView != nil {
+			flush := message.MustAsImmutableManualFlushMessageV2(msg)
+			if flush.Header().GetSplitTaskId() != 0 {
+				m.vchannelView.observeSplitPreflush(flush)
+			}
+		}
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
 	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {
