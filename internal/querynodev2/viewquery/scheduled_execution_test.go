@@ -571,6 +571,56 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.EqualValues(t, 2, scans.Load())
 		require.Zero(t, borrows.Load())
 	})
+	for _, tc := range []struct {
+		name  string
+		info  *planpb.QueryInfo
+		scans uint64
+	}{
+		{"iterator continuation", &planpb.QueryInfo{SearchIteratorV2Info: &planpb.SearchIteratorV2Info{Token: "page", BatchSize: 1, LastBound: proto.Float32(0)}}, 2},
+		{"strict group by", &planpb.QueryInfo{GroupByFieldId: 100, GroupSize: 2, StrictGroupSize: true}, 2},
+		{"ordinary group by", &planpb.QueryInfo{GroupByFieldId: 100, GroupSize: 2}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := schedulertest.FloatANN(t, 2)
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+			proto.Merge(plan.GetVectorAnns().GetQueryInfo(), tc.info)
+			req.SerializedExprPlan, err = proto.Marshal(&plan)
+			require.NoError(t, err)
+			req.IsIterator = tc.info.GetSearchIteratorV2Info() != nil
+			run := func() (*internalpb.SearchResults, error) {
+				return s.Search(t.Context(), []qnview.QNSearchSegmentTask{{Handle: handles[0], Request: req, MVCC: mvcc}})
+			}
+			control, err := run()
+			require.NoError(t, err)
+			scans := metrics.QueryNodeSQScheduler.TaskExecution.WithLabelValues("705", "search")
+			before := executiontest.HistogramSampleCount(t, scans)
+			started, gate := make(chan int, 1), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(gate) })
+			defer resume()
+			block := blockQuery(t, started, gate)
+			receive(t, started)
+			type reply struct {
+				result *internalpb.SearchResults
+				err    error
+			}
+			replies := make(chan reply, 2)
+			for range cap(replies) {
+				go func() { result, err := run(); replies <- reply{result, err} }()
+			}
+			awaitDepth(t, 2)
+			resume()
+			require.NoError(t, receive(t, block))
+			for range cap(replies) {
+				got := receive(t, replies)
+				require.NoError(t, got.err)
+				data, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{control, got.result})
+				require.NoError(t, err)
+				require.True(t, proto.Equal(data[0], data[1]), "independent %v, concurrent %v", data[0], data[1])
+			}
+			require.Equal(t, before+tc.scans, executiontest.HistogramSampleCount(t, scans))
+		})
+	}
 	t.Run("pruned requests share individual segments and refine independent NQ ranges", func(t *testing.T) {
 		// A single-segment member leads on segment 1 and follows a wide member on segment 3.
 		sets := [][]int{{0}, {0, 1}, {0, 2}, {1, 2}, {2}}

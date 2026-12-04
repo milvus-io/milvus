@@ -65,4 +65,21 @@ func TestSQSearchMergeEligibility(t *testing.T) {
 	check(false, req, r.search.reads)
 	req.FilterOnly = true
 	check(true, req, r.search.reads)
+
+	info := &planpb.QueryInfo{GroupByFieldId: 100, GroupSize: 2, StrictGroupSize: true}
+	plan = &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: info}}}
+	checkPlan := func(want bool) {
+		t.Helper()
+		req.Req.SerializedExprPlan, err = proto.Marshal(plan)
+		require.NoError(t, err)
+		check(want, req, r.search.reads)
+	}
+	checkPlan(true) // FilterOnly counts rows without running the grouping operator.
+	req.FilterOnly = false
+	checkPlan(false)
+	req.Req.Nq = 2
+	checkPlan(true) // Already using the multi-query grouping strategy.
+	req.Req.Nq = 1
+	info.GroupSize = 1
+	checkPlan(true)
 }
