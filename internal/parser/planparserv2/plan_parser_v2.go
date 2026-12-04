@@ -97,6 +97,32 @@ func parseExpr(parser *planparserv2.PlanParser, listener *errorListenerImpl) pla
 	return parser.Expr()
 }
 
+// parseWithGalop parses with galop's lexer and parser (see generate.sh). They build
+// ANTLR's contexts and report to the listener the errors ANTLR's LL parse with
+// default recovery reports, so the visitor and the listener work unchanged.
+func parseWithGalop(exprNormal string, listener *errorListenerImpl) (planparserv2.IExprContext, antlr.Parser) {
+	lexer := planparserv2.NewPlanGalopLexer(antlr.NewInputStream(exprNormal))
+	lexer.RemoveErrorListeners()
+	lexer.AddErrorListener(listener)
+	parser := planparserv2.NewPlanGalopParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
+	parser.RemoveErrorListeners()
+	parser.AddErrorListener(listener)
+	return parser.Expr(), parser
+}
+
+// parseWithANTLR parses with ANTLR's pooled lexer and parser and the two-stage
+// parseExpr. It is the fallback when proxy.exprParser.galopEnabled is false; the
+// caller must call release once it no longer uses the parser.
+func parseWithANTLR(exprNormal string, listener *errorListenerImpl) (planparserv2.IExprContext, antlr.Parser, func()) {
+	lexer := getLexer(antlr.NewInputStream(exprNormal), listener)
+	parser := getParser(lexer, listener)
+	release := func() {
+		putParser(parser)
+		putLexer(lexer)
+	}
+	return parseExpr(parser, listener), parser, release
+}
+
 func handleInternal(exprStr string) (ast planparserv2.IExprContext, err error) {
 	c := exprCache()
 	cacheable := c.enabled()
@@ -122,20 +148,14 @@ func handleInternal(exprStr string) (ast planparserv2.IExprContext, err error) {
 	exprNormal := convertHanToASCII(exprStr)
 	listener := &errorListenerImpl{}
 
-	inputStream := antlr.NewInputStream(exprNormal)
-	lexer := getLexer(inputStream, listener)
-	defer putLexer(lexer)
-	if err = listener.Error(); err != nil {
-		return
+	var parser antlr.Parser
+	if paramtable.Get().ProxyCfg.ExprParserGalopEnabled.GetAsBool() {
+		ast, parser = parseWithGalop(exprNormal, listener)
+	} else {
+		var release func()
+		ast, parser, release = parseWithANTLR(exprNormal, listener)
+		defer release()
 	}
-
-	parser := getParser(lexer, listener)
-	defer putParser(parser)
-	if err = listener.Error(); err != nil {
-		return
-	}
-
-	ast = parseExpr(parser, listener)
 	if err = listener.Error(); err != nil {
 		return
 	}
