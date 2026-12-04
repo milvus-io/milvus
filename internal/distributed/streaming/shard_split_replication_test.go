@@ -22,17 +22,23 @@ import (
 	"testing"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/mock_client"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/mock_handler"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	pulsarwal "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/pulsar"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing.T) {
@@ -99,4 +105,60 @@ func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing
 	require.ErrorIs(t, m.image(bad), context.Canceled)
 	require.Error(t, m.header(&src, []string{"a"}))
 	require.Error(t, m.header(&src, []string{"a", "bad"}))
+}
+
+func TestReplicateAppendRejectsUnmappedChannelInsideSplitMessage(t *testing.T) {
+	// The outer WAL address maps successfully. The embedded split uses a
+	// physical channel added on the primary but absent from the local config.
+	source := "pri_0_9v0"
+	targets := []string{"pri_1_9v1", "pri_2_9v2"}
+	unmapped := "pri_3_9v3"
+	image := &messagespb.SplitRoutingImage{
+		VirtualChannelNames:  []string{source, targets[0], targets[1], unmapped},
+		PhysicalChannelNames: []string{"pri_0", "pri_1", "pri_2", "pri_3"},
+	}
+	cfg := replicateutil.MustNewConfigHelper("sec", &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "pri", Pchannels: []string{"pri_0", "pri_1", "pri_2"}},
+			{ClusterId: "sec", Pchannels: []string{"sec_0", "sec_1", "sec_2"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "pri", TargetClusterId: "sec"}},
+	})
+	cases := []struct {
+		name string
+		msg  message.MutableMessage
+	}{
+		{"import physical alias", message.NewImportMessageBuilderV1().
+			WithHeader(&message.ImportMessageHeader{ShardRouting: &internalpb.ImportShardRouting{LogicalVchannels: targets, PhysicalVchannels: []string{source, unmapped}}}).
+			WithBody(&msgpb.ImportMsg{}).WithVChannel(source).MustBuildMutable()},
+		{"prepare route", message.NewPrepareSplitMessageBuilderV2().
+			WithHeader(&message.PrepareSplitMessageHeader{SourceVchannel: source, TargetVchannels: targets}).
+			WithBody(&message.PrepareSplitMessageBody{RoutingPostImage: image}).WithVChannel(source).MustBuildMutable()},
+		{"abort rollback route", message.NewAbortSplitMessageBuilderV2().
+			WithHeader(&message.AbortSplitMessageHeader{SourceVchannel: source, TargetVchannels: targets}).
+			WithBody(&message.AbortSplitMessageBody{RoutingRollbackImage: image}).WithVChannel(source).MustBuildMutable()},
+		{"fence target", message.NewFenceSplitMessageBuilderV2().
+			WithHeader(&message.FenceSplitMessageHeader{SourceVchannel: source, TargetVchannels: []string{targets[0], unmapped}}).
+			WithBody(&message.FenceSplitMessageBody{}).WithVChannel(source).MustBuildMutable()},
+		{"activate route", message.NewActivateSplitMessageBuilderV2().
+			WithHeader(&message.ActivateSplitMessageHeader{SourceVchannel: source, TargetVchannels: targets}).
+			WithBody(&message.ActivateSplitMessageBody{RoutingPostImage: image}).WithVChannel(source).MustBuildMutable()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := mock_client.NewMockClient(t)
+			assignment := mock_client.NewMockAssignmentService(t)
+			client.EXPECT().Assignment().Return(assignment).Once()
+			assignment.EXPECT().GetReplicateConfiguration(mock.Anything).Return(cfg, nil).Once()
+			handler := mock_handler.NewMockHandlerClient(t)
+			service := replicateService{walAccesserImpl: &walAccesserImpl{clusterID: "sec", lifetime: typeutil.NewLifetime(), streamingCoordClient: client, handlerClient: handler}}
+			immutable := tc.msg.WithLastConfirmedUseMessageID().WithTimeTick(321).IntoImmutableMessage(pulsarwal.NewPulsarID(pulsar.NewMessageID(1, 2, 3, 4)))
+			replay := message.MustNewReplicateMessage("pri", immutable.IntoImmutableMessageProto())
+			result, err := service.Append(t.Context(), replay)
+			require.Nil(t, result)
+			require.Error(t, err)
+			require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_REPLICATE_VIOLATION, status.AsStreamingError(err).Code)
+			handler.AssertNotCalled(t, "CreateProducer", mock.Anything, mock.Anything)
+		})
+	}
 }
