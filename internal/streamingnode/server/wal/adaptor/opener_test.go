@@ -10,25 +10,31 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_utils"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/mock_recovery"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/mock_walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -61,7 +67,7 @@ func TestOpenerAdaptorFailure(t *testing.T) {
 	assert.Nil(t, l)
 }
 
-func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testing.T) {
+func TestOpenRWWALRestoresSplitSeedBeforeRecoveringReplication(t *testing.T) {
 	channel := types.PChannelInfo{
 		Name:       "replicate-recovery-failure-cleanup",
 		Term:       1,
@@ -75,8 +81,9 @@ func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testi
 			Id:      "0",
 			WALName: commonpb.WALName_Test,
 		}}, nil)
-	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, channel.Name).Return(nil, nil)
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, channel.Name).Return(nil, nil).Once()
+	store := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptChunkManager(store))
 
 	walImpls := &firstTimeTickWALImpls{
 		channel: channel,
@@ -85,15 +92,27 @@ func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testi
 		},
 	}
 	rs := mock_recovery.NewMockRecoveryStorage(t)
-	rs.EXPECT().Close().Return().Once()
+	rs.EXPECT().Close().Return().Twice()
+	const target = "replicate-recovery-failure-cleanup_71v1"
+	seed := &streamingpb.IdempotencySeed{CollectionId: 71, TaskId: 72, SourceVchannel: "p0_71v0", FenceTimeTick: 10}
 	snapshot := &recovery.RecoverySnapshot{
 		WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
-			VChannels:       map[string]moduleapi.VChannelWritePathRecoveryState{},
+			VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+				target: {
+					VChannel: target, CollectionID: seed.CollectionId,
+					Schema: &schemapb.CollectionSchema{Name: "split", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}},
+					Split: &streamingpb.VChannelSplitState{
+						SplitTaskId: seed.TaskId, SourceVchannel: seed.SourceVchannel, TargetVchannels: []string{target, "p2_71v2"},
+						PrepareTimeTick: 5, FenceTimeTick: 10, ActivateTimeTick: 12,
+					},
+					Seed: &streamingpb.IdempotencySeedRef{TaskId: seed.TaskId, ExpireTs: 100},
+				},
+			},
 			GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{},
 		},
 		Checkpoint: &recovery.WALCheckpoint{
 			MessageID: rmq.NewRmqID(1),
-			TimeTick:  1,
+			TimeTick:  12,
 		},
 		TxnBuffer: utility.NewTxnBuffer(
 			mlog.With(),
@@ -123,7 +142,16 @@ func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testi
 		idAllocator:  typeutil.NewIDAllocator(),
 		walInstances: typeutil.NewConcurrentMap[int64, wal.WAL](),
 	}
-	l, err := opener.openWriter(context.Background(), walImpls, &wal.OpenOption{Channel: channel, DisableFlusher: true}, nil, nil, nil)
+	opt := &wal.OpenOption{Channel: channel, DisableFlusher: true}
+	l, err := opener.openWriter(t.Context(), walImpls, opt, nil, nil, nil)
+	require.Nil(t, l)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	require.Empty(t, snapshot.SplitSeeds)
+	data, err := proto.Marshal(seed)
+	require.NoError(t, err)
+	require.NoError(t, store.Write(t.Context(), splitseed.Key(store.RootPath(), seed.CollectionId, seed.TaskId), data))
+	l, err = opener.openWriter(t.Context(), walImpls, opt, nil, nil, nil)
+	require.True(t, proto.Equal(seed, snapshot.SplitSeeds[target]))
 	require.ErrorIs(t, err, errExpected)
 	assert.Nil(t, l)
 
