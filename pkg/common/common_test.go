@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -571,51 +570,6 @@ func TestEvictableHelpers(t *testing.T) {
 			assert.Error(t, ValidateEvictableEnabled(value))
 		})
 	}
-}
-
-func TestFieldHasEvictableKey(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:    100,
-				Name:       "plain",
-				TypeParams: []*commonpb.KeyValuePair{{Key: EvictableKey, Value: "false"}},
-			},
-			{
-				FieldID: 101,
-				Name:    "without_evictable",
-			},
-		},
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{
-			{
-				FieldID:    200,
-				Name:       "struct_with_evictable",
-				TypeParams: []*commonpb.KeyValuePair{{Key: EvictableKey, Value: "false"}},
-				Fields: []*schemapb.FieldSchema{
-					{FieldID: 201, Name: "nested_without_evictable"},
-				},
-			},
-			{
-				FieldID: 300,
-				Name:    "struct_without_evictable",
-				Fields: []*schemapb.FieldSchema{
-					{
-						FieldID:    301,
-						Name:       "nested_with_evictable",
-						TypeParams: []*commonpb.KeyValuePair{{Key: EvictableKey, Value: "true"}},
-					},
-				},
-			},
-		},
-	}
-
-	assert.True(t, FieldHasEvictableKey(schema, 100))
-	assert.False(t, FieldHasEvictableKey(schema, 101))
-	assert.True(t, FieldHasEvictableKey(schema, 200))
-	assert.False(t, FieldHasEvictableKey(schema, 201))
-	assert.False(t, FieldHasEvictableKey(schema, 300))
-	assert.True(t, FieldHasEvictableKey(schema, 301))
-	assert.False(t, FieldHasEvictableKey(schema, 999))
 }
 
 func TestQueryMode(t *testing.T) {

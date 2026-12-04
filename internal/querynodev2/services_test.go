@@ -1276,12 +1276,17 @@ func TestMaterializeLoadSegmentsCachePolicyOverridesEvictable(t *testing.T) {
 
 	require.NotSame(t, req, materialized)
 	require.Same(t, req.GetSchema(), materialized.GetSchema(), "field policy normalization belongs to the Collection schema installation boundary")
-	require.False(t, common.FieldHasEvictableKey(req.GetSchema(), 1))
-	require.False(t, common.FieldHasEvictableKey(req.GetSchema(), 2))
-	require.False(t, common.FieldHasEvictableKey(req.GetSchema(), 11))
-	require.True(t, common.FieldHasEvictableKey(req.GetSchema(), 12))
-	require.False(t, common.FieldHasEvictableKey(req.GetSchema(), 21))
-	require.False(t, common.FieldHasEvictableKey(req.GetSchema(), 22))
+	for _, fieldID := range []int64{1, 2, 11, 21, 22} {
+		field := typeutil.GetFieldByID(req.GetSchema(), fieldID)
+		require.NotNil(t, field)
+		_, exists := common.IsEvictableEnabled(field.GetTypeParams()...)
+		require.False(t, exists, "field %d", fieldID)
+	}
+	field := typeutil.GetFieldByID(req.GetSchema(), 12)
+	require.NotNil(t, field)
+	enabled, exists := common.IsEvictableEnabled(field.GetTypeParams()...)
+	require.True(t, exists)
+	require.True(t, enabled)
 	require.Empty(t, req.GetInfos()[0].GetIndexInfos()[0].GetIndexParams())
 	require.Empty(t, req.GetInfos()[0].GetIndexInfos()[1].GetIndexParams())
 

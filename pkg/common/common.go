@@ -765,43 +765,6 @@ func FieldHasMmapKey(schema *schemapb.CollectionSchema, fieldID int64) bool {
 	return false
 }
 
-// FieldHasEvictableKey checks if a field has evictable key set in its TypeParams.
-func FieldHasEvictableKey(schema *schemapb.CollectionSchema, fieldID int64) bool {
-	for _, field := range schema.GetFields() {
-		if field.GetFieldID() == fieldID {
-			for _, kv := range field.GetTypeParams() {
-				if kv.Key == EvictableKey {
-					return true
-				}
-			}
-			return false
-		}
-	}
-	// Check struct array fields
-	for _, structField := range schema.GetStructArrayFields() {
-		if structField.GetFieldID() == fieldID {
-			for _, kv := range structField.GetTypeParams() {
-				if kv.Key == EvictableKey {
-					return true
-				}
-			}
-			return false
-		}
-		// Check fields inside struct
-		for _, field := range structField.GetFields() {
-			if field.GetFieldID() == fieldID {
-				for _, kv := range field.GetTypeParams() {
-					if kv.Key == EvictableKey {
-						return true
-					}
-				}
-				return false
-			}
-		}
-	}
-	return false
-}
-
 func IsPartitionKeyIsolationKvEnabled(kvs ...*commonpb.KeyValuePair) (bool, error) {
 	for _, kv := range kvs {
 		if kv.Key == PartitionKeyIsolationKey {
