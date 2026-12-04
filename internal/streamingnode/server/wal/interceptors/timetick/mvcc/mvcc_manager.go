@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
@@ -13,7 +14,7 @@ func NewMVCCManager(lastConfirmedTimeTick uint64) *MVCCManager {
 		query:                  NewQueryMVCCManager(lastConfirmedTimeTick),
 		pchannelMVCCTimestamp:  lastConfirmedTimeTick,
 		recoveryTimeTick:       lastConfirmedTimeTick,
-		vchannelMVCCTimestamps: make(map[string]uint64),
+		vchannelMVCCTimestamps: make(map[string]vchannelProgress),
 	}
 }
 
@@ -24,10 +25,23 @@ func NewMVCCManager(lastConfirmedTimeTick uint64) *MVCCManager {
 type MVCCManager struct {
 	query                  *QueryMVCCManager
 	mu                     sync.Mutex
-	retiredTimeTick        uint64            // shared fence for retired/unknown identities, without per-shard tombstones.
-	recoveryTimeTick       uint64            // fixed WAL opening timestamp; query targets never precede recovery.
-	pchannelMVCCTimestamp  uint64            // the last confirmed timetick of the pchannel.
-	vchannelMVCCTimestamps map[string]uint64 // map the vchannel to the maximum timetick that is persisted into the wal.
+	retiredTimeTick        uint64                      // shared fence for retired/unknown identities, without per-shard tombstones.
+	recoveryTimeTick       uint64                      // fixed WAL opening timestamp; query targets never precede recovery.
+	pchannelMVCCTimestamp  uint64                      // the last confirmed timetick of the pchannel.
+	vchannelMVCCTimestamps map[string]vchannelProgress // map the vchannel to the maximum timetick that is persisted into the wal.
+}
+
+// The opening barrier is a read freshness floor shared by every recovered
+// shard. Only writes addressed to this shard can expire its inherited seed.
+type vchannelProgress struct {
+	write   uint64
+	opening uint64
+}
+
+func (cm *MVCCManager) LastVChannelWrite(channel string) uint64 {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.vchannelMVCCTimestamps[channel].write
 }
 
 // GetMVCCOfVChannel gets the mvcc of the vchannel.
@@ -35,7 +49,8 @@ func (cm *MVCCManager) GetMVCCOfVChannel(vchannel string) VChannelMVCC {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	tt, live := cm.vchannelMVCCTimestamps[vchannel]
+	progress, live := cm.vchannelMVCCTimestamps[vchannel]
+	tt := max(progress.write, progress.opening)
 	if !live {
 		// A query may already be in flight when Drop removes write admission.
 		// Do not lower its target just because the per-shard entry was reclaimed.
@@ -64,7 +79,6 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	tt := msg.TimeTick()
 	msgType := msg.MessageType()
 	vchannel := msg.VChannel()
-	isTxn := msg.TxnContext() != nil
 
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -77,7 +91,7 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 
 	// Only the commit makes a transaction visible, including bodies recovered
 	// from before this WAL's opening fence.
-	if isTxn && msgType != message.MessageTypeCommitTxn {
+	if !messageutil.AdvancesVChannelWriteMVCC(msg) {
 		return
 	}
 	// PChannel/control operations do not change this VChannel's visible data.
@@ -85,31 +99,25 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	if vchannel == "" || msg.IsPChannelLevel() || funcutil.IsControlChannel(vchannel) {
 		return
 	}
+	progress, live := cm.vchannelMVCCTimestamps[vchannel]
 	switch msgType {
-	case message.MessageTypeCreateSegment, message.MessageTypeFlush:
-		// These storage operations do not change query-visible data and are not
-		// delivered to the delegator. Tracking them would require another tick
-		// to advance tSafe. The query-plan frontier is handled independently above.
-		return
 	case message.MessageTypeActivateSplit:
-		if msg.VChannel() != message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
-			cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], tt)
+		if msg.VChannel() == message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+			return
 		}
 	case message.MessageTypeCreateCollection:
-		cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], tt)
 	case message.MessageTypeDropCollection:
-		// The outer VChannel exclusive append lock covers this callback. Earlier
-		// appends have finished publishing their targets, and the shard has stopped
-		// accepting DML. Collection IDs in VChannel names are never reused.
-		cm.retiredTimeTick = max(cm.retiredTimeTick, cm.vchannelMVCCTimestamps[vchannel], tt)
+		cm.retiredTimeTick = max(cm.retiredTimeTick, progress.write, progress.opening, tt)
 		delete(cm.vchannelMVCCTimestamps, vchannel)
+		return
 	default:
-		// Only recovery and CreateCollection register a live shard. In particular,
-		// late internal/control messages after Drop must not resurrect its entry.
-		if previous, live := cm.vchannelMVCCTimestamps[vchannel]; live {
-			cm.vchannelMVCCTimestamps[vchannel] = max(previous, tt)
+		// Late internal messages cannot resurrect a dropped shard.
+		if !live {
+			return
 		}
 	}
+	progress.write = max(progress.write, tt)
+	cm.vchannelMVCCTimestamps[vchannel] = progress
 }
 
 // VChannelMVCC is a mvcc of one vchannel
@@ -129,7 +137,9 @@ func (cm *MVCCManager) QueryMVCC() *QueryMVCCManager {
 // It does not confirm a concurrent newer write or move the physical watermark.
 func (cm *MVCCManager) ApplyRecoveryBarrier(vchannel string, timetick uint64) {
 	cm.mu.Lock()
-	cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], timetick)
+	progress := cm.vchannelMVCCTimestamps[vchannel]
+	progress.opening = max(progress.opening, timetick)
+	cm.vchannelMVCCTimestamps[vchannel] = progress
 	cm.mu.Unlock()
 	cm.query.ApplyRecoveryBarrier(vchannel, timetick)
 }
