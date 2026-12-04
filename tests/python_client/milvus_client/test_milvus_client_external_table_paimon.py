@@ -587,12 +587,13 @@ class TestMilvusClientPaimonSchema(_ClientBase):
                 else '"scan_mode":"data-split","scan_mode":null'
             )
             encoded = json.dumps(spec)[:-1] + "," + tail + "}"
-            case.create(
+            error = case.create(
                 source,
                 spec=encoded,
                 check_task=CheckTasks.err_res,
                 check_items={"err_code": 1100, "err_msg": 'external spec key "scan_mode" appears more than once'},
             )
+            assert error.code == 1100, error
             return
         name = case.create(source, spec=encoded)
         case.refresh(name)

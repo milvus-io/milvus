@@ -1,4 +1,5 @@
 import json
+import math
 import random
 import time
 from datetime import datetime
@@ -523,12 +524,21 @@ class TestChaosApplyMultiReplicas:
         total_seconds = parse_duration(request_duration)
         interval_seconds = parse_duration(chaos_interval)
         chaos_dur_seconds = parse_duration(chaos_duration)
+        start_time = time.time()
+        end_time = start_time + total_seconds
         if wait_signal:
-            wait_signal_to_apply_chaos(
+            ready_event = wait_signal_to_apply_chaos(
                 timeout=wait_signal_timeout,
                 signal_file=signal_file,
                 request_duration=request_duration,
             )
+            ready_deadline = ready_event.get("deadline_ts") if isinstance(ready_event, dict) else None
+            if (
+                isinstance(ready_deadline, (int, float))
+                and not isinstance(ready_deadline, bool)
+                and math.isfinite(ready_deadline)
+            ):
+                end_time = ready_deadline
 
         log.info(connections.get_connection_addr("default"))
 
@@ -539,6 +549,7 @@ class TestChaosApplyMultiReplicas:
         template_path = chaos_template if chaos_template else None
 
         chaos_pool = build_chaos_action_pool(chaos_type)
+        remaining_budget = max(0.0, end_time - time.time())
 
         log.info("periodic chaos config:")
         log.info(f"  target RGs (round-robin): {rg_list}")
@@ -548,32 +559,31 @@ class TestChaosApplyMultiReplicas:
         log.info(f"  chaos template: {template_path or 'none (built-in)'}")
         log.info(f"  chaos duration per component: {chaos_duration} ({chaos_dur_seconds}s)")
         log.info(f"  interval between cycles: {chaos_interval} ({interval_seconds}s)")
-        log.info(f"  total duration: {request_duration} ({total_seconds}s)")
-        log.info(f"  expected cycles: ~{total_seconds // interval_seconds}")
+        log.info(f"  total duration: {request_duration} ({total_seconds}s, remaining={remaining_budget:.0f}s)")
+        log.info(f"  expected cycles: ~{int(remaining_budget // interval_seconds)}")
         if chaos_pool:
             pool_desc = [f"{a['kind']}:{a['action']}" for a in chaos_pool]
             log.info(f"  chaos pool: {pool_desc}")
 
-        start_time = time.time()
         round_num = 0
         all_records = []
 
-        while time.time() - start_time < total_seconds:
-            round_num += 1
+        while time.time() < end_time:
             cycle_start = time.time()
             elapsed = cycle_start - start_time
-            remaining = total_seconds - elapsed
-
-            # Round-robin: pick RG by index
-            target_rg = rg_list[(round_num - 1) % len(rg_list)]
-            log.info(
-                f"===== Round {round_num} | elapsed={elapsed / 3600:.1f}h | remaining={remaining / 3600:.1f}h | target={target_rg} ====="
-            )
+            remaining = end_time - cycle_start
 
             # Don't start a new cycle if remaining time < chaos duration
             if remaining < chaos_dur_seconds:
                 log.info(f"remaining time ({remaining:.0f}s) < chaos duration ({chaos_dur_seconds}s), stopping")
                 break
+
+            round_num += 1
+            # Round-robin: pick RG by index
+            target_rg = rg_list[(round_num - 1) % len(rg_list)]
+            log.info(
+                f"===== Round {round_num} | elapsed={elapsed / 3600:.1f}h | remaining={remaining / 3600:.1f}h | target={target_rg} ====="
+            )
 
             try:
                 record = self._apply_and_wait_chaos(
@@ -602,7 +612,10 @@ class TestChaosApplyMultiReplicas:
             # Wait for next interval
             cycle_elapsed = time.time() - cycle_start
             wait_time = interval_seconds - cycle_elapsed
-            if wait_time > 0 and time.time() - start_time + wait_time < total_seconds:
+            if wait_time > 0:
+                if time.time() + wait_time + chaos_dur_seconds > end_time:
+                    log.info("not enough remaining time for next cycle after interval wait, stopping")
+                    break
                 log.info(f"waiting {wait_time:.0f}s until next cycle")
                 sleep(wait_time)
 

@@ -173,14 +173,17 @@ def wait_signal_to_apply_chaos(timeout=None, signal_file=None, request_duration=
     )
     while True:
         if target_file:
-            if _has_chaos_ready_signal(target_file):
+            ready_event = _get_chaos_ready_event(target_file)
+            if ready_event is not None:
                 log.info(f"Received chaos readiness from {target_file}")
-                return
+                return ready_event
         else:
             files = glob.glob("/tmp/ci_logs/event_records*.jsonl")
-            if files and all(_has_chaos_ready_signal(path) for path in files):
-                log.info(f"Received chaos readiness from {files}")
-                return
+            if files:
+                ready_events = [_get_chaos_ready_event(path) for path in files]
+                if all(event is not None for event in ready_events):
+                    log.info(f"Received chaos readiness from {files}")
+                    return _select_ready_event(ready_events)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -188,17 +191,34 @@ def wait_signal_to_apply_chaos(timeout=None, signal_file=None, request_duration=
     raise TimeoutError(f"Timed out after {timeout_seconds:.0f}s waiting for workload readiness before chaos injection")
 
 
-def _has_chaos_ready_signal(path):
+def _get_chaos_ready_event(path):
     try:
         with open(path) as file:
             for line in file:
                 if line.strip():
                     event = json.loads(line)
                     if event.get("event_name") == "init_chaos" and event.get("event_status") == "ready":
-                        return True
+                        return event
     except (OSError, json.JSONDecodeError) as error:
         log.debug(f"Readiness file {path} is not readable yet: {error}")
-    return False
+    return None
+
+
+def _select_ready_event(ready_events):
+    dated_events = [
+        (event["deadline_ts"], event)
+        for event in ready_events
+        if isinstance(event.get("deadline_ts"), (int, float))
+        and not isinstance(event.get("deadline_ts"), bool)
+        and math.isfinite(event["deadline_ts"])
+    ]
+    if dated_events:
+        return min(dated_events, key=lambda item: item[0])[1]
+    return ready_events[0]
+
+
+def _has_chaos_ready_signal(path):
+    return _get_chaos_ready_event(path) is not None
 
 
 if __name__ == "__main__":

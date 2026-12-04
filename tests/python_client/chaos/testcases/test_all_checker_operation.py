@@ -131,7 +131,10 @@ class TestOperations(TestBase):
                 sleep(step_seconds)
                 # add an event so that the chaos can start to apply
                 if i == 3:
-                    event_records.insert("init_chaos", "ready")
+                    remaining_steps = 10 - (i + 1)
+                    event_records.insert(
+                        "init_chaos", "ready", deadline_ts=time.time() + remaining_steps * step_seconds
+                    )
                 for checker in self.health_checkers.values():
                     checker.check_result()
             if is_check:

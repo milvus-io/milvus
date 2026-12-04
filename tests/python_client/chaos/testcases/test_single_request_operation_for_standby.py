@@ -1,4 +1,5 @@
 import threading
+import time
 from time import sleep
 
 import pytest
@@ -106,8 +107,8 @@ class TestOperations(TestBase):
         )
         t.start()
         log.info("start a thread to reset health_checkers when standby is activated")
-        event_records.insert("init_chaos", "ready")
         step_seconds = int(request_duration_seconds) // 10
+        event_records.insert("init_chaos", "ready", deadline_ts=time.time() + 10 * step_seconds)
         for i in range(10):
             sleep(step_seconds)
             for k, v in self.health_checkers.items():

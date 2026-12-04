@@ -70,10 +70,11 @@ class EventRecords(metaclass=Singleton):
         configured = file_name or os.environ.get("CHAOS_SIGNAL_FILE")
         self.file_name = configured or f"/tmp/ci_logs/event_records_{uuid.uuid4()}.jsonl"
 
-    def insert(self, event_name, event_status, ts=None):
+    def insert(self, event_name, event_status, ts=None, **extra):
         log.info(f"insert event: {event_name}, {event_status}")
         insert_ts = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f") if ts is None else ts
         data = {"event_name": event_name, "event_status": event_status, "event_ts": insert_ts}
+        data.update(extra)
         with event_lock:
             parent_dir = os.path.dirname(self.file_name)
             if parent_dir:
