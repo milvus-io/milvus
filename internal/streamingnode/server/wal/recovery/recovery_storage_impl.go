@@ -383,8 +383,9 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		return nil, err
 	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
-		PChannel: r.channel.Name,
-		Term:     r.channel.Term,
+		EnsureFutureTransformCursor: r.ensureQuietTargetTransformCursor,
+		PChannel:                    r.channel.Name,
+		Term:                        r.channel.Term,
 		Store: walsummary.NewStore(
 			resource.Resource().ChunkManager(),
 			r.channel.Name,

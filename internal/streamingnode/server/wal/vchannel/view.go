@@ -776,3 +776,16 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	info.dirty = true
 	return closing
 }
+
+// IsPreparingSplitTarget also reads the restored split state after reassignment.
+func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	view := m.vchannelView
+	if m.removed || view == nil {
+		return false
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardPreparingTarget
+}

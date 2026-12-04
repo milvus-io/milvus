@@ -40,6 +40,11 @@ func TestPreparedTargetAcceptsTransformSubscription(t *testing.T) {
 	got := manager.RecoverySnapshot().VChannels[target]
 	require.Equal(t, etcdpb.ShardState_ShardPreparingTarget, got.Split.State)
 	require.Equal(t, "c", got.Schema.Name)
+	require.True(t, manager.Module(target).IsPreparingSplitTarget())
+	recovered, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{target: manager.Module(target).vchannelView.AssignmentMeta()}})
+	require.NoError(t, err)
+	defer recovered.Close()
+	require.True(t, recovered.Module(target).IsPreparingSplitTarget())
 	stream, err := manager.AcquireStream(t.Context(), "p")
 	require.NoError(t, err)
 	defer stream.Close()
