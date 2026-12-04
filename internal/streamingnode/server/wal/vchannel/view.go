@@ -1,7 +1,6 @@
 package vchannel
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"math"
 	"slices"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
