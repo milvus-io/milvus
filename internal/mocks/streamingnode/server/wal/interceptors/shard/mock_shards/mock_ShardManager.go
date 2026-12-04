@@ -1114,7 +1114,6 @@ func (_c *MockShardManager_Logger_Call) RunAndReturn(run func() *mlog.Logger) *M
 	return _c
 }
 
-<<<<<<< HEAD
 // RecordDelete provides a mock function with given fields: vchannel, timeTick, rows, binarySize
 func (_m *MockShardManager) RecordDelete(vchannel string, timeTick uint64, rows uint64, binarySize uint64) {
 	_m.Called(vchannel, timeTick, rows, binarySize)
@@ -1137,7 +1136,20 @@ func (_e *MockShardManager_Expecter) RecordDelete(vchannel interface{}, timeTick
 func (_c *MockShardManager_RecordDelete_Call) Run(run func(vchannel string, timeTick uint64, rows uint64, binarySize uint64)) *MockShardManager_RecordDelete_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		run(args[0].(string), args[1].(uint64), args[2].(uint64), args[3].(uint64))
-=======
+	})
+	return _c
+}
+
+func (_c *MockShardManager_RecordDelete_Call) Return() *MockShardManager_RecordDelete_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockShardManager_RecordDelete_Call) RunAndReturn(run func(string, uint64, uint64, uint64)) *MockShardManager_RecordDelete_Call {
+	_c.Run(run)
+	return _c
+}
+
 // SetSplitState provides a mock function with given fields: collectionID, state
 func (_m *MockShardManager) SetSplitState(collectionID int64, state *streamingpb.VChannelSplitState) {
 	_m.Called(collectionID, state)
@@ -1158,31 +1170,20 @@ func (_e *MockShardManager_Expecter) SetSplitState(collectionID interface{}, sta
 func (_c *MockShardManager_SetSplitState_Call) Run(run func(collectionID int64, state *streamingpb.VChannelSplitState)) *MockShardManager_SetSplitState_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		run(args[0].(int64), args[1].(*streamingpb.VChannelSplitState))
->>>>>>> a72a324c6c (feat: fence and activate shards on local WAL ownership)
 	})
 	return _c
 }
 
-<<<<<<< HEAD
-func (_c *MockShardManager_RecordDelete_Call) Return() *MockShardManager_RecordDelete_Call {
-=======
 func (_c *MockShardManager_SetSplitState_Call) Return() *MockShardManager_SetSplitState_Call {
->>>>>>> a72a324c6c (feat: fence and activate shards on local WAL ownership)
 	_c.Call.Return()
 	return _c
 }
 
-<<<<<<< HEAD
-func (_c *MockShardManager_RecordDelete_Call) RunAndReturn(run func(string, uint64, uint64, uint64)) *MockShardManager_RecordDelete_Call {
-=======
 func (_c *MockShardManager_SetSplitState_Call) RunAndReturn(run func(int64, *streamingpb.VChannelSplitState)) *MockShardManager_SetSplitState_Call {
->>>>>>> a72a324c6c (feat: fence and activate shards on local WAL ownership)
 	_c.Run(run)
 	return _c
 }
 
-<<<<<<< HEAD
-=======
 // SplitState provides a mock function with given fields: vchannel
 func (_m *MockShardManager) SplitState(vchannel string) *streamingpb.VChannelSplitState {
 	ret := _m.Called(vchannel)
@@ -1230,8 +1231,6 @@ func (_c *MockShardManager_SplitState_Call) RunAndReturn(run func(string) *strea
 	_c.Call.Return(run)
 	return _c
 }
-
->>>>>>> a72a324c6c (feat: fence and activate shards on local WAL ownership)
 // WaitUntilGrowingSegmentReady provides a mock function with given fields: uniquePartitionKey
 func (_m *MockShardManager) WaitUntilGrowingSegmentReady(uniquePartitionKey shards.PartitionUniqueKey) (<-chan struct{}, error) {
 	ret := _m.Called(uniquePartitionKey)
