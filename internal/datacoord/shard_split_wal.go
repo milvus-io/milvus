@@ -40,10 +40,39 @@ func (s *Server) preflushSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 		return err
 	}
 	defer bc.Close()
-	_, err = bc.Broadcast(ctx, message.NewManualFlushMessageBuilderV2().WithUnreplicable().
-		WithHeader(&message.ManualFlushMessageHeader{CollectionId: t.GetCollectionId()}).WithBody(&message.ManualFlushMessageBody{}).
-		WithBroadcast([]string{t.GetSourceVchannel()}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast())
-	return err
+	round := t.GetPreflushCount() + 1
+	source := t.GetSourceVchannel()
+	base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(source), source)
+	if err != nil {
+		return err
+	}
+	if base.GetSplit().GetSplitTaskId() != t.GetTaskId() {
+		return merr.WrapErrServiceNotReadyMsg("source has not recovered split %d", t.GetTaskId())
+	}
+	// An observed receipt precedes AckSyncUp. Join the same broadcast after
+	// recovery so its sealed segment registrations and L0 materialization
+	// have completed before testing DataCoord membership.
+	result, err := bc.Broadcast(ctx, message.NewManualFlushMessageBuilderV2().WithUnreplicable().
+		WithIdempotencyKey(message.NewSplitPreflushIdempotencyKey(t.GetTaskId(), round)).
+		WithHeader(&message.ManualFlushMessageHeader{CollectionId: t.GetCollectionId(), SplitTaskId: t.GetTaskId(), SplitPreflushRound: round}).
+		WithBody(&message.ManualFlushMessageBody{}).
+		WithBroadcast([]string{source}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast())
+	if err != nil {
+		return err
+	}
+	ack := result.AppendResults[source]
+	if ack == nil || ack.TimeTick == 0 {
+		return merr.WrapErrDataIntegrityMsg("missing source acknowledgement of split %d preflush round %d", t.GetTaskId(), round)
+	}
+	tick := ack.TimeTick
+	if original := base.GetSplit().GetPreflush(); original.GetRound() == round {
+		// A replay beyond the broadcaster's key retention can seal another
+		// batch. The source owner retains the first cut for this round.
+		tick = original.GetTimeTick()
+	}
+	next := proto.CloneOf(t)
+	next.PreflushCount, next.PreflushTimeTick, next.PreflushDataviewVersion = round, tick, nil
+	return s.meta.SaveShardSplitTask(ctx, t, next)
 }
 
 func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {

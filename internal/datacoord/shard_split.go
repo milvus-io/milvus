@@ -335,7 +335,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 				return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting)
 			}
 		}
-		if s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
+		if t.GetPreflushCount() == 0 && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
 			ready, err := s.refreshSplitPrewarm(ctx, t)
 			if err != nil || !ready {
 				return err
@@ -345,7 +345,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			_, err := s.observeSplitFence(ctx, t)
 			return err
 		}
-		if time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis() && t.GetReplicateTopologyVersion() != 0 {
+		if t.GetPreflushCount() == 0 && time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis() && t.GetReplicateTopologyVersion() != 0 {
 			return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
 		}
 		version, err := s.splitTopology(ctx, repl)
@@ -358,19 +358,24 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		if repl {
 			ready, err := s.splitSecondaries.CheckShardSplitSecondaries(ctx, t)
 			if !ready || err != nil {
+				if time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis() {
+					return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
+				}
 				return err
 			}
 		}
 		if s.hasSplitImports(ctx, t) {
 			return nil
 		}
-		if t.GetPreflushCount() == 0 || t.GetPreflushCount() < 2 && s.splitResidualBytes(ctx, t) > Params.DataCoordCfg.ShardSplitMaxResidualBytesBeforeFence.GetAsInt64() {
-			if err := s.preflushSplit(ctx, t); err != nil {
-				return err
-			}
-			n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
-			n.PreflushCount++
-			return s.meta.SaveShardSplitTask(ctx, t, n)
+		if t.GetPreflushCount() == 0 {
+			return s.preflushSplit(ctx, t)
+		}
+		ready, err := s.completeSplitPreflush(ctx, t)
+		if err != nil || !ready {
+			return err
+		}
+		if t.GetPreflushCount() < 2 && s.splitResidualBytes(ctx, t) > Params.DataCoordCfg.ShardSplitMaxResidualBytesBeforeFence.GetAsInt64() {
+			return s.preflushSplit(ctx, t)
 		}
 		// Serialize admission of the last import and the durable Fencing gate.
 		guard, err := s.ddl.StartBroadcastWithCollectionID(ctx, t.GetCollectionId())

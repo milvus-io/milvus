@@ -25,10 +25,14 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	"google.golang.org/protobuf/proto"
 )
 
 func (s *Server) sourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) []*meta.SegmentInfo {
@@ -131,7 +135,6 @@ func (s *Server) rewriteSplitSource(ctx context.Context, t *datapb.ShardSplitTas
 
 func (s *Server) bakeSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
 	tick := t.GetFenceTimeTick()
-	src := t.GetSourceVchannel()
 	ready, err := s.meta.ShardSplitFenceReady(ctx, t)
 	if err != nil || !ready {
 		return false, err
@@ -139,12 +142,54 @@ func (s *Server) bakeSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskI
 	if s.hasSplitImports(ctx, t) || s.hasSplitCompactions(t) {
 		return false, nil
 	}
+	return s.foldSplitDeletes(ctx, t, tick, nil)
+}
+
+func (s *Server) completeSplitPreflush(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+	loaded := s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId())
+	if pinned := t.GetPreflushDataviewVersion(); pinned != nil {
+		return !loaded || s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), t.GetTargetVchannels(), qviews.FromProtoDataVersion(pinned), true), nil
+	}
+	src := t.GetSourceVchannel()
+	base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(src), src)
+	if err != nil {
+		return false, err
+	}
+	r := base.GetSplit().GetPreflush()
+	tick := t.GetPreflushTimeTick()
+	if tick == 0 || base.GetSplit().GetSplitTaskId() != t.GetTaskId() || r.GetRound() != t.GetPreflushCount() || r.GetTimeTick() != tick || base.GetTransformMaterializedTimeTick() < tick {
+		return false, nil
+	}
+	sealed := typeutil.NewSet(r.GetSealedSegmentIds()...)
+	ready, err := s.foldSplitDeletes(ctx, t, tick, sealed)
+	if err != nil || !ready {
+		return false, err
+	}
+	if !loaded {
+		return true, nil
+	}
+	// Pin exactly one version containing this batch. A later flush may publish
+	// other data while QueryCoord makes this version (or a successor) Up.
+	v, err := s.meta.PublishShardSplitPreflush(ctx, t, sealed)
+	if err != nil {
+		return false, err
+	}
+	next := proto.CloneOf(t)
+	next.TargetDataviewVersion, next.PreflushDataviewVersion = v.IntoProto(), v.IntoProto()
+	return false, s.meta.SaveShardSplitTask(ctx, t, next)
+}
+
+func (s *Server) foldSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskInfo, tick uint64, sealed typeutil.UniqueSet) (bool, error) {
+	src := t.GetSourceVchannel()
 	excluded := s.meta.SegmentChangeCompactionExclusions(t.GetCollectionId())
 	var l0 []int64
 	var partition int64
 	var target string
 	needCertificate := false
 	for _, seg := range s.sourceSegments(ctx, t) {
+		if sealed != nil && !meta.InSplitPreflush(seg, tick, sealed) {
+			continue
+		}
 		if seg.IsCompacting || seg.GetIsImporting() || excluded.Contain(seg.GetID()) || !meta.IsFlushState(seg.GetState()) {
 			return false, nil
 		}
@@ -167,6 +212,19 @@ func (s *Server) bakeSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskI
 	}
 	if len(l0) == 0 {
 		partition = common.AllPartitionsID
+	}
+	// Each asynchronous round owns a single worker at a time. Other work on
+	// newly created post-flush segments does not delay this receipt.
+	for _, tasks := range s.compactionTaskMeta.GetCompactionTasksByCollection(t.GetCollectionId()) {
+		for _, job := range tasks {
+			if job.GetShardSplit().GetTaskId() != t.GetTaskId() || job.GetType() != datapb.CompactionType_Level0DeleteCompaction || job.GetPos().GetTimestamp() != tick {
+				continue
+			}
+			switch job.GetState() {
+			case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing, datapb.CompactionTaskState_meta_saved:
+				return false, nil
+			}
+		}
 	}
 	c, err := s.meta.GetCollectionOrNotFound(t.GetCollectionId())
 	if err != nil {

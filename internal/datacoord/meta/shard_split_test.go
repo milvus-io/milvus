@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func splitFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
@@ -259,4 +260,28 @@ func TestShardSplitIncomingTargetAcrossAbortAndReplay(t *testing.T) {
 		require.ErrorIs(t, err, tc.wantErr, tc.state)
 		require.Empty(t, target)
 	}
+}
+
+func TestShardSplitPreflushRequiresPublishedCursorAndIgnoresLaterWrites(t *testing.T) {
+	m, task := splitFixture(t)
+	sealed := typeutil.NewSet[int64](31)
+	old := proto.CloneOf(task)
+	task.PreflushTimeTick = 61
+	require.NoError(t, m.SaveShardSplitTask(t.Context(), old, task))
+	_, err := m.PublishShardSplitPreflush(t.Context(), task, sealed)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	old = proto.CloneOf(task)
+	task.PreflushTimeTick = 60
+	require.NoError(t, m.SaveShardSplitTask(t.Context(), old, task))
+	newer := NewSegmentInfo(&datapb.SegmentInfo{ID: 1001, CollectionID: 19, InsertChannel: "s", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Growing, StartPosition: &msgpb.MsgPosition{Timestamp: 61}, SplitTargetVchannel: "b"})
+	require.NoError(t, m.AddSegment(t.Context(), newer))
+	_, err = m.PublishShardSplitPreflush(t.Context(), task, sealed)
+	require.NoError(t, err)
+	// A captured growing segment is required even without a DataCoord start.
+	require.True(t, InSplitPreflush(newer, 60, typeutil.NewSet[int64](1001)))
+	require.False(t, InSplitPreflush(newer, 60, sealed))
+	newer = NewSegmentInfo(proto.CloneOf(newer.SegmentInfo))
+	newer.StartPosition = nil
+	require.False(t, InSplitPreflush(newer, 60, sealed))
+	require.True(t, InSplitPreflush(newer, 60, typeutil.NewSet[int64](1001)))
 }

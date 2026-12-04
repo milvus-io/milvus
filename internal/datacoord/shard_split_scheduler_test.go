@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -218,7 +219,7 @@ func TestShardSplitAdmissionFailuresAndReplay(t *testing.T) {
 	require.ErrorContains(t, start(), "already splitting")
 	require.NoError(t, s.AbortSplitShard(ctx, c.ID))
 	require.NoError(t, s.AbortSplitShard(ctx, c.ID))
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, c.ID))
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, c.ID, nil))
 	require.Nil(t, activeSplitTask(t, s, c.ID))
 }
 
@@ -329,6 +330,8 @@ func TestShardSplitSyncingChecksPeerBeforeFence(t *testing.T) {
 				task.SecondaryWaitDeadlineUnixMillis = time.Now().Add(-time.Minute).UnixMilli()
 			}
 			task.PreflushCount = 1
+			task.PreflushTimeTick = 50
+			task.PreflushDataviewVersion = &viewpb.DataVersion{CompactVersion: 2}
 			require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
 			fail := errors.New("peer RPC unavailable")
 			peers := &schedulerPeers{version: tc.initialVersion, ready: tc.readiness}
@@ -400,6 +403,8 @@ func TestShardSplitSyncingDrainsImportsAndResidual(t *testing.T) {
 	require.NoError(t, step())
 	require.Zero(t, current().PreflushCount)
 	require.NoError(t, s.importMeta.RemoveJob(ctx, 51))
+	wal := &splitTestWAL{base: &streamingpb.VChannelMeta{Split: &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, SourceVchannel: task.SourceVchannel}}}
+	s.meta.StreamingNodeCatalog = wal
 	probe := &recoveryProbe{source: task.SourceVchannel, tick: 50}
 	fail := errors.New("local flush unavailable")
 	var flushErr error = fail
@@ -410,19 +415,43 @@ func TestShardSplitSyncingDrainsImportsAndResidual(t *testing.T) {
 	require.ErrorIs(t, step(), fail)
 	require.Zero(t, current().PreflushCount)
 	flushErr = nil
+	// A lost result leaves the source receipt durable before the coordinator
+	// records its cut. Join the keyed AckSyncUp and keep that original cut.
+	wal.base.Split.Preflush = &streamingpb.ShardSplitPreflushCheckpoint{Round: 1, TimeTick: 50}
+	probe.tick = 55
 	require.NoError(t, step())
+	require.EqualValues(t, 50, current().GetPreflushTimeTick())
 	require.EqualValues(t, 1, current().PreflushCount)
 	splitConfig(t, &Params.DataCoordCfg.ShardSplitMaxResidualBytesBeforeFence, "10")
 	tail := proto.CloneOf(mixed)
 	tail.SplitTargetVchannel = task.TargetVchannels[0]
+	tail.StartPosition = &msgpb.MsgPosition{Timestamp: 90}
 	tail.Stats = &datapb.Statistics{InsertBinlogSize: 11}
 	s.meta.Segments.SetSegment(tail.ID, meta.NewSegmentInfo(tail))
 	sealed := proto.CloneOf(tail)
 	sealed.ID, sealed.State = 42, commonpb.SegmentState_Flushed
 	s.meta.Segments.SetSegment(sealed.ID, meta.NewSegmentInfo(sealed))
 	require.EqualValues(t, 11, s.splitResidualBytes(ctx, task))
+	wal.base.Split.Preflush = &streamingpb.ShardSplitPreflushCheckpoint{Round: 1, TimeTick: 50}
+	wal.base.TransformMaterializedTimeTick = 49
 	require.NoError(t, step())
-	require.EqualValues(t, 2, current().PreflushCount)
+	require.Nil(t, current().GetPreflushDataviewVersion())
+	wal.base.TransformMaterializedTimeTick = 50
+	require.NoError(t, step())
+	require.NotNil(t, current().GetPreflushDataviewVersion())
+	views.ready = false
+	require.NoError(t, step())
+	require.EqualValues(t, 1, current().GetPreflushCount())
+	views.ready = true
+	probe.tick = 70
+	require.NoError(t, step())
+	require.EqualValues(t, 2, current().GetPreflushCount())
+	require.EqualValues(t, 70, current().GetPreflushTimeTick())
+	require.Nil(t, current().GetPreflushDataviewVersion())
+	wal.base.Split.Preflush = &streamingpb.ShardSplitPreflushCheckpoint{Round: 2, TimeTick: 70}
+	wal.base.TransformMaterializedTimeTick = 70
+	require.NoError(t, step())
+	require.NotNil(t, current().GetPreflushDataviewVersion())
 	var lockErr error
 	importOnLock := true
 	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
@@ -445,8 +474,7 @@ func TestShardSplitSyncingDrainsImportsAndResidual(t *testing.T) {
 	// Neither role may adopt until it can observe the original local fence.
 	require.NoError(t, s.stepShardSplit(ctx, current(), false, true))
 	require.Zero(t, current().FenceTimeTick)
-	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
-	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, FenceTimeTick: 50, State: etcdpb.ShardState_ShardFenced}
+	wal.base.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, FenceTimeTick: 50, State: etcdpb.ShardState_ShardFenced}
 	require.NoError(t, step())
 	require.EqualValues(t, 50, current().FenceTimeTick)
 	require.NoError(t, step())
@@ -496,4 +524,63 @@ func TestShardSplitActivationAndDrainRetries(t *testing.T) {
 	require.NoError(t, step(true))
 	require.Equal(t, []string{task.SourceVchannel}, views.released)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitRetiringSource, current().State)
+}
+
+func TestSplitPreflushBakesOnlyTheAcknowledgedSourceBatch(t *testing.T) {
+	s, task, _, queue := splitFixture(t)
+	ctx := t.Context()
+	task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
+	task.PreflushCount, task.PreflushTimeTick = 1, 50
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, Preflush: &streamingpb.ShardSplitPreflushCheckpoint{Round: 1, TimeTick: 50, SealedSegmentIds: []int64{101}}}
+	wal.TransformMaterializedTimeTick = 50
+	put := func(id int64, level datapb.SegmentLevel, state commonpb.SegmentState, start uint64) {
+		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: task.CollectionId, PartitionID: 12, InsertChannel: task.SourceVchannel, Level: level, State: state, StartPosition: &msgpb.MsgPosition{Timestamp: start}, TransformStartAfterTimetick: 10, SplitTargetVchannel: task.TargetVchannels[0]}))
+	}
+	step := func() {
+		t.Helper()
+		ready, err := s.completeSplitPreflush(ctx, task)
+		require.NoError(t, err)
+		require.False(t, ready)
+	}
+	put(101, datapb.SegmentLevel_L1, commonpb.SegmentState_Growing, 0)
+	put(102, datapb.SegmentLevel_L0, commonpb.SegmentState_Flushed, 42)
+	put(103, datapb.SegmentLevel_L0, commonpb.SegmentState_Flushed, 60)
+	put(104, datapb.SegmentLevel_L1, commonpb.SegmentState_Growing, 59)
+	step()
+	require.Empty(t, queue.jobs)
+	put(101, datapb.SegmentLevel_L1, commonpb.SegmentState_Flushed, 25)
+	wal.Split.Preflush.Round = 2
+	step()
+	require.Empty(t, queue.jobs)
+	wal.Split.Preflush.Round = 1
+	s.allocator.(*allocator.MockAllocator).EXPECT().AllocN(int64(1)).Return(710, 711, nil).Once()
+	step()
+	require.Len(t, queue.jobs, 1)
+	job := queue.jobs[0]
+	require.Equal(t, []int64{102}, job.GetInputSegments())
+	require.Equal(t, task.TargetVchannels[0], job.GetSplitTargetVchannel())
+	require.EqualValues(t, 50, job.GetPos().GetTimestamp())
+	require.Zero(t, job.GetShardSplit().GetFenceTimeTick())
+	require.NoError(t, s.compactionTaskMeta.SaveCompactionTask(ctx, job))
+	step()
+	require.Len(t, queue.jobs, 1)
+}
+
+func TestUnloadedSplitPreflushCompletesWithoutPublishingTargetViews(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	task.State, task.PreflushCount, task.PreflushTimeTick = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, 1, 50
+	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+	wal.TransformMaterializedTimeTick = 50
+	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, Preflush: &streamingpb.ShardSplitPreflushCheckpoint{Round: 1, TimeTick: 50}}
+	ready, err := s.completeSplitPreflush(t.Context(), task)
+	require.NoError(t, err)
+	require.True(t, ready)
+	r, err := s.meta.DataViewManager.Latest(t.Context(), task.CollectionId)
+	require.NoError(t, err)
+	defer r.Deref()
+	for _, shard := range r.DataView().GetShards() {
+		require.False(t, shard.GetSplitPrewarm())
+	}
 }
