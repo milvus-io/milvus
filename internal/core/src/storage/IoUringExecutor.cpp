@@ -1,0 +1,244 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "storage/IoUringExecutor.h"
+
+#ifdef __linux__
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <system_error>
+#include <utility>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include "common/EasyAssert.h"
+#include "folly/ScopeGuard.h"
+#include "folly/coro/Baton.h"
+#include "folly/coro/WithCancellation.h"
+#include "folly/fibers/Semaphore.h"
+#include "folly/io/async/EventHandler.h"
+#include "folly/io/async/ScopedEventBaseThread.h"
+
+namespace milvus::storage {
+
+/** @brief All queue state belongs to the EventBase thread; requests borrow
+ * suspended coroutine frames until their completion is posted.
+ */
+struct IoUringExecutor::Impl final : folly::EventHandler,
+                                     folly::EventBase::LoopCallback {
+    static constexpr size_t kMaxRequests = 64;
+    struct Request {
+        io_uring_sqe sqe;
+        folly::CancellationToken token;
+        int result{0};
+        folly::coro::Baton completed{false};
+    };
+    io_uring ring{};
+    bool initialized{false};
+    int completion_fd{-1};
+    std::unique_ptr<folly::ScopedEventBaseThread> worker;
+    folly::fibers::Semaphore requests{kMaxRequests};
+    std::array<Request*, kMaxRequests> pending{};
+    size_t pending_count{0};
+    std::array<Request*, kMaxRequests> rejected{};
+    size_t rejected_count{0};
+    size_t inflight{0};
+    int failure{0};
+    int (*submit)(io_uring*);
+
+    explicit Impl(int (*submit_fn)(io_uring*))
+        : submit(submit_fn ? submit_fn : io_uring_submit) {
+    }
+
+    // All tasks have finished; detach callbacks before stopping their EventBase.
+    ~Impl() override {
+        if (worker) {
+            worker->getEventBase()->runInEventBaseThreadAndWait([this] {
+                cancelLoopCallback();
+                unregisterHandler();
+                detachEventBase();
+                if (initialized) {
+                    io_uring_queue_exit(&ring);
+                    initialized = false;
+                }
+            });
+            worker.reset();
+        }
+        if (initialized)
+            io_uring_queue_exit(&ring);
+        if (completion_fd >= 0)
+            close(completion_fd);
+    }
+
+    // Ordinary submission counts identify accepted SQEs; no SQPOLL/deferred work.
+    int
+    Init() {
+        const int result = io_uring_queue_init(2 * kMaxRequests, &ring, 0);
+        if (result < 0)
+            return result;
+        initialized = true;
+        completion_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (completion_fd < 0) {
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot create io_uring notification fd: {}",
+                      strerror(errno));
+        }
+        const int registered = io_uring_register_eventfd(&ring, completion_fd);
+        if (registered < 0) {
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot register io_uring notification fd: {}",
+                      strerror(-registered));
+        }
+        try {
+            worker =
+                std::make_unique<folly::ScopedEventBaseThread>("MILVUS_URING");
+        } catch (const std::system_error& error) {
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot start io_uring EventBase: {}",
+                      error.what());
+        }
+        bool attached = false;
+        worker->getEventBase()->runInEventBaseThreadAndWait([&] {
+            initHandler(worker->getEventBase(),
+                        folly::NetworkSocket::fromFd(completion_fd));
+            attached = registerHandler(READ | PERSIST);
+        });
+        if (!attached) {
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot register io_uring completion handler");
+        }
+        return 0;
+    }
+
+    // Posting may immediately release the coroutine frame; never touch it afterward.
+    static void
+    Complete(Request* request, int result) noexcept {
+        request->result = result;
+        request->completed.post();
+    }
+
+    // Called only on the EventBase. Coalesce arrivals into one loop callback.
+    void
+    Enqueue(Request* request) noexcept {
+        if (failure) {
+            Complete(request, failure);
+            return;
+        }
+        pending[pending_count++] = request;
+        if (!isLoopCallbackScheduled())
+            worker->getEventBase()->runInLoop(this);
+    }
+
+    // Stop the ring only after accepted operations have produced their CQEs.
+    void
+    FinishFailure() noexcept {
+        if (!failure || inflight != 0 || !initialized)
+            return;
+        unregisterHandler();
+        io_uring_queue_exit(&ring);
+        initialized = false;
+        const size_t count = std::exchange(rejected_count, 0);
+        for (size_t i = 0; i < count; ++i) Complete(rejected[i], failure);
+    }
+
+    void
+    runLoopCallback() noexcept override {
+        auto batch = pending;
+        const size_t count = std::exchange(pending_count, 0);
+        size_t prepared = 0;
+        for (size_t i = 0; i < count; ++i) {
+            auto* request = batch[i];
+            if (failure) {
+                Complete(request, failure);
+            } else if (request->token.isCancellationRequested()) {
+                Complete(request, -ECANCELED);
+            } else {
+                auto* sqe = io_uring_get_sqe(&ring);
+                *sqe = request->sqe;
+                io_uring_sqe_set_data(sqe, request);
+                batch[prepared++] = request;
+            }
+        }
+        size_t submitted = 0;
+        while (submitted < prepared) {
+            const int result = submit(&ring);
+            if (result == -EINTR)
+                continue;
+            if (result <= 0) {
+                // shortcut: ring stays failed until restart; add recovery if needed.
+                failure = result < 0 ? result : -EIO;
+                for (size_t i = submitted; i < prepared; ++i) {
+                    rejected[rejected_count++] = batch[i];
+                }
+                FinishFailure();
+                return;
+            }
+            submitted += result;
+            inflight += result;
+        }
+    }
+
+    void
+    handlerReady(uint16_t) noexcept override {
+        uint64_t notifications;
+        while (read(completion_fd, &notifications, sizeof(notifications)) < 0 &&
+               errno == EINTR) {
+        }
+        unsigned head;
+        io_uring_cqe* cqe;
+        std::array<std::pair<Request*, int>, kMaxRequests> completed{};
+        size_t count = 0;
+        io_uring_for_each_cqe(&ring, head, cqe) {
+            completed[count++] = {
+                static_cast<Request*>(io_uring_cqe_get_data(cqe)), cqe->res};
+        }
+        io_uring_cq_advance(&ring, count);
+        inflight -= count;
+        for (size_t i = 0; i < count; ++i)
+            Complete(completed[i].first, completed[i].second);
+        FinishFailure();
+    }
+};
+
+IoUringExecutor::IoUringExecutor(int (*submit)(io_uring*))
+    : impl_(std::make_unique<Impl>(submit)) {
+}
+IoUringExecutor::~IoUringExecutor() = default;
+
+int
+IoUringExecutor::Init() {
+    return impl_->Init();
+}
+
+folly::coro::Task<int>
+IoUringExecutor::Submit(io_uring_sqe sqe, folly::CancellationToken token) {
+    token = folly::cancellation_token_merge(
+        token, co_await folly::coro::co_current_cancellation_token);
+    co_await folly::coro::co_withCancellation(token, impl_->requests.co_wait());
+    const auto release = folly::makeGuard([this] { impl_->requests.signal(); });
+    if (token.isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "io_uring request cancelled before submission");
+    }
+    Impl::Request request{sqe, token};
+    impl_->worker->getEventBase()->runInEventBaseThread(
+        [this, &request] { impl_->Enqueue(&request); });
+    // Non-cancellable: data and fd remain borrowed until the kernel completes.
+    co_await request.completed;
+    co_return request.result;
+}
+}  // namespace milvus::storage
+#endif
