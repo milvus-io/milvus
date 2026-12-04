@@ -295,7 +295,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     if (plain_arrays) {
                         // One CurrentCell run is already a whole output batch.
                         // Batch instead appends runs directly to its one list.
-                        if constexpr (PinPolicy == TakePinPolicy::CurrentCell) {
+                        if constexpr (PinPolicy == TakePinPolicy::CurrentCell &&
+                                      !HasCandidateMask) {
                             local_offsets_.resize(stop - position);
                             for (auto i = position; i < stop; ++i) {
                                 local_offsets_[i - position] = local_at(i);
