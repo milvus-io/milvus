@@ -42,13 +42,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
-// Start a dedicated, stopped local standalone using MILVUSCONF. Read its
-// durable split state and kill only the subprocess created by this test.
-func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
-	binary := os.Getenv("MILVUS_SPLIT_RECOVERY_BINARY")
-	if binary == "" {
-		t.Skip("set MILVUS_SPLIT_RECOVERY_BINARY and dedicated standalone configuration for crash injection")
-	}
+// startDedicatedStandalone gives a crash test control over its own child only.
+func startDedicatedStandalone(t *testing.T, binary string) (start, crash, waitHealthy func()) {
+	t.Helper()
 	uri, err := url.Parse(os.Getenv("MILVUS_SPLIT_URI"))
 	require.NoError(t, err)
 	addr := net.ParseIP(uri.Hostname())
@@ -71,7 +67,7 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 	var cmd *exec.Cmd
 	var log *os.File
 	var boot int
-	start := func() {
+	start = func() {
 		t.Helper()
 		boot++
 		var err error
@@ -82,7 +78,7 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 		cmd.Stderr = log
 		require.NoError(t, cmd.Start())
 	}
-	crash := func() {
+	crash = func() {
 		t.Helper()
 		if cmd == nil {
 			return
@@ -95,7 +91,7 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 		require.NoError(t, log.Close())
 		cmd = nil
 	}
-	waitHealthy := func() {
+	waitHealthy = func() {
 		t.Helper()
 		client := http.Client{Timeout: 2 * time.Second}
 		require.Eventually(t, func() bool {
@@ -111,12 +107,23 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 	start()
 	t.Cleanup(crash)
 	waitHealthy()
+	return start, crash, waitHealthy
+}
+
+// Start a dedicated, stopped local standalone using MILVUSCONF. Read its
+// durable split state and kill only the subprocess created by this test.
+func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
+	binary := os.Getenv("MILVUS_SPLIT_RECOVERY_BINARY")
+	if binary == "" {
+		t.Skip("set MILVUS_SPLIT_RECOVERY_BINARY and dedicated standalone configuration for crash injection")
+	}
+	start, crash, waitHealthy := startDedicatedStandalone(t, binary)
 	c := connect(t, false, true)
 	rows := c.threshold + c.threshold/2
 	// The acknowledged relative update must survive each boot. The separate
 	// keyed Insert is retried after target recovery within its original TTL.
 	c.write(t, 0, 16, false)
-	_, err = c.do(t.Context(), "entities/upsert", object{
+	_, err := c.do(t.Context(), "entities/upsert", object{
 		"partialUpdate": true,
 		"data":          []object{{"id": 7, "tags": []int{42}}},
 		"fieldOps":      []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}},
