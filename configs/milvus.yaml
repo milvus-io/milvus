@@ -1143,7 +1143,7 @@ dataCoord:
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
   # Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
   # Valid values: [auto, sorted, pk_indexed, either, none].
-  # auto (default): fall back to the legacy behavior — dataCoord.sortCompaction.enable=true -> sorted, false -> none.
+  # auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
   # sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
   # pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
   # either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
