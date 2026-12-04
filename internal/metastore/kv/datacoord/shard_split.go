@@ -87,6 +87,11 @@ func (kc *Catalog) SaveShardSplitTask(ctx context.Context, previous, next *datap
 		return err
 	}
 	saves := map[string]string{key: string(raw)}
+	if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+		if err := stageSplitSeedGC(saves, seedGCRecord(next)); err != nil {
+			return err
+		}
+	}
 	var deletes []string
 	var conditions []predicates.Predicate
 	if previous == nil {

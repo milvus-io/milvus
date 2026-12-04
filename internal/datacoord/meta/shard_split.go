@@ -472,13 +472,23 @@ func (m *Meta) AbortShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 	return commit()
 }
 
-// DropShardSplit runs after the ordinary collection drop has taken ownership of
-// its DataViews. The split cannot republish a view during that teardown.
-func (m *Meta) DropShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
-	defer m.LockShardSplit(t.GetCollectionId())()
+// CompleteDroppedShardSplit preserves the local WAL evidence for seed GC
+// before Drop removes the active task and its target names.
+func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64, dropTicks map[string]uint64) error {
+	defer m.LockShardSplit(collection)()
+	t, err := m.Catalog.ActiveShardSplit(ctx, collection)
+	if err != nil {
+		return err
+	}
+	if err := m.Catalog.RecordDroppedShardSplitSeeds(ctx, collection, t, dropTicks); err != nil {
+		return err
+	}
+	if t == nil {
+		return nil
+	}
 	if err := m.Catalog.DropShardSplitTask(ctx, t); err != nil {
 		return err
 	}
-	m.activeShardSplits.Delete(t.GetCollectionId())
+	m.activeShardSplits.Delete(collection)
 	return nil
 }

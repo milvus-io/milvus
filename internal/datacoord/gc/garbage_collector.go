@@ -416,6 +416,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 			gc.RecycleUnusedIndexFilesV0(ctx)
 			gc.recycleUnusedIndexFilesV1(ctx)
 			gc.recycleUnusedImportV3Prefixes(ctx)
+			gc.recycleShardSplitSeeds(ctx, signal)
 		})
 	}()
 	go func() {
