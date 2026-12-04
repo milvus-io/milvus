@@ -206,17 +206,11 @@ func (n *noopWALAccesser) AppendMessages(ctx context.Context, msgs ...message.Mu
 }
 
 func (n *noopWALAccesser) AppendMessagesWithOptions(ctx context.Context, msgs []message.MutableMessage, opts ...AppendOption) AppendResponses {
+	out := types.NewAppendResponseN(len(msgs))
 	if err := getExpectErr(); err != nil {
-		return AppendResponses{
-			Responses: []AppendResponse{
-				{
-					AppendResult: nil,
-					Error:        err,
-				},
-			},
-		}
+		out.FillAllError(err)
 	}
-	return AppendResponses{}
+	return out
 }
 
 func (n *noopWALAccesser) GetReplicateConfiguration(ctx context.Context) (*commonpb.ReplicateConfiguration, error) {

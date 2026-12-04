@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -40,23 +41,39 @@ import (
 
 // repackInsertMessages encodes ordinary Insert rows without delete effects or CAS.
 func repackInsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, key message.IdempotencyKey) ([]message.MutableMessage, error) {
-	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, nil, key, nil, 0, message.MessageTypeInsert)
+	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, nil, key, nil, 0, message.MessageTypeInsert, nil, nil)
 }
 
 // repackUpsertMessages encodes rows with explicit delete effects and optional CAS.
 func repackUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64) ([]message.MutableMessage, error) {
-	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, cas, key, deletion, deleteTimestamp, message.MessageTypeUpsert)
+	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, cas, key, deletion, deleteTimestamp, message.MessageTypeUpsert, nil, nil)
 }
 
 // packInsertOrUpsertMessages builds one logical write per nonempty VChannel.
 // Partition placement is independent of the explicit Upsert deletion scope.
-func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64, typ message.MessageType) ([]message.MutableMessage, error) {
-	hashes, err := typeutil.HashPK2Channels(ids, channels)
+func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64, typ message.MessageType, route *routing.WriteRoute, filter *splitWriteRows) ([]message.MutableMessage, error) {
+	channels = route.ChannelNames(channels)
+	hashes, err := route.HashIndexes(ids, channels)
 	if err != nil {
 		return nil, err
 	}
 	source.HashValues = hashes
-	routing := groupRowsByChannel(hashes, len(channels))
+	grouped := groupRowsByChannel(hashes, len(channels))
+	var included []bool
+	if filter != nil {
+		included = make([]bool, len(hashes))
+		for channelIndex, channel := range channels {
+			physical := route.Target(channel).PhysicalWriteVChannel
+			selected := grouped[channelIndex][:0]
+			for _, row := range grouped[channelIndex] {
+				if filter.include(physical, row) {
+					included[row] = true
+					selected = append(selected, row)
+				}
+			}
+			grouped[channelIndex] = selected
+		}
+	}
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, err
@@ -74,16 +91,17 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 	viewSource := &msgpb.InsertRequest{NumRows: source.GetNumRows(), RowIDs: source.GetRowIDs(), Timestamps: source.GetTimestamps(), FieldsData: columns, Version: msgpb.InsertDataVersion_ColumnBased}
 	// Current Proxy deletes refer to preserved existing keys. Group their
 	// occurrences by VChannel in original delete order.
-	deleteOffsets, err := matchUpsertDeletes(ids, deletion.GetPrimaryKeys(), source.HashValues)
+	deleteOffsets, err := matchUpsertDeletesFiltered(ids, deletion.GetPrimaryKeys(), source.HashValues, included)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]message.MutableMessage, 0, len(channels))
 	for channelIndex, channel := range channels {
-		selected := routing[channelIndex]
+		selected := grouped[channelIndex]
 		if len(selected) == 0 {
 			continue
 		}
+		target := route.Target(channel)
 		rows, assignments, err := packInsertRows(source, ids, selected, key, partitions, partitionIndexes)
 		if err != nil {
 			return nil, err
@@ -95,21 +113,27 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 			if err != nil {
 				return nil, err
 			}
-			built, err = message.NewInsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).BuildMutable()
+			header := &message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}
+			if target.Preparing() {
+				ord := target.SplitTargetOrdinal
+				header.SplitTargetOrdinal = &ord
+				header.SplitTargetVchannel = target.LogicalVChannel
+			}
+			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key).BuildMutable()
 			if err != nil {
 				return nil, err
 			}
 		case message.MessageTypeUpsert:
 			body := &message.UpsertMessageBody{Rows: rows}
 			if cas != nil {
-				proof, ok := cas[channel]
+				proof, ok := cas[target.PhysicalWriteVChannel]
 				if !ok || proof == nil {
 					return nil, merr.WrapErrServiceInternalMsg("missing partial update CAS proof")
 				}
 				body.PartialUpdateCas = proof
 			}
 			offsets := deleteOffsets[uint32(channelIndex)]
-			body.DeleteEffects, err = packUpsertDeleteEffects(ctx, deletion, channel, deleteTimestamp, offsets)
+			body.DeleteEffects, err = packUpsertDeleteEffects(ctx, deletion, target.PhysicalWriteVChannel, deleteTimestamp, offsets)
 			if err != nil {
 				return nil, err
 			}
@@ -117,7 +141,13 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 			if err != nil {
 				return nil, err
 			}
-			builder := message.NewUpsertMessageBuilderV2().WithVChannel(channel).WithHeader(&message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key)
+			header := &message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}
+			if target.Preparing() {
+				ord := target.SplitTargetOrdinal
+				header.SplitTargetOrdinal = &ord
+				header.SplitTargetVchannel = target.LogicalVChannel
+			}
+			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipher(cipher).WithIdempotencyKey(key)
 			if body.PartialUpdateCas != nil {
 				builder.WithProperty("_puc", "")
 			}
@@ -253,31 +283,43 @@ func packInsertRows(source *msgstream.InsertMsg, ids *schemapb.IDs, selected []i
 // VChannel. channels comes from PK routing, so duplicate keys share a channel.
 // Appending in original delete order keeps occurrences ordered.
 func matchUpsertDeletes(inserted, deleted *schemapb.IDs, channels []uint32) (map[uint32][]int, error) {
+	return matchUpsertDeletesFiltered(inserted, deleted, channels, nil)
+}
+
+func matchUpsertDeletesFiltered(inserted, deleted *schemapb.IDs, channels []uint32, included []bool) (map[uint32][]int, error) {
 	if typeutil.GetSizeOfIDs(deleted) == 0 {
 		return nil, nil
 	}
 	offsets := make(map[uint32][]int)
 	byInt := make(map[int64]uint32)
+	keepInt := make(map[int64]bool)
 	byString := make(map[string]uint32)
+	keepString := make(map[string]bool)
 	for row, key := range inserted.GetIntId().GetData() {
 		byInt[key] = channels[row]
+		keepInt[key] = included == nil || included[row]
 	}
 	for row, key := range inserted.GetStrId().GetData() {
 		byString[key] = channels[row]
+		keepString[key] = included == nil || included[row]
 	}
 	for offset, key := range deleted.GetIntId().GetData() {
 		channel, ok := byInt[key]
 		if !ok {
 			return nil, merr.WrapErrServiceInternalMsg("Upsert deletion has no corresponding preserved row")
 		}
-		offsets[channel] = append(offsets[channel], offset)
+		if keepInt[key] {
+			offsets[channel] = append(offsets[channel], offset)
+		}
 	}
 	for offset, key := range deleted.GetStrId().GetData() {
 		channel, ok := byString[key]
 		if !ok {
 			return nil, merr.WrapErrServiceInternalMsg("Upsert deletion has no corresponding preserved row")
 		}
-		offsets[channel] = append(offsets[channel], offset)
+		if keepString[key] {
+			offsets[channel] = append(offsets[channel], offset)
+		}
 	}
 	return offsets, nil
 }
@@ -333,13 +375,45 @@ func repackDeleteMessages(
 	partitionName string,
 	dbName string,
 ) ([]*msgstream.DeleteMsg, int64, error) {
-	hashValues, err := typeutil.HashPK2Channels(primaryKeys, vChannels)
+	return packDeleteMessages(ctx, primaryKeys, vChannels, idAllocator, ts, collectionID, collectionName, partitionID, partitionName, dbName, nil, nil)
+}
+
+func packDeleteMessages(
+	ctx context.Context,
+	primaryKeys *schemapb.IDs,
+	vChannels []string,
+	idAllocator allocator.Interface,
+	ts uint64,
+	collectionID int64,
+	collectionName string,
+	partitionID int64,
+	partitionName string,
+	dbName string,
+	route *routing.WriteRoute,
+	filter *splitWriteRows,
+) ([]*msgstream.DeleteMsg, int64, error) {
+	vChannels = route.ChannelNames(vChannels)
+	hashValues, err := route.HashIndexes(primaryKeys, vChannels)
 	if err != nil {
 		return nil, 0, err
 	}
 	// Route first. Only the logical Delete quota splits a VChannel's keys;
 	// the WAL remains responsible for backend-size chunking of each message.
 	groups := groupRowsByChannel(hashValues, len(vChannels))
+	totalRows := 0
+	for channel, vchannel := range vChannels {
+		if filter != nil {
+			physical := route.Target(vchannel).PhysicalWriteVChannel
+			selected := groups[channel][:0]
+			for _, offset := range groups[channel] {
+				if filter.include(physical, offset) {
+					selected = append(selected, offset)
+				}
+			}
+			groups[channel] = selected
+		}
+		totalRows += len(groups[channel])
+	}
 	messages := make([]*msgstream.DeleteMsg, 0, len(vChannels))
 	maxDeleteSize := paramtable.Get().QuotaConfig.MaxDeleteSize.GetAsInt()
 	for channel, vchannel := range vChannels {
@@ -382,7 +456,7 @@ func repackDeleteMessages(
 			selected = selected[rows:]
 		}
 	}
-	return messages, int64(len(hashValues)), nil
+	return messages, int64(totalRows), nil
 }
 
 func idsByOffsets(ids *schemapb.IDs, rowOffsets []int) (*schemapb.IDs, error) {
