@@ -3952,7 +3952,7 @@ func resolveRequeryPoolSize(ratio float64, cpuNum int) int {
 	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio <= 0 {
 		panic("requeryPool ratios must be finite and positive")
 	}
-	size := math.Ceil(float64(max(1, cpuNum)) * ratio)
+	size := math.Ceil(float64(max(1, cpuNum)) * min(ratio, 4))
 	if size > math.MaxInt32 {
 		panic("resolved requeryPool size exceeds a positive 32-bit integer")
 	}
@@ -4887,7 +4887,7 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Formatter: func(v string) string {
 			return strconv.Itoa(resolveRequeryPoolSize(getAsFloat(v), hardware.GetCPUNum()))
 		},
-		Doc: "Go Requery concurrency and native worker count per effective CPU, rounded up to at least one; requires restart.",
+		Doc: "Go Requery concurrency and native worker count per effective CPU, rounded up to at least one and capped at 4 times the effective CPU count; requires restart.",
 	}
 	p.RequeryPoolConcurrency.Init(base.mgr)
 
