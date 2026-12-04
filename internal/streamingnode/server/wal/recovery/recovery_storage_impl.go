@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
@@ -255,6 +256,7 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		Notifier:     rs,
 		FlushBarrier: rs.flushBarrier,
 	})
+	rs.broadcastAck.prepareFence = rs.prepareFenceSeed
 	rs.setPersistenceAdmission(rs.persistence)
 	return rs
 }
@@ -267,6 +269,23 @@ func (rs *recoveryStorageImpl) setStaging(staging bool) {
 func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.PersistenceAdmission) {
 	rs.taskScheduler.admission = admission
 	rs.broadcastAck.setAdmission(admission)
+}
+
+// The resource-ordered broadcast acknowledgement retries this work on local
+// recovery as well as on the first delivery. The VChannel snapshot can persist
+// independently of the global checkpoint held by this acknowledgement.
+func (r *recoveryStorageImpl) prepareFenceSeed(ctx context.Context, msg message.ImmutableMessage) error {
+	h := message.MustAsImmutableFenceSplitMessageV2(msg).Header()
+	meta, err := r.writerCatalog.GetVChannelBase(ctx, r.channel.Name, msg.VChannel())
+	if err != nil {
+		return err
+	}
+	split := meta.GetSplit()
+	if split.GetSplitTaskId() != h.SplitTaskId || split.GetFenceTimeTick() == 0 {
+		r.notifyPersist()
+		return nodescheduler.ErrDelay
+	}
+	return splitseed.Export(ctx, resource.Resource().ChunkManager(), r.summaryManager, h.CollectionId, h.SplitTaskId, msg.VChannel(), split.FenceTimeTick, idempotencyview.LoadRetentionConfig().TTL, meta.GetIdempotencySeedRef())
 }
 
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.

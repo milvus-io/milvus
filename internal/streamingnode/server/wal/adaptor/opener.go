@@ -17,12 +17,14 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -362,6 +364,16 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.RecoveryStorage = rs
 
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
+	snapshot.SplitSeeds = make(map[string]*streamingpb.IdempotencySeed)
+	for vc, channel := range snapshot.WritePathRecovery.VChannels {
+		if ref := channel.Seed; ref != nil && ref.ExpireTs > param.LastTimeTickMessage.TimeTick() {
+			seed, err := splitseed.Read(ctx, resource.Resource().ChunkManager(), channel.CollectionID, ref.TaskId)
+			if err != nil {
+				return nil, err
+			}
+			snapshot.SplitSeeds[vc] = seed
+		}
+	}
 	param.InitialRecoverSnapshot = snapshot
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
@@ -391,7 +403,14 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		return nil, err
 	}
 
-	for vchannel := range snapshot.WritePathRecovery.VChannels {
+	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
+		split := state.Split
+		if split.GetState() == etcdpb.ShardState_ShardPreparingTarget || split.GetState() == etcdpb.ShardState_ShardRetired {
+			continue
+		}
+		if split.GetSourceVchannel() == vchannel && split.GetActivateTimeTick() > 0 {
+			param.MVCCManager.QueryMVCC().FenceReads(vchannel)
+		}
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)

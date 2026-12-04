@@ -86,6 +86,12 @@ func (i *appendInterceptor) DoAppend(
 		return appendOp(ctx, msg)
 	}
 	switch msg.MessageType() {
+	case message.MessageTypeActivateSplit:
+		id, err := appendOp(ctx, msg)
+		if err == nil && msg.VChannel() != message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+			i.state.targetHistoryStart.Update(msg.VChannel(), msg.TimeTick())
+		}
+		return id, err
 	case message.MessageTypeCommitTxn:
 		return i.appendCommit(ctx, msg, appendOp)
 	case message.MessageTypeRollbackTxn:

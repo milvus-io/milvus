@@ -74,6 +74,9 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 			return nil, err
 		}
 	}
+	if strong && manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewViewInvalidated("source shard %s was replaced by split targets", vchannel)
+	}
 	if currentMVCC.GrowingTimetick == 0 && currentMVCC.TransformingTimetick == 0 {
 		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
 	}
@@ -366,6 +369,9 @@ func (w *walAdaptorImpl) GetMVCCTimestamp(ctx context.Context, req *viewpb.GetMV
 func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vchannel string) (*viewpb.QueryPlanMVCC, error) {
 	switch mvcc := req.GetMvcc().(type) {
 	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
+		if w.param.MVCCManager.QueryMVCC().ReadsFenced(vchannel) {
+			return nil, viewerror.NewViewInvalidated("source shard %s was replaced by split targets", vchannel)
+		}
 		return w.resolveBarrierMVCC(ctx, vchannel, mvcc.BarrierMvcc)
 	case *viewpb.GetQueryPlanRequest_QueryPlanMvcc:
 		return mvcc.QueryPlanMvcc, nil

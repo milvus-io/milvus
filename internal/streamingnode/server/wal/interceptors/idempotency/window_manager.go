@@ -43,6 +43,7 @@ type cachedRecord struct {
 type windowManager struct {
 	mu           sync.Mutex
 	config       WindowConfig
+	seeds        map[string]*splitSeedWindow
 	windows      map[string]*Window
 	idleCounters map[string]struct{} // live VChannels with counters but no window
 	order        list.List
@@ -58,7 +59,7 @@ func newWindowManager(config WindowConfig) *windowManager {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &windowManager{config: config, windows: make(map[string]*Window), idleCounters: make(map[string]struct{})}
+	return &windowManager{config: config, seeds: make(map[string]*splitSeedWindow), windows: make(map[string]*Window), idleCounters: make(map[string]struct{})}
 }
 
 func (m *windowManager) newWindow(vchannel string) *Window {
@@ -288,6 +289,14 @@ func (m *windowManager) start() {
 			case <-m.stop:
 				return
 			case <-ticker.C:
+				now := m.config.Now()
+				m.mu.Lock()
+				for vc, seed := range m.seeds {
+					if !now.Before(seed.expiry) {
+						delete(m.seeds, vc)
+					}
+				}
+				m.mu.Unlock()
 				for {
 					m.mu.Lock()
 					removed := m.expireLocked(m.config.Now(), 256)

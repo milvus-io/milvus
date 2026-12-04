@@ -3,6 +3,7 @@ package mvcc
 import (
 	"context"
 	"iter"
+	"slices"
 	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -14,9 +15,10 @@ import (
 
 func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 	cm := &QueryMVCCManager{
-		through:   recoveryTimeTick,
-		frontiers: make(map[string]QueryVChannelMVCC),
-		pending:   make(map[string]uint64),
+		through:    recoveryTimeTick,
+		frontiers:  make(map[string]QueryVChannelMVCC),
+		pending:    make(map[string]uint64),
+		readFences: make(map[string]struct{}),
 	}
 	cm.throughNotifier.Advance(recoveryTimeTick)
 	return cm
@@ -28,6 +30,7 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
 	mu              sync.RWMutex
+	readFences      map[string]struct{}
 	frontiers       map[string]QueryVChannelMVCC
 	pending         map[string]uint64
 	pendingAll      uint64
@@ -46,6 +49,20 @@ func (cm *QueryMVCCManager) ApplyRecoveryBarrier(channel string, tick uint64) {
 	cm.throughNotifier.Advance(published)
 }
 
+// FenceReads rejects new Strong plans while old generation leases can drain.
+func (cm *QueryMVCCManager) FenceReads(channel string) {
+	cm.mu.Lock()
+	cm.readFences[channel] = struct{}{}
+	cm.mu.Unlock()
+}
+
+func (cm *QueryMVCCManager) ReadsFenced(channel string) bool {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	_, fenced := cm.readFences[channel]
+	return fenced
+}
+
 // ObserveAppend records completed, query-relevant writes without changing the
 // snapshot. A callback already covered by publication cannot recreate state,
 // including a delayed Create callback after an ordered Create/Drop prefix.
@@ -54,6 +71,9 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 		return
 	}
 	kind, channel, tick := msg.MessageType(), msg.VChannel(), msg.TimeTick()
+	if kind == message.MessageTypeActivateSplit && channel == message.MustAsMutableActivateSplitMessageV2(msg).Header().SourceVchannel {
+		cm.FenceReads(channel)
+	}
 	if kind != message.MessageTypeInsert && kind != message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg) {
 		return
 	}
@@ -179,11 +199,20 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 	if funcutil.IsControlChannel(channel) {
 		return
 	}
-	if kind == message.MessageTypeDropCollection {
+	if kind == message.MessageTypeRetireSplitShard || kind == message.MessageTypeDropCollection {
+		delete(cm.readFences, channel)
 		delete(cm.frontiers, channel)
 		return
 	}
 	current, live := cm.frontiers[channel]
+	activeTarget := kind == message.MessageTypeActivateSplit && slices.Contains(message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetTargetVchannels(), channel)
+	if kind == message.MessageTypeActivateSplit && message.MustAsImmutableActivateSplitMessageV2(msg).Header().SourceVchannel == channel {
+		cm.readFences[channel] = struct{}{}
+	}
+	if activeTarget && !live {
+		cm.frontiers[channel] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
+		return
+	}
 	if !live && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
 		return
 	}
