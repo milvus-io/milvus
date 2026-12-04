@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include "storage/AsyncFileIO.h"
+#include "storage/IoUringExecutor.h"
+#include "folly/io/async/EventBaseManager.h"
 #include "common/ChunkWritePlan.h"
 #include "storage/FileWriter.h"
 #include "storage/IndexEntryTarget.h"
@@ -321,6 +323,7 @@ std::array<std::atomic<int>, 8> native_priorities{};
 
 int
 InspectNativeSubmit(io_uring* ring) {
+    EXPECT_NE(folly::EventBaseManager::get()->getExistingEventBase(), nullptr);
     // Inspect exactly the SQEs the native backend prepared, before publishing.
     for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
         const auto& sqe = ring->sq.sqes[i & ring->sq.ring_mask];
@@ -366,6 +369,63 @@ HoldNativeSubmit(io_uring* ring) {
     return result;
 }
 }  // namespace
+
+TEST_F(PositionedFileWriterAsyncTest, NativeExecutorSupportsReadAndSync) {
+    IoUringExecutor executor;
+    const int initialized = executor.Init();
+    if (initialized == -ENOSYS || initialized == -EPERM ||
+        initialized == -EACCES || initialized == -EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable";
+    ASSERT_EQ(initialized, 0);
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
+    };
+    const std::string bytes = "eventbase-owned ring";
+    io_uring_sqe sqe{};
+    io_uring_prep_write(&sqe, fd, bytes.data(), bytes.size(), 0);
+    EXPECT_EQ(blockingWait(executor.Submit(sqe, {})), bytes.size());
+    io_uring_prep_fsync(&sqe, fd, 0);
+    EXPECT_EQ(blockingWait(executor.Submit(sqe, {})), 0);
+    std::string read(bytes.size(), '\0');
+    io_uring_prep_read(&sqe, fd, read.data(), read.size(), 0);
+    EXPECT_EQ(blockingWait(executor.Submit(sqe, {})), read.size());
+    EXPECT_EQ(read, bytes);
+    io_uring_prep_nop(&sqe);
+    std::vector<folly::coro::Task<int>> requests;
+    requests.reserve(160);
+    for (size_t i = 0; i < 160; ++i)
+        requests.push_back(executor.Submit(sqe, {}));
+    for (int result :
+         blockingWait(folly::coro::collectAllRange(std::move(requests))))
+        EXPECT_EQ(result, 0);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, NativeExecutorConcurrentCallers) {
+    IoUringExecutor executor;
+    const int initialized = executor.Init();
+    if (initialized == -ENOSYS || initialized == -EPERM ||
+        initialized == -EACCES || initialized == -EOPNOTSUPP)
+        GTEST_SKIP() << "io_uring unavailable";
+    ASSERT_EQ(initialized, 0);
+    std::vector<std::future<void>> callers;
+    callers.reserve(8);
+    for (size_t i = 0; i < 8; ++i) {
+        callers.push_back(std::async(std::launch::async, [&] {
+            io_uring_sqe sqe{};
+            io_uring_prep_nop(&sqe);
+            std::vector<folly::coro::Task<int>> requests;
+            requests.reserve(80);
+            for (size_t j = 0; j < 80; ++j)
+                requests.push_back(executor.Submit(sqe, {}));
+            for (int result : blockingWait(
+                     folly::coro::collectAllRange(std::move(requests))))
+                EXPECT_EQ(result, 0);
+        }));
+    }
+    for (auto& caller : callers) caller.get();
+}
 
 TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
     native_submit_calls = 0;

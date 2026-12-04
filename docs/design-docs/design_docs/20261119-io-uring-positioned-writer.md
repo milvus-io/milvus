@@ -23,13 +23,20 @@ permit suspends the coroutine instead of sleeping a worker thread.
 ## Submission and completion
 
 `AsyncFileIO` performs one write and returns bytes written or negative errno.
-On Linux it directly owns a liburing ring and one submission/completion thread.
-The ring has 128 entries; the shared coroutine semaphore bounds queued,
-submitted and not-yet-resumed requests to 64. A fixed-size queue transfers
-requests to the ring thread. An eventfd wakes it for new work, shutdown, and
-registered CQ completion notifications. The worker batches SQEs and consumes
-CQEs before resuming coroutine frames; it does not wait for a whole batch to
-complete before accepting more work. SQPOLL, IOPOLL and registered files are off.
+On Linux it prepares write SQEs and delegates them to `IoUringExecutor`, which
+owns a liburing ring driven by a `ScopedEventBaseThread`. The ring has 128
+entries; the executor semaphore bounds queued, submitted and not-yet-resumed
+requests to 64. EventBase dispatches cross-thread arrivals, and a loop callback
+batches submissions. A nonblocking eventfd registered with io_uring delivers
+completion notifications to an EventHandler. There is no custom blocking
+thread loop or cross-thread queue mutex. CQEs are consumed before coroutine
+frames resume. SQPOLL, IOPOLL and registered files are off.
+
+The executor copies an already prepared SQE and reserves its user_data for
+completion tracking. Its contract supports independent operations with exactly
+one CQE each, including read, write, fsync and nop; it does not support linked,
+multishot or completion-suppressed requests. Callers retain referenced buffers
+and fds until Submit completes. Business priority mapping belongs to AsyncFileIO.
 
 Each SQE carries BE-class ioprio 2/4/6 for HIGH/MIDDLE/LOW respectively. This is
 a kernel scheduling hint, not a throughput guarantee; buffered writeback does
@@ -43,8 +50,9 @@ propagate instead. After initialization, short submissions and EINTR are handled
 without duplicating accepted SQEs. A submission failure stops the backend,
 drains accepted requests, destroys the ring, and fails unaccepted work. Future
 requests report the terminal error; they are never replayed through pool.
-Individual CQE errors do not poison the ring. Shutdown wakes and joins the
-worker; callers must finish tasks before destroying the backend, writer or data.
+Individual CQE errors do not poison the ring. Shutdown detaches the handler and destroys the ring on its EventBase before
+stopping the worker; callers must finish tasks before destroying the backend,
+writer or data, and must destroy the executor outside its event thread.
 
 The writer obtains a shared write permit, prepares any direct-I/O alignment
 buffer, asynchronously acquires byte allowance, and submits chunks of at most
@@ -165,3 +173,21 @@ because it rejects the existing explicit
 Those internal exceptions are translated at WriteAtAsync; the static-check
 failure is not a passing verification result. Full QueryNode integration,
 real device priority effects, peak memory and throughput remain unverified.
+
+
+## EventBase integration validation (2026-12-04)
+
+The executor is now independent of AsyncFileIO and uses ScopedEventBaseThread,
+EventHandler and an EventBase loop callback. The final source passed CMake
+reconfiguration and the milvus_core target build/link. The standalone executable
+compiled from production sources passed 110 tests in five suites; eight native
+ring cases passed 100 repetitions (800 executions), with no skips. New checks
+verify submissions run on an EventBase thread, generic write/fsync/read/nop
+operations, and eight concurrent callers sharing the bounded executor. Existing
+partial-submission, failure, cancellation and ownership checks also passed.
+
+The error-boundary script still rejects the same eight explicit cancellation
+throws in LocalFileIOPool and PositionedFileWriter. Full verifiers and QueryNode
+integration are not established by this refactor. Initialization-failure
+injection, destruction racing live calls, and performance comparison remain
+unverified. The terminal submission-failure policy remains unchanged.
