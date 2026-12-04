@@ -46,7 +46,10 @@ func TestSplitFenceRequiresDurableL0FinalL1AndCurrentOwner(t *testing.T) {
 	msg := message.NewFenceSplitMessageBuilderV2().WithVChannel(source).WithHeader(&message.FenceSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: source, TargetVchannels: []string{"a", "b"}}).WithBody(&message.FenceSplitMessageBody{}).MustBuildMutable().WithTimeTick(fence).WithLastConfirmed(rmq.NewRmqID(40)).IntoImmutableMessage(rmq.NewRmqID(50))
 	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
 	meta := &streamingpb.VChannelMeta{Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, Split: &streamingpb.VChannelSplitState{SplitTaskId: 2, FenceTimeTick: fence}}
-	catalog.EXPECT().GetVChannelBase(mock.Anything, "p", source).Return(meta, nil)
+	var readErr error
+	catalog.EXPECT().GetVChannelBase(mock.Anything, "p", source).RunAndReturn(func(context.Context, string, string) (*streamingpb.VChannelMeta, error) {
+		return meta, readErr
+	})
 	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{PChannel: "p"})
 	require.NoError(t, err)
 	defer manager.Close()
@@ -90,6 +93,15 @@ func TestSplitFenceRequiresDurableL0FinalL1AndCurrentOwner(t *testing.T) {
 	meta.Split.FenceTimeTick = 0
 	require.ErrorIs(t, r.prepareFenceSeed(t.Context(), msg), nodescheduler.ErrDelay)
 	meta.State = streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+	require.NoError(t, r.prepareFenceSeed(t.Context(), msg))
+	// The retained fence ACK can outlive both the collection's final local
+	// tombstone and its recovery module. An unavailable catalog cannot supply
+	// that proof, even if its cached value is also empty.
+	meta = nil
+	module = nil
+	readErr = context.DeadlineExceeded
+	require.ErrorIs(t, r.prepareFenceSeed(t.Context(), msg), readErr)
+	readErr = nil
 	require.NoError(t, r.prepareFenceSeed(t.Context(), msg))
 	require.Equal(t, 2, attempts)
 }
