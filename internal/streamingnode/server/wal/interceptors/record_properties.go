@@ -57,8 +57,9 @@ func ChunkPayloadSize(recordBudget int) int {
 // CheckProperties enforces the property budget on a bounded physical WAL
 // record. Primary replicable DML uses half of PropertiesBudget so that
 // secondary CDC replay (adding _rh and rewriting _vc) fits under the full
-// PropertiesBudget at the same record budget. Internal control messages may use
-// any portion of recordBudget not occupied by their own payload record. A zero
+// PropertiesBudget at the same record budget. Empty-payload non-DML messages
+// (e.g. CreateSnapshot) never chunk and may use the full recordBudget, while
+// internal control messages panic if they exceed recordBudget. A zero
 // recordBudget denotes an unbounded backend.
 func CheckProperties(msg message.MutableMessage, recordBudget int) error {
 	if recordBudget <= 0 {
@@ -78,6 +79,12 @@ func CheckProperties(msg message.MutableMessage, recordBudget int) error {
 			// A normal rejection after schema/fence mutation would leave the live
 			// writer inconsistent with its WAL. Volatile confirmations bypass this.
 			panic(status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget"))
+		}
+		return nil
+	}
+	if !isDMLMessage(msg.MessageType()) && len(pb.GetPayload()) == 0 {
+		if propCost >= recordBudget {
+			return status.NewUnrecoverableError("WAL message properties exceed the configured physical record budget")
 		}
 		return nil
 	}
@@ -107,14 +114,18 @@ func isInternalControlMessage(typ message.MessageType) bool {
 	}
 }
 
-func isPrimaryReplicableDML(msg message.MutableMessage) bool {
-	if msg.ReplicateHeader() != nil || msg.IsUnreplicable() {
-		return false
-	}
-	switch msg.MessageType() {
+func isDMLMessage(typ message.MessageType) bool {
+	switch typ {
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		return true
 	default:
 		return false
 	}
+}
+
+func isPrimaryReplicableDML(msg message.MutableMessage) bool {
+	if msg.ReplicateHeader() != nil || msg.IsUnreplicable() {
+		return false
+	}
+	return isDMLMessage(msg.MessageType())
 }

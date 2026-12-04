@@ -124,14 +124,103 @@ func TestUpsertNestedColumnsSharePartitionSelection(t *testing.T) {
 	require.Equal(t, []float32{2, 12}, chosen[1].GetFloatVector().Data)
 }
 
+func TestUpsertReadRowsCompactNullableVectorExactCapacity(t *testing.T) {
+	const (
+		dim  = 4
+		rows = 6
+	)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true},
+	}}
+	// Partition 1: rows 0, 1 (all null)
+	// Partition 2: rows 2, 3 (one valid, one null)
+	// Partition 3: rows 4, 5 (all valid)
+	validData := []bool{false, false, true, false, true, true}
+	compactVecs := []float32{
+		2, 2, 2, 2,
+		4, 4, 4, 4,
+		5, 5, 5, 5,
+	}
+	version := int32(1)
+	header := &message.UpsertMessageHeader{
+		CollectionId:  1,
+		SchemaVersion: &version,
+		Partitions: []*message.PartitionSegmentAssignment{
+			{PartitionId: 1, Rows: 2},
+			{PartitionId: 2, Rows: 2},
+			{PartitionId: 3, Rows: 2},
+		},
+	}
+	body := &message.UpsertMessageBody{
+		Rows: &message.InsertRows{
+			PrimaryKeys:      &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 11, 12, 13, 14, 15}}}},
+			RowIdsEncoding:   &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{100, 101, 102, 103, 104, 105}}},
+			PartitionIndexes: []uint32{0, 0, 1, 1, 2, 2},
+			Columns: []*schemapb.FieldData{{
+				FieldId:   101,
+				Type:      schemapb.DataType_FloatVector,
+				ValidData: validData,
+				Field: &schemapb.FieldData_Vectors{
+					Vectors: &schemapb.VectorField{
+						Dim:  dim,
+						Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: compactVecs}},
+					},
+				},
+			}},
+		},
+	}
+	raw := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(header).WithBody(body).MustBuildMutable().WithTimeTick(42).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(44))
+	reader, _, ok := AsInsertRowsReader(raw)
+	require.True(t, ok)
+	selections, err := InsertSelections(context.Background(), raw)
+	require.NoError(t, err)
+	require.Len(t, selections, 3)
+
+	expectedValid := [][]bool{{false, false}, {true, false}, {true, true}}
+	expectedData := [][]float32{
+		{},
+		{2, 2, 2, 2},
+		{4, 4, 4, 4, 5, 5, 5, 5},
+	}
+	for i, sel := range selections {
+		part, err := reader.ReadRows(context.Background(), schema, sel)
+		require.NoError(t, err)
+		vecField := part.FieldsData[0]
+		require.Equal(t, expectedValid[i], vecField.GetValidData())
+		got := vecField.GetVectors().GetFloatVector().GetData()
+		require.Equal(t, expectedData[i], got)
+		require.Equal(t, len(expectedData[i]), cap(got), "partition %d must reserve exact valid vector capacity", i)
+	}
+}
+
 func BenchmarkUpsertConsumerScatter(b *testing.B) {
 	const rows = 1024
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
-	for _, partitions := range []int{1, 8} {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		{FieldID: 102, Name: "nullable_vec", DataType: schemapb.DataType_FloatVector, Nullable: true},
+	}}
+	nullableValid := make([]bool, rows)
+	validCount := 0
+	for i := range nullableValid {
+		if i%2 == 0 {
+			nullableValid[i] = true
+			validCount++
+		}
+	}
+	for _, partitions := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("partitions_%d", partitions), func(b *testing.B) {
 			version := int32(1)
 			header := &message.UpsertMessageHeader{CollectionId: 1, SchemaVersion: &version}
-			body := &message.UpsertMessageBody{Rows: &message.InsertRows{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: make([]int64, rows)}}}, RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: make([]int64, rows)}}, Columns: []*schemapb.FieldData{{FieldId: 101, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 128, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, rows*128)}}}}}}}}
+			body := &message.UpsertMessageBody{Rows: &message.InsertRows{
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: make([]int64, rows)}}},
+				RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: make([]int64, rows)}},
+				Columns: []*schemapb.FieldData{
+					{FieldId: 101, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 128, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, rows*128)}}}}},
+					{FieldId: 102, Type: schemapb.DataType_FloatVector, ValidData: nullableValid, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 128, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, validCount*128)}}}}},
+				},
+			}}
 			for i := 0; i < partitions; i++ {
 				header.Partitions = append(header.Partitions, &message.PartitionSegmentAssignment{PartitionId: int64(i + 1), Rows: rows / uint64(partitions)})
 			}

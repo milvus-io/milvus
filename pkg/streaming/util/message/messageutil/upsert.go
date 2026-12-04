@@ -109,7 +109,7 @@ func (r *insertRowsReader) ReadRows(ctx context.Context, schema *schemapb.Collec
 		result.RowIDs[i] = source.RowIDs[row]
 		result.Timestamps[i] = tt
 	}
-	result.FieldsData = typeutil.PrepareResultFieldData(source.GetFieldsData(), int64(len(rows)))
+	result.FieldsData = make([]*schemapb.FieldData, len(source.GetFieldsData()))
 	for index, field := range source.GetFieldsData() {
 		physical := rows
 		valid := typeutil.GetFieldDataValidData(field)
@@ -143,7 +143,9 @@ func (r *insertRowsReader) ReadRows(ctx context.Context, schema *schemapb.Collec
 				}
 			}
 		}
-		typeutil.AppendFieldDataByColumn(result.FieldsData[index], field, physical, rows)
+		dst := typeutil.PrepareFieldData(field, int64(len(rows)), int64(len(physical)))
+		result.FieldsData[index] = dst
+		typeutil.AppendFieldDataByColumn(dst, field, physical, rows)
 		if field.GetType() == schemapb.DataType_SparseFloatVector {
 			// Row selection preserves the source dimension bounds, including empty selections.
 			vectors := result.FieldsData[index].GetVectors()

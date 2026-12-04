@@ -143,3 +143,26 @@ func TestMinimumNormalizedBudgetAdmitsControlMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyPayloadNonDMLUsesFullRecordBudget(t *testing.T) {
+	msg := message.NewCreateSnapshotMessageBuilderV2().
+		WithVChannel("v").
+		WithHeader(&message.CreateSnapshotMessageHeader{
+			CollectionId: 10,
+			Name:         "snap",
+			Description:  strings.Repeat("d", 30*1024),
+		}).
+		WithBody(&message.CreateSnapshotMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(2).
+		WithLastConfirmed(walimplstest.NewTestMessageID(1))
+	require.Empty(t, msg.IntoMessageProto().GetPayload())
+	// Encoded 30 KiB description exceeds the 64 KiB chunkable PropertiesBudget,
+	// but fits comfortably in the default 2 MiB physical record budget.
+	require.NoError(t, interceptors.CheckProperties(msg, 2*1024*1024-64*1024))
+	// When the physical record budget itself is smaller than the encoded header,
+	// CheckProperties rejects with UnrecoverableError rather than panicking.
+	err := interceptors.CheckProperties(msg, 64*1024)
+	require.ErrorContains(t, err, "properties")
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+}
