@@ -17,6 +17,8 @@
 package metacache
 
 import (
+	"github.com/bytedance/mockey"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -47,4 +49,38 @@ func TestSplitDescribeRefreshUsesCoherentImage(t *testing.T) {
 	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: fresh}, nil).Once()
 	_, _, err = cache.describeCollection(t.Context(), "db", "c", 0)
 	require.Error(t, err)
+}
+
+// The first Prepare publishes both logical children while preserving epoch zero
+// and source-only reads. Fill the actual cache used by Insert/Upsert/Drop.
+func TestPrepareCachesInitialReadEpoch(t *testing.T) {
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+	schema := &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
+	desc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"s"}, Schema: schema}
+	info, err := NewSchemaInfo(schema)
+	require.NoError(t, err)
+	wal, client := &schemaTestWAL{}, &schemaTestClient{}
+	p := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer p.UnPatch()
+	p = mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+	defer p.UnPatch()
+	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
+	defer p.UnPatch()
+	image := &messagespb.SplitRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(desc, nil).Twice()
+	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: desc, Routing: image}, nil).Twice()
+	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
+	require.NoError(t, err)
+	require.Zero(t, coll.ReadShardEpoch)
+	require.Equal(t, []string{"s"}, coll.ReadVChannels)
+	for _, child := range []string{"a", "b"} {
+		require.Equal(t, "s", coll.WriteRoute.Target(child).PhysicalWriteVChannel)
+	}
+	cache.RemoveCollectionsByID(t.Context(), 12)
+	image.PublishedShardTopology.ReadVchannels = nil
+	_, err = cache.GetCollectionInfo(t.Context(), "db", "c", 12)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
