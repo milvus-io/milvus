@@ -6511,3 +6511,75 @@ func TestSnapshotManager_ListSnapshots_DeterministicComparisons(t *testing.T) {
 		assert.Equal(t, []string{"a", "b", "old"}, snapshotSummaryNames(infos))
 	}
 }
+
+func TestSnapshotManager_HandleExternalRestoreSourceError_RedactsSecretsAndPreservesCreatesCollection(t *testing.T) {
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	var captured *datapb.CopySegmentJob
+	mAddJob := mockey.Mock((*copysegment.Meta).AddJob).To(
+		func(_ *copysegment.Meta, _ context.Context, job copysegment.CopySegmentJob) error {
+			captured = job.(*copysegment.Job).CopySegmentJob
+			return nil
+		}).Build()
+	defer mAddJob.UnPatch()
+
+	sm := &Manager{
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	rawErr := merr.WrapErrDataIntegrityMsg(
+		"S3 403 InvalidAccessKeyId for access_key_id=%s access_key_value=%s", secretKey, secretVal)
+
+	jobID, err := sm.handleExternalRestoreSourceError(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		externalSpec,
+		200,
+		701,
+		"failed to read external snapshot data",
+		rawErr,
+		&restorePublication{createsCollection: true},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, int64(701), jobID)
+	require.NotNil(t, captured)
+	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, captured.GetState())
+	assert.True(t, captured.GetCreatesCollection())
+	assert.NotContains(t, captured.GetReason(), secretKey)
+	assert.NotContains(t, captured.GetReason(), secretVal)
+	assert.Contains(t, captured.GetReason(), "<redacted>")
+}
+
+func TestSnapshotManager_HandleExternalRestoreSourceError_RedactsTransientError(t *testing.T) {
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	sm := &Manager{}
+	transientErr := merr.WrapErrIoFailedReason("s3://bucket/path", "503 timeout access_key_id="+secretKey+" access_key_value="+secretVal)
+
+	jobID, err := sm.handleExternalRestoreSourceError(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		externalSpec,
+		200,
+		702,
+		"failed to read external snapshot data",
+		transientErr,
+	)
+	require.Error(t, err)
+	assert.Zero(t, jobID)
+	assert.True(t, errors.Is(err, merr.ErrIoFailed))
+	assert.Equal(t, merr.Code(merr.ErrIoFailed), merr.Code(err))
+	assert.NotContains(t, err.Error(), secretKey)
+	assert.NotContains(t, err.Error(), secretVal)
+	assert.Contains(t, err.Error(), "<redacted>")
+	status := merr.Status(err)
+	assert.NotContains(t, status.GetReason(), secretKey)
+	assert.NotContains(t, status.GetReason(), secretVal)
+}
