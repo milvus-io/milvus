@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -94,6 +95,7 @@ func walMessageSizeFormatter(key string, defaultSize int) func(string) string {
 
 // ServiceParam is used to quickly and easily access all basic service configurations.
 type ServiceParam struct {
+	TLSAllowedPath  ParamItem `refreshable:"false"`
 	LocalStorageCfg LocalStorageConfig
 	MetaStoreCfg    MetaStoreConfig
 	EtcdCfg         EtcdConfig
@@ -109,6 +111,25 @@ type ServiceParam struct {
 
 func (p *ServiceParam) init(bt *BaseTable) {
 	p.LocalStorageCfg.Init(bt)
+	localStoragePath := p.LocalStorageCfg.Path.GetValue()
+	p.TLSAllowedPath = ParamItem{
+		Key:          "tls.allowedPath",
+		Version:      "2.6.0",
+		DefaultValue: "",
+		Forbidden:    true,
+		Export:       true,
+		Doc:          "Admission base for request-selected TLS files, used by the gRPC tokenizer. Empty uses localStorage.path/tls. Existing schemas retain their paths. Keep separate from dictionary and file-resource directories. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "tls")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("tls.allowedPath must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
+	}
+	p.TLSAllowedPath.Init(bt.mgr)
 	p.MetaStoreCfg.Init(bt)
 	p.EtcdCfg.Init(bt)
 	p.TiKVCfg.Init(bt)
@@ -118,7 +139,7 @@ func (p *ServiceParam) init(bt *BaseTable) {
 	p.KafkaCfg.Init(bt)
 	p.RocksmqCfg.Init(bt)
 	p.MinioCfg.Init(bt)
-	p.ProfileCfg.init(bt, p.LocalStorageCfg.Path.GetValue())
+	p.ProfileCfg.init(bt, &p.LocalStorageCfg)
 }
 
 func (p *ServiceParam) RocksmqEnable() bool {
@@ -458,6 +479,26 @@ func (p *EtcdConfig) GetAll() map[string]string {
 	}
 }
 
+// NewClient opens a client owned by the caller. For remote etcd, ctx bounds the client's lifetime.
+func (p *EtcdConfig) NewClient(ctx context.Context) (*clientv3.Client, error) {
+	opts := append(p.ClientOptions(), func(cfg *clientv3.Config) { cfg.Context = ctx })
+	return etcd.CreateEtcdClient(p.UseEmbedEtcd.GetAsBool(), p.EtcdEnableAuth.GetAsBool(),
+		p.EtcdAuthUserName.GetValue(), p.EtcdAuthPassword.GetValue(), p.EtcdUseSSL.GetAsBool(),
+		p.Endpoints.GetAsStrings(), p.EtcdTLSCert.GetValue(), p.EtcdTLSKey.GetValue(),
+		p.EtcdTLSCACert.GetValue(), p.EtcdTLSMinVersion.GetValue(), opts...)
+}
+
+// NewClientAtStartup retries temporary dial and authentication-service failures.
+func (p *EtcdConfig) NewClientAtStartup(ctx context.Context) (*clientv3.Client, error) {
+	var client *clientv3.Client
+	err := etcd.RetryAtStartup(ctx, func() error {
+		var err error
+		client, err = p.NewClient(ctx)
+		return err
+	})
+	return client, err
+}
+
 func (p *EtcdConfig) ClientOptions() []etcd.ClientOption {
 	dialTimeout := p.DialTimeout.GetAsDuration(time.Millisecond)
 	dialKeepAliveTime := p.DialKeepAliveTime.GetAsDuration(time.Millisecond)
@@ -657,6 +698,12 @@ It is recommended to change this parameter before starting Milvus for the first 
 		Export:    true,
 	}
 	p.Path.Init(base.mgr)
+}
+
+// startupPath is the canonical root shared by all derived storage paths.
+// Runtime overrides of other settings cannot move existing local files.
+func (p *LocalStorageConfig) startupPath() string {
+	return *p.Path.frozenValue.Load()
 }
 
 func formatLocalStoragePath(value string) string {
@@ -1477,6 +1524,12 @@ Valid values: [auto, enable, disable]`,
 }
 
 // /////////////////////////////////////////////////////////////////////////////
+// PulsarProducerAccessModeExclusive is the default producer access mode for Pulsar WALs.
+const PulsarProducerAccessModeExclusive = "exclusive"
+
+// PulsarProducerAccessModeExclusiveWithFencing opts in to fencing on supported direct brokers.
+const PulsarProducerAccessModeExclusiveWithFencing = "exclusiveWithFencing"
+
 // --- pulsar ---
 type PulsarConfig struct {
 	Address            ParamItem `refreshable:"false"`
@@ -1758,11 +1811,14 @@ If this option is zero or negative, it will be ignored and the default value (10
 	p.ProducerAccessMode = ParamItem{
 		Key:          "pulsar.producerAccessMode",
 		Version:      "3.0.2",
-		DefaultValue: "exclusive",
-		Doc: `The access mode of the pulsar producer that a streaming node creates for a wal topic, shared or exclusive.
-exclusive: the producer creation fails while another producer is connected to the topic, and the streaming node retries it.
+		DefaultValue: PulsarProducerAccessModeExclusive,
+		Doc: `The access mode of the pulsar producer that a streaming node creates for a wal topic, shared, exclusive or exclusiveWithFencing.
+exclusive: the producer creation fails while another producer is connected to the topic, and the streaming coord retries the assignment.
+exclusiveWithFencing: opt in to evicting the current producer. The SDK uses fencing only on a direct broker confirmed to run Pulsar 2.11.0 or later; older or unknown versions and proxy connections use exclusive.
+An established fencing producer reconnects with exclusive access and its existing epoch so it cannot evict a newer owner.
 shared: multiple producers can write to the topic at the same time.
-exclusive access is enforced by pulsar broker 2.8.0 or later.`,
+exclusive access is enforced by pulsar broker 2.8.0 or later.
+Use the same mode on streaming coord and streaming nodes. Requires restart.`,
 		Export: true,
 	}
 	p.ProducerAccessMode.Init(base.mgr)
@@ -1771,9 +1827,10 @@ exclusive access is enforced by pulsar broker 2.8.0 or later.`,
 		Key:          "pulsar.producerCreateTimeout",
 		Version:      "3.0.2",
 		DefaultValue: "1m",
-		Doc: `The max time that a streaming node retries creating the pulsar producer when it opens a wal, 1m by default.
+		Doc: `The deadline for creating the pulsar producer when opening a wal, 1m by default.
 It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
-When it is exceeded, the wal open fails and the streaming coord retries the assignment later. 0 disables the limit.`,
+Checked before and after a single creation attempt; the SDK call may return after this deadline.
+A failed or expired open is retried by the streaming coord with a new assignment. 0 disables the deadline.`,
 		Export: true,
 	}
 	p.ProducerCreateTimeout.Init(base.mgr)
@@ -2376,10 +2433,12 @@ type ProfileConfig struct {
 }
 
 func (p *ProfileConfig) Init(base *BaseTable) {
-	p.init(base, formatLocalStoragePath(base.GetWithDefault("localStorage.path", defaultLocalStoragePath)))
+	var storage LocalStorageConfig
+	storage.Init(base)
+	p.init(base, &storage)
 }
 
-func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
+func (p *ProfileConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 	p.PprofPath = ParamItem{
 		Key:          "profile.pprof.path",
 		Version:      "2.5.5",
@@ -2387,7 +2446,7 @@ func (p *ProfileConfig) init(base *BaseTable, localStoragePath string) {
 		Doc:          "The folder that storing pprof files, by default will use localStoragePath/pprof",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
-				return path.Join(localStoragePath, "pprof")
+				return path.Join(storage.startupPath(), "pprof")
 			}
 			return v
 		},

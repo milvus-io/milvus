@@ -2143,6 +2143,57 @@ func TestCreateIndex(t *testing.T) {
 	}
 }
 
+func TestCreateIndexSuccessHints(t *testing.T) {
+	paramtable.Init()
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	for _, collectionCreate := range []bool{false, true} {
+		for _, withHints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("collection=%t/hints=%t", collectionCreate, withHints), func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+					if withHints {
+						return merr.Success("JSON flat index ignored"), nil
+					}
+					return merr.Success(), nil
+				}).Twice()
+				body := map[string]interface{}{
+					"collectionName": DefaultCollectionName,
+					"indexParams": []map[string]interface{}{
+						{"fieldName": "metadata", "indexName": "metadata_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+						{"fieldName": "attributes", "indexName": "attributes_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+					},
+				}
+				path := versionalV2(IndexCategory, CreateAction)
+				if collectionCreate {
+					path = versionalV2(CollectionCategory, CreateAction)
+					mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					body["schema"] = map[string]interface{}{"fields": []map[string]interface{}{
+						{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+						{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": map[string]int{"dim": 2}},
+						{"fieldName": "metadata", "dataType": "JSON"},
+						{"fieldName": "attributes", "dataType": "JSON"},
+					}}
+				}
+				payload, err := json.Marshal(body)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				initHTTPServerV2(mp, false).ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload)))
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, int64(0), gjson.GetBytes(w.Body.Bytes(), HTTPReturnCode).Int())
+				message := gjson.GetBytes(w.Body.Bytes(), HTTPReturnMessage)
+				if withHints {
+					assert.Equal(t, `field "metadata", index "metadata_flat": JSON flat index ignored; field "attributes", index "attributes_flat": JSON flat index ignored`, message.String())
+				} else {
+					assert.False(t, message.Exists())
+				}
+			})
+		}
+	}
+}
+
 func TestCompact(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -5247,11 +5298,11 @@ func TestRESTV2AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -5308,11 +5359,11 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -7324,9 +7375,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7340,15 +7389,14 @@ func TestCommitImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7361,7 +7409,6 @@ func TestCommitImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7369,11 +7416,10 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().CommitImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7497,9 +7543,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7513,15 +7557,14 @@ func TestAbortImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7534,7 +7577,6 @@ func TestAbortImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7542,11 +7584,10 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().AbortImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())

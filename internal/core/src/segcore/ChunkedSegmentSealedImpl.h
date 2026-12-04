@@ -67,7 +67,7 @@
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "mmap/Types.h"
 #include "pb/common.pb.h"
 #include "pb/index_cgo_msg.pb.h"
@@ -122,6 +122,65 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
                               const SegmentLoadInfo& load_info,
                               const std::string& struct_name,
                               int64_t segment_id);
+
+// Per-generation runtime state. All sealed index families share one
+// inventory; its slots and metadata are copied and published together.
+//
+// Array offsets remain column-derived runtime state: column load builds them,
+// struct fields share them, and column release/reopen replaces them. Do not
+// capture them in an index reader; a surviving reader could otherwise use a
+// stale mapping after column replacement.
+struct RuntimeResourceState {
+    std::unordered_map<FieldId, std::shared_ptr<ChunkStorage>> fields;
+    std::unordered_map<std::string, std::shared_ptr<StructElementOffsetsSealed>>
+        struct_to_element_offsets;
+    std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>
+        struct_element_offsets_map;
+    IndexInventory indexes;
+    uint64_t next_local_index_registration_id{0};
+    std::unordered_map<FieldId, std::shared_ptr<const VecIndexConfig>>
+        vec_binlog_config;
+    std::unordered_map<FieldId, std::string> text_lob_paths;
+    std::unordered_map<
+        FieldId,
+        std::shared_ptr<milvus::cachinglayer::CacheSlot<index::JsonKeyStats>>>
+        json_stats;
+    std::shared_ptr<milvus_storage::api::Reader> reader;
+    std::shared_ptr<TimestampData> timestamps;
+    std::shared_ptr<const TimestampIndex> timestamp_index;
+    std::shared_ptr<CacheSlot<storagev2translator::TimestampIndexCell>>
+        timestamp_index_slot;
+    std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>> pk_index_slot;
+    std::shared_ptr<const OffsetMap> virtual_pk2offset;
+    std::unordered_set<FieldId> mmap_field_ids;
+    std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
+        variable_fields_avg_size;
+    // Sealed geometry caches are part of the immutable runtime snapshot.
+    // A replace/reopen stages the new column and cache in the same clone,
+    // then publishes both with one atomic PublishedSegmentState swap.
+    std::unordered_map<FieldId,
+                       std::shared_ptr<milvus::exec::SimpleGeometryCache>>
+        geometry_caches;
+    int64_t row_count{0};
+};
+
+struct PublishedSegmentState {
+    exec::ExprCacheGenerationPtr expr_cache_generation =
+        std::make_shared<exec::ExprCacheGeneration>();
+    SealedFieldLayoutPtr fields;
+    std::shared_ptr<const SegmentLoadInfo> load_info;
+    std::shared_ptr<const RuntimeResourceState> runtime;
+    Timestamp commit_ts{0};
+    bool use_take_for_output{false};
+    bool system_field_ready{false};
+    BitsetType published_index_ready_bitset;
+    BitsetType published_binlog_index_ready_bitset;
+    std::unordered_map<FieldId, bool> published_index_has_raw_data;
+    BitsetType field_data_ready_bitset;
+    BitsetType index_ready_bitset;
+    BitsetType binlog_index_bitset;
+    std::unordered_map<FieldId, bool> index_has_raw_data;
+};
 
 class ChunkedSegmentSealedImpl : public SegmentSealed {
     friend class CommitTimestampV2TestAccess;
@@ -350,69 +409,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     uint64_t
     GetCommitTimestamp() const override;
 
-    struct RuntimeResourceState;
-
-    // Per-generation runtime state. All sealed index families share one
-    // inventory; its slots and metadata are copied and published together.
-    //
-    // Array offsets remain column-derived runtime state: column load builds them,
-    // struct fields share them, and column release/reopen replaces them. Do not
-    // capture them in an index reader; a surviving reader could otherwise use a
-    // stale mapping after column replacement.
-    struct RuntimeResourceState {
-        std::unordered_map<FieldId, std::shared_ptr<ChunkedColumnInterface>>
-            fields;
-        std::unordered_map<std::string,
-                           std::shared_ptr<StructElementOffsetsSealed>>
-            struct_to_element_offsets;
-        std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>
-            struct_element_offsets_map;
-        IndexInventory indexes;
-        uint64_t next_local_index_registration_id{0};
-        std::unordered_map<FieldId, std::shared_ptr<const VecIndexConfig>>
-            vec_binlog_config;
-        std::unordered_map<FieldId, std::string> text_lob_paths;
-        std::unordered_map<FieldId,
-                           std::shared_ptr<milvus::cachinglayer::CacheSlot<
-                               index::JsonKeyStats>>>
-            json_stats;
-        std::shared_ptr<milvus_storage::api::Reader> reader;
-        std::shared_ptr<TimestampData> timestamps;
-        std::shared_ptr<const TimestampIndex> timestamp_index;
-        std::shared_ptr<CacheSlot<storagev2translator::TimestampIndexCell>>
-            timestamp_index_slot;
-        std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>>
-            pk_index_slot;
-        std::shared_ptr<const OffsetMap> virtual_pk2offset;
-        std::unordered_set<FieldId> mmap_field_ids;
-        std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
-            variable_fields_avg_size;
-        // Sealed geometry caches are part of the immutable runtime snapshot.
-        // A replace/reopen stages the new column and cache in the same clone,
-        // then publishes both with one atomic PublishedSegmentState swap.
-        std::unordered_map<FieldId,
-                           std::shared_ptr<milvus::exec::SimpleGeometryCache>>
-            geometry_caches;
-        int64_t row_count{0};
-    };
-
-    struct PublishedSegmentState {
-        exec::ExprCacheGenerationPtr expr_cache_generation =
-            std::make_shared<exec::ExprCacheGeneration>();
-        SealedFieldLayoutPtr fields;
-        std::shared_ptr<const SegmentLoadInfo> load_info;
-        std::shared_ptr<const RuntimeResourceState> runtime;
-        Timestamp commit_ts{0};
-        bool use_take_for_output{false};
-        bool system_field_ready{false};
-        BitsetType published_index_ready_bitset;
-        BitsetType published_binlog_index_ready_bitset;
-        std::unordered_map<FieldId, bool> published_index_has_raw_data;
-        BitsetType field_data_ready_bitset;
-        BitsetType index_ready_bitset;
-        BitsetType binlog_index_bitset;
-        std::unordered_map<FieldId, bool> index_has_raw_data;
-    };
+    using RuntimeResourceState = milvus::segcore::RuntimeResourceState;
+    using PublishedSegmentState = milvus::segcore::PublishedSegmentState;
 
     struct StateDelta {
         std::optional<SealedFieldLayoutPtr> fields;
@@ -697,12 +695,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
-    prefetch_chunks(milvus::OpContext* op_ctx,
-                    FieldId field_id,
-                    const std::vector<int64_t>& chunk_ids) const override;
-
-    void
-    prefetch_chunks(milvus::OpContext* op_ctx, FieldId field_id) const override;
+    PrefetchTimestamps(milvus::OpContext* op_ctx) const override;
 
     void
     prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const override;
@@ -732,12 +725,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                  int64_t count,
                                  TargetBitmapView valid_result) const override;
 
-    std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field_id) const override {
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const override {
         return get_column(field_id);
     }
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override;
 
  protected:
@@ -881,26 +874,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // PublishedSegmentState swap exposes both and a failed reopen exposes
     // neither. Returns nullptr only if the caller decides not to build.
     std::shared_ptr<milvus::exec::SimpleGeometryCache>
-    BuildGeometryCacheDetached(
-        milvus::OpContext* op_ctx,
-        FieldId field_id,
-        const std::shared_ptr<ChunkedColumnInterface>& column);
+    BuildGeometryCacheDetached(milvus::OpContext* op_ctx,
+                               FieldId field_id,
+                               const std::shared_ptr<ChunkStorage>& column);
 
  private:
     void
-    init_storage_v2_timestamp_index(
-        const std::shared_ptr<ChunkedColumnInterface>& column,
-        size_t num_rows,
-        const std::string& warmup_policy,
-        RuntimeResourceState* runtime);
+    init_storage_v2_timestamp_index(const std::shared_ptr<ChunkStorage>& column,
+                                    size_t num_rows,
+                                    const std::string& warmup_policy,
+                                    RuntimeResourceState* runtime);
 
     template <typename PK>
     void
-    search_sorted_pk_range_impl(
-        proto::plan::OpType op,
-        const PK& target,
-        const std::shared_ptr<ChunkedColumnInterface>& pk_column,
-        BitsetTypeView& bitset) const {
+    search_sorted_pk_range_impl(proto::plan::OpType op,
+                                const PK& target,
+                                const std::shared_ptr<ChunkStorage>& pk_column,
+                                BitsetTypeView& bitset) const {
         const auto num_chunk = pk_column->num_chunks();
         if (num_chunk == 0) {
             return;
@@ -994,7 +984,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         bool lower_inclusive,
         const PK& upper_val,
         bool upper_inclusive,
-        const std::shared_ptr<ChunkedColumnInterface>& pk_column,
+        const std::shared_ptr<ChunkStorage>& pk_column,
         BitsetTypeView& bitset) const {
         const auto num_chunk = pk_column->num_chunks();
         if (num_chunk == 0) {
@@ -1067,8 +1057,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     std::optional<int64_t>
     find_sorted_pk_doc_offset(
-        const PK& pk,
-        const std::shared_ptr<ChunkedColumnInterface>& pk_column) const {
+        const PK& pk, const std::shared_ptr<ChunkStorage>& pk_column) const {
         milvus::OpContext op_ctx;
         op_ctx.runtime_load_priority =
             milvus::proto::common::LoadPriority::HIGH;
@@ -1086,7 +1075,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     search_pks_with_two_pointers_impl(
         BitsetTypeView& bitset,
         const std::vector<PkType>& pks,
-        const std::shared_ptr<ChunkedColumnInterface>& pk_column) const {
+        const std::shared_ptr<ChunkStorage>& pk_column) const {
         // TODO: we should sort pks during plan generation
         std::vector<PK> sorted_pks;
         sorted_pks.reserve(pks.size());
@@ -1153,7 +1142,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     std::tuple<int, int, bool>
     pk_lower_bound(const PK& pk,
-                   const ChunkedColumnInterface* pk_column,
+                   const ChunkStorage* pk_column,
                    const std::vector<PinWrapper<Chunk*>>& all_chunk_pins,
                    int from_chunk_id = 0) const {
         const auto num_chunk = pk_column->num_chunks();
@@ -1274,7 +1263,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     std::tuple<int, int>
     find_last_pk_position(const PK& pk,
-                          const ChunkedColumnInterface* pk_column,
+                          const ChunkStorage* pk_column,
                           const std::vector<PinWrapper<Chunk*>>& all_chunk_pins,
                           int first_chunk_id,
                           int first_in_chunk_offset) const {
@@ -1347,14 +1336,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     template <typename S, typename T = S, typename SetValidity>
     static void
-    bulk_subscript_impl(const ChunkedColumnInterface::TakeResult& take,
+    bulk_subscript_impl(const ColumnInterface::TakeResult& take,
                         T* dst_raw,
                         SetValidity&& set_validity);
 
     static void
     bulk_subscript_impl(milvus::OpContext* op_ctx,
                         int64_t element_sizeof,
-                        ChunkedColumnInterface* field,
+                        ChunkStorage* field,
                         const int64_t* seg_offsets,
                         int64_t count,
                         void* dst_raw);
@@ -1362,19 +1351,19 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename S, typename SetValidity>
     static void
     bulk_subscript_ptr_impl(
-        const ChunkedColumnInterface::TakeResult& take,
+        const ColumnInterface::TakeResult& take,
         google::protobuf::RepeatedPtrField<std::string>* dst_raw,
         SetValidity&& set_validity);
 
     template <typename S, typename T = S, typename SetValidity>
     static void
-    bulk_subscript_ptr_impl(const ChunkedColumnInterface::TakeResult& take,
+    bulk_subscript_ptr_impl(const ColumnInterface::TakeResult& take,
                             T* dst,
                             SetValidity&& set_validity);
 
     template <typename T, typename SetValidity>
     static void
-    bulk_subscript_array_impl(const ChunkedColumnInterface::TakeResult& take,
+    bulk_subscript_array_impl(const ColumnInterface::TakeResult& take,
                               google::protobuf::RepeatedPtrField<T>* dst,
                               SetValidity&& set_validity);
 
@@ -1382,7 +1371,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     static void
     bulk_subscript_vector_array_impl(
         milvus::OpContext* op_ctx,
-        const ChunkedColumnInterface* column,
+        const ChunkStorage* column,
         const int64_t* seg_offsets,
         int64_t count,
         google::protobuf::RepeatedPtrField<T>* dst);
@@ -1394,7 +1383,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     bulk_subscript_text_impl(
         FieldId field_id,
         const std::shared_ptr<const RuntimeResourceState>& runtime,
-        const ChunkedColumnInterface::TakeResult& take,
+        const ColumnInterface::TakeResult& take,
         google::protobuf::RepeatedPtrField<std::string>* dst,
         bool* validity) const;
 
@@ -1451,7 +1440,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     ValidResult
     FilterVectorValidOffsetsFromColumn(milvus::OpContext* op_ctx,
-                                       const ChunkedColumnInterface* column,
+                                       const ChunkStorage* column,
                                        const int64_t* seg_offsets,
                                        int64_t count) const;
 
@@ -1528,14 +1517,26 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
               PublishedSegmentState* staged_state = nullptr,
               StagedStateCommitter* committer = nullptr);
 
+    // Only legacy direct/test entry points need a snapshot-based plan.
+    static std::vector<std::vector<FieldId>>
+    PlanDirectInterimIndexes(const PublishedSegmentState& current,
+                             const SealedFieldLayoutPtr& layout,
+                             const std::unordered_set<FieldId>& fields);
+
+    // Builds serially within each planned group after field loading and retirement.
+    void
+    BuildInterimIndexes(const std::vector<std::vector<FieldId>>& groups,
+                        const SealedFieldLayoutPtr& layout,
+                        milvus::OpContext* op_ctx,
+                        StagedStateCommitter& committer);
+
     bool
-    generate_interim_index(
-        const FieldMeta& field_meta,
-        const SealedFieldLayoutPtr& layout,
-        int64_t num_rows,
-        const std::shared_ptr<ChunkedColumnInterface>& loaded_column,
-        milvus::OpContext* op_ctx,
-        StagedStateCommitter* committer = nullptr);
+    generate_interim_index(const FieldMeta& field_meta,
+                           const SealedFieldLayoutPtr& layout,
+                           int64_t num_rows,
+                           const std::shared_ptr<ChunkStorage>& loaded_column,
+                           milvus::OpContext* op_ctx,
+                           StagedStateCommitter* committer = nullptr);
 
     bool
     CanUseLazyManifestField(FieldId field_id,
@@ -1704,9 +1705,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             segment_.NormalizePublishedState(*staged_state_);
         }
 
-        bool
-        IsVectorIndexReady(FieldId field_id);
-
         void
         StageMemorySizeDeltaLocked(int64_t delta) {
             memory_size_delta_ += delta;
@@ -1732,6 +1730,24 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 runtime_->indexes.Register(std::move(entry)));
             runtime_->vec_binlog_config[field_id] =
                 std::shared_ptr<const VecIndexConfig>(std::move(binlog_config));
+        }
+
+        // Retires a retained segment-local interim vector index for a field
+        // whose raw column is being replaced. The interim translator binds
+        // the old column, so keeping the registration would serve stale
+        // data; a planned rebuild re-registers a fresh index from the new
+        // column. Persisted vector indexes are left untouched.
+        void
+        RetireInterimVectorIndexingLocked(FieldId field_id) {
+            for (const auto& entry : runtime_->indexes.Entries(field_id)) {
+                if (entry.kind == IndexKind::Vector &&
+                    entry.key.identity.kind() ==
+                        IndexIdentity::Kind::SegmentLocal) {
+                    RetireCacheIndexingLocked(
+                        runtime_->indexes.Drop(entry.key));
+                }
+            }
+            runtime_->vec_binlog_config.erase(field_id);
         }
 
         void
@@ -2089,7 +2105,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        const SealedFieldLayoutPtr& schema_snapshot,
                        milvus::OpContext* op_ctx,
                        bool is_replace,
-                       StagedStateCommitter& committer);
+                       StagedStateCommitter& committer,
+                       const std::unordered_set<FieldId>& index_raw_fields);
 
     void
     InitTextLobPaths(const std::string& manifest_path,
@@ -2166,6 +2183,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         bool eager_load,
         const std::string& aggregated_warmup_policy,
+        bool use_mmap,
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer);
@@ -2174,10 +2192,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     ResolveVortexColumnGroupLocalFormats(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const SealedFieldLayoutPtr& schema_snapshot) const;
-
-    void
-    ReloadColumns(const std::vector<FieldId>& field_ids_to_reload,
-                  milvus::OpContext* op_ctx = nullptr);
 
     void
     LoadBatchTextIndexes(
@@ -2271,23 +2285,22 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        PublishMode publish_mode);
 
     void
-    load_field_data_common(
-        FieldId field_id,
-        const std::shared_ptr<ChunkedColumnInterface>& column,
-        size_t num_rows,
-        DataType data_type,
-        bool enable_mmap,
-        bool is_proxy_column,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        milvus::OpContext* op_ctx,
-        bool is_replace,
-        StagedStateCommitter& committer);
+    load_field_data_common(FieldId field_id,
+                           const std::shared_ptr<ChunkStorage>& column,
+                           size_t num_rows,
+                           DataType data_type,
+                           bool enable_mmap,
+                           bool is_proxy_column,
+                           const SegmentLoadInfo& segment_load_info,
+                           const SealedFieldLayoutPtr& schema_snapshot,
+                           milvus::OpContext* op_ctx,
+                           bool is_replace,
+                           StagedStateCommitter& committer);
 
     // Pure function of the published runtime state: never touches this.
     // Static so callers that already hold a snapshot (SealedReadSnapshot,
     // bulk_subscript_from_state) can look a column up without a fresh capture.
-    static std::shared_ptr<ChunkedColumnInterface>
+    static std::shared_ptr<ChunkStorage>
     get_column(const std::shared_ptr<const RuntimeResourceState>& runtime,
                FieldId field_id) {
         if (runtime == nullptr) {
@@ -2304,7 +2317,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Returns a pointer owned by the published runtime state; callers must not
     // retain it past the request (same rule as
     // SegmentReadSnapshot::GetColumn).
-    static const ChunkedColumnInterface*
+    static const ChunkStorage*
     BorrowColumn(const std::shared_ptr<const RuntimeResourceState>& runtime,
                  FieldId field_id) {
         if (runtime == nullptr) {
@@ -2314,7 +2327,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return it == runtime->fields.end() ? nullptr : it->second.get();
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
+    std::shared_ptr<ChunkStorage>
     get_column(FieldId field_id) const {
         return get_column(CaptureRuntimeResourceState(), field_id);
     }
@@ -2337,13 +2350,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                milvus::OpContext* op_ctx) const;
 
     void
-    init_storage_v2_timestamp_index(
-        const std::shared_ptr<ChunkedColumnInterface>& column,
-        size_t num_rows,
-        const std::string& warmup_policy = "");
+    init_storage_v2_timestamp_index(const std::shared_ptr<ChunkStorage>& column,
+                                    size_t num_rows,
+                                    const std::string& warmup_policy = "");
 
     std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>>
-    BuildPkIndexSlot(const std::shared_ptr<ChunkedColumnInterface>& column,
+    BuildPkIndexSlot(const std::shared_ptr<ChunkStorage>& column,
                      DataType data_type,
                      bool eager,
                      milvus::OpContext* op_ctx) const;
@@ -2547,7 +2559,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             schema_snapshot);
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
+    std::shared_ptr<ChunkStorage>
     TestStageLoadColumnGroupWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
@@ -2569,7 +2581,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     // Returns eager columns first, then lazy columns, in input order.
-    std::vector<std::shared_ptr<ChunkedColumnInterface>>
+    std::vector<std::shared_ptr<ChunkStorage>>
     TestStageLoadColumnGroupsWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
@@ -2580,6 +2592,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const TestFieldLayout& schema_snapshot,
         std::shared_ptr<milvus_storage::api::Reader> reader) {
         auto current = CapturePublishedState();
+        std::unordered_set<FieldId> loaded_fields;
+        for (const auto* groups : {&eager_cg_field_ids, &lazy_cg_field_ids}) {
+            for (const auto& [index, fields] : *groups) {
+                loaded_fields.insert(fields.begin(), fields.end());
+            }
+        }
+        const auto interim_indexes =
+            PlanDirectInterimIndexes(*current, schema_snapshot, loaded_fields);
         auto runtime = CloneMutableRuntimeResourceState();
         runtime->reader = std::move(reader);
 
@@ -2604,7 +2624,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                          false,
                          committer);
 
-        std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
+        BuildInterimIndexes(
+            interim_indexes, schema_snapshot, nullptr, committer);
+        std::vector<std::shared_ptr<ChunkStorage>> columns;
         for (const auto* cg_field_ids :
              {&eager_cg_field_ids, &lazy_cg_field_ids}) {
             for (const auto& [cg_index, field_ids] : *cg_field_ids) {
@@ -2739,7 +2761,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     TestStageLoadFieldDataThenPublish(
         FieldId field_id,
-        const std::shared_ptr<ChunkedColumnInterface>& column,
+        const std::shared_ptr<ChunkStorage>& column,
         size_t num_rows,
         DataType data_type,
         const TestFieldLayout& schema_snapshot,
@@ -2765,7 +2787,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     TestStageLoadFieldDataThenPublish(
         FieldId field_id,
-        const std::shared_ptr<ChunkedColumnInterface>& column,
+        const std::shared_ptr<ChunkStorage>& column,
         size_t num_rows,
         DataType data_type,
         const TestFieldLayout& schema_snapshot,
@@ -2776,6 +2798,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         bool is_proxy_column,
         Verifier&& verifier) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
+        const auto interim_indexes =
+            PlanDirectInterimIndexes(*current, schema_snapshot, {field_id});
         StagedStateCommitter committer(*this, runtime.get(), staged_state);
         load_field_data_common(field_id,
                                column,
@@ -2788,61 +2812,24 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                nullptr,
                                /*is_replace=*/true,
                                committer);
+        BuildInterimIndexes(
+            interim_indexes, schema_snapshot, nullptr, committer);
         verifier();
         final_delta.runtime = ToConstRuntimeState(std::move(runtime));
         committer.Publish(current, final_delta);
     }
 
-    template <typename Verifier>
-    void
-    TestStageLoadIndexGenerateInterimThenPublish(
-        LoadIndexInfo& info,
-        bool is_replace,
-        const TestFieldLayout& schema_snapshot,
-        std::shared_ptr<RuntimeResourceState> runtime,
-        PublishedSegmentState* staged_state,
-        const std::shared_ptr<const PublishedSegmentState>& current,
-        StateDelta& final_delta,
-        const std::shared_ptr<ChunkedColumnInterface>& loaded_column,
-        int64_t num_rows,
-        milvus::OpContext* op_ctx,
-        Verifier&& verifier) {
-        std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-        StagedStateCommitter committer(*this, runtime.get(), staged_state);
-        committer.Commit([&](RuntimeResourceState& staged_runtime,
-                             PublishedSegmentState& staged) {
-            LoadIndex(info,
-                      schema_snapshot,
-                      is_replace,
-                      &staged_runtime,
-                      &staged,
-                      &committer);
-        });
-        auto generated_interim = generate_interim_index(
-            (*staged_state->fields)[FieldId(info.field_id)],
-            staged_state->fields,
-            num_rows,
-            loaded_column,
-            op_ctx,
-            &committer);
-        verifier(generated_interim);
-        final_delta.runtime = ToConstRuntimeState(std::move(runtime));
-        final_delta.published_index_ready_bitset =
-            staged_state->published_index_ready_bitset.clone();
-        final_delta.published_binlog_index_ready_bitset =
-            staged_state->published_binlog_index_ready_bitset.clone();
-        final_delta.published_index_has_raw_data =
-            staged_state->published_index_has_raw_data;
-        committer.Publish(current, final_delta);
-    }
-
     bool
-    TestGenerateInterimIndex(
-        FieldId field_id,
-        int64_t num_rows,
-        const std::shared_ptr<ChunkedColumnInterface>& loaded_column,
-        milvus::OpContext* op_ctx = nullptr) {
-        auto layout = CaptureFieldLayout();
+    TestGenerateInterimIndex(FieldId field_id,
+                             int64_t num_rows,
+                             const std::shared_ptr<ChunkStorage>& loaded_column,
+                             milvus::OpContext* op_ctx = nullptr) {
+        auto current = CapturePublishedState();
+        auto layout = current->fields;
+        if (!layout->has_field(field_id) ||
+            RuntimeVectorIndexReady(current->runtime.get(), field_id)) {
+            return false;
+        }
         return generate_interim_index((*layout)[field_id],
                                       layout,
                                       num_rows,

@@ -5,6 +5,7 @@ package milvus.proto.streaming;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/streamingpb";
 
 import "data_coord.proto";
+import "internal.proto";
 import "view.proto";
 import "messages.proto";
 import "common.proto";
@@ -343,6 +344,7 @@ enum StreamingCode {
     STREAMING_CODE_SCHEMA_VERSION_MISMATCH = 15; // wrong schema version
     STREAMING_CODE_RATE_LIMIT_REJECTED    = 16; // rate limit rejected
     STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE = 17; // Proxy must re-query, merge, and retry.
+    STREAMING_CODE_TRANSACTION_NOT_FOUND = 18; // Transaction history is unavailable; does not authorize replay.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -1197,10 +1199,14 @@ message StreamingAnalyzerInfo {
     string params = 1;
     string field = 2;
     string name = 3;
+    // Set by RootCoord for an unchanged definition from the stored schema.
+    bool previously_admitted = 4;
 }
 
 message StreamingNodeValidateAnalyzerRequest {
     repeated StreamingAnalyzerInfo analyzer_infos = 1;
+    // Recorded names and IDs available to previously admitted definitions.
+    repeated internal.FileResourceInfo admitted_resources = 2;
 }
 
 message StreamingNodeValidateAnalyzerResponse {

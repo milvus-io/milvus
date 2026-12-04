@@ -10,8 +10,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -52,7 +54,7 @@ func RecoverRecoveryStorage(
 	opts ...RecoveryStorageOption,
 ) (RecoveryStorage, *RecoverySnapshot, error) {
 	if cp == nil {
-		cp = initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage)
+		cp = InitialCheckpointFromBarrier(lastTimeTickMessage)
 	}
 	rs := newRecoveryStorage(recoveryStreamBuilder.Channel(), cp, opts...)
 	if err := rs.recoverRecoveryInfoFromMeta(ctx, recoveryStreamBuilder.Channel()); err != nil {
@@ -88,12 +90,16 @@ func RecoverRecoveryStorage(
 	rs.truncator = recoveryStreamBuilder.RWWALImpls()
 	go rs.backgroundTask()
 	rs.startAckTracker()
-	rs.startSummaryBacklog()
+	rs.startSummaryWorkers()
 	rs.startLiveScanner()
 	return rs, snapshot, nil
 }
 
 type RecoveryStorageOption func(*recoveryStorageImpl)
+
+func WithWriterCatalog(c metastore.StreamingNodeCataLog) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) { r.writerCatalog = c }
+}
 
 // WithRecoveryComplete installs the live WAL only after bounded replay succeeds,
 // before starting persistence, truncation or live consumption.
@@ -132,11 +138,11 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
-func initialCheckpointFromLastTimeTickMessage(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
+func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
 		MessageID: lastTimeTickMessage.LastConfirmedMessageID(),
 		TimeTick:  lastTimeTickMessage.TimeTick(),
-		Magic:     utility.RecoveryMagicSchemaMetadataAligned,
+		Magic:     utility.RecoveryMagicRecoveryStorageV2,
 	}
 }
 
@@ -187,8 +193,7 @@ type recoveryStorageImpl struct {
 	currentClusterID        string
 	channel                 types.PChannelInfo
 	checkpoint              *WALCheckpoint
-	minimumRecoveryMagic    int64
-	walSwitchReady          chan struct{}
+	writerCatalog           metastore.StreamingNodeCataLog
 	pchannelControl         *streamingpb.PChannelRecoveryControlMeta
 	ackTracker              *messageack.Tracker
 	tailController          *recoveryTailController
@@ -315,7 +320,11 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 
 // newSummaryManager creates the pchannel-scoped WALSummary manager and wires
 // it to the recovery runtime.
-func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) *walsummary.Manager {
+func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*walsummary.Manager, error) {
+	retentionBytes, err := parseSummaryRetentionBytes(paramtable.Get().StreamingCfg.SummaryMaxRetentionBytes.GetValue())
+	if err != nil {
+		return nil, err
+	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
 		PChannel: r.channel.Name,
 		Term:     r.channel.Term,
@@ -324,17 +333,22 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) *wals
 			r.channel.Name,
 			r.channel.Term,
 		),
-		Runtime:           runtime,
-		FlushMaxBytes:     uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
-		CacheMaxBytes:     uint64(max(0, paramtable.Get().StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())),
-		RetentionMaxBytes: uint64(paramtable.Get().StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize()),
-		Logger:            r.Logger(),
+		Runtime:                runtime,
+		FlushMaxBytes:          uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
+		CacheMaxBytes:          uint64(max(0, paramtable.Get().StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())),
+		MaxRetentionBytes:      retentionBytes,
+		MaxRetentionDuration:   max(0, paramtable.Get().StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse()),
+		GCInterval:             paramtable.Get().StreamingCfg.SummaryGCIntervalDuration.GetAsDurationByParse(),
+		OrphanGCInterval:       paramtable.Get().StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse(),
+		IdempotencyRetention:   idempotencyview.LoadRetentionConfig(),
+		FetchDataViewRetention: r.fetchDataViewRetention,
+		Logger:                 r.Logger(),
 		OnFatal: func(err error) {
 			if r.backgroundTaskNotifier.Context().Err() == nil && r.onFatal != nil {
 				r.onFatal(merr.Wrap(err, "WAL summary persistence stopped"))
 			}
 		},
-	})
+	}), nil
 }
 
 func (r *recoveryStorageImpl) NotifyModuleUpdated(moduleapi.ModuleName) {
@@ -411,11 +425,15 @@ func (r *recoveryStorageImpl) startAckTracker() {
 	}()
 }
 
-func (r *recoveryStorageImpl) startSummaryBacklog() {
+func (r *recoveryStorageImpl) startSummaryWorkers() {
 	if r.summaryManager == nil {
 		return
 	}
-	r.summaryWG.Add(1)
+	r.summaryWG.Add(2)
+	go func() {
+		defer r.summaryWG.Done()
+		r.summaryManager.RunGC(r.backgroundTaskNotifier.Context())
+	}()
 	go func() {
 		defer r.summaryWG.Done()
 		var shouldFlush func() bool
@@ -467,7 +485,7 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	frozenCheckpoint := &WALCheckpoint{
 		MessageID: completedPoint.MessageID,
 		TimeTick:  completedPoint.TimeTick,
-		Magic:     max(r.checkpoint.Magic, r.minimumRecoveryMagic),
+		Magic:     r.checkpoint.Magic,
 		Term:      r.channel.Term,
 	}
 	// Freeze the latest control state with its own applied frontier. Its

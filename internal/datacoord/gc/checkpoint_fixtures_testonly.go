@@ -34,7 +34,10 @@ import (
 func MockCheckpointCatalog(t *testing.T, tick uint64) metastore.StreamingNodeCataLog {
 	t.Helper()
 	catalog := kvstreamingnode.NewCataLog(nil)
-	patch := mockey.Mock(mockey.GetMethod(catalog, "GetConsumeCheckpoint")).Return(&streamingpb.WALCheckpoint{TimeTick: tick}, nil).Build()
+	patch := mockey.Mock(mockey.GetMethod(catalog, "GetConsumeCheckpoint")).Return(&streamingpb.WALCheckpoint{
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+		TimeTick:      tick,
+	}, nil).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	return catalog
 }

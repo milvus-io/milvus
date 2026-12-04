@@ -16,8 +16,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+
+#include "common/CustomBitset.h"
 
 namespace milvus {
 
@@ -85,6 +88,45 @@ class ValidityView {
     int64_t
     bit_offset() const {
         return offset_;
+    }
+
+    // Intersect, rather than overwrite, a caller's existing selection. Packed
+    // validity stays packed and may start at an unaligned bit offset.
+    void
+    ApplyMask(CustomBitsetView target, int64_t count) const {
+        if (!data_ || count == 0) {
+            return;
+        }
+        if (const auto* expanded = expanded_data()) {
+            for (int64_t i = 0; i < count; ++i) {
+                if (!expanded[i]) {
+                    target[i] = false;
+                }
+            }
+            return;
+        }
+        const auto* packed = packed_data();
+        for (int64_t i = 0; i < count; i += 64) {
+            const auto bits =
+                static_cast<int>(std::min<int64_t>(count - i, 64));
+            const auto bit_offset = offset_ + i;
+            const auto byte_offset = bit_offset >> 3;
+            const auto shift = static_cast<int>(bit_offset & 7);
+            const auto bytes = (shift + bits + 7) >> 3;
+            uint64_t word = 0;
+            for (int j = 0; j < std::min(bytes, 8); ++j) {
+                word |= uint64_t(packed[byte_offset + j]) << (j * 8);
+            }
+            word >>= shift;
+            if (bytes > 8) {
+                word |= uint64_t(packed[byte_offset + 8]) << (64 - shift);
+            }
+            if (bits < 64) {
+                word &= (uint64_t{1} << bits) - 1;
+            }
+            CustomBitsetView mask(&word, bits);
+            target.view(i).inplace_and(mask, bits);
+        }
     }
 
  private:

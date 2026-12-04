@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -683,8 +684,10 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 		assert.Equal(t, partitionID, info.GetPartitionID())
 		assert.Equal(t, collectionID, info.GetCollectionID())
 		assert.Equal(t, "vchan", info.GetInsertChannel())
-		assert.Equal(t, startPos, info.GetStartPosition())
-		assert.Equal(t, dmlPos, info.GetDeltaPosition())
+		// The store may hold an interned copy of a position, so compare
+		// contents rather than message state.
+		assert.True(t, proto.Equal(startPos, info.GetStartPosition()))
+		assert.True(t, proto.Equal(dmlPos, info.GetDeltaPosition()))
 		assert.Equal(t, datapb.SegmentLevel_L1, info.GetLevel())
 		assert.Equal(t, int64(2), info.GetStorageVersion())
 		assert.True(t, info.GetIsSorted())
@@ -749,14 +752,10 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 			IndexState:   commonpb.IndexState_Finished,
 		}))
 
-		getSegmentIndexesMock := mockey.Mock((*index.IndexMeta).GetSegmentsIndexTasks).To(
-			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID) map[int64]map[UniqueID]*model.SegmentIndex {
-				im.RLockFieldIndexes()
-				indexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
-				for _, segmentID := range segmentIDs {
-					indexes[segmentID] = im.GetSegmentIndexTasks(collectionID, segmentID)
-				}
-				im.RUnlockFieldIndexes()
+		var getIndexSnapshotOrigin func(*index.IndexMeta, UniqueID, []UniqueID, func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex)
+		getIndexSnapshotMock := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
+			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID, capture func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+				definitions, indexes := getIndexSnapshotOrigin(im, collectionID, segmentIDs, capture)
 
 				replacement := &model.Index{
 					CollectionID: collectionID,
@@ -768,14 +767,15 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 					}},
 				}
 				require.NoError(t, im.AlterIndex(context.Background(), replacement))
-				return indexes
+				return definitions, indexes
 			},
-		).Build()
-		defer getSegmentIndexesMock.UnPatch()
+		).Origin(&getIndexSnapshotOrigin).Build()
+		defer getIndexSnapshotMock.UnPatch()
 
 		infos, indexInfos, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID}, types.QueryViewIndexFull)
 
 		require.NoError(t, err)
+		assert.Equal(t, newFieldID, svr.indexMeta.GetFieldIDByIndexID(collectionID, indexID), "the index must change after the captured snapshot")
 		require.Len(t, infos, 1)
 		require.Len(t, indexInfos, 1)
 		require.Len(t, infos[0].GetLoadInfo().GetIndexInfos(), 1)
