@@ -46,11 +46,28 @@ func newOutcomeDeleteRunner(t *testing.T) *DeleteRunner {
 	}
 }
 
-func outcomeDeleteBatch() *internalpb.RetrieveResults {
+func outcomeDeleteBatch(pk int64) *internalpb.RetrieveResults {
 	return &internalpb.RetrieveResults{
 		Status: merr.Success(),
-		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{pk}}}},
 	}
+}
+
+func newOutcomeDeleteRunnerWithLB(t *testing.T, policy string) *DeleteRunner {
+	t.Helper()
+	pt := paramtable.Get()
+	key := pt.ProxyCfg.ReplicaSelectionPolicy.Key
+	previous := pt.ProxyCfg.ReplicaSelectionPolicy.GetValue()
+	require.NoError(t, pt.Save(key, policy))
+	t.Cleanup(func() { pt.Save(key, previous) })
+
+	qn := &mocks.MockQueryNodeClient{}
+	mockey.Mock((*shardclient.MockShardClientManager).GetShardLeaderList).Return([]string{"outcome-v1"}, nil).Build()
+	mockey.Mock((*shardclient.MockShardClientManager).GetShard).Return([]shardclient.NodeInfo{{NodeID: 1}, {NodeID: 2}}, nil).Build()
+	mockey.Mock((*shardclient.MockShardClientManager).GetClient).Return(qn, nil).Build()
+	dr := newOutcomeDeleteRunner(t)
+	dr.lb = shardclient.NewLBPolicyImpl(&shardclient.MockShardClientManager{})
+	return dr
 }
 
 func TestDeleteRunnerUnknownOutcomeDoesNotReplay(t *testing.T) {
@@ -58,22 +75,13 @@ func TestDeleteRunnerUnknownOutcomeDoesNotReplay(t *testing.T) {
 	for _, policy := range []string{shardclient.LookAside, shardclient.LatencyWeighted} {
 		t.Run(policy, func(t *testing.T) {
 			mockey.PatchConvey("DeleteRunner through real LB and DeleteTask", t, func() {
-				pt := paramtable.Get()
-				key := pt.ProxyCfg.ReplicaSelectionPolicy.Key
-				previous := pt.ProxyCfg.ReplicaSelectionPolicy.GetValue()
-				require.NoError(t, pt.Save(key, policy))
-				defer pt.Save(key, previous)
-
-				qn := &mocks.MockQueryNodeClient{}
-				mockey.Mock((*shardclient.MockShardClientManager).GetShardLeaderList).Return([]string{"outcome-v1"}, nil).Build()
-				mockey.Mock((*shardclient.MockShardClientManager).GetShard).Return([]shardclient.NodeInfo{{NodeID: 1}, {NodeID: 2}}, nil).Build()
-				mockey.Mock((*shardclient.MockShardClientManager).GetClient).Return(qn, nil).Build()
+				dr := newOutcomeDeleteRunnerWithLB(t, policy)
 				queryCalls := 0
 				mockey.Mock((*mocks.MockQueryNodeClient).QueryStream).To(func(_ *mocks.MockQueryNodeClient, ctx context.Context, _ *querypb.QueryRequest, _ ...grpc.CallOption) (querypb.QueryNode_QueryStreamClient, error) {
 					queryCalls++
 					client := streamrpc.NewLocalQueryClient(ctx)
 					server := client.CreateServer()
-					require.NoError(t, server.Send(outcomeDeleteBatch()))
+					require.NoError(t, server.Send(outcomeDeleteBatch(1)))
 					require.NoError(t, server.FinishSend(nil))
 					return client, nil
 				}).Build()
@@ -94,8 +102,6 @@ func TestDeleteRunnerUnknownOutcomeDoesNotReplay(t *testing.T) {
 					dt.Notify(dt.Execute(dt.TraceCtx()))
 					return nil
 				}).Build()
-				dr := newOutcomeDeleteRunner(t)
-				dr.lb = shardclient.NewLBPolicyImpl(&shardclient.MockShardClientManager{})
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				err := dr.Run(ctx)
@@ -105,6 +111,51 @@ func TestDeleteRunnerUnknownOutcomeDoesNotReplay(t *testing.T) {
 				require.Equal(t, 1, queryCalls)
 				require.Equal(t, 1, wal.appendCalls)
 				require.Zero(t, dr.result.DeleteCnt)
+			})
+		})
+	}
+}
+
+func TestDeleteRunnerCountsRowsOnceOnShardRetry(t *testing.T) {
+	paramtable.Init()
+	for _, policy := range []string{shardclient.LookAside, shardclient.LatencyWeighted} {
+		t.Run(policy, func(t *testing.T) {
+			mockey.PatchConvey("retry reads both primary keys at the original timestamp", t, func() {
+				dr := newOutcomeDeleteRunnerWithLB(t, policy)
+				var timestamps []uint64
+				mockey.Mock((*mocks.MockQueryNodeClient).QueryStream).To(func(_ *mocks.MockQueryNodeClient, ctx context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (querypb.QueryNode_QueryStreamClient, error) {
+					timestamps = append(timestamps, req.GetReq().GetMvccTimestamp())
+					client := streamrpc.NewLocalQueryClient(ctx)
+					server := client.CreateServer()
+					require.NoError(t, server.Send(outcomeDeleteBatch(1)))
+					require.NoError(t, server.Send(outcomeDeleteBatch(2)))
+					require.NoError(t, server.FinishSend(nil))
+					return client, nil
+				}).Build()
+				var first *DeleteTask
+				var keys []int64
+				mockey.Mock((*scheduler.DmTaskQueue).Enqueue).To(func(_ *scheduler.DmTaskQueue, task taskmodel.Task) error {
+					dt := task.(*DeleteTask)
+					pks := dt.primaryKeys.GetIntId().GetData()
+					keys = append(keys, pks...)
+					switch len(keys) {
+					case 1:
+						first = dt
+						return nil
+					case 2:
+						// Fail the first batch once the second has been admitted.
+						first.Notify(merr.ErrServiceNotReady)
+					}
+					dt.count = int64(len(pks))
+					dt.Notify(nil)
+					return nil
+				}).Build()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, dr.Run(ctx))
+				require.Equal(t, []uint64{dr.ts, dr.ts}, timestamps)
+				require.Equal(t, []int64{1, 2, 1, 2}, keys)
+				require.EqualValues(t, 2, dr.result.DeleteCnt)
 			})
 		})
 	}
@@ -130,7 +181,7 @@ func TestDeleteRunnerDrainsAdmittedBatches(t *testing.T) {
 							return nil, client.Context().Err()
 						}
 						received++
-						return outcomeDeleteBatch(), nil
+						return outcomeDeleteBatch(1), nil
 					}).Build()
 					unknown := merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "vchannel=outcome-v1")
 					var firstErr, lastErr error = merr.ErrServiceNotReady, unknown
@@ -165,7 +216,7 @@ func TestDeleteRunnerDrainsAdmittedBatches(t *testing.T) {
 					require.Same(t, unknown, err)
 					require.NoError(t, <-finished)
 					require.Len(t, tasks, batchCount)
-					require.EqualValues(t, batchCount-2, dr.count.Load())
+					require.Zero(t, dr.count.Load())
 					require.NoError(t, ctx.Err())
 				})
 			})
@@ -208,7 +259,7 @@ func TestDeleteRunnerCancellationPreservesCompletedOutcome(t *testing.T) {
 				mockey.Mock((*mocks.MockQueryNodeClient).QueryStream).To(func(_ *mocks.MockQueryNodeClient, queryCtx context.Context, _ *querypb.QueryRequest, _ ...grpc.CallOption) (querypb.QueryNode_QueryStreamClient, error) {
 					return streamrpc.NewLocalQueryClient(queryCtx), nil
 				}).Build()
-				mockey.Mock((*streamrpc.LocalQueryClient).Recv).Return(outcomeDeleteBatch(), nil).Build()
+				mockey.Mock((*streamrpc.LocalQueryClient).Recv).Return(outcomeDeleteBatch(1), nil).Build()
 				unknown := merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "vchannel=outcome-v1")
 				mockey.Mock((*scheduler.DmTaskQueue).Enqueue).To(func(_ *scheduler.DmTaskQueue, task taskmodel.Task) error {
 					if completedUnknown {

@@ -169,10 +169,15 @@ and its VChannel. Thus clients may receive code 112 rather than code 13 on this 
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
 transport errors and explicit expiration are not reclassified based on text or
-connection history. This applies to missing body/rollback
-sessions as well; Begin admission is unchanged. An admitted or committed session
-returns InvalidTransactionState even after its lease elapses. Missing history does
-not authorize replay with a new TxnID. Older producers do not recognize the new
+connection history. This applies to missing body/rollback sessions as well; Begin
+admission is unchanged.
+
+`TxnSession` rejects another Commit on an admitted or committed session with
+`InvalidTransactionState` even after its lease elapses. For a native Commit retry
+on such a transaction, the TimeTick interceptor returns the retained result when
+available. If the tombstone is unavailable, it returns `TRANSACTION_NOT_FOUND`
+both before and after `CleanupTxnUntil`. Missing history does not authorize
+replay with a new TxnID. Older producers do not recognize the new
 code and can retry the same Commit until cancellation or timeout; this code does
 not trigger a new TxnID. Older servers still conflate missing sessions with
 expiration. Both sides need the corrected semantics for the new behavior.

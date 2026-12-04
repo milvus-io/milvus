@@ -564,6 +564,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 			receiveErr = dr.receiveQueryResult(ctx, queryCtx, client, taskCh)
 			close(taskCh)
 		}()
+		var deleteCnt int64
 		var allQueryCnt int64
 		var scannedRemoteBytes int64
 		var scannedTotalBytes int64
@@ -581,7 +582,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 				// bounded channel, so a later unknown outcome is not discarded.
 				continue
 			}
-			dr.count.Add(task.count)
+			deleteCnt += task.count
 			allQueryCnt += task.allQueryCnt
 			scannedRemoteBytes += task.storageCost.ScannedRemoteBytes
 			scannedTotalBytes += task.storageCost.ScannedTotalBytes
@@ -597,6 +598,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 		if receiveErr != nil {
 			return receiveErr
 		}
+		dr.count.Add(deleteCnt)
 		dr.allQueryCnt.Add(allQueryCnt)
 		dr.sessionTS.Store(sessionTS)
 		dr.scannedRemoteBytes.Add(scannedRemoteBytes)
