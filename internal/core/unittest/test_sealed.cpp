@@ -6816,8 +6816,7 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
               next_expected);
 }
 
-TEST(SealedSegmentCowState,
-     PlannedVectorIndexSkipsInterimBeforeAndAfterStaging) {
+TEST(SealedSegmentCowState, PlannedVectorIndexSkipsInterim) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto vec = schema->AddDebugField(
@@ -6935,19 +6934,16 @@ TEST(SealedSegmentCowState,
     ASSERT_TRUE(plan.interim_indexes_to_build.empty());
     ASSERT_FALSE(sealed->TestVectorIndexReady(vec));
 
-    milvus::OpContext op_ctx;
-    ASSERT_NO_THROW(sealed->TestStageLoadIndexGenerateInterimThenPublish(
+    ASSERT_NO_THROW(sealed->TestStageLoadIndexThenPublish(
         load_info,
-        plan.interim_indexes_to_build,
         false,
         schema,
         runtime,
         staged.get(),
         current,
         final_delta,
-        &op_ctx,
-        [&](bool generated_interim) {
-            EXPECT_FALSE(generated_interim);
+        [&] {
+            EXPECT_FALSE(runtime->vec_binlog_config.contains(vec));
             EXPECT_TRUE(GetFieldBit(staged->index_ready_bitset, vec));
             EXPECT_FALSE(GetFieldBit(staged->binlog_index_bitset, vec));
             EXPECT_TRUE(staged->published_index_has_raw_data.at(vec));
@@ -6957,6 +6953,7 @@ TEST(SealedSegmentCowState,
     EXPECT_TRUE(GetFieldBit(final_state->index_ready_bitset, vec));
     EXPECT_FALSE(GetFieldBit(final_state->binlog_index_bitset, vec));
     EXPECT_TRUE(final_state->index_has_raw_data.at(vec));
+    EXPECT_FALSE(final_state->runtime->vec_binlog_config.contains(vec));
     EXPECT_TRUE(sealed->TestVectorIndexReady(vec));
 }
 

@@ -2819,51 +2819,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         committer.Publish(current, final_delta);
     }
 
-    template <typename Verifier>
-    void
-    TestStageLoadIndexGenerateInterimThenPublish(
-        LoadIndexInfo& info,
-        const std::vector<std::vector<FieldId>>& interim_indexes,
-        bool is_replace,
-        const TestFieldLayout& schema_snapshot,
-        std::shared_ptr<RuntimeResourceState> runtime,
-        PublishedSegmentState* staged_state,
-        const std::shared_ptr<const PublishedSegmentState>& current,
-        StateDelta& final_delta,
-        milvus::OpContext* op_ctx,
-        Verifier&& verifier) {
-        std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
-        StagedStateCommitter committer(*this, runtime.get(), staged_state);
-        // The plan must work even before the formal index is staged/ready.
-        BuildInterimIndexes(
-            interim_indexes, schema_snapshot, op_ctx, committer);
-        bool generated_interim =
-            runtime->vec_binlog_config.contains(FieldId(info.field_id));
-        committer.Commit([&](RuntimeResourceState& staged_runtime,
-                             PublishedSegmentState& staged) {
-            LoadIndex(info,
-                      schema_snapshot,
-                      is_replace,
-                      &staged_runtime,
-                      &staged,
-                      &committer);
-        });
-        BuildInterimIndexes(
-            interim_indexes, schema_snapshot, op_ctx, committer);
-        generated_interim =
-            generated_interim ||
-            runtime->vec_binlog_config.contains(FieldId(info.field_id));
-        verifier(generated_interim);
-        final_delta.runtime = ToConstRuntimeState(std::move(runtime));
-        final_delta.published_index_ready_bitset =
-            staged_state->published_index_ready_bitset.clone();
-        final_delta.published_binlog_index_ready_bitset =
-            staged_state->published_binlog_index_ready_bitset.clone();
-        final_delta.published_index_has_raw_data =
-            staged_state->published_index_has_raw_data;
-        committer.Publish(current, final_delta);
-    }
-
     bool
     TestGenerateInterimIndex(FieldId field_id,
                              int64_t num_rows,
