@@ -36,7 +36,7 @@ func TestStreamingNodeResourcesRespectDataViewManifest(t *testing.T) {
 	s.stateCode.Store(commonpb.StateCode_Healthy)
 	current := packed.CommittedManifestPath("segments", 9, 4096, "remote")
 	for _, id := range []int64{3, 4, 5} {
-		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", ManifestPath: current}))
+		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 2, InsertChannel: "adopted-v2", ManifestPath: current}))
 	}
 	resp, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{CollectionId: 1, Vchannel: "v1", DataVersion: version})
 	require.NoError(t, err)

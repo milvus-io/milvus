@@ -3599,3 +3599,39 @@ TEST(test_chunk_segment, SearchIteratorV2TiePkOpContextPropagation) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
     }
 }
+
+TEST(test_chunk_segment, SplitViewsShareColumnsAndIsolateOldRowDeletes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vector = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto source = CreateColdVectorOutputSegment(schema, vector, 16);
+    auto* physical =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(source.get());
+    auto old = physical->PinReadState();
+    segcore::ChunkedSegmentSealedImpl target(
+        schema,
+        nullptr,
+        segcore::SegcoreConfig::default_config(),
+        physical->get_segment_id());
+    target.AdoptReadState(*old);
+    auto moved = target.PinReadState();
+    query::Plan plan(schema);
+    plan.target_entries_ = {pk};
+    auto result = MakeSearchResult({0});
+    moved->TestFillTargetEntry(&plan, result);
+    proto::schema::IDs ids;
+    ids.mutable_int_id()->add_data(
+        result.output_fields_data_.at(pk)->scalars().long_data().data(0));
+    auto ts = physical->get_max_timestamp() + 100;
+    target.Delete(1, &ids, &ts);
+    EXPECT_EQ(moved->get_real_count(), 15);
+    EXPECT_EQ(old->get_real_count(), 16);
+
+    old.reset();
+    source.reset();
+    EXPECT_EQ(moved->get_real_count(), 15);
+    auto retained = MakeSearchResult({1});
+    moved->TestFillTargetEntry(&plan, retained);
+}

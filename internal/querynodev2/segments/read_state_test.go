@@ -409,3 +409,34 @@ func (suite *SegmentSuite) TestViewReadStatePreparesWhileDeletesContinue() {
 	suite.Equal(int64(50), old.RowNum())
 	suite.Equal(old.RowNum(), local.RowNum())
 }
+
+func (suite *SegmentSuite) TestSplitLoadReadStateIsolatesOldRowDelete() {
+	ctx := suite.T().Context()
+	source := suite.sealed.(*LocalSegment)
+	old, err := suite.prepareReadState(source)
+	suite.Require().NoError(err)
+	defer old.ReleaseReadState()
+
+	info := proto.Clone(source.LoadInfo()).(*querypb.SegmentLoadInfo)
+	target, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, info)
+	suite.Require().NoError(err)
+	defer target.Release(ctx)
+	moved := target.(*LocalSegment)
+	suite.Require().NoError(moved.LoadReadState(old))
+	next, err := suite.prepareReadState(moved)
+	suite.Require().NoError(err)
+	defer next.ReleaseReadState()
+
+	before := old.RowNum()
+	suite.Require().Equal(before, next.RowNum())
+	pks := storage.NewInt64PrimaryKeys(1)
+	pks.AppendRaw(0)
+	suite.Require().NoError(moved.Delete(ctx, pks, []uint64{1000}))
+	suite.Equal(before-1, next.RowNum())
+	suite.Equal(before, old.RowNum())
+	pks = storage.NewInt64PrimaryKeys(2)
+	pks.AppendRaw(1, 2)
+	suite.Require().NoError(source.Delete(ctx, pks, []uint64{1000, 1000}))
+	suite.Equal(before-2, old.RowNum())
+	suite.Equal(before-1, next.RowNum())
+}

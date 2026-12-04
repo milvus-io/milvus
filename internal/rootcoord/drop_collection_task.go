@@ -80,7 +80,7 @@ func (t *dropCollectionTask) validate(ctx context.Context) error {
 		CollectionName: t.Req.CollectionName,
 		DbName:         collMeta.DBName,
 	}
-	t.vchannels = collMeta.VirtualChannelNames
+	t.vchannels = collMeta.DDLChannels()
 	return nil
 }
 

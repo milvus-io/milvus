@@ -156,10 +156,11 @@ type Core struct {
 	idAllocator  allocator.Interface
 	tsoAllocator tso2.Allocator
 
-	mixCoord       types.MixCoord
-	streamingCoord *streamingcoord.Server
-	quotaCenter    *QuotaCenter
-	keyManager     *KeyManager
+	splitCoordinator SplitCoordinator
+	mixCoord         types.MixCoord
+	streamingCoord   *streamingcoord.Server
+	quotaCenter      *QuotaCenter
+	keyManager       *KeyManager
 
 	stateCode atomic.Int32
 	initOnce  sync.Once

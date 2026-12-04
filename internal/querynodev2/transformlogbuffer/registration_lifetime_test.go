@@ -38,9 +38,9 @@ func TestSameIDRegistrationsHaveIndependentLifetime(t *testing.T) {
 		next := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
 		// Both remain pending until SyncUp, reproducing the previous ID-keyed
 		// removal race without relying on an extra metadata or View push.
-		a, err := b.RegisterSegment(t.Context(), first)
+		a, err := b.RegisterSegment(t.Context(), first.VChannel(), first)
 		require.NoError(t, err)
-		c, err := b.RegisterSegment(t.Context(), next)
+		c, err := b.RegisterSegment(t.Context(), next.VChannel(), next)
 		require.NoError(t, err)
 		a.Unregister()
 		streams.stream("v1").emit(wal.TransformLogStreamEvent{VChannel: "v1", Entry: &streamingpb.TransformLogEntry{TimeTick: 60}})
@@ -63,7 +63,7 @@ func TestUnregisterWaitsForLiveApplication(t *testing.T) {
 		defer g.Release()
 		streams.stream("v1").emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
 		segment := &fakeSegment{id: 1, vchannel: "v1", startAfter: 50}
-		reg, err := b.RegisterSegment(t.Context(), segment)
+		reg, err := b.RegisterSegment(t.Context(), segment.VChannel(), segment)
 		require.NoError(t, err)
 		require.NoError(t, reg.WaitCatchup(t.Context()))
 		entered, resume := make(chan struct{}), make(chan struct{})
@@ -114,7 +114,7 @@ func TestFiniteCatchupFrontierAndPerInstanceVisibility(t *testing.T) {
 			}
 			return nil
 		}).Build()
-		reg, err := b.RegisterSegment(t.Context(), &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
+		reg, err := b.RegisterSegment(t.Context(), "v1", &fakeSegment{id: 1, vchannel: "v1", startAfter: 50})
 		require.NoError(t, err)
 		<-first
 		stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", Entry: &streamingpb.TransformLogEntry{TimeTick: 80}})
@@ -132,4 +132,48 @@ func TestFiniteCatchupFrontierAndPerInstanceVisibility(t *testing.T) {
 		require.NoError(t, reg.WaitTransformVisible(ctx, 90), "empty interval advances after preceding application")
 		reg.Unregister()
 	})
+}
+
+func TestMovedSegmentReadsOnlyTheViewTransformChannel(t *testing.T) {
+	for _, sameNode := range []bool{true, false} {
+		name := "different QueryNodes"
+		if sameNode {
+			name = "same QueryNode"
+		}
+		t.Run(name, func(t *testing.T) {
+			streams := newFakeStreamManager()
+			targetNode := New(streams, 2)
+			defer targetNode.Close()
+			sourceNode := targetNode
+			if !sameNode {
+				sourceNode = New(streams, 2)
+				defer sourceNode.Close()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			source, err := sourceNode.Acquire(ctx, newTestQueryView("source", 50))
+			require.NoError(t, err)
+			defer source.Release()
+			target, err := targetNode.Acquire(ctx, newTestQueryView("target", 100))
+			require.NoError(t, err)
+			defer target.Release()
+
+			original := &fakeSegment{id: 42, vchannel: "source", startAfter: 50}
+			moved := &fakeSegment{id: 42, vchannel: "source", startAfter: 100}
+			old, err := sourceNode.RegisterSegment(ctx, "source", original)
+			require.NoError(t, err)
+			defer old.Unregister()
+			next, err := targetNode.RegisterSegment(ctx, "target", moved)
+			require.NoError(t, err)
+			defer next.Unregister()
+			streams.stream("source").emit(wal.TransformLogStreamEvent{VChannel: "source", Entry: &streamingpb.TransformLogEntry{TimeTick: 90}})
+			streams.stream("source").emit(wal.TransformLogStreamEvent{VChannel: "source", SyncUp: &wal.TransformLogSyncUp{TimeTick: 100}})
+			streams.stream("target").emit(wal.TransformLogStreamEvent{VChannel: "target", Entry: &streamingpb.TransformLogEntry{TimeTick: 120}})
+			streams.stream("target").emit(wal.TransformLogStreamEvent{VChannel: "target", SyncUp: &wal.TransformLogSyncUp{TimeTick: 120}})
+			require.NoError(t, old.WaitCatchup(ctx))
+			require.NoError(t, next.WaitCatchup(ctx))
+			require.Equal(t, []uint64{90}, original.appliedTicks())
+			require.Equal(t, []uint64{120}, moved.appliedTicks())
+		})
+	}
 }

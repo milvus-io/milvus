@@ -957,7 +957,13 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 			}
 		}
 	}
-	return s.queryPlanClient.GetQueryPlan(ctx, targetShardID, planReq)
+	response, err := s.queryPlanClient.GetQueryPlan(ctx, targetShardID, planReq)
+	if err != nil && viewerror.AsViewError(err).IsViewInvalidated() {
+		if changed := refreshReadTopology(ctx); changed != nil {
+			return nil, changed
+		}
+	}
+	return response, err
 }
 
 // fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.

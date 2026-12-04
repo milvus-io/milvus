@@ -386,8 +386,8 @@ func (l *blockedResourceTestLoader) AdoptReadState(s TransformSegment, r segment
 }
 
 func TestPrunedResourceSlicesReleaseBackingReferences(t *testing.T) {
-	first := &segmentBase{caughtUp: true}
-	second := &segmentBase{caughtUp: true}
+	first := &segmentBase{}
+	second := &segmentBase{}
 	retired := &preparedSegmentRead{base: first, read: &resourceTestRead{}}
 	live := &preparedSegmentRead{base: second, read: &resourceTestRead{}}
 	r := &segmentResource{

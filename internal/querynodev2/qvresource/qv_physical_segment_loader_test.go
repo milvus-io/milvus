@@ -169,3 +169,17 @@ func TestQueryViewPhysicalSegmentLoaderPKCandidateErrorCancelsSegmentLoad(t *tes
 	assert.False(t, loader.deltaCalled)
 	assert.Equal(t, 1, segment.releaseCount)
 }
+
+func TestLoadFromReadSharesColumnsAndLoadsStoredDeletes(t *testing.T) {
+	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10, partitionID: 100}}
+	physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
+	columns := &struct{ segments.ReadState }{}
+	_, err := physical.LoadFromRead(t.Context(), &querypb.SegmentLoadInfo{
+		CollectionID: 1, SegmentID: 10, PartitionID: 100, InsertChannel: "source", TransformStartAfterTimetick: 50,
+	}, fakeQVCollectionRuntime{collectionID: 1, schema: &schemapb.CollectionSchema{Name: "coll"}}, columns)
+	require.NoError(t, err)
+	require.Same(t, columns, loader.sharedColumns)
+	require.False(t, loader.loadCalled)
+	require.True(t, loader.deltaCalled)
+	require.True(t, loader.finalized)
+}

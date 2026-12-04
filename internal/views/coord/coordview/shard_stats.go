@@ -43,6 +43,7 @@ type ShardStats struct {
 	UpLoadInfoVersion uint64
 
 	// Schema revisions of the serving and in-flight views.
+	UpSplitPrewarm         bool
 	UpSchemaVersion        int32
 	PreparingSchemaVersion int32
 
