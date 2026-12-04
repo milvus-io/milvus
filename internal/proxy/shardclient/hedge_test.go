@@ -169,17 +169,19 @@ func (h *hedgeHarness) firstNode() int64 {
 }
 
 func (h *hedgeHarness) inflight() int {
-	h.balancer.mu.Lock()
-	defer h.balancer.mu.Unlock()
-	return h.inflightLocked()
+	n := 0
+	for i := range h.balancer.shards {
+		h.balancer.shards[i].mu.Lock()
+		for _, s := range h.balancer.shards[i].replicas {
+			n += s.inflight
+		}
+		h.balancer.shards[i].mu.Unlock()
+	}
+	return n
 }
 
 func (h *hedgeHarness) inflightLocked() int {
-	n := 0
-	for _, s := range h.balancer.replicas {
-		n += s.inflight
-	}
-	return n
+	return h.inflight()
 }
 
 func TestCommitAttempt(t *testing.T) {
@@ -209,12 +211,14 @@ func TestHedgeSlowPrimary(t *testing.T) {
 	assert.Equal(t, 1, h.publishedCount())
 	assert.Eventually(t, func() bool { return h.inflight() == 0 }, time.Second, 10*time.Millisecond)
 
-	h.policy.hedging.mu.Lock()
-	assert.Less(t, h.policy.hedging.keys[hedgeTestKey].requests.newest(0).latency, 200*time.Millisecond, "request latency")
-	h.policy.hedging.mu.Unlock()
-	h.balancer.mu.Lock()
-	defer h.balancer.mu.Unlock()
-	slow, _ := h.balancer.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].mean(time.Now(), testDecay)
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	assert.Less(t, hShard.keys[hedgeTestKey].requests.newest(0).latency, 200*time.Millisecond, "request latency")
+	hShard.mu.Unlock()
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	defer bShard.mu.Unlock()
+	slow, _ := bShard.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].mean(time.Now(), testDecay)
 	assert.Greater(t, slow, 5*time.Millisecond, "the loser's latency reached its replica")
 }
 
@@ -230,10 +234,11 @@ func TestHedgeWinCountsOvertakenAttempt(t *testing.T) {
 		return 0, nil
 	})
 	require.NoError(t, err)
-	h.balancer.mu.Lock()
-	s := h.balancer.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}]
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	s := bShard.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}]
 	failures, penalty := s.failures, s.currentPenalty(time.Now(), testDecay)
-	h.balancer.mu.Unlock()
+	bShard.mu.Unlock()
 	assert.Equal(t, 1, failures)
 	assert.Equal(t, time.Duration(0), penalty, "one failure is not penalized")
 	assert.Equal(t, int32(0), h.superseded.Load(), "the first attempt is still running")
@@ -250,10 +255,11 @@ func TestHedgeLossIsNotAFailure(t *testing.T) {
 		return time.Second, nil
 	})
 	require.NoError(t, err)
-	h.balancer.mu.Lock()
-	defer h.balancer.mu.Unlock()
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	defer bShard.mu.Unlock()
 	for _, n := range []int64{1, 2} {
-		assert.Equal(t, 0, h.balancer.replicas[replicaKey{hedgeTestKey, n}].failures)
+		assert.Equal(t, 0, bShard.replicas[replicaKey{hedgeTestKey, n}].failures)
 	}
 }
 
@@ -273,9 +279,10 @@ func TestHedgeLoserCanceledWithRequest(t *testing.T) {
 	require.NoError(t, err)
 	cancel() // the request returned
 	assert.Eventually(t, func() bool { return h.canceled.Load() == 1 && h.inflight() == 0 }, 2*time.Second, 10*time.Millisecond)
-	h.balancer.mu.Lock()
-	defer h.balancer.mu.Unlock()
-	assert.Equal(t, 1, h.balancer.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].failures)
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	defer bShard.mu.Unlock()
+	assert.Equal(t, 1, bShard.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].failures)
 }
 
 // A failure after being overtaken is the same attempt, not a second failure.
@@ -289,10 +296,12 @@ func TestHedgeLoserFailureCountedOnce(t *testing.T) {
 		return 0, nil
 	})
 	require.NoError(t, err)
+	bShard := h.balancer.shardFor(hedgeTestKey)
 	assert.Eventually(t, func() bool {
-		h.balancer.mu.Lock()
-		defer h.balancer.mu.Unlock()
-		return h.balancer.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].failures == 1 && h.inflightLocked() == 0
+		bShard.mu.Lock()
+		failures := bShard.replicas[replicaKey{hedgeTestKey, h.callNodes[0]}].failures
+		bShard.mu.Unlock()
+		return failures == 1 && h.inflight() == 0
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
@@ -333,7 +342,7 @@ func TestHedgeSkippedWhenHedgesLose(t *testing.T) {
 		h.policy.hedging.ObserveHedge(hedgeTestKey, false)
 	}
 	// the draws of this seed are above the probe rate
-	h.policy.hedging.rng = rand.New(rand.NewSource(1))
+	h.policy.hedging.shardFor(hedgeTestKey).rng = rand.New(rand.NewSource(1))
 	_, err := h.run(func(int32, int64) (time.Duration, error) { return 60 * time.Millisecond, nil })
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), h.calls.Load())
@@ -361,9 +370,11 @@ func TestHedgeOutcomeReported(t *testing.T) {
 		return 200 * time.Millisecond, nil
 	})
 	require.NoError(t, err)
-	h.policy.hedging.mu.Lock()
-	defer h.policy.hedging.mu.Unlock()
-	hedges := h.policy.hedging.keys[hedgeTestKey].hedges
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	defer hShard.mu.Unlock()
+	hedges := hShard.keys[hedgeTestKey].hedges
+	require.NotNil(t, hedges)
 	require.Equal(t, 2, hedges.count)
 	assert.True(t, hedges.ring[0].won)
 	assert.False(t, hedges.ring[1].won)
@@ -420,9 +431,10 @@ func TestHedgeDisabled(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), h.calls.Load())
 	// plain attempts still feed the statistics
-	h.policy.hedging.mu.Lock()
-	defer h.policy.hedging.mu.Unlock()
-	assert.Len(t, h.policy.hedging.keys[hedgeTestKey].requests.ring, 201)
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	defer hShard.mu.Unlock()
+	assert.Len(t, hShard.keys[hedgeTestKey].requests.ring, 201)
 }
 
 // The request class reaches the statistics through Execute.
@@ -435,9 +447,10 @@ func TestExecutePassesStatsClass(t *testing.T) {
 		Exec:       h.exec(func(int32, int64) (time.Duration, error) { return 0, nil }),
 	})
 	require.NoError(t, err)
-	h.policy.hedging.mu.Lock()
-	defer h.policy.hedging.mu.Unlock()
-	_, ok := h.policy.hedging.keys[hedgeTestKey]
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	defer hShard.mu.Unlock()
+	_, ok := hShard.keys[hedgeTestKey]
 	assert.True(t, ok)
 }
 
@@ -463,9 +476,10 @@ func TestHedgeDecoupledFromReplicaSelectionPolicy(t *testing.T) {
 			assert.Less(t, elapsed, 200*time.Millisecond)
 			assert.Equal(t, int32(2), h.calls.Load())
 			assert.Equal(t, 1, h.publishedCount())
-			h.balancer.mu.Lock()
-			assert.Empty(t, h.balancer.replicas, "non-latency_weighted policies must not record LatencyWeightedBalancer stats")
-			h.balancer.mu.Unlock()
+			bShard := h.balancer.shardFor(hedgeTestKey)
+			bShard.mu.Lock()
+			assert.Empty(t, bShard.replicas, "non-latency_weighted policies must not record LatencyWeightedBalancer stats")
+			bShard.mu.Unlock()
 		})
 	}
 }
@@ -504,9 +518,10 @@ func overloadErr() error {
 }
 
 func (h *hedgeHarness) failures(node int64) int {
-	h.balancer.mu.Lock()
-	defer h.balancer.mu.Unlock()
-	return h.balancer.replicas[replicaKey{hedgeTestKey, node}].failures
+	shard := h.balancer.shardFor(hedgeTestKey)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	return shard.replicas[replicaKey{hedgeTestKey, node}].failures
 }
 
 // request runs one channel request that may get an extra attempt, or not.
@@ -803,9 +818,16 @@ func TestLocalDeadlineReleasesReplicaWithoutFailure(t *testing.T) {
 			})
 			mgr := NewMockShardClientManager(t)
 			mgr.EXPECT().GetShard(mock.Anything, true, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-				Return([]NodeInfo{{NodeID: 1, Address: "localhost", Serviceable: true}}, nil)
+				Return([]NodeInfo{
+					{NodeID: 1, Address: "localhost", Serviceable: true},
+					{NodeID: 2, Address: "localhost", Serviceable: true},
+				}, nil)
 			var ctx context.Context
-			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Run(func(context.Context, NodeInfo) { <-ctx.Done() }).Return(nil, context.DeadlineExceeded)
+			var pickedNode atomic.Int64
+			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Run(func(_ context.Context, node NodeInfo) {
+				pickedNode.CompareAndSwap(0, node.NodeID)
+				<-ctx.Done()
+			}).Return(nil, context.DeadlineExceeded)
 			policy := NewLBPolicyImpl(mgr)
 			balancer := NewLatencyWeightedBalancer(mgr)
 			policy.getBalancer = func() LBBalancer { return balancer }
@@ -820,15 +842,17 @@ func TestLocalDeadlineReleasesReplicaWithoutFailure(t *testing.T) {
 			defer cancel()
 			err := policy.ExecuteWithRetry(ctx, workload)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
+			key := statsKey(workload)
+			shard := balancer.shardFor(key)
 			require.Eventually(t, func() bool {
-				balancer.mu.Lock()
-				defer balancer.mu.Unlock()
-				replica := balancer.replicas[replicaKey{statsKey(workload), 1}]
+				shard.mu.Lock()
+				defer shard.mu.Unlock()
+				replica := shard.replicas[replicaKey{key, pickedNode.Load()}]
 				return replica != nil && replica.inflight == 0
 			}, time.Second, time.Millisecond)
-			balancer.mu.Lock()
-			defer balancer.mu.Unlock()
-			replica := balancer.replicas[replicaKey{statsKey(workload), 1}]
+			shard.mu.Lock()
+			defer shard.mu.Unlock()
+			replica := shard.replicas[replicaKey{key, pickedNode.Load()}]
 			require.NotNil(t, replica)
 			require.Zero(t, replica.failures)
 			require.Zero(t, replica.inflight)

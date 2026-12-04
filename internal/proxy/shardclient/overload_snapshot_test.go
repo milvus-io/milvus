@@ -94,7 +94,7 @@ func TestOverloadCacheMissUsesRequestSnapshot(t *testing.T) {
 func TestLocalDeadlineAfterClientSelectionDoesNotPenalizeReplica(t *testing.T) {
 	paramtable.Init()
 	mgr := NewShardClientMgr(mocks.NewMockMixCoordClient(t))
-	mgr.collLeader[100] = &shardLeaders{shardLeaders: map[string][]NodeInfo{"ch": {{NodeID: 1, Address: "one", Serviceable: true}}}}
+	mgr.collLeader[100] = &shardLeaders{shardLeaders: map[string][]NodeInfo{"ch": {{NodeID: 1, Address: "one", Serviceable: true}, {NodeID: 2, Address: "two", Serviceable: false}}}}
 	mgr.SetClientCreatorFunc(func(context.Context, string, int64) (types.QueryNodeClient, error) {
 		return mocks.NewMockQueryNodeClient(t), nil
 	})
@@ -103,8 +103,11 @@ func TestLocalDeadlineAfterClientSelectionDoesNotPenalizeReplica(t *testing.T) {
 	policy.getBalancer = func() LBBalancer { return balancer }
 	workload := ChannelWorkload{CollectionID: 100, Channel: "ch", Nq: 1}
 	key := statsKey(workload)
-	stats := balancer.replicaLocked(key, 1)
+	shard := balancer.shardFor(key)
+	shard.mu.Lock()
+	stats := shard.replicaLocked(key, 1)
 	stats.failures = 2
+	shard.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	ran := false
