@@ -135,34 +135,34 @@ func (g *ProduceGuard) commit(ctx context.Context) (*types.AppendResult, error) 
 	return g.produceTxn(ctx, g.msgs...)
 }
 
-// produceTxn produces the messages with a transaction, retry if the transaction is expired.
+// produceTxn retries this VChannel's transaction only when the attempt could not have committed.
 func (g *ProduceGuard) produceTxn(ctx context.Context, msgs ...message.MutableMessage) (*types.AppendResult, error) {
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		result, err := g.produceWithTxnOnce(ctx, msgs...)
-		if streamingErr := status.AsStreamingError(err); streamingErr != nil && streamingErr.IsTxnExpired() {
-			for _, msg := range msgs {
-				if message.HasPartialUpdateCAS(msg) {
-					return nil, status.NewPartialUpdateRetryable("partial update transaction expired before commit")
-				}
-			}
-			// if the transaction is expired,
-			// there may be wal is transferred to another streaming node,
-			// retry it with new transaction.
-			g.producer.Logger().Warn(ctx, "transaction expired, retrying", mlog.FieldVChannel(msgs[0].VChannel()), mlog.Err(err))
-			continue
+		result, bodyFailed, err := g.produceWithTxnOnce(ctx, msgs...)
+		if err == nil {
+			return result, nil
 		}
-		if err != nil {
+		se := status.AsStreamingError(err)
+		// A missing body session is safe to retry because this guard has never
+		// sent its Commit. A missing session at Commit leaves the outcome unknown.
+		retryTxn := se.IsTxnExpired() || (bodyFailed && se.IsTxnNotFound())
+		if !retryTxn {
 			return nil, err
 		}
-		return result, err
+		for _, msg := range msgs {
+			if message.HasPartialUpdateCAS(msg) {
+				return nil, status.NewPartialUpdateRetryable("partial update transaction must be rebuilt before commit")
+			}
+		}
+		g.producer.Logger().Warn(ctx, "retrying with a new transaction", mlog.FieldVChannel(msgs[0].VChannel()), mlog.Err(err))
 	}
 }
 
-// produceWithTxnOnce produces the messages with a transaction once.
-func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.MutableMessage) (*types.AppendResult, error) {
+// produceWithTxnOnce reports whether the attempt failed while appending its body.
+func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.MutableMessage) (result *types.AppendResult, bodyFailed bool, err error) {
 	partialUpdateCAS := false
 	for _, msg := range msgs {
 		if message.HasPartialUpdateCAS(msg) && msg.ReplicateHeader() == nil {
@@ -173,12 +173,13 @@ func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.M
 	// a txn batch should always belong to one vchannel.
 	txn, err := g.beginTxn(ctx, msgs[0].VChannel())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := g.appendTxnBody(ctx, txn, msgs...); err != nil {
-		return nil, err
+		return nil, true, err
 	}
-	return g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS, uint64(len(msgs)))
+	result, err = g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS, uint64(len(msgs)))
+	return result, false, err
 }
 
 // beginTxn begins a new transaction.
