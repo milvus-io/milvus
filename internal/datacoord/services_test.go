@@ -1961,10 +1961,7 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 	)
 	manifestPath := packed.MarshalManifestPath("files/binlogs/1/2/100", 1)
 	ctx := context.Background()
-	channel := &meta.ChannelMeta{Name: channelName, CollectionID: collectionID}
 	checkpoint := &msgpb.MsgPosition{ChannelName: channelName, MsgID: []byte{1}, Timestamp: 10}
-	channelsMock := mockey.Mock((*Server).getChannelsByCollectionID).Return([]meta.RWChannel{channel}, nil).Build()
-	defer channelsMock.UnPatch()
 	indexMock := mockey.Mock(index.FilterInIndexedSegments).Return([]*meta.SegmentInfo(nil)).Build()
 	defer indexMock.UnPatch()
 
@@ -2055,6 +2052,7 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 				},
 				domainMetas: domainMetas{partitionStatsMeta: &partitionstats.PartitionStatsMeta{}},
 			}
+			svr.meta.AddCollection(&meta.CollectionInfo{ID: collectionID, VChannelNames: []string{channelName}})
 			store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channelName: checkpoint})
 			svr.stateCode.Store(commonpb.StateCode_Healthy)
 			svr.meta.Segments.SetSegment(segmentID, meta.NewSegmentInfo(seg))
@@ -3715,6 +3713,7 @@ func TestServer_RestoreSnapshot(t *testing.T) {
 		defer mockBroadcast.UnPatch()
 
 		server := &Server{
+			meta:            meta.NewEmptyTestMeta(),
 			snapshotManager: snapshot.NewSnapshotManager(snapshot.NewRestoreAbsentTargetMeta(), nil, nil, nil, nil, snapshot.NewRestoreBrokerTarget(), nil, nil),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)

@@ -264,6 +264,9 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	}
 
 	if len(req.GetSegmentBinlogs()) == 0 {
+		if req.GetType() == datapb.CompactionType_HashSplitCompaction {
+			return merr.Status(merr.WrapErrServiceInternalMsg("hash split plan %d has no inputs", req.GetPlanID())), nil
+		}
 		mlog.Info(context.TODO(), "no segments to compact")
 		return merr.Success(), nil
 	}
@@ -305,7 +308,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 			req,
 			compactionParams,
 		)
-	case datapb.CompactionType_MixCompaction:
+	case datapb.CompactionType_MixCompaction, datapb.CompactionType_HashSplitCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
 		}

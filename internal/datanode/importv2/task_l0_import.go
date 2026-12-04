@@ -231,7 +231,7 @@ func (t *L0ImportTask) importL0(reader binlog.L0Reader) error {
 			}
 			return err
 		}
-		delData, err := HashDeleteData(t, data)
+		delData, err := HashDeleteDataWithRouting(t, data, t.req.GetShardRouting())
 		if err != nil {
 			return err
 		}
@@ -263,6 +263,10 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData) ([]*conc.Future
 	syncTasks := make([]syncmgr.Task, 0)
 	for channelIdx, data := range delData {
 		channel := t.GetVchannels()[channelIdx]
+		physical := channel
+		if image := t.req.GetShardRouting(); image != nil {
+			physical = image.PhysicalVchannels[channelIdx]
+		}
 		if data.RowCount == 0 {
 			continue
 		}
@@ -272,7 +276,7 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData) ([]*conc.Future
 			return nil, nil, err
 		}
 		syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
-			segmentID, partitionID, t.GetCollectionID(), channel, nil, data,
+			segmentID, partitionID, t.GetCollectionID(), physical, nil, data,
 			nil, storage.StorageV2, false, t.req.GetStorageConfig(), t.importCipher.Target)
 		if err != nil {
 			return nil, nil, err

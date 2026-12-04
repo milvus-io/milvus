@@ -162,6 +162,7 @@ type ImportJob interface {
 	GetCollectionName() string
 	GetPartitionIDs() []int64
 	GetVchannels() []string
+	GetShardRouting() *internalpb.ImportShardRouting
 	GetReadyVchannels() []string
 	GetCommittedVchannels() []string
 	GetSchema() *schemapb.CollectionSchema

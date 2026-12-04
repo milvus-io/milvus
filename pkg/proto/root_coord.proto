@@ -8,6 +8,14 @@ import "milvus.proto";
 import "internal.proto";
 import "proxy.proto";
 import "etcd_meta.proto";
+import "messages.proto";
+
+// Internal routing metadata and the authorized collection description are read
+// from a single catalog snapshot.
+message DescribeCollectionForRoutingResponse {
+    milvus.DescribeCollectionResponse collection = 1;
+    messages.SplitRoutingImage routing = 2;
+}
 
 service RootCoord {
   rpc GetComponentStates(milvus.GetComponentStatesRequest) returns (milvus.ComponentStates) {}
@@ -86,6 +94,7 @@ service RootCoord {
      * @return CollectionSchema
      */
     rpc DescribeCollection(milvus.DescribeCollectionRequest) returns (milvus.DescribeCollectionResponse) {}
+    rpc DescribeCollectionForRouting(milvus.DescribeCollectionRequest) returns (DescribeCollectionForRoutingResponse) {}
     rpc DescribeCollectionInternal(milvus.DescribeCollectionRequest) returns (milvus.DescribeCollectionResponse) {}
 
     rpc CreateAlias(milvus.CreateAliasRequest) returns (common.Status) {}

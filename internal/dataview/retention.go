@@ -36,7 +36,7 @@ func (m *dataViewManager) DataViewRetention(pchannel string) map[string]uint64 {
 			continue
 		}
 		for _, shard := range oldest.view.GetShards() {
-			if funcutil.ToPhysicalChannel(shard.GetVchannel()) == pchannel {
+			if !shard.GetSplitPrewarm() && funcutil.ToPhysicalChannel(shard.GetVchannel()) == pchannel {
 				frontiers[shard.GetVchannel()] = transformStart(shard)
 			}
 		}

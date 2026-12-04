@@ -116,7 +116,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceSelectsRows(t *testing.T)
 		nil,
 		7,
 		nil,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -171,7 +171,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceCarriesPartialUpdateCASIn
 		nil,
 		7,
 		meta,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -226,7 +226,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceSelectsCompactNullableVec
 		nil,
 		7,
 		nil,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -250,7 +250,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceRejectsInvalidSelection(t
 		t.Run(name, func(t *testing.T) {
 			msgs, err := repackInsertDataByPartitionForStreamingService(
 				context.Background(), 200, "target-partition", selection, "vchannel-1", source, nil, 7, nil,
-				nil,
+				nil, nil,
 			)
 			require.Error(t, err)
 			require.Empty(t, msgs)
@@ -273,7 +273,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceEmptySelection(t *testing
 		nil,
 		7,
 		nil,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
@@ -288,7 +288,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceSwitchesChunkOwner(t *tes
 	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplitChunkProxy) })
 	msgs, err := repackInsertDataByPartitionForStreamingService(
 		context.Background(), 200, "target-partition", []int{0, 1}, "vchannel-1", source, nil, 7, nil,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
@@ -296,7 +296,7 @@ func TestRepackInsertDataByPartitionForStreamingServiceSwitchesChunkOwner(t *tes
 	paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
 	msgs, err = repackInsertDataByPartitionForStreamingService(
 		context.Background(), 200, "target-partition", []int{0, 1}, "vchannel-1", source, nil, 7, nil,
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)

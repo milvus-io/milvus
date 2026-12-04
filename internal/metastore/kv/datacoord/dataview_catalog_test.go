@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -53,6 +54,31 @@ func (m *dataViewMetaKV) RemoveWithPrefix(_ context.Context, prefix string) erro
 		if strings.HasPrefix(key, prefix) {
 			delete(m.values, key)
 		}
+	}
+	return nil
+}
+
+func (m *dataViewMetaKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, predicates ...predicates.Predicate) error {
+	for _, p := range removals {
+		_ = m.RemoveWithPrefix(ctx, p)
+	}
+	for k, v := range saves {
+		m.values[k] = v
+	}
+	return nil
+}
+
+func (m *dataViewMetaKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, conditions ...predicates.Predicate) error {
+	for _, p := range conditions {
+		if !p.IsTrue(m.values[p.Key()]) {
+			return predicates.ErrNotMet
+		}
+	}
+	for _, k := range removals {
+		delete(m.values, k)
+	}
+	for k, v := range saves {
+		m.values[k] = v
 	}
 	return nil
 }

@@ -174,7 +174,9 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 // of deltadata in memory.
 func getMaxBatchSize(baseMemSize, memLimit float64) int {
 	batchSize := 1
-	if memLimit > baseMemSize {
+	// An empty delete batch still must visit every selected base and report
+	// its explicit no-match acknowledgement.
+	if baseMemSize > 0 && memLimit > baseMemSize {
 		batchSize = int(memLimit / baseMemSize)
 	}
 

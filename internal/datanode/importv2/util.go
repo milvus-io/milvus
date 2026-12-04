@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -790,7 +791,7 @@ func UnsetAutoID(schema *schemapb.CollectionSchema) {
 func NewMetaCache(req *datapb.ImportRequest) map[string]metacache.MetaCache {
 	metaCaches := make(map[string]metacache.MetaCache)
 	schema := typeutil.AppendSystemFields(req.GetSchema())
-	for _, channel := range req.GetVchannels() {
+	for _, channel := range routing.ImportWALChannels(req.GetShardRouting(), req.GetVchannels()) {
 		info := &datapb.ChannelWatchInfo{
 			Vchan: &datapb.VchannelInfo{
 				CollectionID: req.GetCollectionID(),
