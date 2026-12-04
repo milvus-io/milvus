@@ -641,8 +641,10 @@ The shared Proxy pipeline re-sorts that bounded prefix before slicing the page,
 without reading more groups from the stream.
 An unbounded merge drains to EOF. The group cap still fails the query when a
 reducer visits too many distinct groups. It does not trigger a scan of an unread
-tail after the page is complete. Workers still materialize their local result:
-their hash merge can hit the cap before the first Chunk, even for a small LIMIT.
+tail after the page is complete. When `topK > 0` and ordering uses only
+grouping keys, worker `GroupAggBuffer` retains at most `topK` groups via a
+bounded heap instead of materializing every distinct group across segments;
+unbounded queries still enforce `common.groupBy.maxGroups`.
 See the [worker order and group merge](../../../internal/util/queryutil/reduce_stream/group_by_stream.go).
 
 Global aggregation (no grouping keys) still uses `UnOrderedReduceStream`:
