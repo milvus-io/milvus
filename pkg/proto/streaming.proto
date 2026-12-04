@@ -349,6 +349,7 @@ enum StreamingCode {
     STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
     STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
     STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
+    STREAMING_CODE_SPLIT_ADOPTION_PENDING = 22; // Retry the same Activate after local adoption advances.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 

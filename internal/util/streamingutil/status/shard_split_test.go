@@ -23,3 +23,16 @@ func TestShardSplitErrorsReachCaller(t *testing.T) {
 	require.True(t, NewRoutingStale("stale").IsRoutingStale())
 	require.True(t, NewShardFenced("fenced").IsShardFenced())
 }
+
+func TestSplitAdoptionPendingSurvivesGRPC(t *testing.T) {
+	err := NewSplitAdoptionPending("waiting for local split %d", 12)
+	wire := NewGRPCStatusFromStreamingError(err)
+	require.Equal(t, codes.FailedPrecondition, wire.Code())
+	result := AsStreamingError(ConvertStreamingError("Produce", wire.Err()))
+	require.Equal(t, err.Cause, result.Cause)
+	require.True(t, result.IsSplitAdoptionPending())
+	require.False(t, result.IsUnrecoverable())
+	require.False(t, result.IsShardFenced())
+	require.False(t, result.IsResourceAcquired())
+	require.False(t, NewInner("other").IsSplitAdoptionPending())
+}
