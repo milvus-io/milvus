@@ -209,8 +209,6 @@ func (p *ComponentParam) init(bt *BaseTable) {
 // (a paramtable-level capability) drives all of them together.
 func (p *ComponentParam) versionGateItems() []*ParamItem {
 	return []*ParamItem{
-		&p.ProxyCfg.HedgingEnabled,
-		&p.QueryNodeCfg.MaxQueueWaitRatio,
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
@@ -3238,27 +3236,9 @@ please adjust in embedded Milvus: false`,
 	p.HedgingEnabled = ParamItem{
 		Key:          "proxy.hedging.enabled",
 		Version:      "3.0.0",
-		DefaultValue: "auto",
-		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy.\n" +
-			"After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.\n" +
-			"Sends at most one hedge per channel request across all retry rounds.\n" +
-			"auto stays false until all online sessions reach 3.0.8 for 1 minute.\n" +
-			"This is a one-time switch persisted in the config center, not a rollback guard.\n" +
-			"Explicit true bypasses the gate. Before QueryNode rollback, disable hedging\n" +
-			"in the effective config source and drain in-flight requests. Embedded etcd\n" +
-			"enables immediately when its local version qualifies. Distributed deployments\n" +
-			"without remote config keep auto off.\n" +
-			"Before activation, local false must also apply to MixCoord to prevent the gate from writing true.\n" +
-			"Proxy-only YAML/env false can be overridden by the higher-priority config-center value.\n" +
-			"Once true is stored in the config center, set false there to disable hedging; local YAML/env cannot override it.",
-		Export: true,
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto",
-			PreSwitchValue:        "false",
-			GateVersion:           "3.0.8",
-			TargetValue:           "true",
-			SwitchDelay:           time.Minute,
-		},
+		DefaultValue: "true",
+		Doc:          "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per channel request across all retry rounds.",
+		Export:       true,
 	}
 	p.HedgingEnabled.Init(base.mgr)
 
@@ -5576,20 +5556,11 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "auto",
+		DefaultValue: "0.15",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-After an explicit setting has resolved the gate, changing it back to auto requires restarting MixCoord to register the gate again.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
 Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
-auto keeps the limit off until all online sessions reach 3.0.8 for one minute, then persists 0.15 in the config center.
-Explicit numeric values override auto. Before rolling upgrade or rollback, set 0 in the effective config source and verify refresh.
-Do not publish auto to configuration shared with old binaries; keep a numeric 0 until all readers support auto.
-MixCoord must also observe the opt-out. A persisted config-center value overrides local YAML/env.
-Embedded etcd uses the local version immediately; without remote config auto remains 0.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto", PreSwitchValue: "0", GateVersion: "3.0.8", TargetValue: "0.15", SwitchDelay: time.Minute,
-		},
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)

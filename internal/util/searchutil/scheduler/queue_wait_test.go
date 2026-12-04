@@ -39,11 +39,8 @@ func taskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
 func TestMaxQueueWait(t *testing.T) {
 	now := time.Now()
 
-	// The version-gated default leaves queue waiting unlimited before activation.
+	// By default, a task may spend 15% of its remaining time in the queue.
 	paramtable.Init()
-	assert.Zero(t, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
-	// Activation (or an explicit numeric override) permits a 15% budget.
-	setQueueWait(t, "0.15", "1s")
 	assert.Equal(t, 300*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
 
 	setQueueWait(t, "0", "1s")
