@@ -36,9 +36,21 @@ import (
 // Inject response loss ABOVE successful server Commit handling. Exercise the
 // real producer retry loop and TimeTick interceptor, not backend Append retries.
 func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
-	for _, mode := range []string{"before cleanup", "after cleanup", "result evicted", "result evicted with legacy producer"} {
+	for _, tc := range []struct {
+		name    string
+		cleanup bool
+		evicted bool
+		legacy  bool
+	}{
+		{name: "before cleanup"},
+		{name: "after cleanup", cleanup: true},
+		{name: "result evicted", cleanup: true, evicted: true},
+		{name: "result evicted with legacy producer", cleanup: true, evicted: true, legacy: true},
+		{name: "result evicted before cleanup", evicted: true},
+		{name: "result evicted before cleanup with legacy producer", evicted: true, legacy: true},
+	} {
 		for _, cas := range []bool{false, true} {
-			name := mode
+			name := tc.name
 			if cas {
 				name += "/CAS"
 			}
@@ -47,8 +59,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				t.Cleanup(resource.Resource().TimeTickInspector().Close)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				legacy := mode == "result evicted with legacy producer"
-				if legacy {
+				if tc.legacy {
 					// Reproduce the old classification while exercising the same real
 					// retry loop: an unrecognized code is not terminal for that client.
 					classification := mockey.Mock((*status.StreamingError).IsUnrecoverable).To(func(e *status.StreamingError) bool {
@@ -58,7 +69,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 					defer classification.UnPatch()
 				}
 				params := paramtable.Get()
-				if mode == "result evicted" || legacy {
+				if tc.evicted {
 					require.NoError(t, params.Save(params.StreamingCfg.TxnTombstoneMaxCount.Key, "0"))
 					defer params.Reset(params.StreamingCfg.TxnTombstoneMaxCount.Key)
 				}
@@ -94,7 +105,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 					if err != nil {
 						if status.AsStreamingError(err).IsTxnNotFound() {
 							missingAttempts++
-							if legacy && missingAttempts == 3 {
+							if tc.legacy && missingAttempts == 3 {
 								cancel()
 								return nil, ctx.Err()
 							}
@@ -106,7 +117,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 						attempts++
 						if attempts == 1 {
 							original = result
-							if mode != "before cleanup" {
+							if tc.cleanup {
 								manager.CleanupTxnUntil(extra.TimeTick + 1)
 							}
 							return nil, status.NewUnknownError("injected: successful Commit response lost")
@@ -133,10 +144,10 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				require.NoError(t, err)
 				responses := producer.BatchCommitProduce(ctx, guard)
 				result, err := responses.Responses[0].AppendResult, responses.Responses[0].Error
-				if legacy {
+				if tc.legacy {
 					require.ErrorIs(t, err, context.Canceled)
 					require.Equal(t, 3, missingAttempts, "legacy producer keeps retrying the same missing Commit")
-				} else if mode == "result evicted" {
+				} else if tc.evicted {
 					require.Equal(t, 1, missingAttempts, "new producer stops on the explicit error")
 					require.ErrorContains(t, err, "not found")
 					require.True(t, status.AsStreamingError(err).IsTxnNotFound())
