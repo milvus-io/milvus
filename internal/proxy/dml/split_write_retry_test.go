@@ -21,6 +21,15 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/bytedance/mockey"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/util/routing"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -82,4 +91,125 @@ func TestSplitWriteRetriesOnlyRejectedPhysicalTransactions(t *testing.T) {
 	got, err := refreshSplitRoute(t.Context(), cache, 9, 0)
 	require.NoError(t, err)
 	require.Same(t, info, got)
+}
+
+type splitRefusalWAL struct {
+	streaming.WALAccesser
+	append func([]message.MutableMessage) types.AppendResponses
+}
+
+func (w *splitRefusalWAL) AppendMessages(_ context.Context, msgs ...message.MutableMessage) types.AppendResponses {
+	return w.append(msgs)
+}
+func (w *splitRefusalWAL) AppendMessagesWithOptions(_ context.Context, msgs []message.MutableMessage, _ ...streaming.AppendOption) types.AppendResponses {
+	return w.append(msgs)
+}
+
+// Exercise the normal task and packer before and after a source fence. Both
+// children's messages go to one WAL transaction while the sibling can commit.
+func TestMutationsRepackAfterSourceFence(t *testing.T) {
+	names := []string{"s", "u", "a", "b"}
+	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}
+	table, err := routing.Compile(names, info, 4)
+	require.NoError(t, err)
+	preparing := routing.NewWriteRoute(table)
+	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{1, 3}}, {Residues: []uint32{0}}, {Residues: []uint32{2}}}, 4)
+	require.NoError(t, err)
+	final := routing.NewWriteRoute(active)
+	ids := make([]int64, 32)
+	for i := range ids {
+		ids[i] = int64(100 + i)
+	}
+	for _, operation := range []string{"insert", "keyed insert", "upsert", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+			cache := NewMockCache(t)
+			cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+			cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Once()
+			cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&collectionInfo{CollID: ut.collectionID, VChannels: final.Channels, WriteRoute: final}, nil).Once()
+			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(2000), nil).Build()
+			defer alloc.UnPatch()
+			committed := make(map[message.MessageType][]int64)
+			var attempt int
+			wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+				seen := make(map[string]bool)
+				result := types.NewAppendResponseN(len(msgs))
+				for i, msg := range msgs {
+					var pks []int64
+					var ord *uint32
+					var label string
+					switch msg.MessageType() {
+					case message.MessageTypeInsert:
+						wire := message.MustAsMutableInsertMessageV1(msg)
+						pks = wire.MustBody().FieldsData[0].GetScalars().GetLongData().GetData()
+						ord = wire.Header().SplitTargetOrdinal
+						label = wire.Header().GetSplitTargetVchannel()
+					case message.MessageTypeDelete:
+						wire := message.MustAsMutableDeleteMessageV1(msg)
+						pks = wire.MustBody().PrimaryKeys.GetIntId().GetData()
+						ord = wire.Header().SplitTargetOrdinal
+						label = wire.Header().GetSplitTargetVchannel()
+					}
+					require.NotEmpty(t, pks)
+					for _, pk := range pks {
+						h, err := typeutil.Hash32Int64(pk)
+						require.NoError(t, err)
+						want := active.LocateByHash(h).LogicalVChannel
+						seen[want] = true
+						if attempt == 0 && want != "u" {
+							require.Equal(t, "s", msg.VChannel())
+							require.Equal(t, want, label)
+							require.NotNil(t, ord)
+							require.Equal(t, table.LocateByHash(h).SplitTargetOrdinal, *ord)
+							result.Responses[i].Error = status.NewShardFenced("retry on active children")
+							continue
+						}
+						require.Nil(t, ord)
+						require.Equal(t, want, msg.VChannel())
+						if attempt == 1 && want == "u" {
+							require.Equal(t, "keyed insert", operation)
+							continue
+						}
+						committed[msg.MessageType()] = append(committed[msg.MessageType()], pk)
+					}
+				}
+				require.True(t, seen["a"])
+				require.True(t, seen["b"])
+				require.Equal(t, attempt == 0 || operation == "keyed insert", seen["u"])
+				attempt++
+				return result
+			}}
+			p := mockey.Mock(streaming.WAL).Return(wal).Build()
+			defer p.UnPatch()
+			switch operation {
+			case "insert", "keyed insert":
+				it := &InsertTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: ut.collectionID, vChannels: names, writeRoute: preparing, insertMsg: ut.upsertMsg.InsertMsg, result: ut.result}
+				if operation == "keyed insert" {
+					it.idempotencyEnabled = true
+					it.idempotencyKey = "same-operation"
+				}
+				require.NoError(t, it.Execute(t.Context()))
+				require.NoError(t, merr.Error(it.result.Status))
+			case "upsert":
+				ut.MetaCache = cache
+				ut.vChannels = names
+				ut.writeRoute = preparing
+				ut.req.PartialUpdate = false
+				ut.partialState = nil
+				ut.partialUpdateCASGroups = nil
+				require.NoError(t, ut.Execute(t.Context()))
+			case "delete":
+				dt := &DeleteTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), ts: 123, collectionID: ut.collectionID, req: &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 100"}, vChannels: preparing.Channels, writeRoute: preparing, primaryKeys: partialUpdateCASIDs(ids), idAllocator: &mockIDAllocatorInterface{}}
+				require.NoError(t, dt.Execute(t.Context()))
+				require.EqualValues(t, len(ids), dt.count)
+			}
+			require.Equal(t, 2, attempt)
+			if operation != "delete" {
+				require.ElementsMatch(t, ids, committed[message.MessageTypeInsert])
+			}
+			if operation == "upsert" || operation == "delete" {
+				require.ElementsMatch(t, ids, committed[message.MessageTypeDelete])
+			}
+		})
+	}
 }
