@@ -235,7 +235,7 @@ func TestBinlogImportStructSubFieldEvolution(t *testing.T) {
 					0, math.MaxUint64, bufferSize, binlog.SourceEncryption{}, nil, 0, nil)
 			} else {
 				reader, err = binlog.NewReader(ctx, cm, tc.readSchema, cfg, tc.version, []string{prefix},
-					0, math.MaxUint64, bufferSize, binlog.SourceEncryption{})
+					0, math.MaxUint64, bufferSize, "", nil)
 			}
 			require.NoError(t, err)
 			got := parityReadAll(t, tc.readSchema, reader)
