@@ -50,3 +50,37 @@ func TestPreparingWriteIndexes(t *testing.T) {
 		t.Fatal("missing PKs")
 	}
 }
+
+func TestWriteRouteSamplingUsesTheRarestRequestedOwner(t *testing.T) {
+	table, err := Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{1, 3}}, {Residues: []uint32{0}}, {Residues: []uint32{2}}}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := NewWriteRoute(table)
+	if names := route.ChannelNames(nil); len(names) != 3 || names[0] != "u" {
+		t.Fatal(names)
+	}
+	cases := []struct {
+		need    []int
+		buckets [][]int64
+		want    int
+	}{
+		{[]int{3, 0, 0}, [][]int64{{1}, {}, {}}, 2},
+		{[]int{3, 1, 0}, [][]int64{{1}, {}, {}}, 4},
+		{[]int{1, 0, 0}, [][]int64{{1}, {}, {}}, 0},
+	}
+	for _, c := range cases {
+		if got := route.MinBucketEstimate(c.need, c.buckets, 3); got != c.want {
+			t.Fatalf("need %v, got %d, want %d", c.need, got, c.want)
+		}
+	}
+	var legacy *WriteRoute
+	if legacy.MinBucketEstimate(nil, nil, 3) != 3 || len(legacy.ChannelNames([]string{"s"})) != 1 {
+		t.Fatal("legacy sampling")
+	}
+	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}
+	indexes, err := legacy.HashIndexes(ids, []string{"s"})
+	if err != nil || len(indexes) != 2 || indexes[0] != 0 {
+		t.Fatal(indexes, err)
+	}
+}
