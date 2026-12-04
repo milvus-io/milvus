@@ -341,6 +341,7 @@ func (s *Server) Init() error {
 		mlog.Warn(s.ctx, "deprecated configuration has no effect; vector task slots are estimated from memory usage",
 			mlog.String("key", item.Key), mlog.String("value", item.GetValue()))
 	}
+	s.SetSplitSecondaries(s)
 	s.registerMetricsRequest()
 	s.factory.Init(Params)
 	if err := s.initSession(); err != nil {
@@ -1614,6 +1615,7 @@ func (s *Server) stopServerLoop() {
 }
 
 func (s *Server) registerMetricsRequest() {
+	s.metricsRequest.RegisterMetricsRequest(metricsinfo.ShardSplitPrecondition, s.shardSplitPeerReadiness)
 	s.metricsRequest.RegisterMetricsRequest(metricsinfo.SystemInfoMetrics,
 		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
 			return s.getSystemInfoMetrics(ctx, req)

@@ -177,6 +177,10 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 
 	// create collection message will set the vchannel in its body, so we need to overwrite it.
 	switch msg.MessageType() {
+	case message.MessageTypePrepareSplit, message.MessageTypeAbortSplit, message.MessageTypeFenceSplit, message.MessageTypeActivateSplit, message.MessageTypeImport:
+		if err := s.overwriteSplitMessage(sourceCluster, msg); err != nil {
+			return nil, err
+		}
 	case message.MessageTypeCreateCollection:
 		if err := s.overwriteCreateCollectionMessage(sourceCluster, msg); err != nil {
 			return nil, err

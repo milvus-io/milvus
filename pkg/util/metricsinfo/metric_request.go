@@ -30,7 +30,8 @@ import (
 
 const (
 	// MetricTypeKey are the key of metric type in GetMetrics request.
-	MetricTypeKey = common.MetricTypeKey
+	MetricTypeKey          = common.MetricTypeKey
+	ShardSplitPrecondition = "shard_split_precondition"
 
 	// SystemInfoMetrics means users request for system information metrics.
 	SystemInfoMetrics = "system_info"
