@@ -237,6 +237,124 @@ TEST_P(RetrieveOutputFieldsPKTest,
     EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
 }
 
+TEST_P(RetrieveOutputFieldsPKTest,
+       LookupSegmentPkPropagatesOpContextAndStorageCost) {
+    auto expected = segment->SegmentGrowingImpl::bulk_subscript(
+        nullptr, pk, offsets.data(), offsets.size());
+    std::vector<PkType> expected_pks(offsets.size());
+    ParsePksFromFieldData(expected_pks, *expected);
+
+    SearchResult result;
+    result.search_storage_cost_.scanned_remote_bytes = 7;
+    result.search_storage_cost_.scanned_total_bytes = 11;
+    EXPECT_FALSE(
+        LookupSegmentPk(*segment, pk, -1, nullptr, result).has_value());
+
+    std::atomic<int> reads{0};
+    segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
+        EXPECT_EQ(field_id.get(), pk.get());
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_EQ(ctx->runtime_load_priority,
+                  proto::common::LoadPriority::HIGH);
+        ++reads;
+    };
+    EXPECT_EQ(LookupSegmentPk(*segment, pk, 1, nullptr, result),
+              expected_pks[1]);
+    EXPECT_EQ(reads.load(), 1);
+
+    folly::CancellationSource cancel_source;
+    milvus::OpContext parent_ctx(cancel_source.getToken());
+    parent_ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
+    parent_ctx.storage_usage.scanned_cold_bytes = 1000;
+    parent_ctx.storage_usage.scanned_total_bytes = 2000;
+
+    segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
+        EXPECT_EQ(field_id.get(), pk.get());
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_NE(ctx, &parent_ctx);
+        EXPECT_EQ(ctx->runtime_load_priority, proto::common::LoadPriority::LOW);
+        EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
+        EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
+        EXPECT_EQ(ctx->storage_usage.scanned_total_bytes.load(), 0);
+        ctx->storage_usage.scanned_cold_bytes += 13;
+        ctx->storage_usage.scanned_total_bytes += 29;
+        ++reads;
+    };
+    EXPECT_EQ(LookupSegmentPk(*segment, pk, 3, &parent_ctx, result),
+              expected_pks[0]);
+    EXPECT_EQ(reads.load(), 2);
+    EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, 20);
+    EXPECT_EQ(result.search_storage_cost_.scanned_total_bytes, 40);
+    EXPECT_EQ(parent_ctx.storage_usage.scanned_cold_bytes.load(), 1013);
+    EXPECT_EQ(parent_ctx.storage_usage.scanned_total_bytes.load(), 2029);
+
+    cancel_source.requestCancellation();
+    try {
+        LookupSegmentPk(*segment, pk, 3, &parent_ctx, result);
+        FAIL() << "Expected SegcoreError on cancelled LookupSegmentPk";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(reads.load(), 2);
+}
+
+TEST_P(RetrieveOutputFieldsPKTest, FullSearchPropagatesTieLookupStorageCost) {
+    auto search_schema = std::make_shared<Schema>();
+    auto search_pk = search_schema->AddDebugField("pk", pk_type);
+    auto vec = search_schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2);
+    search_schema->set_primary_field_id(search_pk);
+
+    auto data = DataGen(search_schema, 3);
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() == vec.get()) {
+            auto* floats = fd.mutable_vectors()->mutable_float_vector();
+            floats->clear_data();
+            for (int i = 0; i < 3; ++i) {
+                floats->add_data(1.0f);
+                floats->add_data(0.0f);
+            }
+        }
+    }
+
+    InstrumentedRetrieveSegment search_segment(search_schema);
+    auto reserved = search_segment.PreInsert(3);
+    search_segment.Insert(reserved,
+                          3,
+                          data.row_ids_.data(),
+                          data.timestamps_.data(),
+                          std::make_shared<InsertRecordProto>(*data.raw_));
+
+    ScopedSchemaHandle schema_handle(*search_schema);
+    auto plan_bytes = schema_handle.ParseSearchIterator(
+        "", "vec", 2, knowhere::metric::L2, R"({"metric_type": "L2"})", 2);
+    auto search_plan = query::CreateSearchPlanByExpr(
+        search_schema, plan_bytes.data(), plan_bytes.size());
+    auto ph_group_raw =
+        CreatePlaceholderGroup(1, 2, std::vector<float>{1.0f, 0.0f});
+    auto ph_group = query::ParsePlaceholderGroup(
+        search_plan.get(), ph_group_raw.SerializeAsString());
+
+    std::atomic<int64_t> tie_reads{0};
+    search_segment.before_fetch = [&](FieldId field_id,
+                                      milvus::OpContext* ctx) {
+        if (field_id == search_pk && ctx != nullptr) {
+            ctx->storage_usage.scanned_cold_bytes += 17;
+            ctx->storage_usage.scanned_total_bytes += 31;
+            ++tie_reads;
+        }
+    };
+
+    auto result =
+        search_segment.Search(search_plan.get(), ph_group.get(), MAX_TIMESTAMP);
+    ASSERT_NE(result, nullptr);
+    ASSERT_GT(tie_reads.load(), 0);
+    EXPECT_EQ(result->search_storage_cost_.scanned_remote_bytes,
+              tie_reads.load() * 17);
+    EXPECT_GE(result->search_storage_cost_.scanned_total_bytes,
+              tie_reads.load() * 31);
+}
+
 TEST_P(RetrieveOutputFieldsPKTest, EmptyResultsConstructColumnsWithoutReads) {
     auto output_schema = std::make_shared<Schema>(*schema);
     auto vector = output_schema->AddDebugField(

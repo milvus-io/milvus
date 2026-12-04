@@ -21,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -52,10 +54,21 @@ func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 	require.Equal(t, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}, deltalogs)
 }
 
+func mockLoadIndexSnapshot(definitions []*model.Index, tasks map[int64]map[int64]*model.SegmentIndex) *mockey.Mocker {
+	return mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
+		func(_ *index.IndexMeta, _ int64, ids []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+			for _, id := range ids {
+				capture(id, func() {})
+			}
+			return definitions, tasks
+		},
+	).Build()
+}
+
 func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 	im := &index.IndexMeta{}
 	m := &meta.Meta{IndexCatalog: im}
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index(nil), map[int64]map[UniqueID]*model.SegmentIndex(nil)).Build()
+	patchIndexes := mockLoadIndexSnapshot(nil, nil)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 10, CollectionID: 1}}).Build()
 	defer patchSegment.UnPatch()
@@ -70,7 +83,7 @@ func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 }
 
 func TestQueryViewSegmentLoadInfoBatchIsolation(t *testing.T) {
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index{{CollectionID: 1, IndexID: 5}}, map[int64]map[UniqueID]*model.SegmentIndex(nil)).Build()
+	patchIndexes := mockLoadIndexSnapshot([]*model.Index{{CollectionID: 1, IndexID: 5}}, nil)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		switch id {
@@ -173,7 +186,7 @@ func TestQueryViewSegmentLoadInfoManifestErrorIsolation(t *testing.T) {
 			IndexFileKeys:         []string{"index.bin"},
 		}}
 	}
-	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index{{CollectionID: 1, FieldID: 100, IndexID: 5}}, segmentIndexes).Build()
+	patchIndexes := mockLoadIndexSnapshot([]*model.Index{{CollectionID: 1, FieldID: 100, IndexID: 5}}, segmentIndexes)
 	defer patchIndexes.UnPatch()
 	patchSegment := mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		return segments[id]
@@ -289,17 +302,24 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 		Stats: &datapb.Statistics{InsertBinlogSize: 512},
 		IndexSummaries: []*datapb.SegmentIndexSummary{
 			{IndexId: 5, FieldId: 100, BuildId: 30, IndexVersion: 4, HasArtifact: true},
+			{IndexId: 8, FieldId: 103, BuildId: 34},
 			{IndexId: 6, FieldId: 101, BuildId: 31, IndexVersion: 4, HasArtifact: true},
+			{IndexId: 7, FieldId: 102, BuildId: 32, IndexVersion: 4, HasArtifact: true},
 		},
 	}
 	definitions := []*model.Index{
 		{CollectionID: 1, IndexID: 5, FieldID: 100, IndexName: "vector"},
 		{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "retained"},
+		{CollectionID: 1, IndexID: 7, FieldID: 102, IndexName: "newer"},
+		{CollectionID: 1, IndexID: 8, FieldID: 103, IndexName: "empty"},
 	}
 	collection := &meta.CollectionInfo{Schema: &schemapb.CollectionSchema{}}
-	defer mockey.Mock((*index.IndexMeta).UsesSegmentSummaries).Return(true).Build().UnPatch()
+	require.False(t, im.UsesSegmentSummaries())
 	defer mockey.Mock((*meta.Meta).GetCollection).Return(collection).Build().UnPatch()
-	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(func(*index.IndexMeta, int64, []int64) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(func(_ *index.IndexMeta, _ int64, ids []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+		for _, id := range ids {
+			capture(id, func() {})
+		}
 		return definitions, map[int64]map[int64]*model.SegmentIndex{segmentID: {
 			5: {
 				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 5, BuildID: 29,
@@ -307,7 +327,11 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 			},
 			6: {
 				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 6, BuildID: 31, IndexVersion: 4,
-				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"retained-index"},
+				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"retained-index"}, LegacyRowDomain: true,
+			},
+			7: {
+				CollectionID: 1, PartitionID: 2, SegmentID: segmentID, IndexID: 7, BuildID: 33, IndexVersion: 5,
+				IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"newer-index"},
 			},
 		}}
 	}).Build().UnPatch()
@@ -338,9 +362,23 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.EqualValues(t, 100, local[0].GetLoadInfo().GetTransformStartAfterTimetick())
 	require.EqualValues(t, 512, local[0].GetLoadInfo().GetStats().GetInsertBinlogSize())
 	require.Empty(t, local[0].GetLoadInfo().GetIndexInfos())
-	require.Len(t, local[0].GetManifestIndexes().GetSummaries(), 2)
-	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 1)
-	require.EqualValues(t, 31, local[0].GetManifestIndexes().GetFinishedTasks()[0].GetBuildID())
+	require.Empty(t, local[0].GetManifestIndexes().GetSummaries())
+	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 3)
+	taskFiles := make(map[int64][]string)
+	legacyFlag := &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"}
+	for _, info := range local[0].GetManifestIndexes().GetFinishedTasks() {
+		taskFiles[info.GetBuildID()] = info.GetIndexFilePaths()
+		loaded := segmentutil.PackQueryViewFieldIndexInfo(&indexpb.IndexInfo{FieldID: info.GetFieldID()}, info)
+		if info.GetBuildID() == 31 {
+			require.Contains(t, info.GetIndexParams(), legacyFlag)
+			require.Contains(t, loaded.GetIndexParams(), legacyFlag)
+		} else {
+			require.NotContains(t, loaded.GetIndexParams(), legacyFlag)
+		}
+	}
+	require.Contains(t, taskFiles, int64(29))
+	require.Contains(t, taskFiles, int64(31))
+	require.Contains(t, taskFiles, int64(33))
 	require.NoError(t, merr.Error(local[1].GetStatus()))
 	require.Nil(t, local[1].GetManifestIndexes())
 	require.ErrorIs(t, merr.Error(local[2].GetStatus()), merr.ErrSegmentNotFound)
@@ -351,26 +389,32 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.Zero(t, open.Times())
 	require.Nil(t, diagnostics[0].GetManifestIndexes())
 	diagnosticIndexes := diagnostics[0].GetLoadInfo().GetIndexInfos()
-	require.Len(t, diagnosticIndexes, 2)
+	require.Len(t, diagnosticIndexes, 4)
 	names := make(map[int64]string)
 	for _, info := range diagnosticIndexes {
 		names[info.GetBuildID()] = info.GetIndexName()
 		require.Empty(t, info.GetIndexFilePaths())
 	}
-	require.Equal(t, map[int64]string{30: "vector", 31: "retained"}, names)
+	require.Equal(t, map[int64]string{30: "vector", 31: "retained", 33: "newer", 34: "empty"}, names)
 
 	full, _, err := s.GetQueryViewSegmentLoadInfos(t.Context(), 1, []int64{segmentID}, types.QueryViewIndexFull)
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(full[0].GetStatus()))
 	require.Equal(t, 1, open.Times())
 	require.Nil(t, full[0].GetManifestIndexes())
-	require.Len(t, full[0].GetLoadInfo().GetIndexInfos(), 2)
+	require.Len(t, full[0].GetLoadInfo().GetIndexInfos(), 3)
 	files := make(map[int64][]string)
 	for _, info := range full[0].GetLoadInfo().GetIndexInfos() {
 		files[info.GetBuildID()] = info.GetIndexFilePaths()
+		if info.GetBuildID() == 31 {
+			require.Contains(t, info.GetIndexParams(), legacyFlag)
+		} else {
+			require.NotContains(t, info.GetIndexParams(), legacyFlag)
+		}
 	}
 	require.Equal(t, []string{base + "/_index/30/4/index.bin"}, files[30])
-	require.Equal(t, local[0].GetManifestIndexes().GetFinishedTasks()[0].GetIndexFilePaths(), files[31])
+	require.Equal(t, taskFiles[31], files[31])
+	require.Equal(t, taskFiles[33], files[33])
 
 	collection.Schema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "source_column"}}}
 	external, _, err := s.GetQueryViewSegmentLoadInfos(t.Context(), 1, []int64{segmentID}, types.QueryViewIndexResolveLocally)
@@ -391,18 +435,15 @@ func TestQueryViewFullManifestReadsAreBoundedAndIsolated(t *testing.T) {
 		segments[id] = &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: id, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV3,
 			ManifestPath: path, TransformStartAfterTimetick: 100, ManifestHasIndex: true,
-			IndexSummaries: []*datapb.SegmentIndexSummary{{
-				IndexId: 5, FieldId: 100, BuildId: id + 10, IndexVersion: 4, HasArtifact: true,
-			}},
 		}}
 	}
 	defer mockey.Mock((*index.IndexMeta).UsesSegmentSummaries).Return(true).Build().UnPatch()
 	defer mockey.Mock((*meta.Meta).GetCollection).Return(&meta.CollectionInfo{
 		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "source_column"}}},
 	}).Build().UnPatch()
-	defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return(
+	defer mockLoadIndexSnapshot(
 		[]*model.Index{{CollectionID: 1, IndexID: 5, FieldID: 100}}, nil,
-	).Build().UnPatch()
+	).UnPatch()
 	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
 		return segments[id]
 	}).Build().UnPatch()

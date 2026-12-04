@@ -54,12 +54,14 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1477,7 +1479,7 @@ func TestBroadcastCommitImportMarksStartedAfterPreparation(t *testing.T) {
 		return nil
 	}).Build()
 	defer prepare.UnPatch()
-	server := &Server{importMeta: imports}
+	server := &Server{meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}), importMeta: imports}
 	server.ddl = newDDLCallbacks(server)
 	require.ErrorIs(t, server.broadcastCommitImportMessage(ctx, job), merr.ErrServiceUnavailable)
 	require.False(t, imports.GetJob(ctx, 7).GetCommitBroadcastStarted())
@@ -1512,6 +1514,140 @@ func TestBroadcastCommitImportClearsOnlyProvenUnsentFence(t *testing.T) {
 			defer patch.UnPatch()
 			require.ErrorIs(t, server.broadcastCommitImportMessage(t.Context(), job), tc.err)
 			require.Equal(t, tc.wantFence, server.importMeta.GetJob(t.Context(), 7).GetCommitBroadcastStarted())
+		})
+	}
+}
+
+func droppingCollection(id int64) *meta.CollectionInfo {
+	return &meta.CollectionInfo{ID: id, Schema: readinessVectorSchema(), State: etcdpb.CollectionState_CollectionDropping}
+}
+
+// DropCollection releases the collection lock only after marking the
+// collection Dropping. A commit that acquires the lock afterwards goes on only
+// if it may already be durable (commit fence, Committing, Completed); any
+// other job is rejected without broadcasting.
+func TestBroadcastCommitImportRejectsDroppedCollection(t *testing.T) {
+	previous := streaming.WAL()
+	streaming.SetupNoopWALForTest()
+	defer streaming.SetWALForTest(previous)
+	for _, enabled := range []string{"false", "true"} {
+		for _, tc := range []struct {
+			name         string
+			droppedFirst bool // the collection is Dropping before the commit starts
+			dropOnLock   bool // DropCollection finishes while the commit waits for the lock
+			fence        bool
+			// stateOnLock, if set, is the job state another actor writes
+			// while the commit waits for the lock.
+			stateOnLock internalpb.ImportJobState
+			wantErr     bool
+		}{
+			{name: "created"},
+			{name: "dropping", droppedFirst: true, wantErr: true},
+			{name: "dropped_while_waiting_for_lock", dropOnLock: true, wantErr: true},
+			{name: "failed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Failed, wantErr: true},
+			{name: "completed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Completed},
+			{name: "fenced_job_keeps_retrying", droppedFirst: true, fence: true},
+		} {
+			t.Run("segment_change_"+enabled+"/"+tc.name, func(t *testing.T) {
+				setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, enabled)
+				job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+					JobID: 7, CollectionID: 7, Vchannels: []string{"v1"},
+					State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: tc.fence,
+				}}
+				server := newBroadcastImportTestServer(t, job)
+				if tc.droppedFirst {
+					server.meta.AddCollection(droppingCollection(7))
+				}
+				capture := &captureBroadcastAPI{}
+				patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+					func(ctx context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+						if tc.dropOnLock {
+							server.meta.AddCollection(droppingCollection(7))
+						}
+						if tc.stateOnLock != internalpb.ImportJobState_None {
+							require.NoError(t, server.importMeta.UpdateJob(ctx, 7, bulkimport.UpdateJobState(tc.stateOnLock)))
+						}
+						return capture, nil
+					}).Build()
+				defer patch.UnPatch()
+
+				err := server.broadcastCommitImportMessage(t.Context(), job)
+				if !tc.wantErr {
+					require.NoError(t, err)
+					if tc.stateOnLock == internalpb.ImportJobState_None {
+						require.NotNil(t, capture.captured)
+					}
+					return
+				}
+				require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+				require.Nil(t, capture.captured)
+				current := server.importMeta.GetJob(t.Context(), 7)
+				wantState := internalpb.ImportJobState_Uncommitted
+				if tc.stateOnLock != internalpb.ImportJobState_None {
+					wantState = tc.stateOnLock
+				}
+				require.Equal(t, wantState, current.GetState())
+				require.False(t, current.GetCommitBroadcastStarted())
+			})
+		}
+	}
+}
+
+// A 2PC job waits in Uncommitted, the user drops its collection, and then the
+// platform (manual) or the import checker (auto) commits it. The commit must
+// fail instead of reporting Completed for data no collection exposes, and the
+// checker then fails the job.
+func TestCommitImportAfterCollectionDrop(t *testing.T) {
+	previous := streaming.WAL()
+	streaming.SetupNoopWALForTest()
+	defer streaming.SetWALForTest(previous)
+	capture := &captureBroadcastAPI{}
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			return capture, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for _, autoCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto_commit_%t", autoCommit), func(t *testing.T) {
+			capture.captured = nil
+			job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+				JobID: 7, CollectionID: 7, Vchannels: []string{"v1"},
+				State: internalpb.ImportJobState_Uncommitted, AutoCommit: autoCommit,
+			}}
+			server := newBroadcastImportTestServer(t, job)
+			server.importJobLock = lock.NewKeyLock[int64]()
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			server.meta.AddCollection(droppingCollection(7))
+			var hookErr error
+			hookCalled := false
+			checker := &bulkimport.Checker{
+				Ctx:        t.Context(),
+				Meta:       server.meta,
+				ImportMeta: server.importMeta,
+				Hooks: bulkimport.ImportCheckerHooks{CommitImport: func(ctx context.Context, job bulkimport.ImportJob) error {
+					hookCalled = true
+					hookErr = server.broadcastCommitImportMessage(ctx, job)
+					return hookErr
+				}},
+			}
+
+			if autoCommit {
+				checker.CheckUncommittedJob(server.importMeta.GetJob(t.Context(), 7))
+				require.True(t, hookCalled, "the checker must attempt the auto-commit")
+				require.ErrorIs(t, hookErr, merr.ErrCollectionNotFound)
+			} else {
+				resp, err := server.CommitImport(t.Context(), &datapb.CommitImportRequest{JobId: 7})
+				require.NoError(t, err)
+				require.ErrorIs(t, merr.Error(resp), merr.ErrCollectionNotFound)
+			}
+			require.Nil(t, capture.captured)
+			require.Equal(t, internalpb.ImportJobState_Uncommitted, server.importMeta.GetJob(t.Context(), 7).GetState())
+
+			checker.CheckCollection(7, server.importMeta.GetJobBy(t.Context()))
+			failed := server.importMeta.GetJob(t.Context(), 7)
+			require.Equal(t, internalpb.ImportJobState_Failed, failed.GetState())
+			require.Equal(t, "collection 7 dropped", failed.GetReason())
 		})
 	}
 }
