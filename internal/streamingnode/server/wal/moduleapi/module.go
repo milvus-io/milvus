@@ -43,14 +43,17 @@ type VChannelWritePathRecoveryState struct {
 	PartitionIDs   []int64
 	Schema         *schemapb.CollectionSchema
 	SchemaTimeTick uint64
+	Split          *streamingpb.VChannelSplitState
+	Seed           *streamingpb.IdempotencySeedRef
 }
 
 type SegmentWritePathRecoveryState struct {
-	VChannel     string
-	CollectionID int64
-	PartitionID  int64
-	SegmentID    int64
-	Stat         *streamingpb.SegmentAssignmentStat
+	VChannel            string
+	CollectionID        int64
+	PartitionID         int64
+	SegmentID           int64
+	SplitTargetVchannel string
+	Stat                *streamingpb.SegmentAssignmentStat
 }
 
 type SnapshotKey struct {

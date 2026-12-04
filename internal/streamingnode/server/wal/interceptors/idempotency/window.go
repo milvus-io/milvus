@@ -122,6 +122,15 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 		w.manager.removeLocked(entry)
 	}
 
+	if seed := w.manager.seeds[w.vchannel]; seed != nil {
+		if !now.Before(seed.expiry) {
+			delete(w.manager.seeds, w.vchannel)
+		} else if record := seed.entries[key]; record != nil {
+			observeWindowDuplicate(w.vchannel)
+			return BeginResult{Decision: BeginDecisionDuplicate, Entry: record}
+		}
+	}
+
 	if pending, ok := w.inflight[key]; ok {
 		return BeginResult{Decision: BeginDecisionWait, Pending: pending}
 	}

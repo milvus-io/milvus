@@ -403,3 +403,31 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestRawSplitFenceRetainsOwnerUntilLocalSeedCompletes(t *testing.T) {
+	scheduler := &recordingAckTaskScheduler{}
+	module := newBroadcastAckModule(moduleapi.Runtime{Scheduler: scheduler})
+	t.Cleanup(module.Close)
+	module.ack = func(context.Context, message.ImmutableMessage) error {
+		t.Fatal("raw fence sent a broadcast acknowledgement")
+		return nil
+	}
+	var prepared int
+	module.prepareFence = func(context.Context, message.ImmutableMessage) error {
+		prepared++
+		if prepared == 1 {
+			return nodescheduler.ErrDelay
+		}
+		return nil
+	}
+	id := walimplstest.NewTestMessageID(3)
+	raw := message.NewFenceSplitMessageBuilderV2().WithVChannel("s").WithHeader(&message.FenceSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).WithBody(&message.FenceSplitMessageBody{}).MustBuildMutable().WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	module.Accept(tracker.Track(raw))
+	require.Eventually(t, func() bool { return len(scheduler.snapshot()) == 1 }, time.Second, time.Millisecond)
+	task := scheduler.snapshot()[0]
+	require.ErrorIs(t, task.Execute(t.Context()), nodescheduler.ErrDelay)
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.NoError(t, task.Execute(t.Context()))
+	require.EqualValues(t, 4, tracker.CompletedPoint().TimeTick)
+}
