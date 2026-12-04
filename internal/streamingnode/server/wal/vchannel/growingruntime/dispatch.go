@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -140,8 +141,25 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 	}
 }
 
+func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmentAssignment) bool {
+	if assignment == nil || assignment.GetSegmentAssignment() == nil {
+		// Preserve the nil-assignment error check inside applyInsertMessage.
+		return true
+	}
+	segmentID := assignment.GetSegmentAssignment().GetSegmentId()
+	if r == nil || segmentID == 0 {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed {
+		return false
+	}
+	return r.segments[segmentID] != nil || r.partitionLoaded(assignment.GetPartitionId())
+}
+
 func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
-	return walview.ForEachSegmentInsertMessage(ctx, raw, 0, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachInsertMessageMatching(ctx, raw, r.matchesInsertAssignment, func(insert walview.SegmentInsertMessage) error {
 		assignment := insert.Assignment
 		if assignment == nil || assignment.GetSegmentAssignment() == nil {
 			return merr.WrapErrServiceInternalMsg("growing insert message has nil segment assignment")
