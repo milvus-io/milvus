@@ -208,8 +208,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 			if err != nil {
 				return err
 			}
-			ut.writeRoute = info.WriteRoute
-			ut.vChannels = info.VChannels
+			ut.useCollectionRoute(info)
 			if ut.partialState != nil {
 				// Only explicitly rejected rows are re-read, including relative updates.
 				if err = ut.retainRejectedRows(ctx); err != nil {
@@ -366,6 +365,39 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	ut.partialUpdateCASGroups = groups
 	return nil
+}
+
+func (ut *UpsertTask) useCollectionRoute(info *collectionInfo) {
+	ut.writeRoute = info.WriteRoute
+	ut.vChannels = info.VChannels
+	ut.readShardEpoch = info.ReadShardEpoch
+}
+
+// A Strong read can replan onto the published children after the write task
+// captures S. Discard that read and capture fresh WAL terms before rereading.
+// Missing or zero MVCC on a channel in the same generation is a broken proof.
+func (ut *UpsertTask) reconcilePartialReadTopology(ctx context.Context, readTs *typeutil.ConcurrentMap[string, uint64], proofErr error) error {
+	if readTs.Len() == 0 {
+		return proofErr
+	}
+	for channel := range ut.partialUpdateCASGroups {
+		if readTs.Contain(channel) {
+			continue
+		}
+		fresh, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, 0)
+		if err != nil {
+			return err
+		}
+		if fresh.ReadShardEpoch <= ut.readShardEpoch {
+			return proofErr
+		}
+		ut.useCollectionRoute(fresh)
+		if err := ut.preparePartialUpdateCASGroups(ctx); err != nil {
+			return err
+		}
+		return merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels")
+	}
+	return proofErr
 }
 
 // bindPartialUpdateReadTimestamps publishes proofs only after every candidate write
