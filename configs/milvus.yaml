@@ -1141,6 +1141,15 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
+  # Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
+  # Valid values: [auto, sorted, pk_indexed, either, none].
+  # auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
+  # sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
+  # pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
+  # either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
+  # none: no PK-lookup readiness gate — every segment is ready.
+  # Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.
+  segmentPKReadyPolicy: auto
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used

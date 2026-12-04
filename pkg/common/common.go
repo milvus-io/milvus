@@ -403,6 +403,14 @@ const (
 	ConsistencyLevel                  = "consistency_level"
 	HintsKey                          = "hints"
 
+	// PKIndexTypeKey is a system-reserved index-param key carrying the PK lookup
+	// index type (design 20261119). Only DataCoord-set pk_indexed segments carry
+	// it; user scalar indexes on the PK field never do, so segcore can
+	// distinguish the explicit pk_indexed fact from a user INVERTED/Trie/STL_SORT
+	// index.
+	PKIndexTypeKey     = "pk_index_type"
+	PKIndexTypeSTLSort = "STL_SORT"
+
 	JSONCastTypeKey     = "json_cast_type"
 	JSONPathKey         = "json_path"
 	JSONCastFunctionKey = "json_cast_function"

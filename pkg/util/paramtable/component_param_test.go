@@ -1805,6 +1805,12 @@ func TestComponentParam(t *testing.T) {
 
 		params.Save("datacoord.statsTask.enable", "true")
 		assert.True(t, Params.EnableSortCompaction.GetAsBool())
+		params.Save("datacoord.statsTask.enable", "false")
+		assert.False(t, Params.EnableSortCompaction.GetAsBool())
+		params.Save("datacoord.statsTask.enable", "true")
+		assert.Equal(t, "auto", Params.SegmentPKReadyPolicy.GetValue())
+		params.Save("datacoord.segmentPKReadyPolicy", "either")
+		assert.Equal(t, "either", Params.SegmentPKReadyPolicy.GetValue())
 		params.Save("datacoord.taskCheckInterval", "500")
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
