@@ -154,7 +154,7 @@ func materializeLoadSegmentsCachePolicyOverrides(req *querypb.LoadSegmentsReques
 		userParams, err := indexparamcheck.ExpandIndexParams(info.GetUserIndexParams())
 		if err == nil {
 			if value, ok := userParams[common.EvictableKey]; ok {
-				override.user, _ = strconv.ParseBool(value)
+				override.user = common.IsEvictableValueEnabled(value)
 				override.hasUser = true
 			}
 		} else {

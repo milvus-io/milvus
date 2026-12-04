@@ -41,6 +41,51 @@ func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 24, estimateTantivyValidityBitmapBytes(129))
 }
 
+func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.EvictableScalarFieldKey, Value: "false"},
+			{Key: common.EvictableVectorFieldKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+			{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+			{FieldID: 103, Name: "raw", DataType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 104, Name: "items",
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 105, Name: "items[vector]", DataType: schemapb.DataType_ArrayOfVector},
+			},
+		}},
+	}
+	info := &querypb.SegmentLoadInfo{
+		BinlogPaths: []*datapb.FieldBinlog{
+			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 100}}},
+			{FieldID: 105, Binlogs: []*datapb.Binlog{{MemorySize: 200}}},
+		},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 300}},
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{102: {MemorySize: 400}},
+	}
+
+	final, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{
+		TieredEvictionEnabled: true, TieredEvictableMemoryCacheRatio: 0.5,
+	}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 950, final.MemoryBytes)
+
+	loading, err := EstimateSegmentLoadingResource(t.Context(), schema, info, SegmentLoadingEstimateOptions{
+		TieredEvictionEnabled: true, JSONKeyStatsExpansionFactor: 1, TextIndexExpansionFactor: 1,
+	}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 900, loading.MemoryBytes)
+	require.Empty(t, schema.GetFields()[0].GetTypeParams())
+	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
+}
+
 func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name: "test_final_estimate",

@@ -2061,64 +2061,6 @@ func (loader *segmentLoader) checkLoadingResource(
 	return checkSegmentGpuMemSize(loadingUsage.FieldGpuMemorySize, float32(paramtable.Get().GpuConfig.OverloadedMemoryThresholdPercentage.GetAsFloat()))
 }
 
-// fieldDataGroupMmapPolicy captures segcore's physical column-group policy and
-// the per-field resource classes needed for conservative Storage V3 estimates.
-// Explicit field settings take precedence over global defaults, any explicit
-// true enables mmap for the group, and any vector child selects the vector
-// default when no field has an explicit setting.
-type fieldDataGroupMmapPolicy struct {
-	hasField           bool
-	hasExplicitSetting bool
-	explicitEnabled    bool
-	containsVector     bool
-	mayUseMemory       bool
-	mayUseDisk         bool
-}
-
-func (policy *fieldDataGroupMmapPolicy) include(fieldSchema *schemapb.FieldSchema) {
-	policy.hasField = true
-	policy.containsVector = policy.containsVector || typeutil.IsVectorType(fieldSchema.GetDataType())
-	fieldMmapEnabled, fieldHasSetting := common.IsMmapDataEnabled(fieldSchema.GetTypeParams()...)
-	policy.hasExplicitSetting = policy.hasExplicitSetting || fieldHasSetting
-	policy.explicitEnabled = policy.explicitEnabled || (fieldHasSetting && fieldMmapEnabled)
-	if isDataMmapEnable(fieldSchema) {
-		policy.mayUseDisk = true
-	} else {
-		policy.mayUseMemory = true
-	}
-}
-
-func (policy fieldDataGroupMmapPolicy) enabled() bool {
-	if policy.hasExplicitSetting {
-		return policy.explicitEnabled
-	}
-	if policy.containsVector {
-		return paramtable.Get().QueryNodeCfg.MmapVectorField.GetAsBool()
-	}
-	return paramtable.Get().QueryNodeCfg.MmapScalarField.GetAsBool()
-}
-
-func (policy fieldDataGroupMmapPolicy) resourceClasses(storageVersion int64) (memory, disk bool) {
-	if !policy.hasField {
-		// Preserve the legacy estimate for a group whose fields were all dropped.
-		return false, true
-	}
-	if storageVersion == storage.StorageV3 {
-		// Storage V3 can split one physical group into multiple cache-policy
-		// projections, but Go admission metadata currently exposes only the
-		// whole-group byte size. The Go estimators therefore intentionally use
-		// conservative whole-group accounting: callers mark the group evictable
-		// only when every child is evictable, and this helper charges the full
-		// group size to every resource class used by any child. Mixed policies may
-		// reject an otherwise loadable segment, but this avoids under-reserving the
-		// column group's field data.
-		// TODO: Use projection accounting after per-column sizes reach SegmentLoadInfo.
-		return policy.mayUseMemory, policy.mayUseDisk
-	}
-	mmapEnabled := policy.enabled()
-	return !mmapEnabled, mmapEnabled
-}
-
 // this function is used to estimate the logical resource usage of a segment, which should only be used when tiered eviction is enabled
 // the result is the final resource usage of the segment inevictable part plus the final usage of evictable part with cache ratio applied
 // TODO: the inevictable part is not correct, since we cannot know the final resource usage of interim index and default-value column before loading,

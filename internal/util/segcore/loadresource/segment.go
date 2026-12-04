@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -182,6 +183,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	}
 
 	options = options.normalized()
+	if options.TieredEvictionEnabled {
+		schema = schemautil.MaterializeFieldEvictableSettings(schema)
+	}
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
 	if err != nil {
 		return SegmentResourceUsage{}, err
@@ -369,6 +373,9 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		return fieldBinlog.GetFieldID(), fieldBinlog
 	})
 
+	if options.TieredEvictionEnabled {
+		schema = schemautil.MaterializeFieldEvictableSettings(schema)
+	}
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
 	if err != nil {
 		mlog.Warn(ctx, "failed to create schema helper", mlog.String("name", schema.GetName()), mlog.Err(err))

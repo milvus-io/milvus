@@ -547,7 +547,7 @@ func TestEvictableHelpers(t *testing.T) {
 	assert.True(t, exist)
 	assert.False(t, enabled)
 
-	enabled, exist = GetEvictableByKey(EvictableScalarFieldKey, &commonpb.KeyValuePair{Key: EvictableScalarFieldKey, Value: "true"})
+	enabled, exist = GetEvictableByKey(EvictableScalarFieldKey, &commonpb.KeyValuePair{Key: EvictableScalarFieldKey, Value: "tRuE"})
 	assert.True(t, exist)
 	assert.True(t, enabled)
 

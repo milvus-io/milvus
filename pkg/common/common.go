@@ -600,8 +600,7 @@ func IsEvictableEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 func GetEvictableByKey(key string, kvs ...*commonpb.KeyValuePair) (bool, bool) {
 	for _, kv := range kvs {
 		if kv.Key == key {
-			enable, _ := strconv.ParseBool(kv.Value)
-			return enable, true
+			return IsEvictableValueEnabled(kv.Value), true
 		}
 	}
 	return false, false
@@ -625,9 +624,14 @@ func IsCollectionEvictableKey(key string) bool {
 		key == EvictableVectorIndexKey
 }
 
+// IsEvictableValueEnabled reports whether the value is "true", ignoring case.
+func IsEvictableValueEnabled(value string) bool {
+	return strings.EqualFold(value, "true")
+}
+
 // ValidateEvictableEnabled accepts true or false case-insensitively.
 func ValidateEvictableEnabled(value string) error {
-	if !strings.EqualFold(value, "true") && !strings.EqualFold(value, "false") {
+	if !IsEvictableValueEnabled(value) && !strings.EqualFold(value, "false") {
 		return merr.WrapErrParameterInvalidMsg("invalid evictable enabled value: %s, must be true or false", value)
 	}
 	return nil

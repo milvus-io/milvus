@@ -1313,7 +1313,7 @@ func TestMaterializeLoadSegmentsCachePolicyOverridesUsesIndexUserParams(t *testi
 				IndexID:         101,
 				TypeParams:      []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
 				IndexParams:     []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
-				UserIndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}},
+				UserIndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "tRuE"}},
 			},
 			{
 				FieldID: 2,
