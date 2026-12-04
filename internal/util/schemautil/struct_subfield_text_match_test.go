@@ -44,6 +44,17 @@ func TestValidateStructSubFieldsTextMatch(t *testing.T) {
 
 	match := &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"}
 	analyzer := &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"}
+	tags := varcharArray(match, analyzer)
+	tags.Name = "tags"
+	require.NoError(t, ValidateVarCharArrayTextMatch(tags))
+	require.False(t, typeutil.IsTextMatchEnabled(tags), "top-level VarChar array requires DDL admission marker")
+	require.NoError(t, ValidateStructSubFieldTextMatchMarker(tags))
+	MarkStructSubFieldTextMatch(tags)
+	require.True(t, typeutil.IsTextMatchEnabled(tags))
+	tagsNoAnalyzer := varcharArray(match)
+	tagsNoAnalyzer.Name = "tags"
+	require.ErrorContains(t, ValidateVarCharArrayTextMatch(tagsNoAnalyzer), "requires enable_analyzer")
+	require.False(t, typeutil.IsTextMatchEnabled(tagsNoAnalyzer)) // Old schemas may contain only enable_match.
 	enabled := varcharArray(match, analyzer)
 	require.NoError(t, ValidateStructSubFieldsTextMatch(newStruct(enabled)))
 	require.False(t, typeutil.IsTextMatchEnabled(enabled), "legacy flags are inactive without DDL admission")
