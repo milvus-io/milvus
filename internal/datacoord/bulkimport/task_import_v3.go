@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -200,7 +201,12 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		// The storage version comes from THIS dispatch's plan writer spec, the
 		// same config read that produced the plan, so a useLoonFFI flip between
 		// Planning and dispatch cannot make the record disagree with the layout.
-		if _, err := addImportSegment(context.TODO(), t.meta, p.GetSegmentId(), p.GetJobId(), p.GetTaskId(), p.GetCollectionId(), p.GetPartitionId(), p.GetVchannel(), datapb.SegmentLevel_L1, plan.GetWriter().GetStorageVersion(), job.GetSchema().GetVersion()); err != nil {
+		route, err := routing.ImportSegmentRoute(job.GetShardRouting(), p.GetVchannel())
+		if err != nil {
+			t.Fail(err.Error())
+			return
+		}
+		if _, err := addImportSegment(context.TODO(), t.meta, p.GetSegmentId(), p.GetJobId(), p.GetTaskId(), p.GetCollectionId(), p.GetPartitionId(), route, datapb.SegmentLevel_L1, plan.GetWriter().GetStorageVersion(), job.GetSchema().GetVersion()); err != nil {
 			mlog.Warn(context.TODO(), "create import v3 task segment failed transiently, will retry",
 				WrapTaskLog(t, mlog.Err(err))...)
 			return

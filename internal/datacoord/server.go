@@ -201,7 +201,10 @@ type Server struct {
 	// manage ways that data coord access other coord
 	broker broker.Broker
 
-	ddl *ddl.Callbacks
+	ddl                  *ddl.Callbacks
+	splitQueryViews      SplitQueryViews
+	splitRetirePublisher func(context.Context, *datapb.ShardSplitTaskInfo) error
+	splitSecondaries     SplitSecondaries
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 
@@ -926,6 +929,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
+	if err := retry.Do(s.ctx, func() error { return recoveredMeta.RecoverShardSplits(s.ctx) }, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
+	// Retry each recovery phase independently: a later metadata error must
+	// not repeat newMeta's successful object-storage manifest scan.
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -959,6 +967,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
 				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
 			}),
+			dataview.WithRetainedSplitVersion(recoveredMeta.RetainedShardSplitVersion),
 			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
 			}),
@@ -1163,6 +1172,7 @@ func (s *Server) startServerLoop() {
 	if Params.DataCoordCfg.EnableCompaction.GetAsBool() {
 		s.startCompaction()
 	}
+	s.startShardSplitLoop(s.serverLoopCtx)
 
 	s.serverLoopWg.Add(2)
 	s.startWatchService(s.serverLoopCtx)

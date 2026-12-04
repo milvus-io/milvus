@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -55,7 +56,7 @@ func TestImportTaskV3PrepareRetryRecordsOldSegmentInOneWrite(t *testing.T) {
 	alloc := allocator.NewMockAllocator(t)
 
 	// The superseded segment exists (created by the previous run's dispatch).
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 
 	job := &Job{ImportJob: &datapb.ImportJob{
@@ -116,7 +117,7 @@ func TestImportTaskV3PrepareRetrySurvivesTransientAllocN(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 	alloc := allocator.NewMockAllocator(t)
 
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 
 	job := &Job{ImportJob: &datapb.ImportJob{
@@ -162,7 +163,7 @@ func TestImportTaskV3PrepareRetrySurvivesTransientRepoint(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 	alloc := allocator.NewMockAllocator(t)
 
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 
 	job := &Job{ImportJob: &datapb.ImportJob{
@@ -253,7 +254,7 @@ func TestImportTaskV3CreateTaskOnWorkerCreatesSegmentBeforeRunning(t *testing.T)
 	// Second dispatch: the reserved segment already exists (reused, not
 	// recreated) and a superseded segment recorded in old_segment_ids is
 	// dropped, with the list cleared in the same write.
-	_, err = addImportSegment(ctx, mt, 101, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 101, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	// A marker that a re-create would reset to 0: reuse must preserve it.
 	seg.NumOfRows = 7
@@ -346,7 +347,7 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 	}}
 
 	// Non-empty result: accepted segment is Flushed and pushed.
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 0)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 0)
 	require.NoError(t, err)
 	task := NewImportTaskV3(&datapb.ImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_InProgress,
@@ -373,7 +374,7 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 	require.Equal(t, []int64{100}, meta.DrainStatsBuildChForTest())
 
 	// Zero-row result: placeholder dropped at acceptance, nothing pushed.
-	_, err = addImportSegment(ctx, mt, 101, 1, 11, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 0)
+	_, err = addImportSegment(ctx, mt, 101, 1, 11, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 0)
 	require.NoError(t, err)
 	task2 := NewImportTaskV3(&datapb.ImportTaskV3{
 		JobId: 1, TaskId: 11, CollectionId: 2, State: datapb.ImportTaskStateV2_InProgress,
@@ -392,6 +393,7 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 	require.Empty(t, meta.DrainBuildIndexChForTest())
 	require.Empty(t, meta.DrainStatsBuildChForTest())
 }
+
 
 func TestReconcileOrphanImportSegments(t *testing.T) {
 	ctx := context.Background()
@@ -414,16 +416,16 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 	// Referenced by a V3 task -> kept. V3 creates its segment at dispatch for a
 	// task that already carries its id, so it never orphans one, but the pass
 	// must still count the referenced id or it would sweep an in-flight segment.
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	// Referenced by a V2 task -> kept.
-	_, err = addImportSegment(ctx, mt, 101, 1, 11, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 101, 1, 11, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	// Orphan Importing segment (no task references it) -> dropped.
-	_, err = addImportSegment(ctx, mt, 102, 999, 999, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 102, 999, 999, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	// A Dropped segment stays Dropped and is never re-touched.
-	_, err = addImportSegment(ctx, mt, 103, 998, 998, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 103, 998, 998, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateStatusOperator(103, commonpb.SegmentState_Dropped)))
 

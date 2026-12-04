@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -750,6 +751,18 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
 	})
 
+	numShards := int64(collInfo.ShardsNum)
+	var shardRouting *datapb.SnapshotShardRouting
+	if collInfo.ShardModulus != 0 {
+		numShards = int64(len(collInfo.PublishedReadVChannels()))
+		shardRouting = &datapb.SnapshotShardRouting{ShardModulus: collInfo.ShardModulus, ChannelResidues: map[string]*datapb.Uint32List{}}
+		for i, name := range collInfo.VChannelNames {
+			shard := collInfo.ShardInfos[i]
+			if shard.GetState() == etcdpb.ShardState_ShardNormal {
+				shardRouting.ChannelResidues[name] = &datapb.Uint32List{Values: slices.Clone(shard.GetResidues())}
+			}
+		}
+	}
 	return &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{
 			CollectionId:         collectionID,
@@ -759,12 +772,13 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		},
 		Collection: &datapb.CollectionDescription{
 			Schema:              schema,
-			NumShards:           int64(collInfo.ShardsNum),
+			NumShards:           numShards,
+			ShardRouting:        shardRouting,
 			NumPartitions:       int64(len(partitionIDs)),
 			ConsistencyLevel:    collInfo.ConsistencyLevel,
 			Properties:          common.CloneKeyValuePairs(collInfo.Properties),
 			Partitions:          partitionMapping,
-			VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
+			VirtualChannelNames: slices.Clone(collInfo.PublishedReadVChannels()),
 		},
 		Indexes:                indexInfos,
 		Segments:               segDescList,

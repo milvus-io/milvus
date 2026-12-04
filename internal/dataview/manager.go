@@ -88,6 +88,10 @@ func WithFrontierProjector(project FrontierProjector) Option {
 	return func(o *managerOptions) { o.frontierProjector = project }
 }
 
+func WithRetainedSplitVersion(get func(context.Context, int64) (*viewpb.DataVersion, error)) Option {
+	return func(m *dataViewManager) { m.retainedSplitVersion = get }
+}
+
 func WithPendingTransformProjector(project PendingTransformProjector) Option {
 	return func(o *managerOptions) { o.pendingTransformProjector = project }
 }
@@ -113,6 +117,7 @@ func WithRecoveryConcurrency(workers int) Option {
 }
 
 type Manager interface {
+	PrepareShardSplit(collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), err error)
 	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
@@ -272,6 +277,7 @@ type dataViewManager struct {
 	// projector is the SegmentMeta projection injected at construction; the
 	// async Recompute worker runs against it. nil means the manager is not
 	// wired for async reconciliation (Recompute returns an error).
+	retainedSplitVersion      func(context.Context, int64) (*viewpb.DataVersion, error)
 	projector                 Projector
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
@@ -886,6 +892,15 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 		key     qviews.DataVersion
 	}
 	state.mu.Lock()
+	var retained *viewpb.DataVersion
+	if m.retainedSplitVersion != nil {
+		var err error
+		retained, err = m.retainedSplitVersion(ctx, collectionID)
+		if err != nil {
+			state.mu.Unlock()
+			return err
+		}
+	}
 	entries := make([]*versionEntry, 0, len(state.versions))
 	for _, entry := range state.versions {
 		entries = append(entries, entry)
@@ -895,7 +910,7 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 	})
 	collectable := make([]collectableVersion, 0, len(entries))
 	for idx, entry := range entries {
-		if idx < retainLatest || entry == state.latest || entry.refs.count > 0 {
+		if idx < retainLatest || entry == state.latest || entry.refs.count > 0 || (retained != nil && proto.Equal(retained, entry.view.GetDataVersion())) {
 			continue
 		}
 		version := entry.view.GetDataVersion()
@@ -1387,6 +1402,9 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 	known := make(map[int64]int64)
 	knownStarts := make(map[int64]uint64)
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				known[segmentID] = partition.GetSegmentManifestVersions()[idx]
@@ -1395,6 +1413,9 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		}
 	}
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		shard.Partitions = nil
 	}
 	for i := range segments {
@@ -1477,6 +1498,9 @@ type segmentSlot struct {
 func dataViewSegmentSlots(view *viewpb.DataViewOfCollection) map[int64]segmentSlot {
 	slots := make(map[int64]segmentSlot)
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				slots[segmentID] = segmentSlot{

@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -68,6 +69,14 @@ func (m *BinlogsIncrement) cloneBinlogs(binlogs []*datapb.FieldBinlog) []*datapb
 
 //go:generate mockery --name=DataCoordCatalog --with-expecter
 type DataCoordCatalog interface {
+	DropShardSplitTask(context.Context, *datapb.ShardSplitTaskInfo) error
+	ActiveShardSplit(context.Context, int64) (*datapb.ShardSplitTaskInfo, error)
+	ListShardSplitTasks(context.Context) ([]*datapb.ShardSplitTaskInfo, error)
+	SaveShardSplitTask(ctx context.Context, previous, next *datapb.ShardSplitTaskInfo, view *viewpb.DataViewOfCollection) error
+	StageAdoption(context.Context, *datapb.ShardSplitTaskInfo, []*datapb.ShardSplitAdoptChunk) (string, error)
+	ReadAdoption(context.Context, *datapb.ShardSplitTaskInfo) ([]*datapb.ShardSplitAdoptChunk, error)
+	DropAdoption(context.Context, *datapb.ShardSplitTaskInfo) error
+	PatchAdoptionSegment(ctx context.Context, task *datapb.ShardSplitTaskInfo, id, partition int64, target string, base *datapb.ShardSplitSegmentBase) error
 	GenericCatalog
 
 	ListSegments(ctx context.Context, collectionID int64) ([]*datapb.SegmentInfo, error)

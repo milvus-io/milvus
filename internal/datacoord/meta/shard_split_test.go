@@ -1,0 +1,173 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package meta
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
+	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+func splitFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
+	ctx := t.Context()
+	m, err := newMetaWithEtcd(t, fmt.Sprintf("unittest/split-adoption/%d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	cat := m.Catalog.(*catalogkv.Catalog)
+	t.Cleanup(func() { require.NoError(t, cat.MetaKv.RemoveWithPrefix(context.Background(), "")) })
+	m.DataViewManager = dataview.NewManager(cat, nil, dataview.WithRetainedSplitVersion(m.RetainedShardSplitVersion))
+	_, err = m.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 19, VChannels: []string{"s", "u"}, TransformStarts: map[string]uint64{"s": 20, "u": 20}})
+	require.NoError(t, err)
+	tsk := &datapb.ShardSplitTaskInfo{CollectionId: 19, TaskId: 90, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
+	require.NoError(t, m.SaveShardSplitTask(ctx, nil, tsk))
+	bases := []dataview.LoadableSegment{}
+	for i, target := range []string{"a", "b"} {
+		id := int64(i + 31)
+		seg := &datapb.SegmentInfo{ID: id, CollectionID: 19, PartitionID: 7, InsertChannel: "s", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, SplitTargetVchannel: target, DataVersion: 2, TransformStartAfterTimetick: 60}
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(seg)))
+		bases = append(bases, dataview.LoadableSegment{SegmentID: id, PartitionID: 7, VChannel: "s", ManifestVersion: 2, TransformStartAfterTimetick: 60})
+	}
+	v, commit, abort, err := m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{CollectionID: 19, Segments: bases, GrowingTransformStarts: map[string]uint64{"s": 60}})
+	require.NoError(t, err)
+	defer abort()
+	require.NoError(t, cat.SaveDataView(ctx, v))
+	commit()
+	return m, tsk
+}
+
+func TestShardSplitAdoptionReloadCleanupAndGC(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	v, err := m.PublishShardSplitPrewarm(ctx, task)
+	require.NoError(t, err)
+	same, err := m.PublishShardSplitPrewarm(ctx, task)
+	require.NoError(t, err)
+	require.Equal(t, v, same)
+	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	var warmed []int64
+	for _, s := range ref.DataView().GetShards() {
+		if s.GetSplitPrewarm() {
+			warmed = append(warmed, s.GetPartitions()[0].GetSegmentIds()...)
+		}
+	}
+	ref.Deref()
+	require.ElementsMatch(t, []int64{31, 32}, warmed)
+	fence := proto.CloneOf(task)
+	fence.State = datapb.ShardSplitTaskState_ShardSplitFencing
+	fence.FenceTimeTick = 60
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, fence))
+	require.Error(t, m.AdoptShardSplit(ctx, fence))
+	require.NoError(t, m.UpdateChannelCheckpoint(ctx, "s", &msgpb.MsgPosition{ChannelName: "s", MsgID: []byte{1}, Timestamp: 60}))
+	l0 := &datapb.SegmentInfo{ID: 33, CollectionID: 19, PartitionID: 7, InsertChannel: "s", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0}
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(l0)))
+	require.Error(t, m.AdoptShardSplit(ctx, fence))
+	dropped := proto.CloneOf(l0)
+	dropped.State = commonpb.SegmentState_Dropped
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(dropped)))
+	m.Segments.PublishSegments([]*SegmentInfo{NewSegmentInfo(dropped)})
+	require.NoError(t, m.AdoptShardSplit(ctx, fence))
+	active, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitActivating, active.State)
+	require.Equal(t, "a", m.Segments.GetSegment(31).GetInsertChannel())
+	require.Equal(t, "b", m.Segments.GetSegment(32).GetInsertChannel())
+	require.NoError(t, m.DataViewManager.GarbageCollect(ctx, 19, 1))
+	retained, err := m.DataViewManager.Get(ctx, 19, active.SourceDataviewVersion)
+	require.NoError(t, err)
+	require.NotNil(t, retained)
+	retained.Deref()
+	records, err := m.Catalog.ListSegments(ctx, 19)
+	require.NoError(t, err)
+	for _, s := range records {
+		if s.ID == 31 {
+			require.Equal(t, "a", s.InsertChannel)
+			require.Empty(t, s.SplitTargetVchannel)
+		}
+	}
+	changed := m.Segments.GetSegment(31).Clone()
+	changed.DataVersion++
+	changed.TransformStartAfterTimetick = 80
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(changed.SegmentInfo)))
+	m.Segments.PublishSegments([]*SegmentInfo{changed})
+	require.NoError(t, m.CleanShardSplitAdoption(ctx, active))
+	require.NoError(t, m.CleanShardSplitAdoption(ctx, active))
+	records, err = m.Catalog.ListSegments(ctx, 19)
+	require.NoError(t, err)
+	for _, s := range records {
+		if s.ID == 31 {
+			require.Equal(t, int32(3), s.DataVersion)
+			require.Equal(t, uint64(80), s.TransformStartAfterTimetick)
+		}
+	}
+	done := proto.CloneOf(active)
+	done.State = datapb.ShardSplitTaskState_ShardSplitDone
+	require.NoError(t, m.SaveShardSplitTask(ctx, active, done))
+	require.NoError(t, m.RecoverShardSplits(ctx))
+	require.NoError(t, m.DataViewManager.GarbageCollect(ctx, 19, 1))
+	old, err := m.DataViewManager.Get(ctx, 19, active.SourceDataviewVersion)
+	require.NoError(t, err)
+	require.Nil(t, old)
+}
+
+func TestShardSplitAbortKeepsSourceAndRemovesWarmViews(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	_, err := m.PublishShardSplitPrewarm(ctx, task)
+	require.NoError(t, err)
+	abort := proto.CloneOf(task)
+	abort.State = datapb.ShardSplitTaskState_ShardSplitAborting
+	require.Error(t, m.AbortShardSplit(ctx, abort))
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, abort))
+	require.NoError(t, m.AbortShardSplit(ctx, abort))
+	require.NoError(t, m.AbortShardSplit(ctx, abort))
+	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	defer ref.Deref()
+	require.Len(t, ref.DataView().Shards, 2)
+	require.Equal(t, "s", m.Segments.GetSegment(31).GetInsertChannel())
+	require.Empty(t, m.Segments.GetSegment(31).GetSplitTargetVchannel())
+	require.NoError(t, m.DropShardSplit(ctx, abort))
+	require.NoError(t, m.DropShardSplit(ctx, abort))
+	active, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Nil(t, active)
+}
+
+func TestShardSplitMembershipRejectsStaleSource(t *testing.T) {
+	task := &datapb.ShardSplitTaskInfo{SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, FenceTimeTick: 30}
+	view := &viewpb.DataViewOfCollection{Shards: []*viewpb.DataViewOfShard{{Vchannel: "s", GrowingTransformStartAfterTimetick: 30, Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 7, SegmentIds: []int64{1}, SegmentManifestVersions: []int64{1}, SegmentTransformStartAfterTimeticks: []uint64{20}}}}}}
+	source := map[int64]*SegmentInfo{1: NewSegmentInfo(&datapb.SegmentInfo{ID: 1, SplitTargetVchannel: "a", TransformStartAfterTimetick: 30})}
+	require.Error(t, prepareSplitMembership(view, task, source, true))
+	require.Error(t, prepareSplitMembership(view, task, nil, false))
+	source[1].SplitTargetVchannel = "unknown"
+	require.Error(t, prepareSplitMembership(view, task, source, false))
+	require.Error(t, prepareSplitMembership(&viewpb.DataViewOfCollection{}, task, nil, true))
+	view.Shards = append(view.Shards, &viewpb.DataViewOfShard{Vchannel: "a"})
+	require.Error(t, prepareSplitMembership(view, task, nil, false))
+}
