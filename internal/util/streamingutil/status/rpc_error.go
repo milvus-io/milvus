@@ -23,6 +23,7 @@ var streamingErrorToGRPCStatus = map[streamingpb.StreamingCode]codes.Code{
 	streamingpb.StreamingCode_STREAMING_CODE_IGNORED_OPERATION:         codes.FailedPrecondition,
 	streamingpb.StreamingCode_STREAMING_CODE_ROUTING_STALE:             codes.FailedPrecondition,
 	streamingpb.StreamingCode_STREAMING_CODE_SHARD_FENCED:              codes.FailedPrecondition,
+	streamingpb.StreamingCode_STREAMING_CODE_SPLIT_ADOPTION_PENDING:    codes.FailedPrecondition,
 	streamingpb.StreamingCode_STREAMING_CODE_INNER:                     codes.Internal,
 	streamingpb.StreamingCode_STREAMING_CODE_INVAILD_ARGUMENT:          codes.InvalidArgument,
 	streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_EXPIRED:       codes.FailedPrecondition,
