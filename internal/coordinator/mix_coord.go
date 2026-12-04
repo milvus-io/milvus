@@ -173,7 +173,7 @@ func (s *mixCoordImpl) initInternal() error {
 	s.rootcoordServer.SetSchemaLoadFieldsUpdater(s.queryCoordServer.UpdateLoadFieldsForSchema)
 	s.datacoordServer.SetMixCoord(s)
 	s.queryCoordServer.SetMixCoord(s)
-	s.fileResourceObserver = NewFileResourceObserver(s.ctx)
+	s.fileResourceObserver = NewFileResourceObserver(s.ctx, s.rootcoordServer.GetStateCode, s.queryCoordServer.State, s.datacoordServer.GetStateCode)
 
 	// Register WAL callbacks
 	RegisterWALCallbacks(s)

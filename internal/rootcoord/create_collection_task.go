@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -289,10 +290,11 @@ func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*query
 		if c.fileResourceObserver == nil {
 			return nil
 		}
-		if err := c.fileResourceObserver.CheckAllQnReady(); err != nil {
-			return err
+		err := c.fileResourceObserver.CheckAllQnReady()
+		if errors.Is(err, merr.ErrServiceNotReady) {
+			return retry.Unrecoverable(err)
 		}
-		return nil
+		return err
 	}, retry.Attempts(10), retry.Sleep(3*time.Second))
 	if err != nil {
 		return nil, err

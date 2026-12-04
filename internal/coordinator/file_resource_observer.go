@@ -24,6 +24,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	dcsession "github.com/milvus-io/milvus/internal/datacoord/session"
 	qcsession "github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/rootcoord"
@@ -61,9 +62,14 @@ type fileResourceSyncResult struct {
 	targetNodes   map[int64]struct{}
 }
 
+type fileResourceCoordStates struct {
+	root, query, data func() commonpb.StateCode
+}
+
 type FileResourceObserver struct {
-	ctx  context.Context
-	meta rootcoord.IMetaTable
+	ctx    context.Context
+	meta   rootcoord.IMetaTable
+	states fileResourceCoordStates
 
 	distribution *typeutil.ConcurrentMap[int64, *NodeInfo]
 
@@ -86,9 +92,10 @@ type FileResourceObserver struct {
 	closeOnce sync.Once
 }
 
-func NewFileResourceObserver(ctx context.Context) *FileResourceObserver {
+func NewFileResourceObserver(ctx context.Context, rootState, queryState, dataState func() commonpb.StateCode) *FileResourceObserver {
 	return &FileResourceObserver{
 		ctx:          ctx,
+		states:       fileResourceCoordStates{root: rootState, query: queryState, data: dataState},
 		distribution: typeutil.NewConcurrentMap[int64, *NodeInfo](),
 
 		notifyCh:  make(chan struct{}, 1),
@@ -158,7 +165,7 @@ func (m *FileResourceObserver) Notify() {
 }
 
 func (m *FileResourceObserver) IsEmpty() bool {
-	if m.meta == nil {
+	if m.states.root() != commonpb.StateCode_Healthy || m.meta == nil {
 		return true
 	}
 	return !m.meta.HasFileResource(m.ctx)
@@ -167,7 +174,7 @@ func (m *FileResourceObserver) IsEmpty() bool {
 // if node sync at least once, it will be a valid node.
 func (m *FileResourceObserver) CheckNodeSynced(nodeID int64) bool {
 	// return false if meta is not ready
-	if m.meta == nil {
+	if m.states.root() != commonpb.StateCode_Healthy || m.meta == nil {
 		return false
 	}
 
@@ -182,6 +189,9 @@ func (m *FileResourceObserver) CheckNodeSynced(nodeID int64) bool {
 
 // check if all valid nodes sync the resource to current version
 func (m *FileResourceObserver) CheckAllQnReady() error {
+	if err := merr.CheckHealthy(m.states.root()); err != nil {
+		return merr.Wrap(err, typeutil.RootCoordRole)
+	}
 	// return error if meta is not ready
 	if m.meta == nil {
 		return merr.WrapErrServiceUnavailable("rootcoord meta is not ready")
@@ -205,9 +215,22 @@ func (m *FileResourceObserver) CheckAllQnReady() error {
 }
 
 func (m *FileResourceObserver) Sync() error {
+	if err := merr.CheckHealthy(m.states.root()); err != nil {
+		return merr.Wrap(err, typeutil.RootCoordRole)
+	}
 	_, targetVersion := m.meta.ListFileResource(m.ctx)
 	if targetVersion == 0 {
 		return nil
+	}
+	if m.qnMode == fileresource.SyncMode {
+		if err := merr.CheckHealthy(m.states.query()); err != nil {
+			return merr.Wrap(err, typeutil.QueryCoordRole)
+		}
+	}
+	if m.dnMode == fileresource.SyncMode {
+		if err := merr.CheckHealthy(m.states.data()); err != nil {
+			return merr.Wrap(err, typeutil.DataCoordRole)
+		}
 	}
 	targetNodes := m.syncNodeIDs()
 	started := false
