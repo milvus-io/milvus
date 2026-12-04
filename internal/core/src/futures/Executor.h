@@ -30,6 +30,13 @@ getGlobalCPUExecutor();
 folly::CPUThreadPoolExecutor*
 getSearchCPUExecutor();
 
+// Returns null until explicitly initialized by the startup configuration.
+folly::CPUThreadPoolExecutor*
+getRequeryCPUExecutor();
+
+void
+initRequeryCPUExecutor(int thread_num);
+
 folly::CPUThreadPoolExecutor*
 getLoadCPUExecutor();
 

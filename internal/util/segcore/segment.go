@@ -22,9 +22,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 )
 
@@ -166,6 +168,7 @@ func (s *cSegmentImpl) Retrieve(ctx context.Context, plan *RetrievePlan) (*Retri
 				C.bool(plan.ignoreNonPk),
 				C.int32_t(plan.consistencyLevel),
 				C.uint64_t(plan.collectionTTL),
+				C.bool(contextutil.GetQueryLabel(ctx) == metrics.ReQueryLabel),
 			))
 		},
 		cgo.WithName("retrieve"),

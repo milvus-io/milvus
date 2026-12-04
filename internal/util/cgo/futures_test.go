@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
@@ -23,6 +26,35 @@ func TestMain(m *testing.M) {
 	if exitCode > 0 {
 		os.Exit(exitCode)
 	}
+}
+
+func TestRequeryExecutorConfiguration(t *testing.T) {
+	pt := paramtable.Get()
+	cfg := &pt.QueryNodeCfg
+	t.Cleanup(func() {
+		require.NoError(t, pt.Reset(cfg.RequeryPoolEnabled.Key))
+		require.NoError(t, pt.Reset(cfg.RequeryPoolConcurrency.Key))
+	})
+
+	// Disabled startup must not evaluate a ratio or allocate a native pool.
+	before := requeryExecutorThreadCountForTest()
+	require.NoError(t, pt.Save(cfg.RequeryPoolEnabled.Key, "false"))
+	require.NoError(t, pt.Save(cfg.RequeryPoolConcurrency.Key, "NaN"))
+	require.NotPanics(t, initExecutor)
+	require.Equal(t, before, requeryExecutorThreadCountForTest())
+
+	ratio := strconv.FormatFloat(1.5/float64(max(1, hardware.GetCPUNum())), 'g', -1, 64)
+	require.NoError(t, pt.Save(cfg.RequeryPoolConcurrency.Key, ratio))
+	require.NoError(t, pt.Save(cfg.RequeryPoolEnabled.Key, "true"))
+	initExecutor()
+	require.Equal(t, 2, cfg.RequeryPoolConcurrency.GetAsInt())
+	require.Equal(t, 2, requeryExecutorThreadCountForTest(), "pass the resolved CPU-derived size to the native executor")
+
+	ratio = strconv.FormatFloat(2.5/float64(max(1, hardware.GetCPUNum())), 'g', -1, 64)
+	require.NoError(t, pt.Save(cfg.RequeryPoolConcurrency.Key, ratio))
+	require.Equal(t, 3, cfg.RequeryPoolConcurrency.GetAsInt())
+	initExecutor()
+	require.Equal(t, 2, requeryExecutorThreadCountForTest(), "repeated initialization must preserve the startup-only native pool")
 }
 
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
