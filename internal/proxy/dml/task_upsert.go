@@ -53,8 +53,9 @@ import (
 )
 
 type UpsertTask struct {
-	splitRows  *splitWriteRows
-	writeRoute *routing.WriteRoute
+	splitRows      *splitWriteRows
+	writeRoute     *routing.WriteRoute
+	readShardEpoch uint64
 	baseTask
 	Condition
 
@@ -381,7 +382,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 	if t.req.GetPartialUpdate() {
 		if err := t.bindPartialUpdateReadTimestamps(channelReadTs); err != nil {
-			return nil, storageCost, err
+			return nil, storageCost, t.reconcilePartialReadTopology(ctx, channelReadTs, err)
 		}
 	}
 	return queryResult, storageCost, err
@@ -2149,8 +2150,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
-	it.writeRoute = colInfo.WriteRoute
-	it.vChannels = colInfo.VChannels
+	it.useCollectionRoute(colInfo)
 	it.collectionName = colInfo.Schema.GetName()
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
