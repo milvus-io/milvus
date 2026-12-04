@@ -389,21 +389,13 @@ func TestDeleteWaitsForSiblingFailures(t *testing.T) {
 					<-releaseSibling
 				}
 
-				sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
 				worker := cluster.NewMockWorker(t)
-				entries := []SegmentEntry{{SegmentID: 101}, {SegmentID: 102}}
-				first := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, Timestamps: []uint64{1}, RowCount: 1}
-				done := make(chan []int64, 1)
 				if policy == StreamingForwardPolicyBF {
 					worker.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteRequest) error {
 						waitForTurn(rpcCtx, req.GetSegmentId() == 101)
-						return merr.ErrNodeNotFound
+						return merr.WrapErrNodeNotMatch(10, 11)
 					}).Twice()
-					go func() {
-						done <- sd.applyDelete(ctx, 10, worker, func(int64) (DeleteData, bool) { return first, true }, entries, querypb.DataScope_Historical)
-					}()
 				} else {
-					second := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(2)}, Timestamps: []uint64{2}, RowCount: 1}
 					firstAttempt := true
 					worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
 						firstRequest := req.GetTimestamps()[0] == 1
@@ -415,25 +407,23 @@ func TestDeleteWaitsForSiblingFailures(t *testing.T) {
 									FailedIds: []int64{101}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoTooManyRequests)},
 								}, nil
 							}
-							// Only the retryable subset belongs to this exhausted request.
+							// The node disappears while retrying the first payload on segment 101.
 							assert.Equal(t, []int64{101}, req.GetSegmentIds())
-							return nil, merr.ErrServiceUnavailable
+							return nil, merr.ErrNodeNotFound
 						}
 						return &querypb.DeleteBatchResponse{
 							FailedIds: []int64{102}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoPermissionDenied)},
 						}, nil
-					})
-					go func() {
-						done <- sd.applyDeleteBatch(ctx, 10, worker, []*DeleteData{&first, &second}, entries, querypb.DataScope_Historical)
-					}()
+					}).Times(3)
 				}
+				done := startSiblingDeletes(ctx, policy, worker)
 				select {
 				case <-siblingCanceled:
 				case <-ctx.Done():
 				}
 				synctest.Wait()
 				close(releaseSibling)
-				require.NoError(t, ctx.Err(), "the collector must cancel the sibling before the parent deadline")
+				require.NoError(t, ctx.Err(), "a worker-wide failure must cancel the sibling before the parent deadline")
 				select {
 				case failed := <-done:
 					require.ElementsMatch(t, []int64{101, 102}, failed)
@@ -443,6 +433,97 @@ func TestDeleteWaitsForSiblingFailures(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDeleteKeepsSiblingAfterIsolatedFailure(t *testing.T) {
+	for _, policy := range []string{StreamingForwardPolicyBF, StreamingForwardPolicyDirect} {
+		t.Run(policy, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				siblingStarted := make(chan struct{})
+				releaseSibling := make(chan struct{})
+				firstFailed := make(chan struct{})
+				siblingErr := make(chan error, 1)
+				finishSibling := func(rpcCtx context.Context) error {
+					close(siblingStarted)
+					<-releaseSibling
+					err := rpcCtx.Err()
+					siblingErr <- err
+					return err
+				}
+
+				worker := cluster.NewMockWorker(t)
+				if policy == StreamingForwardPolicyBF {
+					worker.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteRequest) error {
+						if req.GetSegmentId() == 102 {
+							return finishSibling(rpcCtx)
+						}
+						<-siblingStarted
+						close(firstFailed)
+						return merr.ErrIoPermissionDenied
+					}).Twice()
+				} else {
+					attempt := 0
+					worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).RunAndReturn(func(rpcCtx context.Context, req *querypb.DeleteBatchRequest) (*querypb.DeleteBatchResponse, error) {
+						if req.GetTimestamps()[0] == 2 {
+							return &querypb.DeleteBatchResponse{}, finishSibling(rpcCtx)
+						}
+						<-siblingStarted
+						attempt++
+						if attempt == 1 {
+							return &querypb.DeleteBatchResponse{
+								FailedIds: []int64{101}, FailedStatuses: []*commonpb.Status{merr.Status(merr.ErrIoTooManyRequests)},
+							}, nil
+						}
+						assert.Equal(t, []int64{101}, req.GetSegmentIds())
+						// The first payload exhausts its ten attempts with only 101 pending.
+						if attempt == 10 {
+							close(firstFailed)
+						}
+						return nil, merr.ErrServiceUnavailable
+					})
+				}
+				done := startSiblingDeletes(ctx, policy, worker)
+				select {
+				case <-firstFailed:
+				case <-ctx.Done():
+				}
+				// Let the collector observe the first failure before the healthy RPC can finish.
+				synctest.Wait()
+				close(releaseSibling)
+				require.NoError(t, ctx.Err(), "the isolated failure should finish before the parent deadline")
+				select {
+				case err := <-siblingErr:
+					assert.NoError(t, err, "the sibling must be able to finish its delete")
+				case <-ctx.Done():
+					t.Fatal("the sibling RPC did not finish")
+				}
+				select {
+				case failed := <-done:
+					require.ElementsMatch(t, []int64{101}, failed)
+				case <-ctx.Done():
+					t.Fatal("delete did not finish")
+				}
+			})
+		})
+	}
+}
+
+func startSiblingDeletes(ctx context.Context, policy string, worker cluster.Worker) <-chan []int64 {
+	sd := &shardDelegator{lifetime: lifetime.NewLifetime(lifetime.Working)}
+	entries := []SegmentEntry{{SegmentID: 101}, {SegmentID: 102}}
+	first := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}, Timestamps: []uint64{1}, RowCount: 1}
+	done := make(chan []int64, 1)
+	go func() {
+		if policy == StreamingForwardPolicyBF {
+			done <- sd.applyDelete(ctx, 10, worker, func(int64) (DeleteData, bool) { return first, true }, entries, querypb.DataScope_Historical)
+			return
+		}
+		second := DeleteData{PartitionID: 1, PrimaryKeys: []storage.PrimaryKey{storage.NewInt64PrimaryKey(2)}, Timestamps: []uint64{2}, RowCount: 1}
+		done <- sd.applyDeleteBatch(ctx, 10, worker, []*DeleteData{&first, &second}, entries, querypb.DataScope_Historical)
+	}()
+	return done
 }
 
 func TestStreamingForward(t *testing.T) {
