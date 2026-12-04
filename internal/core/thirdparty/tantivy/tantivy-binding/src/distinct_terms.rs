@@ -99,14 +99,34 @@ impl IndexReaderWrapper {
         }
     }
 
+    /// Without a `doc_id` fast field or user-specified doc ids, the Tantivy
+    /// `DocId` is the Milvus row offset only in the legacy single-segment
+    /// layout. Local doc ids of several segments would collide, so refuse
+    /// instead of returning wrong rows (same assumption as `search`).
+    fn ensure_row_offset_mapping(&self, num_segments: usize) -> Result<()> {
+        if self.id_field.is_none() && !self.user_specified_doc_id && num_segments > 1 {
+            return Err(TantivyBindingError::InternalError(format!(
+                "distinct keyword terms on `{}`: index has {} segments but neither a doc_id field nor user-specified doc ids, so segment-local doc ids cannot be mapped to row offsets",
+                self.field_name, num_segments
+            )));
+        }
+        Ok(())
+    }
+
     /// Exact distinct values of the keyword field among the visible rows.
     pub fn distinct_keyword_terms(&self, rows: &EffectiveRowSet) -> Result<DistinctKeywordTerms> {
         self.ensure_untokenized_keyword()?;
         let searcher = self.reader.searcher();
+        self.ensure_row_offset_mapping(searcher.segment_readers().len())?;
         let mut found: HashSet<Vec<u8>> = HashSet::new();
         let mut stats = DistinctTermsStats::default();
         for segment_reader in searcher.segment_readers() {
-            self.collect_segment_distinct_terms(segment_reader, rows, &mut found, &mut stats)?;
+            self.collect_segment_distinct_terms_unchecked(
+                segment_reader,
+                rows,
+                &mut found,
+                &mut stats,
+            )?;
         }
 
         let mut values = found
@@ -124,8 +144,24 @@ impl IndexReaderWrapper {
     }
 
     /// Adds the visible terms of one segment to `found`. Exposed per segment
-    /// so callers can union results from several readers themselves.
+    /// so callers can union results from several readers themselves. Rejects
+    /// fields that are not untokenized keywords, since tokenized terms are not
+    /// whole field values.
     pub(crate) fn collect_segment_distinct_terms(
+        &self,
+        segment_reader: &SegmentReader,
+        rows: &EffectiveRowSet,
+        found: &mut HashSet<Vec<u8>>,
+        stats: &mut DistinctTermsStats,
+    ) -> Result<()> {
+        self.ensure_untokenized_keyword()?;
+        self.ensure_row_offset_mapping(self.reader.searcher().segment_readers().len())?;
+        self.collect_segment_distinct_terms_unchecked(segment_reader, rows, found, stats)
+    }
+
+    /// Per-segment walk. Callers must have run `ensure_untokenized_keyword`
+    /// and `ensure_row_offset_mapping`.
+    fn collect_segment_distinct_terms_unchecked(
         &self,
         segment_reader: &SegmentReader,
         rows: &EffectiveRowSet,
@@ -186,7 +222,7 @@ impl IndexReaderWrapper {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -196,7 +232,7 @@ mod tests {
     };
     use tantivy::{doc, Index, Term};
 
-    use super::{DistinctKeywordTerms, EffectiveRowSet};
+    use super::{DistinctKeywordTerms, DistinctTermsStats, EffectiveRowSet};
     use crate::data_type::TantivyDataType;
     use crate::index_reader::IndexReaderWrapper;
     use crate::index_writer::IndexWriterWrapper;
@@ -451,6 +487,122 @@ mod tests {
         writer.commit().unwrap();
         let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
         assert!(reader.distinct_keyword_terms(&set).is_err());
+    }
+
+    #[test]
+    fn per_segment_entry_rejects_tokenized_field() {
+        let mut builder = Schema::builder();
+        let title = builder.add_text_field("title", TEXT);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_with_num_threads(1, MIN_MEMORY_BUDGET).unwrap();
+        writer.add_document(doc!(title => "hello world")).unwrap();
+        writer.commit().unwrap();
+        let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
+        let words = [u64::MAX];
+        let set = EffectiveRowSet::new(&words, 1).unwrap();
+        let searcher = reader.reader.searcher();
+        let mut found = HashSet::new();
+        let mut stats = DistinctTermsStats::default();
+        let err = reader
+            .collect_segment_distinct_terms(
+                &searcher.segment_readers()[0],
+                &set,
+                &mut found,
+                &mut stats,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("untokenized keyword"), "{err}");
+        // Nothing was walked, so no tokens leak out as values.
+        assert!(found.is_empty());
+        assert_eq!(stats, DistinctTermsStats::default());
+    }
+
+    #[test]
+    fn per_segment_entry_matches_whole_reader_on_keyword_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = XorShift(0x5eed_0005);
+        let batches = random_batches(&mut rng, 3, 1_000, 200);
+        let (reader, fixture) = build_milvus_keyword_index(dir.path(), false, &batches);
+        let words = bitmap(fixture.len(), |_| rng.below(10) < 3);
+        let set = EffectiveRowSet::new(&words, fixture.len()).unwrap();
+        let searcher = reader.reader.searcher();
+        let mut found = HashSet::new();
+        let mut stats = DistinctTermsStats::default();
+        for segment in searcher.segment_readers() {
+            reader
+                .collect_segment_distinct_terms(segment, &set, &mut found, &mut stats)
+                .unwrap();
+        }
+        let mut values: Vec<String> = found
+            .into_iter()
+            .map(|b| String::from_utf8(b).unwrap())
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, scan_oracle(&fixture, &set));
+    }
+
+    /// Legacy layout: raw keyword field, no `doc_id` fast field and no
+    /// user-specified doc ids. One commit per entry of `batches`.
+    fn build_legacy_keyword_index(batches: &[&[&str]]) -> IndexReaderWrapper {
+        let mut builder = Schema::builder();
+        let kw = builder.add_text_field(
+            "kw",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("raw")
+                    .set_fieldnorms(false)
+                    .set_index_option(IndexRecordOption::Basic),
+            ),
+        );
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_with_num_threads(1, MIN_MEMORY_BUDGET).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for batch in batches {
+            for value in *batch {
+                writer.add_document(doc!(kw => *value)).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let reader = IndexReaderWrapper::from_index(Arc::new(index), set_bitset).unwrap();
+        reader.reload().unwrap();
+        assert!(reader.id_field.is_none() && !reader.user_specified_doc_id);
+        reader
+    }
+
+    #[test]
+    fn legacy_layout_rejects_multiple_segments() {
+        // Rows 0 and 1 live in different segments, but both have local DocId 0.
+        let reader = build_legacy_keyword_index(&[&["a"], &["b"]]);
+        let searcher = reader.reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 2);
+        // Only row 0 is visible. Without the guard, "b" (local DocId 0 of the
+        // second segment) would wrongly be reported as visible too.
+        let words = [1u64];
+        let set = EffectiveRowSet::new(&words, 2).unwrap();
+        let err = reader.distinct_keyword_terms(&set).unwrap_err();
+        assert!(err.to_string().contains("2 segments"), "{err}");
+
+        let mut found = HashSet::new();
+        let mut stats = DistinctTermsStats::default();
+        assert!(reader
+            .collect_segment_distinct_terms(
+                &searcher.segment_readers()[1],
+                &set,
+                &mut found,
+                &mut stats
+            )
+            .is_err());
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn legacy_layout_single_segment_still_works() {
+        let reader = build_legacy_keyword_index(&[&["a", "b", "a", "c"]]);
+        // Rows 1 and 2 are visible: "b" and "a".
+        let words = [0b0110u64];
+        let set = EffectiveRowSet::new(&words, 4).unwrap();
+        let got = reader.distinct_keyword_terms(&set).unwrap();
+        assert_eq!(got.values, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]
