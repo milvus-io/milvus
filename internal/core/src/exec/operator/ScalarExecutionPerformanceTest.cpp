@@ -1779,7 +1779,7 @@ TEST_P(ScalarExecutionPerformanceTest, ArrayStageDiagnostic) {
 }
 
 // Test-only attribution controls. The legacy scan is the real public
-// ProcessDataChunks path with a fixture-specific copy of its INT64 small-set
+// ProcessDataByScan path with a fixture-specific copy of its INT64 small-set
 // callback, NOT an instrumented production Eval. Compare its total with the
 // separately measured real operators before interpreting the split. Cached
 // controls share the exact new Reader input and validate every output outside
@@ -1908,7 +1908,7 @@ TEST_P(ScalarExecutionPerformanceTest, ArrayCostDiagnostic) {
                             };
                             auto start = Clock::now();
                             const auto processed =
-                                legacy.ProcessDataChunks<ArrayView>(
+                                legacy.ProcessDataByScan<ArrayView>(
                                     callback,
                                     std::nullptr_t{},
                                     legacy_truth.view(begin, batch_size),
