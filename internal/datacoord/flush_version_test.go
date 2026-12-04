@@ -183,7 +183,7 @@ func (s *ServerSuite) TestSegmentChangeFlushToSort() {
 }
 
 func (s *ServerSuite) setupFlushVersionCatalog() (*datacoordkv.Catalog, dataview.Manager) {
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := newTestTxnCatalog(s.T())
 	manager := dataview.NewManager(catalog, nil)
 	_, err := manager.OnCreateCollection(context.Background(), dataview.CreateCollectionDataViewEvent{
 		CollectionID: 100, VChannels: []string{"ch1"},

@@ -92,15 +92,11 @@ func (q *splitTestQueue) EnqueueCompaction(t *datapb.CompactionTask) error {
 	return nil
 }
 
-func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTestViews, *splitTestQueue) {
+func newTestTxnCatalog(t *testing.T) *dckv.Catalog {
 	t.Helper()
-	ctx := t.Context()
-	c := &meta.CollectionInfo{ID: 31, Schema: readinessVectorSchema(), Partitions: []int64{12}, VChannelNames: []string{"p0_31v0", "p1_31v1"}, PChannelNames: []string{"p0", "p1"}}
-	task, err := newSplitTask(9, 31, c.VChannelNames[0], []string{"p2_31v2", "p3_31v3"}, splitBaseImage(c))
-	require.NoError(t, err)
 	cli, err := clientv3.New(clientv3.Config{Endpoints: Params.EtcdCfg.Endpoints.GetAsStrings(), DialTimeout: 3 * time.Second})
 	require.NoError(t, err)
-	root := path.Join("unittest/datacoord-shard-split", funcutil.RandomString(12))
+	root := path.Join("unittest/datacoord-catalog", funcutil.RandomString(12))
 	kv := etcdkv.NewEtcdKV(cli, root)
 	t.Cleanup(func() {
 		clean, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -108,7 +104,16 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 		_ = kv.RemoveWithPrefix(clean, "")
 		_ = cli.Close()
 	})
-	catalog := dckv.NewCatalog(kv, "", root)
+	return dckv.NewCatalog(kv, "", root)
+}
+
+func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTestViews, *splitTestQueue) {
+	t.Helper()
+	ctx := t.Context()
+	c := &meta.CollectionInfo{ID: 31, Schema: readinessVectorSchema(), Partitions: []int64{12}, VChannelNames: []string{"p0_31v0", "p1_31v1"}, PChannelNames: []string{"p0", "p1"}}
+	task, err := newSplitTask(9, 31, c.VChannelNames[0], []string{"p2_31v2", "p3_31v3"}, splitBaseImage(c))
+	require.NoError(t, err)
+	catalog := newTestTxnCatalog(t)
 	m, dm, err := newMemoryMetaWithDomainMetas(t)
 	require.NoError(t, err)
 	m.Catalog = catalog
