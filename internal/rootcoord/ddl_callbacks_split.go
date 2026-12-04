@@ -27,6 +27,7 @@ type SplitCoordinator interface {
 	ObserveShardSplitAck(context.Context, message.BasicMessage, uint64) error
 	CheckShardSplitOperation(context.Context, int64, string) error
 	CheckSplitActivation(context.Context, int64, int64) error
+	BeginDroppedShardSplit(context.Context, int64) error
 	CompleteDroppedShardSplit(context.Context, int64, map[string]uint64) error
 }
 
@@ -52,8 +53,6 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 		collectionID, operation = message.MustAsBroadcastTruncateCollectionMessageV2(msg).Header().GetCollectionId(), "TruncateCollection"
 	case message.MessageTypeCreatePartition:
 		collectionID, operation = message.MustAsBroadcastCreatePartitionMessageV1(msg).Header().GetCollectionId(), "CreatePartition"
-	case message.MessageTypeDropCollection:
-		collectionID, operation = message.MustAsBroadcastDropCollectionMessageV1(msg).Header().GetCollectionId(), "DropCollection"
 	}
 	if operation != "" {
 		if err := b.coord.CheckShardSplitOperation(ctx, collectionID, operation); err != nil {
