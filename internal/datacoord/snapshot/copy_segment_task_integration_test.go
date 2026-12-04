@@ -618,6 +618,7 @@ func TestAssembleCopySegmentRequest_RedispatchAllocatesFreshBuildIDs(t *testing.
 	defer mock3.UnPatch()
 
 	task := &copysegment.Task{
+		Ctx:          context.Background(),
 		SnapshotMeta: sm,
 		Alloc:        alloc,
 		Tr:           timerecord.NewTimeRecorder("test"),
