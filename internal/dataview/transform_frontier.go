@@ -37,6 +37,9 @@ func (m *dataViewManager) captureFrontiers(ctx context.Context, collectionID int
 // after a late Flush; the resulting shared-buffer frontier must never regress.
 func advanceTransformFrontiers(view *viewpb.DataViewOfCollection, bounds map[string]uint64) error {
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		old := transformStart(shard)
 		w := max(shard.GetGrowingTransformStartAfterTimetick(), bounds[shard.GetVchannel()])
 		if w == 0 && bounds == nil {
@@ -99,6 +102,9 @@ func (m *dataViewManager) advanceTransformFrontiers(ctx context.Context, view *v
 		return err
 	}
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		if bound, ok := constraints[shard.GetVchannel()]; ok && transformStart(shard) > bound {
 			return merr.WrapErrServiceNotReadyMsg("pending data for %s requires Transform history before %d", shard.GetVchannel(), bound)
 		}
@@ -119,6 +125,9 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 	for _, entry := range state.versions {
 		entries = append(entries, entry)
 		for _, shard := range entry.view.GetShards() {
+			if shard.GetSplitPrewarm() {
+				continue
+			}
 			needsMigration = needsMigration || shard.GetGrowingTransformStartAfterTimetick() == 0
 		}
 	}
@@ -138,6 +147,9 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 		{
 			restored := canonicalDataViewClone(entry.view)
 			for _, shard := range restored.GetShards() {
+				if shard.GetSplitPrewarm() {
+					continue
+				}
 				one := &viewpb.DataViewOfCollection{CollectionId: state.id, Shards: []*viewpb.DataViewOfShard{shard}}
 				if shard.GetGrowingTransformStartAfterTimetick() == 0 {
 					if err := advanceTransformFrontiers(one, bounds); err != nil {
@@ -154,6 +166,9 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 				}
 			}
 			for _, shard := range restored.GetShards() {
+				if shard.GetSplitPrewarm() {
+					continue
+				}
 				if next := successors[shard.GetVchannel()]; next != nil &&
 					(shard.GetGrowingTransformStartAfterTimetick() > next.GetGrowingTransformStartAfterTimetick() || transformStart(shard) > transformStart(next)) {
 					return merr.WrapErrDataIntegrityMsg("persisted Transform frontiers regress across DataVersions in %s", shard.GetVchannel())
@@ -163,6 +178,9 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 			entry.view = restored
 		}
 		for _, shard := range entry.view.GetShards() {
+			if shard.GetSplitPrewarm() {
+				continue
+			}
 			if bounds != nil {
 				bounds[shard.GetVchannel()] = min(bounds[shard.GetVchannel()], transformStart(shard))
 			}
@@ -191,6 +209,9 @@ func (m *dataViewManager) acquireReadyRefLocked(ctx context.Context, state *coll
 
 func transformFrontiersReady(view *viewpb.DataViewOfCollection) bool {
 	for _, shard := range view.GetShards() {
+		if shard.GetSplitPrewarm() {
+			continue
+		}
 		if transformStart(shard) == 0 {
 			return false
 		}

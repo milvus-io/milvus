@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
@@ -62,7 +63,7 @@ func planImportV3(jc *importV3JobContext) error {
 	if len(reshards) == 0 {
 		return merr.WrapErrImportSysFailedMsg("import v3 planning has no completed reshard tasks")
 	}
-	if len(job.GetVchannels()) == 0 {
+	if len(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels())) == 0 {
 		return merr.WrapErrDataIntegrityMsg("import v3 job has no vchannels")
 	}
 	fragments := make([]importV3PlanningFragment, 0)
@@ -109,7 +110,7 @@ func planImportV3(jc *importV3JobContext) error {
 		jobPartitions[partitionID] = struct{}{}
 	}
 	for _, f := range fragments {
-		if f.channelIndex < 0 || int(f.channelIndex) >= len(job.GetVchannels()) {
+		if f.channelIndex < 0 || int(f.channelIndex) >= len(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels())) {
 			return merr.WrapErrDataIntegrityMsg("import v3 fragment channel ordinal is out of range")
 		}
 		if _, ok := jobPartitions[f.partitionID]; !ok {
@@ -139,7 +140,7 @@ func planImportV3(jc *importV3JobContext) error {
 		}
 		return nil
 	}
-	segmentPlans := buildImportV3SegmentPlans(fragments, job.GetVchannels(), target)
+	segmentPlans := buildImportV3SegmentPlans(fragments, routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()), target)
 	ws, err := writerSpec(segmentSchema, cfg)
 	if err != nil {
 		return err
@@ -168,7 +169,7 @@ func planImportV3(jc *importV3JobContext) error {
 	if len(existingFragments) == 0 {
 		missing = taskSpecs
 	} else {
-		missing, err = missingImportTaskV3Specs(fragments, existingFragments, job.GetVchannels(), target)
+		missing, err = missingImportTaskV3Specs(fragments, existingFragments, routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()), target)
 		if err != nil {
 			return err
 		}

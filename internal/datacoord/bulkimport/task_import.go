@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -453,5 +454,5 @@ func importFileBufferSize(task ImportTask, job ImportJob) int64 {
 	if importutilv2.IsL0Import(job.GetOptions()) {
 		return base
 	}
-	return base * int64(len(job.GetVchannels())) * int64(len(importTaskPartitionIDs(task, job)))
+	return base * int64(len(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()))) * int64(len(importTaskPartitionIDs(task, job)))
 }

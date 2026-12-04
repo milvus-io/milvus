@@ -51,6 +51,7 @@ import (
 var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration{
 	datapb.CompactionType_RestoreLevel0DeleteCompaction: 30 * time.Minute,
 	datapb.CompactionType_MixCompaction:                 30 * time.Minute,
+	datapb.CompactionType_HashSplitCompaction:           30 * time.Minute,
 	datapb.CompactionType_Level0DeleteCompaction:        30 * time.Minute,
 	datapb.CompactionType_ClusteringCompaction:          60 * time.Minute,
 	datapb.CompactionType_SortCompaction:                20 * time.Minute,
@@ -234,7 +235,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusteringCompaction:
@@ -289,7 +290,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			}
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			selected = append(selected, t)
-		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 			// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 			// - Label-level exclusion registered for Clustering awareness
@@ -551,6 +552,18 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Serialize the durable enqueue with split adoption. A source job which
+	// entered before Fencing will be visible to the drain on restart, too.
+	if m, ok := c.meta.(*meta.Meta); ok {
+		defer m.LockShardSplit(task.GetCollectionID())()
+		active, err := m.ActiveShardSplit(ctx, task.GetCollectionID())
+		if err != nil {
+			return err
+		}
+		if err := checkSplitCompactionAdmission(m, active, task); err != nil {
+			return err
+		}
+	}
 	log := mlog.With(mlog.Int64("planID", task.GetPlanID()), mlog.Int64("triggerID", task.GetTriggerID()), mlog.FieldCollectionID(task.GetCollectionID()), mlog.String("type", task.GetType().String()))
 	t, err := c.admitCompactionTask(task)
 	if err != nil {
@@ -607,7 +620,7 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
 	var task ctask.CompactionTask
 	switch t.GetType() {
-	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
+	case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
@@ -649,6 +662,34 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 
 // claimCompactionInputs validates input/snapshot state and atomically reserves
 // inputs. Both new tasks and recovered tasks without durable outputs need this.
+func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskInfo, t *datapb.CompactionTask) error {
+	tag := t.GetShardSplit()
+	if tag != nil && (active.GetTaskId() != tag.GetTaskId() || active.GetCollectionDropping() || t.GetChannel() != tag.GetSourceVchannel()) {
+		return merr.WrapErrCompactionPlanConflict("shard split has ended or changed")
+	}
+	if active == nil || active.GetSourceVchannel() != t.GetChannel() {
+		return nil
+	}
+	if active.GetCollectionDropping() {
+		return merr.WrapErrCompactionPlanConflict("split collection is dropping")
+	}
+	if t.GetType() == datapb.CompactionType_HashSplitCompaction && (tag == nil || active.GetState() != datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting) {
+		return merr.WrapErrCompactionPlanConflict("source is not in the rewrite phase")
+	}
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag != nil && active.GetState() == datapb.ShardSplitTaskState_ShardSplitFencing {
+		return nil
+	}
+	if active.GetState() >= datapb.ShardSplitTaskState_ShardSplitFencing && active.GetState() <= datapb.ShardSplitTaskState_ShardSplitRetiringSource {
+		// A staged parent's replacement can require its initial sort before the
+		// group is published. Adoption explicitly waits for that group.
+		if t.GetType() == datapb.CompactionType_SortCompaction && len(t.GetInputSegments()) == 1 && m.GetSegmentChangeGroupBySegmentID(m.Ctx, t.GetInputSegments()[0]) != nil {
+			return nil
+		}
+		return merr.WrapErrCompactionPlanConflict("split source is fenced")
+	}
+	return nil
+}
+
 func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
 		return err

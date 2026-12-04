@@ -341,6 +341,27 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 	}
 }
 
+// MarshalShardInfos preserves the collection's virtual channel order.
+func (coll *Collection) MarshalShardInfos() []*pb.CollectionShardInfo {
+	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
+	for idx, channelName := range coll.VirtualChannelNames {
+		if shard, ok := coll.ShardInfos[channelName]; ok {
+			shardInfos[idx] = &pb.CollectionShardInfo{
+				LastTruncateTimeTick:  shard.LastTruncateTimeTick,
+				State:                 shard.State,
+				Residues:              slices.Clone(shard.Residues),
+				PhysicalWriteVchannel: shard.PhysicalWriteVChannel,
+				SplitTimeTick:         shard.SplitTimeTick,
+			}
+		} else {
+			shardInfos[idx] = &pb.CollectionShardInfo{
+				LastTruncateTimeTick: 0,
+			}
+		}
+	}
+	return shardInfos
+}
+
 // MarshalCollectionModel marshal only collection-related information.
 // partitions, aliases and fields won't be marshaled. They should be written to newly path.
 func MarshalCollectionModel(coll *Collection) *pb.CollectionInfo {
@@ -405,22 +426,8 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		collSchema.StructArrayFields = structArrayFields
 	}
 
-	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
-	for idx, channelName := range coll.VirtualChannelNames {
-		if shard, ok := coll.ShardInfos[channelName]; ok {
-			shardInfos[idx] = &pb.CollectionShardInfo{
-				LastTruncateTimeTick:  shard.LastTruncateTimeTick,
-				State:                 shard.State,
-				Residues:              slices.Clone(shard.Residues),
-				PhysicalWriteVchannel: shard.PhysicalWriteVChannel,
-				SplitTimeTick:         shard.SplitTimeTick,
-			}
-		} else {
-			shardInfos[idx] = &pb.CollectionShardInfo{
-				LastTruncateTimeTick: 0,
-			}
-		}
-	}
+	shardInfos := coll.MarshalShardInfos()
+
 	collectionPb := &pb.CollectionInfo{
 		ID:                     coll.CollectionID,
 		DbId:                   coll.DBID,

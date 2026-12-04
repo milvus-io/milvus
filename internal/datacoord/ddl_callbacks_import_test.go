@@ -196,11 +196,21 @@ func TestBroadcastSnapshotImportMultipleTargetPartitions(t *testing.T) {
 			decoded, err := message.AsBroadcastImportMessageV1(msg)
 			require.NoError(t, err)
 			received = decoded.MustBody().GetPartitionIDs()
+			require.Equal(t, []string{"left", "right"}, decoded.Header().GetShardRouting().GetLogicalVchannels())
+			require.Equal(t, []string{"target_v1", "target_v1"}, decoded.Header().GetShardRouting().GetPhysicalVchannels())
+			require.Equal(t, []string{"target_v1"}, decoded.BroadcastHeader().VChannels)
 			return &types.BroadcastAppendResult{}, nil
 		}).Build()
 	defer transport.UnPatch()
 	server := seedCollections(&Server{},
-		&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: bulkimport.SnapshotImportTestSchema()})
+		&meta.CollectionInfo{
+			ID: 100, DatabaseName: "default", Schema: bulkimport.SnapshotImportTestSchema(), VChannelNames: []string{"target_v1", "left", "right"}, ShardModulus: 2,
+			ShardInfos: []*etcdpb.CollectionShardInfo{
+				{State: etcdpb.ShardState_ShardPreparingSplit},
+				{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "target_v1", Residues: []uint32{0}},
+				{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "target_v1", Residues: []uint32{1}},
+			},
+		})
 	partitionIDs := []int64{20, 10}
 	_, duplicated, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, partitionIDs,
 		[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},

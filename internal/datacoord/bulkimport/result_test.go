@@ -20,12 +20,15 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 )
@@ -43,7 +46,7 @@ func TestApplyImportResultToPreallocatedSegment(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 
 	results := []*datapb.ImportTaskV3Result{{
@@ -66,7 +69,7 @@ func TestApplyImportResultsZeroRowDropsPlaceholderAtAcceptance(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 
@@ -87,7 +90,7 @@ func TestApplyImportResultsCompressesStorageV2Binlogs(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 	require.NoError(t, err)
 
 	results := []*datapb.ImportTaskV3Result{{
@@ -138,7 +141,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 	t.Run("segment not importing", func(t *testing.T) {
 		mt, err := meta.NewMemoryMeta(t)
 		require.NoError(t, err)
-		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
 		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(100, false)))
 		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, newResult())
@@ -148,7 +151,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 	t.Run("collection mismatch", func(t *testing.T) {
 		mt, err := meta.NewMemoryMeta(t)
 		require.NoError(t, err)
-		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
 		err = applyImportResults(ctx, mt, 999, 4, []int64{100}, true, false, newResult())
 		require.ErrorContains(t, err, "collection mismatch")
@@ -159,7 +162,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 	t.Run("importing placeholder carries output", func(t *testing.T) {
 		mt, err := meta.NewMemoryMeta(t)
 		require.NoError(t, err)
-		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
 		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateImportedRows(100, 5)))
 		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, newResult())
@@ -175,7 +178,7 @@ func TestApplyImportResultsRejectsReplayConflict(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 	require.NoError(t, err)
 
 	accepted := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 100}}}
@@ -195,7 +198,7 @@ func TestImportV3FieldLogicalSizes(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV3, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV3, 4)
 	require.NoError(t, err)
 	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 10, Fields: map[int64]*datapb.FieldLogicalSize{101: {}, 102: {PayloadBytes: 40, ValidityBits: 10}}}
 	results := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{FieldLogicalSizes: sizes}}}
@@ -233,7 +236,7 @@ func TestApplyImportResultsReplayKeepsNullCounts(t *testing.T) {
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "n", DataType: schemapb.DataType_VarChar, Nullable: true},
 	}}})
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 	require.NoError(t, err)
 
 	accepted := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{
@@ -268,7 +271,7 @@ func TestApplyImportResultsRejectsStorageVersionMismatch(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV2, 4)
 	require.NoError(t, err)
 
 	// V2-recorded segment + V3-shaped result (manifest path, no binlogs).
@@ -281,7 +284,7 @@ func TestApplyImportResultsRejectsStorageVersionMismatch(t *testing.T) {
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 
 	// V3-recorded segment + V2-shaped result (insert logs).
-	_, err = addImportSegment(ctx, mt, 200, 1, 20, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV3, 4)
+	_, err = addImportSegment(ctx, mt, 200, 1, 20, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV3, 4)
 	require.NoError(t, err)
 	importV2Result := []*datapb.ImportTaskV3Result{{
 		Rows: 10, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 100},
@@ -303,7 +306,7 @@ func TestApplyImportResultsV3FieldSizeFromLoadResource(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV3, 4)
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, storage.StorageV3, 4)
 	require.NoError(t, err)
 
 	vectorGroupBytes := int64(200 * 1024 * 1024)
@@ -329,4 +332,30 @@ func TestApplyImportResultsV3FieldSizeFromLoadResource(t *testing.T) {
 	require.Empty(t, segment.GetBinlogs())
 	require.Equal(t, vectorGroupBytes, segment.GetFieldBinlogSize(102))
 	require.Equal(t, int64(700*1024*1024), segment.GetFieldBinlogSize(100))
+}
+
+func TestImportSegmentPublishesOnSourceWithTargetLabel(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	task := &datapb.ShardSplitTaskInfo{CollectionId: 2, TaskId: 7, SourceVchannel: "source", TargetVchannels: []string{"target", "other"}, State: datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting}
+	getActive := mockey.Mock((*meta.Meta).ActiveShardSplit).To(func(*meta.Meta, context.Context, int64) (*datapb.ShardSplitTaskInfo, error) {
+		return proto.CloneOf(task), nil
+	}).Build()
+	defer getActive.UnPatch()
+	route := routing.RouteTarget{LogicalVChannel: "target", PhysicalWriteVChannel: "source"}
+	for i, level := range []datapb.SegmentLevel{datapb.SegmentLevel_L0, datapb.SegmentLevel_L1} {
+		id := int64(110 + i)
+		_, err := addImportSegment(ctx, mt, id, 1, 10, 2, 3, route, level, storage.StorageV2, 4)
+		require.NoError(t, err)
+		saved := mt.GetSegment(ctx, id)
+		require.Equal(t, "source", saved.InsertChannel)
+		require.Equal(t, "target", saved.SplitTargetVchannel)
+		require.Equal(t, level, saved.Level)
+	}
+	task.State = datapb.ShardSplitTaskState_ShardSplitAborting
+	seg, err := addImportSegment(ctx, mt, 113, 1, 10, 2, 3, route, datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	require.NoError(t, err)
+	require.Equal(t, "source", seg.InsertChannel)
+	require.Empty(t, seg.SplitTargetVchannel)
 }

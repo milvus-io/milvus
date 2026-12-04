@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -171,7 +172,7 @@ func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]r
 	cfg := getImportV3Config()
 	fragmentTarget := cfg.fragmentSizeInMB * 1024 * 1024
 	threshold := cfg.maxSizeInMBPerImportTask * 1024 * 1024
-	target := min(fragmentTarget*int64(len(job.GetVchannels()))*int64(len(job.GetPartitionIDs())*2), threshold)
+	target := min(fragmentTarget*int64(len(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels())))*int64(len(job.GetPartitionIDs())*2), threshold)
 	if target <= 0 {
 		return nil, merr.WrapErrImportSysFailedMsg("import v3 reshard BFD target must be positive")
 	}

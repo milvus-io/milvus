@@ -55,6 +55,12 @@ func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs [
 			through = max(through, meta.SegmentEffectiveDmlTs(input.SegmentInfo))
 		}
 	}
+	// A final split plan may have no input files. Its worker still loads every
+	// selected base's bloom filter and explicitly acknowledges empty matches.
+	// The captured W and the hole check below certify the in-between prefix.
+	if split := task.GetShardSplit(); split.GetFenceTimeTick() > 0 {
+		through = split.GetFenceTimeTick()
+	}
 	through = min(through, base.GetTransformMaterializedTimeTick())
 	if through == 0 {
 		return nil, nil

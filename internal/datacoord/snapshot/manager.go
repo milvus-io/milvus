@@ -19,7 +19,6 @@ package snapshot
 import (
 	"context"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1598,27 +1597,24 @@ func (sm *Manager) buildChannelMapping(
 		return nil, err
 	}
 
-	// Validate count
-	if len(targetChannels) != len(snapshotChannels) {
-		return nil, merr.WrapErrDataIntegrityMsg(
-			"channel count mismatch between snapshot and target collection: snapshot=%d, target=%d",
-			len(snapshotChannels), len(targetChannels))
-	}
-
-	// Build mapping (sorted)
-	sort.Strings(snapshotChannels)
-
-	targetChannelNames := make([]string, len(targetChannels))
+	targetNames := make([]string, len(targetChannels))
 	for i, ch := range targetChannels {
-		targetChannelNames[i] = ch.GetName()
+		targetNames[i] = ch.GetName()
 	}
-	sort.Strings(targetChannelNames)
+	return snapshotChannelMapping(snapshotChannels, targetNames)
+}
 
-	mapping := make(map[string]string)
-	for i, targetChannel := range targetChannelNames {
-		mapping[snapshotChannels[i]] = targetChannel
+func snapshotChannelMapping(source, target []string) (map[string]string, error) {
+	if len(source) != len(target) {
+		return nil, merr.WrapErrDataIntegrityMsg("channel count mismatch between snapshot and target collection: snapshot=%d, target=%d", len(source), len(target))
 	}
-
+	from, to := slices.Clone(source), slices.Clone(target)
+	slices.Sort(from)
+	slices.Sort(to)
+	mapping := make(map[string]string, len(from))
+	for i, name := range from {
+		mapping[name] = to[i]
+	}
 	return mapping, nil
 }
 

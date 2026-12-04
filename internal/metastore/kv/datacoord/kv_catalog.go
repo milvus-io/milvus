@@ -109,6 +109,9 @@ func (kc *Catalog) ListSegments(ctx context.Context, collectionID int64) ([]*dat
 	if err != nil {
 		return nil, err
 	}
+	if err := kc.restoreAdoption(ctx, collectionID, segments); err != nil {
+		return nil, err
+	}
 	return segments, nil
 }
 
@@ -548,16 +551,11 @@ func (kc *Catalog) DropSegment(ctx context.Context, segment *datapb.SegmentInfo)
 }
 
 func (kc *Catalog) SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error {
-	key := buildDataViewVersionKey(
-		dataView.GetCollectionId(),
-		dataView.GetDataVersion().GetStreamingVersion(),
-		dataView.GetDataVersion().GetCompactVersion(),
-	)
-	value, err := proto.Marshal(dataView)
+	key, value, err := kc.prepareDataView(ctx, dataView)
 	if err != nil {
 		return err
 	}
-	return kc.MetaKv.Save(ctx, key, string(value))
+	return kc.MetaKv.Save(ctx, key, value)
 }
 
 func (kc *Catalog) ListDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
@@ -571,6 +569,16 @@ func (kc *Catalog) ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCo
 func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) ([]*viewpb.DataViewOfCollection, error) {
 	dataViews := make([]*viewpb.DataViewOfCollection, 0)
 	applyFn := func(key []byte, value []byte) error {
+		if strings.Contains(string(key), "/chunk/") {
+			return nil
+		}
+		if strings.HasPrefix(string(value), viewPageMagic) {
+			var err error
+			value, err = kc.readViewPages(ctx, string(key), value)
+			if err != nil {
+				return err
+			}
+		}
 		dataView := &viewpb.DataViewOfCollection{}
 		if err := proto.Unmarshal(value, dataView); err != nil {
 			// Skip one corrupt value instead of aborting the whole walk: a
@@ -593,11 +601,11 @@ func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) (
 }
 
 func (kc *Catalog) DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error {
-	return kc.MetaKv.Remove(ctx, buildDataViewVersionKey(
-		collectionID,
-		dataVersion.GetStreamingVersion(),
-		dataVersion.GetCompactVersion(),
-	))
+	key := buildDataViewVersionKey(collectionID, dataVersion.GetStreamingVersion(), dataVersion.GetCompactVersion())
+	if err := kc.MetaKv.Remove(ctx, key); err != nil {
+		return err
+	}
+	return kc.MetaKv.RemoveWithPrefix(ctx, key+"/chunk/")
 }
 
 func (kc *Catalog) DropDataViews(ctx context.Context, collectionID int64) error {

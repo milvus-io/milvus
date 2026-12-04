@@ -312,6 +312,8 @@ message PrepareSplitMessageBody {
     schema.CollectionSchema schema = 1;
     repeated int64 partition_ids = 2;
     SplitRoutingImage routing_post_image = 3;
+    SplitRoutingImage base_routing_image = 4; // Immutable rollback and replica admission image.
+    uint64 replicate_topology_version = 5;
 }
 
 message AbortSplitMessageHeader {
@@ -425,6 +427,7 @@ message TxnMessageHeader {}
 message ImportMessageHeader {
     // Absent on legacy jobs, whose commit is completed by per-channel RPCs.
     bool commit_by_coordinator = 1;
+    internal.ImportShardRouting shard_routing = 2;
 }
 
 // SchemaChangeMessageHeader is the header of CollectionSchema update message.
@@ -805,6 +808,7 @@ message RestoreSnapshotMessageBody {
     CreateCollectionMessageHeader collection_header = 1;
     msg.CreateCollectionRequest collection = 2;
     repeated index.FieldIndex indexes = 3;
+    data.SnapshotShardRouting shard_routing = 4; // Keyed by target collection channel names.
 }
 
 message AlterWALMessageHeader {
