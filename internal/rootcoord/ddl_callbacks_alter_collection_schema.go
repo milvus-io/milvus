@@ -414,6 +414,7 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 }
 
 func buildAlterSchemaAddSchema(coll *model.Collection, plan *schemautil.AlterSchemaAddPlan) (*schemapb.CollectionSchema, []*commonpb.KeyValuePair, error) {
+	oldSchema := coll.ToCollectionSchemaPB()
 	schema := coll.ToCollectionSchemaPB()
 	name2id := make(map[string]int64, len(coll.Fields)+1)
 	for _, field := range coll.Fields {
@@ -485,7 +486,7 @@ func buildAlterSchemaAddSchema(coll *model.Collection, plan *schemautil.AlterSch
 			schema.Fields = append(schema.Fields, plan.Field)
 		}
 	}
-	properties := updateMaxFieldIDProperty(coll.Properties, maxAssignedFieldIDFromSchema(schema))
+	properties := preserveImplicitClusteringKeyProperty(oldSchema, updateMaxFieldIDProperty(coll.Properties, maxAssignedFieldIDFromSchema(schema)))
 	schema.Properties = properties
 	return schema, properties, nil
 }

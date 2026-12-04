@@ -194,6 +194,11 @@ const (
 	// SegmentBm25LogPath storage path const for bm25 statistic
 	SegmentBm25LogPath = `bm25_stats`
 
+	SegmentClusterStatsLogPath = `cluster_stats`
+	ClusterStatsSnapshotPath   = `cluster_snapshot`
+	ClusterAttemptPath         = `cluster_attempt`
+	ClusterDeltaPath           = `cluster_delta`
+
 	// PartitionStatsPath storage path const for partition stats files
 	PartitionStatsPath = `part_stats`
 
@@ -291,6 +296,10 @@ var InternalStorageRootSegments = []string{
 	SegmentIndexV0Path,
 	SegmentIndexV1Path,
 	SegmentBm25LogPath,
+	SegmentClusterStatsLogPath,
+	ClusterStatsSnapshotPath,
+	ClusterAttemptPath,
+	ClusterDeltaPath,
 	PartitionStatsPath,
 	AnalyzeStatsPath,
 	TextIndexPath,
@@ -510,10 +519,11 @@ const (
 	EnableDynamicSchemaKey     = `dynamicfield.enabled`
 
 	// timezone releated
-	TimezoneKey             = "timezone"
-	AllowInsertAutoIDKey    = "allow_insert_auto_id"
-	DisableFuncRuntimeCheck = "disable_func_runtime_check"
-	MaxFieldIDKey           = "max_field_id"
+	TimezoneKey                     = "timezone"
+	AllowInsertAutoIDKey            = "allow_insert_auto_id"
+	DisableFuncRuntimeCheck         = "disable_func_runtime_check"
+	MaxFieldIDKey                   = "max_field_id"
+	ImplicitClusteringKeyFieldIDKey = "__implicit_clustering_key_field_id"
 
 	// StructSubFieldAddedKey is an internal type param of a struct sub-field
 	// that was added after its struct appeared (AlterCollectionSchema with a
