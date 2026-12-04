@@ -139,8 +139,8 @@ work for 101 is incomplete, even if the work for 102 completed first.
 RW startup is one logical replay:
 
 ```text
-open the checkpoint physical WAL and append RecoveryBarrier
-  -> load and claim checkpoint with the assignment term
+open the checkpoint physical WAL
+  -> claim the catalog writer term, read the checkpoint and append RecoveryBarrier
   -> load component snapshots and restore Summary plus L0 materialization cursors
   -> open the first physical scanner from the checkpoint
   -> observe messages with complete semantics

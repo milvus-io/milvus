@@ -60,6 +60,7 @@ import (
 // packed file and the replayed tail use real StorageV2 writers and readers.
 func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	ctx := context.Background()
+	mockLegacySchemaLookup(t)
 	catalog := &legacyMigrationCatalog{}
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	rootPath := t.TempDir()
@@ -144,10 +145,7 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	saves := 0
 	catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 		saves++
-		if len(snapshot.SegmentAssignments) == 0 {
-			require.EqualValues(t, utility.RecoveryMagicStreamingInitialized, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			return nil
-		}
+		require.Contains(t, snapshot.SegmentAssignments, int64(1))
 		require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
 		var err error
 		encodedSegment, err = proto.Marshal(snapshot.SegmentAssignments[1])
@@ -161,7 +159,7 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	migrated, err := store.migrateLegacyRecoveryInfo(ctx, map[string]*streamingpb.VChannelMeta{"v1": channelMeta}, assignments)
 	require.NoError(t, err)
 	require.True(t, migrated)
-	require.Equal(t, 2, saves)
+	require.Equal(t, 1, saves)
 	var recovered streamingpb.SegmentAssignmentMeta
 	require.NoError(t, proto.Unmarshal(encodedSegment, &recovered))
 	require.EqualValues(t, 1, recovered.GetSchemaVersion())
@@ -174,7 +172,7 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 		map[int64]*streamingpb.SegmentAssignmentMeta{1: &recovered})
 	require.NoError(t, err)
 	require.False(t, migrated)
-	require.Equal(t, 2, saves)
+	require.Equal(t, 1, saves)
 	scheduler := &legacySchemaNativeScheduler{}
 	lifecycle := &legacySchemaNativeLifecycle{}
 	module, err := vchannel.NewModule(vchannel.ModuleConfig{

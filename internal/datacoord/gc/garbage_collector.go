@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -1134,8 +1135,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 				mlog.String("pchannel", channel), mlog.Err(err))
 			continue
 		}
-		if checkpoint == nil {
-			log.Info(ctx, "physical checkpoint is missing, skip channel GC", mlog.String("pchannel", channel))
+		// A legacy checkpoint may rewind during migration, which still needs DataCoord segment metadata.
+		if checkpoint.GetRecoveryMagic() != streamingpb.RecoveryMagicRecoveryStorageV2 {
+			log.Info(ctx, "no V2 physical checkpoint, skip channel GC", mlog.String("pchannel", channel),
+				mlog.Int64("recoveryMagic", checkpoint.GetRecoveryMagic()))
 			continue
 		}
 		channelCPs[channel] = checkpoint.GetTimeTick()
