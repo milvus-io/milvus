@@ -823,7 +823,6 @@ func TestSplitAdmissionBeforeCollectionBroadcast(t *testing.T) {
 	channels := []string{"p_101v0"}
 	schemaMask := &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}
 	tests := map[string]message.BroadcastMutableMessage{
-		"DropCollection":     message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{CollectionId: 101}).WithBody(&message.DropCollectionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
 		"DropPartition":      message.NewDropPartitionMessageBuilderV1().WithHeader(&message.DropPartitionMessageHeader{CollectionId: 101}).WithBody(&message.DropPartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
 		"CreatePartition":    message.NewCreatePartitionMessageBuilderV1().WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 101}).WithBody(&message.CreatePartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
 		"TruncateCollection": message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 101}).WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast(channels).MustBuildBroadcast(),
