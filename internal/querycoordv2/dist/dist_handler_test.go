@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/msgpb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -354,6 +355,44 @@ func TestHeartbeatMetricsRecording(t *testing.T) {
 
 	// Clean up: Remove the test metric to avoid affecting other tests
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(nodeID))
+}
+
+func TestReportedSegmentRowCounts(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	nodes := session.NewNodeManager()
+	nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
+	defer metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues("1")
+	target := meta.NewMockTargetManager(t)
+	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(100), meta.CurrentTargetFirst).Return(nil)
+	targetInfo := &datapb.SegmentInfo{ID: 101, NumOfRows: 500}
+	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(101), meta.CurrentTargetFirst).Return(targetInfo)
+	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(102), meta.CurrentTargetFirst).
+		Return(&datapb.SegmentInfo{ID: 102, NumOfRows: 20000})
+	target.EXPECT().GetSealedSegment(ctx, int64(10), int64(103), meta.CurrentTargetFirst).Return(nil)
+	distribution := meta.NewDistributionManager(nodes)
+	handler := &distHandler{nodeID: 1, nodeManager: nodes, dist: distribution, target: target}
+	handler.handleDistResp(ctx, &querypb.GetDataDistributionResponse{
+		NodeID: 1, LastModifyTs: 1,
+		Segments: []*querypb.SegmentVersionInfo{
+			{ID: 100, Collection: 10, NumRows: proto.Int64(300000)},
+			{ID: 101, Collection: 10},
+			{ID: 102, Collection: 10},
+		},
+	})
+	handler.handleDistResp(ctx, &querypb.GetDataDistributionResponse{
+		NodeID: 1, LastModifyTs: 2, IsDelta: true, TotalSegmentCount: 4,
+		Segments: []*querypb.SegmentVersionInfo{
+			{ID: 101, Collection: 10, NumRows: proto.Int64(0)},
+			{ID: 103, Collection: 10, NumRows: proto.Int64(40000)},
+		},
+	})
+	rows := make(map[int64]int64)
+	for _, segment := range distribution.SegmentDistManager.GetByFilter() {
+		rows[segment.GetID()] = segment.GetNumOfRows()
+	}
+	assert.Equal(t, map[int64]int64{100: 300000, 101: 500, 102: 20000, 103: 40000}, rows)
+	assert.Equal(t, int64(500), targetInfo.GetNumOfRows())
 }
 
 func TestDeltaDistributionPatch(t *testing.T) {

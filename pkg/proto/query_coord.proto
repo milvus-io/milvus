@@ -691,6 +691,8 @@ message SegmentVersionInfo {
     repeated int64 field_json_index_stats = 10;
     map<int64, JsonStatsInfo> json_stats_info = 11; 
     string manifest_path = 12;
+    // Absent on older QueryNodes. Zero is a reported row count.
+    optional int64 num_rows = 14;
 }
 
 message ChannelVersionInfo {

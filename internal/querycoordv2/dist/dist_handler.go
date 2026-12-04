@@ -227,6 +227,7 @@ func (dh *distHandler) updateSegmentsDistribution(ctx context.Context, resp *que
 				InsertChannel: s.GetChannel(),
 				Level:         s.GetLevel(),
 				IsSorted:      s.GetIsSorted(),
+				NumOfRows:     s.GetNumRows(),
 			}
 		}
 		updates = append(updates, &meta.Segment{
