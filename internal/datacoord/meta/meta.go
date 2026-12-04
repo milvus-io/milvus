@@ -452,7 +452,6 @@ type dbSegmentStateKey struct {
 
 func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 	aggregateCollectionMetrics := metrics.IsCollectionLevelMetricsAggregateMode()
-	info := &metricsinfo.DataCoordQuotaMetrics{}
 	collectionBinlogSize := make(map[UniqueID]int64)
 	partitionBinlogSize := make(map[UniqueID]map[UniqueID]int64)
 	collectionRowsNum := make(map[UniqueID]map[commonpb.SegmentState]int64)
@@ -528,6 +527,18 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 		return true
 	})
 
+	info := &metricsinfo.DataCoordQuotaMetrics{
+		TotalBinlogSize:      total,
+		CollectionBinlogSize: collectionBinlogSize,
+		PartitionsBinlogSize: partitionBinlogSize,
+		CollectionL0RowCount: collectionL0RowCounts,
+	}
+	m.quotaMetricsMu.Lock()
+	defer m.quotaMetricsMu.Unlock()
+	if Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
+		return info
+	}
+
 	// Reset to remove dropped collection
 	metrics.DataCoordStoredBinlogSize.Reset()
 	if aggregateCollectionMetrics {
@@ -588,11 +599,6 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 		}
 		reportDeltalogMetrics(deltalogAggregates)
 	}
-
-	info.TotalBinlogSize = total
-	info.CollectionBinlogSize = collectionBinlogSize
-	info.PartitionsBinlogSize = partitionBinlogSize
-	info.CollectionL0RowCount = collectionL0RowCounts
 
 	return info
 }

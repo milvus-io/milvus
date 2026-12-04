@@ -28,8 +28,10 @@ import (
 func (m *Meta) fullQuotaSnapshot() (*metricsinfo.QuotaSnapshot, bool) {
 	if !Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
 		m.quotaMetricsMu.Lock()
-		m.Segments.resetQuotaCache()
-		m.quotaDisplay = nil
+		if !Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
+			m.Segments.resetQuotaCache()
+			m.quotaDisplay = nil
+		}
 		m.quotaMetricsMu.Unlock()
 		return nil, false
 	}
