@@ -65,10 +65,12 @@ func TestMaterializeFieldEvictableSettings(t *testing.T) {
 
 	materialized := MaterializeFieldEvictableSettings(schema)
 	require.NotSame(t, schema, materialized)
-	require.False(t, common.FieldHasEvictableKey(schema, 1))
-	require.False(t, common.FieldHasEvictableKey(schema, 2))
-	require.False(t, common.FieldHasEvictableKey(schema, 11))
-	require.False(t, common.FieldHasEvictableKey(schema, 21))
+	for _, fieldID := range []int64{1, 2, 11, 21} {
+		field := typeutil.GetFieldByID(schema, fieldID)
+		require.NotNil(t, field)
+		_, exists := common.IsEvictableEnabled(field.GetTypeParams()...)
+		require.False(t, exists, "field %d", fieldID)
+	}
 
 	assertEvictable := func(fieldID int64, expected bool) {
 		helper, err := typeutil.CreateSchemaHelper(materialized)
