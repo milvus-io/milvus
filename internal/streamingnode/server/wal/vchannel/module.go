@@ -268,6 +268,9 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		}
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
+	if m.vchannelView != nil && msg.VChannel() == m.vchannel && !msg.IsPChannelLevel() && messageutil.AdvancesVChannelWriteMVCC(msg) {
+		m.vchannelView.observeSeedWrite(msg.TimeTick())
+	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
 	m.observeQueryResourceEvent(ctx, walview.VChannelResourceEvent{Message: msg})
 	m.queryResources.TryBuildLocked(m.queryWALViewLocked)
@@ -723,7 +726,11 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		m.mu.Unlock()
 		return nil
 	}
-	vchannelChanged := m.vchannelView != nil && m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick)
+	vchannelChanged := false
+	if m.vchannelView != nil {
+		vchannelChanged = m.vchannelView.clearExpiredSeed(cleanup.PhysicalTimeTick)
+		vchannelChanged = m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick) || vchannelChanged
+	}
 	var snapshots []moduleapi.DirtySnapshot
 	for segmentID, view := range m.cleanupSegments {
 		if !m.segmentCleanupReadyLocked(view, cleanup) {

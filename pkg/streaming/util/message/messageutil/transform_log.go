@@ -169,3 +169,18 @@ func cloneDeleteRequest(value *msgpb.DeleteRequest) *msgpb.DeleteRequest {
 	}
 	return proto.Clone(value).(*msgpb.DeleteRequest)
 }
+
+// AdvancesVChannelWriteMVCC classifies WAL events already addressed to a live
+// VChannel. The writer sees a CommitTxn and the ordered consumer sees the
+// assembled Txn. Neither tentative transaction bodies nor segment maintenance
+// advance the shard's write MVCC.
+func AdvancesVChannelWriteMVCC(msg message.BasicMessage) bool {
+	switch msg.MessageType() {
+	case message.MessageTypeTxn, message.MessageTypeCommitTxn:
+		return true
+	case message.MessageTypeCreateSegment, message.MessageTypeFlush:
+		return false
+	default:
+		return msg.TxnContext() == nil
+	}
+}

@@ -138,8 +138,13 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 		VChannel:     info.meta.GetVchannel(),
 		CollectionID: collection.GetCollectionId(),
 		Split:        proto.CloneOf(info.meta.Split),
-		Seed:         proto.CloneOf(info.meta.IdempotencySeedRef),
+
 		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
+	}
+	// A recovery barrier belongs to the physical channel. Use only an
+	// observation recorded on this VChannel to decide whether to reload.
+	if ref := info.meta.IdempotencySeedRef; ref != nil && tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) < 0 {
+		state.Seed = proto.CloneOf(ref)
 	}
 	for _, partition := range collection.GetPartitions() {
 		if isPartitionNormal(partition.GetState()) && !info.closingLocked(partition.GetPartitionId()) {
@@ -231,7 +236,7 @@ func (info *VChannelView) TryFinalizeTombstone(checkpointTimeTick uint64) bool {
 func (info *VChannelView) HasCleanupCandidate() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if isVChannelClosed(info.meta.GetState()) {
+	if isVChannelClosed(info.meta.GetState()) || info.seedCleanupCandidateLocked() {
 		return true
 	}
 	for _, partition := range info.meta.GetCollectionInfo().GetPartitions() {
@@ -808,4 +813,45 @@ func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
 	view.mu.Lock()
 	defer view.mu.Unlock()
 	return view.meta.GetSplit().GetState() == etcdpb.ShardState_ShardPreparingTarget
+}
+
+// Observe the first committed write on this target that reaches the seed's
+// physical expiry. Persist its actual WAL tick before advancing the recovery
+// checkpoint so a restart cannot lose the evidence or use a sibling's tick.
+func (info *VChannelView) observeSeedWrite(tick uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	ref := info.meta.IdempotencySeedRef
+	if ref == nil || tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) >= 0 || tsoutil.CalculateDuration(tick, ref.ExpireTs) < 0 {
+		return
+	}
+	info.meta.CheckpointTimeTick = tick
+	info.dirty = true
+}
+
+func (info *VChannelView) seedCleanupCandidateLocked() bool {
+	ref := info.meta.IdempotencySeedRef
+	if ref == nil {
+		return false
+	}
+	switch info.meta.GetSplit().GetState() {
+	case etcdpb.ShardState_ShardPreparingSplit, etcdpb.ShardState_ShardFenced:
+		// A successor Fence exports its inherited window before exposing targets.
+		return false
+	case etcdpb.ShardState_ShardRetired:
+		return true
+	default:
+		return tsoutil.CalculateDuration(info.meta.CheckpointTimeTick, ref.ExpireTs) >= 0
+	}
+}
+
+func (info *VChannelView) clearExpiredSeed(consumed uint64) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.seedCleanupCandidateLocked() || consumed < info.meta.CheckpointTimeTick {
+		return false
+	}
+	info.meta.IdempotencySeedRef = nil
+	info.dirty = true
+	return true
 }

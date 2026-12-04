@@ -66,9 +66,11 @@ func newIdempotencyInterceptor(config WindowConfig) *idempotencyInterceptor {
 }
 
 func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
+	cache := newWindowManager(config)
 	var currentTimeTick idempotencyutils.CurrentTimeTickProvider
 	var txnActive idempotencyutils.TxnActiveChecker
 	if param != nil && param.MVCCManager != nil {
+		cache.seedMVCC = param.MVCCManager.LastVChannelWrite
 		currentTimeTick = func(vchannel string) (uint64, bool) {
 			return param.MVCCManager.GetMVCCOfVChannel(vchannel).Timetick, true
 		}
@@ -89,7 +91,6 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		replicateManager := param.ReplicateManager
 		replicateRole = replicateManager.Role
 	}
-	cache := newWindowManager(config)
 	cache.start()
 	interceptor := &idempotencyInterceptor{
 		cache:                  cache,
@@ -183,6 +184,9 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 			}
 			if err == nil {
 				impl.splitAdmission[msg.VChannel()] = impl.param.ShardManager.SplitState(msg.VChannel())
+				if msg.MessageType() == message.MessageTypeRetireSplitShard {
+					impl.cache.dropVChannel(msg.VChannel())
+				}
 				impl.topologyGeneration++
 			}
 			return id, err

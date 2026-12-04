@@ -44,6 +44,7 @@ type windowManager struct {
 	mu           sync.Mutex
 	config       WindowConfig
 	seeds        map[string]*splitSeedWindow
+	seedMVCC     func(string) uint64
 	windows      map[string]*Window
 	idleCounters map[string]struct{} // live VChannels with counters but no window
 	order        list.List
@@ -111,6 +112,7 @@ func (m *windowManager) removeEmptyWindowLocked(w *Window) {
 func (m *windowManager) dropVChannel(vc string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.seeds, vc)
 	if w := m.windows[vc]; w != nil {
 		w.dropped = true
 	} else {
@@ -288,12 +290,9 @@ func (m *windowManager) start() {
 			case <-m.stop:
 				return
 			case <-ticker.C:
-				now := m.config.Now()
 				m.mu.Lock()
 				for vc, seed := range m.seeds {
-					if !now.Before(seed.expiry) {
-						delete(m.seeds, vc)
-					}
+					m.expireSeedLocked(vc, seed)
 				}
 				m.mu.Unlock()
 				for {
