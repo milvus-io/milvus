@@ -19,6 +19,7 @@ package dml
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -26,9 +27,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/routing"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -223,6 +226,148 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 				require.ElementsMatch(t, ids, committed[message.MessageTypeUpsert])
 			case "delete":
 				require.ElementsMatch(t, ids, committed[message.MessageTypeDelete])
+			}
+		})
+	}
+}
+
+// Run one ARRAY_APPEND through the ordinary Strong read, field merge, packer,
+// split result accounting and retry loop. The WAL boundary distinguishes a
+// definitely refused source transaction from a lost reply to a committed one.
+func TestSplitRelativeUpdateHonorsCommitOutcome(t *testing.T) {
+	names := []string{"s", "u", "a", "b"}
+	preparing, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardPreparingSplit}, {Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}}, {Residues: []uint32{0}}, {Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	keys := map[string]int64{}
+	for pk := int64(1); len(keys) < 3; pk++ {
+		hash, err := typeutil.Hash32Int64(pk)
+		require.NoError(t, err)
+		keys[active.LocateByHash(hash).LogicalVChannel] = pk
+	}
+	ids := []int64{keys["u"], keys["a"], keys["b"]}
+	for _, tc := range []struct {
+		name     string
+		response error
+		wantErr  error
+	}{
+		{"fence", status.NewShardFenced("source"), nil},
+		{"stale", status.NewRoutingStale("source"), nil},
+		{"lost reply", context.DeadlineExceeded, context.DeadlineExceeded},
+		{"unknown commit", status.NewTransactionNotFound(42), merr.ErrServiceWriteOutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := partialUpdateAutoIDInsertTestTask(t, false)
+			pkField := task.schema.Fields[0]
+			pkField.AutoID = false
+			tags := arrayIntFieldSchema("tags", false, 16)
+			task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: task.req.CollectionName, Fields: []*schemapb.FieldSchema{pkField, tags}})
+			task.vChannels, task.writeRoute = names, routing.NewWriteRoute(preparing)
+			task.req.NumRows = uint32(len(ids))
+			task.upsertMsg.InsertMsg.NumRows = uint64(len(ids))
+			task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(ids), arrayLongFieldData("tags", [][]int64{{42}, {42}, {42}})}
+			task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_ARRAY_APPEND}}
+			task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+			task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+			plans, _, err := resolveFieldPartialUpdateOps(task.req, task.schema)
+			require.NoError(t, err)
+			task.fieldPartialUpdatePlans = plans
+			cache := NewMockCache(t)
+			task.MetaCache = cache
+			cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+			cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(task.collectionID, nil).Maybe()
+			if tc.wantErr == nil {
+				route := routing.NewWriteRoute(active)
+				cache.EXPECT().RemoveCollectionsByID(mock.Anything, task.collectionID).Return(nil).Once()
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).Return(&collectionInfo{CollID: task.collectionID, VChannels: route.Channels, WriteRoute: route}, nil).Once()
+			}
+			next := int64(1000)
+			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, count uint32) (int64, int64, error) {
+				begin := next
+				next += int64(count)
+				return begin, next, nil
+			}).Build()
+			defer alloc.UnPatch()
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			old := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(old)
+			stored := make(map[int64][]int64)
+			var reads [][]int64
+			read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, requested *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+				pks := requested.GetIntId().Data
+				reads = append(reads, slices.Clone(pks))
+				rows := make([][]int64, len(pks))
+				for i, pk := range pks {
+					rows[i] = slices.Clone(stored[pk])
+				}
+				for _, proof := range task.partialUpdateCASGroups {
+					proof.ReadTs = uint64(100 + len(reads))
+				}
+				field := arrayLongFieldData("tags", rows)
+				field.FieldId = tags.FieldID
+				return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), field}}, segcore.StorageCost{}, nil
+			}).Build()
+			defer read.UnPatch()
+			var commits []int64
+			wal.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				out := types.NewAppendResponseN(len(msgs))
+				for i, msg := range msgs {
+					if msg.VChannel() == "s" {
+						out.Responses[i].Error = tc.response
+						if tc.wantErr == nil {
+							continue
+						}
+					} else {
+						out.Responses[i].AppendResult = &types.AppendResult{TimeTick: 200}
+					}
+					if msg.MessageType() != message.MessageTypeUpsert {
+						continue
+					}
+					rows := message.MustAsMutableUpsertMessageV2(msg).MustBody().GetRows()
+					cols := rows.GetColumns()
+					for j, pk := range rows.GetPrimaryKeys().GetIntId().GetData() {
+						commits = append(commits, pk)
+						stored[pk] = slices.Clone(cols[0].GetScalars().GetArrayData().Data[j].GetLongData().Data)
+					}
+				}
+				if wal.appendCalls == 1 && tc.wantErr == nil {
+					// An intervening write on S must survive the new target read.
+					for _, pk := range ids[1:] {
+						stored[pk] = []int64{19}
+					}
+				}
+				return out
+			}
+			ctx := t.Context()
+			require.NoError(t, task.prepareUpsert(ctx))
+			require.NoError(t, task.insertPreExecute(ctx))
+			require.NoError(t, task.deletePreExecute(ctx))
+			err = task.Execute(ctx)
+			require.ElementsMatch(t, ids, commits, "each PK must commit once")
+			require.Equal(t, []int64{42}, stored[ids[0]])
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, 1, wal.appendCalls)
+				require.Len(t, reads, 1)
+				for _, pk := range ids[1:] {
+					require.Equal(t, []int64{42}, stored[pk])
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, wal.appendCalls)
+			require.Len(t, reads, 2)
+			require.ElementsMatch(t, ids[1:], reads[1], "only source rows may be read again")
+			for _, pk := range ids[1:] {
+				require.Equal(t, []int64{19, 42}, stored[pk])
 			}
 		})
 	}
