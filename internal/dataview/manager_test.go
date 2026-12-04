@@ -18,6 +18,7 @@ package dataview
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -26,7 +27,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type fakeDataViewCatalog struct {
@@ -114,6 +117,62 @@ func (c *fakeDataViewCatalog) DropDataViews(_ context.Context, collectionID int6
 	return nil
 }
 
+// Update applies the DataView saves and drops of actions, as the generic
+// catalog does.
+func (c *fakeDataViewCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	for _, action := range actions {
+		var err error
+		switch entry := action.Entry.(type) {
+		case *viewpb.DataViewOfCollection:
+			if action.Type == metastore.ActionDelete {
+				err = c.DropDataView(ctx, entry.GetCollectionId(), entry.GetDataVersion())
+			} else {
+				err = c.SaveDataView(ctx, entry)
+			}
+		case metastore.Subtree:
+			collectionID, perr := strconv.ParseInt(entry.Coordinate[0], 10, 64)
+			if perr != nil {
+				return perr
+			}
+			err = c.DropDataViews(ctx, collectionID)
+		default:
+			return errors.Newf("fake DataView catalog cannot apply %T", action.Entry)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *fakeDataViewCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return c.Update(ctx, actions...)
+}
+
+func (c *fakeDataViewCatalog) Get(context.Context, *metastore.ModelType, []string) (any, metastore.Revision, error) {
+	return nil, 0, merr.WrapErrIoKeyNotFound("fake DataView catalog")
+}
+
+// List lists the DataViews.
+func (c *fakeDataViewCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	if t != metastore.DataViewType {
+		return metastore.ListResult{}, errors.Newf("fake DataView catalog cannot list %s", t.Root)
+	}
+	views, err := c.ListAllDataViews(ctx)
+	if err != nil {
+		return metastore.ListResult{}, err
+	}
+	var res metastore.ListResult
+	for _, view := range views {
+		res.Values = append(res.Values, view)
+	}
+	return res, nil
+}
+
+func (c *fakeDataViewCatalog) Watch(context.Context, *metastore.ModelType, []string, metastore.WatchOptions, func(metastore.EventBatch) error) error {
+	return merr.ErrServiceUnimplemented
+}
+
 func newTestManager() (*dataViewManager, *fakeDataViewCatalog) {
 	catalog := &fakeDataViewCatalog{}
 	return NewManager(catalog, nil).(*dataViewManager), catalog
@@ -157,7 +216,7 @@ func flushAndCommit(t *testing.T, manager Manager, event FlushDataViewEvent) *vi
 	require.NotNil(t, commit)
 	require.NotNil(t, abort)
 	if mgr, ok := manager.(*dataViewManager); ok {
-		require.NoError(t, mgr.catalog.SaveDataView(context.Background(), view))
+		require.NoError(t, mgr.catalog.Update(context.Background(), metastore.SaveDataView(view)))
 	}
 	commit()
 	return view.GetDataVersion()

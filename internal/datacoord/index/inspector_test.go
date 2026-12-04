@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	mocks2 "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -55,7 +56,7 @@ func TestIndexInspector_inspect(t *testing.T) {
 		handler := meta.NewNMockHandler(t)
 		storage := mocks.NewChunkManager(t)
 		versionManager := NewIndexEngineVersionManager()
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 
 		store := metacache.NewMetaStore(nil)
 		im := &IndexMeta{
@@ -107,8 +108,8 @@ func TestIndexInspector_inspect(t *testing.T) {
 			},
 		}, nil).Maybe()
 		alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		scheduler.EXPECT().Enqueue(mock.Anything).Run(func(_a0 task.Task) {
 			err := im.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
 				SegmentID: segment.GetID(),
@@ -149,7 +150,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	store := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -166,7 +167,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 
 	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager)
 
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 	seg1 := &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
@@ -278,7 +279,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 	scheduler := task.NewMockGlobalScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	ms := metacache.NewMetaStore(nil)
 	im := CreateTestIndexMeta(t, collID, map[int64]*model.Index{
 		indexID: {CollectionID: collID, FieldID: fieldID, IndexID: indexID, IndexName: "default_idx"},
@@ -294,7 +295,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: fieldID, Name: "f101"}}},
 	}, nil).Once()
 	alloc.EXPECT().AllocID(mock.Anything).Return(1, nil).Once()
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 	inspector := NewIndexInspector(ctx, make(chan int64, 1), m, im, scheduler, alloc, handler, mocks.NewChunkManager(t), NewIndexEngineVersionManager())
@@ -392,7 +393,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
 		KeyLock:          lock.NewKeyLock[UniqueID](),
@@ -436,7 +437,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 		}},
 	}, nil).Once()
 	alloc.EXPECT().AllocID(mock.Anything).Return(buildID, nil).Once()
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 	inspector.processIndexSegments(ctx, false)
@@ -477,7 +478,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 			handler := meta.NewNMockHandler(t)
 			storage := mocks.NewChunkManager(t)
 			versionManager := NewIndexEngineVersionManager()
-			catalog := mocks2.NewDataCoordCatalog(t)
+			catalog := mocks2.NewGenericCatalog(t)
 
 			ms := metacache.NewMetaStore(nil)
 			im := &IndexMeta{
@@ -519,9 +520,9 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 
 			inspector := NewIndexInspector(ctx, nil, mt, im, scheduler, alloc, handler, storage, versionManager)
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
-			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Run(func(_ context.Context, index *model.SegmentIndex) {
+			catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Run(mocks2.RunSaved(func(_ context.Context, index *model.SegmentIndex) {
 				assert.Equal(t, tc.expected, int32(index.IndexStorePathVersion))
-			}).Return(nil)
+			})).Return(nil)
 			queued := task.NewGlobalTaskScheduler(ctx, nil)
 			t.Cleanup(queued.Stop)
 			scheduler.EXPECT().Enqueue(mock.Anything).Run(func(scheduled task.Task) {
@@ -557,7 +558,7 @@ func TestIndexInspector_ReloadFromMetaNeverResolvesThroughHandler(t *testing.T) 
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -583,7 +584,7 @@ func TestIndexInspector_ReloadFromMetaNeverResolvesThroughHandler(t *testing.T) 
 			},
 		},
 	}
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 
 	// segment 1 is StorageV2 as recovered from the catalog (per-field binlogs
 	// persisted); segment 2 is a manifest-backed V3 segment as recovered from
@@ -715,7 +716,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -801,7 +802,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 			},
 		}, nil).Maybe()
 		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 		scheduler.EXPECT().Enqueue(mock.Anything).Return()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
@@ -817,7 +818,7 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -861,7 +862,7 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager)
 
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 	scheduler.EXPECT().Enqueue(mock.Anything).Return()
 
 	err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
@@ -885,7 +886,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -935,7 +936,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		m.Segments.SetSegment(segment.GetID(), segment)
 
 		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12346), nil).Once()
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
@@ -959,7 +960,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		m.Segments.SetSegment(segment.GetID(), segment)
 
 		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12347), nil).Once()
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
@@ -1064,7 +1065,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		m.Segments.SetSegment(segment.GetID(), segment)
 
 		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12349), nil).Once()
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
@@ -1120,7 +1121,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		m.Segments.SetSegment(segment.GetID(), segment)
 
 		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12350), nil).Once()
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
@@ -1308,7 +1309,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
 	versionManager := NewIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 
 	ms := metacache.NewMetaStore(nil)
 	im := &IndexMeta{
@@ -1382,7 +1383,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 
 	var enqueuedSlot int64
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(t task.Task) {
 		enqueuedSlot = t.GetTaskSlot()
 	}).Return()

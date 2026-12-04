@@ -63,7 +63,7 @@ func newEtcdRecordCatalog(t *testing.T) (*Catalog, func() metastore.Revision) {
 		require.NoError(t, err)
 		return metastore.Revision(resp.Header.Revision)
 	}
-	return NewCatalog(metakv, "", root), currentRevision
+	return NewCatalog(metakv, root), currentRevision
 }
 
 func etcdTestGroup(collectionID, groupID int64) *model.SegmentChangeGroup {

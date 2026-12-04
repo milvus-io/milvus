@@ -37,7 +37,7 @@ import (
 
 func TestManifestLastIndexDropClearsMarkerAtomically(t *testing.T) {
 	ctx := context.Background()
-	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := catalogkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, _ := BootMetaForRestart(t, catalog, 300)
 	root := t.TempDir()
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}

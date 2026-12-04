@@ -203,7 +203,7 @@ type MetaStore interface {
 type metaStore struct {
 	// mu guards collections and checkpoints; segments has its own locking.
 	mu      sync.RWMutex
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 
 	segments atomic.Pointer[segmentTable]
 
@@ -215,6 +215,10 @@ type metaStore struct {
 	// Channel checkpoints
 	checkpoints map[string]*msgpb.MsgPosition
 
+	// chunkManagerRootPath is the root that loaded segments' text index log
+	// paths are rebuilt under.
+	chunkManagerRootPath string
+
 	// prunable caches the prunable null-count fields per collection (see
 	// prunableNullCountFields).
 	prunable typeutil.ConcurrentMap[int64, *prunableEntry]
@@ -224,10 +228,23 @@ type metaStore struct {
 // given catalog.
 // Its collections come from a Collections until
 // SetCollectionSource replaces it.
-func NewMetaStore(catalog metastore.DataCoordCatalog) MetaStore {
+// MetaStoreOption configures a MetaStore.
+type MetaStoreOption func(*metaStore)
+
+// WithChunkManagerRootPath sets the root of the persistent chunk manager,
+// which the text index log paths of loaded segments are rebuilt under. It
+// must be the root the chunk manager is built with.
+func WithChunkManagerRootPath(rootPath string) MetaStoreOption {
+	return func(s *metaStore) { s.chunkManagerRootPath = rootPath }
+}
+
+func NewMetaStore(catalog metastore.GenericCatalog, opts ...MetaStoreOption) MetaStore {
 	s := &metaStore{
 		catalog:     catalog,
 		checkpoints: make(map[string]*msgpb.MsgPosition),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.segments.Store(newSegmentTable())
 	s.OnCollectionRemoved(func(collectionID int64) {
@@ -246,7 +263,7 @@ type collectionSourceBox struct {
 // This is NOT part of the MetaStore interface — only available on the
 // concrete type. Sub-metas (indexMeta, analyzeMeta, etc.) need direct
 // catalog access for their own specialized operations.
-func (s *metaStore) InternalCatalog() metastore.DataCoordCatalog {
+func (s *metaStore) InternalCatalog() metastore.GenericCatalog {
 	return s.catalog
 }
 
@@ -496,7 +513,7 @@ func (s *metaStore) UpdateChannelCheckpoint(ctx context.Context, vChannel string
 	}
 	s.mu.RUnlock()
 
-	if err := s.catalog.SaveChannelCheckpoint(ctx, vChannel, pos); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(vChannel, pos)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -532,7 +549,7 @@ func (s *metaStore) UpdateChannelCheckpoints(ctx context.Context, positions []*m
 		return nil
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, toUpdates); err != nil {
+	if err := s.catalog.Update(ctx, saveChannelCheckpoints(toUpdates)...); err != nil {
 		return err
 	}
 
@@ -561,7 +578,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 		Timestamp:   funcutil.DroppedChannelCheckpointTimestamp,
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, []*msgpb.MsgPosition{cp}); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(channel, cp)); err != nil {
 		return err
 	}
 
@@ -574,7 +591,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 }
 
 func (s *metaStore) DropChannelCheckpoint(ctx context.Context, vChannel string) error {
-	if err := s.catalog.DropChannelCheckpoint(ctx, vChannel); err != nil {
+	if err := s.catalog.Update(ctx, metastore.DropChannelCheckpoint(vChannel)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -617,15 +634,20 @@ func (s *metaStore) LoadChannelCheckpoints(checkpoints map[string]*msgpb.MsgPosi
 // --- Channel lifecycle methods ---
 
 func (s *metaStore) MarkChannelAdded(ctx context.Context, channel string) error {
-	return s.catalog.MarkChannelAdded(ctx, channel)
+	if err := s.catalog.Update(ctx, metastore.MarkChannelAdded(channel)); err != nil {
+		mlog.Error(ctx, "failed to mark channel added", mlog.String("channel", channel), mlog.Err(err))
+		return err
+	}
+	mlog.Info(ctx, "NON remove flag tombstone added", mlog.String("channel", channel))
+	return nil
 }
 
 func (s *metaStore) ChannelExists(ctx context.Context, channel string) (bool, error) {
-	return s.catalog.ChannelExists(ctx, channel)
+	return metastore.ChannelExists(ctx, s.catalog, channel)
 }
 
 func (s *metaStore) RemoveDroppedChannelFlags(ctx context.Context) (int, error) {
-	return s.catalog.RemoveDroppedChannelFlags(ctx)
+	return metastore.RemoveDroppedChannelFlags(ctx, s.catalog)
 }
 
 // --- File resource methods ---
@@ -633,7 +655,14 @@ func (s *metaStore) RemoveDroppedChannelFlags(ctx context.Context) (int, error) 
 // --- GC ---
 
 func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool {
-	return s.catalog.GcConfirm(ctx, collectionID, partitionID)
+	// A failed lookup reads as not confirmed; GC asks again.
+	exists, err := metastore.HasSegments(ctx, s.catalog, collectionID, partitionID)
+	if err != nil {
+		mlog.Warn(ctx, "gc confirm: failed to look up segments",
+			mlog.FieldCollectionID(collectionID), mlog.FieldPartitionID(partitionID), mlog.Err(err))
+		return false
+	}
+	return !exists
 }
 
 // --- Loading ---
@@ -670,7 +699,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 		i := i
 		collID := collID
 		futures = append(futures, pool.Submit(func() (any, error) {
-			segments, err := s.catalog.ListSegments(ctx, collID)
+			segments, err := metastore.ListSegments(ctx, s.catalog, collID, s.chunkManagerRootPath)
 			if err != nil {
 				return nil, err
 			}
@@ -711,7 +740,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 
 	s.emitSegmentMetrics()
 
-	channelCPs, err := s.catalog.ListChannelCheckpoint(ctx)
+	channelCPs, err := metastore.ListChannelCheckpoints(ctx, s.catalog)
 	if err != nil {
 		return err
 	}
@@ -766,4 +795,14 @@ func (s *metaStore) emitCheckpointMetrics() {
 				Set(float64(ts.Unix()))
 		}
 	}
+}
+
+// saveChannelCheckpoints returns the actions that save positions, each
+// under its own channel.
+func saveChannelCheckpoints(positions []*msgpb.MsgPosition) []metastore.UpdateAction {
+	actions := make([]metastore.UpdateAction, 0, len(positions))
+	for _, pos := range positions {
+		actions = append(actions, metastore.SaveChannelCheckpoint(pos.GetChannelName(), pos))
+	}
+	return actions
 }

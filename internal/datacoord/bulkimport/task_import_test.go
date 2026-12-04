@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -71,15 +72,15 @@ func TestImportTask_GetNodeID(t *testing.T) {
 
 func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 	t.Run("AssembleImportRequest failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -117,15 +118,15 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("ErrIDRangeTooSmall fails the job terminally", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -183,15 +184,15 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("CreateImport rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -231,15 +232,15 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("UpdateTask failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -275,8 +276,8 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().CreateImport(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-		catalog = mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("mock err"))
+		catalog = mocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(errors.New("mock err"))
 		im.(*Meta).Catalog = catalog
 
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
@@ -284,15 +285,15 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -342,14 +343,14 @@ func TestImportTask_CreateTaskOnWorker(t *testing.T) {
 
 func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	t.Run("QueryImport rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -374,22 +375,22 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
-		catalog = mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("mock err"))
+		catalog = mocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(errors.New("mock err"))
 		im.(*Meta).Catalog = catalog
 		task.QueryTaskOnWorker(cluster)
 		assert.Equal(t, datapb.ImportTaskStateV2_InProgress, task.GetState())
 	})
 
 	t.Run("QueryImport rpc failed resets NumOfRows", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -402,8 +403,8 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 			NodeID:       7,
 			State:        datapb.ImportTaskStateV2_InProgress,
 		}
-		segCatalog := mocks.NewDataCoordCatalog(t)
-		segCatalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+		segCatalog := mocks.NewGenericCatalog(t)
+		mocks.ExpectSegmentWrites(segCatalog, nil)
 		ms := metacache.NewMetaStore(segCatalog)
 		task := &Task{
 			alloc: nil,
@@ -446,15 +447,15 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("import failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -501,14 +502,14 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal, task in-progress", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -563,7 +564,7 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 			},
 		}, nil)
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		mocks.ExpectSegmentWrites(catalog, nil)
 		task.meta.Catalog = catalog
 
 		task.QueryTaskOnWorker(cluster)
@@ -573,15 +574,15 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal, task completed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -647,7 +648,7 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 			},
 		}, nil)
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		mocks.ExpectSegmentWrites(catalog, nil)
 		task.meta.Catalog = catalog
 
 		task.QueryTaskOnWorker(cluster)
@@ -663,16 +664,16 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	// task is still running on the DataNode. The late result must fail the
 	// job instead of writing the segments back to Flushed.
 	t.Run("completed result for dropped segments fails the job", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+		mocks.ExpectSegmentWrites(catalog, nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		require.NoError(t, err)
@@ -735,15 +736,15 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	//   non-L0 import → StartPosition/DmlPosition derived from Binlogs
 	//   L0 import     → StartPosition/DmlPosition derived from Deltalogs
 	t.Run("completed non-L0 plumbs binlog timestamps into positions", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -807,7 +808,7 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 			},
 		}, nil)
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		mocks.ExpectSegmentWrites(catalog, nil)
 		task.meta.Catalog = catalog
 
 		task.QueryTaskOnWorker(cluster)
@@ -822,15 +823,15 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("completed L0 plumbs deltalog timestamps into positions", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -906,7 +907,7 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 			},
 		}, nil)
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		mocks.ExpectSegmentWrites(catalog, nil)
 		task.meta.Catalog = catalog
 
 		task.QueryTaskOnWorker(cluster)
@@ -922,14 +923,14 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 
 func TestImportTask_DropTaskOnWorker(t *testing.T) {
 	t.Run("DropImport rpc failed", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
@@ -959,14 +960,14 @@ func TestImportTask_DropTaskOnWorker(t *testing.T) {
 	})
 
 	t.Run("normal", func(t *testing.T) {
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 		im, err := NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)

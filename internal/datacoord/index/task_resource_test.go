@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -47,8 +48,8 @@ import (
 
 // fixtureIndexMeta adds an HNSW index on the fixture's vector field to mt.
 func fixtureIndexMeta(t *testing.T, mt *meta.Meta) (*meta.Meta, *IndexMeta) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 	im := createIndexMetaWithSegment(catalog, taskresource.FixtureCollectionID, taskresource.FixturePartitionID,
 		taskresource.FixtureSegmentID, 4, 101, 5)
 	mt.IndexCatalog = im
@@ -478,10 +479,10 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 	it := NewIndexBuildTask(job, 1, mt, im, nil, nil, nil)
 	mt.Segments.DropSegment(it.SegmentID)
 	require.True(t, it.CanCompleteOnCoordinator())
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	im.Catalog = catalog
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, _ []*model.SegmentIndex) error {
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).RunAndReturn(
+		func(ctx context.Context, _ ...metastore.UpdateAction) error {
 			_, deadline := ctx.Deadline()
 			require.True(t, deadline)
 			<-ctx.Done()
@@ -495,7 +496,7 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 	persisted, ok := im.GetIndexJob(it.BuildID)
 	require.True(t, ok)
 	assert.Equal(t, commonpb.IndexState_Unissued, persisted.IndexState)
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
 	it.CompleteOnCoordinator(context.Background(), nil)
 	assert.Equal(t, taskcommon.Failed, it.GetTaskState())
 	assert.Zero(t, it.GetTaskVersion())

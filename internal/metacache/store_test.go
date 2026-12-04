@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
@@ -414,13 +415,13 @@ func TestNormalizeSegment_UnknownCollection(t *testing.T) {
 // that a put after IsImporting is cleared prunes them.
 func TestNormalizeSegment_ImportingKeepsNullCounts(t *testing.T) {
 	paramtable.Init()
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{{
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{{
 		ID: 1, CollectionID: 100, InsertChannel: "ch-0", IsImporting: true,
 		State: commonpb.SegmentState_Flushed,
 		Stats: &datapb.Statistics{NullCounts: fullNullCounts()},
 	}}, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 
 	s := NewMetaStore(catalog)
 	collectionsOf(s).Put(&CollectionInfo{ID: 100, Schema: fullNullCountsSchema()})
@@ -446,13 +447,13 @@ func TestNormalizeSegment_ImportingKeepsNullCounts(t *testing.T) {
 
 func TestNormalizeSegment_LoadFromCatalog(t *testing.T) {
 	paramtable.Init()
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{{
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{{
 		ID: 1, CollectionID: 100, InsertChannel: "ch-0",
 		State: commonpb.SegmentState_Flushed,
 		Stats: &datapb.Statistics{NullCounts: fullNullCounts()},
 	}}, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 
 	s := NewMetaStore(catalog)
 	collectionsOf(s).Put(&CollectionInfo{ID: 100, Schema: fullNullCountsSchema()})
@@ -621,9 +622,9 @@ func TestNormalizeSegment_LoadFromCatalogInPlace(t *testing.T) {
 	for _, seg := range []*datapb.SegmentInfo{listed, unlisted} {
 		nested[seg.GetID()] = [3]any{seg.GetStartPosition(), seg.GetDmlPosition(), seg.GetStats()}
 	}
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{listed, unlisted}, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil)
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{listed, unlisted}, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 
 	s := NewMetaStore(catalog)
 	collectionsOf(s).Put(&CollectionInfo{ID: 100, Schema: fullNullCountsSchema(), VChannelNames: vchannels})
@@ -704,9 +705,9 @@ func TestNormalizeSegment_RePutAfterGCNoClone(t *testing.T) {
 	sources := map[string]func(s MetaStore, seg *datapb.SegmentInfo){
 		"runtime put": func(s MetaStore, seg *datapb.SegmentInfo) { s.PutSegment(seg) },
 		"catalog load": func(s MetaStore, seg *datapb.SegmentInfo) {
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegments(mock.Anything, int64(100)).Return([]*datapb.SegmentInfo{seg}, nil)
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil)
+			catalog := mocks.NewGenericCatalog(t)
+			mocks.ExpectListSegments(catalog, int64(100), []*datapb.SegmentInfo{seg}, nil)
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil)
 			s.(*metaStore).catalog = catalog
 			require.NoError(t, s.LoadFromCatalog(context.Background(), []int64{100}, nil))
 		},

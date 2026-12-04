@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -52,8 +53,8 @@ func (s *statsTaskMetaSuite) SetupTest() {
 func (s *statsTaskMetaSuite) Test_Method() {
 	s.Run("newStatsTaskMeta", func() {
 		s.Run("failed case", func() {
-			catalog := mocks.NewDataCoordCatalog(s.T())
-			catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, errors.New("mock error"))
+			catalog := mocks.NewGenericCatalog(s.T())
+			catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), errors.New("mock error"))
 
 			m, err := NewStatsTaskMeta(context.Background(), catalog)
 			s.Error(err)
@@ -61,8 +62,8 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("skips sort tasks and loads others", func() {
-			catalog := mocks.NewDataCoordCatalog(s.T())
-			catalog.EXPECT().ListStatsTasks(mock.Anything).Return([]*indexpb.StatsTask{
+			catalog := mocks.NewGenericCatalog(s.T())
+			catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*indexpb.StatsTask{
 				{
 					TaskID:     1,
 					SegmentID:  100,
@@ -78,8 +79,8 @@ func (s *statsTaskMetaSuite) Test_Method() {
 					SegmentID:  300,
 					SubJobType: indexpb.StatsSubJob_Sort,
 				},
-			}, nil)
-			catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+			}), nil)
+			catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(nil).Times(2)
 
 			m, err := NewStatsTaskMeta(context.Background(), catalog)
 			s.NoError(err)
@@ -102,8 +103,8 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 	})
 
-	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
+	catalog := mocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 
 	m, err := NewStatsTaskMeta(context.Background(), catalog)
 	s.NoError(err)
@@ -123,7 +124,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 
 	s.Run("AddStatsTask", func() {
 		s.Run("failed case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
 
 			s.Error(m.AddStatsTask(t))
 			_, ok := m.tasks.Get(1)
@@ -131,7 +132,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("normal case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			s.NoError(m.AddStatsTask(t))
 			_, ok := m.tasks.Get(1)
@@ -147,7 +148,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 
 	s.Run("UpdateVersion", func() {
 		s.Run("normal case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			s.NoError(m.UpdateVersion(1, 1180))
 			task, ok := m.tasks.Get(1)
@@ -163,7 +164,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("failed case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
 
 			s.Error(m.UpdateVersion(1, 1180))
 			task, ok := m.tasks.Get(1)
@@ -175,7 +176,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 
 	s.Run("UpdateBuildingTask", func() {
 		s.Run("failed case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
 
 			s.Error(m.UpdateBuildingTask(1))
 			task, ok := m.tasks.Get(1)
@@ -185,7 +186,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("normal case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			s.NoError(m.UpdateBuildingTask(1))
 			task, ok := m.tasks.Get(1)
@@ -232,7 +233,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 			NumRows: 2048,
 		}
 		s.Run("failed case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
 
 			s.Error(m.FinishTask(1, result))
 			task, ok := m.tasks.Get(1)
@@ -241,7 +242,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("normal case", func() {
-			catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			s.NoError(m.FinishTask(1, result))
 			task, ok := m.tasks.Get(1)
@@ -292,7 +293,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 
 	s.Run("DropStatsTask", func() {
 		s.Run("failed case", func() {
-			catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(errors.New("mock error")).Once()
 
 			s.Error(m.DropStatsTask(context.TODO(), 1))
 			_, ok := m.tasks.Get(1)
@@ -300,7 +301,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 		})
 
 		s.Run("normal case", func() {
-			catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			s.NoError(m.DropStatsTask(context.TODO(), 1))
 			_, ok := m.tasks.Get(1)

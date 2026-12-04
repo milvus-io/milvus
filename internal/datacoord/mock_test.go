@@ -27,7 +27,7 @@ import (
 // newMemoryMetaWithDomainMetas builds a meta over an in-memory catalog and returns the domain metas built with it.
 func newMemoryMetaWithDomainMetas(t *testing.T) (*meta.Meta, *domainMetas, error) {
 	dm := &domainMetas{}
-	m, err := meta.NewMemoryMetaWithLoader(t, func(catalog metastore.DataCoordCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
+	m, err := meta.NewMemoryMetaWithLoader(t, func(catalog metastore.GenericCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
 		return loadDomainMetas(catalog, cm, dm)
 	})
 	return m, dm, err

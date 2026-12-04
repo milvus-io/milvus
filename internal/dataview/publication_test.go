@@ -7,6 +7,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -16,9 +17,9 @@ import (
 
 func newPublicationTestManager(t *testing.T) *dataViewManager {
 	t.Helper()
-	patch := mockey.Mock((*datacatalog.Catalog).SaveDataView).Return(nil).Build()
+	patch := mockey.Mock((*datacatalog.Catalog).Update).Return(nil).Build()
 	t.Cleanup(func() { patch.UnPatch() })
-	return newManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), nil)
+	return newManager(t.Context(), datacatalog.NewCatalog(nil, ""), nil)
 }
 
 func TestDataViewPublicationReplayCommitAndDrop(t *testing.T) {
@@ -49,8 +50,6 @@ func TestDataViewPublicationReplayCommitAndDrop(t *testing.T) {
 	_, err = m.RecomputeNow(ctx, 1, projectSegments(segmentWithRows(11, "v0", 100, 99)))
 	require.NoError(t, err)
 	require.Len(t, published, 2, "no-op must reuse the native projection")
-	patch := mockey.Mock((*datacatalog.Catalog).DropDataViews).Return(nil).Build()
-	defer patch.UnPatch()
 	_, err = m.OnDropCollection(ctx, 1)
 	require.NoError(t, err)
 	require.Len(t, published, 3)
@@ -64,9 +63,9 @@ func TestDataViewPublicationReplayCommitAndDrop(t *testing.T) {
 }
 
 func TestDataViewFailedCommitDoesNotPublish(t *testing.T) {
-	patch := mockey.Mock((*datacatalog.Catalog).SaveDataView).Return(merr.WrapErrServiceUnavailableMsg("catalog unavailable")).Build()
+	patch := mockey.Mock((*datacatalog.Catalog).Update).Return(merr.WrapErrServiceUnavailableMsg("catalog unavailable")).Build()
 	defer patch.UnPatch()
-	m := newManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), nil)
+	m := newManager(t.Context(), datacatalog.NewCatalog(nil, ""), nil)
 	calls := 0
 	unsubscribe := m.RegisterDataViewListener(func(int64, *api.CollectionDataView) { calls++ })
 	defer unsubscribe()
@@ -119,7 +118,7 @@ func TestDataViewFlushPublishesOnlyCommit(t *testing.T) {
 	require.NoError(t, err)
 	defer abort()
 	require.Len(t, published, 1)
-	require.NoError(t, m.catalog.SaveDataView(ctx, view))
+	require.NoError(t, m.catalog.Update(ctx, metastore.SaveDataView(view)))
 	commit()
 	commit()
 	require.Len(t, published, 2)
@@ -129,9 +128,9 @@ func TestDataViewFlushPublishesOnlyCommit(t *testing.T) {
 
 func TestRecoveryFootprintFillReplacesPublishedObjects(t *testing.T) {
 	view := &viewpb.DataViewOfCollection{CollectionId: 1, DataVersion: version(2, 0), Shards: []*viewpb.DataViewOfShard{{Vchannel: "v0", Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}, SegmentManifestVersions: []int64{0}}}}}}
-	patch := mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	patch := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
 	defer patch.UnPatch()
-	m, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), recoverAllCollections, nil, nil, nil)
+	m, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""), recoverAllCollections, nil, nil, nil)
 	require.NoError(t, err)
 	var published []*api.CollectionDataView
 	stop := m.RegisterDataViewListener(func(_ int64, view *api.CollectionDataView) { published = append(published, view) })
@@ -189,7 +188,7 @@ func TestLogicalSizeIsFrozenUntilNextDataView(t *testing.T) {
 	require.NoError(t, err)
 	defer abort()
 	require.NoError(t, p.Save(key, "1000")) // Construction, not commit, freezes the profile.
-	require.NoError(t, m.catalog.SaveDataView(ctx, view))
+	require.NoError(t, m.catalog.Update(ctx, metastore.SaveDataView(view)))
 	commit()
 	require.Len(t, published, 2)
 	require.Equal(t, int64(312), published[1].LogicalSize)
@@ -205,7 +204,7 @@ func TestLogicalSizeIsFrozenUntilNextDataView(t *testing.T) {
 	view, commit, abort, err = m.PublishChange(ctx, ChangeGroupDataViewEvent{CollectionID: 1, NewSegments: []LoadableSegment{segmentWithRows(40, "v0", 100, 9)}, SupersededSegmentIDs: []int64{30}})
 	require.NoError(t, err)
 	defer abort()
-	require.NoError(t, m.catalog.SaveDataView(ctx, view))
+	require.NoError(t, m.catalog.Update(ctx, metastore.SaveDataView(view)))
 	commit()
 	require.Len(t, published, 3)
 	require.Equal(t, int64(3014), published[2].LogicalSize)
@@ -308,11 +307,11 @@ func TestLogicalSizeFromBytesRecoveryAndZero(t *testing.T) {
 	require.NoError(t, p.Save(mode.Key, "insertBytes"))
 	require.NoError(t, p.Save(cost.Key, "10"))
 	view := &viewpb.DataViewOfCollection{CollectionId: 1, DataVersion: version(2, 0), Shards: []*viewpb.DataViewOfShard{{Vchannel: "v0", Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 100, SegmentIds: []int64{10, 20, 30}, SegmentManifestVersions: []int64{0, 0, 0}}}}}}
-	patch := mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	patch := mockey.Mock(metastore.ListDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
 	defer patch.UnPatch()
 	segments := []LoadableSegment{segmentWithRows(10, "v0", 100, 100), segmentWithRows(20, "v0", 100, 0), segmentWithRows(30, "v0", 100, 5)}
 	segments[0].Size = 4096
-	manager, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, "", ""), recoverAllCollections, projectSegments(segments...), []int64{1}, map[int64][]string{1: {"v0"}})
+	manager, err := RecoverManager(t.Context(), datacatalog.NewCatalog(nil, ""), recoverAllCollections, projectSegments(segments...), []int64{1}, map[int64][]string{1: {"v0"}})
 	require.NoError(t, err)
 	ref, err := manager.Latest(t.Context(), 1)
 	require.NoError(t, err)

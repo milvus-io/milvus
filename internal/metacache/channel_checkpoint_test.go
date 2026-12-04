@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 )
 
@@ -80,11 +81,13 @@ func TestChannelCheckpointAcceptance(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			var saved []*msgpb.MsgPosition
-			catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, positions []*msgpb.MsgPosition) error {
-					saved = append(saved, positions...)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).
+				RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+					for _, action := range actions {
+						saved = append(saved, action.Entry.(*msgpb.MsgPosition))
+					}
 					return nil
 				}).Maybe()
 
@@ -105,7 +108,7 @@ func TestChannelCheckpointAcceptance(t *testing.T) {
 // TestChannelCheckpointRejectsIllegal asserts the positions that must never be
 // persisted: nil, no channel name, and a non-WoodPecker position with no msgID.
 func TestChannelCheckpointRejectsIllegal(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	s := NewMetaStore(catalog)
 
 	require.NoError(t, s.UpdateChannelCheckpoints(context.Background(), []*msgpb.MsgPosition{

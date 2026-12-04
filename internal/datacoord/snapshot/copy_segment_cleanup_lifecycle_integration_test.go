@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -55,12 +56,16 @@ func TestRejectedCopyCleanupWorkerLossAfterAdmission(t *testing.T) {
 			cluster := session.NewMockCluster(t)
 			cluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(nil, merr.WrapErrNodeNotFound(42))
 			if scenario.failStateSave || scenario.failClearSave {
-				var original func(*kvdatacoord.Catalog, context.Context, *datapb.CopySegmentTask) error
-				patch := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, record *datapb.CopySegmentTask) error {
+				var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+				patch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+					record, ok := actions[0].Entry.(*datapb.CopySegmentTask)
+					if !ok || len(actions) != 1 {
+						return original(c, ctx, actions...)
+					}
 					if (scenario.failStateSave && record.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed) || (scenario.failClearSave && record.GetNodeId() == meta.NullNodeID) {
 						return merr.ErrServiceUnavailable
 					}
-					return original(c, ctx, record)
+					return original(c, ctx, actions...)
 				}).Build()
 				task.QueryTaskOnWorker(cluster)
 				patch.UnPatch()

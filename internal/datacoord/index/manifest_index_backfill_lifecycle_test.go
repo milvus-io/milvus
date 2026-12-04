@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -68,7 +69,7 @@ func TestManifestIndexBackfillRevalidatesSelectedRecord(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, false)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -93,7 +94,7 @@ func TestManifestIndexBackfillRevalidatesSelectedRecord(t *testing.T) {
 			require.Error(t, err)
 			assert.Zero(t, store.CommitCount, "stale candidate must fail before manifest I/O")
 			assert.Equal(t, base, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			assert.NotEmpty(t, rows)
 			assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
@@ -105,7 +106,7 @@ func TestManifestIndexBackfillBatchRevalidatesEveryRecord(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	records := SeedLegacyBackfillIndexes(t, m, 2)
 	base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -127,7 +128,7 @@ func TestManifestIndexBackfillBatchRevalidatesEveryRecord(t *testing.T) {
 	assert.Zero(t, inspector.execute(ctx, work))
 	assert.Zero(t, store.CommitCount)
 	assert.Equal(t, base, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	for _, record := range records {
@@ -143,7 +144,7 @@ func TestManifestIndexBackfillPublicationPreservesReplacement(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	old, ok := m.IndexCatalog.(*IndexMeta).SegmentBuildInfo.Get(meta.RestartBuildID)
@@ -169,7 +170,7 @@ func TestManifestIndexBackfillPublicationPreservesReplacement(t *testing.T) {
 	assert.False(t, m.IndexCatalog.HasBuildInfo(old.BuildID))
 	assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), replacement.BuildID))
 	assert.Equal(t, replacement, m.IndexCatalog.(*IndexMeta).GetSegmentIndexTasks(meta.RestartCollID, meta.RestartSegID)[meta.RestartIndexID])
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, replacement.BuildID, rows[0].BuildID)
@@ -182,7 +183,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			base := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -218,7 +219,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 			case "segment drops":
 				assert.ErrorIs(t, err, merr.ErrSegmentNotFound)
 			}
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.False(t, IndexManifestPublished(t, m.IndexCatalog.(*IndexMeta), meta.RestartBuildID))
@@ -228,7 +229,7 @@ func TestManifestIndexBackfillFailureDuringManifestIO(t *testing.T) {
 			}
 			inject = false
 			inspector.runOnce(ctx)
-			rows, err = catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err = metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			if scenario == "segment drops" {
 				assert.Len(t, rows, 1, "dropped segment remains owned by GC")
@@ -246,7 +247,7 @@ func TestManifestIndexBackfillConcurrencyAndShutdown(t *testing.T) {
 
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	for offset := int64(0); offset < 4; offset++ {
 		SeedLegacyBackfillRecord(t, m, meta.RestartSegID+offset, meta.RestartBuildID+offset)
@@ -303,7 +304,7 @@ func TestManifestIndexBackfillConcurrencyAndShutdown(t *testing.T) {
 		t.Fatal("backfill did not stop after draining")
 	}
 	assert.Empty(t, entered, "queued segment groups must not enter manifest I/O after cancellation")
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(rows), 2, "unstarted work must remain durable for the next leader")
 }
@@ -315,7 +316,7 @@ func TestManifestIndexBackfillIdleAndWake(t *testing.T) {
 
 			meta.NewFakeManifestStore(t)
 			ctx := context.Background()
-			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+			m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 			SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			original, ok := m.IndexCatalog.GetIndexJob(meta.RestartBuildID)
 			require.True(t, ok)
@@ -378,7 +379,7 @@ func TestManifestIndexBackfillDoesNotLoseWakeAtIdleBoundary(t *testing.T) {
 
 	meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	meta.WithSegmentIndexManifestWrites(t, true)
 	SetMigrationTestParam(t, &Params.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
@@ -431,7 +432,7 @@ func TestManifestIndexBackfillScansRecordsBeforeSegments(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	meta.NewFakeManifestStore(t)
 	ctx := context.Background()
-	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), meta.RestartCollID)
+	m := BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID+1, meta.RestartBuildID+1)
 	// Retain the old catalog row for GC but replace its current slot with a

@@ -72,7 +72,7 @@ func TestManifestIndexMigrationNotifiesOnlyCommittedRevision(t *testing.T) {
 
 				meta.NewFakeManifestStore(t)
 				kv = &index.FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
-				m = index.BootMigrationMeta(t, metastorekv.NewCatalog(kv, "", ""), meta.RestartCollID)
+				m = index.BootMigrationMeta(t, metastorekv.NewCatalog(kv, ""), meta.RestartCollID)
 				index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 			}
 			paths := captureUnlockedManifestNotifications(t, m)

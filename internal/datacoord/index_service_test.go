@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	mockkv "github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -60,6 +61,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -174,8 +176,8 @@ func TestServer_CreateIndex(t *testing.T) {
 		ctx = context.Background()
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -386,6 +388,14 @@ func TestServer_CreateIndex(t *testing.T) {
 			}
 			return nil
 		}).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(context.Context, map[string]string, []string, ...predicates.Predicate) error {
+				if rand.Intn(3) == 0 {
+					return errors.New("failed")
+				}
+				return nil
+			}).Maybe()
 		s.indexMeta.Indexes = map[UniqueID]map[UniqueID]*model.Index{}
 		failCatalog := &datacoord.Catalog{MetaKv: metakv}
 		s.meta.Catalog = failCatalog
@@ -585,11 +595,8 @@ func TestServer_AlterIndex(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -1562,11 +1569,8 @@ func TestServer_DescribeIndex(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -1970,7 +1974,7 @@ func TestServer_ListIndexes(t *testing.T) {
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	im := &index.IndexMeta{
 		Catalog: catalog,
 		Indexes: map[UniqueID]map[UniqueID]*model.Index{
@@ -2123,11 +2127,8 @@ func TestServer_GetIndexStatistics(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -2427,11 +2428,8 @@ func TestServer_DropIndex(t *testing.T) {
 		}
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("AlterIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 
 	mock0Allocator := meta.NewMockAllocator(t)
 
@@ -2559,8 +2557,8 @@ func TestServer_DropIndex(t *testing.T) {
 	s.stateCode.Store(commonpb.StateCode_Healthy)
 
 	t.Run("drop fail", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, indexes []*model.Index) error {
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).RunAndReturn(func(ctx context.Context, _ ...metastore.UpdateAction) error {
 			if rand.Intn(3) == 0 {
 				return errors.New("fail")
 			}
@@ -2626,8 +2624,8 @@ func TestServer_DropIndex_DroppedField(t *testing.T) {
 		ctx       = context.Background()
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.On("AlterIndexes", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 
 	// Broker returns a schema that does NOT contain fieldID=10 (simulating a dropped field)
 	b := broker.NewMockBroker(t)
@@ -2893,8 +2891,8 @@ func TestJsonIndex(t *testing.T) {
 
 	// The requests below leave CollectionID unset.
 	collID := UniqueID(0)
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	mock0Allocator := meta.NewMockAllocator(t)
 	indexMeta := index.NewSegmentIndexMeta(catalog)
 	b := mocks.NewMixCoord(t)

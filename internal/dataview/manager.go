@@ -27,6 +27,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -35,13 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
-
-type Catalog interface {
-	SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error
-	ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error)
-	DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error
-	DropDataViews(ctx context.Context, collectionID int64) error
-}
 
 type CollectionRecoveryValidator func(ctx context.Context, collectionID int64) (recover bool, err error)
 
@@ -217,7 +211,7 @@ type dataViewManager struct {
 	listeners       map[uint64]api.DataViewListener
 	nextListener    uint64
 	mu              sync.RWMutex
-	catalog         Catalog
+	catalog         metastore.GenericCatalog
 	states          map[int64]*collectionState
 	// dropped records Collections whose DataViews were removed by
 	// OnDropCollection. Late mutations (in-flight flush, queued recompute)
@@ -250,13 +244,13 @@ type dataViewRef struct {
 // immediately (bounded by the process lifetime). Pass nil as project when the
 // manager only serves synchronous operations (PrepareFlush, RecomputeNow,
 // bootstrap); Recompute requests then return an error.
-func NewManager(catalog Catalog, project Projector, options ...Option) Manager {
+func NewManager(catalog metastore.GenericCatalog, project Projector, options ...Option) Manager {
 	m := newManager(context.Background(), catalog, project, options...)
 	m.startWorker()
 	return m
 }
 
-func newManager(ctx context.Context, catalog Catalog, project Projector, options ...Option) *dataViewManager {
+func newManager(ctx context.Context, catalog metastore.GenericCatalog, project Projector, options ...Option) *dataViewManager {
 	cfg := &paramtable.Get().QueryViewCfg
 	unit := cfg.LogicalSizeBytesPerUnit.GetAsSize()
 	if unit <= 0 {
@@ -334,7 +328,7 @@ func (m *dataViewManager) Recompute(ctx context.Context, collectionID int64) err
 //     stops the worker).
 func RecoverManager(
 	ctx context.Context,
-	catalog Catalog,
+	catalog metastore.GenericCatalog,
 	validator CollectionRecoveryValidator,
 	project Projector,
 	liveCollectionIDs []int64,
@@ -344,7 +338,7 @@ func RecoverManager(
 	if validator == nil {
 		return nil, merr.WrapErrServiceInternalMsg("DataView recovery requires a Collection recovery validator")
 	}
-	views, err := catalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, catalog)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +420,7 @@ func RecoverManager(
 			}
 			continue
 		}
-		if err := catalog.DropDataViews(ctx, collectionID); err != nil {
+		if err := catalog.Update(ctx, metastore.DropDataViews(collectionID)); err != nil {
 			return nil, err
 		}
 	}
@@ -625,7 +619,7 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	// The catalog prefix delete must run under the per-collection state lock
 	// only: holding the manager-global mutex across the etcd round trip would
 	// block every membership event of every other collection for its duration.
-	if err := m.catalog.DropDataViews(ctx, collectionID); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropDataViews(collectionID)); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -729,7 +723,7 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 	state.mu.Unlock()
 
 	for i, candidate := range collectable {
-		if err := m.catalog.DropDataView(ctx, collectionID, candidate.version); err != nil {
+		if err := m.catalog.Update(ctx, metastore.DropDataView(collectionID, candidate.version)); err != nil {
 			// The drop failed. Candidates up to i already lost their etcd key
 			// and stay tombstoned (refused by Get, reclaimed on a later GC
 			// retry by the cleanup loop); the remaining candidates kept their
@@ -852,7 +846,7 @@ func (m *dataViewManager) persistLockedWithStats(ctx context.Context, state *col
 		return nil
 	}
 	m.prepareLogicalSizes(stats)
-	if err := m.catalog.SaveDataView(ctx, persisted); err != nil {
+	if err := m.catalog.Update(ctx, metastore.SaveDataView(persisted)); err != nil {
 		return err
 	}
 	return m.persistMemoryLockedWithStats(state, persisted, stats)

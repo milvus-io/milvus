@@ -33,6 +33,7 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/snapshotio"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -47,7 +48,7 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 	mockey.PatchConvey("durable per-partition coverage gates publication", t, func() {
 		paramtable.Init()
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -180,7 +181,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mockey.PatchConvey("only a durable success permits restore publication", t, func() {
 				ctx := t.Context()
-				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				store := metacache.NewMetaStore(nil)
 				m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
 				taskMeta, err := ctask.NewCompactionTaskMeta(ctx, catalog)
@@ -216,7 +217,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 func TestRestoreL0AdmissionRetry(t *testing.T) {
 	mockey.PatchConvey("rejected admission reuses its durable plan ID", t, func() {
 		ctx := t.Context()
-		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
 		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
@@ -345,11 +346,11 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			legacy.SnapshotInfo.S3Location = uri
 			fingerprint, err := snapshotstorage.SnapshotFingerprint(legacy)
 			require.NoError(t, err)
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-			require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 				JobId: 100, External: true, SnapshotS3Location: uri, SnapshotFingerprint: fingerprint,
 				State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			}))
+			})))
 			resolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm}, nil).Build()
 			defer resolve.UnPatch()
 			source := &restoreSnapshotSource{}

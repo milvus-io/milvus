@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -36,14 +37,14 @@ func TestCompactionTaskMetaSuite(t *testing.T) {
 
 type CompactionTaskMetaSuite struct {
 	suite.Suite
-	catalog *mocks.DataCoordCatalog
+	catalog *mocks.GenericCatalog
 	meta    *CompactionTaskMeta
 }
 
 func (suite *CompactionTaskMetaSuite) SetupTest() {
-	catalog := mocks.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	suite.catalog = catalog
 	meta, err := NewCompactionTaskMeta(context.TODO(), catalog)
 	suite.NoError(err)
@@ -165,8 +166,8 @@ func (suite *CompactionTaskMetaSuite) TestReloadFromKV_PreAllocatedSegmentIDsCom
 		State:     datapb.CompactionTaskState_executing,
 	}
 
-	catalog := mocks.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return([]*datapb.CompactionTask{l0Task, clusteringTask}, nil).Once()
+	catalog := mocks.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*datapb.CompactionTask{l0Task, clusteringTask}), nil).Once()
 
 	meta, err := NewCompactionTaskMeta(context.TODO(), catalog)
 	suite.NoError(err)
@@ -190,8 +191,8 @@ func (suite *CompactionTaskMetaSuite) TestReloadFromKV_BumpSchemaVersionTaskSurv
 		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 100, End: 101},
 	}
 
-	catalog := mocks.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return([]*datapb.CompactionTask{bumpSchemaVersionTask}, nil).Once()
+	catalog := mocks.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*datapb.CompactionTask{bumpSchemaVersionTask}), nil).Once()
 
 	meta, err := NewCompactionTaskMeta(context.TODO(), catalog)
 	suite.NoError(err)

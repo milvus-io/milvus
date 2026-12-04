@@ -152,7 +152,7 @@ func newRecordingCatalogWith(t *testing.T, maxTxnOps int) (*Catalog, *recordingM
 			}
 			return v, nil
 		}).Maybe()
-	return NewCatalog(metakv, "", ""), r, metakv
+	return NewCatalog(metakv, ""), r, metakv
 }
 
 func (r *recordingMetaKv) set(key, value string) {
@@ -247,7 +247,7 @@ func TestSegmentChangeGroup_EncodingMatchesLegacy(t *testing.T) {
 		metakv := mocks.NewMetaKv(t)
 		metakv.EXPECT().WalkWithPrefix(mock.Anything, scgKey(""), mock.Anything, mock.Anything).
 			Return(nil).Once()
-		groups, err := listTestGroups(ctx, NewCatalog(metakv, "", ""))
+		groups, err := listTestGroups(ctx, NewCatalog(metakv, ""))
 		require.NoError(t, err)
 		require.Empty(t, groups)
 	})
@@ -328,7 +328,7 @@ func TestCatalog_Conditions(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, r, metakv := newRecordingCatalogWith(t, 128)
-				catalog := NewCatalog(revisionedMetaKv{metakv}, "", "")
+				catalog := NewCatalog(revisionedMetaKv{metakv}, "")
 				require.NoError(t, catalog.Update(ctx, tc.actions...))
 				calls := r.recorded()
 				require.Len(t, calls, 1)
@@ -342,7 +342,7 @@ func TestCatalog_Conditions(t *testing.T) {
 		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
 		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(errors.Mark(merr.WrapErrIoFailedReason("failed to execute transaction"), predicates.ErrNotMet)).Once()
-		catalog := NewCatalog(revisionedMetaKv{metakv}, "", "")
+		catalog := NewCatalog(revisionedMetaKv{metakv}, "")
 		err := catalog.Update(ctx, metastore.SaveSegmentChangeGroup(g1).If(metastore.UnchangedSince(7)))
 		require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
 		require.ErrorIs(t, err, merr.ErrIoFailed)
@@ -363,16 +363,16 @@ func TestCatalog_Conditions(t *testing.T) {
 		{"condition on a subtree", 128, []metastore.UpdateAction{
 			metastore.DeleteSegmentChangeGroupsOfCollection(10).If(metastore.UnchangedSince(7)),
 		}},
-		{"condition on a typed entry", 128, []metastore.UpdateAction{{
-			Type: metastore.ActionDelete, Entry: metastore.ChannelEntry{Channel: "ch"}, Cond: metastore.UnchangedSince(7),
-		}}},
+		{"condition on a foreign entry", 128, []metastore.UpdateAction{
+			{Type: metastore.ActionUpdate, Entry: &metastore.ReplicaEntry{}, Cond: metastore.UnchangedSince(7)},
+		}},
 		{"over the txn limit", 1, []metastore.UpdateAction{
 			metastore.SaveSegmentChangeGroup(g1).If(metastore.UnchangedSince(7)), metastore.SaveSegmentChangeGroup(g2),
 		}},
 	} {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
 			_, r, metakv := newRecordingCatalogWith(t, tc.maxTxnOps)
-			catalog := NewCatalog(revisionedMetaKv{metakv}, "", "")
+			catalog := NewCatalog(revisionedMetaKv{metakv}, "")
 			err := catalog.Update(ctx, tc.actions...)
 			require.Error(t, err)
 			require.NotErrorIs(t, err, merr.ErrServiceUnimplemented)
@@ -670,7 +670,7 @@ func TestCatalog_ListPages(t *testing.T) {
 			require.NoError(t, base.Update(ctx, metastore.SaveSegmentChangeGroup(g)))
 		}
 		paged := &pagedMetaKv{MetaKv: metakv, r: r, revision: 42, compactions: compactions}
-		catalog := NewCatalog(paged, "", "")
+		catalog := NewCatalog(paged, "")
 		catalog.paginationSize = 2 // several reads per List
 		return catalog, paged
 	}

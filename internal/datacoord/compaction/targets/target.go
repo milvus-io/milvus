@@ -41,11 +41,11 @@ var errUnsupportedCompactionTarget = errors.New("unsupported compaction target")
 type CompactionTargetMeta struct {
 	sync.RWMutex
 	ctx     context.Context
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 	targets map[int64]compactionTarget
 }
 
-func NewCompactionTargetMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*CompactionTargetMeta, error) {
+func NewCompactionTargetMeta(ctx context.Context, catalog metastore.GenericCatalog) (*CompactionTargetMeta, error) {
 	mt := &CompactionTargetMeta{
 		ctx:     ctx,
 		catalog: catalog,
@@ -59,7 +59,7 @@ func NewCompactionTargetMeta(ctx context.Context, catalog metastore.DataCoordCat
 
 func (m *CompactionTargetMeta) reloadFromKV() error {
 	tr := timerecord.NewTimeRecorder("compactionTargetMeta-reloadFromKV")
-	targets, err := m.catalog.ListCompactionTargets(m.ctx)
+	targets, err := metastore.ListValues[*datapb.CompactionTarget](m.ctx, m.catalog, metastore.CompactionTargetType, nil)
 	if err != nil {
 		return err
 	}
@@ -133,10 +133,13 @@ func (m *CompactionTargetMeta) GetActiveCompactionTargets() map[int64]compaction
 
 // SaveCompactionTarget persists a target before updating the in-memory cache.
 func (m *CompactionTargetMeta) SaveCompactionTarget(ctx context.Context, target *datapb.CompactionTarget) error {
+	if target == nil {
+		return nil
+	}
 	m.Lock()
 	defer m.Unlock()
 
-	if err := m.catalog.SaveCompactionTarget(ctx, target); err != nil {
+	if err := m.catalog.Update(ctx, metastore.SaveCompactionTarget(target)); err != nil {
 		mlog.Error(ctx, "meta update: save compaction target failed",
 			mlog.Int64("targetID", target.GetTargetID()),
 			mlog.FieldCollectionID(target.GetCollectionID()),
@@ -170,7 +173,7 @@ func (m *CompactionTargetMeta) UpdateCompactionTargetState(ctx context.Context, 
 			mlog.String("state", state.String()))
 		return nil
 	}
-	if err := m.catalog.UpdateCompactionTargetState(ctx, targetID, state, inactivatedAtTS); err != nil {
+	if err := m.saveCompactionTargetState(ctx, targetID, state, inactivatedAtTS); err != nil {
 		mlog.Error(ctx, "meta update: update compaction target state failed",
 			mlog.Int64("targetID", targetID),
 			mlog.String("state", state.String()),
@@ -189,29 +192,45 @@ func (m *CompactionTargetMeta) UpdateCompactionTargetState(ctx context.Context, 
 	return nil
 }
 
+// saveCompactionTargetState reads the stored target, sets its state and
+// saves it back. A target missing from the catalog fails with
+// merr.ErrIoKeyNotFound, whether or not it is loaded.
+func (m *CompactionTargetMeta) saveCompactionTargetState(ctx context.Context, targetID int64,
+	state datapb.TargetState, inactivatedAtTS uint64,
+) error {
+	record, err := metastore.GetCompactionTarget(ctx, m.catalog, targetID)
+	if err != nil {
+		return err
+	}
+	record.State = state
+	if state == datapb.TargetState_TARGET_STATE_INACTIVE {
+		record.InactivatedAtTS = inactivatedAtTS
+	} else {
+		record.InactivatedAtTS = 0
+	}
+	return m.catalog.Update(ctx, metastore.SaveCompactionTarget(record))
+}
+
 // DropCompactionTarget removes a target from KV and memory.
 func (m *CompactionTargetMeta) DropCompactionTarget(ctx context.Context, targetID int64) error {
 	m.Lock()
 	defer m.Unlock()
 
-	target, ok := m.targets[targetID]
-	var record *datapb.CompactionTarget
-	if !ok {
-		record = &datapb.CompactionTarget{TargetID: targetID}
-	} else {
-		record = target.Clone()
+	var collectionID int64
+	if target, ok := m.targets[targetID]; ok {
+		collectionID = target.GetCollectionID()
 	}
-	if err := m.catalog.DropCompactionTarget(ctx, record); err != nil {
+	if err := m.catalog.Update(ctx, metastore.DropCompactionTarget(targetID)); err != nil {
 		mlog.Error(ctx, "meta update: drop compaction target failed",
 			mlog.Int64("targetID", targetID),
-			mlog.FieldCollectionID(record.GetCollectionID()),
+			mlog.FieldCollectionID(collectionID),
 			mlog.Err(err))
 		return err
 	}
 	delete(m.targets, targetID)
 	mlog.Info(ctx, "meta update: drop compaction target done",
 		mlog.Int64("targetID", targetID),
-		mlog.FieldCollectionID(record.GetCollectionID()))
+		mlog.FieldCollectionID(collectionID))
 	return nil
 }
 
@@ -277,6 +296,7 @@ func (target *manualRewriteCompactionTarget) Properties() map[string]string {
 // are materialized as inert runtime targets.
 type compactionTarget interface {
 	Clone() *datapb.CompactionTarget
+	GetCollectionID() int64
 	CompactionType() datapb.CompactionType
 	active() bool
 	MatchFilters() []meta.SegmentFilter

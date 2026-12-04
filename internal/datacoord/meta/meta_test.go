@@ -150,13 +150,13 @@ func TestMeta_Basic(t *testing.T) {
 	})
 
 	t.Run("Test segment with kv fails", func(t *testing.T) {
-		// inject error for `Save`
+		// inject error for every write
 		metakv := mockkv.NewMetaKv(t)
-		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
-		catalog := datacoord.NewCatalog(metakv, "", "")
+		catalog := datacoord.NewCatalog(metakv, "")
 		broker := broker.NewMockBroker(t)
 		meta, err := NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
@@ -164,15 +164,14 @@ func TestMeta_Basic(t *testing.T) {
 		err = meta.AddSegment(context.TODO(), NewSegmentInfo(&datapb.SegmentInfo{}))
 		assert.Error(t, err)
 
+		// saves succeed; the binlog-subtree removal of a drop fails
 		metakv2 := mockkv.NewMetaKv(t)
-		metakv2.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-		metakv2.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Maybe()
-		metakv2.EXPECT().Remove(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		metakv2.EXPECT().MultiRemove(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv2.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv2.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 		metakv2.EXPECT().MultiSaveAndRemoveWithPrefix(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed"))
-		catalog = datacoord.NewCatalog(metakv2, "", "")
+		catalog = datacoord.NewCatalog(metakv2, "")
 		meta, err = NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 		// nil, since no segment yet
@@ -185,7 +184,7 @@ func TestMeta_Basic(t *testing.T) {
 		err = meta.DropSegment(context.TODO(), 0)
 		assert.Error(t, err)
 
-		catalog = datacoord.NewCatalog(metakv, "", "")
+		catalog = datacoord.NewCatalog(metakv, "")
 		meta, err = NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 		assert.NotNil(t, meta)
@@ -509,10 +508,10 @@ func TestAlterSegmentsWithRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	segmentPath := fmt.Sprintf("%s/%s/%d/%d/%d", rootPath, datacoord.SegmentPrefix, collectionID, partitionID, segmentID)
-	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentBinlogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentStatslogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentDeltalogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentBM25logPathPrefix, collectionID, partitionID, segmentID, fieldID)
+	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root, collectionID, partitionID, segmentID, fieldID)
 
 	checkVersion := func(sVersion int64, bVersion int64, stVersion int64, dVersion int64, bm25Version int64) {
 		kv, err := etcdCli.Get(context.TODO(), segmentPath)
@@ -1341,12 +1340,12 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 
 	t.Run("test save etcd failed", func(t *testing.T) {
 		metakv := mockkv.NewMetaKv(t)
-		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
 		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 		metakv.EXPECT().Has(mock.Anything, mock.Anything).Return(false, nil).Maybe()
-		catalog := datacoord.NewCatalog(metakv, "", "")
+		catalog := datacoord.NewCatalog(metakv, "")
 		broker := broker.NewMockBroker(t)
 		meta, err := NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
@@ -2191,19 +2190,19 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 		channel2 = "channel-2"
 	)
 
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	channel1Entered := make(chan struct{})
 	releaseChannel1 := make(chan struct{})
 	channel2Entered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel1, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel1Entered)
 			<-releaseChannel1
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel2, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel2Entered)
 			return nil
 		}).Once()
@@ -2274,19 +2273,19 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *testing.T) {
 	const channel = "channel-1"
 
-	catalog := mocks2.NewDataCoordCatalog(t)
+	catalog := mocks2.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	batchEntered := make(chan struct{})
 	releaseBatch := make(chan struct{})
 	singleEntered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-		RunAndReturn(func(context.Context, []*msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(batchEntered)
 			<-releaseBatch
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(singleEntered)
 			return nil
 		}).Once()
@@ -2316,7 +2315,7 @@ func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *tes
 		case <-batchDone:
 		case <-time.After(3 * time.Second):
 		}
-		t.Fatal("batch update did not enter SaveChannelCheckpoints")
+		t.Fatal("batch update did not enter the catalog Update")
 	}
 
 	singleStarted := make(chan struct{})
@@ -2512,19 +2511,13 @@ func TestChannelCP(t *testing.T) {
 }
 
 func Test_meta_GcConfirm(t *testing.T) {
-	m := &Meta{}
-	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
-	m.Catalog = catalog
-	m.MetaStore = metacache.NewMetaStore(catalog)
-
-	catalog.On("GcConfirm",
-		mock.Anything,
-		mock.AnythingOfType("int64"),
-		mock.AnythingOfType("int64")).
-		Return(false)
-
-	assert.False(t, m.GcConfirm(context.TODO(), 100, 10000))
+	// GC is confirmed once the catalog stores no segment of the partition.
+	for _, hasSegments := range []bool{true, false} {
+		catalog := mocks2.NewGenericCatalog(t)
+		mocks2.ExpectHasSegments(catalog, hasSegments).Once()
+		m := &Meta{Catalog: catalog, MetaStore: metacache.NewMetaStore(catalog)}
+		assert.Equal(t, !hasSegments, m.GcConfirm(context.TODO(), 100, 10000))
+	}
 }
 
 func TestMeta_GetSegmentsJSON(t *testing.T) {
@@ -2812,7 +2805,7 @@ func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing
 	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous) })
 	ctx := context.Background()
 	newMetaWithDataView := func(t *testing.T) (*Meta, dataviewpkg.Manager) {
-		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
 		metaStore := metacache.NewMetaStore(nil)
 		metaStore.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
 		segments := NewSegmentsInfo(metaStore)
@@ -2992,7 +2985,7 @@ func TestCompleteCompactionMutationKeepsDataViewOrder(t *testing.T) {
 	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
 	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous) })
 	ctx := context.Background()
-	catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
 	metaStore := metacache.NewMetaStore(nil)
 	metaStore.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
 	segments := NewSegmentsInfo(metaStore)
