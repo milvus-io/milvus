@@ -813,3 +813,24 @@ func TestSchemaView_SharesFields(t *testing.T) {
 	assert.NotEqual(t, "changed", full.Fields[0].GetDescription())
 	assert.NotEqual(t, "changed", full.StructArrayFields[0].Fields[0].GetDescription())
 }
+
+func TestSplitCollectionRoundTrip(t *testing.T) {
+	image := MarshalCollectionModel(colModel)
+	image.ShardModulus = 7
+	image.NextVchannelIndex = 8
+	image.PublishedShardTopology = &pb.PublishedShardTopology{ReadShardEpoch: 3, ReadVchannels: []string{"s"}}
+	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardPreparingTarget, Residues: []uint32{1, 4}, PhysicalWriteVchannel: "s", SplitTimeTick: 17, LastTruncateTimeTick: 2}
+	collection := UnmarshalCollectionModel(image)
+	for _, copy := range []*Collection{collection, collection.ShallowClone(), collection.Clone()} {
+		got := MarshalCollectionModel(copy)
+		require.Equal(t, image.ShardModulus, got.ShardModulus)
+		require.Equal(t, image.NextVchannelIndex, got.NextVchannelIndex)
+		require.True(t, proto.Equal(image.PublishedShardTopology, got.PublishedShardTopology))
+		require.True(t, proto.Equal(image.ShardInfos[0], got.ShardInfos[0]))
+	}
+	clone := collection.Clone()
+	clone.PublishedShardTopology.ReadVchannels[0] = "other"
+	clone.ShardInfos["vch"].Residues[0] = 6
+	require.Equal(t, "s", collection.PublishedShardTopology.ReadVchannels[0])
+	require.Equal(t, uint32(1), collection.ShardInfos["vch"].Residues[0])
+}

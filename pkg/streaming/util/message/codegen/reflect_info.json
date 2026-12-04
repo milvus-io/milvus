@@ -640,6 +640,56 @@
                 "MessageType": "MessageTypeDropRLSMetadata",
                 "Version": 2
             }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.PrepareSplitMessageHeader",
+                "BodyType": "messagespb.PrepareSplitMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypePrepareSplit",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.AbortSplitMessageHeader",
+                "BodyType": "messagespb.AbortSplitMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeAbortSplit",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.FenceSplitMessageHeader",
+                "BodyType": "messagespb.FenceSplitMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeFenceSplit",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.ActivateSplitMessageHeader",
+                "BodyType": "messagespb.ActivateSplitMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeActivateSplit",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.RetireSplitShardMessageHeader",
+                "BodyType": "messagespb.RetireSplitShardMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeRetireSplitShard",
+                "Version": 2
+            }
         }
     ]
 }
