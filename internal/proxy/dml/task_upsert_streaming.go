@@ -150,55 +150,90 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) error {
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
-	insertMsgs, err := ut.packInsertMessage(ctx, ez)
-	if err != nil {
-		logger.Warn(ctx, "pack insert message failed", mlog.Err(err))
-		return err
+	if ut.partialState == nil {
+		ut.splitInserts = &splitWriteRows{}
+		ut.splitDeletes = &splitWriteRows{}
 	}
-	deleteMsgs, err := ut.packDeleteMessage(ctx, ez)
-	if err != nil {
-		logger.Warn(ctx, "pack delete message failed", mlog.Err(err))
-		return err
-	}
+	for attempt := 0; ; attempt++ {
+		insertMsgs, err := ut.packInsertMessage(ctx, ez)
+		if err != nil {
+			logger.Warn(ctx, "pack insert message failed", mlog.Err(err))
+			return err
+		}
+		deleteMsgs, err := ut.packDeleteMessage(ctx, ez)
+		if err != nil {
+			logger.Warn(ctx, "pack delete message failed", mlog.Err(err))
+			return err
+		}
 
-	messages := append(insertMsgs, deleteMsgs...)
-	if ut.req.GetPartialUpdate() {
-		if err := ut.attachPartialUpdateCAS(messages); err != nil {
-			logger.Warn(ctx, "attach partial update CAS metadata failed", mlog.Err(err))
-			return err
+		messages := append(insertMsgs, deleteMsgs...)
+		if ut.req.GetPartialUpdate() {
+			if err := ut.attachPartialUpdateCAS(messages); err != nil {
+				logger.Warn(ctx, "attach partial update CAS metadata failed", mlog.Err(err))
+				return err
+			}
 		}
-	}
-	if ut.req.GetWriteCondition() != nil {
-		if err := ctx.Err(); err != nil {
-			return ut.conditionalWriteState().Cancel(merr.Wrap(err, "conditional upsert canceled before WAL submission"))
+		if ut.req.GetWriteCondition() != nil {
+			if err := ctx.Err(); err != nil {
+				return ut.conditionalWriteState().Cancel(merr.Wrap(err, "conditional upsert canceled before WAL submission"))
+			}
+			if !ut.conditionalWriteState().TryAppend() {
+				return merr.Wrap(context.Canceled, "conditional upsert canceled before WAL submission")
+			}
 		}
-		if !ut.conditionalWriteState().TryAppend() {
-			return merr.Wrap(context.Canceled, "conditional upsert canceled before WAL submission")
+		if ut.partialState != nil {
+			// This marks an attempted call, not a successful commit, and persists
+			// across retries even if a later attempt fails before reaching WAL.
+			ut.partialState.appendAttempted = true
 		}
-	}
-	if ut.partialState != nil {
-		// This marks an attempted call, not a successful commit, and persists
-		// across retries even if a later attempt fails before reaching WAL.
-		ut.partialState.appendAttempted = true
-	}
-	resp := streaming.WAL().AppendMessages(ctx, messages...)
-	defer invalidateMismatchedWriteSchema(ctx, ut.GetMetaCache(), ut.collectionID, resp)
-	if ut.partialState != nil {
-		if err := ut.recordPartialAppend(messages, resp); err != nil {
-			return err
+		resp := streaming.WAL().AppendMessages(ctx, messages...)
+		invalidateMismatchedWriteSchema(ctx, ut.GetMetaCache(), ut.collectionID, resp)
+		if ut.partialState != nil {
+			if err := ut.recordPartialAppend(messages, resp); err != nil {
+				return err
+			}
 		}
-	}
-	appendErr := unwrapStreamingMutationError(resp, messages)
-	if appendErr != nil {
-		logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
-		if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
-			return merr.ErrCollectionSchemaMismatch
+		refused, appendErr := splitRejections(messages, resp)
+		if len(refused) > 0 {
+			ut.result.Timestamp = max(ut.result.Timestamp, resp.MaxTimeTick())
+			info, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, attempt)
+			if err != nil {
+				return err
+			}
+			ut.useCollectionRoute(info)
+			if ut.partialState != nil {
+				// Only explicitly rejected rows are re-read, including relative updates.
+				if err = ut.retainRejectedRows(ctx); err != nil {
+					return err
+				}
+				if len(ut.partialState.writeRows) == 0 {
+					return nil
+				}
+			} else {
+				ut.splitInserts.retry(refused)
+				ut.splitDeletes.retry(refused)
+			}
+			continue
 		}
-		return appendErr
+		if appendErr != nil {
+			logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
+			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
+				return merr.ErrCollectionSchemaMismatch
+			}
+			return appendErr
+		}
+		// Update result.Timestamp for session consistency.
+		ut.result.Timestamp = max(ut.result.Timestamp, resp.MaxTimeTick())
+		return nil
 	}
-	// Update result.Timestamp for session consistency.
-	ut.result.Timestamp = resp.MaxTimeTick()
-	return nil
+}
+
+func (ut *UpsertTask) writeChannels() ([]string, error) {
+	if len(ut.vChannels) > 0 {
+		return ut.writeRoute.ChannelNames(ut.vChannels), nil
+	}
+	names, err := ut.chMgr.GetVChannels(ut.collectionID)
+	return ut.writeRoute.ChannelNames(names), err
 }
 
 func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
@@ -211,7 +246,7 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 		mlog.FieldCollectionID(collID))
 
 	getMsgStreamDur := tr.RecordSpan()
-	channelNames, err := ut.chMgr.GetVChannels(collID)
+	channelNames, err := ut.writeChannels()
 	if err != nil {
 		log.Warn(ctx, "get vChannels failed when insertExecute",
 			mlog.Err(err))
@@ -231,9 +266,9 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 	var msgs []message.MutableMessage
 	// Upsert never carries an idempotency key, so it passes no header decorator.
 	if ut.partitionKeys == nil {
-		msgs, err = repackInsertDataForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ez, ut.schemaVersion, ut.partialUpdateCASGroups, nil)
+		msgs, err = repackInsertDataForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ez, ut.schemaVersion, ut.partialUpdateCASGroups, nil, ut.writeRoute, ut.splitInserts)
 	} else {
-		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ut.partitionKeys, ez, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups, nil)
+		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ut.partitionKeys, ez, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups, nil, ut.writeRoute, ut.splitInserts)
 	}
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
@@ -250,7 +285,7 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 			if int(index) >= len(channelNames) {
 				return nil, merr.WrapErrServiceInternalMsg("partial update packed channel index %d is out of range", index)
 			}
-			channels[row] = channelNames[index]
+			channels[row] = ut.writeRoute.Target(channelNames[index]).PhysicalWriteVChannel
 		}
 		s.writeChannels = channels
 	}
@@ -271,7 +306,7 @@ func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherC
 	log := mlog.With(
 		mlog.FieldCollectionID(collID))
 	// hash primary keys to channels
-	vChannels, err := ut.chMgr.GetVChannels(collID)
+	vChannels, err := ut.writeChannels()
 	if err != nil {
 		log.Warn(ctx, "get vChannels failed when deleteExecute", mlog.Err(err))
 		ut.result.Status = merr.Status(err)
@@ -286,7 +321,7 @@ func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherC
 		ut.upsertMsg.DeleteMsg.PartitionID, ut.upsertMsg.DeleteMsg.PartitionName,
 		ut.upsertMsg.DeleteMsg.GetDbName(),
 		ut.req.Namespace,
-		ut.schema.CollectionSchema,
+		ut.schema.CollectionSchema, ut.writeRoute, ut.splitDeletes,
 	)
 	if err != nil {
 		return nil, err
@@ -295,14 +330,21 @@ func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherC
 	var msgs []message.MutableMessage
 	for hashKey, deleteMsgs := range result {
 		vchannel := vChannels[hashKey]
+		target := ut.writeRoute.Target(vchannel)
 		for _, deleteMsg := range deleteMsgs {
+			header := &message.DeleteMessageHeader{
+				CollectionId: ut.upsertMsg.DeleteMsg.CollectionID,
+				Rows:         uint64(deleteMsg.NumRows),
+			}
+			if target.Preparing() {
+				header.SplitTargetOrdinal = &target.SplitTargetOrdinal
+				header.SplitTargetVchannel = target.LogicalVChannel
+			}
+			deleteMsg.DeleteRequest.ShardName = target.PhysicalWriteVChannel
 			msg, err := message.NewDeleteMessageBuilderV1().
-				WithHeader(&message.DeleteMessageHeader{
-					CollectionId: ut.upsertMsg.DeleteMsg.CollectionID,
-					Rows:         uint64(deleteMsg.NumRows),
-				}).
+				WithHeader(header).
 				WithBody(deleteMsg.DeleteRequest).
-				WithVChannel(vchannel).
+				WithVChannel(target.PhysicalWriteVChannel).
 				WithCipher(ez).
 				BuildMutable()
 			if err != nil {
@@ -378,7 +420,7 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	if pkSchema.GetAutoID() {
 		// Newly allocated PKs may target any shard. Capture terms before the
 		// single Strong read; namespace routing still fixes one destination.
-		vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
+		vchannels, err := ut.writeChannels()
 		if err != nil {
 			return err
 		}
@@ -387,7 +429,8 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 			return err
 		}
 		if !fixedChannel {
-			for _, channel := range vchannels {
+			for _, logical := range ut.writeRoute.ChannelNames(vchannels) {
+				channel := ut.writeRoute.Target(logical).PhysicalWriteVChannel
 				if groups[channel] == nil {
 					groups[channel] = &messagespb.PartialUpdateCAS{}
 				}
@@ -414,6 +457,39 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	ut.partialUpdateCASGroups = groups
 	return nil
+}
+
+func (ut *UpsertTask) useCollectionRoute(info *collectionInfo) {
+	ut.writeRoute = info.WriteRoute
+	ut.vChannels = info.VChannels
+	ut.readShardEpoch = info.ReadShardEpoch
+}
+
+// A Strong read can replan onto the published children after the write task
+// captures S. Discard that read and capture fresh WAL terms before rereading.
+// Missing or zero MVCC on a channel in the same generation is a broken proof.
+func (ut *UpsertTask) reconcilePartialReadTopology(ctx context.Context, readTs *typeutil.ConcurrentMap[string, uint64], proofErr error) error {
+	if readTs.Len() == 0 {
+		return proofErr
+	}
+	for channel := range ut.partialUpdateCASGroups {
+		if readTs.Contain(channel) {
+			continue
+		}
+		fresh, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, 0)
+		if err != nil {
+			return err
+		}
+		if fresh.ReadShardEpoch <= ut.readShardEpoch {
+			return proofErr
+		}
+		ut.useCollectionRoute(fresh)
+		if err := ut.preparePartialUpdateCASGroups(ctx); err != nil {
+			return err
+		}
+		return merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels")
+	}
+	return proofErr
 }
 
 // bindPartialUpdateReadTimestamps publishes proofs only after every candidate write
@@ -465,17 +541,18 @@ func (ut *UpsertTask) buildPartialUpdateCASGroups() (map[string]*messagespb.Part
 	if ut.chMgr == nil {
 		return nil, merr.WrapErrServiceInternalMsg("partial update channel manager is unavailable")
 	}
-	vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
+	vchannels, err := ut.writeChannels()
 	if err != nil {
 		return nil, err
 	}
+	vchannels = ut.writeRoute.ChannelNames(vchannels)
 	channelIndexes, err := ut.partialUpdateCASChannelIndexes(originalIDs, vchannels)
 	if err != nil {
 		return nil, err
 	}
 	groups := make(map[string]*messagespb.PartialUpdateCAS, len(vchannels))
 	for _, channelIndex := range channelIndexes {
-		vchannel := vchannels[channelIndex]
+		vchannel := ut.writeRoute.Target(vchannels[channelIndex]).PhysicalWriteVChannel
 		group := groups[vchannel]
 		if group == nil {
 			group = &messagespb.PartialUpdateCAS{}
@@ -493,7 +570,7 @@ func (ut *UpsertTask) partialUpdateCASChannelIndexes(ids *schemapb.IDs, vchannel
 		return nil, err
 	}
 	if !ok {
-		return typeutil.HashPK2Channels(ids, vchannels)
+		return ut.writeRoute.HashIndexes(ids, vchannels)
 	}
 	size := typeutil.GetSizeOfIDs(ids)
 	channelIndexes := make([]uint32, size)

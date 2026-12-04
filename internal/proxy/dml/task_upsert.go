@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -50,6 +51,9 @@ import (
 )
 
 type UpsertTask struct {
+	splitInserts, splitDeletes *splitWriteRows
+	writeRoute                 *routing.WriteRoute
+	readShardEpoch             uint64
 	baseTask
 	Condition
 
@@ -345,7 +349,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 	if t.req.GetPartialUpdate() {
 		if err := t.bindPartialUpdateReadTimestamps(channelReadTs); err != nil {
-			return nil, storageCost, err
+			return nil, storageCost, t.reconcilePartialReadTopology(ctx, channelReadTs, err)
 		}
 	}
 	return queryResult, storageCost, err
@@ -2118,6 +2122,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.collectionName = colInfo.Schema.GetName()
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {

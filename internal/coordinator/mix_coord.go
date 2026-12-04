@@ -625,6 +625,10 @@ func (s *mixCoordImpl) DescribeCollection(ctx context.Context, req *milvuspb.Des
 	return s.rootcoordServer.DescribeCollection(ctx, req)
 }
 
+func (s *mixCoordImpl) DescribeCollectionForRouting(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	return s.rootcoordServer.DescribeCollectionForRouting(ctx, req)
+}
+
 func (s *mixCoordImpl) GetCollectionProperties(ctx context.Context, collectionID int64) ([]*commonpb.KeyValuePair, error) {
 	return s.rootcoordServer.GetCollectionProperties(ctx, collectionID)
 }
