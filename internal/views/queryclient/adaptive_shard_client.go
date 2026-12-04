@@ -22,13 +22,11 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -61,10 +59,9 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
 				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					request := proto.Clone(req.Req).(*internalpb.SearchRequest)
 					return &viewpb.GetQueryPlanRequest{
-						CollectionId: request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
+						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
+						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
 					}
 				},
 				beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shard qviews.ShardID) error {
@@ -117,10 +114,9 @@ func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, re
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
 				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
-					request := proto.Clone(req.Req).(*internalpb.RetrieveRequest)
 					return &viewpb.GetQueryPlanRequest{
-						CollectionId: request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
-						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
+						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
+						Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
 					}
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
@@ -211,7 +207,6 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		}
 	}
 	tried := make(map[qviews.Replica]bool)
-	var overloadedReplicas map[int64]struct{}
 	deadNodes := make(map[int64]struct{})
 	var sessionChanged <-chan struct{}
 	var lastErr error
@@ -232,7 +227,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		var err error
 		if retryOverload {
 			var found bool
-			primary, found = route.alternativeExcluding(0, tried, overloadedReplicas, choose)
+			primary, found = route.alternative(0, tried, choose)
 			if !found {
 				return nil, overloadErr
 			}
@@ -278,7 +273,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		hedgeSent := false
 		var hedgeTimer *time.Timer
 		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried, overloadedReplicas) {
+		if cfg.HedgeEnabled && !extraUsed && route.hasAlternative(primary.ReplicaID, tried) {
 			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
 			hedgeReady = hedgeTimer.C
 		}
@@ -304,7 +299,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_low_win_rate").Inc()
 					continue
 				}
-				if candidate, ok := route.alternativeExcluding(primary.ReplicaID, tried, overloadedReplicas, choose); ok {
+				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
 					launch(candidate)
 					pending++
 					hedgeSent = true
@@ -336,10 +331,6 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				lastErr = result.err
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
-					if overloadedReplicas == nil {
-						overloadedReplicas = make(map[int64]struct{})
-					}
-					overloadedReplicas[result.candidate.ReplicaID] = struct{}{}
 					overloadErr = result.err
 					roundRefused = true
 					continue

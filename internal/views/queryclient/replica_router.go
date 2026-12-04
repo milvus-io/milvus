@@ -204,20 +204,14 @@ func (r *replicaRoute) replicaCount() int {
 	return len(r.snapshot.Replicas)
 }
 
-func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bool, excludedIDs map[int64]struct{}) bool {
+func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || !r.snapshot.Valid {
 		return false
 	}
 	for _, candidate := range r.snapshot.Replicas {
-		if candidate.ReplicaID == primary {
-			continue
-		}
-		if _, excluded := excludedIDs[candidate.ReplicaID]; excluded {
-			continue
-		}
-		if _, attempted := tried[candidate]; !attempted {
+		if _, attempted := tried[candidate]; !attempted && candidate.ReplicaID != primary {
 			return true
 		}
 	}
@@ -227,22 +221,12 @@ func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bo
 // alternative uses only the subscription's current snapshot. A disconnected
 // directory or a lack of another eligible replica never stalls a running primary.
 func (r *replicaRoute) alternative(primary int64, tried map[qviews.Replica]bool, selectReplica func([]qviews.Replica) qviews.Replica) (qviews.Replica, bool) {
-	return r.alternativeExcluding(primary, tried, nil, selectReplica)
-}
-
-func (r *replicaRoute) alternativeExcluding(primary int64, tried map[qviews.Replica]bool, excludedIDs map[int64]struct{}, selectReplica func([]qviews.Replica) qviews.Replica) (qviews.Replica, bool) {
 	r.mu.Lock()
 	var eligible []qviews.Replica
 	if !r.closed && r.snapshot.Valid && len(r.snapshot.Replicas) > 0 {
 		for i := 0; i < len(r.snapshot.Replicas); i++ {
 			candidate := r.snapshot.Replicas[(r.next+uint64(i))%uint64(len(r.snapshot.Replicas))]
-			if candidate.ReplicaID == primary {
-				continue
-			}
-			if _, excluded := excludedIDs[candidate.ReplicaID]; excluded {
-				continue
-			}
-			if _, attempted := tried[candidate]; !attempted {
+			if _, attempted := tried[candidate]; !attempted && candidate.ReplicaID != primary {
 				if selectReplica == nil {
 					r.next += uint64(i) + 1
 					r.mu.Unlock()

@@ -85,11 +85,12 @@ work is bounded by two mechanisms:
 2. **Win-rate guard**: Recent hedge outcomes cut unproductive hedges
    (win rate below 30% over at least 10 samples in 10s) to 10% recovery probes.
 
-Every attempt owns its GetQueryPlan request payload, plan, response buffers,
-and two-stage Search state. All workers must succeed before an attempt can
-publish. The first complete successful attempt adds its responses to the shard
-reducer and returns that same attempt's complete ShardPlan, including version,
-MVCC, work nodes, segment selections, and execution summary. If reducer
+Every attempt owns its outer GetQueryPlanRequest (sharing the immutable inner
+legacy Search/Retrieve request without deep-copying `SerializedExprPlan`), plan,
+response buffers, and two-stage Search state. All workers must succeed before an
+attempt can publish. The first complete successful attempt adds its responses to
+the shard reducer and returns that same attempt's complete ShardPlan, including
+version, MVCC, work nodes, segment selections, and execution summary. If reducer
 publication fails, the shard's partial publication is reset and the request
 fails. A loser never reaches the request reducer or replaces the retained plan.
 
@@ -258,4 +259,4 @@ their existing bounded retry behavior.
 
 With `proxy.queryView.enableReduceStream=true` (the default), supported Search and Query requests stay on native `SearchOnViewStream` / `QueryOnViewStream` Streaming Reduce with round-robin routing and receive-phase overload failover, without latency-weighted selection or hedging. Connecting QueryView streaming paths to `latency_weighted` replica selection and hedging is a separate follow-up. Batch Search and Query (`enableReduceStream=false`, or streaming-ineligible requests) use unary adaptive execution.
 
-A request dispatched with only one eligible replica does not arm a hedge timer or subscribe to later replica discovery. A replica published while that request is pending can be used by subsequent retries or requests, but cannot hedge the already-running attempt. Policy cleanup periodically scans all buckets during active traffic (including single-replica traffic), retains in-flight state, and does not require another request for an idle key to reclaim it.
+A request dispatched with only one eligible replica does not arm a hedge timer or subscribe to later replica discovery. A replica published while that request is pending can be used by subsequent retries or requests, but cannot hedge the already-running attempt. Policy cleanup periodically scans all buckets during active traffic (including single-replica and streaming traffic), retains in-flight state, and does not require another request for an idle key to reclaim it.

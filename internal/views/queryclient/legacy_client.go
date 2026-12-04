@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -181,6 +182,7 @@ func (c *legacyClient) MaxRetries() int {
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
+		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 
@@ -342,6 +344,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return c.queryRetainedPlans(ctx, req)
 	}
 	if req.AllowStreaming {
+		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)

@@ -309,16 +309,3 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 func testCollectionLoaded(context.Context) (time.Time, error) {
 	return time.Now().Add(loadStateCheckInterval), nil
 }
-
-func TestReplicaRouteExcludesOverloadAcrossVersions(t *testing.T) {
-	old := qviews.Replica{ReplicaID: 1, MaxUpViewVersion: qviews.QueryViewVersion{QueryVersion: 1}}
-	newVersion := qviews.Replica{ReplicaID: 1, MaxUpViewVersion: qviews.QueryViewVersion{QueryVersion: 2}}
-	healthy := qviews.Replica{ReplicaID: 2}
-	route := &replicaRoute{snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{newVersion, healthy}}}
-	candidate, ok := route.alternativeExcluding(0, map[qviews.Replica]bool{old: true}, map[int64]struct{}{1: {}}, nil)
-	require.True(t, ok)
-	require.Equal(t, healthy, candidate)
-	route.snapshot.Replicas = []qviews.Replica{newVersion}
-	_, ok = route.alternativeExcluding(0, map[qviews.Replica]bool{old: true}, map[int64]struct{}{1: {}}, nil)
-	require.False(t, ok)
-}
