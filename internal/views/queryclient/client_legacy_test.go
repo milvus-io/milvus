@@ -1074,3 +1074,7 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		require.Zero(t, request.Req.MvccTimestamp, "dispatch must not mutate the shared request")
 	})
 }
+
+func (r *legacyResolver) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return r.ResolveVChannels(ctx, collectionID)
+}

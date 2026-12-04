@@ -164,6 +164,12 @@ func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qv
 			if err != nil {
 				return qviews.Replica{}, false, err
 			}
+			// A retired source can disappear from replica discovery before a stale
+			// Proxy obtains a Phase 1 plan. Once load is confirmed, distinguish an
+			// obsolete channel list from a temporarily unavailable desired replica.
+			if err := refreshReadTopology(ctx); err != nil {
+				return qviews.Replica{}, false, err
+			}
 			timer = time.NewTimer(time.Until(nextCheck))
 			ready = timer.C
 		} else if retry {

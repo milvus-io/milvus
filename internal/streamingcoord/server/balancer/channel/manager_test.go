@@ -203,6 +203,7 @@ func TestChannelManager(t *testing.T) {
 
 		catalog.EXPECT().SaveReplicateConfiguration(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, config *streamingpb.ReplicateConfigurationMeta, replicatingTasks []*streamingpb.ReplicatePChannelMeta) error {
+				assert.EqualValues(t, 1, config.GetLocalRevision())
 				assert.True(t, proto.Equal(config.ReplicateConfiguration, cfg))
 				assert.Len(t, replicatingTasks, 2)
 				for _, task := range replicatingTasks {
@@ -218,6 +219,7 @@ func TestChannelManager(t *testing.T) {
 		assert.NoError(t, err)
 		param, err = m.GetLatestChannelAssignment()
 		assert.Equal(t, param.Version.Local, oldLocalVersion+1)
+		assert.EqualValues(t, 1, param.ReplicateConfigurationRevision)
 		assert.NoError(t, err)
 		assert.Equal(t, m.ReplicateRole(), replicateutil.RolePrimary)
 
@@ -228,6 +230,8 @@ func TestChannelManager(t *testing.T) {
 		assert.Equal(t, param.Version.Local, oldLocalVersion+1)
 		assert.NoError(t, err)
 		assert.Equal(t, m.ReplicateRole(), replicateutil.RolePrimary)
+
+		assert.EqualValues(t, 1, param.ReplicateConfigurationRevision)
 
 		// Add more pchannels into existing clusters.
 		cfg = &commonpb.ReplicateConfiguration{
@@ -1218,4 +1222,32 @@ func useTestClusterPrefix(t *testing.T) {
 	prefix := &paramtable.Get().CommonCfg.ClusterPrefix
 	oldPrefix := prefix.SwapTempValue("by-dev")
 	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
+}
+
+func TestSplitAllocatesDistinctReadyPChannels(t *testing.T) {
+	ResetStaticPChannelStatsManager()
+	RecoverPChannelStatsManager([]string{})
+	m := &ChannelManager{cond: syncutil.NewContextCond(&sync.Mutex{}), channels: make(map[ChannelID]*PChannelMeta)}
+	for _, name := range []string{"busy", "secondary-only", "read-only", "pending", "spare-a", "spare-b"} {
+		ch := NewPChannelMeta(name, types.AccessModeRW)
+		ch.inner.Node = &streamingpb.StreamingNodeInfo{ServerId: 1}
+		ch.inner.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED
+		switch name {
+		case "secondary-only":
+			ch.availableInReplication = false
+		case "read-only":
+			ch.inner.Channel.AccessMode = streamingpb.PChannelAccessMode(types.AccessModeRO)
+		case "pending":
+			ch.inner.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNING
+		}
+		m.channels[ch.ChannelID()] = ch
+	}
+	params := AllocVChannelParam{CollectionID: 90, Num: 2, FirstIndex: 7, ExcludePChannels: []string{"busy"}}
+	got, err := m.AllocVirtualChannels(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, []string{"spare-a_90v7", "spare-b_90v8"}, got)
+	params.ExcludePChannels = append(params.ExcludePChannels, "spare-b")
+	got, err = m.AllocVirtualChannels(t.Context(), params)
+	require.Error(t, err)
+	require.Empty(t, got)
 }

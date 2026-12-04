@@ -203,7 +203,7 @@ func TestShardManager(t *testing.T) {
 		WithTimeTick(600).
 		WithLastConfirmedUseMessageID().
 		IntoImmutableMessage(rmq.NewRmqID(3))
-	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating = make(chan struct{})
+	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating[""] = make(chan struct{})
 	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
 	assert.NoError(t, err)
 	select {
@@ -280,7 +280,7 @@ func TestShardManager(t *testing.T) {
 	assert.False(t, m.partitionManagers[PartitionUniqueKey{CollectionID: 4, PartitionID: 5}].GetSegmentManager(1013).IsFlushed())
 
 	// Surviving partitions can accept later Inserts through a new segment.
-	surviving.onAllocating = make(chan struct{})
+	surviving.onAllocating[""] = make(chan struct{})
 	m.CreateSegment(message.MustAsImmutableCreateSegmentMessageV2(
 		message.NewCreateSegmentMessageBuilderV2().
 			WithVChannel("v1").

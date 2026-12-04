@@ -27,6 +27,7 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 	meta := recovery.View.GetMeta()
 	shard := &ShardDataView{
 		VChannel:                             id.VChannel,
+		SplitPrewarm:                         meta.GetSplitPrewarm(),
 		GrowingTransformStartAfterTimetick:   meta.GetTransformStartAfterTimetick(),
 		CompactedTransformStartAfterTimetick: meta.GetTransformStartAfterTimetick(),
 	}
@@ -87,7 +88,12 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 		if manager == nil || configForShard(b.cache, id) != cfg {
 			continue
 		}
-		recovery := manager.PublishedRecovery(p.targetSchemaVersion(cfg.CollectionID))
+		var recovery *coordview.PublishedRecovery
+		if coll := p.GetCollection(cfg.CollectionID); coll.DataView() != nil && coll.DataView().Shard(id.VChannel) == nil {
+			recovery = manager.RetainedShardRecovery()
+		} else {
+			recovery = manager.PublishedRecovery(p.targetSchemaVersion(cfg.CollectionID))
+		}
 		if recovery == nil {
 			continue
 		}

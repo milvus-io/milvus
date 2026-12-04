@@ -7,6 +7,7 @@ option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/messagespb";
 import "common.proto";
 import "schema.proto";
 import "data_coord.proto"; // for SegmentLevel, but it's a basic type should not be in datacoord.proto.
+import "etcd_meta.proto";
 import "index_coord.proto";
 import "internal.proto";
 import "milvus.proto";
@@ -74,6 +75,11 @@ enum MessageType {
     UpdateImport                 = 49;
     AddFileResource              = 50;
     RemoveFileResource           = 51;
+    PrepareSplit                 = 52;
+    AbortSplit                   = 53;
+    FenceSplit                   = 54;
+    ActivateSplit                = 55;
+    RetireSplitShard             = 56;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -195,6 +201,8 @@ message InsertMessageHeader {
     // the message property `_ik` (see pkg/streaming/util/message/properties.go), so
     // it is readable uniformly across message types without decoding a header.
     optional IdempotentInsertResult idempotent_result = 4;
+    optional uint32 split_target_ordinal = 5; // 0 or 1 in split-task order; absent on ordinary writes.
+    string split_target_vchannel = 6; // Local name; remap the ordinal on CDC replay.
 }
 
 // IdempotentInsertResult is what a duplicate idempotent insert replays back to
@@ -248,6 +256,8 @@ message SegmentAssignment {
 message DeleteMessageHeader {
     int64 collection_id = 1;
     uint64 rows = 2;
+    optional uint32 split_target_ordinal = 3; // 0 or 1 in split-task order; absent on ordinary writes.
+    string split_target_vchannel = 4; // Local name; remap the ordinal on CDC replay.
 }
 
 // FlushMessageHeader just nothing.
@@ -267,13 +277,86 @@ message CreateSegmentMessageHeader {
     uint64 max_rows         = 6; // the max rows of the segment.
     data.SegmentLevel level = 7; // the level of the segment.
     int32 schema_version   = 8;
+    optional uint32 split_target_ordinal = 9; // 0 or 1 in split-task order; absent on ordinary writes.
+    string split_target_vchannel = 10; // Local name; remap the ordinal on CDC replay.
 }
 
 message ManualFlushMessageHeader {
     int64 collection_id = 1;
     uint64 flush_ts     = 2;
     repeated int64 segment_ids   = 3; // the segment ids to be flushed, will be filled by wal shard manager.
+    int64 split_task_id = 4; // Local split preflush only.
+    uint32 split_preflush_round = 5;
 }
+
+// Only routing fields belong in the image. Other collection properties can change
+// while a split is running. The three shard arrays are parallel in channel order.
+message SplitRoutingImage {
+    uint32 shard_modulus = 1;
+    uint32 next_vchannel_index = 2;
+    repeated string virtual_channel_names = 3;
+    repeated string physical_channel_names = 4;
+    repeated etcd.CollectionShardInfo shard_infos = 5;
+    etcd.PublishedShardTopology published_shard_topology = 6;
+}
+
+message PrepareSplitMessageHeader {
+    int64 collection_id = 1;
+    int64 split_task_id = 2;
+    string source_vchannel = 3;
+    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
+    repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
+}
+
+message PrepareSplitMessageBody {
+    schema.CollectionSchema schema = 1;
+    repeated int64 partition_ids = 2;
+    SplitRoutingImage routing_post_image = 3;
+    SplitRoutingImage base_routing_image = 4; // Immutable rollback and replica admission image.
+    uint64 replicate_topology_version = 5;
+}
+
+message AbortSplitMessageHeader {
+    int64 collection_id = 1;
+    int64 split_task_id = 2;
+    string source_vchannel = 3;
+    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
+    repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
+}
+
+message AbortSplitMessageBody {
+    SplitRoutingImage routing_rollback_image = 1;
+}
+
+message FenceSplitMessageHeader {
+    int64 collection_id = 1;
+    int64 split_task_id = 2;
+    string source_vchannel = 3;
+    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
+    repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
+}
+
+message FenceSplitMessageBody {}
+
+message ActivateSplitMessageHeader {
+    int64 collection_id = 1;
+    int64 split_task_id = 2;
+    string source_vchannel = 3;
+    repeated string target_vchannels = 4; // Local names in stable split_target_ordinal order.
+    uint64 fence_time_tick = 5; // Fence on the originating source WAL.
+}
+
+message ActivateSplitMessageBody {
+    SplitRoutingImage routing_post_image = 1;
+}
+
+message RetireSplitShardMessageHeader {
+    int64 collection_id = 1;
+    int64 split_task_id = 2;
+    string source_vchannel = 3;
+}
+
+message RetireSplitShardMessageBody {}
 
 // CreateCollectionMessageHeader is the header of create collection message.
 message CreateCollectionMessageHeader {
@@ -344,6 +427,7 @@ message TxnMessageHeader {}
 message ImportMessageHeader {
     // Absent on legacy jobs, whose commit is completed by per-channel RPCs.
     bool commit_by_coordinator = 1;
+    internal.ImportShardRouting shard_routing = 2;
 }
 
 // SchemaChangeMessageHeader is the header of CollectionSchema update message.
@@ -724,6 +808,7 @@ message RestoreSnapshotMessageBody {
     CreateCollectionMessageHeader collection_header = 1;
     msg.CreateCollectionRequest collection = 2;
     repeated index.FieldIndex indexes = 3;
+    data.SnapshotShardRouting shard_routing = 4; // Keyed by target collection channel names.
 }
 
 message AlterWALMessageHeader {

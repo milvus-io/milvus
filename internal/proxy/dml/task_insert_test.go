@@ -75,7 +75,7 @@ func TestRepackInsertDataForStreamingServicePreservesExplicitZeroSchemaVersion(t
 	mockMetaCache := NewMockCache(t)
 	mockMetaCache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(0), nil)
 	// Idempotency disabled: no decoration, so no key property and no insert result.
-	msgs, err := repackInsertDataForStreamingService(context.Background(), mockMetaCache, []string{"ch"}, insertMsg, result, nil, 0, nil, nil)
+	msgs, err := repackInsertDataForStreamingService(context.Background(), mockMetaCache, []string{"ch"}, insertMsg, result, nil, 0, nil, nil, nil, nil)
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 1)
 
@@ -90,7 +90,7 @@ func TestRepackInsertDataForStreamingServicePreservesExplicitZeroSchemaVersion(t
 	// Idempotency enabled: the proxy decoration single-sources both the idempotency
 	// key (message property) and the per-write-unit insert result (insert header).
 	it := &InsertTask{idempotencyEnabled: true, idempotencyKey: "key-1", result: result}
-	msgs, err = repackInsertDataForStreamingService(context.Background(), mockMetaCache, []string{"ch"}, insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration())
+	msgs, err = repackInsertDataForStreamingService(context.Background(), mockMetaCache, []string{"ch"}, insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration(), nil, nil)
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 1)
 
@@ -140,7 +140,7 @@ func TestRepackInsertDataForStreamingServiceSplitIdempotentMessagesShareKey(t *t
 		nil,
 		0,
 		nil,
-		it.idempotentInsertDecoration(),
+		it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.NoError(t, err)
 	require.Greater(t, len(msgs), 1)
@@ -185,7 +185,7 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedIdempotentMessage(t *
 		nil,
 		0,
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, bodyOnly, 1)
@@ -199,7 +199,7 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedIdempotentMessage(t *
 		nil,
 		0,
 		nil,
-		it.idempotentInsertDecoration(),
+		it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, withIdempotency, 1)
@@ -220,7 +220,7 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedIdempotentMessage(t *
 		nil,
 		0,
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, withoutIdempotency, 1)
@@ -237,7 +237,7 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedIdempotentMessage(t *
 		nil,
 		0,
 		nil,
-		it.idempotentInsertDecoration(),
+		it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	require.Contains(t, err.Error(), "does not fit in one WAL message")
@@ -264,7 +264,7 @@ func TestRepackInsertDataForStreamingServiceSplitsRatherThanRejecting(t *testing
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MaxMessageSize.Key, "104857600"))
 	whole, err := repackInsertDataForStreamingService(
 		context.Background(), cache, []string{"ch"},
-		insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration(),
+		insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, whole, 1)
@@ -276,7 +276,7 @@ func TestRepackInsertDataForStreamingServiceSplitsRatherThanRejecting(t *testing
 
 	split, err := repackInsertDataForStreamingService(
 		context.Background(), cache, []string{"ch"},
-		insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration(),
+		insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.NoError(t, err)
 	require.Greater(t, len(split), 1)
@@ -328,7 +328,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		schema,
 		0,
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, bodyOnly, 1)
@@ -346,7 +346,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		schema,
 		0,
 		nil,
-		nil,
+		nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, withoutIdempotency, 1)
@@ -364,7 +364,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		schema,
 		0,
 		nil,
-		it.idempotentInsertDecoration(),
+		it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	require.Contains(t, err.Error(), "a single insert row does not fit in one WAL message")
@@ -409,7 +409,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceSameVChannelMessages
 		schema,
 		0,
 		nil,
-		it.idempotentInsertDecoration(),
+		it.idempotentInsertDecoration(), nil, nil,
 	)
 	require.NoError(t, err)
 	require.Greater(t, len(msgs), 1)

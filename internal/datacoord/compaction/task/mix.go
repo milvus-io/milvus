@@ -477,6 +477,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
 		Type:                      taskProto.GetType(),
+		ShardSplit:                taskProto.GetShardSplit(),
 		Channel:                   taskProto.GetChannel(),
 		CollectionTtl:             taskProto.GetCollectionTtl(),
 		TotalRows:                 taskProto.GetTotalRows(),
@@ -502,7 +503,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 
 	// Both SortCompaction and MixCompaction build text indexes inline and need the analyzer resources in ref mode.
 	if fileresource.IsRefMode(paramtable.Get().CommonCfg.DNFileResourceMode.GetValue()) &&
-		(taskProto.GetType() == datapb.CompactionType_SortCompaction || taskProto.GetType() == datapb.CompactionType_MixCompaction) &&
+		(taskProto.GetType() == datapb.CompactionType_SortCompaction || taskProto.GetType() == datapb.CompactionType_MixCompaction || taskProto.GetType() == datapb.CompactionType_HashSplitCompaction) &&
 		len(taskSchema.GetFileResourceIds()) > 0 {
 		resources, err := t.Meta.GetFileResources(context.Background(), taskSchema.GetFileResourceIds()...)
 		if err != nil {
@@ -528,6 +529,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			PartitionID:         segInfo.GetPartitionID(),
 			Level:               segInfo.GetLevel(),
 			InsertChannel:       segInfo.GetInsertChannel(),
+			SplitTargetVchannel: segInfo.GetSplitTargetVchannel(),
 			FieldBinlogs:        segInfo.GetBinlogs(),
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),

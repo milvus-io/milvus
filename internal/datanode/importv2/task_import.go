@@ -331,7 +331,7 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 				return err
 			}
 		}
-		hashedData, err := HashData(t, data)
+		hashedData, err := HashDataBySchemaWithRouting(typeutil.AppendSystemFields(t.GetSchema()), t.GetVchannels(), t.GetPartitionIDs(), data, t.req.GetShardRouting())
 		if err != nil {
 			return err
 		}
@@ -363,6 +363,10 @@ func (t *ImportTask) sync(hashedData HashedData) ([]*conc.Future[struct{}], []sy
 	syncTasks := make([]syncmgr.Task, 0)
 	for channelIdx, datas := range hashedData {
 		channel := t.GetVchannels()[channelIdx]
+		physical := channel
+		if image := t.req.GetShardRouting(); image != nil {
+			physical = image.PhysicalVchannels[channelIdx]
+		}
 		for partitionIdx, data := range datas {
 			if data.GetRowNum() == 0 {
 				continue
@@ -382,7 +386,7 @@ func (t *ImportTask) sync(hashedData HashedData) ([]*conc.Future[struct{}], []sy
 				}
 			}
 			syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
-				segmentID, partitionID, t.GetCollectionID(), channel, data, nil,
+				segmentID, partitionID, t.GetCollectionID(), physical, data, nil,
 				bm25Stats, t.req.GetStorageVersion(), t.req.GetUseLoonFfi(), t.req.GetStorageConfig(), t.importCipher.Target)
 			if err != nil {
 				return nil, nil, err

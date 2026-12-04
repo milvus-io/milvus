@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -373,12 +374,12 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
 	// Ordinary L0 compaction selects published bases older than the trigger position.
 	return t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return !excluded.Contain(info.GetID()) && (taskProto.GetPartitionID() == common.AllPartitionsID || info.GetPartitionID() == taskProto.GetPartitionID()) &&
+		return (taskProto.GetSplitTargetVchannel() == "" || info.GetSplitTargetVchannel() == "" || info.GetSplitTargetVchannel() == taskProto.GetSplitTargetVchannel()) && !excluded.Contain(info.GetID()) && (taskProto.GetPartitionID() == common.AllPartitionsID || info.GetPartitionID() == taskProto.GetPartitionID()) &&
 			info.GetInsertChannel() == taskProto.GetChannel() &&
 			(info.GetState() == commonpb.SegmentState_Sealed || meta.IsFlushState(info.GetState())) &&
 			!info.GetIsImporting() &&
 			info.GetLevel() != datapb.SegmentLevel_L0 &&
-			meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp()
+			(meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp() || taskProto.GetShardSplit().GetFenceTimeTick() > 0)
 	})), nil
 }
 
@@ -527,6 +528,17 @@ func (t *L0CompactionTask) saveTaskMeta(task *datapb.CompactionTask) error {
 
 func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegment) error {
 	ctx := t.context()
+	if split := t.GetTaskProto().GetShardSplit(); split != nil {
+		m := t.meta.(*meta.Meta)
+		defer m.LockShardSplit(split.GetCollectionId())()
+		current, err := m.ActiveShardSplit(ctx, split.GetCollectionId())
+		if err != nil {
+			return err
+		}
+		if !metautil.CanCommitSplitL0(current, t.GetTaskProto()) {
+			return merr.WrapErrCompactionPlanConflict("obsolete shard split L0 certificate")
+		}
+	}
 	cursorUpdates, err := t.transformCursorUpdates(ctx, outputSegs)
 	if err != nil {
 		return err

@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -134,7 +135,7 @@ func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []s
 				visibleSchemas = append(visibleSchemas, schema)
 			}
 		}
-		if len(visibleSchemas) == 0 {
+		if len(visibleSchemas) == 0 && !metautil.IsCompactSplitTombstone(vchannel) {
 			return nil, merr.WrapErrDataIntegrityMsg("vchannel %s missing schemas in recovery info", vchannelName)
 		}
 		sort.Slice(visibleSchemas, func(i, j int) bool {

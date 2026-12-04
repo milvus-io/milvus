@@ -1057,3 +1057,7 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 1/float64(ratelimitutil.DefaultWindow/ratelimitutil.DefaultGranularity), rate, 1e-9)
 }
+
+func (c *dqlRetryClient) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return c.ResolveVChannels(ctx, collectionID)
+}

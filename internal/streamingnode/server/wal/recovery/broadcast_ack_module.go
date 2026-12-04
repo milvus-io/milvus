@@ -22,15 +22,16 @@ import (
 const broadcastAckAttemptTimeout = 100 * time.Millisecond
 
 type broadcastAckModule struct {
-	runtime   moduleapi.Runtime
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeOnce sync.Once
-	workerWG  sync.WaitGroup
-	ackTaskMu sync.Mutex
-	ackTasks  []*broadcastAckTask
-	wakeup    chan struct{}
-	ack       func(context.Context, message.ImmutableMessage) error
+	runtime      moduleapi.Runtime
+	ctx          context.Context
+	cancel       context.CancelFunc
+	closeOnce    sync.Once
+	workerWG     sync.WaitGroup
+	ackTaskMu    sync.Mutex
+	ackTasks     []*broadcastAckTask
+	wakeup       chan struct{}
+	prepareFence func(context.Context, message.ImmutableMessage) error
+	ack          func(context.Context, message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -52,14 +53,17 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
-	if owner.Message().BroadcastHeader() == nil {
+	msg := owner.Message()
+	if msg.BroadcastHeader() == nil && msg.MessageType() != message.MessageTypeFenceSplit {
 		owner.Release()
 		return
 	}
 	task := &broadcastAckTask{
-		module:       m,
-		owner:        owner,
-		resourceKeys: normalizeBroadcastAckResourceKeys(owner.Message().BroadcastHeader().ResourceKeys.Collect()),
+		module: m,
+		owner:  owner,
+	}
+	if broadcast := msg.BroadcastHeader(); broadcast != nil {
+		task.resourceKeys = normalizeBroadcastAckResourceKeys(broadcast.ResourceKeys.Collect())
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
@@ -154,6 +158,7 @@ type broadcastAckTask struct {
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
 	completed    bool
+	prepared     bool
 }
 
 func (t *broadcastAckTask) Execute(ctx context.Context) error {
@@ -166,13 +171,22 @@ func (t *broadcastAckTask) Execute(ctx context.Context) error {
 	if t.module.ctx.Err() != nil {
 		return t.module.ctx.Err()
 	}
+	msg := t.owner.Message()
+	if msg.MessageType() == message.MessageTypeFenceSplit && msg.VChannel() == message.MustAsImmutableFenceSplitMessageV2(msg).Header().SourceVchannel && !t.prepared {
+		if err := t.module.prepareFence(ctx, msg); err != nil {
+			return nodescheduler.ErrDelay
+		}
+		t.prepared = true
+	}
 	if err := ackLegacyCommitImport(ctx, t.owner.Message()); err != nil {
 		return nodescheduler.ErrDelay
 	}
 	ackCtx, ackCancel := context.WithTimeout(ctx, broadcastAckAttemptTimeout)
 	defer ackCancel()
-	if err := t.module.ack(ackCtx, t.owner.Message()); err != nil {
-		return nodescheduler.ErrDelay
+	if msg.BroadcastHeader() != nil {
+		if err := t.module.ack(ackCtx, msg); err != nil {
+			return nodescheduler.ErrDelay
+		}
 	}
 	t.owner.Release()
 	t.module.finishTask(t)

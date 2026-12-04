@@ -382,6 +382,7 @@ func (target *baseCompactionTarget) Satisfied(matches []*meta.SegmentInfo) bool 
 			CollectionID: segment.GetCollectionID(),
 			PartitionID:  segment.GetPartitionID(),
 			Channel:      segment.GetInsertChannel(),
+			SplitTarget:  segment.GetSplitTargetVchannel(),
 		}
 		matchedByLabel[label]++
 		if matchedByLabel[label] > int64(tail) {

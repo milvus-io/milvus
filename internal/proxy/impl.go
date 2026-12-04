@@ -4450,6 +4450,9 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 		commonpbutil.WithMsgType(commonpb.MsgType_SystemInfo),
 		commonpbutil.WithSourceID(paramtable.GetNodeID()),
 	)
+	if metricType == metricsinfo.ShardSplitPrecondition {
+		return node.mixCoord.GetMetrics(ctx, req)
+	}
 	if metricType == metricsinfo.SystemInfoMetrics {
 		metrics, err := node.metricsCacheManager.GetSystemInfoMetrics()
 		if err != nil {

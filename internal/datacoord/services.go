@@ -52,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -130,7 +131,7 @@ func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.Broadc
 		WithUnreplicable().
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
 		WithBody(&message.ManualFlushMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
 	return err
@@ -147,7 +148,7 @@ func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc 
 		return nil, merr.WrapErrCollectionNotFound(collectionID)
 	}
 	// channel checkpoints must be gotten before sealSegment, make sure checkpoints is earlier than segment's endts
-	for _, vchannel := range coll.VChannelNames {
+	for _, vchannel := range coll.DDLChannels() {
 		cp := s.meta.GetChannelCheckpoint(vchannel)
 		channelCPs[vchannel] = cp
 	}
@@ -269,6 +270,19 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 	if req.GetCollectionId() == 0 || req.GetPartitionId() == 0 || req.GetVchannel() == "" || req.GetSegmentId() == 0 {
 		return &datapb.AllocSegmentResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil
 	}
+	target := req.GetSplitTargetVchannel()
+	if target != "" {
+		defer s.meta.LockShardSplit(req.GetCollectionId())()
+		if seg := s.meta.GetSegment(ctx, req.GetSegmentId()); seg != nil {
+			return &datapb.AllocSegmentResponse{Status: merr.Success(), SegmentInfo: seg.SegmentInfo}, nil
+		}
+		var err error
+		target, err = s.meta.IncomingShardSplitTarget(ctx, req.GetCollectionId(), req.GetVchannel(), target)
+		if err != nil {
+			return &datapb.AllocSegmentResponse{Status: merr.Status(err)}, nil
+		}
+	}
+
 	// Alloc new growing segment and return the segment info.
 	segmentInfo, err := s.segmentManager.AllocNewGrowingSegment(
 		ctx,
@@ -277,6 +291,7 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 			PartitionID:          req.GetPartitionId(),
 			SegmentID:            req.GetSegmentId(),
 			ChannelName:          req.GetVchannel(),
+			SplitTargetVchannel:  target,
 			StorageVersion:       req.GetStorageVersion(),
 			IsCreatedByStreaming: req.GetIsCreatedByStreaming(),
 			SchemaVersion:        req.GetSchemaVersion(),
@@ -635,7 +650,18 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 	var flushedVersion *viewpb.DataVersion
 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 {
-		operators = append(operators, meta.CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel()))
+		target := req.GetSplitTargetVchannel()
+		if target != "" {
+			defer s.meta.LockShardSplit(req.GetCollectionID())()
+			if s.meta.GetSegment(ctx, req.GetSegmentID()) == nil {
+				var err error
+				target, err = s.meta.IncomingShardSplitTarget(ctx, req.GetCollectionID(), channelName, target)
+				if err != nil {
+					return merr.Status(err), nil
+				}
+			}
+		}
+		operators = append(operators, meta.CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel(), target))
 	} else {
 		seg := s.meta.GetSegment(ctx, req.GetSegmentID())
 		// validate level one segment
@@ -1062,7 +1088,7 @@ func (s *Server) GetRecoveryInfo(ctx context.Context, req *datapb.GetRecoveryInf
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
-	channels := coll.VChannelNames
+	channels := coll.PublishedReadVChannels()
 	channelInfos := make([]*datapb.VchannelInfo, 0, len(channels))
 	flushedIDs := make(typeutil.UniqueSet)
 	for _, c := range channels {
@@ -1203,12 +1229,13 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 			Status: merr.Status(err),
 		}, nil
 	}
-	channels, err := s.getChannelsByCollectionID(ctx, collectionID)
+	coll, err := s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return &datapb.GetRecoveryInfoResponseV2{
 			Status: merr.Status(err),
 		}, nil
 	}
+	channels := collectionChannelMeta(coll, coll.PublishedReadVChannels())
 	channelInfos := make([]*datapb.VchannelInfo, 0, len(channels))
 	flushedIDs := make(typeutil.UniqueSet)
 	for _, ch := range channels {
@@ -1736,16 +1763,19 @@ func (s *Server) getChannelsByCollectionID(ctx context.Context, collectionID int
 	if err != nil {
 		return nil, err
 	}
-	channels := make([]meta.RWChannel, 0, len(coll.VChannelNames))
-	for _, channel := range coll.VChannelNames {
+	return collectionChannelMeta(coll, coll.DDLChannels()), nil
+}
+func collectionChannelMeta(coll *meta.CollectionInfo, names []string) []meta.RWChannel {
+	channels := make([]meta.RWChannel, 0, len(names))
+	for _, channel := range names {
 		startPos := meta.ToMsgPosition(channel, coll.StartPositions)
 		channels = append(channels, &meta.ChannelMeta{
 			Name:          channel,
-			CollectionID:  collectionID,
+			CollectionID:  coll.ID,
 			StartPosition: startPos,
 		})
 	}
-	return channels, nil
+	return channels
 }
 
 // GetFlushAllState serves follow-up checks for a successfully returned FlushAll.
@@ -1774,6 +1804,9 @@ func (s *Server) UpdateChannelCheckpoint(ctx context.Context, req *datapb.Update
 		return merr.Status(err), nil
 	}
 
+	if req.GetSplitTaskId() != 0 && (req.GetVChannel() == "" || req.GetPosition() == nil) {
+		return merr.Status(merr.WrapErrServiceInternalMsg("split fence checkpoint requires one source position")), nil
+	}
 	nodeID := req.GetBase().GetSourceID()
 	// For compatibility with old client
 	if req.GetVChannel() != "" && req.GetPosition() != nil {
@@ -1783,6 +1816,9 @@ func (s *Server) UpdateChannelCheckpoint(ctx context.Context, req *datapb.Update
 			err := merr.WrapErrChannelNotFound(channel, fmt.Sprintf("for node %d", nodeID))
 			mlog.Warn(context.TODO(), "failed to get latest wal allocated", mlog.Err(err))
 			return merr.Status(err), nil
+		}
+		if req.GetSplitTaskId() != 0 {
+			return merr.Status(s.meta.ConfirmShardSplitCheckpoint(ctx, req.GetSplitTaskId(), channel, req.GetPosition())), nil
 		}
 		if err := s.meta.UpdateChannelCheckpoint(ctx, req.GetVChannel(), req.GetPosition()); err != nil {
 			mlog.Warn(context.TODO(), "failed to UpdateChannelCheckpoint", mlog.String("vChannel", req.GetVChannel()), mlog.Err(err))
@@ -2222,13 +2258,19 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		jobID = idStart
 	}
 	createTime := time.Now()
+	shardRouting := result.Message.Header().GetShardRouting()
+	if err := routing.ValidateImportImage(shardRouting); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
 	job := &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{
+			ShardRouting:        shardRouting,
 			JobID:               jobID,
 			CollectionID:        body.GetCollectionID(),
 			CollectionName:      body.GetCollectionName(),
 			PartitionIDs:        body.GetPartitionIDs(),
-			Vchannels:           importCollectionInfo.VChannelNames,
+			Vchannels:           routing.ImportWALChannels(shardRouting, importCollectionInfo.VChannelNames),
 			Schema:              body.GetSchema(),
 			TimeoutTs:           timeoutTs,
 			CleanupTs:           math.MaxUint64,
@@ -2486,6 +2528,9 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "CreateSnapshot"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	// Re-check collection availability while holding the collection resource
 	// lock. DropCollection may win the race between the pre-lock collection
@@ -2521,7 +2566,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
 		WithUnreplicable().
 		MustBuildBroadcast(),
 	); err != nil {
@@ -3170,7 +3215,7 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 		}).
 		WithBody(&message.RefreshExternalCollectionMessageBody{}).
 		WithUnreplicable().
-		WithBroadcast(collection.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(collection.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 
 	if _, err := b.Broadcast(ctx, msg); err != nil {

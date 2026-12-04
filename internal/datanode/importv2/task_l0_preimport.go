@@ -217,7 +217,7 @@ func (t *L0PreImportTask) readL0Stat(reader binlog.L0Reader, fileIdx int) error 
 			}
 			return err
 		}
-		stats, err := GetDeleteStats(t, data)
+		stats, err := GetDeleteStatsWithRouting(t, data, t.req.GetShardRouting())
 		if err != nil {
 			return err
 		}
