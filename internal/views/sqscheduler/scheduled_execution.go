@@ -38,6 +38,10 @@ func (s *scheduledSearch) prepare() {
 		}
 		info := plan.GetVectorAnns().GetQueryInfo()
 		s.deferRefine = len(s.reads.Segments) > 1 && info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
+		// Iterator V2 requires NQ=1. Strict grouping uses different controls at NQ=1.
+		if info.GetSearchIteratorV2Info() != nil || (req.Req.Nq == 1 && info.GetStrictGroupSize() && info.GetGroupSize() > 1) {
+			return
+		}
 		if len(plan.GetQuerynodeFunctionChains()) > 0 {
 			return
 		}
