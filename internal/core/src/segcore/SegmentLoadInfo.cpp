@@ -1090,7 +1090,8 @@ SegmentLoadInfo::ComputeInterimIndexes(
         // replaced column invalidates that binding, so the build must be
         // re-planned instead of skipped; the rebuild retires the stale
         // registration.
-        if (!column_replaced && existing.interim_index_fields.contains(field_id)) {
+        if (!column_replaced &&
+            existing.interim_index_fields.contains(field_id)) {
             return false;
         }
         const auto type = (*fields)[field_id].get_data_type();

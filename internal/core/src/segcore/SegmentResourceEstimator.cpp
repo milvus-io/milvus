@@ -761,19 +761,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     if (diff.load_external_manifest) {
         *input->mutable_fields() = supplied;
     }
-    for (const auto id : diff.fields_to_reload) {
-        for (const auto& group : supplied) {
-            const bool contains =
-                group.child_fields().empty()
-                    ? group.fieldid() == id.get()
-                    : std::find(group.child_fields().begin(),
-                                group.child_fields().end(),
-                                id.get()) != group.child_fields().end();
-            if (contains) {
-                *input->add_fields() = group;
-            }
-        }
-    }
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
         auto* group = input->add_fields();
