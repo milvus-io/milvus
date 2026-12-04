@@ -246,6 +246,7 @@ func (node *QueryNode) ReconfigDiskFileWriterParams(evt *config.Event) {
 		}
 		mlog.Info(node.ctx, "QueryNode reconfig file writer params successfully",
 			mlog.String("mode", paramtable.Get().CommonCfg.DiskWriteMode.GetValue()),
+			mlog.String("backend", paramtable.Get().CommonCfg.DiskWriteBackend.GetValue()),
 			mlog.Uint64("bufferSize", paramtable.Get().CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()),
 			mlog.Int("nrThreads", paramtable.Get().CommonCfg.DiskWriteNumThreads.GetAsInt()),
 			mlog.Uint64("refillPeriodUs", paramtable.Get().CommonCfg.DiskWriteRateLimiterRefillPeriodUs.GetAsUint64()),
@@ -269,6 +270,8 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.threadCoreCoefficient.maxThreadsSize", ResizeAllPools))
 	pt.Watch(pt.CommonCfg.DiskWriteMode.Key,
 		config.NewHandler("common.diskWriteMode", node.ReconfigDiskFileWriterParams))
+	pt.Watch(pt.CommonCfg.DiskWriteBackend.Key,
+		config.NewHandler("common.diskWriteBackend", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteBufferSizeKb.Key,
 		config.NewHandler("common.diskWriteBufferSizeKb", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteNumThreads.Key,

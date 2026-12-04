@@ -394,6 +394,7 @@ type commonConfig struct {
 	SimdType                      ParamItem `refreshable:"false"`
 
 	DiskWriteMode         ParamItem `refreshable:"true"`
+	DiskWriteBackend      ParamItem `refreshable:"true"`
 	DiskWriteBufferSizeKb ParamItem `refreshable:"true"`
 	DiskWriteNumThreads   ParamItem `refreshable:"true"`
 
@@ -1117,11 +1118,24 @@ The options include 'direct' and 'buffered'. The default value is 'buffered'.`,
 	}
 	p.DiskWriteMode.Init(base.mgr)
 
+	p.DiskWriteBackend = ParamItem{
+		Key:          "common.diskWriteBackend",
+		Version:      "2.6.0",
+		DefaultValue: "pool",
+		Doc: `Backend for positioned writes during index loading and file-backed chunk creation: 'pool' or 'io_uring'.
+The default is 'pool'. Changes affect newly opened files. If io_uring initialization is unavailable,
+index writes use the local file I/O pool; chunk writes run synchronously in their current task.
+This is independent of diskWriteMode (buffered/direct).`,
+		Export: true,
+	}
+	p.DiskWriteBackend.Init(base.mgr)
+
 	p.DiskWriteBufferSizeKb = ParamItem{
 		Key:          "common.diskWriteBufferSizeKb",
 		Version:      "2.6.0",
 		DefaultValue: "64",
-		Doc: `Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
+		Doc: `Sequential FileWriter buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
+File-backed chunk plans use fixed 1 MiB staging blocks instead.
 Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.`,
 		Export: true,
 	}
@@ -1133,10 +1147,10 @@ Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will b
 		DefaultValue: strconv.Itoa(hardware.GetCPUNum()),
 		Doc: `This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
 Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-The same value also limits concurrent synchronous FileWriter disk operations in legacy and index-loading paths.
+The same value also limits concurrent synchronous and asynchronous file writes, including io_uring.
 For example, set this parameter to 1 to serialize these local file writes.
 When unset, defaults to the CPU count reported by Milvus at initialization.
-Explicit 0 disables the dedicated pool and the concurrency limit; callers perform local file work directly.`,
+Explicit 0 disables the dedicated pool and the concurrency limit; async pool writes use the shared async executor.`,
 		Export: false,
 	}
 	p.DiskWriteNumThreads.Init(base.mgr)

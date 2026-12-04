@@ -20,10 +20,12 @@
 #include <cstddef>
 #include <condition_variable>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 
 #include "folly/Executor.h"
+#include "folly/CancellationToken.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/coro/Task.h"
 #include "pb/common.pb.h"
@@ -89,6 +91,13 @@ class LocalFileIOPool {
     [[nodiscard]] WritePermit
     AcquireWritePermit();
 
+    // Suspends until a slot is available, sharing the synchronous write limit.
+    // Cancellation removes a queued request and throws OperationCancelled.
+    // A concurrent grant may win; the returned permit owns that slot until
+    // destruction. Async waiters are FIFO; ordering with sync waiters is not.
+    [[nodiscard]] folly::coro::Task<WritePermit>
+    AcquireWritePermitAsync(folly::CancellationToken cancellation_token = {});
+
     LocalFileIOPool(const LocalFileIOPool&) = delete;
     LocalFileIOPool&
     operator=(const LocalFileIOPool&) = delete;
@@ -102,6 +111,14 @@ class LocalFileIOPool {
     void
     ReleaseWritePermit() noexcept;
 
+    struct PendingWritePermit;
+    using PendingPermits = std::list<std::shared_ptr<PendingWritePermit>>;
+
+    // Reserves available slots and detaches waiters under permit_mutex_. The
+    // caller must post their batons after releasing all pool locks.
+    void
+    GrantWritePermitsLocked(PendingPermits& ready) noexcept;
+
     using Executor = folly::CPUThreadPoolExecutor;
 
     std::mutex configure_mutex_;
@@ -112,6 +129,7 @@ class LocalFileIOPool {
     std::condition_variable permit_cv_;
     std::atomic<size_t> write_concurrency_limit_{0};
     size_t active_write_permits_{0};
+    PendingPermits pending_write_permits_;
 };
 
 }  // namespace milvus::storage

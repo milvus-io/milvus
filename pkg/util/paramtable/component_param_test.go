@@ -2563,3 +2563,16 @@ func TestCredentialBrokerRejectsInvalidStartupQuery(t *testing.T) {
 		bt.mgr.Close()
 	}
 }
+
+func TestDiskWriteBackendConfig(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	assert.Equal(t, "pool", params.CommonCfg.DiskWriteBackend.GetValue())
+	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteBackend.Key, "io_uring"))
+	assert.Equal(t, "io_uring", params.CommonCfg.DiskWriteBackend.GetValue())
+	assert.NoError(t, params.Save(params.CommonCfg.DiskWriteMode.Key, "direct"))
+	t.Cleanup(func() { params.Reset(params.CommonCfg.DiskWriteMode.Key) })
+	assert.Equal(t, "io_uring", params.CommonCfg.DiskWriteBackend.GetValue())
+}
