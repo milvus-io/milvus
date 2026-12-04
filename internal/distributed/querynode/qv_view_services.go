@@ -1,26 +1,19 @@
 package grpcquerynode
 
 import (
-	"google.golang.org/grpc"
-
 	qn "github.com/milvus-io/milvus/internal/querynodev2"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	qnviewquery "github.com/milvus-io/milvus/internal/querynodev2/viewquery"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentManager, executor qnviewquery.SegmentTaskExecutor) *qnview.QNQueryViewHandler {
-	queryViewHandler := qnview.NewQNQueryViewHandler(segMgr)
-	registerQueryViewSyncHandler(grpcServer, queryViewHandler)
-	registerQueryViewQueryServer(grpcServer, queryViewHandler, executor)
-	return queryViewHandler
-}
-
 func (s *Server) registerQueryViewServers() {
 	node, _ := s.querynode.(*qn.QueryNode)
-	executor := qnviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID(), node.ScheduleQueryViewRead)
-	queryViewHandler := registerQueryViewServers(s.grpcServer, &lazyQNSegmentManager{
+	handler := qnview.NewQNQueryViewHandler(&lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {
 			if node == nil {
@@ -34,8 +27,12 @@ func (s *Server) registerQueryViewServers() {
 				metadata,
 			)
 		},
-	}, executor)
+	})
+	var scheduler *sqscheduler.SQScheduler
 	if node != nil {
-		node.SetQueryViewHandler(queryViewHandler)
+		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSQScheduler)
+		node.SetQueryViewServices(handler, scheduler)
 	}
+	registerQueryViewSyncHandler(s.grpcServer, handler)
+	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler))
 }

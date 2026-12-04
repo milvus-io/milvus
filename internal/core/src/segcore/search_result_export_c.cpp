@@ -1537,6 +1537,108 @@ FillFieldsOrderedAsArrowRecordBatchWithInputPlan(
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+SplitSearchResultByNQ(CSearchResult input,
+                      const int64_t* nqs,
+                      int64_t count,
+                      CSearchResult* outputs) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        const auto& src = *static_cast<const milvus::SearchResult*>(input);
+        const auto& prefix = src.topk_per_nq_prefix_sum_;
+        const auto size = src.seg_offsets_.size();
+        AssertInfo(src.primary_keys_.empty() &&
+                       src.output_fields_data_.empty() && src.total_nq_ > 0 &&
+                       src.unity_topK_ >= 0 && src.distances_.size() == size,
+                   "invalid raw search result");
+        if (prefix.empty()) {
+            AssertInfo(src.unity_topK_ == 0
+                           ? size == 0
+                           : size / src.unity_topK_ == src.total_nq_ &&
+                                 size % src.unity_topK_ == 0,
+                       "invalid fixed-width NQ result");
+        } else {
+            AssertInfo(prefix.size() == src.total_nq_ + 1 &&
+                           prefix.front() == 0 && prefix.back() == size &&
+                           std::is_sorted(prefix.begin(), prefix.end()),
+                       "invalid variable-width NQ result");
+        }
+        AssertInfo(
+            (!src.composite_group_by_values_ ||
+             src.composite_group_by_values_->size() == size) &&
+                (!src.element_level_ || src.element_indices_.size() == size),
+            "invalid group or element columns");
+        auto row = [&](int64_t nq) -> size_t {
+            return prefix.empty() ? nq * src.unity_topK_ : prefix[nq];
+        };
+        std::vector<std::unique_ptr<milvus::SearchResult>> parts;
+        parts.reserve(count);
+        int64_t offset = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            AssertInfo(nqs[i] > 0 && nqs[i] <= src.total_nq_ - offset,
+                       "invalid NQ slice");
+            auto part = std::make_unique<milvus::SearchResult>();
+            part->total_nq_ = nqs[i];
+            part->scan_feature_bits_ = src.scan_feature_bits_;
+            part->unity_topK_ = src.unity_topK_;
+            part->total_data_cnt_ = src.total_data_cnt_;
+            part->segment_ = src.segment_;
+            part->read_lease_ = src.read_lease_;
+            part->read_snapshot_ = src.read_snapshot_;
+            part->resource_pins_ = src.resource_pins_;
+            part->growing_index_pin_ = src.growing_index_pin_;
+            part->valid_count_ = src.valid_count_;
+            part->element_level_ = src.element_level_;
+            part->group_size_ = src.group_size_;
+            auto begin = row(offset);
+            if (!prefix.empty()) {
+                for (int64_t q = offset; q <= offset + nqs[i]; ++q) {
+                    part->topk_per_nq_prefix_sum_.push_back(prefix[q] - begin);
+                }
+            }
+            offset += nqs[i];
+            auto end = row(offset);
+            if (src.composite_group_by_values_) {
+                const auto& keys = *src.composite_group_by_values_;
+                part->composite_group_by_values_.emplace(keys.begin() + begin,
+                                                         keys.begin() + end);
+            }
+            if (src.element_level_) {
+                part->element_indices_.assign(
+                    src.element_indices_.begin() + begin,
+                    src.element_indices_.begin() + end);
+            }
+            part->seg_offsets_.assign(src.seg_offsets_.begin() + begin,
+                                      src.seg_offsets_.begin() + end);
+            part->distances_.assign(src.distances_.begin() + begin,
+                                    src.distances_.begin() + end);
+            // Attribute the physical scan once, conserving bytes across slices.
+            auto share = [&](int64_t bytes) {
+                auto prefix = [&](int64_t nq) -> int64_t {
+                    return static_cast<__int128>(bytes) * nq / src.total_nq_;
+                };
+                return prefix(offset) - prefix(offset - nqs[i]);
+            };
+            part->search_storage_cost_.scanned_remote_bytes =
+                share(src.search_storage_cost_.scanned_remote_bytes);
+            part->search_storage_cost_.scanned_total_bytes =
+                share(src.search_storage_cost_.scanned_total_bytes);
+            parts.push_back(std::move(part));
+        }
+        AssertInfo(offset == src.total_nq_, "incomplete NQ slices");
+        for (int64_t i = 0; i < count; ++i) {
+            outputs[i] = parts[i].release();
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+uint64_t
+GetSearchResultFeatureBits(CSearchResult result) {
+    return static_cast<const milvus::SearchResult*>(result)->scan_feature_bits_;
+}
+
 void
 GetSearchResultMetadata(CSearchResult c_search_result,
                         bool* has_group_by,
@@ -1566,6 +1668,7 @@ PrepareSearchResultsForExportImpl(
     int64_t num_slices,
     int64_t* slice_topKs,
     int64_t* all_search_count,
+    CSearchPreparePhase phase,
     const folly::CancellationToken& cancel_token) {
     SCOPE_CGO_CALL_METRIC();
 
@@ -1603,7 +1706,20 @@ PrepareSearchResultsForExportImpl(
                                              num_slices,
                                              &trace_ctx,
                                              &op_ctx);
-        helper.PreReduce();
+        switch (phase) {
+            case SearchPrepareAll:
+                helper.PreReduce();
+                break;
+            case SearchSelectRefineCandidates:
+                helper.SelectRefineCandidates();
+                break;
+            case SearchFinishRefineSegment:
+                helper.FinishRefineSegment();
+                break;
+            default:
+                ThrowInfo(milvus::ErrorCode::UnexpectedError,
+                          "invalid search prepare phase");
+        }
         if (all_search_count != nullptr) {
             *all_search_count = helper.GetAllSearchCount();
         }
@@ -1625,6 +1741,31 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* slice_topKs,
                               int64_t* all_search_count,
                               void* cancellation_source) {
+    return PrepareSearchResultsPhase(c_trace,
+                                     c_plan,
+                                     c_placeholder_group,
+                                     c_search_results,
+                                     num_segments,
+                                     slice_nqs,
+                                     num_slices,
+                                     slice_topKs,
+                                     all_search_count,
+                                     cancellation_source,
+                                     SearchPrepareAll);
+}
+
+CStatus
+PrepareSearchResultsPhase(CTraceContext c_trace,
+                          CSearchPlan c_plan,
+                          CPlaceholderGroup c_placeholder_group,
+                          CSearchResult* c_search_results,
+                          int64_t num_segments,
+                          int64_t* slice_nqs,
+                          int64_t num_slices,
+                          int64_t* slice_topKs,
+                          int64_t* all_search_count,
+                          void* cancellation_source,
+                          CSearchPreparePhase phase) {
     try {
         if (cancellation_source != nullptr) {
             auto source =
@@ -1638,6 +1779,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                      num_slices,
                                                      slice_topKs,
                                                      all_search_count,
+                                                     phase,
                                                      source->getToken());
         }
 
@@ -1650,6 +1792,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                  num_slices,
                                                  slice_topKs,
                                                  all_search_count,
+                                                 phase,
                                                  folly::CancellationToken());
     }
     CGO_CATCH_AND_RETURN_CSTATUS

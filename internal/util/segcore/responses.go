@@ -10,7 +10,10 @@ package segcore
 import "C"
 
 import (
+	"unsafe"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type SearchResult struct {
@@ -20,6 +23,29 @@ type SearchResult struct {
 func (r *SearchResult) Release() {
 	C.DeleteSearchResult(r.cSearchResult)
 	r.cSearchResult = nil
+}
+
+// SplitByNQ returns independently owned segment results for nonempty
+// member slices, before candidate selection, PK fill or Arrow export.
+func (r *SearchResult) SplitByNQ(nqs []int64) ([]*SearchResult, error) {
+	if len(nqs) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("empty NQ split")
+	}
+	ptrs := make([]C.CSearchResult, len(nqs))
+	status := C.SplitSearchResultByNQ(r.cSearchResult, (*C.int64_t)(unsafe.Pointer(&nqs[0])), C.int64_t(len(nqs)), &ptrs[0])
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	results := make([]*SearchResult, len(ptrs))
+	for i, ptr := range ptrs {
+		results[i] = &SearchResult{cSearchResult: ptr}
+	}
+	return results, nil
+}
+
+// ScanFeatureBits returns the features of this segment scan.
+func (r *SearchResult) ScanFeatureBits() uint64 {
+	return uint64(C.GetSearchResultFeatureBits(r.cSearchResult))
 }
 
 // SearchResultMetadata is the post-search information attached to a

@@ -427,6 +427,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     auto active_count = segment->get_active_count(timestamp_);
 
+    // Keep the features of this scan separate from other segments that
+    // execute the same plan. A batched scan can serve different requests.
+    auto options = node.plan_options_;
+    if (options.feature_recorder) {
+        options.feature_recorder = std::make_shared<FeatureRecorder>();
+    }
     // Handle filter-only mode: execute only the filter and return valid_count
     if (filter_only_) {
         SearchResult filter_only_result;
@@ -464,7 +470,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                 timestamp_,
                 collection_ttl_timestamp_,
                 consistency_level_,
-                node.plan_options_,
+                options,
                 std::make_shared<milvus::exec::QueryConfig>(),
                 nullptr,
                 std::unordered_map<std::string,
@@ -503,6 +509,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         LOG_DEBUG("filter only result validCount: {}, activeCount: {}",
                   valid_count,
                   active_count);
+        if (options.feature_recorder) {
+            filter_only_result.scan_feature_bits_ =
+                options.feature_recorder->Bits();
+            node.plan_options_.feature_recorder->Merge(
+                filter_only_result.scan_feature_bits_);
+        }
         filter_only_result.valid_count_ = valid_count;
         search_result_opt_ = std::move(filter_only_result);
         return;
@@ -519,7 +531,6 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     // Construct plan fragment
     auto plan = plan::PlanFragment(node.plannodes_);
 
-    // Set query context
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
         DEAFULT_QUERY_ID,
         segment,
@@ -527,7 +538,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         timestamp_,
         collection_ttl_timestamp_,
         consistency_level_,
-        node.plan_options_,
+        options,
         std::make_shared<milvus::exec::QueryConfig>(),
         nullptr,
         std::unordered_map<std::string,
@@ -557,6 +568,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Store result
     search_result_opt_ = std::move(query_context->get_search_result());
+    if (options.feature_recorder) {
+        search_result_opt_->scan_feature_bits_ =
+            options.feature_recorder->Bits();
+        node.plan_options_.feature_recorder->Merge(
+            search_result_opt_->scan_feature_bits_);
+    }
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
     search_result_opt_->search_storage_cost_.scanned_remote_bytes =
         op_context.storage_usage.scanned_cold_bytes.load();

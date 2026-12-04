@@ -234,6 +234,17 @@ func fetchFieldsArrow(
 	}
 	defer rec.Release()
 
+	fields, err := decodeFetchedArrowFields(rec, fieldSchemaMap)
+	if err != nil {
+		return nil, err
+	}
+	if err := assembleArrowFields(fields, merged, ret, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()); err != nil {
+		return nil, err
+	}
+	return []any{ret}, nil
+}
+
+func decodeFetchedArrowFields(rec arrow.Record, fieldSchemaMap map[int64]*schemapb.FieldSchema) ([]*schemapb.FieldData, error) {
 	fieldsData, err := arrowconv.ArrowFieldsToProto(rec, fieldSchemaMap)
 	if err != nil {
 		return nil, err
@@ -247,16 +258,18 @@ func fetchFieldsArrow(
 	for _, fd := range fieldsData {
 		fd.FieldName = ""
 	}
-	ret.FieldsData = fieldsData
+	return fieldsData, nil
+}
 
-	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+func assembleArrowFields(fields []*schemapb.FieldData, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults, maxOutputSize int64) error {
+	ret.FieldsData = fields
 	var retSize int64
 	for _, fd := range ret.FieldsData {
 		retSize += int64(proto.Size(fd))
 	}
 	if retSize > maxOutputSize {
 		ret.FieldsData = nil
-		return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+		return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
 	}
 
 	if merged.ElementLevel {
@@ -264,7 +277,7 @@ func fetchFieldsArrow(
 			ret.ElementIndices = append(ret.ElementIndices, sel.ElementIndices)
 		}
 	}
-	return []any{ret}, nil
+	return nil
 }
 
 // fetchFieldsProto retrieves fields via per-segment RetrieveByOffsets (proto
@@ -283,31 +296,30 @@ func fetchFieldsProto(
 	}
 
 	segmentResults := make([]*segcorepb.RetrieveResults, len(validSegments))
-	futures := make([]*conc.Future[any], 0, len(groups))
-	for segIdx, offsets := range groups {
-		idx := segIdx
-		future := GetSQPool().Submit(func() (any, error) {
-			var r *segcorepb.RetrieveResults
-			var err error
-			if err := doOnSegment(ctx, manager, validSegments[idx], func(ctx context.Context, segment Segment) error {
-				r, err = segment.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{
-					RetrievePlan: retrievePlan,
-					Offsets:      offsets,
-				})
-				return err
-			}); err != nil {
-				return nil, err
-			}
+	fetch := func(ctx context.Context, idx int) error {
+		return doOnSegment(ctx, manager, validSegments[idx], func(ctx context.Context, segment Segment) error {
+			r, err := segment.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{
+				RetrievePlan: retrievePlan, Offsets: groups[idx],
+			})
 			segmentResults[idx] = r
-			return nil, nil
+			return err
 		})
-		futures = append(futures, future)
 	}
-
+	futures := make([]*conc.Future[any], 0, len(groups))
+	for idx := range groups {
+		futures = append(futures, GetSQPool().Submit(func() (any, error) { return nil, fetch(ctx, idx) }))
+	}
 	if err := conc.BlockOnAll(futures...); err != nil {
 		return nil, err
 	}
 
+	if err := assembleFetchedFields(segmentResults, merged, ret); err != nil {
+		return nil, err
+	}
+	return []any{ret}, nil
+}
+
+func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults) error {
 	for _, r := range segmentResults {
 		if r != nil && len(r.GetFieldsData()) != 0 {
 			ret.FieldsData = typeutil.PrepareResultFieldData(r.GetFieldsData(), int64(len(merged.Selections)))
@@ -316,7 +328,7 @@ func fetchFieldsProto(
 	}
 
 	if ret.FieldsData == nil {
-		return []any{ret}, nil
+		return nil
 	}
 
 	idxComputers := make([]*typeutil.FieldDataIdxComputer, len(segmentResults))
@@ -341,7 +353,7 @@ func fetchFieldsProto(
 		segmentResOffset[sel.SegmentIndex]++
 
 		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 	}
 
@@ -351,7 +363,7 @@ func fetchFieldsProto(
 		}
 	}
 
-	return []any{ret}, nil
+	return nil
 }
 
 // fetchFieldsAsRecord retrieves field data for the selected rows as a

@@ -1,0 +1,279 @@
+package viewquery
+
+import (
+	"context"
+	"slices"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/internal/views/execution"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
+	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+type coordinator struct {
+	provider  SegmentHandleProvider
+	optimizer optimizer.LocalOptimizer
+	scheduler *sq.SQScheduler
+}
+
+func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
+	return &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+}
+
+func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
+	return CountRows(ctx, f.provider, req)
+}
+
+// CountRows serves both the Phase 2 RPC and the growing contribution in GetQueryPlan.
+func CountRows(ctx context.Context, provider SegmentHandleProvider, req *viewpb.StatisticsOnViewRequest) (int64, error) {
+	scope := readScope(req.ShardId, req.Version, req.Mvcc, req.PartitionIds)
+	opened, err := provider.OpenScope(ctx, scope)
+	if err != nil {
+		return 0, err
+	}
+	defer opened.Release()
+	reads, err := opened.Pin(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer reads.Release()
+	var rows int64
+	for _, seg := range reads.Segments {
+		if err := context.Cause(ctx); err != nil {
+			return 0, err
+		}
+		rows += seg.Segment.RowNum()
+	}
+	return rows, nil
+}
+
+// optimizeAndPin runs in the RPC goroutine while the selected View is leased.
+func optimizeAndPin[T any](ctx context.Context, provider SegmentHandleProvider, scope ReadScope, req T, optimize func(context.Context, T, optimizer.LocalSegmentScope) (optimizer.LocalOptimization, error), reportPruned bool) (*sq.PinnedSegments, []int64, error) {
+	opened, err := provider.OpenScope(ctx, scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer opened.Release()
+	timer := workerQueryOptimize.Begin()
+	plan, err := optimize(ctx, req, opened.Local)
+	timer.End(err)
+	if err != nil {
+		return nil, nil, err
+	}
+	reads, err := opened.Pin(ctx, plan.SegmentSelection)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reportPruned {
+		return reads, opened.Local.PrunedSegmentIDs(plan.SegmentSelection), nil
+	}
+	return reads, nil, nil
+}
+
+func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewRequest) (_ *internalpb.SearchResults, err error) {
+	timer := workerQueryTotal.Begin()
+	defer timer.EndError(&err)
+	input := req.LegacyReq
+	requests := []*internalpb.SearchRequest{input}
+	if input.IsAdvanced {
+		if len(req.SubSelections) != 0 && len(req.SubSelections) != len(input.SubReqs) {
+			return nil, merr.WrapErrServiceInternalMsg("hybrid segment selections do not match subrequests")
+		}
+		requests, err = BuildSubSearchRequests(input)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// The optimizer and pinned timestamp use private fields; vectors and plan bytes are read-only.
+		requests[0] = shallowcopy.Message(input)
+	}
+	results := make([]*internalpb.SearchResults, len(requests))
+	pruned := make([][]int64, len(requests))
+	inputs := make([]sq.SearchSegmentsInput, 0, len(requests))
+	indices := make([]int, 0, len(requests))
+	var h *sq.SQHandle
+	defer func() {
+		for _, in := range inputs {
+			in.Prepared.Release()
+			in.Reads.Release()
+		}
+		if h != nil {
+			if err != nil {
+				err = h.Fail(err)
+			}
+			h.Close()
+		}
+	}()
+	for i, search := range requests {
+		if input.IsAdvanced && input.SubReqs[i].GetSkip() {
+			results[i] = emptySearchResults(search)
+			continue
+		}
+		scope := readScope(req.ShardId, req.Version, req.Mvcc, search.PartitionIDs)
+		scope.SchemaVersion = &search.SchemaVersion
+		scope.SkipGrowing = search.IgnoreGrowing
+		scope.Selection = subSelection(req, i)
+		acquire := workerQueryAcquire.Begin()
+		reads, excluded, err := optimizeAndPin(ctx, f.provider, scope, search, f.optimizer.OptimizeSearch, req.ExecutionOptions.GetFilterOnly())
+		pruned[i] = excluded
+		acquire.End(err)
+		if err != nil {
+			return nil, err
+		}
+		if len(reads.Segments) == 0 {
+			reads.Release()
+			results[i] = emptySearchResults(search)
+			continue
+		}
+		if h == nil {
+			begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "search", RequestID: input.ReqID, Username: input.Username}})
+			if err != nil {
+				reads.Release()
+				return nil, err
+			}
+			h = begin.Payload
+		}
+		search.MvccTimestamp = reads.ReadTimestamp
+		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
+		prepared, err := execution.PrepareViewSearch(ctx, reads.Collection, plan, f.scheduler.NodeID())
+		if err != nil {
+			reads.Release()
+			return nil, err
+		}
+		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
+		indices = append(indices, i)
+	}
+	var scans []*sq.Future[sq.SearchCandidates]
+	if len(inputs) > 0 {
+		scans, err = h.SubmitSubSearchSegments(sq.SQInput[[]sq.SearchSegmentsInput]{Payload: inputs})
+		if err != nil {
+			return nil, err
+		}
+		// Submission now owns the plans and holds its own reference to each read set.
+		for _, in := range inputs {
+			in.Reads.Release()
+		}
+		inputs = nil
+	}
+	execute := workerQueryExecute.Begin()
+	defer execute.EndError(&err)
+	for slot, scan := range scans {
+		i := indices[slot]
+		results[i], err = finishSearch(h, scan)
+		if err != nil {
+			return nil, err
+		}
+		if input.IsAdvanced && !merr.Ok(results[i].GetStatus()) {
+			return nil, merr.Error(results[i].GetStatus())
+		}
+	}
+	for i, ids := range pruned {
+		if len(ids) > 0 {
+			// Keep sibling results independent when scans share a merged result.
+			result := results[i]
+			result.SealedSegmentIDsSearched = slices.Concat(result.SealedSegmentIDsSearched, ids)
+			result.FilterValidCounts = append(slices.Clip(result.FilterValidCounts), make([]int64, len(ids))...)
+		}
+	}
+	if input.IsAdvanced {
+		return assembleAdvancedSearchResults(results), nil
+	}
+	return results[0], nil
+}
+
+func await[T any](f *sq.Future[T], err error) (out sq.SQOutput[T], _ error) {
+	if err != nil {
+		return out, err
+	}
+	return f.Await()
+}
+
+func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+	in := req.LegacyReq
+	scope := readScope(req.ShardId, req.Version, req.Mvcc, in.PartitionIDs)
+	scope.SchemaVersion = &in.SchemaVersion
+	scope.Selection = req.SegmentSelection
+	query := proto.CloneOf(in)
+	reads, _, err := optimizeAndPin(ctx, f.provider, scope, query, f.optimizer.OptimizeRetrieve, false)
+	if err != nil {
+		return nil, err
+	}
+	defer reads.Release()
+	if len(reads.Segments) == 0 {
+		return emptyQueryResults(), nil
+	}
+	query.MvccTimestamp = reads.ReadTimestamp
+	plan := &querypb.QueryRequest{Req: query, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope}
+	begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "query", RequestID: query.ReqID, Username: query.Username}})
+	if err != nil {
+		return nil, err
+	}
+	h := begin.Payload
+	defer h.Close()
+	rows, err := await(h.SubmitQuerySegments(sq.SQInput[sq.QuerySegmentsInput]{Payload: sq.QuerySegmentsInput{Reads: reads, Plan: plan}}))
+	if err != nil {
+		return nil, err
+	}
+	reduced, err := await(h.SubmitQueryReduce(sq.SQInput[*sq.QueryCandidates]{Payload: rows.Payload}))
+	if err != nil {
+		return nil, err
+	}
+	if reduced.Payload.NeedsFetch() {
+		_, err := await(h.SubmitFetchFields(sq.SQInput[sq.FieldSelection]{Payload: reduced.Payload}))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return reduced.Payload.Result(), nil
+}
+
+func finishSearch(h *sq.SQHandle, scan *sq.Future[sq.SearchCandidates]) (*internalpb.SearchResults, error) {
+	candidates, err := scan.Await()
+	if err != nil {
+		return nil, err
+	}
+	if filter := candidates.Payload.FilterResult(); filter != nil {
+		return filter, nil
+	}
+	if candidates.Payload.NeedsLocalRefine() {
+		selected, err := await(h.SubmitRefineSelection(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}))
+		if err != nil {
+			return nil, err
+		}
+		candidates, err = await(h.SubmitLocalRefine(sq.SQInput[sq.RefineSelection]{Payload: selected.Payload}))
+		if err != nil {
+			return nil, err
+		}
+	}
+	hits, err := await(h.SubmitSearchReduce(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}))
+	if err != nil {
+		return nil, err
+	}
+	if hits.Payload.ReadyResult != nil {
+		return hits.Payload.ReadyResult, nil
+	}
+	if hits.Payload.NeedsRerankInputs() {
+		if _, err := await(h.SubmitRerankInputs(sq.SQInput[sq.SearchHits]{Payload: hits.Payload})); err != nil {
+			return nil, err
+		}
+	}
+	if hits.Payload.NeedsRerank() {
+		hits, err = await(h.SubmitRerank(sq.SQInput[sq.SearchHits]{Payload: hits.Payload}))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hits.Payload.NeedsFetch() {
+		if _, err = await(h.SubmitFetchFields(sq.SQInput[sq.FieldSelection]{Payload: hits.Payload})); err != nil {
+			return nil, err
+		}
+	}
+	out, err := await(h.SubmitSearchResult(sq.SQInput[sq.SearchHits]{Payload: hits.Payload}))
+	return out.Payload, err
+}

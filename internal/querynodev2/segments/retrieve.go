@@ -84,17 +84,48 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 		opt(&o)
 	}
 
-	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, len(segments), plan.ShouldIgnoreNonPk()))
+	read := NewSegmentRetriever(req, plan, len(segments), segType, o.forceArrow)
+	retriever := func(ctx context.Context, seg Segment) error {
+		result, err := read(ctx, seg)
+		if err == nil {
+			resultCh <- result
+		}
+		return err
+	}
+
+	err := doOnSegments(ctx, mgr, segments, retriever)
+	close(resultCh)
+
+	results := make([]RetrieveSegmentResult, 0, len(segments))
+	for r := range resultCh {
+		results = append(results, r)
+	}
+	if err != nil {
+		// Drain first, then release. The segments that DID succeed have
+		// already pushed their results, and on the Arrow path each one holds a
+		// cdata-imported record whose C memory is freed by a release callback,
+		// not by the GC -- so returning without draining leaks the entire
+		// payload of every surviving segment. A canceled context or a segment
+		// released mid-query is routine, so this accumulates.
+		ReleaseRecords(results)
+		return nil, err
+	}
+	return results, nil
+}
+
+// NewSegmentRetriever prepares the shared plan against the entire selection.
+func NewSegmentRetriever(req *querypb.QueryRequest, plan *RetrievePlan, count int, segType SegmentType, forceArrow bool) func(context.Context, Segment) (RetrieveSegmentResult, error) {
+	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))
 	// A local, not a field on the shared plan type: nothing outside this
 	// function reads it, and it is never passed to C.
-	useArrow := shouldUseArrowTransport(req, plan, o.forceArrow)
+	useArrow := shouldUseArrowTransport(req, plan, forceArrow)
 
 	label := metrics.SealedSegmentLabel
 	if segType == commonpb.SegmentState_Growing {
 		label = metrics.GrowingSegmentLabel
 	}
 
-	retriever := func(ctx context.Context, s Segment) error {
+	return func(ctx context.Context, s Segment) (RetrieveSegmentResult, error) {
 		tr := timerecord.NewTimeRecorder("retrieveOnSegments")
 		var (
 			result *segcorepb.RetrieveResults
@@ -107,7 +138,7 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 			result, err = s.Retrieve(ctx, plan)
 		}
 		if err != nil {
-			return err
+			return RetrieveSegmentResult{}, err
 		}
 
 		if mlog.LevelEnabled(mlog.DebugLevel) && req.GetReq().GetIsCount() {
@@ -134,34 +165,25 @@ func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, s
 				}
 			}
 		}
-		resultCh <- RetrieveSegmentResult{
+		res := RetrieveSegmentResult{
 			Result:  result,
 			Segment: s,
 			Record:  record,
 		}
 		metrics.QueryNodeSQSegmentLatency.WithLabelValues(paramtable.GetStringNodeID(),
 			contextutil.GetQueryLabel(ctx), label).Observe(float64(tr.ElapseSpan().Microseconds()) / 1000.0)
-		return nil
+		return res, nil
 	}
+}
 
-	err := doOnSegments(ctx, mgr, segments, retriever)
-	close(resultCh)
-
-	results := make([]RetrieveSegmentResult, 0, len(segments))
-	for r := range resultCh {
-		results = append(results, r)
-	}
-	if err != nil {
-		// Drain first, then release. The segments that DID succeed have
-		// already pushed their results, and on the Arrow path each one holds a
-		// cdata-imported record whose C memory is freed by a release callback,
-		// not by the GC -- so returning without draining leaks the entire
-		// payload of every surviving segment. A canceled context or a segment
-		// released mid-query is routine, so this accumulates.
-		ReleaseRecords(results)
-		return nil, err
-	}
-	return results, nil
+// RetrievePinned visits one exact read, preserving lazy load and retry semantics.
+func RetrievePinned(ctx context.Context, seg Segment, read func(context.Context, Segment) (RetrieveSegmentResult, error)) (res RetrieveSegmentResult, err error) {
+	err = doOnSegment(ctx, nil, seg, func(ctx context.Context, s Segment) error {
+		var readErr error
+		res, readErr = read(ctx, s)
+		return readErr
+	})
+	return
 }
 
 // getCountRet extracts the count(*) value from a per-segment retrieve result.

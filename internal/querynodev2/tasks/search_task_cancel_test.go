@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -440,7 +441,7 @@ func TestFinishUnrunTellsEachRequestItsReasonAndCountsNothing(t *testing.T) {
 	member := newGroupMember(context.Background(), 2)
 	require.True(t, owner.Merge(member))
 	groupSize := metrics.QueryNodeSearchGroupSize.WithLabelValues(fmt.Sprint(owner.GetNodeID()))
-	before := histogramSampleCount(t, groupSize)
+	before := executiontest.HistogramSampleCount(t, groupSize)
 
 	cancelOwner()
 	cleared := errors.New("read task queue cleared by an administrator")
@@ -450,13 +451,13 @@ func TestFinishUnrunTellsEachRequestItsReasonAndCountsNothing(t *testing.T) {
 	assert.ErrorIs(t, waitResult(t, member), cleared, "the member is told the queue was cleared")
 	assertNotNotified(t, owner)
 	assertNotNotified(t, member)
-	assert.Equal(t, before, histogramSampleCount(t, groupSize), "a group that never ran is not counted")
+	assert.Equal(t, before, executiontest.HistogramSampleCount(t, groupSize), "a group that never ran is not counted")
 
 	// The same histogram does move when a group is finished by the executor,
 	// so the assertion above is not vacuous.
 	ran := newGroupMember(context.Background(), 1)
 	ran.Done(nil)
-	assert.Equal(t, before+1, histogramSampleCount(t, groupSize))
+	assert.Equal(t, before+1, executiontest.HistogramSampleCount(t, groupSize))
 }
 
 func TestSearchTaskCanBeFinishedUnrunThroughTheSchedulerInterface(t *testing.T) {

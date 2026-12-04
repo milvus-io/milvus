@@ -72,3 +72,11 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 	}
 	return w.queryViewHandler, nil
 }
+
+func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	h, err := w.queryViewTaskHandler(scope.ShardID)
+	if err != nil {
+		return nil, err
+	}
+	return h.OpenScope(ctx, scope)
+}

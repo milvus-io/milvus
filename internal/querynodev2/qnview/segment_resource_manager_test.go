@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -41,8 +42,9 @@ func (*resourceTestLoader) PrepareReadState(context.Context, TransformSegment, s
 
 type resourceTestRead struct{ segments.Segment }
 
-func (*resourceTestRead) RetainReadState() func() { panic("unpatched") }
-func (*resourceTestRead) ReleaseReadState()       { panic("unpatched") }
+func (*resourceTestRead) PKCandidate() pkoracle.Candidate { return nil }
+func (*resourceTestRead) RetainReadState() func()         { panic("unpatched") }
+func (*resourceTestRead) ReleaseReadState()               { panic("unpatched") }
 
 type resourceTestMetadata struct{}
 
@@ -822,5 +824,34 @@ func TestSegmentResourceReleaseDuringFailedPreparationPreservesSiblingSnapshot(t
 		require.EqualValues(t, 1, f.gets.Load())
 		require.EqualValues(t, 2, f.loads.Load())
 		f.drop(t, sibling)
+	})
+}
+
+func TestMergedSearchBorrowOutlivesViewAndOwner(t *testing.T) {
+	mockey.PatchConvey("only the last borrower releases the pinned read", t, func() {
+		f := setupResourceTest(t, nil)
+		old := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		first, err := f.manager.AcquireSealedSegmentHandles(t.Context(), old.Key, old.View, 0)
+		require.NoError(t, err)
+		second, err := f.manager.AcquireSealedSegmentHandles(t.Context(), old.Key, old.View, 0)
+		require.NoError(t, err)
+		require.NotZero(t, SearchReadIdentity(first[0]))
+		require.Equal(t, SearchReadIdentity(first[0]), SearchReadIdentity(second[0]))
+		next := f.acquire(2, 2, 2)
+		f.await(t, 2)
+		newer, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 0)
+		require.NoError(t, err)
+		require.NotEqual(t, SearchReadIdentity(first[0]), SearchReadIdentity(newer[0]))
+		release := BorrowSearchHandle(first[0])
+		dropped := f.beginDrop(old)
+		first[0].Release()
+		first[0].Release()
+		second[0].Release()
+		requireDropPending(t, dropped)
+		release()
+		awaitShutdown(t, dropped)
+		newer[0].Release()
+		f.drop(t, next)
 	})
 }

@@ -680,6 +680,7 @@ func registerStreamingCoord(registry *prometheus.Registry) {
 
 // RegisterStreamingNode registers streaming node metrics
 func RegisterStreamingNode(registry *prometheus.Registry) {
+	StreamingNodeSQScheduler.register(registry)
 	registry.MustRegister(StreamingNodeProducerTotal)
 	registry.MustRegister(StreamingNodeProduceInflightTotal)
 	registry.MustRegister(StreamingNodeConsumerTotal)

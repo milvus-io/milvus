@@ -3,138 +3,87 @@ package viewquery
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Server implements ViewQueryService as a thin provider+scheduler adapter.
-type Server struct {
+// Framework serves unary and streaming Phase 2 RPCs for either role.
+type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
-	provider  TaskProvider
-	scheduler Scheduler
+	execution  nodeExecution
+	activeRPCs atomic.Int64
+}
+type nodeExecution interface {
+	search(context.Context, *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error)
+	query(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error)
+	statistics(context.Context, *viewpb.StatisticsOnViewRequest) (int64, error)
 }
 
-func NewServer(provider TaskProvider, scheduler Scheduler) *Server {
-	return &Server{
-		provider:  provider,
-		scheduler: scheduler,
+// enterRPC counts each Phase 2 RPC through its final response, including stream sends.
+func (s *Framework) enterRPC() error {
+	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
+	for {
+		active := s.activeRPCs.Load()
+		if limit > 0 && active >= limit {
+			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
+		}
+		if s.activeRPCs.CompareAndSwap(active, active+1) {
+			return nil
+		}
 	}
 }
 
-func (s *Server) StatisticsOnView(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
 	if err := validateCommonRequestShape(req.GetShardId(), req.GetVersion(), req.GetMvcc()); err != nil {
 		return nil, err
 	}
-	rows, err := s.provider.Statistics(ctx, req)
+	rows, err := s.execution.statistics(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	return &viewpb.StatisticsOnViewResponse{RowCount: rows}, nil
 }
 
-func (s *Server) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
+	return s.searchOnView(ctx, req)
+}
+
+func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
 	}
-	var (
-		result *internalpb.SearchResults
-		err    error
-	)
-	if req.GetLegacyReq().GetIsAdvanced() {
-		result, err = s.executeAdvancedSearch(ctx, req)
-	} else {
-		result, err = s.executeSearch(ctx, req, req.GetLegacyReq(), req.GetSegmentSelection())
-	}
+	result, err := s.execution.search(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 }
 
-func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
-	legacyReq := req.GetLegacyReq()
-	if len(req.GetSubSelections()) != 0 && len(req.GetSubSelections()) != len(legacyReq.GetSubReqs()) {
-		return nil, merr.WrapErrServiceInternalMsg("hybrid segment selections do not match subrequests")
+func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
 	}
-	subRequests, err := BuildSubSearchRequests(legacyReq)
-	if err != nil {
-		return nil, err
-	}
-
-	results := make([]*internalpb.SearchResults, len(subRequests))
-	group, groupCtx := errgroup.WithContext(ctx)
-	for index := range subRequests {
-		group.Go(func() error {
-			if legacyReq.GetSubReqs()[index].GetSkip() {
-				results[index] = emptySearchResults(subRequests[index])
-				return nil
-			}
-			result, err := s.executeSearch(groupCtx, req, subRequests[index], subSelection(req, index))
-			if err != nil {
-				return err
-			}
-			if result == nil {
-				return merr.WrapErrServiceInternalMsg("hybrid sub-search %d returned a nil result", index)
-			}
-			if !merr.Ok(result.GetStatus()) {
-				return merr.Error(result.GetStatus())
-			}
-			results[index] = result
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	return assembleAdvancedSearchResults(results), nil
-}
-
-func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection) (retResp *internalpb.SearchResults, retErr error) {
-	totalTimer := workerQueryTotal.Begin()
-	defer totalTimer.EndError(&retErr)
-	acquireTimer := workerQueryAcquire.Begin()
-	tasks, err := s.provider.AcquireSearchSegmentTasks(
-		ctx,
-		qviews.FromProtoShardID(req.GetShardId()),
-		qviews.FromProtoQueryViewVersion(req.GetVersion()),
-		req.GetMvcc(),
-		searchReq,
-		selection,
-	)
-	acquireTimer.End(err)
-	if err != nil {
-		return nil, err
-	}
-	defer tasks.Release()
-	if len(tasks.Tasks()) == 0 {
-		return emptySearchResults(searchReq), nil
-	}
-
-	if req.GetExecutionOptions() != nil {
-		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
-	}
-	executeTimer := workerQueryExecute.Begin()
-	result, err := s.scheduler.Search(ctx, tasks)
-	executeTimer.End(err)
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	defer s.activeRPCs.Add(-1)
 	initial, err := stream.Recv()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -156,7 +105,7 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
-	response, err := s.SearchOnView(stream.Context(), request)
+	response, err := s.searchOnView(stream.Context(), request)
 	if err != nil {
 		return err
 	}
@@ -175,31 +124,19 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 	return nil
 }
 
-func (s *Server) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
 	return s.queryOnView(ctx, req)
 }
 
-func (s *Server) queryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+func (s *Framework) queryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	if err := validateQueryRequest(req); err != nil {
 		return nil, err
 	}
-	tasks, err := s.provider.AcquireQuerySegmentTasks(
-		ctx,
-		qviews.FromProtoShardID(req.GetShardId()),
-		qviews.FromProtoQueryViewVersion(req.GetVersion()),
-		req.GetMvcc(),
-		req.GetLegacyReq(),
-		req.GetSegmentSelection(),
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer tasks.Release()
-	if len(tasks.Tasks()) == 0 {
-		return &viewpb.QueryOnViewResponse{LegacyResults: emptyQueryResults()}, nil
-	}
-
-	result, err := s.scheduler.Query(ctx, tasks)
+	result, err := s.execution.query(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -214,12 +151,17 @@ func subSelection(req *viewpb.SearchOnViewRequest, index int) *viewpb.SegmentSel
 }
 
 var (
-	workerQueryTotal   = stage.New("worker", "Search", "total")
-	workerQueryAcquire = stage.New("worker", "Search", "acquire_tasks")
-	workerQueryExecute = stage.New("worker", "Search", "execute_tasks")
+	workerQueryOptimize = stage.New("worker", "query_acquire", "local_optimize")
+	workerQueryTotal    = stage.New("worker", "Search", "total")
+	workerQueryAcquire  = stage.New("worker", "Search", "acquire_tasks")
+	workerQueryExecute  = stage.New("worker", "Search", "execute_tasks")
 )
 
-func (s *Server) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
+	}
+	defer s.activeRPCs.Add(-1)
 	initial, err := stream.Recv()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
