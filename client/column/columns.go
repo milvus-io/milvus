@@ -169,6 +169,17 @@ func normalizeFieldDataRange(fieldName string, start, end, logicalLen int) (int,
 	return start, end, nil
 }
 
+// vectorRows computes the logical row count of a flat vector slice given the
+// per-row byte/element size. A non-positive row size (e.g. Dim == 0 carried by
+// a malformed server response) yields 0 rows instead of a division-by-zero
+// panic.
+func vectorRows(dataLen, rowSize int) int {
+	if rowSize <= 0 {
+		return 0
+	}
+	return dataLen / rowSize
+}
+
 func parseArrayData(fieldName string, elementType schemapb.DataType, fieldDataList []*schemapb.ScalarField, validData []bool, begin, end int) (Column, error) {
 	if elementType == schemapb.DataType_Array {
 		return parseNestedArrayData(fieldName, fieldDataList, validData, begin, end)
@@ -857,7 +868,7 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 		}
 
 		if end < 0 {
-			end = len(data) / dim
+			end = vectorRows(len(data), dim)
 		}
 		vector := make([][]float32, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -909,7 +920,7 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 		}
 
 		if end < 0 {
-			end = len(data) / blen
+			end = vectorRows(len(data), blen)
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -958,7 +969,7 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 		}
 
 		if end < 0 {
-			end = len(data) / bytePerRow
+			end = vectorRows(len(data), bytePerRow)
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -1007,7 +1018,7 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 		}
 
 		if end < 0 {
-			end = len(data) / bytePerRow
+			end = vectorRows(len(data), bytePerRow)
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -1108,7 +1119,7 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 		}
 
 		if end < 0 {
-			end = len(data) / dim
+			end = vectorRows(len(data), dim)
 		}
 		vector := make([][]int8, 0, end-begin)
 		for i := begin; i < end; i++ {
