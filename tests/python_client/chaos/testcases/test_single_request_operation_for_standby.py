@@ -8,6 +8,7 @@ from chaos.chaos_commons import assert_statistic
 from chaos.checker import (
     CollectionCreateChecker,
     DeleteChecker,
+    EventRecords,
     FlushChecker,
     IndexCreateChecker,
     InsertChecker,
@@ -18,6 +19,7 @@ from chaos.checker import (
 from common.common_type import CaseLabel
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
+from utils.util_common import parse_duration_seconds
 from utils.util_k8s import get_milvus_deploy_tool, get_milvus_instance_name, record_time_when_standby_activated
 from utils.util_log import test_log as log
 
@@ -87,26 +89,27 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
+        event_records = EventRecords()
         c_name = None
+        event_records.insert("init_health_checkers", "start")
         self.init_health_checkers(collection_name=c_name)
+        event_records.insert("init_health_checkers", "finished")
         cc.start_monitor_threads(self.health_checkers)
         log.info("*********************Load Start**********************")
-        # wait request_duration
-        request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-        if request_duration[-1] == "+":
-            request_duration = request_duration[:-1]
-        request_duration = eval(request_duration)
         # start a thread to record the time when standby is activated
         t = threading.Thread(
             target=record_time_when_standby_activated,
             args=(self.milvus_ns, self.release_name, target_component),
-            kwargs={"timeout": request_duration // 2},
+            kwargs={"timeout": int(request_duration_seconds) // 2},
             daemon=True,
         )
         t.start()
         log.info("start a thread to reset health_checkers when standby is activated")
+        event_records.insert("init_chaos", "ready")
+        step_seconds = int(request_duration_seconds) // 10
         for i in range(10):
-            sleep(request_duration // 10)
+            sleep(step_seconds)
             for k, v in self.health_checkers.items():
                 v.check_result()
         if is_check:

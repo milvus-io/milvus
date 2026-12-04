@@ -11,7 +11,7 @@ from chaos import chaos_commons as cc
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import parse_duration_seconds, wait_signal_to_apply_chaos
+from utils.util_common import format_duration_seconds, parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import (
     get_etcd_followers,
     get_etcd_leader,
@@ -111,6 +111,8 @@ class TestChaosApply:
         chaos_config["metadata"]["name"] = f"test-{target_pod.replace('_', '-')}-{chaos_type}-{int(time.time())}"
         meta_name = chaos_config.get("metadata", None).get("name", None)
         chaos_config["spec"]["selector"]["pods"] = {self.milvus_ns: target_pod_list}
+        if "duration" in chaos_config.get("spec", {}):
+            chaos_config["spec"]["duration"] = format_duration_seconds(chaos_duration_seconds)
         if chaos_config["spec"].get("action") == "container-kill":
             pod_container_names = get_pod_container_names(self.milvus_ns, target_pod_list)
             container_names = []
