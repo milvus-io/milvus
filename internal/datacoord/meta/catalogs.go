@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
@@ -37,6 +38,7 @@ type PartitionStatsPublication interface {
 // SegmentIndexCatalog is what the manifest commit path and the segment
 // readiness predicate need from the index meta. indexMeta implements it.
 type SegmentIndexCatalog interface {
+	SetIndexFileResolver(*Meta)
 	// SetCollectionSchemaGetter binds the local schema cache before recovery.
 	SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema)
 
@@ -56,6 +58,7 @@ type SegmentIndexCatalog interface {
 	// HasBuildInfo reports whether a SegmentIndex record for the build ID is in memory.
 	HasBuildInfo(buildID int64) bool
 	GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool)
+	RetainReplacedIndexFiles(segmentID int64, entry packed.ManifestIndexInfo)
 	NotifyManifestIndexMigration(record *model.SegmentIndex)
 	// LockBuildIDs takes the write lock of each build ID, in ascending order
 	// after removing duplicates, so overlapping callers cannot deadlock.

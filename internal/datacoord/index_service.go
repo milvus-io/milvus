@@ -1357,6 +1357,18 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 		}
 	}
 	for i, segID := range segmentIDs {
+		if !s.indexMeta.UsesSegmentSummaries() {
+			segmentInfo, err := s.getLegacySegmentIndexInfos(ctx, req.GetCollectionID(), segID, segmentsIndexes[segID])
+			if errors.Is(err, meta.ErrSegmentManifestStale) && ctx.Err() == nil {
+				tasks := s.indexMeta.GetSegmentIndexTasks(req.GetCollectionID(), segID)
+				segmentInfo, err = s.getLegacySegmentIndexInfos(ctx, req.GetCollectionID(), segID, tasks)
+			}
+			if err != nil {
+				return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
+			}
+			ret.SegmentInfo[segID] = segmentInfo
+			continue
+		}
 		segIdxes := segmentsIndexes[segID]
 		summarySegment := pinned[i]
 		ret.SegmentInfo[segID] = &indexpb.SegmentInfo{
@@ -1400,6 +1412,48 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 	}
 
 	return ret, nil
+}
+
+func (s *Server) getLegacySegmentIndexInfos(ctx context.Context, collectionID, segmentID int64, indexes map[UniqueID]*model.SegmentIndex) (*indexpb.SegmentInfo, error) {
+	result := &indexpb.SegmentInfo{
+		CollectionID: collectionID,
+		SegmentID:    segmentID,
+		EnableIndex:  len(indexes) != 0,
+		IndexInfos:   make([]*indexpb.IndexFilePathInfo, 0, len(indexes)),
+	}
+	var descriptor *datapb.SegmentInfo
+	for _, record := range indexes {
+		if record.IndexState != commonpb.IndexState_Finished {
+			continue
+		}
+		if descriptor == nil && record.NumIndexFiles() > 0 && (record.ManifestPublished || metautil.IsSegmentRooted(record.IndexStorePathVersion)) {
+			segment := s.meta.GetSegment(ctx, segmentID)
+			if segment == nil {
+				return nil, merr.WrapErrSegmentNotFound(segmentID, "cannot resolve index files")
+			}
+			descriptor = segment.SegmentInfo
+		}
+		files, err := s.meta.SegmentIndexFilePaths(ctx, record, descriptor)
+		if err != nil {
+			return nil, err
+		}
+		params := s.indexMeta.GetIndexParams(collectionID, record.IndexID)
+		params = append(params, s.indexMeta.GetTypeParams(collectionID, record.IndexID)...)
+		if record.LegacyRowDomain {
+			params = append(params[:len(params):len(params)], &commonpb.KeyValuePair{
+				Key:   common.LegacyRowDomainKey,
+				Value: "true",
+			})
+		}
+		definition := &indexpb.IndexInfo{
+			FieldID:   s.indexMeta.GetFieldIDByIndexID(collectionID, record.IndexID),
+			IndexName: s.indexMeta.GetIndexNameByID(collectionID, record.IndexID),
+		}
+		info := indexFilePathInfo(segmentID, record, definition, params)
+		info.IndexFilePaths = files
+		result.IndexInfos = append(result.IndexInfos, info)
+	}
+	return result, nil
 }
 
 // projectIndexResourceInfo includes only the metadata needed by resource preflight.

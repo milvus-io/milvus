@@ -344,14 +344,14 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 	})))
 	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
 	require.Equal(t, []int64{3}, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
-	discover := mockey.Mock((*GarbageCollector).GetDroppedSegmentIndexFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, GcBlockReason) {
-			return im.GetAllSegmentIndexSummaries(segmentID), map[string]struct{}{"index": {}}, GcNotBlocked
+	discover := mockey.Mock((*GarbageCollector).GetDroppedSegmentIndexes).To(
+		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, DroppedSegmentIndexes, GcBlockReason) {
+			return im.GetAllSegmentIndexSummaries(segmentID), DroppedSegmentIndexes{attempts: map[indexAttempt]struct{}{{buildID: 20}: {}}}, GcNotBlocked
 		}).Build()
 	defer discover.UnPatch()
 	remove := mockey.Mock((*GarbageCollector).RemoveDroppedSegmentFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}) error {
-			require.Contains(t, files, "index")
+		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, indexes DroppedSegmentIndexes) error {
+			require.Contains(t, indexes.attempts, indexAttempt{buildID: 20})
 			require.Empty(t, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
 			return merr.ErrServiceUnavailable
 		}).Build()

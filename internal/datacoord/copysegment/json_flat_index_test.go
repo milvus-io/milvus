@@ -142,7 +142,11 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 				s.Require().True(flatInstalled, "published flat artifacts need an ownership record for GC")
 				s.True(flat.ManifestPublished)
 				s.Equal(commonpb.IndexState_Finished, flat.IndexState)
-				s.Equal([]string{"json-flat.bin"}, flat.IndexFileKeys)
+				s.Empty(flat.IndexFileKeys)
+				s.EqualValues(1, flat.IndexFileCount)
+				fileKeys, err := m.ResolveIndexFileKeys(ctx, nil, flat)
+				s.Require().NoError(err)
+				s.Equal([]string{"json-flat.bin"}, fileKeys)
 				_, vectorInstalled := im.GetIndexJob(9001)
 				s.True(vectorInstalled, "ordinary indexes must still be installed")
 			}

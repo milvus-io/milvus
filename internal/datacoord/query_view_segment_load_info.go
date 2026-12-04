@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
@@ -50,6 +51,10 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	})
 	load := func(i int, segmentID int64) {
 		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, liveIndexes, segmentIndexes[segmentID], indexMode)
+		if !summaryMode && errors.Is(err, meta.ErrSegmentManifestStale) && ctx.Err() == nil {
+			tasks := s.indexMeta.GetSegmentIndexTasks(collectionID, segmentID)
+			info, indexes, err = s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, liveIndexes, tasks, indexMode)
+		}
 		results[i] = &querypb.QueryViewSegmentLoadInfoResult{
 			SegmentID: segmentID, Status: merr.Status(err), LoadInfo: info, ManifestIndexes: indexes,
 		}
@@ -96,7 +101,7 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 			includeIndexFiles = false
 		case indexMode == types.QueryViewIndexResolveLocally && segment.GetStorageVersion() == storage.StorageV3 &&
 			segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetManifestPath() != "":
-			manifestIndexes, err = s.packQueryViewManifestIndexes(segment.SegmentInfo, indexInfos, segmentIndexes)
+			manifestIndexes, err = s.packQueryViewManifestIndexes(ctx, segment.SegmentInfo, indexInfos, segmentIndexes)
 			segmentIndexes = nil
 		default:
 			segmentIndexes, err = s.meta.ResolveSegmentIndexes(ctx, segment.SegmentInfo, segmentIndexes, live)
@@ -112,13 +117,13 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	if err := binlog.DecompressBinLogs(cloned.SegmentInfo); err != nil {
 		return nil, nil, merr.Wrapf(err, "expand query view binlogs for segment %d", segmentID)
 	}
-	info, err := s.packQueryViewSegmentLoadInfo(cloned.SegmentInfo, indexInfos, segmentIndexes, includeIndexFiles)
+	info, err := s.packQueryViewSegmentLoadInfo(ctx, cloned.SegmentInfo, indexInfos, segmentIndexes, includeIndexFiles)
 	return info, manifestIndexes, err
 }
 
 // packQueryViewManifestIndexes uses the same pinned inventory and task
 // precedence as the full response. Only retained task rows need file paths.
-func (s *Server) packQueryViewManifestIndexes(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) (*querypb.QueryViewManifestIndexes, error) {
+func (s *Server) packQueryViewManifestIndexes(ctx context.Context, segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) (*querypb.QueryViewManifestIndexes, error) {
 	live := func(id int64) bool { return definitions[id] != nil }
 	records, _, err := meta.MergeSegmentIndexSummaries(segment, maps.Clone(tasks), live)
 	if err != nil {
@@ -145,8 +150,8 @@ func (s *Server) packQueryViewManifestIndexes(segment *datapb.SegmentInfo, defin
 	return result, nil
 }
 
-func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, includeIndexFiles bool) (*querypb.SegmentLoadInfo, error) {
-	fieldIndexes, err := s.packQueryViewFieldIndexInfos(segment, segmentIndexes, indexInfos, includeIndexFiles)
+func (s *Server) packQueryViewSegmentLoadInfo(ctx context.Context, segment *datapb.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, includeIndexFiles bool) (*querypb.SegmentLoadInfo, error) {
+	fieldIndexes, err := s.packQueryViewFieldIndexInfos(ctx, segment, segmentIndexes, indexInfos, includeIndexFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +179,9 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 	}
 	if segment.GetManifestPath() == "" {
 		loadInfo.Statslogs = segment.GetStatslogs()
+		if err := meta.ResolveSegmentStatsFiles(segment); err != nil {
+			return nil, err
+		}
 		loadInfo.TextStatsLogs = segment.GetTextStatsLogs()
 		loadInfo.Bm25Logs = segment.GetBm25Statslogs()
 		loadInfo.JsonKeyStatsLogs = segment.GetJsonKeyStats()
@@ -183,7 +191,7 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 	return loadInfo, nil
 }
 
-func (s *Server) packQueryViewFieldIndexInfos(segment *datapb.SegmentInfo, segmentIndexes map[int64]*model.SegmentIndex, collectionIndexByID map[int64]*indexpb.IndexInfo, includeIndexFiles bool) ([]*querypb.FieldIndexInfo, error) {
+func (s *Server) packQueryViewFieldIndexInfos(ctx context.Context, segment *datapb.SegmentInfo, segmentIndexes map[int64]*model.SegmentIndex, collectionIndexByID map[int64]*indexpb.IndexInfo, includeIndexFiles bool) ([]*querypb.FieldIndexInfo, error) {
 	if len(segmentIndexes) == 0 {
 		return nil, nil
 	}
@@ -198,7 +206,13 @@ func (s *Server) packQueryViewFieldIndexInfos(segment *datapb.SegmentInfo, segme
 		}
 		artifact := indexFilePathInfo(segment.GetID(), segmentIndex, collectionIndex, nil)
 		if includeIndexFiles {
-			filePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segmentIndex, segment)
+			var filePaths []string
+			var err error
+			if s.indexMeta.UsesSegmentSummaries() {
+				filePaths, err = meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segmentIndex, segment)
+			} else {
+				filePaths, err = s.meta.SegmentIndexFilePaths(ctx, segmentIndex, segment)
+			}
 			if err != nil {
 				return nil, merr.Wrap(err, "resolve query view index files")
 			}

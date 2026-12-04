@@ -325,6 +325,8 @@ func TestJSONFlatHistoricalRollbackPreservesOwnership(t *testing.T) {
 			record.IndexType = "INVERTED"
 			im.updateSegmentIndex(record)
 			manifests.Revisions[before][0].IndexType = record.IndexType
+			fileKeys := common.CloneStringList(manifests.Revisions[before][0].IndexFileKeys)
+			require.Len(t, fileKeys, record.NumIndexFiles())
 			inspector := NewMigrationRollbackInspector(ctx, mt)
 			kv.FailAtomicUpdate = true
 			require.True(t, inspector.runOnce(ctx))
@@ -345,15 +347,18 @@ func TestJSONFlatHistoricalRollbackPreservesOwnership(t *testing.T) {
 			rows, err = catalog.ListSegmentIndexes(ctx, record.CollectionID)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
-			record.ManifestPublished = false
-			record.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-			assert.Equal(t, record, rows[0])
+			want := model.CloneSegmentIndex(record)
+			want.ManifestPublished = false
+			want.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
+			want.IndexFileKeys = fileKeys
+			want.IndexFileCount = 0
+			assert.Equal(t, want, rows[0])
 			assert.Empty(t, manifests.BackfillEntriesAt(mt.GetSegment(ctx, record.SegmentID).GetManifestPath()))
 			manifests.FailReadsFrom()
 			restarted := BootMigrationMeta(t, catalog, record.CollectionID)
 			recovered, found := restarted.IndexCatalog.GetIndexJob(record.BuildID)
 			require.True(t, found)
-			assert.Equal(t, record, recovered)
+			assert.Equal(t, want, recovered)
 		})
 	}
 }
@@ -823,7 +828,8 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 			owned, ok := im.GetIndexJob(1000)
 			require.True(t, ok)
 			require.True(t, owned.ManifestPublished)
-			require.Equal(t, record.IndexFileKeys, owned.IndexFileKeys)
+			require.Equal(t, len(record.IndexFileKeys), owned.NumIndexFiles())
+			require.Empty(t, owned.IndexFileKeys)
 			require.Empty(t, im.GetPhysicalIndexesForCollection(1))
 			pending := &model.SegmentIndex{CollectionID: 1, SegmentID: 101, IndexID: 10, BuildID: 1001}
 			err := im.AddSegmentIndex(context.Background(), pending)
