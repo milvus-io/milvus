@@ -211,6 +211,10 @@ func (c *cluster) tasks(ctx context.Context) ([]*datapb.ShardSplitTaskInfo, erro
 	}
 	var tasks []*datapb.ShardSplitTaskInfo
 	for _, kv := range response.Kvs {
+		// Durable adoption chunks are descendants of the task's root key.
+		if strings.Contains(strings.TrimPrefix(string(kv.Key), prefix), "/") {
+			continue
+		}
 		var task datapb.ShardSplitTaskInfo
 		if err := proto.Unmarshal(kv.Value, &task); err != nil {
 			return nil, err
