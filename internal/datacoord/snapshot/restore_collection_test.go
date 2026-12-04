@@ -60,6 +60,7 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 		mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(77), nil).Build()
 		capture := &meta.CaptureBroadcastAPI{}
 		mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
+		var published *datapb.SnapshotShardRouting
 		calls := 0
 		mockey.Mock((*meta.CaptureBroadcastAPI).Broadcast).To(func(_ *meta.CaptureBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
 			calls++
@@ -67,20 +68,42 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 			restore := message.MustAsBroadcastRestoreSnapshotMessageV2(msg)
 			require.Equal(t, int64(100), restore.Header().GetCollectionId())
 			require.Equal(t, int64(77), restore.Header().GetJobId())
+			published = proto.CloneOf(restore.MustBody().GetShardRouting())
 			require.True(t, proto.Equal(body, restore.MustBody()))
 			require.ElementsMatch(t, []string{"v1", "v2"}, msg.BroadcastHeader().VChannels)
 			return &types.BroadcastAppendResult{BroadcastID: 1}, nil
 		}).Build()
 		legacy := mockey.Mock((*Manager).RestoreCollection).Return(int64(0), merr.ErrServiceInternal).Build()
 		sm := &Manager{CollectionRestorer: &rootcoord.Core{}, Allocator: &restoreAllocatorTarget{}}
-		job, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
+		snapshot := &snapshotstorage.SnapshotData{
 			Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}, Partitions: map[string]int64{"_default": 1, "p1": 2}},
-		}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+		}
+		restore := func() (int64, error) {
+			return sm.finishRestoreSnapshot(t.Context(), nil, snapshot, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+		}
+		job, err := restore()
 		require.NoError(t, err)
 		require.Equal(t, int64(77), job)
 		require.Equal(t, 1, calls)
 		require.Zero(t, legacy.Times())
 		require.False(t, cleaned, "durable broadcast owns creation resources")
+		require.Nil(t, published)
+
+		snapshot.Collection.VirtualChannelNames = []string{"z", "a"}
+		snapshot.Collection.ShardRouting = &datapb.SnapshotShardRouting{ShardModulus: 4, ChannelResidues: map[string]*datapb.Uint32List{
+			"z": {Values: []uint32{1, 3}}, "a": {Values: []uint32{0, 2}},
+		}}
+		_, err = restore()
+		require.NoError(t, err)
+		require.Equal(t, 2, calls)
+		require.EqualValues(t, 4, published.GetShardModulus())
+		require.Equal(t, []uint32{0, 2}, published.GetChannelResidues()["v1"].GetValues())
+		require.Equal(t, []uint32{1, 3}, published.GetChannelResidues()["v2"].GetValues())
+		snapshot.Collection.ShardRouting.ChannelResidues["z"].Values = []uint32{0, 3}
+		_, err = restore()
+		require.Error(t, err)
+		require.Equal(t, 2, calls, "an invalid split mapping cannot reach the WAL")
+		require.True(t, cleaned, "failed restore releases the allocated channels")
 	})
 }
 
