@@ -172,15 +172,3 @@ func TargetGenesis(msg message.ImmutableMessage) message.ImmutableCreateCollecti
 		WithVChannel(msg.VChannel()).MustBuildMutable().WithTimeTick(msg.TimeTick()).WithLastConfirmed(msg.LastConfirmedMessageID()).IntoImmutableMessage(msg.MessageID())
 	return message.MustAsImmutableCreateCollectionMessageV1(created)
 }
-
-// IsRetiredSource recognizes a terminal shard, including the interval in which
-// its sealed segment and historical schema references are still draining.
-func IsRetiredSource(meta *streamingpb.VChannelMeta) bool {
-	s := meta.GetSplit()
-	return s.GetState() == etcdpb.ShardState_ShardRetired && s.GetSourceVchannel() == meta.GetVchannel() && s.GetActivateTimeTick() > 0 && s.GetFenceTimeTick() > 0
-}
-
-func IsCompactTombstone(meta *streamingpb.VChannelMeta) bool {
-	return IsRetiredSource(meta) && meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
-		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
-}
