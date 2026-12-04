@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -1133,4 +1135,117 @@ func (suite *OpsServiceSuite) TestTransferChannelRejectsTargetOutsideReplica() {
 	})
 	suite.NoError(err)
 	suite.ErrorIs(merr.Error(resp), merr.ErrChannelNotFound)
+}
+
+func (suite *OpsServiceSuite) setupPenalizedTransferTarget(ctx context.Context) {
+	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for _, node := range []int64{1, 2} {
+		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   node,
+			Address:  "localhost",
+			Hostname: "localhost",
+		}))
+	}
+	suite.meta.Put(ctx, utils.CreateTestReplica(1, 1, []int64{1, 2}))
+	suite.meta.PutCollection(ctx, utils.CreateTestCollection(1, 1), utils.CreateTestPartition(1, 1))
+	channel := &datapb.VchannelInfo{CollectionID: 1, ChannelName: "channel-1"}
+	segment := &datapb.SegmentInfo{
+		ID:            10,
+		CollectionID:  1,
+		PartitionID:   1,
+		InsertChannel: "channel-1",
+		NumOfRows:     1,
+	}
+	suite.broker.EXPECT().GetRecoveryInfoV2(mock.Anything, int64(1)).
+		Return([]*datapb.VchannelInfo{channel}, []*datapb.SegmentInfo{segment}, nil).Maybe()
+	suite.targetMgr.UpdateCollectionNextTarget(ctx, 1)
+	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, 1)
+	suite.dist.SegmentDistManager.Update(1,
+		&meta.Segment{SegmentInfo: segment, Node: 1},
+		&meta.Segment{SegmentInfo: &datapb.SegmentInfo{
+			ID:            11,
+			CollectionID:  1,
+			PartitionID:   1,
+			InsertChannel: "channel-1",
+			NumOfRows:     1,
+		}, Node: 1},
+	)
+	suite.dist.ChannelDistManager.Update(1,
+		&meta.DmChannel{VchannelInfo: channel, Node: 1},
+		&meta.DmChannel{VchannelInfo: &datapb.VchannelInfo{CollectionID: 1, ChannelName: "channel-untracked"}, Node: 1},
+	)
+
+	suite.nodeMgr.MarkResourceExhaustion(2, time.Minute)
+	policyFactory := assign.NewAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	policyFactoryMock := mockey.Mock(assign.GetGlobalAssignPolicyFactory).Return(policyFactory).Build()
+	balancerFactory := balance.NewBalancerFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.targetMgr)
+	balancerFactoryMock := mockey.Mock(balance.GetGlobalBalancerFactory).Return(balancerFactory).Build()
+	suite.T().Cleanup(func() {
+		balancerFactoryMock.UnPatch()
+		policyFactoryMock.UnPatch()
+	})
+}
+
+func (suite *OpsServiceSuite) TestTransferSegmentRejectsPenalizedTarget() {
+	ctx := context.Background()
+	suite.setupPenalizedTransferTarget(ctx)
+
+	resp, err := suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		SegmentID:    10,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		SegmentID:    11,
+	})
+	suite.Require().NoError(err)
+	suite.True(merr.Ok(resp))
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+}
+
+func (suite *OpsServiceSuite) TestTransferChannelRejectsPenalizedTarget() {
+	ctx := context.Background()
+	suite.setupPenalizedTransferTarget(ctx)
+
+	resp, err := suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		ChannelName:  "channel-1",
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		ChannelName:  "channel-untracked",
+	})
+	suite.Require().NoError(err)
+	suite.True(merr.Ok(resp))
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
 }
