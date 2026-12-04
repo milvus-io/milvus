@@ -1183,6 +1183,8 @@ message UpdateChannelCheckpointRequest {
   string vChannel = 2; // deprecated, keep it for compatibility
   msg.MsgPosition position = 3; // deprecated, keep it for compatibility
   repeated msg.MsgPosition channel_checkpoints = 4;
+  // A source Fence completion with durable L0 and L1 publication through position.
+  int64 split_task_id = 5;
 }
 
 message ResendSegmentStatsRequest {
