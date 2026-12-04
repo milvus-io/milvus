@@ -30,6 +30,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -89,6 +90,7 @@
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
+#include "segcore/Utils.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
 #include "storage/RemoteChunkManagerSingleton.h"
@@ -596,6 +598,411 @@ TEST(test_chunk_segment, PinnedFillTargetEntryMatchesUnpinned) {
     }
     EXPECT_EQ(pinned.search_storage_cost_.scanned_total_bytes,
               unpinned.search_storage_cost_.scanned_total_bytes);
+}
+
+namespace {
+
+template <typename T>
+void
+CheckProjectIndexOnly(DataType type,
+                      const std::array<T, 5>& values,
+                      bool nullable,
+                      bool all_null = false) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", type, nullable);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateColdVectorOutputSegment(schema, vec, values.size());
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::array<bool, 5> valid{true, false, true, true, false};
+    if (all_null) {
+        valid.fill(false);
+    }
+    auto opened =
+        test::consumer::BuildScalarReader(field,
+                                          type,
+                                          "STL_SORT",
+                                          values.size(),
+                                          values.data(),
+                                          nullable ? valid.data() : nullptr);
+    auto info =
+        test::consumer::MakeLoadIndexInfo(std::move(opened), type, field.get());
+    info.load_resource_request.reset();
+    segment->LoadIndex(info);
+    ASSERT_TRUE(sealed->IndexHasRawData(field));
+    segment->DropFieldData(field);
+    ASSERT_FALSE(segment->HasFieldData(field));
+
+    const int64_t offsets[] = {3, 1, 3, 0, 4};
+    TargetBitmap validity(5, true);
+    auto output = segcore::bulk_script_field_data(
+        nullptr, field, type, offsets, 5, segment.get(), validity);
+    ASSERT_EQ(output->Length(), 5);
+    const auto* data = static_cast<const T*>(output->Data());
+    for (int64_t i = 0; i < 5; ++i) {
+        auto is_valid = !nullable || valid[offsets[i]];
+        EXPECT_EQ(validity[i], is_valid);
+        if (is_valid) {
+            EXPECT_EQ(data[i], values[offsets[i]]);
+        }
+    }
+    TargetBitmap empty_validity(0);
+    auto empty = segcore::bulk_script_field_data(
+        nullptr, field, type, nullptr, 0, segment.get(), empty_validity);
+    EXPECT_EQ(empty->Length(), 0);
+    if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>) {
+        std::array<int32_t, 7> widened;
+        widened.fill(123456789);
+        segment->bulk_subscript(nullptr,
+                                field,
+                                type,
+                                offsets,
+                                5,
+                                widened.data() + 1,
+                                validity,
+                                false);
+        EXPECT_EQ(widened.front(), 123456789);
+        EXPECT_EQ(widened.back(), 123456789);
+        for (int64_t i = 0; i < 5; ++i) {
+            bool is_valid = !nullable || valid[offsets[i]];
+            EXPECT_EQ(validity[i], is_valid);
+            if (is_valid) {
+                EXPECT_EQ(widened[i + 1], values[offsets[i]]);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(test_chunk_segment, ProjectBulkIndexOnly) {
+    for (int mode : {0, 1, 2}) {
+        bool nullable = mode != 0;
+        bool all_null = mode == 2;
+        CheckProjectIndexOnly<bool>(DataType::BOOL,
+                                    {true, false, true, false, true},
+                                    nullable,
+                                    all_null);
+        CheckProjectIndexOnly<int8_t>(
+            DataType::INT8, {-128, -1, 0, 127, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int16_t>(
+            DataType::INT16, {-32768, -1, 0, 32767, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int32_t>(
+            DataType::INT32, {-300000, -1, 0, 300000, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int64_t>(DataType::INT64,
+                                       {-9000000000, -1, 0, 9000000000, 3},
+                                       nullable,
+                                       all_null);
+        CheckProjectIndexOnly<int64_t>(DataType::TIMESTAMPTZ,
+                                       {100, 200, 300, 400, 500},
+                                       nullable,
+                                       all_null);
+        CheckProjectIndexOnly<float>(
+            DataType::FLOAT, {-3.5, -1, 0, 3.5, 3}, nullable, all_null);
+        CheckProjectIndexOnly<double>(
+            DataType::DOUBLE, {-3.5, -1, 0, 3.5, 3}, nullable, all_null);
+        CheckProjectIndexOnly<std::string>(DataType::VARCHAR,
+                                           {"",
+                                            "short",
+                                            "unused",
+                                            std::string(256, 'x'),
+                                            std::string("a\0b", 3)},
+                                           nullable,
+                                           all_null);
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkUsesQuerySnapshot) {
+    for (bool index_backed : {false, true}) {
+        constexpr int64_t rows = 8;
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto field = schema->AddDebugField("value", DataType::INT64, true);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        auto segment = CreateColdVectorOutputSegment(schema, vec, rows);
+        std::array<int64_t, rows> offsets;
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto expected =
+            segment->bulk_subscript(nullptr, field, offsets.data(), rows);
+        auto validity = GetFieldDataRowValidData(*expected);
+        auto make_index = [&](const int64_t* values) {
+            auto opened = test::consumer::BuildScalarReader(field,
+                                                            DataType::INT64,
+                                                            "STL_SORT",
+                                                            rows,
+                                                            values,
+                                                            validity.data());
+            auto info = test::consumer::MakeLoadIndexInfo(
+                std::move(opened), DataType::INT64, field.get());
+            info.load_resource_request.reset();
+            return info;
+        };
+        int64_t index_id = 0;
+        if (index_backed) {
+            auto info =
+                make_index(expected->scalars().long_data().data().data());
+            index_id = info.index_id;
+            segment->LoadIndex(info);
+            segment->DropFieldData(field);
+        }
+        auto snapshot = segment->CaptureReadSnapshot();
+        // Replay an old view explicitly; normal QN requests hold a read lease
+        // that prevents publication while they execute.
+        if (index_backed) {
+            std::array<int64_t, rows> replacement;
+            replacement.fill(987654321);
+            auto info = make_index(replacement.data());
+            info.index_id = index_id;
+            auto* sealed =
+                dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+            ASSERT_NE(sealed, nullptr);
+            sealed->TestLoadIndex(info, true, nullptr);
+            auto latest =
+                segment->bulk_subscript(nullptr, field, offsets.data(), rows);
+            for (int64_t i = 0; i < rows; ++i) {
+                if (validity[i]) {
+                    EXPECT_EQ(latest->scalars().long_data().data(i),
+                              replacement[i]);
+                }
+            }
+        } else {
+            segment->DropFieldData(field);
+        }
+        ASSERT_FALSE(segment->HasFieldData(field));
+
+        auto context = std::make_shared<exec::QueryContext>(
+            "project_snapshot",
+            segment.get(),
+            rows,
+            MAX_TIMESTAMP,
+            0,
+            0,
+            query::PlanOptions{false},
+            std::make_shared<exec::QueryConfig>());
+        OpContext op_context;
+        context->set_op_context(&op_context);
+        context->set_read_schema(schema);
+        context->set_read_snapshot(snapshot);
+        auto mvcc = std::make_shared<plan::MvccNode>(
+            "snapshot_mvcc", std::vector<plan::PlanNodePtr>{});
+        auto project = std::make_shared<plan::ProjectNode>(
+            "snapshot_project",
+            std::vector<FieldId>{field},
+            std::vector<std::string>{"value"},
+            std::vector<DataType>{DataType::INT64},
+            std::vector<plan::PlanNodePtr>{mvcc});
+        auto fragment = plan::PlanFragment(project);
+        auto output =
+            query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
+        ASSERT_NE(output, nullptr);
+        ASSERT_EQ(output->size(), rows);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(output->child(0));
+        ASSERT_NE(column, nullptr);
+        auto expected_validity = GetFieldDataRowValidData(*expected);
+        for (int64_t i = 0; i < rows; ++i) {
+            ASSERT_EQ(column->ValidAt(i), expected_validity[i]);
+            if (expected_validity[i]) {
+                EXPECT_EQ(column->ValueAt<int64_t>(i),
+                          expected->scalars().long_data().data(i));
+            }
+        }
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkGrowingFallback) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", DataType::INT8, true);
+    schema->set_primary_field_id(pk);
+    auto dataset = segcore::DataGen(schema, 8);
+    auto segment = segcore::CreateGrowingSegment(schema, empty_index_meta);
+    segment->Insert(0,
+                    8,
+                    dataset.row_ids_.data(),
+                    dataset.timestamps_.data(),
+                    std::make_shared<InsertRecordProto>(*dataset.raw_));
+    ASSERT_EQ(segment->CaptureReadSnapshot(), nullptr);
+    auto values = dataset.get_col<int8_t>(field);
+    auto valid = dataset.get_col_valid(field);
+    const int64_t offsets[] = {3, 1, 3, 0};
+    TargetBitmap validity(4);
+    auto result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT8, offsets, 4, segment.get(), validity);
+    ASSERT_EQ(result->Length(), 4);
+    auto* output = static_cast<const int8_t*>(result->Data());
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(validity[i], valid[offsets[i]]);
+        if (valid[offsets[i]]) {
+            EXPECT_EQ(output[i], values[offsets[i]]);
+        }
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkPrefersResidentFieldData) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateColdVectorOutputSegment(schema, vec, 5);
+    const int64_t offsets[] = {3, 1, 3, 0};
+    auto expected = segment->bulk_subscript(nullptr, field, offsets, 4);
+    const int64_t index_values[] = {10001, 10002, 10003, 10004, 10005};
+    auto opened = test::consumer::BuildScalarReader(
+        field, DataType::INT64, "STL_SORT", 5, index_values);
+    auto info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, field.get());
+    info.load_resource_request.reset();
+    segment->LoadIndex(info);
+    auto& config = segcore::SegcoreConfig::default_config();
+    auto original = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(original);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    TargetBitmap validity(4);
+    auto result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT64, offsets, 4, segment.get(), validity);
+    const auto* output = static_cast<const int64_t*>(result->Data());
+    EXPECT_EQ(validity.count(), 4);
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(output[i], expected->scalars().long_data().data(i));
+    }
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT64, offsets, 4, segment.get(), validity);
+    output = static_cast<const int64_t*>(result->Data());
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(output[i], index_values[offsets[i]]);
+    }
+}
+
+TEST(test_chunk_segment, ScalarRawDataRequiresValueReader) {
+    using Sealed = segcore::ChunkedSegmentSealedImpl;
+    auto& config = segcore::SegcoreConfig::default_config();
+    auto original = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(original);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    for (const std::string scenario : {"missing_index",
+                                       "predicate_only",
+                                       "missing_runtime",
+                                       "initialization_error"}) {
+        SCOPED_TRACE(scenario);
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto field = schema->AddDebugField("value", DataType::INT64);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        auto segment = CreateColdVectorOutputSegment(schema, vec, 5);
+        auto* sealed = dynamic_cast<Sealed*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        const int64_t offsets[] = {3, 1, 0};
+        auto expected = segment->bulk_subscript(nullptr, field, offsets, 3);
+        const int64_t values[] = {10, 20, 30, 40, 50};
+        auto opened = test::consumer::BuildScalarReader(
+            field,
+            DataType::INT64,
+            scenario == "predicate_only" ? "INVERTED" : "STL_SORT",
+            5,
+            values);
+        EXPECT_EQ(opened.caps.value_lookup, scenario != "predicate_only");
+        auto info = test::consumer::MakeLoadIndexInfo(
+            std::move(opened), DataType::INT64, field.get());
+        // Deliberately contradict the predicate-only index's real capability.
+        info.load_resource_request->has_raw_data = true;
+        segment->LoadIndex(info);
+        ASSERT_TRUE(sealed->IndexHasRawData(field));
+        ASSERT_TRUE(segment->HasFieldData(field));
+        auto current = sealed->TestGetPublishedStateSnapshot();
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        auto entries = runtime->indexes.Entries(field);
+        ASSERT_EQ(entries.size(), 1);
+        if (scenario == "missing_index") {
+            runtime->indexes.Drop(entries.front().key);
+        } else if (scenario == "initialization_error") {
+            runtime->indexes.Register(
+                std::make_shared<segcore::IndexInventory::Entry>(
+                    entries.front(),
+                    [](OpContext*) -> segcore::IndexInventory::ResolvedData {
+                        throw SegcoreError(ErrorCode::FollyCancel,
+                                           "injected reader cancellation");
+                    }));
+        }
+        Sealed::StateDelta delta;
+        delta.runtime = scenario == "missing_runtime"
+                            ? nullptr
+                            : sealed->TestFreezeRuntimeResourceState(runtime);
+        auto snapshot = sealed->TestBuildNextPublishedState(current, delta);
+        ASSERT_TRUE(snapshot->index_has_raw_data.at(field));
+        TargetBitmap validity(3);
+        int64_t output[3] = {};
+        for (bool protobuf : {false, true}) {
+            SCOPED_TRACE(protobuf);
+            try {
+                if (protobuf) {
+                    sealed->bulk_subscript_from_state(
+                        snapshot, nullptr, field, offsets, 3);
+                } else {
+                    sealed->bulk_subscript_from_state(snapshot,
+                                                      nullptr,
+                                                      field,
+                                                      DataType::INT64,
+                                                      offsets,
+                                                      3,
+                                                      output,
+                                                      validity,
+                                                      true);
+                }
+                ADD_FAILURE() << "raw-data index contract must not fall back";
+            } catch (const SegcoreError& error) {
+                if (scenario == "initialization_error") {
+                    EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+                } else {
+                    EXPECT_EQ(error.get_error_code(),
+                              ErrorCode::UnexpectedError);
+                    EXPECT_NE(
+                        std::string(error.what()).find("index has raw data"),
+                        std::string::npos);
+                    EXPECT_NE(std::string(error.what())
+                                  .find(std::to_string(field.get())),
+                              std::string::npos);
+                }
+            }
+        }
+        if (scenario == "missing_runtime") {
+            continue;
+        }
+        // Without the raw-data claim, both APIs must still read the column.
+        snapshot->index_has_raw_data[field] = false;
+        sealed->bulk_subscript_from_state(snapshot,
+                                          nullptr,
+                                          field,
+                                          DataType::INT64,
+                                          offsets,
+                                          3,
+                                          output,
+                                          validity,
+                                          true);
+        EXPECT_EQ(validity.count(), 3);
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(output[i], expected->scalars().long_data().data(i));
+        }
+        auto retrieved = sealed->bulk_subscript_from_state(
+            snapshot, nullptr, field, offsets, 3);
+        EXPECT_EQ(retrieved->SerializeAsString(),
+                  expected->SerializeAsString());
+    }
 }
 
 TEST(test_chunk_segment, ViewReadStateRetainsColumnsAndSharesDeletes) {
