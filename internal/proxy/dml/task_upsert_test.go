@@ -66,6 +66,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -3608,6 +3609,12 @@ func TestRetrieveByPKsStrongReadRejectsMissingProofBeforeMerge(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{10, 20, 30}, nil)
 			task.partitionKeyMode = true
+			if scenario == "missing" {
+				cache := NewMockCache(t)
+				task.MetaCache = cache
+				cache.EXPECT().RemoveCollectionsByID(mock.Anything, task.collectionID).Return(nil).Once()
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).Return(&collectionInfo{CollID: task.collectionID}, nil).Once()
+			}
 			fakeWAL := newPartialUpdateCASTestWAL(t, 9)
 			oldWAL := streaming.WAL()
 			streaming.SetWALForTest(fakeWAL)
@@ -9274,4 +9281,48 @@ func TestConditionalUpsertMetricsMixedCommitAndRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPartialUpdateReadCrossesShardPublication(t *testing.T) {
+	ctx := t.Context()
+	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20}, []int64{10, 20}, nil)
+	task.partitionKeyMode = true
+	task.node.(*mockUpsertNode).retryOnce = true
+	task.vChannels = []string{"source"}
+	wal := newPartialUpdateCASTestWAL(t, 9)
+	oldWAL := streaming.WAL()
+	streaming.SetWALForTest(wal)
+	defer streaming.SetWALForTest(oldWAL)
+	require.NoError(t, task.preparePartialUpdateCASGroups(ctx))
+	require.Contains(t, task.partialUpdateCASGroups, "source")
+
+	targets := []string{"target-a", "target-b"}
+	route, err := routing.Compile(targets, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, 2)
+	require.NoError(t, err)
+	cache := NewMockCache(t)
+	task.MetaCache = cache
+	cache.EXPECT().RemoveCollectionsByID(mock.Anything, task.collectionID).Return(nil).Once()
+	cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).Return(&collectionInfo{
+		CollID: task.collectionID, WriteRoute: routing.NewWriteRoute(route), VChannels: targets, ReadVChannels: targets, ReadShardEpoch: 1,
+	}, nil).Once()
+	schema := mockey.Mock((*UpsertTask).upsertReadSchema).Return(task.schema, nil).Build()
+	defer schema.UnPatch()
+	count := 0
+	query := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		count++
+		for _, ch := range targets {
+			qt.RecordChannelMvcc(ch, uint64(100*count))
+		}
+		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
+	}).Build()
+	defer query.UnPatch()
+	_, _, err = retrieveByPKs(ctx, task, partialUpdateCASIDs([]int64{10, 20}), []string{"*"})
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+	require.NotContains(t, task.partialUpdateCASGroups, "source")
+	for _, proof := range task.partialUpdateCASGroups {
+		require.EqualValues(t, 9, proof.ObservedPchannelTerm)
+		require.EqualValues(t, 200, proof.ReadTs)
+	}
+	require.Zero(t, wal.appendCalls)
 }
