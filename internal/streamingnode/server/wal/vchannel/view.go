@@ -5,19 +5,18 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
-
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // NewVChannelViewFromMeta creates a VChannelView from persisted vchannel meta.
