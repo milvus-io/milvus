@@ -512,6 +512,7 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 	totalTasks := len(tasks)
 	completedTasks := 0
 	failedTasks := 0
+	firstFailureReason := ""
 	copiedSegments := int64(0)
 	totalSegments := int64(len(job.GetIdMappings()))
 
@@ -532,6 +533,9 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 			copiedSegments += int64(len(task.GetIdMappings()))
 		case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
 			failedTasks++
+			if firstFailureReason == "" {
+				firstFailureReason = task.GetReason()
+			}
 		}
 	}
 
@@ -555,9 +559,15 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 		log.Warn(c.Ctx, "copy segment job has failed tasks",
 			mlog.Int("failedTasks", failedTasks),
 			mlog.Int("totalTasks", totalTasks))
+		reason := fmt.Sprintf("%d/%d tasks failed", failedTasks, totalTasks)
+		// The checker may observe a durable task failure before the worker
+		// query path saves the job failure. Keep the task's actionable reason.
+		if firstFailureReason != "" {
+			reason += " (" + firstFailureReason + ")"
+		}
 		if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(fmt.Sprintf("%d/%d tasks failed", failedTasks, totalTasks))); err != nil {
+			UpdateCopyJobReason(reason)); err != nil {
 			log.Error(c.Ctx, "failed to update job state to Failed", mlog.Err(err))
 		}
 		return

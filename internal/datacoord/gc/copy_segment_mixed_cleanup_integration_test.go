@@ -50,6 +50,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			root := t.TempDir()
 			m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
 			task := copysegment.CreateTestCopyTask(100, 2001).(*copysegment.Task)
+			copysegment.UpdateCopyTaskIndexWriteToManifest(false)(task)
 			task.Task.Load().IdMappings = append(task.Task.Load().IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: 2, TargetSegmentId: 2002, PartitionId: 10})
 			copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, dm.IndexMeta, nil, nil)
 			require.NoError(t, err)

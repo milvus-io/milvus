@@ -1459,6 +1459,9 @@ func (s *CopySegmentTaskSuite) newCopiedManifestReadBackFixture() (CopySegmentTa
 	task := CreateTestCopyTask(100, 2001).(*Task)
 	copyMeta, m := NewCopySegmentTaskTestMeta(s.T(), task)
 	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath("files"))
+	m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}},
+	}})
 	im := index.CreateTestIndexMeta(s.T(), 100, map[int64]*model.Index{
 		300: {
 			CollectionID: 100, FieldID: 101, IndexID: 300, IndexName: "vec_idx",
