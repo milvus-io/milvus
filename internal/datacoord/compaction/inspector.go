@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -676,8 +677,11 @@ func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskIn
 	if t.GetType() == datapb.CompactionType_HashSplitCompaction && (tag == nil || active.GetState() != datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting) {
 		return merr.WrapErrCompactionPlanConflict("source is not in the rewrite phase")
 	}
-	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag != nil && active.GetState() == datapb.ShardSplitTaskState_ShardSplitFencing {
-		return nil
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag != nil {
+		if metautil.CanCommitSplitL0(active, t) {
+			return nil
+		}
+		return merr.WrapErrCompactionPlanConflict("obsolete shard split L0 round")
 	}
 	if active.GetState() >= datapb.ShardSplitTaskState_ShardSplitFencing && active.GetState() <= datapb.ShardSplitTaskState_ShardSplitRetiringSource {
 		// A staged parent's replacement can require its initial sort before the

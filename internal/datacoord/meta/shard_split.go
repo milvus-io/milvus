@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (m *Meta) LockShardSplit(collection int64) func() {
@@ -186,7 +187,28 @@ func (m *Meta) sourceSplitSegments(t *datapb.ShardSplitTaskInfo) (map[int64]*Seg
 	return byID, ids
 }
 
+// InSplitPreflush identifies the locally sealed batch and older physical bases.
+// A newly allocated growing segment can lack a start position until its first
+// sync. The owner's sealed set distinguishes it from a member of this flush.
+func InSplitPreflush(seg *SegmentInfo, through uint64, sealed typeutil.UniqueSet) bool {
+	if sealed.Contain(seg.GetID()) {
+		return true
+	}
+	if ts := SegmentEffectiveTs(seg.SegmentInfo); ts != 0 {
+		return ts <= through
+	}
+	return seg.GetLevel() == datapb.SegmentLevel_L0 || IsFlushState(seg.GetState())
+}
+
 func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo) (qviews.DataVersion, error) {
+	return m.publishShardSplitPrewarm(ctx, t, nil)
+}
+
+func (m *Meta) PublishShardSplitPreflush(ctx context.Context, t *datapb.ShardSplitTaskInfo, sealed typeutil.UniqueSet) (qviews.DataVersion, error) {
+	return m.publishShardSplitPrewarm(ctx, t, sealed)
+}
+
+func (m *Meta) publishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo, sealed typeutil.UniqueSet) (qviews.DataVersion, error) {
 	defer m.LockShardSplit(t.GetCollectionId())()
 	base, next, commit, abort, err := m.DataViewManager.PrepareShardSplit(t.GetCollectionId())
 	if err != nil {
@@ -196,6 +218,29 @@ func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSpli
 	segments, _ := m.sourceSplitSegments(t)
 	if err := prepareSplitMembership(next, t, segments, false); err != nil {
 		return qviews.DataVersion{}, err
+	}
+	if sealed != nil {
+		// The L0 result publishes the row cursor and target manifest through
+		// normal segment-change reconciliation. A flushed segment in SegmentMeta
+		// alone does not prove that QueryCoord can load that result.
+		covered := typeutil.NewSet[int64]()
+		for _, sh := range next.GetShards() {
+			if !sh.GetSplitPrewarm() || !slices.Contains(t.GetTargetVchannels(), sh.GetVchannel()) {
+				continue
+			}
+			for _, p := range sh.GetPartitions() {
+				for i, id := range p.GetSegmentIds() {
+					if p.GetSegmentTransformStartAfterTimeticks()[i] >= t.GetPreflushTimeTick() {
+						covered.Insert(id)
+					}
+				}
+			}
+		}
+		for id, seg := range segments {
+			if InSplitPreflush(seg, t.GetPreflushTimeTick(), sealed) && (seg.GetLevel() == datapb.SegmentLevel_L0 || !covered.Contain(id)) {
+				return qviews.DataVersion{}, merr.WrapErrServiceNotReadyMsg("split %d preflush %d awaits published segment %d", t.GetTaskId(), t.GetPreflushTimeTick(), id)
+			}
+		}
 	}
 	version := next.DataVersion
 	next.DataVersion = base.DataVersion

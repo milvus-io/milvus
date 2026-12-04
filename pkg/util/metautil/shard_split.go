@@ -58,3 +58,20 @@ func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
 		meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED &&
 		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
 }
+
+// CanCommitSplitL0 pins a local bake to the precise receipt that authorized it.
+// In particular, a preflush completion cannot update a later round or a fence.
+func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionTask) bool {
+	issued := job.GetShardSplit()
+	tick := job.GetPos().GetTimestamp()
+	if tick == 0 || active.GetCollectionDropping() || active.GetTaskId() != issued.GetTaskId() {
+		return false
+	}
+	switch active.GetState() {
+	case datapb.ShardSplitTaskState_ShardSplitSyncingSecondary:
+		return active.GetPreflushCount() == issued.GetPreflushCount() && tick == active.GetPreflushTimeTick() && tick == issued.GetPreflushTimeTick()
+	case datapb.ShardSplitTaskState_ShardSplitFencing:
+		return tick == active.GetFenceTimeTick() && tick == issued.GetFenceTimeTick()
+	}
+	return false
+}

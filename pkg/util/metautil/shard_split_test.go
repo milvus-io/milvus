@@ -19,6 +19,11 @@ package metautil
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -43,4 +48,30 @@ func TestShardSplitAdoptionEvidence(t *testing.T) {
 	if HasCommittedSplitAdoption(task, 12, 34, "b") {
 		t.Fatal("missing committed view")
 	}
+}
+
+func TestSplitL0MustCommitAgainstItsOriginalCut(t *testing.T) {
+	preflush := &datapb.ShardSplitTaskInfo{TaskId: 19, State: datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, PreflushCount: 1, PreflushTimeTick: 42}
+	makeJob := func(tsk *datapb.ShardSplitTaskInfo, tick uint64) *datapb.CompactionTask {
+		return &datapb.CompactionTask{ShardSplit: proto.CloneOf(tsk), Pos: &msgpb.MsgPosition{Timestamp: tick}}
+	}
+	job := makeJob(preflush, 42)
+	require.True(t, CanCommitSplitL0(preflush, job))
+	for _, change := range []func(*datapb.ShardSplitTaskInfo){
+		func(t *datapb.ShardSplitTaskInfo) { t.PreflushCount++ },
+		func(t *datapb.ShardSplitTaskInfo) { t.PreflushTimeTick++ },
+		func(t *datapb.ShardSplitTaskInfo) { t.TaskId++ },
+		func(t *datapb.ShardSplitTaskInfo) { t.CollectionDropping = true },
+		func(t *datapb.ShardSplitTaskInfo) { t.State = datapb.ShardSplitTaskState_ShardSplitAborting },
+	} {
+		stale := proto.CloneOf(preflush)
+		change(stale)
+		require.False(t, CanCommitSplitL0(stale, job))
+	}
+	fence := proto.CloneOf(preflush)
+	fence.State, fence.FenceTimeTick = datapb.ShardSplitTaskState_ShardSplitFencing, 55
+	require.False(t, CanCommitSplitL0(fence, job))
+	require.True(t, CanCommitSplitL0(fence, makeJob(fence, 55)))
+	require.False(t, CanCommitSplitL0(fence, makeJob(fence, 0)))
+	require.False(t, CanCommitSplitL0(fence, makeJob(fence, 56)))
 }

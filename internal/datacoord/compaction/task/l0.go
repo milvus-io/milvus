@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -532,7 +533,7 @@ func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 		if err != nil {
 			return err
 		}
-		if current.GetTaskId() != split.GetTaskId() || current.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || current.GetFenceTimeTick() != split.GetFenceTimeTick() || current.GetCollectionDropping() {
+		if !metautil.CanCommitSplitL0(current, t.GetTaskProto()) {
 			return merr.WrapErrCompactionPlanConflict("obsolete shard split L0 certificate")
 		}
 	}
