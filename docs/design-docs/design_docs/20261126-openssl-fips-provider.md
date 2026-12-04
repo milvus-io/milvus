@@ -46,7 +46,10 @@ providers and checks both public and private OpenSSL random generation.
 
 Native TLS connections that inherit OpenSSL's default context policy use
 TLS 1.2 or later, OpenSSL security level 2, and the P-256, P-384 and P-521
-key exchange groups. Go TLS continues to follow the Go FIPS module.
+key exchange groups. TLS 1.2 requires an ECDHE AES-GCM suite with RSA or
+ECDSA authentication and a 128-bit or 256-bit AES key. A peer that offers
+only static RSA, finite-field DHE, or CBC suites cannot negotiate TLS 1.2.
+Go TLS continues to follow the Go FIPS module.
 Libraries that override the OpenSSL context policy or bring their own TLS
 implementation require separate verification.
 
@@ -55,9 +58,11 @@ implementation require separate verification.
 Verify the module and its generated integrity configuration together.
 Exercise startup with the 3.1.2 provider, the standard Conan provider, and a
 missing integrity configuration. Check native TLS handshakes with TLS 1.3
-and P-256, TLS 1.2 and P-384, and an X25519-only peer. Run the standard
-installer tests to check FIPS artifact staging and that an ordinary build
-restores the Conan provider when reusing the installation directory.
+and P-256, TLS 1.2 and P-384, and an X25519-only peer. Using the same RSA
+certificate, verify that TLS 1.2 accepts ECDHE-RSA and rejects static RSA.
+Run `bash scripts/test_fips_openssl_build.sh --installed-ciphers` with the
+target OpenSSL CLI to check the effective TLS 1.2 suite list. The same script
+with no arguments tests artifact staging and switching back to an ordinary build.
 
 Certificate applicability depends on the deployed operational environment
 and compliance with the module's Security Policy.

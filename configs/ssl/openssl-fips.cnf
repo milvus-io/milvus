@@ -35,5 +35,6 @@ system_default = system_default_sect
 
 [system_default_sect]
 MinProtocol = TLSv1.2
-CipherString = DEFAULT:@SECLEVEL=2
+# TLS 1.2 uses ECDHE for key exchange. RSA and ECDSA authenticate the peer.
+CipherString = ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:@SECLEVEL=2
 Groups = P-256:P-384:P-521

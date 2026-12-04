@@ -18,6 +18,33 @@
 
 set -euo pipefail
 
+# Run against an installed FIPS provider, or pass a config that points to a
+# staged module and its integrity file. Use the target OpenSSL 3 CLI on PATH.
+if (( $# )); then
+    if [[ "$1" != --installed-ciphers || $# -gt 2 ]]; then
+        echo "Usage: $0 [--installed-ciphers [openssl.cnf]]" >&2
+        exit 2
+    fi
+    export OPENSSL_CONF=${2:-/milvus/configs/ssl/openssl-fips.cnf}
+    providers=$(openssl list -providers)
+    if ! awk '
+        /^  [^[:space:]]/ { fips = ($1 == "fips"); version_ok = 0 }
+        fips && $1 == "version:" { version_ok = ($2 == "3.1.2") }
+        fips && version_ok && $1 == "status:" && $2 == "active" { found = 1 }
+        END { exit !found }
+    ' <<<"$providers"; then
+        echo "Expected active OpenSSL FIPS provider 3.1.2, got: $providers" >&2
+        exit 1
+    fi
+
+    # Supply no cipher override: this is the TLS 1.2 policy a new SSL_CTX gets.
+    actual=$(openssl ciphers -s -tls1_2 | tr ':' '\n' | LC_ALL=C sort)
+    expected=$(printf '%s\n' ECDHE-{RSA,ECDSA}-AES128-GCM-SHA256 \
+        ECDHE-{RSA,ECDSA}-AES256-GCM-SHA384 | LC_ALL=C sort)
+    diff -u <(echo "$expected") <(echo "$actual")
+    exit 0
+fi
+
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 unset GOFIPS140 MILVUS_FIPS_ENABLED MAKEFLAGS MFLAGS USE_ASAN USE_TSAN WITH_GPU
