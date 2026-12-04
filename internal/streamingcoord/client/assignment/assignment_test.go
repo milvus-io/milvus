@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -15,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/mocks/util/streamingutil/service/mock_lazygrpc"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
@@ -168,17 +170,15 @@ func TestGetReplicateConfiguration_FreshRead(t *testing.T) {
 	newServiceWithoutResumeLoop := func(s *mock_lazygrpc.MockService[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 		ctx, cancel := context.WithCancel(context.Background())
 		svc := &AssignmentServiceImpl{
-			ctx:            ctx,
-			cancel:         cancel,
-			lifetime:       typeutil.NewLifetime(),
-			watcher:        newWatcher(),
-			service:        s,
-			resumingExitCh: make(chan struct{}),
-			cond:           syncutil.NewContextCond(&sync.Mutex{}),
-			discoverer:     nil,
-			logger:         mlog.With(),
+			ctx:        ctx,
+			cancel:     cancel,
+			lifetime:   typeutil.NewLifetime(),
+			watcher:    newWatcher(),
+			service:    s,
+			cond:       syncutil.NewContextCond(&sync.Mutex{}),
+			discoverer: nil,
+			logger:     mlog.With(),
 		}
-		close(svc.resumingExitCh)
 		return svc
 	}
 
@@ -536,4 +536,46 @@ func TestSessionWriterTermsAndLegacyFallback(t *testing.T) {
 	check(0, 0)
 	sessions[3] = &sessionutil.SessionRaw{Address: "next", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 5}}}
 	check(3, 5)
+}
+
+type pausedSessionWatch struct {
+	resolver.Resolver
+	canceled chan struct{}
+	resume   chan struct{}
+}
+
+func (w *pausedSessionWatch) Watch(ctx context.Context, cb func(resolver.VersionedState) error) error {
+	<-ctx.Done()
+	close(w.canceled)
+	<-w.resume
+	return cb(resolver.VersionedState{})
+}
+
+func TestCloseWaitsForSessionWatch(t *testing.T) {
+	defer mockey.Mock((*AssignmentServiceImpl).createNewAssignmentDiscoverClient).Return(nil, context.Canceled).Build().UnPatch()
+	w := &pausedSessionWatch{canceled: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(w.resume) })
+	defer resume()
+	s := NewAssignmentService(nil, w)
+	done := make(chan struct{})
+	go func() {
+		s.Close()
+		close(done)
+	}()
+	select {
+	case <-w.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("session watch did not receive cancellation")
+	}
+	select {
+	case <-done:
+		t.Fatal("Close returned while the session watch was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after the session watch exited")
+	}
 }

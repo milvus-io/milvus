@@ -23,9 +23,11 @@ import (
 // NewAssignmentService creates a new assignment service.
 func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient], sessions resolver.Resolver) *AssignmentServiceImpl {
 	s := newAssignmentService(service)
-	go sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
-		s.watcher.updateSessions(state.Sessions())
-		return nil
+	s.workers.Go(func() {
+		_ = sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
+			s.watcher.updateSessions(state.Sessions())
+			return nil
+		})
 	})
 	return s
 }
@@ -33,30 +35,29 @@ func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAss
 func newAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AssignmentServiceImpl{
-		ctx:            ctx,
-		cancel:         cancel,
-		lifetime:       typeutil.NewLifetime(),
-		watcher:        newWatcher(),
-		service:        service,
-		resumingExitCh: make(chan struct{}),
-		cond:           syncutil.NewContextCond(&sync.Mutex{}),
-		discoverer:     nil,
-		logger:         mlog.With(),
+		ctx:        ctx,
+		cancel:     cancel,
+		lifetime:   typeutil.NewLifetime(),
+		watcher:    newWatcher(),
+		service:    service,
+		cond:       syncutil.NewContextCond(&sync.Mutex{}),
+		discoverer: nil,
+		logger:     mlog.With(),
 	}
-	go s.resumeLoop()
+	s.workers.Go(s.resumeLoop)
 	return s
 }
 
 type AssignmentServiceImpl struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	lifetime       *typeutil.Lifetime
-	watcher        *watcher
-	service        lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]
-	resumingExitCh chan struct{}
-	cond           *syncutil.ContextCond
-	discoverer     *assignmentDiscoverClient
-	logger         *mlog.Logger
+	ctx        context.Context
+	cancel     context.CancelFunc
+	lifetime   *typeutil.Lifetime
+	watcher    *watcher
+	service    lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]
+	workers    sync.WaitGroup
+	cond       *syncutil.ContextCond
+	discoverer *assignmentDiscoverClient
+	logger     *mlog.Logger
 }
 
 // GetLatestStreamingVersion returns the version of the streaming service.
@@ -215,7 +216,7 @@ func (c *AssignmentServiceImpl) Close() {
 	c.lifetime.Wait()
 
 	c.cancel()
-	<-c.resumingExitCh
+	c.workers.Wait()
 	c.cond.L.Lock()
 	if c.discoverer != nil {
 		c.discoverer.Close()
@@ -236,24 +237,15 @@ func (c *AssignmentServiceImpl) getAssignmentDiscoverOrWait(ctx context.Context,
 	return discoverer, nil
 }
 
-func (c *AssignmentServiceImpl) resumeLoop() (err error) {
-	defer func() {
+func (c *AssignmentServiceImpl) resumeLoop() {
+	for {
+		adc, err := c.swapAssignmentDiscoverClient()
+		if err == nil {
+			err = c.waitUntilUnavailable(adc)
+		}
 		if err != nil {
 			c.logger.Warn(c.ctx, "stop resuming", mlog.Err(err))
-		} else {
-			c.logger.Info(c.ctx, "stop resuming")
-		}
-		close(c.resumingExitCh)
-	}()
-
-	for {
-		// Do a underlying assignmentDiscoverClient swap
-		adc, err := c.swapAssignmentDiscoverClient()
-		if err != nil {
-			return err
-		}
-		if err := c.waitUntilUnavailable(adc); err != nil {
-			return err
+			return
 		}
 	}
 }

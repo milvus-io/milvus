@@ -33,7 +33,7 @@ func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
 	// Create a new streamingnode handler client.
 	handlerClient := handler.NewHandlerClient(streamingCoordClient.Assignment())
 	w := &walAccesserImpl{
-		stopCChannel:         cchannel.Register(context.Background()),
+		controlChannel:       cchannel.NewLoader(context.Background()),
 		lifetime:             typeutil.NewLifetime(),
 		clusterID:            paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
 		streamingCoordClient: streamingCoordClient,
@@ -59,7 +59,7 @@ type walAccesserImpl struct {
 	lifetime  *typeutil.Lifetime
 	clusterID string
 
-	stopCChannel func()
+	controlChannel *cchannel.Loader
 
 	// All services
 	streamingCoordClient client.Client
@@ -96,7 +96,7 @@ func (w *walAccesserImpl) Local() Local {
 
 // ControlChannel returns the control channel name of the wal.
 func (w *walAccesserImpl) ControlChannel() string {
-	name, err := cchannel.Get(context.Background())
+	name, err := w.controlChannel.Get(context.Background())
 	if err != nil {
 		panic(err)
 	}
@@ -171,8 +171,8 @@ func (w *walAccesserImpl) Broadcast() Broadcast {
 
 // Close closes all the wal accesser.
 func (w *walAccesserImpl) Close() {
-	if w.stopCChannel != nil {
-		w.stopCChannel()
+	if w.controlChannel != nil {
+		w.controlChannel.Close()
 	}
 	if w.schemaClient != nil {
 		w.schemaClient.close()

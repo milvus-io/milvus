@@ -872,6 +872,9 @@ func (s *Session) putWALSession(ctx context.Context, record SessionRaw) error {
 			return nil
 		}
 		kvs := resp.Responses[0].GetResponseRange().GetKvs()
+		if len(kvs) == 0 && record.Stopping {
+			return nil // An expired session is already out of discovery.
+		}
 		if len(kvs) == 0 || kvs[0].Lease != lease {
 			return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
 		}

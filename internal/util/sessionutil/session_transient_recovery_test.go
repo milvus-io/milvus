@@ -408,6 +408,35 @@ func TestWALSessionLateCommit(t *testing.T) {
 	}
 }
 
+func TestWALSessionGoingStopAfterExpiry(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	cli, _ := kvfactory.GetEtcdAndPath()
+	lease, err := cli.Grant(ctx, 30)
+	require.NoError(t, err)
+	defer cli.Revoke(context.Background(), lease.ID)
+	s := &Session{ctx: ctx, etcdCli: cli, metaRoot: funcutil.RandomString(12), SessionRaw: SessionRaw{
+		ServerName: typeutil.StreamingNodeRole, ServerID: 1, LeaseID: &lease.ID, WAL: &WALRoutes{},
+	}}
+	s.UpdateRegistered(true)
+	key := s.getCompleteKey()
+	require.Error(t, s.PublishWALRoutes(ctx, map[string]int64{"p": 1}))
+	require.NoError(t, s.GoingStop())
+	entry, err := cli.Get(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, entry.Kvs)
+
+	other, err := cli.Grant(ctx, 30)
+	require.NoError(t, err)
+	defer cli.Revoke(context.Background(), other.ID)
+	_, err = cli.Put(ctx, key, "successor", clientv3.WithLease(other.ID))
+	require.NoError(t, err)
+	require.Error(t, s.GoingStop())
+	entry, err = cli.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, "successor", string(entry.Kvs[0].Value))
+}
+
 func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {
 	paramtable.Init()
 	timeout := &paramtable.Get().EtcdCfg.RequestTimeout
