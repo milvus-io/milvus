@@ -2,9 +2,11 @@ package schemautil
 
 import (
 	"encoding/json"
+	"strconv"
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -223,4 +225,62 @@ func ShallowSchema(s *schemapb.CollectionSchema) *schemapb.CollectionSchema {
 	}
 	copy.ProtoReflect().SetUnknown(s.ProtoReflect().GetUnknown())
 	return copy
+}
+
+// MaterializeFieldEvictableSettings copies explicit StructArray and collection
+// defaults to fields that inherit them. It leaves node defaults unresolved and
+// returns the original schema when every field already has its effective setting.
+func MaterializeFieldEvictableSettings(schema *schemapb.CollectionSchema) *schemapb.CollectionSchema {
+	if schema == nil {
+		return nil
+	}
+
+	scalarDefault, hasScalarDefault := common.GetEvictableByKey(common.EvictableScalarFieldKey, schema.GetProperties()...)
+	vectorDefault, hasVectorDefault := common.GetEvictableByKey(common.EvictableVectorFieldKey, schema.GetProperties()...)
+	if !hasScalarDefault && !hasVectorDefault && len(schema.GetStructArrayFields()) == 0 {
+		return schema
+	}
+	resolve := func(field *schemapb.FieldSchema, inherited bool, hasInherited bool) (bool, bool) {
+		if _, explicit := common.IsEvictableEnabled(field.GetTypeParams()...); explicit {
+			return false, false
+		}
+		if hasInherited {
+			return inherited, true
+		}
+		if typeutil.IsVectorType(field.GetDataType()) {
+			return vectorDefault, hasVectorDefault
+		}
+		return scalarDefault, hasScalarDefault
+	}
+	visit := func(current *schemapb.CollectionSchema, fn func(*schemapb.FieldSchema, bool, bool)) {
+		for _, field := range current.GetFields() {
+			fn(field, false, false)
+		}
+		for _, structField := range current.GetStructArrayFields() {
+			inherited, hasInherited := common.IsEvictableEnabled(structField.GetTypeParams()...)
+			for _, field := range structField.GetFields() {
+				fn(field, inherited, hasInherited)
+			}
+		}
+	}
+
+	needsMaterialization := false
+	visit(schema, func(field *schemapb.FieldSchema, inherited bool, hasInherited bool) {
+		_, shouldAppend := resolve(field, inherited, hasInherited)
+		needsMaterialization = needsMaterialization || shouldAppend
+	})
+	if !needsMaterialization {
+		return schema
+	}
+
+	materialized := typeutil.Clone(schema)
+	visit(materialized, func(field *schemapb.FieldSchema, inherited bool, hasInherited bool) {
+		if value, shouldAppend := resolve(field, inherited, hasInherited); shouldAppend {
+			field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{
+				Key:   common.EvictableKey,
+				Value: strconv.FormatBool(value),
+			})
+		}
+	})
+	return materialized
 }

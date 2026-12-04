@@ -119,6 +119,7 @@ func consumeCStatus(status *C.CStatus) error {
 func buildCLoadIndexInfo(field *schemapb.FieldSchema, segment *querypb.SegmentLoadInfo, index *querypb.FieldIndexInfo) (*cgopb.LoadIndexInfo, error) {
 	indexParams := funcutil.KeyValuePair2Map(index.GetIndexParams())
 	delete(indexParams, common.MmapEnabledKey)
+	delete(indexParams, common.EvictableKey)
 
 	indexType := indexParams[common.IndexTypeKey]
 	if indexType == "" {
@@ -147,6 +148,7 @@ func buildCLoadIndexInfo(field *schemapb.FieldSchema, segment *querypb.SegmentLo
 		SegmentID:                 segment.GetSegmentID(),
 		Field:                     field,
 		EnableMmap:                isIndexMmapEnable(field, index),
+		SupportEviction:           IndexEvictionEnabled(field, index),
 		IndexID:                   index.GetIndexID(),
 		IndexBuildID:              index.GetBuildID(),
 		IndexVersion:              index.GetIndexVersion(),

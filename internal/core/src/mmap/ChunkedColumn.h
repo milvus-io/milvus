@@ -497,6 +497,13 @@ class ChunkedColumnBase : public RawColumnBase {
         return meta->num_rows_until_chunk_;
     }
 
+#ifdef MILVUS_UNIT_TEST
+    bool
+    TestSupportEviction() const {
+        return slot_->meta()->support_eviction;
+    }
+#endif
+
  protected:
     detail::OffsetLookupOptions
     GetOffsetLookupOptions() const override {

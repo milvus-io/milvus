@@ -543,6 +543,13 @@ const (
 	WarmupDisable        = "disable"
 	WarmupSync           = "sync"
 	WarmupAsync          = "async"
+
+	// evictable related
+	EvictableKey            = "evictable"
+	EvictableScalarFieldKey = "evictable.scalarField"
+	EvictableScalarIndexKey = "evictable.scalarIndex"
+	EvictableVectorFieldKey = "evictable.vectorField"
+	EvictableVectorIndexKey = "evictable.vectorIndex"
 )
 
 const (
@@ -584,6 +591,50 @@ func IsMmapIndexEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+func IsEvictableEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	return GetEvictableByKey(EvictableKey, kvs...)
+}
+
+func GetEvictableByKey(key string, kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.Key == key {
+			return IsEvictableValueEnabled(kv.Value), true
+		}
+	}
+	return false, false
+}
+
+// IsEvictableKey checks if a key is any of the evictable-related keys.
+func IsEvictableKey(key string) bool {
+	return IsFieldEvictableKey(key) || IsCollectionEvictableKey(key)
+}
+
+// IsFieldEvictableKey checks if a key is the field/index-level evictable key.
+func IsFieldEvictableKey(key string) bool {
+	return key == EvictableKey
+}
+
+// IsCollectionEvictableKey checks if a key is a collection/table-level evictable key.
+func IsCollectionEvictableKey(key string) bool {
+	return key == EvictableScalarFieldKey ||
+		key == EvictableScalarIndexKey ||
+		key == EvictableVectorFieldKey ||
+		key == EvictableVectorIndexKey
+}
+
+// IsEvictableValueEnabled reports whether the value is "true", ignoring case.
+func IsEvictableValueEnabled(value string) bool {
+	return strings.EqualFold(value, "true")
+}
+
+// ValidateEvictableEnabled accepts true or false case-insensitively.
+func ValidateEvictableEnabled(value string) error {
+	if !IsEvictableValueEnabled(value) && !strings.EqualFold(value, "false") {
+		return merr.WrapErrParameterInvalidMsg("invalid evictable enabled value: %s, must be true or false", value)
+	}
+	return nil
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs

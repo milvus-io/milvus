@@ -68,6 +68,7 @@ class VortexColumnGroup {
         std::string mmap_dir_path;
         int64_t segment_id = 0;
         int64_t column_group_index = 0;
+        bool support_eviction = true;
     };
 
     struct FileState {

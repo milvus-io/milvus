@@ -514,8 +514,8 @@ func checkIdenticalJSON(index *model.Index, req *indexpb.CreateIndexRequest) boo
 }
 
 func checkParams(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
-	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
-	reqTypeParams := DeleteParams(req.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
+	metaTypeParams := DeleteParams(fieldIndex.TypeParams, RuntimeConfigTypeParamKeys())
+	reqTypeParams := DeleteParams(req.TypeParams, RuntimeConfigTypeParamKeys())
 	if len(metaTypeParams) != len(reqTypeParams) {
 		return false
 	}
@@ -548,12 +548,15 @@ func checkParams(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool 
 		userIndexParamsWithoutConfigableKey = append(userIndexParamsWithoutConfigableKey, param)
 	}
 
-	if len(userIndexParamsWithoutConfigableKey) != len(req.GetUserIndexParams()) {
+	reqUserIndexParams := lo.Filter(req.GetUserIndexParams(), func(param *commonpb.KeyValuePair, _ int) bool {
+		return !indexparams.IsConfigableIndexParam(param.GetKey())
+	})
+	if len(userIndexParamsWithoutConfigableKey) != len(reqUserIndexParams) {
 		return false
 	}
 	for _, param1 := range userIndexParamsWithoutConfigableKey {
 		exist := false
-		for i, param2 := range req.GetUserIndexParams() {
+		for _, param2 := range reqUserIndexParams {
 			if param2.Key == param1.Key && param2.Value == param1.Value {
 				exist = true
 				break
@@ -564,7 +567,7 @@ func checkParams(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool 
 				// warn! replace request metric type
 				mlog.Warn(context.TODO(), "user not specify autoindex metric type, autoindex config has changed, use old metric for compatibility",
 					mlog.String("old metric type", param1.Value), mlog.String("new metric type", param2.Value))
-				req.GetUserIndexParams()[i].Value = param1.Value
+				param2.Value = param1.Value
 				for j, param := range req.GetIndexParams() {
 					if param.Key == common.MetricTypeKey {
 						req.GetIndexParams()[j].Value = param1.Value

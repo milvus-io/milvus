@@ -26,6 +26,7 @@ message LoadIndexInfo {
   int32 current_scalar_index_version = 18;
   index.IndexStorePathVersion index_store_path_version = 19;
   index.IndexEncryptionState encryption_state = 20;
+  bool support_eviction = 21;
 }
 
 message IndexStats {

@@ -198,7 +198,11 @@ func TestEstimateSegmentsLoadResourceKeepsFlatRawFieldWhenIndexSizeMissing(t *te
 }
 
 func TestEstimateSegmentsLoadResourceIncludesJSONKeyStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "json_data", DataType: schemapb.DataType_JSON},
+		},
+	}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
@@ -228,7 +232,11 @@ func TestEstimateSegmentsLoadResourceIncludesJSONKeyStats(t *testing.T) {
 }
 
 func TestEstimateSegmentsLoadResourceIncludesTextStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "text_data", DataType: schemapb.DataType_VarChar},
+		},
+	}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
@@ -286,7 +294,12 @@ func TestEstimateSegmentsLoadResourceUsesStorageV3Descriptor(t *testing.T) {
 }
 
 func TestEstimateSegmentsLoadResourceAppliesTieredRatioToStats(t *testing.T) {
-	schema := &schemapb.CollectionSchema{}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "json_data", DataType: schemapb.DataType_JSON},
+			{FieldID: 102, Name: "text_data", DataType: schemapb.DataType_VarChar},
+		},
+	}
 	segments := []*datapb.SegmentInfo{
 		{
 			ID:        1,
