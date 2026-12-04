@@ -5,6 +5,7 @@ package milvus.proto.data;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/datapb";
 
 import "common.proto";
+import "etcd_meta.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -849,6 +850,12 @@ message Int64List {
   repeated int64 values = 1;
 }
 
+enum ShardSplitFenceAttempt {
+  ShardSplitFenceNotIssued = 0;
+  ShardSplitFenceIssued = 1;
+  ShardSplitFenceReconciling = 2;
+}
+
 message ShardSplitTaskInfo {
   int64 task_id = 1;
   int64 collection_id = 2;
@@ -867,6 +874,16 @@ message ShardSplitTaskInfo {
   uint64 replicate_topology_version = 15;
   // Retain the published source view through all outstanding g0 reads and recovery.
   view.DataVersion source_dataview_version = 16;
+  int64 secondary_wait_deadline_unix_millis = 17;
+  // Immutable pre-Prepare projection. Only routing fields are populated.
+  etcd.CollectionInfo base_routing_image = 18;
+  bool collection_dropping = 19;
+  uint32 preflush_count = 20;
+  // Original Fence appends require Issued under the source WAL exclusive lock.
+  ShardSplitFenceAttempt fence_attempt = 21;
+  // Source consuming-acked barrier issued after disallowing delayed Fence appends.
+  uint64 fence_probe_time_tick = 22;
+  uint64 local_replication_revision = 23; // Configuration revision pinned independently at replicated Prepare.
 }
 
 // Immutable chunks are written before publishing their count and checksum in
