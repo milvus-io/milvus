@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -1324,41 +1323,34 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 	}
 
 	segmentIDs := lo.Uniq(req.GetSegmentIDs())
-	segmentsIndexes := s.indexMeta.GetSegmentsIndexTasks(req.GetCollectionID(), segmentIDs)
+	indexes, segmentsIndexes, segments := s.captureLoadIndexSnapshot(ctx, req.GetCollectionID(), segmentIDs)
+	definitions := lo.SliceToMap(packQueryViewCollectionIndexInfos(indexes), func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
+		return index.GetIndexID(), index
+	})
 	pinned := make([]*datapb.SegmentInfo, len(segmentIDs))
-	if s.indexMeta.UsesSegmentSummaries() {
-		live := typeutil.NewUniqueSet()
-		for _, index := range s.indexMeta.GetPhysicalIndexesForCollection(req.GetCollectionID()) {
-			live.Insert(index.IndexID)
-		}
-		resolved := make([]map[int64]*model.SegmentIndex, len(segmentIDs))
-		group, readCtx := errgroup.WithContext(ctx)
-		group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
-		for i, segID := range segmentIDs {
-			group.Go(func() error {
-				if err := readCtx.Err(); err != nil {
-					return err
-				}
-				segment := s.meta.GetSegment(readCtx, segID)
-				if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
-					return nil
-				}
-				pinned[i] = segment.SegmentInfo
-				var err error
-				resolved[i], err = s.meta.ResolveSegmentIndexes(readCtx, pinned[i], segmentsIndexes[segID], func(id int64) bool { return live.Contain(id) })
+	resolved := make([]map[int64]*model.SegmentIndex, len(segmentIDs))
+	group, readCtx := errgroup.WithContext(ctx)
+	group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
+	for i, segID := range segmentIDs {
+		group.Go(func() error {
+			if err := readCtx.Err(); err != nil {
 				return err
-			})
-		}
-		if err := group.Wait(); err != nil {
-			return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
-		}
-		for i, segID := range segmentIDs {
-			segmentsIndexes[segID] = resolved[i]
-		}
+			}
+			segment := segments[segID]
+			if segment == nil || segment.GetCollectionID() != req.GetCollectionID() {
+				return nil
+			}
+			pinned[i] = segment.SegmentInfo
+			var err error
+			resolved[i], err = s.meta.ResolveSegmentIndexes(readCtx, pinned[i], segmentsIndexes[segID], definitions)
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 	}
 	for i, segID := range segmentIDs {
-		segIdxes := segmentsIndexes[segID]
-		summarySegment := pinned[i]
+		segIdxes := resolved[i]
 		ret.SegmentInfo[segID] = &indexpb.SegmentInfo{
 			CollectionID: req.GetCollectionID(),
 			SegmentID:    segID,
@@ -1369,28 +1361,12 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 			ret.SegmentInfo[segID].EnableIndex = true
 			for _, segIdx := range segIdxes {
 				if segIdx.IndexState == commonpb.IndexState_Finished {
-					segmentInfo := summarySegment
-					if segmentInfo == nil && metautil.IsSegmentRooted(segIdx.IndexStorePathVersion) {
-						if segment := s.meta.GetSegment(ctx, segID); segment != nil {
-							segmentInfo = segment.SegmentInfo
-						}
-					}
-					indexFilePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segIdx, segmentInfo)
+					indexFilePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), segIdx, pinned[i])
 					if err != nil {
 						return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
 					}
-					indexParams := segmentIndexParams(s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID),
-						s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID), segIdx.IndexType)
-					definition := &indexpb.IndexInfo{
-						FieldID:   s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID),
-						IndexName: s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID),
-					}
-					if segIdx.LegacyRowDomain {
-						indexParams = append(indexParams, &commonpb.KeyValuePair{
-							Key:   common.LegacyRowDomainKey,
-							Value: "true",
-						})
-					}
+					definition := definitions[segIdx.IndexID]
+					indexParams := segmentIndexParams(definition.GetIndexParams(), definition.GetTypeParams(), segIdx.IndexType)
 					info := indexFilePathInfo(segID, segIdx, definition, indexParams)
 					info.IndexFilePaths = indexFilePaths
 					ret.SegmentInfo[segID].IndexInfos = append(ret.SegmentInfo[segID].IndexInfos, info)
@@ -1444,6 +1420,11 @@ func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *
 			params[i] = &commonpb.KeyValuePair{Key: param.GetKey(), Value: record.IndexType}
 			break
 		}
+	}
+	if record.LegacyRowDomain {
+		params = append(params[:len(params):len(params)], &commonpb.KeyValuePair{
+			Key: common.LegacyRowDomainKey, Value: "true",
+		})
 	}
 	name := definition.GetIndexName()
 	if record.IndexType != "" {

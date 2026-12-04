@@ -21,28 +21,60 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ResolveSegmentIndexes combines live task rows with the completed artifacts in
-// the selected segment revision. The caller transfers ownership of the task map.
-func (m *Meta) ResolveSegmentIndexes(ctx context.Context, segment *datapb.SegmentInfo, records map[int64]*model.SegmentIndex, live func(int64) bool) (map[int64]*model.SegmentIndex, error) {
-	records, artifacts, err := MergeSegmentIndexSummaries(segment, records, live)
-	if err != nil || len(artifacts) == 0 {
-		return records, err
+// ResolveSegmentIndexes combines live task rows with the physical artifacts in
+// the selected manifest revision. The caller transfers ownership of the task map.
+func (m *Meta) ResolveSegmentIndexes(ctx context.Context, segment *datapb.SegmentInfo, records map[int64]*model.SegmentIndex, definitions map[int64]*indexpb.IndexInfo) (map[int64]*model.SegmentIndex, error) {
+	for id, task := range records {
+		if definitions[id] == nil || task == nil || task.IsDeleted {
+			delete(records, id)
+		}
+	}
+	if !segment.GetManifestHasIndex() || len(definitions) == 0 {
+		return records, nil
+	}
+	if segment.GetManifestPath() == "" {
+		return nil, merr.WrapErrDataIntegrityMsg("segment %d has index artifacts without a manifest", segment.GetID())
 	}
 	entries, err := m.ReadManifestIndexesWithIO(ctx, nil, segment.GetManifestPath(), CreateStorageConfig())
 	if err != nil {
 		return nil, merr.Wrapf(err, "read index artifacts for segment %d", segment.GetID())
 	}
-	return resolveSegmentIndexEntries(m.ChunkManager.RootPath(), segment, records, artifacts, entries)
+	if records == nil {
+		records = make(map[int64]*model.SegmentIndex)
+	}
+	seen := make(map[int64]struct{}, len(entries))
+	for _, entry := range entries {
+		id := entry.IndexID
+		definition := definitions[id]
+		if definition == nil {
+			continue
+		}
+		fieldID := definition.GetFieldID()
+		if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 || (fieldID != 0 && entry.FieldID != fieldID) {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index identity for segment %d index %d", segment.GetID(), id)
+		}
+		seen[id] = struct{}{}
+		if _, valid := ManifestIndexFilePathInfoForSegment(m.ChunkManager.RootPath(), segment, entry); !valid {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index files for segment %d index %d", segment.GetID(), id)
+		}
+		// A tied catalog record can still supply the source files during migration.
+		if task := records[id]; task != nil && task.IndexState == commonpb.IndexState_Finished && task.BuildID >= entry.BuildID {
+			continue
+		}
+		loaded := segmentIndexFromManifest(&SegmentInfo{SegmentInfo: segment}, entry)
+		loaded.ArtifactPresent = true
+		records[id] = loaded
+	}
+	return records, nil
 }
 
 // MergeSegmentIndexSummaries projects the selected segment inventory without I/O.
-// A finished task for the same build supplies its own metadata and files.
+// A finished catalog record for the same or a newer build supplies its files.
 func MergeSegmentIndexSummaries(segment *datapb.SegmentInfo, records map[int64]*model.SegmentIndex, live func(int64) bool) (map[int64]*model.SegmentIndex, map[int64]int64, error) {
 	if records == nil {
 		records = make(map[int64]*model.SegmentIndex, len(segment.GetIndexSummaries()))
@@ -61,9 +93,9 @@ func MergeSegmentIndexSummaries(segment *datapb.SegmentInfo, records map[int64]*
 			return nil, nil, merr.Wrapf(merr.ErrDataIntegrity, "duplicate index summary for segment %d", segment.GetID())
 		}
 		seen[id] = struct{}{}
-		// A finished row can carry the files for this exact build. If its
-		// completion raced the earlier task snapshot, the pinned summary wins.
-		if task := records[id]; task != nil && task.BuildID == summary.GetBuildId() && task.IndexState == commonpb.IndexState_Finished {
+		// A finished record can replace an older manifest artifact or carry
+		// the source files of a build whose migration just committed.
+		if task := records[id]; task != nil && task.BuildID >= summary.GetBuildId() && task.IndexState == commonpb.IndexState_Finished {
 			continue
 		}
 		records[id] = SegmentIndexFromSummary(segment, summary)
@@ -75,33 +107,6 @@ func MergeSegmentIndexSummaries(segment *datapb.SegmentInfo, records map[int64]*
 		return nil, nil, merr.Wrapf(merr.ErrDataIntegrity, "segment %d has index artifacts without a manifest", segment.GetID())
 	}
 	return records, artifacts, nil
-}
-
-func resolveSegmentIndexEntries(root string, segment *datapb.SegmentInfo, records map[int64]*model.SegmentIndex, artifacts map[int64]int64, entries []packed.ManifestIndexInfo) (map[int64]*model.SegmentIndex, error) {
-	resolved := make(map[int64]bool)
-	for _, entry := range entries {
-		fieldID, needsArtifact := artifacts[entry.IndexID]
-		if !needsArtifact {
-			continue
-		}
-		record := records[entry.IndexID]
-		if resolved[entry.IndexID] || entry.BuildID != record.BuildID || entry.IndexVersion != record.IndexVersion || entry.FieldID != fieldID {
-			return nil, merr.Wrapf(merr.ErrDataIntegrity, "manifest index identity disagrees with summary for segment %d index %d", segment.GetID(), entry.IndexID)
-		}
-		if _, valid := ManifestIndexFilePathInfoForSegment(root, segment, entry); !valid {
-			return nil, merr.Wrapf(merr.ErrDataIntegrity, "invalid manifest index for segment %d index %d", segment.GetID(), entry.IndexID)
-		}
-		loaded := segmentIndexFromManifest(&SegmentInfo{SegmentInfo: segment}, entry)
-		loaded.ArtifactPresent = true
-		records[entry.IndexID] = loaded
-		resolved[entry.IndexID] = true
-	}
-	for id := range artifacts {
-		if !resolved[id] {
-			return nil, merr.Wrapf(merr.ErrDataIntegrity, "manifest missing summary build %d for segment %d", records[id].BuildID, segment.GetID())
-		}
-	}
-	return records, nil
 }
 
 // SegmentIndexFromSummary carries coordinator decisions without any file keys.
