@@ -42,20 +42,23 @@ import (
 
 func TestShardSplitTopologyBindsPeerOrderAndChannelMapping(t *testing.T) {
 	cfg := &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{{ClusterId: "p", Pchannels: []string{"p1", "p2"}}, {ClusterId: "s", Pchannels: []string{"s1", "s2"}}}, CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "p", TargetClusterId: "s"}}}
-	version, err := shardSplitTopologyVersion(cfg)
+	version, err := shardSplitTopologyVersion(cfg, 0)
 	require.NoError(t, err)
 	require.NotZero(t, version)
+	reinstated, err := shardSplitTopologyVersion(cfg, 2)
+	require.NoError(t, err)
+	require.NotEqual(t, version, reinstated)
 	changed := proto.CloneOf(cfg)
 	changed.Clusters[0].ConnectionParam = &commonpb.ConnectionParam{Uri: "changed"}
 	changed.Clusters[0], changed.Clusters[1] = changed.Clusters[1], changed.Clusters[0]
-	got, err := shardSplitTopologyVersion(changed)
+	got, err := shardSplitTopologyVersion(changed, 0)
 	require.NoError(t, err)
 	require.Equal(t, version, got)
 	changed.Clusters[0].Pchannels = []string{"s2", "s1"}
-	got, err = shardSplitTopologyVersion(changed)
+	got, err = shardSplitTopologyVersion(changed, 0)
 	require.NoError(t, err)
 	require.NotEqual(t, version, got)
-	got, err = shardSplitTopologyVersion(nil)
+	got, err = shardSplitTopologyVersion(nil, 0)
 	require.NoError(t, err)
 	require.Zero(t, got)
 }
@@ -100,7 +103,7 @@ func TestSplitPreconditionRequiresEachStandbyAndTheExactTask(t *testing.T) {
 		cfg.CrossClusterTopology = append(cfg.CrossClusterTopology, &commonpb.CrossClusterTopology{SourceClusterId: primary, TargetClusterId: id})
 	}
 	var current *commonpb.ReplicateConfiguration
-	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) { return current, nil }).Build()
+	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, uint64, error) { return current, 7, nil }).Build()
 	defer get.UnPatch()
 	s := &Server{}
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
@@ -130,15 +133,19 @@ func TestLocalStandbyProofUsesActiveTaskAndWarmState(t *testing.T) {
 	s, task, views, _ := splitFixture(t)
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
 	cfg := &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{{ClusterId: "other", Pchannels: []string{"q"}}, {ClusterId: local, Pchannels: []string{"p0"}}}, CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "other", TargetClusterId: local}}}
-	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) { return cfg, nil }).Build()
+	var revision uint64 = 21
+	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, uint64, error) { return cfg, revision, nil }).Build()
 	defer get.UnPatch()
 	v, err := s.ShardSplitTopology(t.Context())
 	require.NoError(t, err)
 	task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
 	task.ReplicateTopologyVersion = v
+	task.LocalReplicationRevision = revision
+	mapping, err := shardSplitTopologyVersion(cfg, 0)
+	require.NoError(t, err)
 	require.NoError(t, s.meta.SaveShardSplitTask(t.Context(), nil, task))
 	request := func(id int64) shardSplitPeerProof {
-		query := map[string]any{"collection_id": task.CollectionId, "task_id": id, "source_vchannel": task.SourceVchannel, "topology": v}
+		query := map[string]any{"collection_id": task.CollectionId, "task_id": id, "source_vchannel": task.SourceVchannel, "topology": v, "channel_mapping": mapping}
 		raw, err := json.Marshal(query)
 		require.NoError(t, err)
 		out, err := s.shardSplitPeerReadiness(t.Context(), nil, gjson.ParseBytes(raw))
@@ -149,6 +156,9 @@ func TestLocalStandbyProofUsesActiveTaskAndWarmState(t *testing.T) {
 	}
 	require.False(t, request(task.TaskId+1).Ready)
 	require.True(t, request(task.TaskId).Ready)
+	revision++
+	require.False(t, request(task.TaskId).Ready)
+	revision--
 	views.loaded = true
 	require.False(t, request(task.TaskId).Ready)
 	cfg = nil

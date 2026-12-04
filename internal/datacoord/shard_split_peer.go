@@ -43,7 +43,7 @@ import (
 
 // Peer versions exclude connection credentials and keep channel order, since
 // CDC matches channels by position across sites.
-func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration) (uint64, error) {
+func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevision uint64) (uint64, error) {
 	if len(cfg.GetClusters()) < 2 && len(cfg.GetCrossClusterTopology()) == 0 {
 		return 0, nil
 	}
@@ -62,7 +62,7 @@ func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration) (uint64, er
 	if err != nil {
 		return 0, err
 	}
-	digest := sha256.Sum256(raw)
+	digest := sha256.Sum256(binary.BigEndian.AppendUint64(raw, localRevision))
 	return binary.BigEndian.Uint64(digest[:8]), nil
 }
 
@@ -78,16 +78,16 @@ type shardSplitPeerProof struct {
 }
 
 func (s *Server) ShardSplitTopology(ctx context.Context) (uint64, error) {
-	cfg, err := ddl.GetReplicationTopology(ctx)
+	cfg, revision, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return shardSplitTopologyVersion(cfg)
+	return shardSplitTopologyVersion(cfg, revision)
 }
 
 func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMetricsRequest, q gjson.Result) (string, error) {
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
-	config, err := ddl.GetReplicationTopology(ctx)
+	config, revision, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -98,16 +98,17 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	if err != nil {
 		return "", err
 	}
-	v, err := shardSplitTopologyVersion(config)
+	mapping, err := shardSplitTopologyVersion(config, 0)
 	if err != nil {
 		return "", err
 	}
-	proof := shardSplitPeerProof{Cluster: local, Topology: v, Collection: q.Get("collection_id").Int(), Task: q.Get("task_id").Int(), Source: q.Get("source_vchannel").String()}
+	proof := shardSplitPeerProof{Cluster: local, Topology: q.Get("topology").Uint(), Collection: q.Get("collection_id").Int(), Task: q.Get("task_id").Int(), Source: q.Get("source_vchannel").String()}
 	task, err := s.meta.ActiveShardSplit(ctx, proof.Collection)
 	if err != nil {
 		return "", err
 	}
-	if v != 0 && helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && v == q.Get("topology").Uint() && task.GetReplicateTopologyVersion() == v &&
+	if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && mapping == q.Get("channel_mapping").Uint() &&
+		task.GetLocalReplicationRevision() == revision && task.GetReplicateTopologyVersion() == proof.Topology &&
 		task.GetTaskId() == proof.Task && task.GetSourceVchannel() == proof.Source && task.GetState() == datapb.ShardSplitTaskState_ShardSplitSyncingSecondary {
 		proof.Mixed, proof.PrewarmReady, err = s.LocalShardSplitPrecondition(ctx, task)
 		if err != nil {
@@ -120,11 +121,11 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 }
 
 func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.ShardSplitTaskInfo) (bool, error) {
-	cfg, err := ddl.GetReplicationTopology(ctx)
+	cfg, revision, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return false, err
 	}
-	version, err := shardSplitTopologyVersion(cfg)
+	version, err := shardSplitTopologyVersion(cfg, revision)
 	if err != nil {
 		return false, err
 	}
@@ -133,6 +134,10 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 	}
 	if version == 0 {
 		return true, nil
+	}
+	mapping, err := shardSplitTopologyVersion(cfg, 0)
+	if err != nil {
+		return false, err
 	}
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
 	helper, err := replicateutil.NewConfigHelper(local, cfg)
@@ -164,7 +169,7 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 				return err
 			}
 			defer client.Close(ctx)
-			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition, metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole, "collection_id": want.Collection, "task_id": want.Task, "topology": version, "source_vchannel": want.Source})
+			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition, metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole, "collection_id": want.Collection, "task_id": want.Task, "topology": version, "channel_mapping": mapping, "source_vchannel": want.Source})
 			if err != nil {
 				return err
 			}
