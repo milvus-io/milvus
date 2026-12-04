@@ -17,13 +17,17 @@
 package reducestream
 
 import (
+	"context"
 	"io"
 	"slices"
 	"sync"
 	"unsafe"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/resource"
@@ -301,7 +305,9 @@ type OrderedReduceStream struct {
 	outputBytes           int64                                           // Cumulative returned field bytes across Chunks.
 	elementLevel, haveHit bool                                            // Prevent mixing element and document hits.
 	metadataSent          bool                                            // Even an empty stream reports metadata once.
+	closed                bool                                            // Whether child streams and retained buffers were released.
 	finished              bool                                            // Whether final output has already been read.
+	closeErr              error                                           // Result of closing child streams.
 }
 
 type hitKey struct {
@@ -372,8 +378,19 @@ func NewHybridGroupReduceStream(request *internalpb.SearchRequest, streams []Red
 func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	chunk, err := s.recvLocked()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, s.fail(err)
+	}
+	return chunk, err
+}
+
+func (s *OrderedReduceStream) recvLocked() (*internalpb.SearchResults, error) {
 	if s.finished {
 		return nil, io.EOF
+	}
+	if s.closed {
+		return nil, io.ErrClosedPipe
 	}
 
 	out := &internalpb.SearchResults{Status: merr.Success(), NumQueries: s.nq, TopK: s.topK}
@@ -598,7 +615,7 @@ func (b *orderedChildBuffer) precedes(other *orderedChildBuffer) bool {
 	if score != otherScore {
 		return score > otherScore
 	}
-	return typeutil.ComparePK(typeutil.GetPK(b.data.Ids, b.row), typeutil.GetPK(other.data.Ids, other.row))
+	return typeutil.CompareSearchResultTieKey(b.data, b.row, other.data, other.row)
 }
 
 func mergeSearchMetadata(out, chunk *internalpb.SearchResults) {
@@ -632,14 +649,30 @@ func mergeSearchMetadata(out, chunk *internalpb.SearchResults) {
 	}
 }
 
+func (s *OrderedReduceStream) fail(err error) error {
+	if closeErr := s.closeChildren(); closeErr != nil {
+		mlog.Warn(context.Background(), "failed to close Search child streams", mlog.Err(closeErr))
+	}
+	return err
+}
+
 func (s *OrderedReduceStream) Close() error {
 	s.childStreams.Cancel()
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	return s.closeChildren()
+}
+
+func (s *OrderedReduceStream) closeChildren() error {
 	s.finished = true
+	if s.closed {
+		return s.closeErr
+	}
+	s.closed = true
+	s.closeErr = s.childStreams.Close()
 	clear(s.childBuffers)
 	s.groups, s.seen = nil, nil
-	return s.childStreams.Close()
+	return s.closeErr
 }
 
 func (s *OrderedReduceStream) Interrupt() (*internalpb.SearchResults, error) {

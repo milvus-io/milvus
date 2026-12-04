@@ -185,8 +185,10 @@ func TestUngroupedHybridSearchStream(t *testing.T) {
 func TestGroupedHybridWaitsForPhysicalEOF(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req := &internalpb.SearchRequest{IsAdvanced: true, GroupByFieldIds: []int64{101, 102},
-		SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2, GroupSize: 2}}}
+	req := &internalpb.SearchRequest{
+		IsAdvanced: true, GroupByFieldIds: []int64{101, 102},
+		SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2, GroupSize: 2}},
+	}
 	data := newSearchData(1, 2)
 	for _, id := range []int64{11, 12, 13} {
 		typeutil.AppendPKs(data.Ids, id)
@@ -204,8 +206,10 @@ func TestGroupedHybridWaitsForPhysicalEOF(t *testing.T) {
 	end := &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{StreamEnd: proto.Bool(true)}}}
 	release := make(chan struct{})
 	rpcCtx, closeRPC := context.WithCancel(ctx)
-	rpc := &gatedHybridStream{testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame, end}},
-		ctx: rpcCtx, cancel: closeRPC, release: release, last: &internalpb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}}
+	rpc := &gatedHybridStream{
+		testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame, end}},
+		ctx:              rpcCtx, cancel: closeRPC, release: release, last: &internalpb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)},
+	}
 	subDone := make(chan *schemapb.SearchResultData, 1)
 	consume := func(_ int, inputs []ReduceStream) (*internalpb.SubSearchResults, error) {
 		r := NewHybridGroupReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2, GroupSize: 2, GroupByFieldIds: req.GroupByFieldIds}, inputs, schemapb.DataType_Int64, 1024, 1)
@@ -497,8 +501,11 @@ func TestSplitSearchResultPassThrough(t *testing.T) {
 		rows, threshold int
 		group           bool
 	}{
-		{"below", 3, 37, false}, {"exact", 3, 36, false}, {"crossed_by_last", 3, 35, false},
-		{"oversized_single_hit", 1, 1, false}, {"compact_nullable_key", 3, 128, true},
+		{"below", 3, 37, false},
+		{"exact", 3, 36, false},
+		{"crossed_by_last", 3, 35, false},
+		{"oversized_single_hit", 1, 1, false},
+		{"compact_nullable_key", 3, 128, true},
 	} {
 		for _, encoded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/encoded=%t", tc.name, encoded), func(t *testing.T) {
@@ -559,9 +566,32 @@ func TestSplitSearchResultPassThroughStillValidates(t *testing.T) {
 	result := &internalpb.SearchResults{ResultData: data}
 	require.ErrorContains(t, SplitSearchResult(result, 1, 1, 256, send), "do not align")
 	data.Scores = []float32{1}
-	data.GroupByFieldValue = &schemapb.FieldData{Type: schemapb.DataType_Float,
-		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1}}}}}}
+	data.GroupByFieldValue = &schemapb.FieldData{
+		Type:  schemapb.DataType_Float,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1}}}}},
+	}
 	require.ErrorIs(t, SplitSearchResult(result, 1, 1, 256, send), merr.ErrParameterInvalid)
+}
+
+func TestOrderedReduceStreamBreaksScoreTiesByPKAndElementIndex(t *testing.T) {
+	newElemChunk := func(pk, elemIdx int64) *internalpb.SearchResults {
+		data := newSearchData(1, 2)
+		data.Topks[0] = 1
+		typeutil.AppendPKs(data.Ids, pk)
+		data.Scores = []float32{0.9}
+		data.ElementIndices = &schemapb.LongArray{Data: []int64{elemIdx}}
+		return &internalpb.SearchResults{Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 2, ResultData: data}
+	}
+
+	left := &testSearchStream{chunks: []*internalpb.SearchResults{newElemChunk(5, 2)}}
+	right := &testSearchStream{chunks: []*internalpb.SearchResults{newElemChunk(5, 0)}}
+	stream := NewReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP", IsIterator: true}, []ReduceStream{left, right}, schemapb.DataType_Int64, 4096, 1024)
+	defer stream.Close()
+
+	got, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{5, 5}, got.GetResultData().GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{0, 2}, got.GetResultData().GetElementIndices().GetData())
 }
 
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
@@ -569,8 +599,10 @@ func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 		name          string
 		nq, topK, dim int
 	}{
-		{"single_scalar", 10, 100, 0}, {"single_vector", 1, 8, 1536},
-		{"multi_scalar", 10, 2000, 0}, {"multi_vector", 10, 100, 1536},
+		{"single_scalar", 10, 100, 0},
+		{"single_vector", 1, 8, 1536},
+		{"multi_scalar", 10, 2000, 0},
+		{"multi_vector", 10, 100, 1536},
 	} {
 		for _, encoded := range []bool{false, true} {
 			b.Run(fmt.Sprintf("%s/encoded=%t", tc.name, encoded), func(b *testing.B) {
@@ -589,9 +621,13 @@ func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 				}
 				data.FieldsData = []*schemapb.FieldData{values.Build()}
 				if tc.dim > 0 {
-					data.FieldsData = append(data.FieldsData, &schemapb.FieldData{Type: schemapb.DataType_FloatVector, FieldId: 101,
-						Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: int64(tc.dim),
-							Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, n*tc.dim)}}}}})
+					data.FieldsData = append(data.FieldsData, &schemapb.FieldData{
+						Type: schemapb.DataType_FloatVector, FieldId: 101,
+						Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+							Dim:  int64(tc.dim),
+							Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, n*tc.dim)}},
+						}},
+					})
 				}
 				var blob []byte
 				if encoded {

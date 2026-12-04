@@ -258,7 +258,9 @@ type OrderedReduceStream struct {
 	seenPKs               map[any]struct{}                                  // Proxy ORDER BY: duplicate PKs need not be adjacent.
 	groups                *orderedGroups                                    // GROUP BY merges ordered heads; globals fold into a single partial.
 	initErr               error                                             // Aggregate schema or ordering error, returned by the first Recv.
+	closed                bool                                              // Whether child streams and retained buffers were released.
 	finished              bool                                              // No further rows can be selected.
+	closeErr              error                                             // Result of closing child streams.
 }
 
 func NewOrderedReduceStream(req *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, streams []ReduceStream, shard bool, chunkBytes int64) *OrderedReduceStream {
@@ -526,24 +528,29 @@ func (s *OrderedReduceStream) prepareOrderBy() error {
 func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	chunk, err := s.recvLocked()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, s.fail(err)
+	}
+	return chunk, err
+}
+
+func (s *OrderedReduceStream) recvLocked() (*internalpb.RetrieveResults, error) {
 	if s.finished && s.pending.source == nil {
 		return nil, io.EOF
 	}
+	if s.closed {
+		return nil, io.ErrClosedPipe
+	}
 	if s.initErr != nil {
-		s.finished = true
 		return nil, s.initErr
 	}
 	if s.groups != nil {
-		chunk, err := s.recvGroups()
-		if err != nil {
-			s.finished = true
-		}
-		return chunk, err
+		return s.recvGroups()
 	}
 	if s.shard && len(s.orderBy) != 0 {
 		if s.orderByChunks == nil {
 			if err := s.prepareOrderBy(); err != nil {
-				s.finished = true
 				return nil, err
 			}
 		}
@@ -604,16 +611,32 @@ func (s *OrderedReduceStream) attachMetadata(result *internalpb.RetrieveResults)
 	}
 }
 
+func (s *OrderedReduceStream) fail(err error) error {
+	if closeErr := s.closeChildren(); closeErr != nil {
+		mlog.Warn(context.Background(), "failed to close Query child streams", mlog.Err(closeErr))
+	}
+	return err
+}
+
 func (s *OrderedReduceStream) Close() error {
 	s.children.Cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closeChildren()
+}
+
+func (s *OrderedReduceStream) closeChildren() error {
 	s.finished = true
+	if s.closed {
+		return s.closeErr
+	}
+	s.closed = true
+	s.closeErr = s.children.Close()
 	clear(s.buffers)
 	s.groups = nil
 	s.orderByChunks, s.seenPKs = nil, nil
 	s.pending = queryReduceUnit{}
-	return s.children.Close()
+	return s.closeErr
 }
 
 func (s *OrderedReduceStream) Interrupt() (*internalpb.RetrieveResults, error) {
