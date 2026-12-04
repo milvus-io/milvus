@@ -149,7 +149,6 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 	task := copysegment.CreateTestCopyTask(4, 6).(*copysegment.Task)
 	copysegment.UpdateCopyTaskIndexWriteToManifest(true)(task)
 	copies, targetMeta := copysegment.NewCopySegmentTaskTestMeta(t, task)
-	targetMeta.AddCollection(&meta.CollectionInfo{ID: 4, Schema: data.Collection.GetSchema()})
 	indexMeta := index.CreateTestIndexMeta(t, 4, map[int64]*model.Index{
 		1000: {CollectionID: 4, FieldID: 100, IndexID: 1000, IndexName: "vector", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}}},
 		1001: {CollectionID: 4, FieldID: 101, IndexID: 1001, IndexName: "json_flat", IndexParams: data.Indexes[1].GetIndexParams()},

@@ -18,22 +18,14 @@ package copysegment
 
 import (
 	"context"
-	"slices"
 	"strconv"
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // SnapshotSource is the snapshot metadata that copy-segment code reads and unpins.
@@ -55,95 +47,6 @@ func IsPermanentSnapshotError(err error) bool {
 	return errors.Is(err, merr.ErrDataIntegrity) ||
 		merr.GetErrorType(err) == merr.InputError ||
 		merr.IsNonRetryableErr(err)
-}
-
-func hasLegacyRowDomain(index *indexpb.IndexFilePathInfo) bool {
-	return slices.ContainsFunc(index.GetIndexParams(), func(param *commonpb.KeyValuePair) bool {
-		return param.GetKey() == common.LegacyRowDomainKey && param.GetValue() == "true"
-	})
-}
-
-func nestedScalarFields(schema *schemapb.CollectionSchema) map[int64]bool {
-	fields := make(map[int64]bool)
-	for _, parent := range schema.GetStructArrayFields() {
-		for _, field := range parent.GetFields() {
-			if field.GetDataType() == schemapb.DataType_Array {
-				fields[field.GetFieldID()] = true
-			}
-		}
-	}
-	return fields
-}
-
-// These identities are echoed by the worker from the source descriptor and
-// target mapping. The source index ID and name survive the copy RPC even
-// though publication maps the name to a newly allocated target index ID.
-type copiedIndexIdentity struct {
-	segmentID, buildID, fieldID, indexID, version int64
-	name                                          string
-}
-
-type copyIndexDispatch map[copiedIndexIdentity]struct{}
-
-// Capture only file-bearing descriptors that survived request filtering and
-// received a fresh build ID. Retries replace this set, while the durable
-// cleanup plan retains directories from all attempts.
-func copiedIndexDispatch(req *datapb.CopySegmentRequest) copyIndexDispatch {
-	allowed := make(copyIndexDispatch)
-	for i, source := range req.GetSources() {
-		target := req.GetTargets()[i]
-		for _, info := range source.GetIndexFiles() {
-			buildID := target.GetNewBuildIds()[info.GetBuildID()]
-			if buildID > 0 && len(info.GetIndexFilePaths()) > 0 {
-				allowed[copiedIndexIdentity{
-					segmentID: target.GetSegmentId(), buildID: buildID, fieldID: info.GetFieldID(),
-					indexID: info.GetIndexID(), version: info.GetIndexVersion(), name: info.GetIndexName(),
-				}] = struct{}{}
-			}
-		}
-	}
-	return allowed
-}
-
-func validateCopyIndexRowDomain(task CopySegmentTask, results []*datapb.CopySegmentResult, mt *meta.Meta) error {
-	if len(results) == 0 {
-		return nil
-	}
-	var allowed copyIndexDispatch
-	if live, ok := task.(*Task); ok {
-		if dispatched := live.dispatchedIndexes.Load(); dispatched != nil {
-			allowed = *dispatched
-		}
-	}
-	var schema *schemapb.CollectionSchema
-	if collection := mt.GetCollection(task.GetCollectionId()); collection != nil {
-		schema = collection.Schema
-	}
-	fields := nestedScalarFields(schema)
-	for _, result := range results {
-		for _, info := range result.GetIndexInfos() {
-			if len(info.GetIndexFilePaths()) == 0 {
-				continue
-			}
-			fieldID := info.GetFieldId()
-			field := typeutil.GetFieldByID(schema, fieldID)
-			if fieldID > 0 && field.GetDataType() != schemapb.DataType_None {
-				if !fields[fieldID] {
-					continue
-				}
-				if _, ok := allowed[copiedIndexIdentity{
-					segmentID: result.GetSegmentId(), buildID: info.GetBuildId(), fieldID: fieldID,
-					indexID: info.GetIndexId(), version: info.GetVersion(), name: info.GetIndexName(),
-				}]; ok {
-					continue
-				}
-			}
-			return merr.Wrapf(merr.ErrServiceUnimplemented,
-				"cannot verify legacy row-domain safety for copied index %d (field %d, target segment %d); rerun the restore as a new job",
-				info.GetIndexId(), fieldID, result.GetSegmentId())
-		}
-	}
-	return nil
 }
 
 // setSnapshotActivePinsGauge publishes the active-pins gauge for a snapshot.

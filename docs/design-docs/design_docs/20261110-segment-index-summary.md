@@ -204,19 +204,11 @@ without copying its index artifacts, causing the target to rebuild them.
 Copy/restore validates the worker result against the placement recorded at dispatch.
 Targets publish their manifest and summaries or retain catalog records before
 becoming visible. Legacy snapshots can supply explicit index files in either
-catalog-backed layout. Restore omits artifacts marked as legacy row-domain
-and keeps their index definitions, so the target can build current indexes
-over the restored data. Before installing any target from a completion response,
-DataCoord checks each file-bearing StructArray scalar index on an uninstalled
-target against the current dispatch's filtered descriptors. The target segment,
-allocated build ID, field ID, source index ID, name and index version must match
-one descriptor. Each retry allocates fresh build IDs and replaces the match set.
-Cleanup reservations retain earlier directories for reclamation. A DataCoord
-restart discards the match set. A missing match or unclassifiable index field
-fails the restore with guidance to rerun it as a new job. Admission reads the
-registered target schema without reopening the source snapshot. Flushed targets
-retain their existing replay and artifact ownership.
-Workers that do not report a separate copied-index memory
+catalog-backed layout. New restore dispatches omit artifacts marked as legacy
+row-domain and keep their index definitions, so the target can build current
+indexes over the restored data. Copy tasks already in flight before an upgrade
+are outside the scope of this dispatch filter and complete under the existing
+result rules. Workers that do not report a separate copied-index memory
 estimate retain the serialized-size fallback.
 L0 delete segments keep their existing format. When a snapshot captures no
 index definitions, physical manifest entries left by dropped indexes are

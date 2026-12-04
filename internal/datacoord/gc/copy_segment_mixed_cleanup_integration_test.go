@@ -25,7 +25,6 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
@@ -48,13 +47,9 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			ctx := context.Background()
 			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
 			m, dm := snapshot.BootMetaForRestartWithSnapshot(t, catalog, 100)
-			m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}},
-			}})
 			root := t.TempDir()
 			m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
 			task := copysegment.CreateTestCopyTask(100, 2001).(*copysegment.Task)
-			copysegment.UpdateCopyTaskIndexWriteToManifest(false)(task)
 			task.Task.Load().IdMappings = append(task.Task.Load().IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: 2, TargetSegmentId: 2002, PartitionId: 10})
 			copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, dm.IndexMeta, nil, nil)
 			require.NoError(t, err)

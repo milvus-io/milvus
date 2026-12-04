@@ -28,7 +28,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -64,9 +63,6 @@ func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalo
 	ctx := context.Background()
 	catalog := &copyCompletionFailCatalog{DataCoordCatalog: metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")}
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
-	m.AddCollection(&meta.CollectionInfo{ID: meta.RestartCollID, Schema: &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{{FieldID: meta.RestartFieldID, DataType: schemapb.DataType_FloatVector}},
-	}})
 	index.SeedBackfillIndexDefinition(t, m)
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: meta.RestartSegID, CollectionID: meta.RestartCollID, PartitionID: index.RestartPartID,
@@ -304,9 +300,6 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	mt.ChunkManager = cm
-	mt.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}},
-	}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, IndexID: 4, FieldID: 100, IndexName: "scalar"}))
 	segment := copysegment.NewTestCopySegment(2001)
 	segment.StorageVersion = storage.StorageV2

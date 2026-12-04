@@ -43,12 +43,12 @@ func (s *CopySegmentTaskSuite) newCopiedJSONFlatManifestFixture() (CopySegmentTa
 			{Key: common.JSONPathKey, Value: ""},
 		},
 	}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 101, DataType: schemapb.DataType_FloatVector},
-		{FieldID: 102, DataType: schemapb.DataType_JSON},
-	}}
-	m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
-	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema {
+		return &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, DataType: schemapb.DataType_FloatVector},
+			{FieldID: 102, DataType: schemapb.DataType_JSON},
+		}}
+	})
 	result := resp.GetSegmentResults()[0]
 	result.IndexInfos[9002] = &datapb.VectorScalarIndexInfo{
 		FieldId: 102, BuildId: 9002, IndexName: "json_flat", IndexFilePaths: []string{"json-flat.bin"},

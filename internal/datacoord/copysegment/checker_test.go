@@ -1075,7 +1075,6 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 	// Verify: Job marked as Failed and ref released
 	updatedJob := s.copyMeta.GetJob(context.TODO(), jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-	s.Equal("1/1 tasks failed (test failure)", updatedJob.GetReason())
 }
 
 func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {

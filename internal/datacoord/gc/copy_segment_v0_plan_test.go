@@ -27,7 +27,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -37,23 +36,19 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type v0CopySnapshotSource struct {
 	copysegment.SnapshotSource
-	data  *snapshotstorage.SnapshotData
-	reads int
+	data *snapshotstorage.SnapshotData
 }
 
-func (s *v0CopySnapshotSource) ReadSnapshotData(context.Context, int64, string, bool) (*snapshotstorage.SnapshotData, error) {
-	s.reads++
+func (s v0CopySnapshotSource) ReadSnapshotData(context.Context, int64, string, bool) (*snapshotstorage.SnapshotData, error) {
 	return s.data, nil
 }
 
@@ -145,131 +140,6 @@ func TestV0CopyRejectsStaleWorkerResultAfterPendingRecovery(t *testing.T) {
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, f.recover().GetJob(f.ctx, fresh.GetJobId()).GetState())
 }
 
-func TestRestoreNestedScalarDispatchIdentity(t *testing.T) {
-	for _, name := range []string{
-		"stale V1 after Pending recovery", "stale V1 after Create reply loss", "matching V0", "matching V1", "lost proof after restart",
-		"wrong target", "wrong field", "wrong source index", "wrong index name", "wrong index version",
-	} {
-		t.Run(name, func(t *testing.T) {
-			const nestedFieldID = 101
-			f := newV0CopyPlanFixture(t, false)
-			index.SetMigrationTestParam(t, &Params.DataCoordCfg.WriteSegmentIndexToManifest, "false")
-			f.mt.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Array}},
-				StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 103, Fields: []*schemapb.FieldSchema{
-					{FieldID: nestedFieldID, DataType: schemapb.DataType_Array},
-					{FieldID: 102, DataType: schemapb.DataType_Array},
-				}}},
-			}})
-			require.NoError(t, f.indexMeta.CreateIndex(f.ctx, &model.Index{
-				CollectionID: 100, FieldID: nestedFieldID, IndexID: 5, IndexName: "nested",
-			}))
-			lastSource := f.source.data.Segments[1]
-			nested := lastSource.IndexFiles[0]
-			nested.FieldID, nested.IndexID, nested.IndexName = nestedFieldID, 14, "nested"
-			if name != "matching V0" {
-				for _, source := range f.source.data.Segments {
-					info := source.IndexFiles[0]
-					info.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-					builder := metautil.NewIndexPathBuilder(f.root, info.GetIndexStorePathVersion(),
-						2, source.GetPartitionId(), source.GetSegmentId(), info.GetBuildID(), info.GetIndexVersion())
-					indexPath := builder.BuildFilePath("artifact")
-					require.NoError(t, f.cm.Write(f.ctx, indexPath, []byte("copied index bytes")))
-					info.IndexFilePaths = []string{indexPath}
-				}
-			}
-			marked := &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"}
-			task := f.createPending(100, 1001, 2001)
-			switch name {
-			case "stale V1 after Pending recovery":
-				// Model the v3.0.7 ordering and unfiltered request. Leave the
-				// durable task Pending while its worker finishes the old copy.
-				old, err := copysegment.AssembleCopySegmentRequest(task, f.copies.GetJob(f.ctx, task.GetJobId()))
-				require.NoError(t, err)
-				old = proto.CloneOf(old)
-				old.Sources[1].IndexFiles[0].IndexParams = []*commonpb.KeyValuePair{marked}
-				f.acceptOnWorker(old)
-				nested.IndexParams = []*commonpb.KeyValuePair{marked}
-				f.copies = f.recover()
-				task = f.copies.GetTask(f.ctx, task.GetTaskId()).(*copysegment.Task)
-				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
-				require.Empty(t, task.GetCleanupPrefixes())
-			case "stale V1 after Create reply loss":
-				cluster := session.NewMockCluster(t)
-				cluster.EXPECT().CreateCopySegment(int64(7), mock.Anything, int64(100), false, taskcommon.Resource{}).
-					RunAndReturn(func(_ int64, req *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
-						f.acceptOnWorker(req)
-						return context.DeadlineExceeded
-					}).Once()
-				task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{})
-				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
-				require.Contains(t, task.GetCleanupPrefixes(), path.Join(f.root, "index_v1/100/11/2002/52/1")+"/")
-			default:
-				excluded := proto.CloneOf(nested)
-				excluded.BuildID = 12
-				excluded.IndexParams = []*commonpb.KeyValuePair{marked}
-				lastSource.IndexFiles = append(lastSource.IndexFiles, excluded)
-			}
-
-			f.dispatchRequest(task, func(req *datapb.CopySegmentRequest) {
-				if name == "stale V1 after Pending recovery" {
-					require.Empty(t, req.Sources[1].GetIndexFiles())
-					require.Empty(t, req.Targets[1].GetNewBuildIds())
-					return
-				}
-				require.Len(t, req.Sources[1].GetIndexFiles(), 1)
-				require.NotContains(t, req.Targets[1].GetNewBuildIds(), int64(12))
-				if name == "stale V1 after Create reply loss" {
-					require.EqualValues(t, 54, req.Targets[1].GetNewBuildIds()[11])
-				}
-			})
-			placement, known := task.GetIndexWriteToManifest()
-			require.True(t, known)
-			require.False(t, placement)
-			dispatched := proto.CloneOf(task.Task.Load())
-			if name == "lost proof after restart" {
-				f.copies = f.recover()
-				task = f.copies.GetTask(f.ctx, task.GetTaskId()).(*copysegment.Task)
-				require.Equal(t, dispatched.GetCleanupPrefixes(), task.GetCleanupPrefixes())
-			}
-			reads := f.source.reads
-			f.query(task, func(results []*datapb.CopySegmentResult) {
-				last := results[1].GetIndexInfos()[52]
-				require.NotNil(t, last)
-				require.EqualValues(t, nestedFieldID, last.GetFieldId())
-				switch name {
-				case "wrong target":
-					results[0].IndexInfos = results[1].GetIndexInfos()
-					results[1].IndexInfos = nil
-				case "wrong field":
-					last.FieldId = 102
-				case "wrong source index":
-					last.IndexId++
-				case "wrong index name":
-					last.IndexName = "scalar"
-				case "wrong index version":
-					last.Version++
-				}
-			})
-			require.Equal(t, reads, f.source.reads, "completion must perform zero source snapshot lookups")
-			if name == "matching V0" || name == "matching V1" {
-				f.assertPublished(task, 51, false)
-				// Lose only the task completion save. Flushed targets own
-				// their files and replay without the process-local proof.
-				require.NoError(t, f.mt.Catalog.SaveCopySegmentTask(f.ctx, dispatched))
-				f.copies = f.recover()
-				task = f.copies.GetTask(f.ctx, task.GetTaskId()).(*copysegment.Task)
-				f.query(task, nil)
-				f.assertPublished(task, 51, false)
-				require.Equal(t, reads, f.source.reads)
-				return
-			}
-			f.assertRejected(task, "rerun the restore as a new job")
-			require.Equal(t, dispatched.GetCleanupPrefixes(), task.GetCleanupPrefixes())
-		})
-	}
-}
-
 type v0CopyPlanFixture struct {
 	t         *testing.T
 	ctx       context.Context
@@ -279,7 +149,7 @@ type v0CopyPlanFixture struct {
 	indexMeta *index.IndexMeta
 	copies    copysegment.CopySegmentMeta
 	worker    importv2.TaskManager
-	source    *v0CopySnapshotSource
+	source    v0CopySnapshotSource
 	alloc     allocator.Allocator
 }
 
@@ -298,9 +168,6 @@ func newV0CopyPlanFixture(t *testing.T, emptyLast bool) *v0CopyPlanFixture {
 	}
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
-	mt.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Array}},
-	}})
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	mt.ChunkManager = cm
 	ctx := t.Context()
@@ -334,7 +201,7 @@ func newV0CopyPlanFixture(t *testing.T, emptyLast bool) *v0CopyPlanFixture {
 	})
 	f := &v0CopyPlanFixture{
 		t: t, ctx: ctx, root: root, cm: cm, mt: mt, indexMeta: dm.IndexMeta,
-		source: &v0CopySnapshotSource{data: data}, alloc: alloc, worker: importv2.NewTaskManager(),
+		source: v0CopySnapshotSource{data: data}, alloc: alloc, worker: importv2.NewTaskManager(),
 	}
 	f.copies = f.recover()
 	return f
@@ -386,17 +253,9 @@ func (f *v0CopyPlanFixture) acceptOnWorker(req *datapb.CopySegmentRequest) {
 
 func (f *v0CopyPlanFixture) dispatch(task *copysegment.Task) {
 	f.t.Helper()
-	f.dispatchRequest(task, nil)
-}
-
-func (f *v0CopyPlanFixture) dispatchRequest(task *copysegment.Task, check func(*datapb.CopySegmentRequest)) {
-	f.t.Helper()
 	cluster := session.NewMockCluster(f.t)
 	cluster.EXPECT().CreateCopySegment(int64(7), mock.Anything, int64(100), false, taskcommon.Resource{}).
 		RunAndReturn(func(_ int64, req *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
-			if check != nil {
-				check(req)
-			}
 			f.acceptOnWorker(req)
 			return nil
 		}).Once()
