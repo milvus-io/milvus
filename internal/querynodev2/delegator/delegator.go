@@ -125,6 +125,17 @@ var _ ShardDelegator = (*shardDelegator)(nil)
 // ShardDelegatorOption customizes shard delegator creation.
 type ShardDelegatorOption func(*shardDelegator)
 
+// WithGrowingTombstones protects retired segments before channel replay starts.
+func WithGrowingTombstones(ctx context.Context, allocate func(context.Context) (uint64, error), flushed, dropped []int64) ShardDelegatorOption {
+	return func(sd *shardDelegator) {
+		sd.tombstones.retire(flushed)
+		sd.tombstones.retire(dropped)
+		if allocate != nil {
+			sd.stopTombstones = sd.tombstones.start(ctx, sd.vchannelName, sd.excludedSegments.cleanInterval, sd.GetTSafe, allocate)
+		}
+	}
+}
+
 // WithInitialIndexMeta seeds the shard requirement from the successful local
 // collection load in WatchDmChannels, before its first worker route is visible.
 func WithInitialIndexMeta(infos []*indexpb.IndexInfo, version int64) ShardDelegatorOption {
@@ -177,6 +188,8 @@ type shardDelegator struct {
 	chunkManager   storage.ChunkManager
 
 	excludedSegments *ExcludedSegments
+	tombstones       growingTombstones
+	stopTombstones   func()
 	// cause growing segment meta has been stored in segmentManager/distribution/excludeSegments
 	// in order to make add/remove growing be atomic, need lock before modify these meta info
 	growingSegmentLock sync.RWMutex
@@ -1425,6 +1438,9 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 
 // Close closes the delegator.
 func (sd *shardDelegator) Close() {
+	if sd.stopTombstones != nil {
+		sd.stopTombstones()
+	}
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
 	// broadcast to all waitTsafe to quit

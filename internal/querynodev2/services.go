@@ -247,6 +247,7 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		node.chunkManager,
 		queryView,
 		delegator.WithLeaderViewUpdatedCallback(node.markLeaderViewUpdated),
+		delegator.WithGrowingTombstones(node.ctx, node.allocateTimestamp, channel.GetFlushedSegmentIds(), channel.GetDroppedSegmentIds()),
 		delegator.WithInitialIndexMeta(req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()),
 	)
 	if err != nil {
@@ -278,16 +279,6 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		return id, info.GetDmlPosition().GetTimestamp()
 	})
 	delegator.AddExcludedSegments(growingInfo)
-
-	flushedInfo := lo.SliceToMap(channel.GetFlushedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(flushedInfo)
-
-	droppedInfo := lo.SliceToMap(channel.GetDroppedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(droppedInfo)
 
 	defer func() {
 		if err != nil {
@@ -1493,12 +1484,6 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 				zap.Time("checkPoint", tsoutil.PhysicalTime(action.GetCheckpoint().GetTimestamp())),
 				zap.Time("deleteCP", tsoutil.PhysicalTime(action.GetDeleteCP().GetTimestamp())),
 				zap.Int64s("partitions", req.GetLoadMeta().GetPartitionIDs()))
-			droppedInfos := lo.SliceToMap(action.GetDroppedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
-				}
-				return id, action.GetCheckpoint().Timestamp
-			})
 			// QueryCoord makes the new target readable once this call succeeds, so
 			// the workers must have the index list first: a search plan on a field
 			// missing from it fails. A request without a version carries no list.
@@ -1508,14 +1493,6 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 					return merr.Status(err), nil
 				}
 			}
-			shardDelegator.AddExcludedSegments(droppedInfos)
-			flushedInfo := lo.SliceToMap(action.GetSealedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
-				}
-				return id, action.GetCheckpoint().Timestamp
-			})
-			shardDelegator.AddExcludedSegments(flushedInfo)
 			shardDelegator.SyncTargetVersion(action, req.GetLoadMeta().GetPartitionIDs())
 		case querypb.SyncType_UpdateIndexMeta:
 			if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()); err != nil {
