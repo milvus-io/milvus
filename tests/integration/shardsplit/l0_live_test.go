@@ -46,7 +46,8 @@ import (
 
 // Start this test with a dedicated server whose S3 address is the relay
 // listener. Only PUTs of this collection's delete artifacts can be held.
-func TestLiveSplitWaitsForLastL0(t *testing.T) {
+func startSplitL0Relay(t *testing.T) (*atomic.Int64, <-chan string, func()) {
+	t.Helper()
 	listen := os.Getenv("MILVUS_SPLIT_L0_RELAY")
 	if listen == "" {
 		t.Skip("set MILVUS_SPLIT_L0_RELAY for a dedicated server using this S3 endpoint")
@@ -84,13 +85,26 @@ func TestLiveSplitWaitsForLastL0(t *testing.T) {
 	uri := os.Getenv("MILVUS_SPLIT_URI")
 	require.Eventually(t, func() bool {
 		cl := http.Client{Timeout: time.Second}
-		resp, err := cl.Post(uri+"/v2/vectordb/collections/list", "application/json", strings.NewReader("{}"))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, uri+"/v2/vectordb/collections/list", strings.NewReader("{}"))
+		if err != nil {
+			return false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token := os.Getenv("MILVUS_SPLIT_TOKEN"); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := cl.Do(req)
 		if err != nil {
 			return false
 		}
 		defer resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	}, 90*time.Second, 200*time.Millisecond)
+	return &collection, blocked, release
+}
+
+func TestLiveSplitWaitsForLastL0(t *testing.T) {
+	collection, blocked, release := startSplitL0Relay(t)
 	c := connect(t, false, true)
 	// Let cleanup DropCollection pass even when an assertion fails while held.
 	t.Cleanup(release)
