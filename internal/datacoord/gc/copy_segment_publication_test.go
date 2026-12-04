@@ -64,6 +64,9 @@ func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalo
 	ctx := context.Background()
 	catalog := &copyCompletionFailCatalog{DataCoordCatalog: metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")}
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
+	m.AddCollection(&meta.CollectionInfo{ID: meta.RestartCollID, Schema: &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: meta.RestartFieldID, DataType: schemapb.DataType_FloatVector}},
+	}})
 	index.SeedBackfillIndexDefinition(t, m)
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: meta.RestartSegID, CollectionID: meta.RestartCollID, PartitionID: index.RestartPartID,

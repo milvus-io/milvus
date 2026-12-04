@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -385,7 +386,7 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		secondFieldID  int64
-		current        bool
+		pinnedMaster   bool
 		fileless       bool
 		dataOnly       bool
 		noTargetSchema bool
@@ -395,7 +396,7 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 	}{
 		{name: "unverifiable second target", secondFieldID: nestedFieldID, wantFailure: true},
 		{name: "external legacy result", secondFieldID: nestedFieldID, external: true, wantFailure: true},
-		{name: "current dispatch with manifest writes disabled", secondFieldID: nestedFieldID, current: true},
+		{name: "pinned master reserved V0", secondFieldID: nestedFieldID, pinnedMaster: true, wantFailure: true},
 		{name: "ordinary array", secondFieldID: ordinaryFieldID},
 		{name: "nested vector", secondFieldID: vectorFieldID},
 		{name: "missing target schema", secondFieldID: nestedFieldID, noTargetSchema: true, wantFailure: true},
@@ -424,7 +425,7 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 			task := CreateTestCopyTask(collectionID, 2001).(*Task)
 			task.Task.Load().NodeId = 7
 			task.Task.Load().IdMappings = append(task.GetIdMappings(), &datapb.CopySegmentIDMapping{SourceSegmentId: 2, TargetSegmentId: 2002, PartitionId: 10})
-			if tc.current {
+			if tc.pinnedMaster {
 				UpdateCopyTaskIndexWriteToManifest(false)(task)
 			}
 			copies, m := NewCopySegmentTaskTestMeta(t, task)
@@ -480,6 +481,9 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 				desc := &indexpb.IndexFilePathInfo{
 					FieldID: fieldID, IndexID: sourceID + 10, BuildID: sourceID + 50, IndexName: indexName, IndexType: indexType, IndexVersion: 1,
 				}
+				if tc.pinnedMaster && i == 1 {
+					desc.IndexParams = []*commonpb.KeyValuePair{{Key: common.LegacyRowDomainKey, Value: "true"}}
+				}
 				if !tc.fileless {
 					require.NoError(t, cm.Write(ctx, artifact, []byte("index bytes")))
 					desc.IndexFilePaths = []string{artifact}
@@ -493,6 +497,11 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 				require.Equal(t, desc.GetIndexID(), result.GetIndexInfos()[sourceID+60].GetIndexId())
 				require.Equal(t, desc.GetFieldID(), result.GetIndexInfos()[sourceID+60].GetFieldId())
 				resp.SegmentResults = append(resp.SegmentResults, result)
+				if tc.pinnedMaster {
+					prefix := metautil.NewIndexPathBuilder(cm.RootPath(), desc.GetIndexStorePathVersion(), collectionID, 10, targetID, sourceID+60, 1).BuildPrefix()
+					require.FileExists(t, filepath.Join(prefix, "index"))
+					appendCopyTaskCleanupPrefixes([]string{prefix + "/"})(task)
+				}
 			}
 			storedTask := proto.CloneOf(task.Task.Load())
 			require.NoError(t, m.Catalog.SaveCopySegmentTask(ctx, storedTask))
@@ -517,9 +526,14 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 			copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, im, source, nil)
 			require.NoError(t, err)
 			task = copies.GetTask(ctx, task.GetTaskId()).(*Task)
-			require.Empty(t, task.GetCleanupPrefixes())
+			if tc.pinnedMaster {
+				require.Len(t, task.GetCleanupPrefixes(), 2)
+				require.NoError(t, validateV0CopyDestinations(task, resp.GetSegmentResults(), m))
+			} else {
+				require.Empty(t, task.GetCleanupPrefixes())
+			}
 			placement, known := task.GetIndexWriteToManifest()
-			require.Equal(t, tc.current, known)
+			require.Equal(t, tc.pinnedMaster, known)
 			require.False(t, placement)
 			if tc.installed {
 				require.NoError(t, m.UpdateSegmentsInfo(ctx, meta.UpdateStatusOperator(2002, commonpb.SegmentState_Flushed)))
@@ -531,7 +545,7 @@ func TestRecoveredRestoreChecksNestedIndexBeforePublishing(t *testing.T) {
 				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState(), "source lookups during admission: %d", reads)
 				require.Contains(t, task.GetReason(), "rerun the restore as a new job")
 				require.True(t, task.GetCleanupRequired())
-				require.Empty(t, task.GetCleanupPrefixes(), "a planless recovery must not invent cleanup ownership")
+				require.Equal(t, storedTask.GetCleanupPrefixes(), task.GetCleanupPrefixes(), "rejection must preserve cleanup ownership")
 				if tc.external {
 					require.Zero(t, unpins)
 				} else {

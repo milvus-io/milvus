@@ -201,6 +201,9 @@ type Task struct {
 	Task atomic.Pointer[datapb.CopySegmentTask] // Atomic pointer for concurrent access
 	// Keep a failed task in the scheduler until completed-output cleanup is durable.
 	cleanupAdmissionPending atomic.Bool
+	// Only the live scheduler task holds evidence from the current dispatch.
+	// Metadata clones and catalog recovery start without it.
+	dispatchedIndexes atomic.Pointer[copyIndexDispatch]
 
 	Ctx          context.Context
 	CopyMeta     CopySegmentMeta          // For accessing job metadata and updating task state
@@ -414,6 +417,7 @@ func (t *Task) GetTaskVersion() int64 {
 // - The first task for a job reads it from storage to populate CopySegmentRequest
 // - Tasks in the same job share a cache to avoid redundant remote reads
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	t.dispatchedIndexes.Store(nil)
 	if t.resumeCopyPublication() {
 		return
 	}
@@ -441,6 +445,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		mlog.Warn(ctx, "failed to persist copy cleanup plan", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return
 	}
+	dispatched := copiedIndexDispatch(req)
 	err = cluster.CreateCopySegment(nodeID, req, t.GetCollectionId(), job.GetExternal(), resource)
 	if err != nil {
 		mlog.Warn(ctx, "failed to create copy segment task on datanode",
@@ -453,10 +458,14 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 	}
 	mlog.Info(ctx, "create copy segment task on datanode done",
 		WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID))...)
+	// Publish the immutable set before InProgress makes the task pollable.
+	// Create may acknowledge a duplicate, so admission still matches the build.
+	t.dispatchedIndexes.Store(&dispatched)
 	err = t.CopyMeta.UpdateTask(ctx, t.GetTaskId(),
 		UpdateCopyTaskNodeID(nodeID),
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress))
 	if err != nil {
+		t.dispatchedIndexes.Store(nil)
 		mlog.Warn(ctx, "failed to update copy segment task state",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
@@ -572,6 +581,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 			return
 		}
+		t.dispatchedIndexes.Store(nil)
 		// An admitted completion may have published some targets before a crash.
 		// Worker loss cannot turn it into a fresh attempt while its old cleanup
 		// intent is armed. Fail it and retain the plan for ordinary GC instead.
@@ -698,6 +708,7 @@ func (t *Task) resumeCopyPublication() bool {
 // - Logs warning but does not retry (task will be GC'd eventually)
 // - Non-critical operation (task already finished)
 func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
+	t.dispatchedIndexes.Store(nil)
 	nodeID := t.GetNodeId()
 	if nodeID == meta.NullNodeID {
 		return
@@ -1292,10 +1303,10 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 			return merr.WrapErrServiceInternalMsg("cannot publish a failed copy task")
 		}
-		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
+		if err := validateCopyIndexRowDomain(task, results, mt); err != nil {
 			return failCopySegmentSync(ctx, task, copyMeta, err)
 		}
-		if err := validateRecoveredCopyIndexes(task, results, mt); err != nil {
+		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
 			return failCopySegmentSync(ctx, task, copyMeta, err)
 		}
 		if staging {

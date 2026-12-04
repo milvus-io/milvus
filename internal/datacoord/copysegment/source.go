@@ -75,12 +75,45 @@ func nestedScalarFields(schema *schemapb.CollectionSchema) map[int64]bool {
 	return fields
 }
 
-// Current dispatch filters marked artifacts before sending the request and
-// persists placement even when it selects the catalog. A response from an
-// older assignment cannot attest to the row domain of a nested scalar index.
-func validateRecoveredCopyIndexes(task CopySegmentTask, results []*datapb.CopySegmentResult, mt *meta.Meta) error {
-	if _, known := task.GetIndexWriteToManifest(); known || len(results) == 0 {
+// These identities are echoed by the worker from the source descriptor and
+// target mapping. The source index ID and name survive the copy RPC even
+// though publication maps the name to a newly allocated target index ID.
+type copiedIndexIdentity struct {
+	segmentID, buildID, fieldID, indexID, version int64
+	name                                          string
+}
+
+type copyIndexDispatch map[copiedIndexIdentity]struct{}
+
+// Capture only file-bearing descriptors that survived request filtering and
+// received a fresh build ID. Retries replace this set, while the durable
+// cleanup plan retains directories from all attempts.
+func copiedIndexDispatch(req *datapb.CopySegmentRequest) copyIndexDispatch {
+	allowed := make(copyIndexDispatch)
+	for i, source := range req.GetSources() {
+		target := req.GetTargets()[i]
+		for _, info := range source.GetIndexFiles() {
+			buildID := target.GetNewBuildIds()[info.GetBuildID()]
+			if buildID > 0 && len(info.GetIndexFilePaths()) > 0 {
+				allowed[copiedIndexIdentity{
+					segmentID: target.GetSegmentId(), buildID: buildID, fieldID: info.GetFieldID(),
+					indexID: info.GetIndexID(), version: info.GetIndexVersion(), name: info.GetIndexName(),
+				}] = struct{}{}
+			}
+		}
+	}
+	return allowed
+}
+
+func validateCopyIndexRowDomain(task CopySegmentTask, results []*datapb.CopySegmentResult, mt *meta.Meta) error {
+	if len(results) == 0 {
 		return nil
+	}
+	var allowed copyIndexDispatch
+	if live, ok := task.(*Task); ok {
+		if dispatched := live.dispatchedIndexes.Load(); dispatched != nil {
+			allowed = *dispatched
+		}
 	}
 	var schema *schemapb.CollectionSchema
 	if collection := mt.GetCollection(task.GetCollectionId()); collection != nil {
@@ -94,11 +127,20 @@ func validateRecoveredCopyIndexes(task CopySegmentTask, results []*datapb.CopySe
 			}
 			fieldID := info.GetFieldId()
 			field := typeutil.GetFieldByID(schema, fieldID)
-			if fieldID <= 0 || field.GetDataType() == schemapb.DataType_None || fields[fieldID] {
-				return merr.Wrapf(merr.ErrServiceUnimplemented,
-					"cannot verify legacy row-domain safety for recovered index %d (field %d, target segment %d); rerun the restore as a new job",
-					info.GetIndexId(), fieldID, result.GetSegmentId())
+			if fieldID > 0 && field.GetDataType() != schemapb.DataType_None {
+				if !fields[fieldID] {
+					continue
+				}
+				if _, ok := allowed[copiedIndexIdentity{
+					segmentID: result.GetSegmentId(), buildID: info.GetBuildId(), fieldID: fieldID,
+					indexID: info.GetIndexId(), version: info.GetVersion(), name: info.GetIndexName(),
+				}]; ok {
+					continue
+				}
 			}
+			return merr.Wrapf(merr.ErrServiceUnimplemented,
+				"cannot verify legacy row-domain safety for copied index %d (field %d, target segment %d); rerun the restore as a new job",
+				info.GetIndexId(), fieldID, result.GetSegmentId())
 		}
 	}
 	return nil

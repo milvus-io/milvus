@@ -1621,6 +1621,9 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_IndexWritePlacementMatrix
 			ctx := context.Background()
 			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
 			m, dm := index.BootMetaForRestart(s.T(), catalog, collectionID)
+			m.AddCollection(&meta.CollectionInfo{ID: collectionID, Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}},
+			}})
 			s.Require().NoError(dm.IndexMeta.CreateIndex(ctx, &model.Index{
 				CollectionID: collectionID,
 				FieldID:      101,
@@ -1738,6 +1741,9 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_LegacyStorageRetainsEtcdI
 				meta.WithSegmentIndexManifestWrites(s.T(), !enabled)
 				catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
 				m, dm := index.BootMetaForRestart(s.T(), catalog, 100)
+				m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{
+					Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}},
+				}})
 				s.Require().NoError(dm.IndexMeta.CreateIndex(ctx, &model.Index{
 					CollectionID: 100, FieldID: 101, IndexID: 300, IndexName: "vec_idx",
 					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
