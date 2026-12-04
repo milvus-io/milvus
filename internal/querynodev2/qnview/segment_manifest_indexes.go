@@ -78,7 +78,7 @@ func resolveQueryViewManifestIndexes(info *querypb.SegmentLoadInfo, metadata *qu
 			}
 			artifact, valid := packed.ManifestIndexFilePathInfoForSegment(rootPath, info.GetManifestPath(),
 				info.GetCollectionID(), info.GetPartitionID(), info.GetSegmentID(), entry)
-			if !valid {
+			if !valid || artifact == nil {
 				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index for segment %d index %d", info.GetSegmentID(), id)
 			}
 			artifacts[id] = artifact

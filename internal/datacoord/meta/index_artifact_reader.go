@@ -88,7 +88,7 @@ func resolveSegmentIndexEntries(root string, segment *datapb.SegmentInfo, record
 		if resolved[entry.IndexID] || entry.BuildID != record.BuildID || entry.IndexVersion != record.IndexVersion || entry.FieldID != fieldID {
 			return nil, merr.Wrapf(merr.ErrDataIntegrity, "manifest index identity disagrees with summary for segment %d index %d", segment.GetID(), entry.IndexID)
 		}
-		if _, valid := ManifestIndexFilePathInfoForSegment(root, segment, entry); !valid {
+		if artifact, valid := ManifestIndexFilePathInfoForSegment(root, segment, entry); !valid || artifact == nil {
 			return nil, merr.Wrapf(merr.ErrDataIntegrity, "invalid manifest index for segment %d index %d", segment.GetID(), entry.IndexID)
 		}
 		loaded := segmentIndexFromManifest(&SegmentInfo{SegmentInfo: segment}, entry)

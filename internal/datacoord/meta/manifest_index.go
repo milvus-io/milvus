@@ -75,6 +75,10 @@ func BuildManifestIndexInfo(m *Meta, segment *SegmentInfo, segIdx *model.Segment
 	}
 	// Collection parameters describe the current definition, not this build.
 	// Persist only facts reported by the artifact writer.
+	properties := packed.IndexEncryptionProperties(segIdx.EncryptionState)
+	if segIdx.IsSkippedBuild() {
+		properties = map[string]string{packed.ManifestIndexSkippedProperty: "true"}
+	}
 
 	fieldID := m.IndexCatalog.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID)
 	return packed.ManifestIndexInfo{
@@ -91,9 +95,9 @@ func BuildManifestIndexInfo(m *Meta, segment *SegmentInfo, segIdx *model.Segment
 		MemSize:                   int64(segIdx.IndexMemSize),
 		CurrentIndexVersion:       segIdx.CurrentIndexVersion,
 		CurrentScalarIndexVersion: segIdx.CurrentScalarIndexVersion,
-		Properties:                packed.IndexEncryptionProperties(segIdx.EncryptionState),
 		IndexStorePathVersion:     segIdx.IndexStorePathVersion,
 		IndexFileKeys:             common.CloneStringList(segIdx.IndexFileKeys),
+		Properties:                properties,
 	}, nil
 }
 
@@ -188,7 +192,7 @@ func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestI
 }
 
 // validateManifestIndexPublishable is the writer-side twin of
-// manifestIndexFilePathInfo: an entry the fail-closed readers (GC's
+// packed.ManifestIndexFilePathInfo: an entry the fail-closed readers (GC's
 // retraction resolve, the startup reload) would refuse can neither be served
 // nor retired, so no writer may commit one. It applies the exact reader
 // predicate rather than restating the field checks, so writer and readers
@@ -329,14 +333,10 @@ func (m *Meta) recoverManifestIndexes(ctx context.Context, segment *SegmentInfo,
 // segmentIndexFromManifest projects a manifest index entry back into the
 // SegmentIndex record the catalog would have held.
 //
-// The entry carries every field that describes a finished artifact. What it
-// cannot carry is the build task's own history - the assigned node, the
-// failure reason, and the create/finish timestamps - because a manifest
-// records the artifact, not the build that produced it. Those are left zero:
-// the state is Finished by construction, so the only consumer of the
-// timestamps is the human-readable projection in DescribeIndex.
+// The entry records index identity and artifact details or a skipped build.
+// Task history such as the assigned node and timestamps is left zero.
 func segmentIndexFromManifest(segment *SegmentInfo, manifestIndex packed.ManifestIndexInfo) *model.SegmentIndex {
-	return &model.SegmentIndex{
+	record := &model.SegmentIndex{
 		SegmentID:                 segment.GetID(),
 		CollectionID:              segment.GetCollectionID(),
 		PartitionID:               segment.GetPartitionID(),
@@ -355,4 +355,8 @@ func segmentIndexFromManifest(segment *SegmentInfo, manifestIndex packed.Manifes
 		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
 		ManifestPublished:         true,
 	}
+	if manifestIndex.IsSkippedBuild() {
+		record.FailReason = model.SkippedIndexBuildReason
+	}
+	return record
 }

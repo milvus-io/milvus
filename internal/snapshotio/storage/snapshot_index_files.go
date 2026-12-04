@@ -169,7 +169,7 @@ func readSnapshotManifestIndexes(ctx context.Context, io *packed.ManifestIOConte
 		}
 		info, valid := packed.ManifestIndexFilePathInfoForSegment(config.GetRootPath(), manifestPath,
 			collectionID, segment.GetPartitionId(), segment.GetSegmentId(), entry)
-		if !valid {
+		if !valid || info == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid index paths for snapshot segment %d build %d", segment.GetSegmentId(), entry.BuildID)
 		}
 		info.IndexName = definition.GetIndexName()

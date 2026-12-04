@@ -53,10 +53,14 @@ func ManifestIndexRelativePath(basePath, indexPrefix string) (string, error) {
 	return relative, nil
 }
 
-// ManifestIndexInfo identifies a completed index artifact registered in a
-// StorageV3 manifest. Path is the artifact root, IndexFileKeys are relative to
-// it. Properties preserves optional storage metadata from older manifests;
-// Milvus publishers use it for artifact facts, never collection parameters.
+// ManifestIndexSkippedProperty marks a completed index build with no artifact.
+const ManifestIndexSkippedProperty = "milvus.index.skipped"
+
+// ManifestIndexInfo identifies a completed index in a StorageV3 manifest.
+// Path is the artifact root, and IndexFileKeys are relative to it. For a
+// skipped build, Path identifies the canonical build directory and there
+// are no file keys. Properties records the skip marker or facts reported by
+// the artifact writer.
 //
 // The index bytes must already exist before this metadata is published. A
 // manifest transaction only makes the metadata visible atomically with a new
@@ -84,14 +88,26 @@ type ManifestIndexInfo struct {
 	Properties                map[string]string
 }
 
+// IsSkippedBuild reports whether the entry explicitly records a skipped build.
+func (index ManifestIndexInfo) IsSkippedBuild() bool {
+	return index.Properties[ManifestIndexSkippedProperty] == "true"
+}
+
 // ManifestIndexFilePathInfo projects one manifest index entry into the load
-// metadata QueryNode consumes. It returns false for an entry that cannot
-// produce a safe file list, which the caller treats as "no manifest artifact".
+// metadata QueryNode consumes. A valid skipped build returns nil and true;
+// invalid metadata returns nil and false.
 func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
 	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
 		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
-		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 ||
-		len(manifestIndex.IndexFileKeys) == 0 {
+		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 {
+		return nil, false
+	}
+	if manifestIndex.IsSkippedBuild() {
+		return nil, manifestIndex.IndexID > 0 && manifestIndex.BuildID > 0 &&
+			manifestIndex.ColumnName != "" && metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) &&
+			len(manifestIndex.IndexFileKeys) == 0 && manifestIndex.SerializedSize == 0 && manifestIndex.MemSize == 0
+	}
+	if len(manifestIndex.IndexFileKeys) == 0 {
 		return nil, false
 	}
 
@@ -184,7 +200,7 @@ type DropIndexEntry struct {
 	ExpectedBuildID int64
 }
 
-// GetManifestIndexInfos returns all completed index artifacts recorded in a
+// GetManifestIndexInfos returns all completed index entries recorded in a
 // StorageV3 manifest.
 func GetManifestIndexInfos(
 	manifestPath string,
@@ -274,7 +290,7 @@ func manifestIndexInfos(cManifest *C.LoonManifest, manifestPath string) ([]Manif
 	return indexes, nil
 }
 
-// stageIndexInfo stages one completed index artifact onto a loon transaction.
+// stageIndexInfo stages one completed index entry onto a loon transaction.
 // Every C allocation is released when this function returns, which is why the
 // per-index staging lives in its own function instead of a loop body.
 func stageIndexInfo(handle C.LoonTransactionHandle, index ManifestIndexInfo) error {
