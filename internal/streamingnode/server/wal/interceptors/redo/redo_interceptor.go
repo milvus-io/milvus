@@ -90,7 +90,7 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 			panic("insert message should only have one partition")
 		}
 		for _, partition := range h.Partitions {
-			uniqueKey := shards.PartitionUniqueKey{CollectionID: h.CollectionId, PartitionID: partition.PartitionId}
+			uniqueKey := shards.PartitionUniqueKey{CollectionID: h.CollectionId, PartitionID: partition.PartitionId, SplitTargetVchannel: h.SplitTargetVchannel}
 			ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
 			if err != nil {
 				if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {

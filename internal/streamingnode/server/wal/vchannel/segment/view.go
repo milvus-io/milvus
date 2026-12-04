@@ -88,6 +88,7 @@ func cloneSegmentMetaState(meta *streamingpb.SegmentAssignmentMeta) *streamingpb
 		CheckpointTimeTick:  meta.CheckpointTimeTick,
 		SealedAtDataVersion: proto.CloneOf(meta.SealedAtDataVersion),
 		SchemaVersion:       meta.SchemaVersion,
+		SplitTargetVchannel: meta.SplitTargetVchannel,
 	}
 	cloned.ProtoReflect().SetUnknown(slices.Clone(meta.ProtoReflect().GetUnknown()))
 	if storage := meta.PersistedStorage; storage != nil {
@@ -146,15 +147,16 @@ func newSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreat
 	header := msg.Header()
 	now := tsoutil.PhysicalTime(msg.TimeTick()).Unix()
 	return &streamingpb.SegmentAssignmentMeta{
-		CollectionId:       header.CollectionId,
-		PartitionId:        header.PartitionId,
-		SegmentId:          header.SegmentId,
-		Vchannel:           msg.VChannel(),
-		State:              streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
-		StorageVersion:     header.StorageVersion,
-		SchemaVersion:      header.SchemaVersion,
-		CheckpointTimeTick: 0,
-		PersistedStorage:   &streamingpb.L1SegmentPersistedStorage{},
+		CollectionId:        header.CollectionId,
+		PartitionId:         header.PartitionId,
+		SegmentId:           header.SegmentId,
+		Vchannel:            msg.VChannel(),
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+		StorageVersion:      header.StorageVersion,
+		SchemaVersion:       header.SchemaVersion,
+		SplitTargetVchannel: header.SplitTargetVchannel,
+		CheckpointTimeTick:  0,
+		PersistedStorage:    &streamingpb.L1SegmentPersistedStorage{},
 		Stat: &streamingpb.SegmentAssignmentStat{
 			MaxRows:               header.MaxRows,
 			MaxBinarySize:         header.MaxSegmentSize,
@@ -534,10 +536,11 @@ func (info *SegmentView) WritePathRecoveryState() (moduleapi.SegmentWritePathRec
 		return moduleapi.SegmentWritePathRecoveryState{}, false
 	}
 	state := moduleapi.SegmentWritePathRecoveryState{
-		VChannel:     info.meta.GetVchannel(),
-		CollectionID: info.meta.GetCollectionId(),
-		PartitionID:  info.meta.GetPartitionId(),
-		SegmentID:    info.meta.GetSegmentId(),
+		SplitTargetVchannel: info.meta.SplitTargetVchannel,
+		VChannel:            info.meta.GetVchannel(),
+		CollectionID:        info.meta.GetCollectionId(),
+		PartitionID:         info.meta.GetPartitionId(),
+		SegmentID:           info.meta.GetSegmentId(),
 	}
 	if info.meta.GetStat() != nil {
 		state.Stat = proto.Clone(info.meta.GetStat()).(*streamingpb.SegmentAssignmentStat)

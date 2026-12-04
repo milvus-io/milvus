@@ -4,11 +4,16 @@ import (
 	"math"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -121,6 +126,9 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathRecoveryState, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
+	if splitstate.IsRetiredSource(info.meta) {
+		return moduleapi.VChannelWritePathRecoveryState{VChannel: info.meta.Vchannel, CollectionID: info.meta.GetCollectionInfo().GetCollectionId(), Split: info.meta.Split}, true
+	}
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.meta.GetCollectionInfo() == nil {
 		return moduleapi.VChannelWritePathRecoveryState{}, false
 	}
@@ -128,6 +136,8 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 	state := moduleapi.VChannelWritePathRecoveryState{
 		VChannel:     info.meta.GetVchannel(),
 		CollectionID: collection.GetCollectionId(),
+		Split:        proto.CloneOf(info.meta.Split),
+		Seed:         proto.CloneOf(info.meta.IdempotencySeedRef),
 		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
 	}
 	for _, partition := range collection.GetPartitions() {
@@ -739,4 +749,31 @@ func (info *VChannelView) SegmentDataVersionSummaryPersisted(version qviews.Data
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	return info.persistedSegmentDataVersion.GTE(version)
+}
+
+func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control splitstate.Control) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	// Target creation installs the preparation record at this same tick.
+	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
+	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
+		return false
+	}
+	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), info.meta.Split)
+	if err != nil {
+		panic(err)
+	}
+	if msg.MessageType() == message.MessageTypeActivateSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetActivateTimeTick() == 0 {
+		fence := message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetFenceTimeTick()
+		next.FenceTimeTick = fence
+		info.meta.IdempotencySeedRef = &streamingpb.IdempotencySeedRef{TaskId: next.SplitTaskId, ExpireTs: tsoutil.AddPhysicalDurationOnTs(fence, idempotencyview.LoadRetentionConfig().TTL)}
+	}
+	closing := next.GetState() == etcdpb.ShardState_ShardRetired && next != info.meta.Split
+	if closing {
+		info.beginDropLocked(0, msg.TimeTick())
+	}
+	info.meta.Split = next
+	info.meta.CheckpointTimeTick = msg.TimeTick()
+	info.dirty = true
+	return closing
 }

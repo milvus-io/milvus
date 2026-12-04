@@ -4,6 +4,10 @@ import (
 	"context"
 	"sync"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -217,6 +221,20 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		return true
 	}
 	switch msg.MessageType() {
+	case message.MessageTypePrepareSplit, message.MessageTypeFenceSplit, message.MessageTypeAbortSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:
+		control := splitstate.Immutable(msg)
+		if m.vchannelView == nil && msg.MessageType() == message.MessageTypePrepareSplit && msg.VChannel() != control.GetSourceVchannel() {
+			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
+		}
+		if m.vchannelView != nil {
+			if m.vchannelView.observeSplit(msg, control) {
+				m.pendingDrops = append(m.pendingDrops, retained.Clone())
+				m.flushAllSegmentsCreatedBefore(ctx, retained)
+			}
+			if msg.VChannel() == control.GetSourceVchannel() && (msg.MessageType() == message.MessageTypeFenceSplit || msg.MessageType() == message.MessageTypePrepareSplit || msg.MessageType() == message.MessageTypeAbortSplit) {
+				m.flushAllSegmentsCreatedBefore(ctx, retained)
+			}
+		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
 	case message.MessageTypeRestoreSnapshot:
@@ -738,11 +756,23 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		} else if dropReady &&
 			cleanup.SummaryRetired != nil && cleanup.SummaryRetired(m.vchannel, dropSnapshot.GetCheckpointTimeTick()) {
 			checkpointTimeTick := dropSnapshot.GetCheckpointTimeTick()
+			op := moduleapi.SnapshotOpDelete
+			if splitstate.IsRetiredSource(dropSnapshot) {
+				if len(dropSnapshot.CollectionInfo.Schemas) > 0 {
+					snapshots = append(snapshots, newDirtySnapshot(moduleapi.ModuleNameVChannel,
+						moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel}, moduleapi.SnapshotOpDeleteSchemas,
+						proto.CloneOf(dropSnapshot), func() {}))
+				}
+				dropSnapshot.CollectionInfo.Schemas = nil
+				dropSnapshot.CollectionInfo.Partitions = nil
+				dropSnapshot.IdempotencySeedRef = nil
+				op = moduleapi.SnapshotOpUpsert
+			}
 			snapshots = append(snapshots,
 				newDirtySnapshot(
 					moduleapi.ModuleNameVChannel,
 					moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel},
-					moduleapi.SnapshotOpDelete,
+					op,
 					dropSnapshot,
 					func() { m.completeVChannelCleanup(checkpointTimeTick) },
 				),

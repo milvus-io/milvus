@@ -3,6 +3,7 @@ package vchannel
 import (
 	"context"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -53,8 +55,9 @@ type PChannelRecoveryManager struct {
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
 
-	pchannel string
-	modules  *typeutil.ConcurrentMap[string, *VChannelRecoveryModule]
+	tombstones *typeutil.ConcurrentMap[string, moduleapi.VChannelWritePathRecoveryState]
+	pchannel   string
+	modules    *typeutil.ConcurrentMap[string, *VChannelRecoveryModule]
 
 	segmentsByVChannel map[string]map[int64]*streamingpb.SegmentAssignmentMeta
 	dirtyMu            sync.Mutex
@@ -73,6 +76,7 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	}
 	segmentsByVChannel := groupSegmentsByVChannel(config.Segments)
 	manager := &PChannelRecoveryManager{
+		tombstones:              typeutil.NewConcurrentMap[string, moduleapi.VChannelWritePathRecoveryState](),
 		pchannel:                config.PChannel,
 		queryDispatcher:         queryresource.NewConfiguredDispatcher(),
 		queryTransformLogStream: walsummary.NewStream(config.SummaryManager),
@@ -83,6 +87,10 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 		closeCh:                 make(chan struct{}),
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
+		if meta := config.VChannelMetas[vchannel]; splitstate.IsCompactTombstone(meta) {
+			manager.tombstones.Insert(vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
+			continue
+		}
 		module, err := manager.newModule(vchannel)
 		if err != nil {
 			manager.Close()
@@ -170,6 +178,10 @@ func (m *PChannelRecoveryManager) RecoverySnapshot() *moduleapi.WritePathRecover
 	if m == nil {
 		return snapshot
 	}
+	m.tombstones.Range(func(vc string, state moduleapi.VChannelWritePathRecoveryState) bool {
+		snapshot.VChannels[vc] = state
+		return true
+	})
 	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
 		moduleSnapshot := module.RecoverySnapshot()
 		maps.Copy(snapshot.VChannels, moduleSnapshot.VChannels)
@@ -303,8 +315,11 @@ func (m *PChannelRecoveryManager) moduleForMessage(
 	if vchannel == "" {
 		return nil
 	}
+	if m.tombstones.Contain(vchannel) {
+		return nil
+	}
 	module, _ := m.modules.Get(vchannel)
-	createsCollection := msg.MessageType() == message.MessageTypeCreateCollection ||
+	createsCollection := (msg.MessageType() == message.MessageTypePrepareSplit && slices.Contains(message.MustAsImmutablePrepareSplitMessageV2(msg).Header().TargetVchannels, vchannel)) || msg.MessageType() == message.MessageTypeCreateCollection ||
 		(msg.MessageType() == message.MessageTypeRestoreSnapshot && messageutil.RestoreCollectionMessage(msg) != nil)
 	if module != nil || !createsCollection {
 		return module
@@ -366,6 +381,10 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 	current, ok := m.modules.Get(module.vchannel)
 	if !ok || current != module {
 		return
+	}
+	meta := module.vchannelView.AssignmentMeta()
+	if splitstate.IsRetiredSource(meta) {
+		m.tombstones.Insert(module.vchannel, moduleapi.VChannelWritePathRecoveryState{VChannel: module.vchannel, CollectionID: meta.CollectionInfo.CollectionId, Split: meta.Split})
 	}
 	m.modules.Remove(module.vchannel)
 	m.dirtyMu.Lock()
@@ -506,4 +525,8 @@ func (m *PChannelRecoveryManager) GetQueryReadRuntime(key qviews.QueryViewKey) (
 		return nil, false
 	}
 	return module.QueryReadRuntime(key)
+}
+
+func (m *PChannelRecoveryManager) SummaryManager() *walsummary.Manager {
+	return m.config.SummaryManager
 }
