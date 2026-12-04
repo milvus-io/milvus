@@ -22,22 +22,20 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/routing"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
-
-	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
-
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestSplitWriteRetriesOnlyRejectedPhysicalTransactions(t *testing.T) {
@@ -140,10 +138,20 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 					var label string
 					switch msg.MessageType() {
 					case message.MessageTypeInsert:
-						wire := message.MustAsMutableInsertMessageV1(msg)
-						pks = wire.MustBody().FieldsData[0].GetScalars().GetLongData().GetData()
+						wire := message.MustAsMutableInsertMessageV2(msg)
+						pks = wire.MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()
 						ord = wire.Header().SplitTargetOrdinal
 						label = wire.Header().GetSplitTargetVchannel()
+					case message.MessageTypeUpsert:
+						wire := message.MustAsMutableUpsertMessageV2(msg)
+						pks = wire.MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()
+						ord = wire.Header().SplitTargetOrdinal
+						label = wire.Header().GetSplitTargetVchannel()
+						var delPKs []int64
+						for _, effect := range wire.MustBody().GetDeleteEffects() {
+							delPKs = append(delPKs, effect.GetPrimaryKeys().GetIntId().GetData()...)
+						}
+						require.Equal(t, pks, delPKs)
 					case message.MessageTypeDelete:
 						wire := message.MustAsMutableDeleteMessageV1(msg)
 						pks = wire.MustBody().PrimaryKeys.GetIntId().GetData()
@@ -183,7 +191,7 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 			defer p.UnPatch()
 			switch operation {
 			case "insert", "keyed insert":
-				it := &InsertTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: ut.collectionID, vChannels: names, writeRoute: preparing, insertMsg: ut.upsertMsg.InsertMsg, result: ut.result}
+				it := &InsertTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: ut.collectionID, vChannels: names, writeRoute: preparing, schema: ut.schema.CollectionSchema, insertMsg: ut.upsertMsg.InsertMsg, result: ut.result}
 				if operation == "keyed insert" {
 					it.idempotencyEnabled = true
 					it.idempotencyKey = "same-operation"
@@ -204,10 +212,12 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 				require.EqualValues(t, len(ids), dt.count)
 			}
 			require.Equal(t, 2, attempt)
-			if operation != "delete" {
+			switch operation {
+			case "insert", "keyed insert":
 				require.ElementsMatch(t, ids, committed[message.MessageTypeInsert])
-			}
-			if operation == "upsert" || operation == "delete" {
+			case "upsert":
+				require.ElementsMatch(t, ids, committed[message.MessageTypeUpsert])
+			case "delete":
 				require.ElementsMatch(t, ids, committed[message.MessageTypeDelete])
 			}
 		})

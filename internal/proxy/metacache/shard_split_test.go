@@ -17,15 +17,15 @@
 package metacache
 
 import (
-	"github.com/bytedance/mockey"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -69,7 +69,7 @@ func TestPrepareCachesInitialReadEpoch(t *testing.T) {
 	defer p.UnPatch()
 	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
 	defer p.UnPatch()
-	image := &messagespb.SplitRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
+	image := &etcdpb.SplitRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardPreparingSplit}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
 	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(desc, nil).Twice()
 	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: desc, Routing: image}, nil).Twice()
 	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
