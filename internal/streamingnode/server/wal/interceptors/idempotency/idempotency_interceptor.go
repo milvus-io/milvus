@@ -170,6 +170,11 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 }
 
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
+	if msg.MessageType() == message.MessageTypeActivateSplit && msg.ReplicateHeader() != nil {
+		if err := bindReplicatedActivationFence(ctx, msg); err != nil {
+			return nil, err
+		}
+	}
 	if !funcutil.IsControlChannel(msg.VChannel()) {
 		switch msg.MessageType() {
 		case message.MessageTypePrepareSplit, message.MessageTypeFenceSplit, message.MessageTypeAbortSplit, message.MessageTypeActivateSplit, message.MessageTypeRetireSplitShard:

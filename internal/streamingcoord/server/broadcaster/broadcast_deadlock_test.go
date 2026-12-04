@@ -415,3 +415,41 @@ func TestCloseCancelsBroadcastWaitingForDuplicateOwner(t *testing.T) {
 	}
 	require.ErrorIs(t, <-broadcastDone, context.Canceled)
 }
+
+func TestForcePromoteFindsMissingLegsAfterIndividualAcks(t *testing.T) {
+	paramtable.Init()
+	const ctrl = "p0_vcchan"
+	channels := []string{ctrl, "p1_10v0", "p2_10v1", "p3_10v2"}
+	msg := message.NewActivateSplitMessageBuilderV2().
+		WithHeader(&message.ActivateSplitMessageHeader{
+			CollectionId: 10, SplitTaskId: 5, FenceTimeTick: 25,
+			SourceVchannel: channels[1], TargetVchannels: channels[2:],
+		}).
+		WithBody(&message.ActivateSplitMessageBody{}).
+		WithBroadcast(channels).
+		MustBuildBroadcast().WithBroadcastID(7)
+	ack := func(vc string) message.ImmutableMessage {
+		for _, leg := range msg.SplitIntoMutableMessage() {
+			if leg.VChannel() == vc {
+				mid := walimplstest.NewTestMessageID(1)
+				return leg.WithTimeTick(25).WithLastConfirmed(mid).IntoImmutableMessage(mid)
+			}
+		}
+		t.Fatalf("missing leg %s", vc)
+		return nil
+	}
+	task := newBroadcastTaskFromImmutableMessage(ack(channels[2]), newBroadcasterMetrics(), newAckCallbackScheduler(mlog.With()))
+	bm := &broadcastTaskManager{mu: &sync.Mutex{}, tasks: map[uint64]*broadcastTask{7: task}}
+	task.copyAndSetAckedCheckpoints(ack(channels[2]))
+	require.False(t, task.isControlChannelAcked())
+	task.copyAndSetAckedCheckpoints(ack(ctrl))
+	require.True(t, task.isControlChannelAcked())
+	require.Equal(t, []*broadcastTask{task}, bm.getIncompleteBroadcastTasks())
+	var pending []string
+	for _, leg := range task.PendingBroadcastMessages() {
+		pending = append(pending, leg.VChannel())
+	}
+	require.ElementsMatch(t, []string{channels[1], channels[3]}, pending)
+	task.copyAndSetAckedCheckpoints(ack(channels[1]), ack(channels[3]))
+	require.Empty(t, bm.getIncompleteBroadcastTasks())
+}

@@ -35,16 +35,16 @@ func TestShardSplitAdoptionEvidence(t *testing.T) {
 	for i := datapb.ShardSplitTaskState_ShardSplitPlanning; i <= datapb.ShardSplitTaskState_ShardSplitAborted; i++ {
 		task.State = i
 		want := i >= datapb.ShardSplitTaskState_ShardSplitActivating && i <= datapb.ShardSplitTaskState_ShardSplitDone
-		if got := HasCommittedSplitAdoption(task, 12, 34, "b"); got != want {
+		if got := HasCommittedSplitAdoption(task, 12, 34); got != want {
 			t.Fatalf("%s: got %t", i, got)
 		}
 	}
 	task.State = datapb.ShardSplitTaskState_ShardSplitActivating
-	if HasCommittedSplitAdoption(task, 12, 34, "s") || HasCommittedSplitAdoption(task, 11, 34, "a") || HasCommittedSplitAdoption(task, 12, 35, "a") || HasCommittedSplitAdoption(nil, 12, 34, "b") {
+	if HasCommittedSplitAdoption(task, 11, 34) || HasCommittedSplitAdoption(task, 12, 35) || HasCommittedSplitAdoption(nil, 12, 34) {
 		t.Fatal("accepted different split")
 	}
 	task.TargetDataviewVersion = nil
-	if HasCommittedSplitAdoption(task, 12, 34, "b") {
+	if HasCommittedSplitAdoption(task, 12, 34) {
 		t.Fatal("missing committed view")
 	}
 }

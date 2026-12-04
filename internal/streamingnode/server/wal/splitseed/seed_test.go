@@ -1,6 +1,7 @@
 package splitseed
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -127,4 +128,26 @@ func TestActivationBackoffRequiresPendingLocalAdoption(t *testing.T) {
 		require.Equal(t, tc.pending, errStatus.IsSplitAdoptionPending())
 		require.Equal(t, tc.dropping || tc.state == datapb.ShardSplitTaskState_ShardSplitAborted, errStatus.IsUnrecoverable())
 	}
+}
+
+func TestActivationRejectsUnreadableEvidence(t *testing.T) {
+	ctx := t.Context()
+	kv := mock_kv.NewMockMetaKv(t)
+	key := metautil.ShardSplitTaskKey(1, 2)
+	h := &messagespb.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}
+	kv.EXPECT().Load(ctx, key).Return("", context.DeadlineExceeded).Once()
+	_, err := AdoptionFence(ctx, kv, h, "p_vcchan")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	kv.EXPECT().Load(ctx, key).Return("\xff", nil).Once()
+	_, err = AdoptionFence(ctx, kv, h, "s")
+	require.Error(t, err)
+	task := &datapb.ShardSplitTaskInfo{CollectionId: 1, TaskId: 2, SourceVchannel: "s", TargetVchannels: h.TargetVchannels, FenceTimeTick: 42, State: datapb.ShardSplitTaskState_ShardSplitActivating, TargetDataviewVersion: &viewpb.DataVersion{}}
+	raw, err := proto.Marshal(task)
+	require.NoError(t, err)
+	kv.EXPECT().Load(ctx, key).Return(string(raw), nil).Twice()
+	_, err = AdoptionFence(ctx, kv, h, "foreign")
+	require.Error(t, err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	_, err = ForActivation(ctx, kv, cm, h, "a")
+	require.Error(t, err)
 }

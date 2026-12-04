@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -88,34 +89,45 @@ func Read(ctx context.Context, cm storage.ChunkManager, collectionID, taskID int
 	return &seed, nil
 }
 
-func ForActivation(ctx context.Context, store kv.MetaKv, cm storage.ChunkManager, h *messagespb.ActivateSplitMessageHeader, vc string) (*streamingpb.IdempotencySeed, error) {
+// AdoptionFence validates the complete local task before a replicated Activate
+// can create a broadcast acknowledgment on any physical channel.
+func AdoptionFence(ctx context.Context, store kv.MetaKv, h *messagespb.ActivateSplitMessageHeader, vc string) (uint64, error) {
 	raw, err := store.Load(ctx, metautil.ShardSplitTaskKey(h.CollectionId, h.SplitTaskId))
 	if errors.Is(err, merr.ErrIoKeyNotFound) {
-		return nil, status.NewSplitAdoptionPending("local split task %d is not available for %s", h.SplitTaskId, vc)
+		return 0, status.NewSplitAdoptionPending("local split task %d is not available for %s", h.SplitTaskId, vc)
 	}
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	var task datapb.ShardSplitTaskInfo
 	if err := proto.Unmarshal([]byte(raw), &task); err != nil {
-		return nil, err
+		return 0, err
 	}
 	matches := task.CollectionId == h.CollectionId && task.TaskId == h.SplitTaskId && task.SourceVchannel == h.SourceVchannel &&
-		slices.Equal(task.TargetVchannels, h.TargetVchannels) && slices.Contains(task.TargetVchannels, vc)
+		len(task.TargetVchannels) == 2 && slices.Equal(task.TargetVchannels, h.TargetVchannels) &&
+		(vc == task.SourceVchannel || funcutil.IsControlChannel(vc) || slices.Contains(task.TargetVchannels, vc))
 	if matches && (task.CollectionDropping || task.State == datapb.ShardSplitTaskState_ShardSplitAborting || task.State == datapb.ShardSplitTaskState_ShardSplitAborted) {
-		return nil, status.NewUnrecoverableError("local split %d no longer permits activation for %s", h.SplitTaskId, vc)
+		return 0, status.NewUnrecoverableError("local split %d no longer permits activation for %s", h.SplitTaskId, vc)
 	}
 	if matches && task.State >= datapb.ShardSplitTaskState_ShardSplitPlanning && task.State <= datapb.ShardSplitTaskState_ShardSplitFencing {
-		return nil, status.NewSplitAdoptionPending("local split %d is %s, awaiting adoption for %s", h.SplitTaskId, task.State, vc)
+		return 0, status.NewSplitAdoptionPending("local split %d is %s, awaiting adoption for %s", h.SplitTaskId, task.State, vc)
 	}
-	if !matches || !metautil.HasCommittedSplitAdoption(&task, h.CollectionId, h.SplitTaskId, vc) {
-		return nil, status.NewInner("split %d adoption is not committed on this cluster for %s", h.SplitTaskId, vc)
+	if !matches || !metautil.HasCommittedSplitAdoption(&task, h.CollectionId, h.SplitTaskId) {
+		return 0, status.NewInner("split %d adoption is not committed on this cluster for %s", h.SplitTaskId, vc)
+	}
+	return task.FenceTimeTick, nil
+}
+
+func ForActivation(ctx context.Context, store kv.MetaKv, cm storage.ChunkManager, h *messagespb.ActivateSplitMessageHeader, vc string) (*streamingpb.IdempotencySeed, error) {
+	fence, err := AdoptionFence(ctx, store, h, vc)
+	if err != nil {
+		return nil, err
 	}
 	seed, err := Read(ctx, cm, h.CollectionId, h.SplitTaskId)
 	if err != nil {
 		return nil, err
 	}
-	if seed.FenceTimeTick != task.FenceTimeTick || seed.SourceVchannel != task.SourceVchannel {
+	if seed.FenceTimeTick != fence || seed.SourceVchannel != h.SourceVchannel {
 		return nil, status.NewInner("split %d local source fence does not match adoption", h.SplitTaskId)
 	}
 	return seed, nil
