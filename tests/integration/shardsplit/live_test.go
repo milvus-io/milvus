@@ -62,6 +62,10 @@ type object = map[string]any
 
 func connect(t *testing.T, auto, loaded bool) *cluster {
 	t.Helper()
+	return connectWithShards(t, auto, loaded, 1)
+}
+func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
+	t.Helper()
 	uri := os.Getenv("MILVUS_SPLIT_URI")
 	if uri == "" {
 		t.Skip("set MILVUS_SPLIT_URI to run live split tests")
@@ -85,7 +89,7 @@ func connect(t *testing.T, auto, loaded bool) *cluster {
 		{"fieldName": "version", "dataType": "Int64"},
 		{"fieldName": "tags", "dataType": "Array", "elementDataType": "Int64", "elementTypeParams": object{"max_capacity": "32"}},
 		{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": object{"dim": "4"}},
-	}}, "params": object{"shardsNum": 1, "consistencyLevel": "Strong"}}
+	}}, "params": object{"shardsNum": shards, "consistencyLevel": "Strong"}}
 	if loaded {
 		schema := p["schema"].(object)
 		schema["fields"] = append(schema["fields"].([]object),
@@ -510,4 +514,75 @@ func TestFirstStrongReadAndPartialUpdateOnIdleSplitTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "[11]", fmt.Sprint(rows[0]["tags"]))
+}
+
+func TestAutoIDRetryKeepsUnsplitSibling(t *testing.T) {
+	c := connectWithShards(t, true, false, 2)
+	before := c.keyedAutoIDs(t, "_before_prepare", 17)
+	// Supported manual AutoID inserts let the test heat only residue zero.
+	// The other initial VChannel must keep both old and prepared retry keys.
+	_, err := c.do(t.Context(), "collections/alter_properties", object{"properties": object{"allow_insert_auto_id": true}}, "")
+	require.NoError(t, err)
+	n := c.threshold + c.threshold/2
+	var batch []object
+	for candidate, written := 1, 0; written < n; candidate++ {
+		hash, err := typeutil.Hash32Int64(int64(candidate))
+		require.NoError(t, err)
+		if hash%2 != 0 {
+			continue
+		}
+		r := row(candidate, 0, true)
+		r["id"] = candidate
+		batch = append(batch, r)
+		written++
+		if len(batch) == 128 || written == n {
+			_, err = c.do(t.Context(), "entities/insert", object{"data": batch}, "")
+			require.NoError(t, err)
+			batch = nil
+		}
+	}
+	c.flush(t)
+	require.Eventually(t, func() bool {
+		all, err := c.tasks(t.Context())
+		require.NoError(t, err)
+		return len(all) == 1 && all[0].State == datapb.ShardSplitTaskState_ShardSplitPreSplitCompacting
+	}, 2*time.Minute, 100*time.Millisecond)
+	require.Equal(t, before, c.keyedAutoIDs(t, "_before_prepare", len(before)))
+	during := c.keyedAutoIDs(t, "_prepared", 19)
+	task := c.await(t, 1, nil)[0]
+	require.Equal(t, uint32(4), task.NewShardModulus)
+	require.Equal(t, before, c.keyedAutoIDs(t, "_before_prepare", len(before)))
+	require.Equal(t, during, c.keyedAutoIDs(t, "_prepared", len(during)))
+	for offset, id := range during {
+		pk, err := id.Int64()
+		require.NoError(t, err)
+		h, err := typeutil.Hash32Int64(pk)
+		require.NoError(t, err)
+		if offset%2 == 1 {
+			// The unsplit sibling owns both odd residues after doubling.
+			require.EqualValues(t, 1, h%2)
+		} else {
+			require.Equal(t, uint32(offset)%4, h%4)
+		}
+	}
+	c.flush(t)
+	_, err = c.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
+	require.NoError(t, err)
+	_, err = c.do(t.Context(), "collections/load", object{}, "")
+	require.NoError(t, err)
+	keys := slices.Concat(before, during)
+	rows, err := c.query(t.Context(), "version == -1", "id")
+	require.NoError(t, err)
+	got := make([]json.Number, 0, len(rows))
+	for _, row := range rows {
+		got = append(got, row["id"].(json.Number))
+	}
+	require.ElementsMatch(t, keys, got)
+	raw, err := c.do(t.Context(), "collections/get_stats", object{}, "")
+	require.NoError(t, err)
+	var stats struct {
+		RowCount json.Number `json:"rowCount"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &stats))
+	require.Equal(t, strconv.Itoa(n+len(keys)), stats.RowCount.String())
 }
