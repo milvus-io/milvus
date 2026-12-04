@@ -771,6 +771,8 @@ message SegmentVersionInfo {
     // optional so QueryCoord can distinguish "not reported" (old QueryNode)
     // from an explicit zero value during a mixed-version rollout.
     optional int32 data_version = 13;
+    // Absent on older QueryNodes. Zero is a reported row count.
+    optional int64 num_rows = 14;
 }
 
 message ChannelVersionInfo {
