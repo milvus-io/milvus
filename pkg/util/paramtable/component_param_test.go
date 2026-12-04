@@ -186,6 +186,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	wantRoot := filepath.Clean(root)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	initialDiskCapacity := params.QueryNodeCfg.DiskCapacityLimit.GetValue()
 
@@ -198,6 +199,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	require.Equal(t, initialDiskCapacity, params.QueryNodeCfg.DiskCapacityLimit.GetValue())
 	require.NoDirExists(t, filepath.Join(workingDir, "relative"))
@@ -1172,11 +1174,11 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, "close", params.CommonCfg.ProxyFileResourceMode.GetValue())
 		params.Save("common.fileResource.mode.proxy", "sync")
 		assert.Equal(t, "sync", params.CommonCfg.ProxyFileResourceMode.GetValue())
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(64*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "2g")
 		assert.Equal(t, int64(2*1024*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "-1")
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(64*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		assert.Equal(t, 5*time.Minute, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		params.Save("common.fileResource.downloadTimeout", "30s")
 		assert.Equal(t, 30*time.Second, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
@@ -1710,15 +1712,15 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.ExternalCollectionUseTakeForOutput.Key, "false")
 		assert.False(t, Params.ExternalCollectionUseTakeForOutput.GetAsBool())
 		defer params.Reset(Params.TakeForOutputResultCountLimit.Key)
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "0")
 		assert.Equal(t, int64(0), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "2048")
 		assert.Equal(t, int64(2048), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "-1")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "invalid")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 
 		// test CatchUpStreamingDataTsLag parameter
 		assert.Equal(t, 1*time.Second, Params.CatchUpStreamingDataTsLag.GetAsDurationByParse())
@@ -1981,7 +1983,6 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 0.01, params.StreamingCfg.WALBalancerPolicyVChannelFairRebalanceTolerance.GetAsFloat())
 		assert.Equal(t, 3, params.StreamingCfg.WALBalancerPolicyVChannelFairRebalanceMaxStep.GetAsInt())
 		assert.Equal(t, 30*time.Minute, params.StreamingCfg.WALBalancerOperationTimeout.GetAsDurationByParse())
-		assert.Equal(t, 5*time.Second, params.StreamingCfg.WALBalancerNodeLostGracePeriod.GetAsDurationByParse())
 		assert.Equal(t, 4.0, params.StreamingCfg.WALBroadcasterConcurrencyRatio.GetAsFloat())
 		assert.Equal(t, 5*time.Minute, params.StreamingCfg.WALBroadcasterTombstoneCheckInternal.GetAsDurationByParse())
 		assert.Equal(t, 8192, params.StreamingCfg.WALBroadcasterTombstoneMaxCount.GetAsInt())
@@ -2360,9 +2361,17 @@ func TestWriteSegmentIndexToManifest(t *testing.T) {
 
 func TestManifestIndexBackfillParams(t *testing.T) {
 	params := ComponentParam{}
-	params.Init(NewBaseTable(SkipRemote(true)))
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
 
-	assert.False(t, params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool())
+	enabled := &params.DataCoordCfg.ManifestIndexBackfillEnabled
+	assert.Equal(t, "false", enabled.DefaultValue)
+	assert.False(t, enabled.GetAsBool())
+	params.Save(enabled.Key, "true")
+	assert.True(t, enabled.GetAsBool())
+	field, ok := reflect.TypeFor[dataCoordConfig]().FieldByName("ManifestIndexBackfillEnabled")
+	require.True(t, ok)
+	assert.Equal(t, "false", field.Tag.Get("refreshable"))
+
 	assert.Equal(t, 60*time.Second, params.DataCoordCfg.ManifestIndexBackfillInterval.GetAsDuration(time.Second))
 	assert.Equal(t, 1000, params.DataCoordCfg.ManifestIndexBackfillBatchSize.GetAsInt())
 	assert.Equal(t, 16, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
@@ -2374,26 +2383,13 @@ func TestManifestIndexBackfillParams(t *testing.T) {
 	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
 	params.Save(params.DataCoordCfg.ManifestIndexBackfillConcurrency.Key, "2147483648")
 	assert.Equal(t, math.MaxInt32, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
-	assert.False(t, params.DataCoordCfg.ManifestIndexRollbackEnabled.GetAsBool())
-	assert.Equal(t, 60, params.DataCoordCfg.ManifestIndexRollbackInterval.GetAsInt())
-	assert.Equal(t, 1000, params.DataCoordCfg.ManifestIndexRollbackBatchSize.GetAsInt())
-	assert.Equal(t, 8, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackBatchSize.Key, "0")
-	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexRollbackBatchSize.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackConcurrency.Key, "0")
-	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackConcurrency.Key, "2147483648")
-	assert.Equal(t, 256, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
 }
 
 func TestSegmentIndexManifestLoadConcurrency(t *testing.T) {
 	params := ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 
-	// The manifest reload is object-storage IO behind cgo, not metastore IO:
-	// borrowing metastore.readConcurrency (32, and shared with the querycoord
-	// and rootcoord catalogs) would cap a fail-closed startup scan that runs
-	// once per healthy V3 segment.
+	// On-demand reads are object storage I/O behind cgo and use a separate budget.
 	assert.Equal(t, 64, params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.GetAsInt())
 	assert.NotEqual(t,
 		params.MetaStoreCfg.ReadConcurrency.Key,

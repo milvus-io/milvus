@@ -47,6 +47,7 @@
 #include "index/vector/VectorMemBuilder.h"
 #include "index/vector/VectorDiskLoader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadUtils.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
 #include "index/Meta.h"
 #include "index/contracts/build/VectorBuildInput.h"
@@ -1253,15 +1254,13 @@ TEST_F(LegacyIndexLoadTest,
 }
 
 TEST_F(LegacyIndexLoadTest, AdditionalFamiliesPreserveAsyncQueryResults) {
-    for (const auto* name :
-         {"NgramVarcharMin2Max4Heap", "SpatialRTreeHeap", "JsonFlatV7"}) {
+    for (const auto* name : {"NgramVarcharMin2Max4Heap", "SpatialRTreeHeap"}) {
         for (bool mmap : {false, true}) {
             SCOPED_TRACE(name);
             SCOPED_TRACE(mmap);
             const auto& backend =
                 ScalarReaderBackends().Get<std::string_view>(name);
             const bool spatial = backend.Family() == families::kRTree;
-            const bool json = backend.Family() == families::kJsonFlat;
             std::vector<std::string> values{"alpha", "beta", "beta", "null"};
             if (spatial) {
                 values.clear();
@@ -1270,11 +1269,6 @@ TEST_F(LegacyIndexLoadTest, AdditionalFamiliesPreserveAsyncQueryResults) {
                     values.push_back(Geometry(GetThreadLocalGEOSContext(), wkt)
                                          .to_wkb_string());
                 }
-            } else if (json) {
-                values = {R"({"a":"alpha"})",
-                          R"({"a":"beta"})",
-                          R"({"a":"beta"})",
-                          R"({"a":"ignored"})"};
             }
             ScalarTestData<std::string_view> data(std::move(values));
             data.validity.reset(3);
@@ -1301,24 +1295,6 @@ TEST_F(LegacyIndexLoadTest, AdditionalFamiliesPreserveAsyncQueryResults) {
                     spatial_reader->Candidates(SpatialOp::Intersects, query),
                     4,
                     {1, 2});
-            } else if (json) {
-                const auto* json_reader =
-                    dynamic_cast<const IJsonIndexReader*>(reader.get());
-                ASSERT_NE(json_reader, nullptr);
-                ExpectHits(json_reader->Exists("/a"), 4, {0, 1, 2});
-                auto resolved = json_reader->Resolve(
-                    "/a", JsonCastType::FromString("VARCHAR"));
-                ASSERT_TRUE(resolved);
-                const auto* scalar = dynamic_cast<
-                    const IScalarPredicateReader<std::string_view>*>(
-                    resolved.get());
-                ASSERT_NE(scalar, nullptr);
-                const std::string_view term = "beta";
-                ExpectHits(scalar->In(1, &term), 4, {1, 2});
-                const auto* nulls =
-                    dynamic_cast<const INullReader*>(resolved.get());
-                ASSERT_NE(nulls, nullptr);
-                ExpectHits(nulls->IsNull(), 4, {3});
             } else {
                 const auto* ngram =
                     dynamic_cast<const INgramReader*>(reader.get());
@@ -1328,12 +1304,9 @@ TEST_F(LegacyIndexLoadTest, AdditionalFamiliesPreserveAsyncQueryResults) {
                 ngram->Candidates("beta", PatternOp::InnerMatch, candidates);
                 ExpectHits(candidates, 4, {1, 2});
             }
-            if (!json) {
-                const auto* nulls =
-                    dynamic_cast<const INullReader*>(reader.get());
-                ASSERT_NE(nulls, nullptr);
-                ExpectHits(nulls->IsNull(), 4, {3});
-            }
+            const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+            ASSERT_NE(nulls, nullptr);
+            ExpectHits(nulls->IsNull(), 4, {3});
             ExpectNativeReads();
             reader.reset();
             EXPECT_TRUE(std::filesystem::is_empty(staging_));
@@ -1842,6 +1815,17 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
         .embedding_offsets = std::span<const size_t>(offsets),
     };
     Persist(*std::move(*builder).Build(input));
+    // Check the writer separately: the loader also accepts the 3.0 sentinel.
+    auto persisted = Run(storage::V1RemoteSource::OpenAsync(
+        context_, paths_, Options(adapted.params, false)));
+    const auto bytes =
+        Run(persisted->ReadEntryAsync(EMPTY_EMB_LIST_OFFSETS_KEY));
+    namespace wire = ::milvus::index::detail;
+    ASSERT_EQ(bytes.size(),
+              wire::GetEmptyEmbeddingListPayloadSize(offsets.size()));
+    EXPECT_EQ(wire::DecodeEmptyEmbeddingListPayload(bytes.data(), bytes.size())
+                  .offsets,
+              std::vector<size_t>(offsets.begin(), offsets.end()));
     for (bool mmap : {false, true}) {
         auto options = Options(adapted.params, mmap);
         LoadResourceRequest base{};
@@ -1874,6 +1858,178 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
     }
     ExpectNativeReads();
     EXPECT_TRUE(std::filesystem::is_empty(staging_));
+}
+
+// The 3.0 memory writer persisted a single zero for empty lists. Some
+// releases also attached a bitmap over the original parent rows.
+class LegacyEmptyLists final : public storage::Artifact {
+ public:
+    explicit LegacyEmptyLists(std::optional<uint8_t> bitmap,
+                              size_t offset_count = 1,
+                              bool disk = false,
+                              uint64_t rows = 3)
+        : bitmap_(bitmap),
+          offset_count_(offset_count),
+          disk_(disk),
+          rows_(rows) {
+    }
+
+    void
+    Serialize(storage::FileSink& sink) const override {
+        namespace wire = ::milvus::index::detail;
+        std::vector<uint8_t> payload(
+            wire::GetEmptyEmbeddingListPayloadSize(offset_count_));
+        wire::EncodeEmptyEmbeddingListPayload(
+            payload.data(),
+            4,
+            offset_count_,
+            std::vector<size_t>(offset_count_, 0));
+        sink.WriteEntry(
+            EMPTY_EMB_LIST_OFFSETS_KEY, payload.data(), payload.size());
+        if (bitmap_) {
+            if (disk_) {
+                std::array<uint8_t, sizeof(rows_) + 1> bytes{};
+                std::memcpy(bytes.data(), &rows_, sizeof(rows_));
+                bytes.back() = *bitmap_;
+                sink.WriteEntry(VALID_DATA_KEY, bytes.data(), bytes.size());
+            } else {
+                sink.WriteEntry(VALID_DATA_COUNT_KEY, &rows_, sizeof(rows_));
+                sink.WriteEntry(VALID_DATA_KEY, &*bitmap_, sizeof(uint8_t));
+            }
+        }
+    }
+
+ private:
+    std::optional<uint8_t> bitmap_;
+    size_t offset_count_;
+    bool disk_;
+    uint64_t rows_;
+};
+
+TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsetsStayCompact) {
+    namespace load = vector_load_params;
+    KnowhereEngine engine(
+        DataType::VECTOR_FLOAT,
+        DataType::VECTOR_FLOAT,
+        "FLAT",
+        "MAX_SIM_L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    engine.SetEmptyEmbListOffsets(std::vector<size_t>{0});
+    const uint8_t bitmap = 0b101;
+    const auto input = MakeNullableLoadInput({true, 3, &bitmap});
+    ASSERT_EQ(engine.native_index.ImportValidity(*input.validity, input.mmap),
+              knowhere::Status::success);
+    const auto* offsets = engine.EmptyEmbListOffsets().data();
+    load::NormalizedLoadMetadata params;
+    params.elem_type = DataType::VECTOR_FLOAT;
+    params.num_rows = 3;
+    params.nullable = true;
+    for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
+        params.metric_type = metric;
+        for (const auto backend :
+             {load::LoadBackend::Memory, load::LoadBackend::Disk}) {
+            load::ValidateLoadedShape(params,
+                                      load::ArtifactState::EmptyEmbeddingList,
+                                      engine,
+                                      backend);
+            EXPECT_EQ(engine.EmptyEmbListOffsets().size(), 1);
+            EXPECT_EQ(engine.EmptyEmbListOffsets().data(), offsets);
+        }
+    }
+}
+
+TEST_F(LegacyIndexLoadTest, LegacyEmptyListOffsets) {
+    auto load = [&](const std::string& metric,
+                    bool mmap,
+                    bool disk,
+                    std::optional<int64_t> rows = 3) {
+        auto adapted = AdaptIndexType({
+            .index_type = disk ? "DISKANN" : "FLAT",
+            .field_type = DataType::VECTOR_ARRAY,
+            .element_type = DataType::VECTOR_FLOAT,
+            .index_engine_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+            .params = {{METRIC_TYPE, metric}, {DIM_KEY, 4}},
+        });
+        adapted.params["nullable"] = true;
+        adapted.params[ENABLE_MMAP_I2O_MAP] = mmap;
+        adapted.params[ENABLE_MMAP_O2I_MAP] = mmap;
+        if (rows.has_value()) {
+            adapted.params[INDEX_NUM_ROWS_KEY] = *rows;
+        }
+        if (disk) {
+            adapted.params[DISK_ANN_LOAD_THREAD_NUM] = "1";
+        }
+        const auto layout = disk ? storage::V1SourceLayout::DiskFiles
+                                 : storage::V1SourceLayout::MemoryEntries;
+        return LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load(
+                {IndexFiles{context_, paths_, LegacyIndexStorageConfig{layout}},
+                 Options(adapted.params, mmap),
+                 TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
+    };
+
+    for (const auto& [disk, mmap] : {std::pair{false, false},
+                                     std::pair{false, true},
+                                     std::pair{true, false}}) {
+        SCOPED_TRACE(disk);
+        SCOPED_TRACE(mmap);
+
+        Persist(LegacyEmptyLists(0b101, 1, disk));
+        for (const std::string metric : {"MAX_SIM_L2", "L2"}) {
+            SCOPED_TRACE(metric);
+            const auto reader = load(metric, mmap, disk);
+            const auto* vectors =
+                dynamic_cast<const IVectorReader*>(reader.get());
+            ASSERT_NE(vectors, nullptr);
+            EXPECT_EQ(reader->Count(), 0);
+            EXPECT_EQ(vectors->ValidCount(), 2);
+            EXPECT_TRUE(vectors->IsRowValid(0));
+            EXPECT_FALSE(vectors->IsRowValid(1));
+            EXPECT_TRUE(vectors->IsRowValid(2));
+            if (metric == "MAX_SIM_L2") {
+                int64_t ids[] = {0, 2};
+                const auto [bytes, offsets] =
+                    vectors->GetEmbListByIds(GenIdsDataset(2, ids), metric);
+                EXPECT_TRUE(bytes.empty());
+                EXPECT_EQ(offsets, (std::vector<size_t>{0, 0, 0}));
+                for (int64_t invalid : {1, 3}) {
+                    ExpectError(ConfigInvalid, [&] {
+                        vectors->GetEmbListByIds(GenIdsDataset(1, &invalid),
+                                                 metric);
+                    });
+                }
+            }
+        }
+
+        // The historical L2 bitmap covers parents. Both encodings below
+        // describe two valid parents, but the segment has three rows.
+        for (size_t offset_count : {1, 3}) {
+            Persist(LegacyEmptyLists(0b11, offset_count, disk, 2));
+            ExpectError(UnexpectedError, [&] { load("L2", mmap, disk); });
+            EXPECT_NO_THROW(load("L2", mmap, disk, std::nullopt));
+        }
+
+        Persist(LegacyEmptyLists(0, 1, disk));
+        const auto all_null = load("MAX_SIM_L2", mmap, disk);
+        const auto* vectors =
+            dynamic_cast<const IVectorReader*>(all_null.get());
+        ASSERT_NE(vectors, nullptr);
+        EXPECT_EQ(vectors->ValidCount(), 0);
+
+        // A newer element-level index has no parent bitmap for zero elements.
+        Persist(LegacyEmptyLists(std::nullopt, 1, disk));
+        const auto empty = load("L2", mmap, disk);
+        const auto* elements = dynamic_cast<const IVectorReader*>(empty.get());
+        ASSERT_NE(elements, nullptr);
+        EXPECT_EQ(empty->Count(), 0);
+        EXPECT_FALSE(elements->HasValidData());
+
+        Persist(LegacyEmptyLists(0b101, 2, disk));
+        ExpectError(DataFormatBroken, [&] { load("MAX_SIM_L2", mmap, disk); });
+    }
 }
 
 // Before element-level metrics became ordinary vector input, a VECTOR_ARRAY

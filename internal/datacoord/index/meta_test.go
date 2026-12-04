@@ -1237,10 +1237,10 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 
 	firstSegmentRead := make(chan struct{})
 	continueSnapshot := make(chan struct{})
-	var getSegmentIndexesOrigin func(*IndexMeta, UniqueID, UniqueID) map[UniqueID]*model.SegmentIndex
+	var getSegmentIndexesOrigin func(*IndexMeta, UniqueID, UniqueID, func(*model.Index) indexKind) map[UniqueID]*model.SegmentIndex
 	getSegmentIndexesMock := mockey.Mock((*IndexMeta).getSegmentIndexTasksLocked).To(
-		func(meta *IndexMeta, collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
-			indexes := getSegmentIndexesOrigin(meta, collectionID, segmentID)
+		func(meta *IndexMeta, collectionID, segmentID UniqueID, classify func(*model.Index) indexKind) map[UniqueID]*model.SegmentIndex {
+			indexes := getSegmentIndexesOrigin(meta, collectionID, segmentID, classify)
 			if segmentID == segment1ID {
 				close(firstSegmentRead)
 				<-continueSnapshot
@@ -1252,7 +1252,7 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 
 	snapshotDone := make(chan map[int64]map[UniqueID]*model.SegmentIndex, 1)
 	go func() {
-		_, segmentIndexes := meta.GetQueryViewIndexSnapshot(collectionID, []UniqueID{segment1ID, segment2ID})
+		_, segmentIndexes := meta.GetQueryViewIndexSnapshot(collectionID, []UniqueID{segment1ID, segment2ID}, nil)
 		snapshotDone <- segmentIndexes
 	}()
 	<-firstSegmentRead
@@ -1781,6 +1781,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 			BuildID:               meta.BuildID,
 			State:                 commonpb.IndexState_Finished,
 			IndexFileKeys:         []string{"file1", "file2"},
+			EncryptionState:       indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN,
 			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
 		})
 		assert.NoError(t, err)
@@ -1789,6 +1790,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED, segIdx.IndexStorePathVersion)
 		assert.Equal(t, []string{"file1", "file2"}, segIdx.IndexFileKeys)
+		assert.Equal(t, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN, segIdx.EncryptionState)
 	})
 
 	t.Run("actual higher than requested returns error and leaves metadata unchanged", func(t *testing.T) {
@@ -2119,7 +2121,9 @@ func TestSegmentIndexMapUpdatesDoNotBlockOtherSegments(t *testing.T) {
 						return
 					}
 					m.KeyLock.Lock(other.BuildID)
-					m.updateSegmentIndexManifestPublished(other, true)
+					other = model.CloneSegmentIndex(other)
+					other.ManifestPublished = true
+					m.updateSegmentIndex(other)
 					m.KeyLock.Unlock(other.BuildID)
 					record, ok := m.GetIndexJob(other.BuildID)
 					published = ok && record.ManifestPublished
@@ -3115,7 +3119,7 @@ func TestIndexMeta_GettersShareStoredIndexes(t *testing.T) {
 		{"ListAllIndexes", func(t *testing.T) { only(t, m.ListAllIndexes(), stored) }},
 		{"GetFieldIndexes", func(t *testing.T) { only(t, m.GetFieldIndexes(collID, fieldID, ""), stored) }},
 		{"GetQueryViewIndexSnapshot", func(t *testing.T) {
-			indexes, _ := m.GetQueryViewIndexSnapshot(collID, nil)
+			indexes, _ := m.GetQueryViewIndexSnapshot(collID, nil, nil)
 			only(t, indexes, stored)
 		}},
 		{"GetDeletedIndexes", func(t *testing.T) { only(t, m.GetDeletedIndexes(), m.Indexes[collID][indexID+1]) }},

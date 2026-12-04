@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -43,6 +44,13 @@ type recordingRecoveryStreamBuilder struct {
 	stream RecoveryStream
 }
 
+// Some tests install the catalog fault injector after constructing the storage.
+type testRecoveryWriter struct{ metastore.StreamingNodeCataLog }
+
+func (testRecoveryWriter) SaveRecoverySnapshot(ctx context.Context, channel string, snapshot *metastore.WALRecoverySnapshot) error {
+	return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, channel, snapshot)
+}
+
 func newTestRecoveryStorage(t *testing.T, checkpoint *utility.WALCheckpoint) *recoveryStorageImpl {
 	t.Helper()
 	nodeScheduler := nodescheduler.New(4)
@@ -50,7 +58,7 @@ func newTestRecoveryStorage(t *testing.T, checkpoint *utility.WALCheckpoint) *re
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(nodeScheduler),
+		WithNodeScheduler(nodeScheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "test-pchannel",
@@ -762,6 +770,8 @@ func TestValidateRecoveredViewMetaAllowsOnlyMigratedLegacySchemaBaseline(t *test
 }
 
 func TestMigrateLegacyRecoveryInfoUsesSafeCheckpoint(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	checkpoint := &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -796,9 +806,9 @@ func TestMigrateLegacyRecoveryInfoUsesSafeCheckpoint(t *testing.T) {
 	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
 		_ *recoveryStorageImpl,
 		_ context.Context,
-		migration *legacyRecoveryMigration,
+		snapshot *metastore.WALRecoverySnapshot,
 	) error {
-		persisted = migration.checkpoint.Clone()
+		persisted = utility.NewWALCheckpointFromProto(snapshot.ConsumeCheckpoint)
 		return nil
 	}).Build()
 	defer persistMock.UnPatch()
@@ -942,6 +952,8 @@ func TestRebuildLegacySegmentSnapshotRejectsOwnershipMismatch(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoCapsGlobalCheckpointAtVChannelCheckpoint(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -976,6 +988,8 @@ func TestMigrateLegacyRecoveryInfoCapsGlobalCheckpointAtVChannelCheckpoint(t *te
 }
 
 func TestMigrateLegacyRecoveryInfoFailsClosed(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -996,7 +1010,7 @@ func TestMigrateLegacyRecoveryInfoFailsClosed(t *testing.T) {
 	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
 		*recoveryStorageImpl,
 		context.Context,
-		*legacyRecoveryMigration,
+		*metastore.WALRecoverySnapshot,
 	) error {
 		persisted = true
 		return nil
@@ -1013,6 +1027,8 @@ func TestMigrateLegacyRecoveryInfoFailsClosed(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoInstallsCheckpointOnlyAfterPersist(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1047,6 +1063,8 @@ func TestMigrateLegacyRecoveryInfoInstallsCheckpointOnlyAfterPersist(t *testing.
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsCompletedMigration(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	checkpoint := &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1072,6 +1090,8 @@ func TestMigrateLegacyRecoveryInfoSkipsCompletedMigration(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoWithoutActiveVChannels(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1106,6 +1126,8 @@ func TestMigrateLegacyRecoveryInfoWithoutActiveVChannels(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1152,15 +1174,13 @@ func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
 	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
 		_ *recoveryStorageImpl,
 		_ context.Context,
-		migration *legacyRecoveryMigration,
+		snapshot *metastore.WALRecoverySnapshot,
 	) error {
-		// Capture facts by value: mockey reuses the argument frame after the
-		// call returns, so keeping the migration pointer would observe
-		// corrupted memory (bad pointer in Go heap / index out of range).
-		persistedV1State = migration.vchannels["v1"].GetState()
-		persistedV2State = migration.vchannels["v2"].GetState()
-		persistedRemovedSegmentIDs = append([]int64(nil), migration.removedSegmentIDs...)
-		_, persistedSeg3 = migration.segments[3]
+		// Copy the values before mockey releases the argument frame.
+		persistedV1State = snapshot.VChannels["v1"].GetState()
+		persistedV2State = snapshot.VChannels["v2"].GetState()
+		persistedRemovedSegmentIDs = append([]int64(nil), snapshot.RemovedSegmentIDs...)
+		_, persistedSeg3 = snapshot.SegmentAssignments[3]
 		return nil
 	}).Build()
 	defer persistMock.UnPatch()
@@ -1185,6 +1205,8 @@ func TestMigrateLegacyRecoveryInfoSkipsDroppedLegacyVChannel(t *testing.T) {
 }
 
 func TestMigrateLegacyRecoveryInfoSkipsOnlyDroppedLegacyVChannels(t *testing.T) {
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(&legacyMigrationCatalog{}))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 		MessageID: walimplstest.NewTestMessageID(100),
 		TimeTick:  100,
@@ -1212,10 +1234,10 @@ func TestMigrateLegacyRecoveryInfoSkipsOnlyDroppedLegacyVChannels(t *testing.T) 
 	persistMock := mockey.Mock((*recoveryStorageImpl).persistLegacyRecoveryMigration).To(func(
 		_ *recoveryStorageImpl,
 		_ context.Context,
-		migration *legacyRecoveryMigration,
+		snapshot *metastore.WALRecoverySnapshot,
 	) error {
 		// Capture by value: mockey reuses the argument frame after return.
-		persistedV1State = migration.vchannels["v1"].GetState()
+		persistedV1State = snapshot.VChannels["v1"].GetState()
 		return nil
 	}).Build()
 	defer persistMock.UnPatch()
@@ -1294,12 +1316,12 @@ func TestInitialCheckpointFromLastTimeTickMessage(t *testing.T) {
 	msg := mutableMsg.WithTimeTick(200).WithLastConfirmed(lastConfirmed).
 		IntoImmutableMessage(walimplstest.NewTestMessageID(21))
 
-	checkpoint := initialCheckpointFromLastTimeTickMessage(msg)
+	checkpoint := InitialCheckpointFromBarrier(msg)
 
 	require.NotNil(t, checkpoint)
 	assert.True(t, lastConfirmed.EQ(checkpoint.MessageID))
 	assert.Equal(t, uint64(200), checkpoint.TimeTick)
-	assert.Equal(t, utility.RecoveryMagicSchemaMetadataAligned, checkpoint.Magic)
+	assert.Equal(t, utility.RecoveryMagicRecoveryStorageV2, checkpoint.Magic)
 }
 
 type recordingAckTaskScheduler struct {
@@ -1395,7 +1417,7 @@ func TestRecoverRecoveryStorageFailureReleasesResources(t *testing.T) {
 			TimeTick:  10,
 			Magic:     utility.RecoveryMagicRecoveryStorageV2,
 		},
-		WithNodeScheduler(nodeScheduler),
+		WithNodeScheduler(nodeScheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "test-pchannel",

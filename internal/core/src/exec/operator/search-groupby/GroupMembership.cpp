@@ -22,8 +22,8 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include "mmap/ChunkedColumnInterface.h"
-#include "segcore/SegmentGrowingImpl.h"
+#include "mmap/ColumnInterface.h"
+#include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
@@ -55,46 +55,10 @@ ScanRawField(milvus::OpContext* op_ctx,
     if (row_count == 0) {
         return true;
     }
-    if (auto growing =
-            dynamic_cast<const segcore::SegmentGrowingImpl*>(&segment)) {
-        auto values = growing->get_insert_record().get_data<T>(field_id);
-        auto valid = growing->get_insert_record().is_valid_data_exist(field_id)
-                         ? growing->get_insert_record().get_valid_data(field_id)
-                         : nullptr;
-        for (size_t offset = 0; offset < row_count; ++offset) {
-            if ((offset & 1023) == 0) {
-                segcore::CheckCancellation(op_ctx,
-                                           segment.get_segment_id(),
-                                           field_id.get(),
-                                           "strict group membership");
-            }
-            if (valid && !valid->is_valid(offset)) {
-                visitor(offset, GroupKey<T>(std::nullopt));
-                continue;
-            }
-            if constexpr (std::is_same_v<T, std::string>) {
-                if (values->is_mmap()) {
-                    visitor(
-                        offset,
-                        GroupKey<T>(std::string(values->view_element(offset))));
-                    continue;
-                }
-            }
-            visitor(offset, GroupKey<T>(static_cast<T>((*values)[offset])));
-        }
-        return true;
-    }
     const auto column = snapshot
                             ? snapshot->GetDataScanResources(field_id).first
-                            : segment.GetChunkedColumn(field_id);
-    if (!column) {
-        return false;
-    }
-    column->Prepare(op_ctx);
-    if (column->num_chunks() == 0 || column->GetNumRowsUntilChunk(0) != 0 ||
-        column->NumRows() < row_count) {
-        // A partially indexed field may only retain raw data for a suffix of
-        // the segment. Do not reinterpret that suffix as logical offset zero.
+                            : segment.GetColumn(field_id);
+    if (!column || !column->CoversRowPrefix(op_ctx, row_count)) {
         return false;
     }
 

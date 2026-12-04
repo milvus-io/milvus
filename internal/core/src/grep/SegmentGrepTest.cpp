@@ -446,6 +446,20 @@ TEST_P(GrepScanTest, SoftScanThresholdSkipsNulls) {
     EXPECT_EQ(satisfied->num_rows(), 1);
 }
 
+TEST_P(GrepScanTest, SoftScanThresholdStopsBetweenBorrowedTakeBatches) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::VARCHAR)
+        GTEST_SKIP() << "sealed VARCHAR uses physically bounded Take batches";
+    Load({"miss", "miss", "timeout"}, {true, true, true}, {2, 1});
+    options.limit = 100;
+    options.batch_size = 3;
+    options.max_scan_rows = 1;
+    // The first Take batch may overshoot the soft limit, but the match is
+    // in the second batch of the same configured window.
+    EXPECT_EQ(Scan({0, 1, 2})->num_rows(), 0);
+    options.max_scan_rows = 0;
+    EXPECT_EQ(Scan({0, 1, 2})->num_rows(), 1);
+}
+
 TEST_P(GrepScanTest, SoftScanThresholdCountsAfterNgramAndAcrossProbe) {
     if (std::get<0>(GetParam()))
         GTEST_SKIP() << "sealed NGRAM routes";
@@ -848,13 +862,30 @@ TEST_P(GrepScanTest, NgramPreservesOffsetValidationAndRefinementLimits) {
                   ->Value(0),
               2);
     options.batch_size = 2;
-    Scan({2, -1}, "error.*timeout", UnexpectedError);
+    if (std::get<1>(GetParam()) == DataType::VARCHAR) {
+        ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
+    } else {
+        Scan({2, -1}, "error.*timeout", UnexpectedError);
+    }
     Scan({99}, "absent_phrase", UnexpectedError);
     Scan({-1}, "absent_phrase", UnexpectedError);
     options.batch_size = 1;
     ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
     options.max_result_bytes = 1;
     Scan({2}, "error.*timeout", InvalidParameter);
+
+    if (std::get<1>(GetParam()) == DataType::VARCHAR) {
+        // Force Index before consuming any input. Even rejected candidates
+        // must be bounds-checked before indexing the row-domain bitmap.
+        const std::vector<std::string> large = {std::string(300000, 'x')};
+        Load(large, {true});
+        auto indexed = AttachNgram(large, {true});
+        options.batch_size = 2;
+        options.max_result_bytes = 1048576;
+        Scan({0, -1}, "absent_phrase", UnexpectedError);
+        Scan({0, 1}, "absent_phrase", UnexpectedError);
+        EXPECT_EQ(indexed->queries, 2);
+    }
 }
 
 TEST_P(GrepScanTest,
@@ -1149,7 +1180,7 @@ TEST_P(GrepScanTest, ProbeAlwaysIndexesAfterRowBudget) {
         std::iota(offsets.begin(), offsets.end(), 0);
         // Both prefixes must switch after 200 rows, regardless of hit ratio.
         options.limit = 100;
-        // Preserve original validation windows across batches.
+        // Exhaust the row budget partway through a logical input window.
         options.batch_size = 7;
         Load(texts, valid);
         auto expected = Scan(offsets, "(?i:error)");
@@ -1204,7 +1235,7 @@ TEST_P(GrepScanTest, ProbeByteBudgetPreservesUnscannedInputSuffix) {
             const std::vector<int64_t> offsets = {0, 1, 2, 3, 4, 5};
             options.limit = 100;
             options.batch_size = batch_size;
-            Load(texts, valid);
+            Load(texts, valid, {1, 2, 3});
             auto expected = Scan(offsets, "error");
             auto probe = AttachNgram(texts, valid);
             auto result = Scan(offsets, "error");
@@ -1239,15 +1270,17 @@ TEST_P(GrepScanTest, ProbeRowBudgetCountsNullEmptyAndRepeatedInputs) {
     EXPECT_EQ(probe->input_rows, (std::vector<int64_t>{2}));
 }
 
-TEST_P(GrepScanTest, ProbeKeepsOriginalOffsetValidationWindows) {
+TEST_P(GrepScanTest, ProbeDoesNotValidateUnreadOffsets) {
     if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::VARCHAR)
         GTEST_SKIP() << "sealed VARCHAR probe route";
     Load({"error", "ordinary"}, {true, true});
     auto probe = AttachNgram({"error", "ordinary"}, {true, true});
     options.limit = 1;
     options.batch_size = 2;
-    Scan({0, -1}, "(?i:error)", UnexpectedError);
+    ASSERT_NE(Scan({0, -1}, "(?i:error)"), nullptr);
     EXPECT_EQ(probe->queries, 0);
+    // Without an earlier match, the invalid offset must still fail.
+    Scan({1, -1}, "(?i:error)", UnexpectedError);
     options.batch_size = 1;
     auto result = Scan({0, -1}, "(?i:error)");
     ASSERT_NE(result, nullptr);
@@ -1414,10 +1447,25 @@ TEST_P(GrepScanTest, ConfiguredReadBatchIsIndependentOfLimit) {
     auto result = Scan({2, -1});
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 1);
-    // With a larger read batch the invalid offset is visited during prefetch,
-    // even though the first row would satisfy the matching limit.
     options.batch_size = 2;
-    Scan({2, -1}, "timeout", UnexpectedError);
+    if (!std::get<0>(GetParam()) &&
+        std::get<1>(GetParam()) == DataType::VARCHAR) {
+        // Sealed Take validates accessed offsets, not the unread suffix.
+        ASSERT_NE(Scan({2, -1}), nullptr);
+    } else {
+        // Growing/owned reads retain their existing read-ahead validation.
+        Scan({2, -1},
+             "timeout",
+             UnexpectedError,
+             nullptr,
+             {"grep offset out of range"});
+    }
+    options.limit = 2;
+    Scan({2, -1},
+         "timeout",
+         UnexpectedError,
+         nullptr,
+         {"grep offset out of range"});
     options.batch_size = 0;
     Scan({2}, "timeout", UnexpectedError);
 }
@@ -1505,7 +1553,13 @@ TEST_P(GrepScanTest, SparseAndRepeatedOffsetsAcrossChunkBoundaries) {
         auto result = Scan({63, 64, -1});
         ASSERT_NE(result, nullptr);
         EXPECT_EQ(result->num_rows(), 1);
-        Scan({63, -1}, "timeout", UnexpectedError);
+        if (std::get<0>(GetParam())) {
+            Scan({63, -1}, "timeout", UnexpectedError);
+        } else {
+            ASSERT_NE(Scan({63, -1}), nullptr);
+            options.limit = 2;
+            Scan({63, -1}, "timeout", UnexpectedError);
+        }
     } else {
         // Unlike VARCHAR, TEXT prefetch covers the complete configured batch,
         // even across chunk boundaries and when its first match meets limit.

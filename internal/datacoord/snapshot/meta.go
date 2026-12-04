@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -193,9 +195,10 @@ type SnapshotMeta struct {
 	// collectionID2Snapshots: collection ID -> set of snapshot IDs for fast collection-based listing
 	CollectionID2Snapshots *typeutil.ConcurrentMap[UniqueID, typeutil.UniqueSet]
 	// collectionIndexMu protects read-modify-write operations on collectionID2Snapshots
-	// since UniqueSet (map) is not thread-safe for concurrent modifications.
+	// and totalSnapshots since UniqueSet (map) is not thread-safe for concurrent modifications.
 	// Uses RWMutex to allow concurrent reads (ListSnapshots) while blocking writes.
 	collectionIndexMu sync.RWMutex
+	totalSnapshots    int
 
 	// Protection state, maintained by rebuildAllSegmentProtection under segmentProtectionMu.
 	//
@@ -215,7 +218,8 @@ type SnapshotMeta struct {
 	// same lock, rebuilt atomically by rebuildAllSegmentProtection.
 	SegmentProtectionMu sync.RWMutex
 
-	// In-flight index reclamation by collection, protected by SegmentProtectionMu.
+	// In-flight index reclamation by collection, including the group for unknown
+	// collections. Protected by SegmentProtectionMu.
 	activeIndexGC map[int64]indexGCGroup
 
 	// ===== Compaction protection (TTL-bound) =====
@@ -238,8 +242,8 @@ type SnapshotMeta struct {
 	buildIDReferencedByGC typeutil.UniqueSet
 
 	// snapshotPendingCollections: collections currently in the process of creating a snapshot.
-	// Blocks compaction commit for these collections to prevent segment state changes
-	// between GenSnapshot (segment list capture) and SaveSnapshot (protection setup).
+	// Blocks compaction commit and index reclamation from before GenSnapshot
+	// (segment list capture) until SaveSnapshot (protection setup) completes.
 	// This is independent of the rebuild pattern above — it is a short-lived flag set by
 	// CreateSnapshot and cleared by its defer.
 	SnapshotPendingCollections typeutil.UniqueSet
@@ -414,6 +418,12 @@ func (sm *SnapshotMeta) reload(ctx context.Context) error {
 		mlog.Info(context.TODO(), "loaded snapshot metadata from catalog",
 			mlog.String("name", snapshot.GetName()),
 			mlog.Int64("id", snapshot.GetId()))
+	}
+
+	if metrics.IsCollectionLevelMetricsAggregateMode() {
+		sm.collectionIndexMu.RLock()
+		metrics.DataCoordSnapshotCount.WithLabelValues(metrics.AllLabel).Set(float64(sm.totalSnapshots))
+		sm.collectionIndexMu.RUnlock()
 	}
 
 	return nil
@@ -1192,8 +1202,12 @@ func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo)
 	if !ok {
 		snapshotIDs = typeutil.NewUniqueSet()
 	}
-	snapshotIDs.Insert(snapshotInfo.GetId())
+	if !snapshotIDs.Contain(snapshotInfo.GetId()) {
+		snapshotIDs.Insert(snapshotInfo.GetId())
+		sm.totalSnapshots++
+	}
 	sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
+	sm.updateSnapshotCountMetricLocked(collectionID, snapshotIDs.Len())
 }
 
 // removeFromSecondaryIndexes removes a snapshot from the secondary indexes (name and collection).
@@ -1215,13 +1229,31 @@ func (sm *SnapshotMeta) removeFromSecondaryIndexes(snapshotInfo *datapb.Snapshot
 	if !ok {
 		return
 	}
-	snapshotIDs.Remove(snapshotInfo.GetId())
+	if snapshotIDs.Contain(snapshotInfo.GetId()) {
+		snapshotIDs.Remove(snapshotInfo.GetId())
+		if sm.totalSnapshots > 0 {
+			sm.totalSnapshots--
+		}
+	}
 	// Clean up empty collection entry or update the map
 	if snapshotIDs.Len() == 0 {
 		sm.CollectionID2Snapshots.Remove(collectionID)
 	} else {
 		sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
 	}
+	sm.updateSnapshotCountMetricLocked(collectionID, snapshotIDs.Len())
+}
+
+func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, collectionCount int) {
+	if metrics.IsCollectionLevelMetricsAggregateMode() {
+		metrics.DataCoordSnapshotCount.WithLabelValues(metrics.AllLabel).Set(float64(sm.totalSnapshots))
+		return
+	}
+	if collectionCount == 0 {
+		metrics.DataCoordSnapshotCount.DeleteLabelValues(strconv.FormatInt(collectionID, 10))
+		return
+	}
+	metrics.DataCoordSnapshotCount.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(collectionCount))
 }
 
 // IsCollectionCompactionBlocked checks if compaction is blocked for a collection.
@@ -1280,12 +1312,21 @@ type indexGCGroup struct {
 	drained chan struct{}
 }
 
+const unknownIndexGCCollectionID = -1
+
 // TryGuardIndexGC admits a deletion only when no snapshot is pending for the
-// collection. The caller must still check the pins for the objects it deletes.
+// collection. With a negative collection ID the owner is unknown, so admission
+// requires no pending snapshots across all collections. The caller must still
+// check the pins for the objects it deletes.
 func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok bool) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
-	if sm.SnapshotPendingCollections.Contain(collectionID) {
+	if collectionID < 0 {
+		if sm.SnapshotPendingCollections.Len() != 0 {
+			return nil, false
+		}
+		collectionID = unknownIndexGCCollectionID
+	} else if sm.SnapshotPendingCollections.Contain(collectionID) {
 		return nil, false
 	}
 	if sm.activeIndexGC == nil {
@@ -1311,14 +1352,18 @@ func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok 
 }
 
 // SetSnapshotPending blocks compaction commit and new index reclamation until
-// ClearSnapshotPending. A non-nil channel closes when active deletions finish.
-// Snapshot creation must wait for it before selecting segments and indexes.
-func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) <-chan struct{} {
+// ClearSnapshotPending. Snapshot creation must wait for both groups of active
+// deletions before selecting segments and indexes. Nil means the group is idle.
+func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) (collectionGC, orphanGC <-chan struct{}) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotPendingCollections.Insert(collectionID)
 	mlog.Info(context.TODO(), "collection marked as snapshot pending, compaction blocked",
 		mlog.Int64("collectionID", collectionID))
+	return sm.indexGCDrainLocked(collectionID), sm.indexGCDrainLocked(unknownIndexGCCollectionID)
+}
+
+func (sm *SnapshotMeta) indexGCDrainLocked(collectionID int64) <-chan struct{} {
 	group, active := sm.activeIndexGC[collectionID]
 	if !active {
 		return nil
