@@ -2,6 +2,7 @@ package splitseed
 
 import (
 	"context"
+	"errors"
 	"path"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -88,6 +90,9 @@ func Read(ctx context.Context, cm storage.ChunkManager, collectionID, taskID int
 
 func ForActivation(ctx context.Context, store kv.MetaKv, cm storage.ChunkManager, h *messagespb.ActivateSplitMessageHeader, vc string) (*streamingpb.IdempotencySeed, error) {
 	raw, err := store.Load(ctx, metautil.ShardSplitTaskKey(h.CollectionId, h.SplitTaskId))
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, status.NewSplitAdoptionPending("local split task %d is not available for %s", h.SplitTaskId, vc)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +100,15 @@ func ForActivation(ctx context.Context, store kv.MetaKv, cm storage.ChunkManager
 	if err := proto.Unmarshal([]byte(raw), &task); err != nil {
 		return nil, err
 	}
-	if !metautil.HasCommittedSplitAdoption(&task, h.CollectionId, h.SplitTaskId, vc) || task.SourceVchannel != h.SourceVchannel || !slices.Equal(task.TargetVchannels, h.TargetVchannels) {
+	matches := task.CollectionId == h.CollectionId && task.TaskId == h.SplitTaskId && task.SourceVchannel == h.SourceVchannel &&
+		slices.Equal(task.TargetVchannels, h.TargetVchannels) && slices.Contains(task.TargetVchannels, vc)
+	if matches && (task.CollectionDropping || task.State == datapb.ShardSplitTaskState_ShardSplitAborting || task.State == datapb.ShardSplitTaskState_ShardSplitAborted) {
+		return nil, status.NewUnrecoverableError("local split %d no longer permits activation for %s", h.SplitTaskId, vc)
+	}
+	if matches && task.State >= datapb.ShardSplitTaskState_ShardSplitPlanning && task.State <= datapb.ShardSplitTaskState_ShardSplitFencing {
+		return nil, status.NewSplitAdoptionPending("local split %d is %s, awaiting adoption for %s", h.SplitTaskId, task.State, vc)
+	}
+	if !matches || !metautil.HasCommittedSplitAdoption(&task, h.CollectionId, h.SplitTaskId, vc) {
 		return nil, status.NewInner("split %d adoption is not committed on this cluster for %s", h.SplitTaskId, vc)
 	}
 	seed, err := Read(ctx, cm, h.CollectionId, h.SplitTaskId)

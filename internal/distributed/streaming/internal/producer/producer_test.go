@@ -19,6 +19,7 @@ package producer
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -543,4 +544,71 @@ func TestResumableProducer_ProduceAfterClose(t *testing.T) {
 	_, err := rp.produceInternal(context.Background(), msg)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, errs.ErrClosed))
+}
+
+func TestResumableProducerWaitsForLocalSplitAdoption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := mock_producer.NewMockProducer(t)
+		transport.EXPECT().Available().Return(make(chan struct{})).Maybe()
+		transport.EXPECT().IsAvailable().Return(true).Maybe()
+		transport.EXPECT().Close().Return().Maybe()
+		msg := message.NewActivateSplitMessageBuilderV2().WithVChannel("target").
+			WithHeader(&message.ActivateSplitMessageHeader{}).WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable()
+		start := time.Now()
+		var attempts []time.Duration
+		transport.EXPECT().Append(mock.Anything, msg).RunAndReturn(func(_ context.Context, m message.MutableMessage) (*types.AppendResult, error) {
+			require.Same(t, msg, m)
+			attempts = append(attempts, time.Since(start))
+			if len(attempts) <= 6 {
+				return nil, status.NewSplitAdoptionPending("source Fence delayed")
+			}
+			return &types.AppendResult{TimeTick: 21}, nil
+		}).Times(7)
+		p := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (producer.Producer, error) {
+			return transport, nil
+		}, &ProducerOptions{PChannel: "delayed-adoption"})
+		defer p.Close()
+		got, err := p.produceInternal(t.Context(), msg)
+		require.NoError(t, err)
+		require.EqualValues(t, 21, got.TimeTick)
+		require.Equal(t, []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond, 700 * time.Millisecond,
+			1500 * time.Millisecond, 2500 * time.Millisecond, 3500 * time.Millisecond}, attempts)
+	})
+}
+
+func TestResumableProducerCancelsPendingActivation(t *testing.T) {
+	for _, closeProducer := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			transport := mock_producer.NewMockProducer(t)
+			transport.EXPECT().Available().Return(make(chan struct{})).Maybe()
+			transport.EXPECT().IsAvailable().Return(true).Maybe()
+			transport.EXPECT().Close().Return().Maybe()
+			msg := message.NewActivateSplitMessageBuilderV2().WithVChannel("target").
+				WithHeader(&message.ActivateSplitMessageHeader{}).WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable()
+			started := make(chan struct{})
+			transport.EXPECT().Append(mock.Anything, msg).Run(func(_ context.Context, _ message.MutableMessage) {
+				close(started)
+			}).Return(nil, status.NewSplitAdoptionPending("source Fence delayed")).Once()
+			p := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (producer.Producer, error) {
+				return transport, nil
+			}, &ProducerOptions{PChannel: "cancel-delayed-adoption"})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.produceInternal(ctx, msg)
+				done <- err
+			}()
+			<-started
+			synctest.Wait()
+			if closeProducer {
+				p.Close()
+				require.ErrorIs(t, <-done, errs.ErrClosed)
+			} else {
+				defer p.Close()
+				cancel()
+				require.True(t, errors.Is(<-done, errs.ErrCanceledOrDeadlineExceed))
+			}
+		})
+	}
 }

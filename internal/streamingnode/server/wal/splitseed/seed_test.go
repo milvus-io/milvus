@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
@@ -72,4 +74,38 @@ func TestLocalSeedRequiresCoverageAdoptionAndMatchingFence(t *testing.T) {
 	require.NoError(t, store.Write(ctx, Key(store.RootPath(), 1, 2), []byte("corrupt")))
 	_, err = Read(ctx, store, 1, 2)
 	require.Error(t, err)
+}
+
+func TestActivationBackoffRequiresPendingLocalAdoption(t *testing.T) {
+	ctx := t.Context()
+	h := &messagespb.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}
+	store := mock_kv.NewMockMetaKv(t)
+	key := metautil.ShardSplitTaskKey(1, 2)
+	load := func() *status.StreamingError {
+		_, err := ForActivation(ctx, store, nil, h, "a")
+		require.Error(t, err)
+		return status.AsStreamingError(err)
+	}
+	store.EXPECT().Load(ctx, key).Return("", merr.WrapErrIoKeyNotFound(key)).Once()
+	require.True(t, load().IsSplitAdoptionPending())
+	for _, tc := range []struct {
+		state             datapb.ShardSplitTaskState
+		source            string
+		dropping, pending bool
+	}{
+		{datapb.ShardSplitTaskState_ShardSplitPrewarming, "s", false, true},
+		{datapb.ShardSplitTaskState_ShardSplitFencing, "s", false, true},
+		{datapb.ShardSplitTaskState_ShardSplitFencing, "wrong", false, false},
+		{datapb.ShardSplitTaskState_ShardSplitFencing, "s", true, false},
+		{datapb.ShardSplitTaskState_ShardSplitAborted, "s", false, false},
+		{datapb.ShardSplitTaskState_ShardSplitActivating, "s", false, false},
+	} {
+		task := &datapb.ShardSplitTaskInfo{CollectionId: 1, TaskId: 2, SourceVchannel: tc.source, TargetVchannels: h.TargetVchannels, State: tc.state, CollectionDropping: tc.dropping}
+		value, err := proto.Marshal(task)
+		require.NoError(t, err)
+		store.EXPECT().Load(ctx, key).Return(string(value), nil).Once()
+		errStatus := load()
+		require.Equal(t, tc.pending, errStatus.IsSplitAdoptionPending())
+		require.Equal(t, tc.dropping || tc.state == datapb.ShardSplitTaskState_ShardSplitAborted, errStatus.IsUnrecoverable())
+	}
 }
