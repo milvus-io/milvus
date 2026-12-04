@@ -117,3 +117,65 @@ func TestRetiredPagedViewAfterInterruptedGC(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 	require.NoError(t, c.DropDataView(ctx, 73, neighbor.DataVersion))
 }
+
+func TestAdoptionRecoveryValidatesCommittedPagesAndSegmentBase(t *testing.T) {
+	ctx := t.Context()
+	c, _ := newEtcdRecordCatalog(t)
+	task := &datapb.ShardSplitTaskInfo{CollectionId: 73, TaskId: 10, SourceVchannel: "source", TargetVchannels: []string{"left", "right"}}
+	require.NoError(t, c.SaveShardSplitTask(ctx, nil, task, nil))
+	before := &datapb.SegmentInfo{ID: 31, CollectionID: 73, PartitionID: 9, InsertChannel: "source", SplitTargetVchannel: "right", DataVersion: 3, ManifestPath: "manifest-v3"}
+	chunk := &datapb.ShardSplitAdoptChunk{
+		AdoptedSegmentIds: map[string]*datapb.Int64List{"right": {Values: []int64{31}}},
+		SegmentBases:      map[int64]*datapb.ShardSplitSegmentBase{31: {DataVersion: 3, ManifestPath: "manifest-v3"}},
+	}
+	sum, err := c.StageAdoption(ctx, task, []*datapb.ShardSplitAdoptChunk{chunk})
+	require.NoError(t, err)
+	next := proto.CloneOf(task)
+	next.State = datapb.ShardSplitTaskState_ShardSplitActivating
+	next.AdoptChunkCount, next.AdoptManifestChecksum = 1, sum
+	version := &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1}
+	next.TargetDataviewVersion = version
+	require.NoError(t, c.SaveShardSplitTask(ctx, task, next, &viewpb.DataViewOfCollection{CollectionId: 73, DataVersion: version}))
+	recovered := proto.CloneOf(before)
+	require.NoError(t, c.restoreAdoption(ctx, 73, []*datapb.SegmentInfo{recovered}))
+	require.Equal(t, "right", recovered.GetInsertChannel())
+	require.Empty(t, recovered.GetSplitTargetVchannel())
+	// A stale cleanup cannot replace a manifest change that happened after staging.
+	advanced := proto.CloneOf(before)
+	advanced.ManifestPath = "manifest-v4"
+	require.ErrorIs(t, c.restoreAdoption(ctx, 73, []*datapb.SegmentInfo{advanced}), merr.ErrDataIntegrity)
+	require.Equal(t, "source", advanced.GetInsertChannel())
+	require.Equal(t, "manifest-v4", advanced.GetManifestPath())
+	pageKey := adoptionChunkPrefix(task) + sum + "/0"
+	for _, test := range []struct {
+		name   string
+		change func(*datapb.ShardSplitAdoptChunk)
+	}{
+		{"wrong ordinal", func(p *datapb.ShardSplitAdoptChunk) { p.ChunkIndex++ }},
+		{"different valid payload", func(p *datapb.ShardSplitAdoptChunk) { p.DroppedL0SegmentIds = []int64{7} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := proto.CloneOf(chunk)
+			test.change(p)
+			bytes, err := proto.Marshal(p)
+			require.NoError(t, err)
+			require.NoError(t, c.MetaKv.Save(ctx, pageKey, string(bytes)))
+			_, err = c.ReadAdoption(ctx, next)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		})
+	}
+	require.NoError(t, c.MetaKv.Remove(ctx, pageKey))
+	_, err = c.ReadAdoption(ctx, next)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+}
+
+func TestActiveSplitRecoveryRejectsInvalidPointer(t *testing.T) {
+	c, _ := newEtcdRecordCatalog(t)
+	ctx := t.Context()
+	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8), "invalid-task-id"))
+	_, err := c.ActiveShardSplit(ctx, 8)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8), "9"))
+	_, err = c.ActiveShardSplit(ctx, 8)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+}
