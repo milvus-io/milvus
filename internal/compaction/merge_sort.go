@@ -25,6 +25,14 @@ import (
 // which merges without sorting and so requires every input to already be
 // ordered by the plan's merge key. A plan that is not eligible falls back to
 // mergeSplit, which does not assume ordering.
+//
+// Strategy dispatch: only data_sorted inputs (physically PK-ordered) are
+// eligible. pk_indexed inputs carry a segment-local PK lookup index instead of
+// a physical reorder — they are insert-order (heap) and can never merge-sort;
+// the sorted-flag check below already rejects them (a pk_indexed segment has
+// IsSorted=false). A coexisting segment (DataSorted && PKIndexed) is
+// physically ordered and remains eligible: the output stays data_sorted and
+// needs no index rebuild.
 func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	if !params.UseMergeSort {
 		return false
