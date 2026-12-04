@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -30,6 +31,29 @@ func (m *windowManager) installSeed(vc string, seed *streamingpb.IdempotencySeed
 	m.mu.Lock()
 	m.seeds[vc] = window
 	m.mu.Unlock()
+}
+
+// A control ACK schedules the ordered broadcast callback and acquires its
+// resource keys. A source ACK can also become the first stored broadcast copy.
+// Gate both before either can reach the WAL. Targets validate the same task
+// while installing their seed. Any first ACK then carries the local fence,
+// including when promotion must supplement a missing target natively.
+func bindReplicatedActivationFence(ctx context.Context, msg message.MutableMessage) error {
+	m := message.MustAsMutableActivateSplitMessageV2(msg)
+	h := m.Header()
+	if msg.VChannel() != h.SourceVchannel && !funcutil.IsControlChannel(msg.VChannel()) {
+		return nil
+	}
+	fence, err := splitseed.AdoptionFence(ctx, resource.Resource().MetaKV(), h, msg.VChannel())
+	if err != nil {
+		return err
+	}
+	h.FenceTimeTick = fence
+	m.OverwriteHeader(h)
+	if msg.BarrierTimeTick() == 0 {
+		msg.WithBarrierTimeTick(fence)
+	}
+	return nil
 }
 
 // Resolve the local fence before timetick allocation. Keyed native writes

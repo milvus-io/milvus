@@ -34,8 +34,8 @@ func ShardSplitTaskKey(collectionID, taskID int64) string {
 // HasCommittedSplitAdoption recognizes the task root that DataCoord commits
 // in the same transaction as the adopted DataView. An aborted task sorts
 // after Done in the protocol and must never authorize an activation.
-func HasCommittedSplitAdoption(task *datapb.ShardSplitTaskInfo, collectionID, taskID int64, target string) bool {
-	if task.GetCollectionId() != collectionID || task.GetTaskId() != taskID || task.GetFenceTimeTick() == 0 || task.GetTargetDataviewVersion() == nil || !slices.Contains(task.GetTargetVchannels(), target) {
+func HasCommittedSplitAdoption(task *datapb.ShardSplitTaskInfo, collectionID, taskID int64) bool {
+	if task.GetCollectionId() != collectionID || task.GetTaskId() != taskID || task.GetFenceTimeTick() == 0 || task.GetTargetDataviewVersion() == nil {
 		return false
 	}
 	switch task.GetState() {

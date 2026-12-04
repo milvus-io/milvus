@@ -32,10 +32,14 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -2076,4 +2080,53 @@ func (id testMessageID) IntoProto() *commonpb.MessageID {
 
 func (id testMessageID) String() string {
 	return id.Marshal()
+}
+
+func TestReplicatedSplitActivationFirstAckRequiresLocalAdoption(t *testing.T) {
+	ctx := t.Context()
+	store := mock_kv.NewMockMetaKv(t)
+	resource.InitForTest(t, resource.OptMetaKV(store))
+	impl := newInterceptor(WindowConfig{})
+	defer impl.Close()
+	h := &message.ActivateSplitMessageHeader{
+		CollectionId: 1, SplitTaskId: 2, FenceTimeTick: 99,
+		SourceVchannel: "p1_1v0", TargetVchannels: []string{"p2_1v1", "p3_1v2"},
+	}
+	const control = "p0_vcchan"
+	task := &datapb.ShardSplitTaskInfo{
+		CollectionId: 1, TaskId: 2, SourceVchannel: h.SourceVchannel, TargetVchannels: h.TargetVchannels,
+		State: datapb.ShardSplitTaskState_ShardSplitFencing, FenceTimeTick: 55,
+	}
+	makeMsg := func(vc string) message.MutableMessage {
+		return withTestReplicateHeader(message.NewActivateSplitMessageBuilderV2().WithVChannel(vc).WithHeader(h).WithBody(&message.ActivateSplitMessageBody{}).MustBuildMutable())
+	}
+	expectTask := func() {
+		raw, err := proto.Marshal(task)
+		require.NoError(t, err)
+		store.EXPECT().Load(ctx, metautil.ShardSplitTaskKey(1, 2)).Return(string(raw), nil).Once()
+	}
+	for _, vc := range []string{control, h.SourceVchannel} {
+		expectTask()
+		_, err := impl.DoAppend(ctx, makeMsg(vc), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unadopted activation reached WAL")
+			return nil, nil
+		})
+		require.True(t, status.AsStreamingError(err).IsSplitAdoptionPending())
+	}
+	task.State = datapb.ShardSplitTaskState_ShardSplitActivating
+	task.TargetDataviewVersion = &viewpb.DataVersion{}
+	expectTask()
+	id, err := impl.DoAppend(ctx, makeMsg(control), func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		require.Equal(t, uint64(55), message.MustAsMutableActivateSplitMessageV2(m).Header().FenceTimeTick)
+		require.Equal(t, uint64(55), m.BarrierTimeTick())
+		return newTestMessageID(10), nil
+	})
+	require.NoError(t, err)
+	require.True(t, newTestMessageID(10).EQ(id))
+	expectTask()
+	source := makeMsg(h.SourceVchannel)
+	require.NoError(t, bindReplicatedActivationFence(ctx, source))
+	require.Equal(t, uint64(55), message.MustAsMutableActivateSplitMessageV2(source).Header().FenceTimeTick)
+	// The target reads the seed and local fence together in activateSplit.
+	require.NoError(t, bindReplicatedActivationFence(ctx, makeMsg(h.TargetVchannels[0])))
 }
