@@ -27,6 +27,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/QueryResult.h"
+#include "common/LazyBitmap.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/Vector.h"
@@ -247,9 +248,7 @@ ExecuteQueryExprImpl(std::shared_ptr<milvus::plan::PlanNode> plannode,
     AssertInfo(
         row->childrens().size() == 1,
         "query expr operator's result vector's children size not equal one");
-    auto col_vec = milvus::query::GetColumnVectorForTest(row->childrens()[0]);
-    AssertInfo(col_vec != nullptr, "failed to cast to ColumnVector");
-    BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+    BitsetTypeView view = GetLazyBitmapVector(row)->bitmap().Materialize();
     BitsetType query_view(view);
     query_view.flip();
     return query_view;
