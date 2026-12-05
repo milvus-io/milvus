@@ -834,9 +834,9 @@ func (sm *Manager) RestoreExternalSnapshot(
 	snapshotData, err := sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 		ctx,
 		resolved.ForeignCM,
+		resolved.ForeignStorageConfig,
 		snapshotS3Location,
 		true,
-		resolved.ForeignStorageConfig,
 	)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read external snapshot data")
@@ -1331,9 +1331,9 @@ func (sm *Manager) restoreData(
 		snapshotData, err = sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 			ctx,
 			resolved.ForeignCM,
+			resolved.ForeignStorageConfig,
 			snapshotS3Location,
 			true,
-			resolved.ForeignStorageConfig,
 		)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
