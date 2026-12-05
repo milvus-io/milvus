@@ -1024,6 +1024,15 @@ func Test_createCollectionTask_validateSchema(t *testing.T) {
 	})
 }
 
+func TestValidateAnalyzerReturnsCoordNotReady(t *testing.T) {
+	core := newTestCore(withHealthyCode())
+	observer := NewMockFileResourceObserver(t)
+	observer.EXPECT().CheckAllQnReady().Return(merr.ErrServiceNotReady).Once()
+	core.SetFileResourceObserver(observer)
+	_, err := core.validateAnalyzerInfos(t.Context(), []*querypb.AnalyzerInfo{{}})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
 func Test_createCollectionTask_prepareSchema(t *testing.T) {
 	t.Run("contain system fields", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
