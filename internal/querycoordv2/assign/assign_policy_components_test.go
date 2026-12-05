@@ -17,10 +17,13 @@
 package assign
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -47,4 +50,15 @@ func TestHasEnoughBenefitForNodes_NegativeTargetPriority(t *testing.T) {
 	bigSource.AssignedScore = 6350000 // priority = +650000 (~10%)
 
 	assert.True(t, evaluator.HasEnoughBenefitForNodes(&bigSource, &target, 59000))
+}
+
+func TestSegmentNodeFilterResourceExhaustion(t *testing.T) {
+	manager := session.NewNodeManager()
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 2}))
+	manager.Get(2).SetState(session.NodeStateStopping)
+	manager.MarkResourceExhaustion(1, time.Hour)
+	filter := newCommonSegmentNodeFilter(manager)
+	assert.Equal(t, []int64{2}, filter.FilterNodes(context.Background(), []int64{1, 2}, true))
+	assert.Empty(t, filter.FilterNodes(context.Background(), []int64{1, 2}, false))
 }

@@ -19,15 +19,20 @@ package assign
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 
+	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/querycoordv2/task"
+	"github.com/milvus-io/milvus/internal/util/streamingutil"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 // TestScoreBasedAssignPolicy_AssignSegment_BasicFunctionality tests basic segment assignment
@@ -656,4 +661,64 @@ func TestScoreBasedAssignPolicy_WorkloadStatusOnDemandUpdate(t *testing.T) {
 	// Should be new pointer
 	assert.NotEqual(t, thirdStatus, fourthStatus, "Status should be refreshed when channel version changed")
 	assert.Greater(t, policy.version, secondVersion)
+}
+
+type penaltyTestScheduler struct {
+	task.Scheduler
+}
+
+func (*penaltyTestScheduler) GetSegmentTaskDeltaSnapshot([]int64, int64) *task.SegmentTaskDeltaSnapshot {
+	return task.NewSegmentTaskDeltaSnapshot(nil, nil)
+}
+
+func (*penaltyTestScheduler) GetChannelTaskDelta(int64, int64) int { return 0 }
+
+func TestForceAssignSegmentResourceExhaustion(t *testing.T) {
+	manager := session.NewNodeManager()
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 2}))
+	scheduler := &penaltyTestScheduler{}
+	dist := meta.NewDistributionManager(manager)
+	policies := []struct {
+		name   string
+		policy AssignPolicy
+	}{
+		{"round-robin", newRoundRobinAssignPolicy(manager, scheduler, nil)},
+		{"row-count", newRowCountBasedAssignPolicy(manager, scheduler, dist)},
+		{"score", newScoreBasedAssignPolicy(manager, scheduler, dist, meta.NewMeta(nil, nil, manager))},
+	}
+	segments := []*meta.Segment{{SegmentInfo: &datapb.SegmentInfo{ID: 1, NumOfRows: 100}}}
+	ctx := context.Background()
+	manager.MarkResourceExhaustion(1, time.Hour)
+	for _, tc := range policies {
+		t.Run(tc.name, func(t *testing.T) {
+			plans := tc.policy.AssignSegment(ctx, 100, segments, []int64{1, 2}, true)
+			if assert.Len(t, plans, 1) {
+				assert.EqualValues(t, 2, plans[0].To)
+			}
+			assert.Nil(t, tc.policy.AssignSegment(ctx, 100, segments, []int64{1}, true))
+		})
+	}
+}
+
+func TestScoreBasedAssignPolicy_ForceChannelAssignmentFiltersSQN(t *testing.T) {
+	manager := session.NewNodeManager()
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1}))
+	manager.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 2}))
+	streaming := mockey.Mock(streamingutil.IsStreamingServiceEnabled).Return(true).Build()
+	defer streaming.UnPatch()
+	sqns := mockey.Mock((*snmanager.StreamingNodeManager).GetStreamingQueryNodeIDs).Return(typeutil.NewUniqueSet(2)).Build()
+	defer sqns.UnPatch()
+	wal := mockey.Mock((*snmanager.StreamingNodeManager).GetWALLocated).Return(int64(0)).Build()
+	defer wal.UnPatch()
+
+	policy := newScoreBasedAssignPolicy(manager, &penaltyTestScheduler{}, meta.NewDistributionManager(manager), meta.NewMeta(nil, nil, manager))
+	channels := []*meta.DmChannel{{VchannelInfo: &datapb.VchannelInfo{CollectionID: 100, ChannelName: "channel"}}}
+	ctx := context.Background()
+	plans := policy.AssignChannel(ctx, 100, channels, []int64{1, 2}, true)
+	if assert.Len(t, plans, 1) {
+		assert.EqualValues(t, 2, plans[0].To)
+	}
+	manager.MarkResourceExhaustion(2, time.Hour)
+	assert.Nil(t, policy.AssignChannel(ctx, 100, channels, []int64{1, 2}, true))
 }
