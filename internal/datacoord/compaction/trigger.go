@@ -908,25 +908,10 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		return nil, merr.WrapErrServiceInternalMsg("not all segment ids provided could be compacted")
 	}
 
-	type category struct {
-		collectionID int64
-		partitionID  int64
-		channelName  string
-	}
-	groups := lo.GroupBy(segments, func(segment *meta.SegmentInfo) category {
-		return category{
-			collectionID: segment.CollectionID,
-			partitionID:  segment.PartitionID,
-			channelName:  segment.InsertChannel,
-		}
-	})
-
-	return lo.MapToSlice(groups, func(c category, segments []*meta.SegmentInfo) meta.ChanPartSegments {
-		return meta.ChanPartSegments{
-			CollectionID: c.collectionID,
-			PartitionID:  c.partitionID,
-			ChannelName:  c.channelName,
-			Segments:     segments,
+	groups := lo.GroupBy(segments, policy.SegmentMixGroup)
+	return lo.MapToSlice(groups, func(c policy.MixGroupKey, segments []*meta.SegmentInfo) meta.ChanPartSegments {
+		return meta.ChanPartSegments{CollectionID: c.CollectionID, PartitionID: c.PartitionID, ChannelName: c.Channel,
+			Segments: segments,
 		}
 	}), nil
 }

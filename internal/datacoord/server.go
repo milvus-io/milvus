@@ -1080,6 +1080,7 @@ func (s *Server) watchCollectionAlters() {
 func (s *Server) initAnalyzeInspector() {
 	if s.analyzeInspector == nil {
 		s.analyzeInspector = analyze.NewAnalyzeInspector(s.ctx, s.meta, s.analyzeMeta, s.globalScheduler)
+		s.analyzeInspector.SetAllocator(s.allocator)
 	}
 }
 
