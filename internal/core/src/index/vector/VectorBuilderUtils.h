@@ -29,6 +29,7 @@
 #include "index/IndexTypeAdapter.h"
 #include "index/Utils.h"
 #include "index/contracts/build/IArtifactBuilder.h"
+#include "index/vector/ClusterData.h"
 #include "knowhere/index/index.h"
 
 namespace milvus::index::vector_builder {
@@ -54,6 +55,11 @@ TryReserveBuild(knowhere::Index<knowhere::IndexNode>& native_index,
     if (shape.embedding_list_count > 0) {
         dataset->Set(knowhere::meta::EMB_LIST_COUNT,
                      shape.embedding_list_count);
+    }
+    if (shape.has_cluster_data &&
+        CanBuildClusterLayout(native_index.Node(),
+                              shape.embedding_list_count > 0)) {
+        dataset->SetClusterData(knowhere::ClusterData{});
     }
     auto result = native_index.TryReserveBuild(dataset, config);
     if (!result.has_value()) {

@@ -8,10 +8,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -52,6 +55,45 @@ func TestDirectSegmentTaskExecutorSearchRejectsUnreadableSegment(t *testing.T) {
 	_, err := executor.Search(context.Background(), tasks)
 
 	require.Error(t, err)
+}
+
+func TestDirectSegmentTaskExecutorChecksPinnedHintBinding(t *testing.T) {
+	runner := &fakeSearchTaskRunner{}
+	executor := NewDirectSegmentTaskExecutorForTest(91, runner, &fakeQueryTaskRunner{})
+	plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		FieldId: 101, QueryInfo: &planpb.QueryInfo{Topk: 1, MetricType: "L2", SearchParams: "{}"},
+	}}})
+	require.NoError(t, err)
+	req := &internalpb.SearchRequest{CollectionID: 10, FieldId: 101, Topk: 1, Nq: 1, MetricType: "L2", SerializedExprPlan: plan}
+	hint := &clusteringpb.SegmentSearchHints{
+		FieldId: 101, ClusterGroupId: 21, SnapshotVersion: 7, NumRows: 110,
+		Queries: []*clusteringpb.QueryClusterHint{{Present: true}},
+	}
+	tasks := []qnview.QNSearchSegmentTask{{
+		Handle:  fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}},
+		Request: req, MVCC: &viewpb.QueryPlanMVCC{}, SnapshotVersion: 7, Hint: hint,
+		Binding: &viewpb.ClusterSegmentBinding{NumRows: 110, ClusterFieldId: 101, ClusterGroupId: 21},
+	}}
+	check := func(expected bool) {
+		_, err := executor.Search(t.Context(), tasks)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1}, runner.req.GetSegmentIDs())
+		require.Equal(t, expected, runner.req.GetClusterHints()[1] != nil)
+	}
+	check(true)
+	tasks[0].SnapshotVersion++
+	check(false)
+	tasks[0].SnapshotVersion--
+	tasks[0].Binding.ClusterGroupId++
+	check(false)
+	tasks[0].Binding.ClusterGroupId--
+	req.IsIterator = true
+	check(false)
+	req.IsIterator = false
+	tasks[0].Binding = nil
+	tasks[0].SnapshotVersion = 0
+	tasks[0].Hint = &clusteringpb.SegmentSearchHints{FieldId: 101}
+	check(false)
 }
 
 func TestDirectSegmentTaskExecutorQueryBuildsHistoricalRequestFromHandles(t *testing.T) {

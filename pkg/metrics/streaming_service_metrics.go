@@ -167,6 +167,11 @@ var (
 	}, WALMessageTypeLabelName)
 
 	// StreamingNode Producer Server Metrics.
+	StreamingNodeClusterHeadScopes = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "cluster_head_scopes_total",
+		Help: "Pinned scopes containing eligible leaves, by head routing outcome.",
+	}, "outcome")
+
 	StreamingNodeProducerTotal = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
 		Name: "producer_total",
 		Help: "Total of producers on current streaming node",
@@ -680,6 +685,7 @@ func registerStreamingCoord(registry *prometheus.Registry) {
 
 // RegisterStreamingNode registers streaming node metrics
 func RegisterStreamingNode(registry *prometheus.Registry) {
+	registry.MustRegister(StreamingNodeClusterHeadScopes)
 	registry.MustRegister(StreamingNodeProducerTotal)
 	registry.MustRegister(StreamingNodeProduceInflightTotal)
 	registry.MustRegister(StreamingNodeConsumerTotal)

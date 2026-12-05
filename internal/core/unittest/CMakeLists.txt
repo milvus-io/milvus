@@ -98,6 +98,7 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/TextMatchIndexLoaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LegacyIndexLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildInputMaterializerTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/ClusterStatsInputTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/MaterializerArrayTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LoadResourceTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/PackedIndexLoadTest.cpp
@@ -159,6 +160,7 @@ if (MILVUS_TEST_CLUSTER_BACKEND)
     set_source_files_properties(
             ${CMAKE_HOME_DIRECTORY}/src/clustering/ClusterAnalyzeTest.cpp
             ${CMAKE_HOME_DIRECTORY}/src/clustering/ClusterOwnershipTest.cpp
+            ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/ClusterStatsInputTest.cpp
             PROPERTIES COMPILE_DEFINITIONS
             "MILVUS_TEST_CLUSTER_BACKEND;MILVUS_TEST_CLUSTER_BACKEND_NAME=\"${MILVUS_TEST_CLUSTER_BACKEND_NAME}\"")
 endif()
