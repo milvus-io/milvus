@@ -76,6 +76,8 @@ func TestRequeryPoolUsesParameterFormatter(t *testing.T) {
 	cfg := &params.QueryNodeCfg
 	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "2"))
 	require.Equal(t, max(1, hardware.GetCPUNum())*2, cfg.RequeryPoolConcurrency.GetAsInt())
+	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "1e300"))
+	require.Equal(t, max(1, hardware.GetCPUNum())*4, cfg.RequeryPoolConcurrency.GetAsInt())
 	require.NoError(t, params.Save(cfg.RequeryPoolConcurrency.Key, "0.5"))
 	require.Equal(t, max(1, int(math.Ceil(float64(hardware.GetCPUNum())*0.5))), cfg.RequeryPoolConcurrency.GetAsInt())
 }
@@ -86,11 +88,33 @@ func TestResolveRequeryPoolSize(t *testing.T) {
 	}
 	require.Equal(t, 2, resolveRequeryPoolSize(0.25, 8))
 	require.Equal(t, 6, resolveRequeryPoolSize(0.75, 8))
-	require.Equal(t, math.MaxInt32, resolveRequeryPoolSize(float64(math.MaxInt32), 1))
+	for _, tc := range []struct {
+		name  string
+		ratio float64
+		cpu   int
+		want  int
+	}{
+		{"below_cap", 3.5, 8, 28},
+		{"at_cap", 4, 8, 32},
+		{"just_above_cap", math.Nextafter(4, math.Inf(1)), 8, 32},
+		{"large_ratio", float64(math.MaxInt32), 2, 8},
+		{"largest_finite_ratio", math.MaxFloat64, 2, 8},
+		{"single_cpu", 8, 1, 4},
+		{"zero_cpu", 8, 0, 4},
+		{"negative_cpu", 8, -1, 4},
+		{"large_cpu_count", 8, 128, 512},
+		{"smallest_positive_ratio", math.SmallestNonzeroFloat64, 8, 1},
+		{"cap_below_int32_limit", 4, math.MaxInt32 / 4, math.MaxInt32 - 3},
+		{"int32_limit", 1, math.MaxInt32, math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, resolveRequeryPoolSize(tc.ratio, tc.cpu))
+		})
+	}
 	for _, ratio := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		require.Panics(t, func() { resolveRequeryPoolSize(ratio, 2) })
 	}
-	require.Panics(t, func() { resolveRequeryPoolSize(float64(math.MaxInt32), 2) })
+	require.Panics(t, func() { resolveRequeryPoolSize(4, math.MaxInt32/4+1) })
 }
 
 func TestQueryNodeSparseInterimIndexAlgorithms(t *testing.T) {
