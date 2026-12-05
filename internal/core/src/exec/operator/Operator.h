@@ -34,7 +34,7 @@ namespace exec {
 class OperatorContext {
  public:
     OperatorContext(DriverContext* driverCtx,
-                    const plan::PlanNodeId& plannodeid,
+                    const ::milvus::plan::PlanNodeId& plannodeid,
                     int32_t operator_id,
                     const std::string& operator_type = "")
         : driver_context_(driverCtx),
@@ -62,7 +62,7 @@ class OperatorContext {
         return driver_context_;
     }
 
-    const plan::PlanNodeId&
+    const ::milvus::plan::PlanNodeId&
     get_plannode_id() const {
         return plannode_id_;
     }
@@ -79,7 +79,7 @@ class OperatorContext {
 
  private:
     DriverContext* driver_context_;
-    plan::PlanNodeId plannode_id_;
+    ::milvus::plan::PlanNodeId plannode_id_;
     int32_t operator_id_;
     std::string operator_type_;
 
@@ -153,7 +153,7 @@ class Operator : public std::enable_shared_from_this<Operator> {
         return operator_context_->get_operator_id();
     }
 
-    const plan::PlanNodeId&
+    const ::milvus::plan::PlanNodeId&
     get_plannode_id() const {
         return operator_context_->get_plannode_id();
     }

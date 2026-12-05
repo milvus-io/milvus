@@ -29,7 +29,7 @@ namespace exec {
 PhyAggregationNode::PhyAggregationNode(
     int32_t operator_id,
     milvus::exec::DriverContext* ctx,
-    const std::shared_ptr<const plan::AggregationNode>& node)
+    const std::shared_ptr<const ::milvus::plan::AggregationNode>& node)
     : Operator(
           ctx, node->output_type(), operator_id, node->id(), "AggregationNode"),
       aggregationNode_(node),

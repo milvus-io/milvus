@@ -40,7 +40,7 @@ namespace exec {
 PhySearchGroupByNode::PhySearchGroupByNode(
     int32_t operator_id,
     DriverContext* driverctx,
-    const std::shared_ptr<const plan::SearchGroupByNode>& node)
+    const std::shared_ptr<const ::milvus::plan::SearchGroupByNode>& node)
     : Operator(driverctx,
                node->output_type(),
                operator_id,

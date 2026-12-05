@@ -28,6 +28,7 @@
 #include "exec/expression/Expr.h"
 #include "exec/operator/Operator.h"
 #include "plan/PlanNode.h"
+#include "exec/operator/CandidateFilter.h"
 
 namespace milvus {
 namespace exec {
@@ -37,7 +38,7 @@ class PhyIterativeElementFilterNode : public Operator {
     PhyIterativeElementFilterNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::IterativeElementFilterNode>&
+        const std::shared_ptr<const ::milvus::plan::IterativeElementFilterNode>&
             element_filter_node);
 
     bool
@@ -87,6 +88,7 @@ class PhyIterativeElementFilterNode : public Operator {
                    const IStructElementOffsets* struct_element_offsets);
 
     std::unique_ptr<ExprSet> element_exprs_;
+    std::shared_ptr<CandidateFilter> scalar_filter_;
     QueryContext* query_context_;
     std::string struct_name_;
     bool has_doc_predicate_{true};

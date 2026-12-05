@@ -46,7 +46,23 @@ func TestMain(m *testing.M) {
 	if etcdkv.HasServer() {
 		etcdkv.StopEtcdServer()
 	}
+	if embedEtcdDataDir != "" {
+		os.RemoveAll(embedEtcdDataDir)
+	}
+	if embedEtcdConfigPath != "" {
+		os.Remove(embedEtcdConfigPath)
+	}
 	os.Exit(code)
+}
+
+func TestEmbedEtcdFilesSurviveIndividualTest(t *testing.T) {
+	t.Run("initialize", func(t *testing.T) {
+		setupEmbedEtcd(t)
+	})
+	// The next test still uses the singleton and its WAL. Finishing the first
+	// test must not remove the running server's files.
+	require.DirExists(t, embedEtcdDataDir)
+	require.FileExists(t, embedEtcdConfigPath)
 }
 
 func TestBaseTable_DuplicateValues(t *testing.T) {

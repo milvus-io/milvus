@@ -152,11 +152,11 @@ using OperatorSupplier = std::function<std::unique_ptr<Operator>(
     int32_t operatorid, DriverContext* ctx)>;
 
 struct DriverFactory {
-    std::vector<std::shared_ptr<const plan::PlanNode>> plannodes_;
+    std::vector<std::shared_ptr<const ::milvus::plan::PlanNode>> plannodes_;
     OperatorSupplier consumer_supplier_;
     // The (local) node that will consume results supplied by this pipeline.
     // Can be null. We use that to determine the max drivers.
-    std::shared_ptr<const plan::PlanNode> consumer_node_;
+    std::shared_ptr<const ::milvus::plan::PlanNode> consumer_node_;
     uint32_t max_drivers_;
     uint32_t num_drivers_;
     uint32_t num_total_drivers_;
@@ -251,7 +251,7 @@ using ConsumerSupplier = std::function<Consumer()>;
 class LocalPlanner {
  public:
     static void
-    Plan(const plan::PlanFragment& fragment,
+    Plan(const ::milvus::plan::PlanFragment& fragment,
          ConsumerSupplier consumer_supplier,
          std::vector<std::unique_ptr<DriverFactory>>* driver_factories,
          const QueryConfig& config,

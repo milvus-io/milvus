@@ -56,7 +56,8 @@ class PhyQueryOrderByNode : public Operator {
     PhyQueryOrderByNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::OrderByNode>& order_by_node);
+        const std::shared_ptr<const ::milvus::plan::OrderByNode>&
+            order_by_node);
 
     ~PhyQueryOrderByNode() override = default;
 

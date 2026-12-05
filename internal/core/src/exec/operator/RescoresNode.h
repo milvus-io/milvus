@@ -36,9 +36,10 @@
 namespace milvus::exec {
 class PhyRescoresNode : public Operator {
  public:
-    PhyRescoresNode(int32_t operator_id,
-                    DriverContext* ctx,
-                    const std::shared_ptr<const plan::RescoresNode>& scorer);
+    PhyRescoresNode(
+        int32_t operator_id,
+        DriverContext* ctx,
+        const std::shared_ptr<const ::milvus::plan::RescoresNode>& scorer);
 
     bool
     IsFilter() const override {

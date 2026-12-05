@@ -271,6 +271,10 @@ class FailingIteratorReader final : public index::IVectorReader {
         return reader_->HasValidData();
     }
     int64_t
+    LogicalCount() const override {
+        return reader_->LogicalCount();
+    }
+    int64_t
     ValidCount() const override {
         return reader_->ValidCount();
     }

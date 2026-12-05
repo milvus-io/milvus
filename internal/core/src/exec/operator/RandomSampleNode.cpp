@@ -45,7 +45,8 @@ namespace exec {
 PhyRandomSampleNode::PhyRandomSampleNode(
     int32_t operator_id,
     DriverContext* ctx,
-    const std::shared_ptr<const plan::RandomSampleNode>& random_sample_node)
+    const std::shared_ptr<const ::milvus::plan::RandomSampleNode>&
+        random_sample_node)
     : Operator(ctx,
                random_sample_node->output_type(),
                operator_id,

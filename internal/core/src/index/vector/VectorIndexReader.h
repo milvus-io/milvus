@@ -165,6 +165,9 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     HasValidData() const override;
 
     int64_t
+    LogicalCount() const override;
+
+    int64_t
     ValidCount() const override;
 
     bool

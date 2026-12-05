@@ -30,9 +30,10 @@
 namespace milvus {
 namespace exec {
 
-PhyMvccNode::PhyMvccNode(int32_t operator_id,
-                         DriverContext* driverctx,
-                         const std::shared_ptr<const plan::MvccNode>& mvcc_node)
+PhyMvccNode::PhyMvccNode(
+    int32_t operator_id,
+    DriverContext* driverctx,
+    const std::shared_ptr<const ::milvus::plan::MvccNode>& mvcc_node)
     : Operator(driverctx,
                mvcc_node->output_type(),
                operator_id,

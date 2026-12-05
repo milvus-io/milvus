@@ -42,6 +42,7 @@
 #include "exec/operator/MvccNode.h"
 #include "exec/operator/Operator.h"
 #include "exec/operator/ProjectNode.h"
+#include "exec/operator/ScalarProjectNode.h"
 #include "exec/operator/RandomSampleNode.h"
 #include "exec/operator/RescoresNode.h"
 #include "exec/operator/SearchGroupByNode.h"
@@ -78,71 +79,72 @@ DriverFactory::CreateDriver(
         auto id = operators.size();
         const auto& plannode = plannodes_[i];
         if (auto filterbitsnode =
-                std::dynamic_pointer_cast<const plan::FilterBitsNode>(
+                std::dynamic_pointer_cast<const ::milvus::plan::FilterBitsNode>(
                     plannode)) {
             tracer::AddEvent("create_operator: FilterBitsNode");
             operators.push_back(std::make_shared<PhyFilterBitsNode>(
                 id, ctx.get(), filterbitsnode));
         } else if (auto filternode = std::dynamic_pointer_cast<
-                       const plan::IterativeFilterNode>(plannode)) {
+                       const ::milvus::plan::IterativeFilterNode>(plannode)) {
             tracer::AddEvent("create_operator: IterativeFilterNode");
             operators.push_back(std::make_shared<PhyIterativeFilterNode>(
                 id, ctx.get(), filternode));
-        } else if (auto mvccnode =
-                       std::dynamic_pointer_cast<const plan::MvccNode>(
-                           plannode)) {
+        } else if (auto mvccnode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::MvccNode>(plannode)) {
             tracer::AddEvent("create_operator: MvccNode");
             operators.push_back(
                 std::make_shared<PhyMvccNode>(id, ctx.get(), mvccnode));
-        } else if (auto vectorsearchnode =
-                       std::dynamic_pointer_cast<const plan::VectorSearchNode>(
-                           plannode)) {
+        } else if (auto vectorsearchnode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::VectorSearchNode>(plannode)) {
             tracer::AddEvent("create_operator: VectorSearchNode");
             operators.push_back(std::make_shared<PhyVectorSearchNode>(
                 id, ctx.get(), vectorsearchnode));
-        } else if (auto searchGroupByNode =
-                       std::dynamic_pointer_cast<const plan::SearchGroupByNode>(
-                           plannode)) {
+        } else if (auto searchGroupByNode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::SearchGroupByNode>(plannode)) {
             tracer::AddEvent("create_operator: SearchGroupByNode");
             operators.push_back(std::make_shared<PhySearchGroupByNode>(
                 id, ctx.get(), searchGroupByNode));
-        } else if (auto queryGroupByNode =
-                       std::dynamic_pointer_cast<const plan::AggregationNode>(
-                           plannode)) {
+        } else if (auto queryGroupByNode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::AggregationNode>(plannode)) {
             tracer::AddEvent("create_operator: AggregationNode");
             operators.push_back(std::make_shared<PhyAggregationNode>(
                 id, ctx.get(), queryGroupByNode));
-        } else if (auto projectNode =
-                       std::dynamic_pointer_cast<const plan::ProjectNode>(
-                           plannode)) {
+        } else if (auto scalarScan = std::dynamic_pointer_cast<
+                       const milvus::plan::ScalarProjectScanNode>(plannode)) {
+            operators.push_back(std::make_shared<PhyScalarProjectScanNode>(
+                id, ctx.get(), scalarScan));
+        } else if (auto scalarProject = std::dynamic_pointer_cast<
+                       const milvus::plan::ScalarProjectNode>(plannode)) {
+            operators.push_back(std::make_shared<PhyScalarProjectNode>(
+                id, ctx.get(), scalarProject));
+        } else if (auto projectNode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::ProjectNode>(plannode)) {
             tracer::AddEvent("create_operator: ProjectNode");
             operators.push_back(
                 std::make_shared<PhyProjectNode>(id, ctx.get(), projectNode));
-        } else if (auto orderByNode =
-                       std::dynamic_pointer_cast<const plan::OrderByNode>(
-                           plannode)) {
+        } else if (auto orderByNode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::OrderByNode>(plannode)) {
             tracer::AddEvent("create_operator: QueryOrderByNode");
             operators.push_back(std::make_shared<PhyQueryOrderByNode>(
                 id, ctx.get(), orderByNode));
-        } else if (auto samplenode =
-                       std::dynamic_pointer_cast<const plan::RandomSampleNode>(
-                           plannode)) {
+        } else if (auto samplenode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::RandomSampleNode>(plannode)) {
             tracer::AddEvent("create_operator: RandomSampleNode");
             operators.push_back(std::make_shared<PhyRandomSampleNode>(
                 id, ctx.get(), samplenode));
-        } else if (auto rescoresnode =
-                       std::dynamic_pointer_cast<const plan::RescoresNode>(
-                           plannode)) {
+        } else if (auto rescoresnode = std::dynamic_pointer_cast<
+                       const ::milvus::plan::RescoresNode>(plannode)) {
             tracer::AddEvent("create_operator: RescoresNode");
             operators.push_back(
                 std::make_shared<PhyRescoresNode>(id, ctx.get(), rescoresnode));
         } else if (auto node = std::dynamic_pointer_cast<
-                       const plan::IterativeElementFilterNode>(plannode)) {
+                       const ::milvus::plan::IterativeElementFilterNode>(
+                       plannode)) {
             tracer::AddEvent("create_operator: IterativeElementFilterNode");
             operators.push_back(std::make_shared<PhyIterativeElementFilterNode>(
                 id, ctx.get(), node));
         } else if (auto node = std::dynamic_pointer_cast<
-                       const plan::ElementFilterBitsNode>(plannode)) {
+                       const ::milvus::plan::ElementFilterBitsNode>(plannode)) {
             tracer::AddEvent("create_operator: ElementFilterBitsNode");
             operators.push_back(std::make_shared<PhyElementFilterBitsNode>(
                 id, ctx.get(), node));
@@ -459,7 +461,7 @@ Driver::PrefetchAsync() {
 }
 
 static bool
-MustStartNewPipeline(std::shared_ptr<const plan::PlanNode> plannode,
+MustStartNewPipeline(std::shared_ptr<const ::milvus::plan::PlanNode> plannode,
                      int source_id) {
     //TODO: support LocalMerge and other shuffle
     return source_id != 0;
@@ -481,9 +483,10 @@ MaxDrivers(const DriverFactory* factory, const QueryConfig& config) {
 }
 
 static void
-SplitPlan(const std::shared_ptr<const plan::PlanNode>& plannode,
-          std::vector<std::shared_ptr<const plan::PlanNode>>* current_plannodes,
-          const std::shared_ptr<const plan::PlanNode>& consumer_node,
+SplitPlan(const std::shared_ptr<const ::milvus::plan::PlanNode>& plannode,
+          std::vector<std::shared_ptr<const ::milvus::plan::PlanNode>>*
+              current_plannodes,
+          const std::shared_ptr<const ::milvus::plan::PlanNode>& consumer_node,
           OperatorSupplier operator_supplier,
           std::vector<std::unique_ptr<DriverFactory>>* driver_factories) {
     if (!current_plannodes) {
@@ -511,7 +514,7 @@ SplitPlan(const std::shared_ptr<const plan::PlanNode>& plannode,
 
 void
 LocalPlanner::Plan(
-    const plan::PlanFragment& fragment,
+    const ::milvus::plan::PlanFragment& fragment,
     ConsumerSupplier consumer_supplier,
     std::vector<std::unique_ptr<DriverFactory>>* driver_factories,
     const QueryConfig& config,

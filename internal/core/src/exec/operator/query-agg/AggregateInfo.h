@@ -35,7 +35,7 @@ struct AggregateInfo {
 };
 
 std::vector<AggregateInfo>
-toAggregateInfo(const plan::AggregationNode& aggregationNode,
+toAggregateInfo(const ::milvus::plan::AggregationNode& aggregationNode,
                 const milvus::exec::OperatorContext& operatorCtx,
                 uint32_t numKeys);
 
