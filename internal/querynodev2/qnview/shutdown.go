@@ -25,6 +25,15 @@ func (h *QNQueryViewHandler) beginStopping() []<-chan struct{} {
 				// Unrecoverable normally retains partial resources for a successor.
 				// A stopping node will not prepare successors, so release locally.
 				shard.releaseQueryResourceLocked(entry.View.QueryViewKey().QueryViewVersion, entry)
+				continue
+			}
+			// Stopping bypasses the serving lease: pending drops/releases proceed
+			// immediately; active references still gate until they finish.
+			if entry.dropPending {
+				shard.advancePendingDropLocked(entry.View.QueryViewKey().QueryViewVersion, entry)
+			}
+			if entry.releasePending {
+				shard.advancePendingReleaseLocked(entry.View.QueryViewKey().QueryViewVersion, entry)
 			}
 		}
 		shard.mu.Unlock()
@@ -80,6 +89,9 @@ func (h *QNQueryViewHandler) drain() {
 		shard.mu.Lock()
 		for _, entry := range shard.views {
 			dropped = append(dropped, entry.dropped)
+			// Cancel any lease-protected Drop so the force-delivery below is the
+			// single teardown path; the drop timer must not outlive the drain.
+			entry.cancelPendingDrop()
 			entry.sm.OnCoordStateDelivered(qviews.QueryViewStateDropped)
 			shard.consumeReportAndCleanup(entry.View.QueryViewKey(), entry)
 		}

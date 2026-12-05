@@ -3,6 +3,7 @@ package qnview
 import (
 	"context"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -15,12 +16,13 @@ import (
 // qnShardView manages all query view state machines for a single shard on a QueryNode.
 // All public methods are concurrent-safe via the internal mutex.
 type qnShardView struct {
-	mu       sync.Mutex
-	views    map[qviews.QueryViewVersion]*qnViewEntry
-	segMgr   SegmentManager
-	detached bool
-	stopping bool
-	onEmpty  func(*qnShardView) // called (under mu) when the last view entry is removed
+	mu            sync.Mutex
+	views         map[qviews.QueryViewVersion]*qnViewEntry
+	segMgr        SegmentManager
+	leaseDuration time.Duration
+	detached      bool
+	stopping      bool
+	onEmpty       func(*qnShardView) // called (under mu) when the last view entry is removed
 }
 
 // qnViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
@@ -31,7 +33,13 @@ type qnViewEntry struct {
 	releasePending    bool
 	releaseStarted    bool
 	resourcesReleased bool
-	dropped           chan struct{}
+	// dropPending holds a Coord Dropped push while a serving lease protects a
+	// search→requery window. The state machine stays Ready and acquirable until
+	// the lease expires, then the Dropped push is delivered.
+	dropPending   bool
+	dropTimer     *time.Timer
+	leaseExpireAt time.Time
+	dropped       chan struct{}
 }
 
 // ApplyViews applies a batch of coord-pushed views atomically.
@@ -119,6 +127,15 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 
 	// Existing view: replace callback and deliver coord push.
 	entry.ApplyView = *av
+	if pushedState == qviews.QueryViewStateDropped && entry.sm.State() == qviews.QueryViewStateReady {
+		// Defer the teardown while the serving lease protects the window: the
+		// view stays Ready and acquirable so an in-flight search→requery keeps
+		// its version. Delivery happens when the lease expires or no active
+		// call renews it.
+		entry.dropPending = true
+		s.advancePendingDropLocked(key.QueryViewVersion, entry)
+		return
+	}
 	before := entry.sm.State()
 	entry.sm.OnCoordStateDelivered(pushedState)
 	qvobserve.Observe(context.TODO(), qvobserve.QueryNodeApplyCoordViewEvent{
@@ -246,6 +263,89 @@ func (s *qnShardView) releaseQueryResourceLocked(version qviews.QueryViewVersion
 	entry.releaseStarted = true
 	qvobserve.Observe(context.TODO(), qvobserve.QueryNodeReleaseSegmentsEvent{View: entry.View.QueryViewKey()})
 	s.segMgr.Release(ReleaseSegments{Key: entry.View.QueryViewKey(), OnDropped: func() { s.notifyDropped(version) }})
+}
+
+// renewServingLeaseLocked extends timed Ready retention while a call owns its
+// reference. Caller must hold s.mu.
+func (s *qnShardView) renewServingLeaseLocked(entry *qnViewEntry) {
+	if s.leaseDuration <= 0 {
+		return
+	}
+	deadline := time.Now().Add(s.leaseDuration)
+	if deadline.After(entry.leaseExpireAt) {
+		entry.leaseExpireAt = deadline
+	}
+}
+
+// advancePendingDropLocked serializes access, expiry, and Coord's Drop intent.
+// A Dropped push is held pending while the serving lease protects the window;
+// active calls protect long-running work even past the deadline. Delivery
+// (Dropping transition + release) proceeds when the lease expires, is disabled,
+// or the node is stopping.
+// Caller must hold s.mu.
+func (s *qnShardView) advancePendingDropLocked(version qviews.QueryViewVersion, entry *qnViewEntry) {
+	if !entry.dropPending {
+		return
+	}
+	if entry.queryRefs > 0 {
+		return
+	}
+	if s.stopping || s.leaseDuration <= 0 || time.Until(entry.leaseExpireAt) <= 0 {
+		s.deliverPendingDropLocked(version, entry)
+		return
+	}
+	if entry.dropTimer == nil {
+		entry.dropTimer = time.AfterFunc(time.Until(entry.leaseExpireAt), func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.detached || s.stopping || s.views[version] != entry {
+				return
+			}
+			entry.dropTimer = nil
+			s.advancePendingDropLocked(version, entry)
+		})
+	}
+}
+
+// deliverPendingDropLocked delivers a deferred Dropped push to the state
+// machine, which enters Dropping and requests the segment release.
+// Caller must hold s.mu.
+func (s *qnShardView) deliverPendingDropLocked(version qviews.QueryViewVersion, entry *qnViewEntry) {
+	entry.cancelPendingDrop()
+	before := entry.sm.State()
+	entry.sm.OnCoordStateDelivered(qviews.QueryViewStateDropped)
+	qvobserve.Observe(context.TODO(), qvobserve.QueryNodeApplyCoordViewEvent{
+		ViewStateTransition: qvobserve.ViewStateTransition{
+			CollectionID: collectionIDForEntry(entry),
+			View:         entry.View.QueryViewKey(),
+			From:         before,
+			To:           entry.sm.State(),
+		},
+	})
+	s.consumeReportAndCleanup(entry.View.QueryViewKey(), entry)
+}
+
+func (entry *qnViewEntry) cancelPendingDrop() {
+	entry.dropPending = false
+	if entry.dropTimer != nil {
+		entry.dropTimer.Stop()
+		entry.dropTimer = nil
+	}
+}
+
+// advancePendingReleaseLocked starts an already-requested release once the last
+// call reference is gone. The serving lease only defers the Dropped delivery
+// (see advancePendingDropLocked); once the state machine is in Dropping, the
+// release itself is unconditional.
+// Caller must hold s.mu.
+func (s *qnShardView) advancePendingReleaseLocked(version qviews.QueryViewVersion, entry *qnViewEntry) {
+	if !entry.releasePending {
+		return
+	}
+	if entry.queryRefs > 0 {
+		return
+	}
+	s.releaseQueryResourceLocked(version, entry)
 }
 
 func countReadySegments(readySegments map[int64][]int64) int {
