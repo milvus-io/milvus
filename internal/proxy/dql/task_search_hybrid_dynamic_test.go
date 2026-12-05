@@ -227,7 +227,7 @@ func TestHybridDynamicInputPlan(t *testing.T) {
 			for _, path := range []string{`$meta["rank"]`, `$meta["profile"]["rank"]`, `metadata["rank"]`} {
 				t.Run(output+"/"+path+"/"+map[bool]string{true: "direct", false: "requery"}[partitionMode], func(t *testing.T) {
 					task := newHybridDynamicSearchTask(t, partitionMode, []string{output}, hybridDynamicSortChain(path))
-					assert.Equal(t, !partitionMode, task.needRequery)
+					assert.Equal(t, !partitionMode, task.pipelineDef.hasRequery())
 					input := task.rerankMeta.GetInputPlan().Inputs[0]
 					assert.Equal(t, []int64{input.SourceFieldID}, task.rerankMeta.GetInputFieldIDs())
 					for i, sub := range task.GetSubReqs() {

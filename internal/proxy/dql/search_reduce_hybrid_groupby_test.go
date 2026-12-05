@@ -135,7 +135,7 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				task.request.SubReqs[0].FunctionChains = []*schemapb.FunctionChain{l1LimitFunctionChain(2)}
 			}
 			require.NoError(t, task.initAdvancedSearchRequest(ctx))
-			require.False(t, task.needRequery)
+			require.False(t, task.pipelineDef.hasRequery())
 			for _, sub := range task.SubReqs {
 				require.Equal(t, internalpb.SearchType_DEFAULT, sub.GetSearchType())
 			}

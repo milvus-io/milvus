@@ -92,7 +92,10 @@ type SearchTask struct {
 	resolvedDBName         string
 	resolvedCollectionName string
 	schema                 *schemaInfo
-	needRequery            bool
+	// pipelineDef is the post-process pipeline, selected in PreExecute.
+	// Whether the search itself returns output fields depends on whether
+	// this pipeline requeries.
+	pipelineDef *pipelineDef
 	// features accumulates this request's counters during PreExecute and is
 	// flushed once when it returns. A hybrid search parses every sub-request,
 	// and Proxy.Search can run the whole task again for the un-optimized retry,
@@ -775,22 +778,24 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("order_by is not supported for hybrid search")
 	}
 
+	var needRequery bool
 	switch strings.ToLower(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.GetValue()) {
 	case "always":
-		t.needRequery = true
+		needRequery = true
 	case "outputvector":
 		// hybrid group by not support non-requery due to pk-group by field binding not guaranteed
 		// TEXT fields also need requery since data is stored as LOB references
-		t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0 || t.rankParams.GetGroupByFieldId() >= 0
+		needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0 || t.rankParams.GetGroupByFieldId() >= 0
 	case "outputfields":
 		fallthrough
 	default:
-		t.needRequery = len(t.request.GetOutputFields()) > 0
+		needRequery = len(t.request.GetOutputFields()) > 0
 	}
-	t.needRequery = t.needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
+	needRequery = needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
 	if t.skipRequeryByNamespacePartitionMode() {
-		t.needRequery = false
+		needRequery = false
 	}
+	t.pipelineDef = selectPipelineDef(t, needRequery)
 
 	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
 	t.queryInfos = make([]*planpb.QueryInfo, len(t.request.GetSubReqs()))
@@ -959,7 +964,8 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		if t.rerankMeta != nil {
 			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 		}
-		if t.needRequery {
+		// A pipeline with requery fetches the output fields itself.
+		if t.pipelineDef.hasRequery() {
 			plan.OutputFieldIds = rerankInputFieldIDs
 		} else {
 			primaryFieldSchema, err := t.schema.GetPkField()
@@ -1269,9 +1275,8 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 	}
 
-	if t.aggCtx != nil {
-		t.needRequery = false
-	} else {
+	var needRequery bool
+	if t.aggCtx == nil {
 		allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
 		vectorOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
 			return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsVectorType(field.GetDataType())
@@ -1282,23 +1287,25 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		})
 		switch strings.ToLower(paramtable.Get().CommonCfg.SearchRequeryPolicy.GetValue()) {
 		case "always":
-			t.needRequery = true
+			needRequery = true
 		case "outputfields":
-			t.needRequery = len(t.request.GetOutputFields()) > 0
+			needRequery = len(t.request.GetOutputFields()) > 0
 		case "outputvector":
 			fallthrough
 		default:
-			t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
+			needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
 		}
 	}
 	if t.skipRequeryByNamespacePartitionMode() {
-		t.needRequery = false
+		needRequery = false
 	}
+	t.pipelineDef = selectPipelineDef(t, needRequery)
 	var rerankInputFieldIDs []int64
 	if t.rerankMeta != nil {
 		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 	}
-	if t.needRequery {
+	// A pipeline with requery fetches the output fields itself.
+	if t.pipelineDef.hasRequery() {
 		plan.OutputFieldIds = rerankInputFieldIDs
 	} else {
 		primaryFieldSchema, err := t.schema.GetPkField()
