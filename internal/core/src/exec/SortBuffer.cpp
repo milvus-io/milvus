@@ -86,11 +86,43 @@ struct InputRow {
 SortBuffer::SortBuffer(const std::vector<DataType>& column_types,
                        const std::vector<SortKeyInfo>& sort_keys,
                        int64_t limit)
-    : column_types_(column_types), sort_keys_(sort_keys), limit_(limit) {
+    : SortBuffer(column_types,
+                 std::vector<DataType>(column_types.size(), DataType::NONE),
+                 sort_keys,
+                 limit) {
+}
+
+SortBuffer::SortBuffer(const std::vector<DataType>& column_types,
+                       const std::vector<DataType>& column_element_types,
+                       const std::vector<SortKeyInfo>& sort_keys,
+                       int64_t limit)
+    : column_types_(column_types),
+      column_element_types_(column_element_types),
+      sort_keys_(sort_keys),
+      limit_(limit) {
     AssertInfo(!sort_keys_.empty(),
                "SortBuffer requires at least one sort key");
     AssertInfo(!column_types_.empty(),
                "SortBuffer requires at least one column");
+    AssertInfo(column_element_types_.size() == column_types_.size(),
+               "SortBuffer element type count {} must match column count {}",
+               column_element_types_.size(),
+               column_types_.size());
+
+    for (size_t column = 0; column < column_types_.size(); ++column) {
+        if (column_types_[column] == DataType::ARRAY) {
+            AssertInfo(column_element_types_[column] != DataType::NONE,
+                       "SortBuffer ARRAY column {} requires an element type",
+                       column);
+        } else {
+            AssertInfo(
+                column_element_types_[column] == DataType::NONE,
+                "SortBuffer non-ARRAY column {} must not specify element "
+                "type {}",
+                column,
+                column_element_types_[column]);
+        }
+    }
 
     // Validate sort key column indices
     for (const auto& sort_key : sort_keys_) {
@@ -100,11 +132,15 @@ SortBuffer::SortBuffer(const std::vector<DataType>& column_types,
                    "Sort key column_index {} out of range [0, {})",
                    sort_key.column_index,
                    column_types_.size());
+        AssertInfo(column_types_[sort_key.column_index] != DataType::ARRAY,
+                   "ARRAY column {} cannot be used as an ORDER BY key",
+                   sort_key.column_index);
     }
 
     // Create RowContainer with no accumulators (pure data storage)
     std::vector<Accumulator> empty_accumulators;
-    data_ = std::make_unique<RowContainer>(column_types_, empty_accumulators);
+    data_ = std::make_unique<RowContainer>(
+        column_types_, empty_accumulators, column_element_types_);
 
     if (limit_ > 0) {
         candidate_capacity_ = limit_ > std::numeric_limits<int64_t>::max() /

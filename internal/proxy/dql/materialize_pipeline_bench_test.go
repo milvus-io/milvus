@@ -738,7 +738,7 @@ func pbMaterializeRecv(fx *pbFixture, fill *materializeFill, channel string, in 
 // query: the cross-shard reduce for Query, a pass-through of the one result
 // for Materialize.
 func pbCrossShard(ctx context.Context, fx *pbFixture, shards []*internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {
-	p, err := NewQueryPipeline(fx.schema, typeutil.Unlimited, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, fx.outputIDs)
+	p, err := NewQueryPipeline(fx.schema, typeutil.Unlimited, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, fx.outputIDs, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -218,6 +218,33 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
+			if err != nil {
+				return nil, nil, nil, nil, false, err
+			}
+			if percentile != nil {
+				field, ok := allFieldNameMap[percentile.Field]
+				if !ok {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
+				}
+				direct := false
+				for _, schemaField := range schema.Fields {
+					if schemaField.GetFieldID() == field.GetFieldID() {
+						direct = true
+						break
+					}
+				}
+				if !direct {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
+				}
+				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				aggregates = append(aggregates, function)
+				userOutputFieldsMap[outputFieldName] = true
+				continue
+			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
 				if userOutputFieldsMap[outputFieldName] {
 					// A repeated expression reuses the aggregates planned for its first occurrence.

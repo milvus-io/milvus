@@ -142,6 +142,42 @@ class FieldData<Array> : public FieldDataArrayImpl {
                        const std::optional<Array>& default_value)
         : FieldDataArrayImpl(data_type, nullable, num_rows, default_value) {
     }
+
+    explicit FieldData(DataType data_type,
+                       bool nullable,
+                       int64_t num_rows,
+                       DataType element_type)
+        : FieldDataArrayImpl(data_type, nullable, num_rows),
+          element_type_(element_type) {
+        AssertInfo(data_type == DataType::ARRAY,
+                   "typed ARRAY FieldData requires ARRAY data type, got {}",
+                   data_type);
+        AssertInfo(!nullable,
+                   "runtime ARRAY ColumnVector owns validity separately");
+        const Array empty_array(element_type_);
+        std::fill(data_.begin(), data_.end(), empty_array);
+        length_ = num_rows;
+    }
+
+    DataType
+    get_element_type() const {
+        return element_type_;
+    }
+
+    void
+    resize_array_data(int64_t num_rows) {
+        AssertInfo(num_rows >= 0,
+                   "ARRAY FieldData size must be non-negative, got {}",
+                   num_rows);
+        std::lock_guard tell_lock(tell_mutex_);
+        std::lock_guard rows_lock(num_rows_mutex_);
+        data_.resize(num_rows, Array(element_type_));
+        num_rows_ = num_rows;
+        length_ = num_rows;
+    }
+
+ private:
+    DataType element_type_{DataType::NONE};
 };
 
 template <>
@@ -580,11 +616,17 @@ FieldDataPtr
 InitScalarFieldData(const DataType& type, bool nullable, int64_t cap_rows);
 
 FieldDataPtr
+InitArrayFieldData(DataType element_type, int64_t length);
+
+FieldDataPtr
 InitScalarFieldDataWithLength(const DataType& type, int64_t length);
 
 void
 ResizeScalarFieldData(const DataType& type,
                       int64_t new_size,
                       FieldDataPtr& field_data);
+
+void
+ResizeArrayFieldData(int64_t new_size, FieldDataPtr& field_data);
 
 }  // namespace milvus

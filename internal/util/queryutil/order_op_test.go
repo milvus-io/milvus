@@ -18,6 +18,7 @@ package queryutil
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -415,6 +416,103 @@ func TestOrderByLimitOperator_TopKWithOffset(t *testing.T) {
 	assert.Equal(t, int64(100), values[0])
 	assert.Equal(t, int64(200), values[1])
 	assert.Equal(t, int64(300), values[2])
+}
+
+func TestSelectTopKRowIndicesPreservesWholeArrayCells(t *testing.T) {
+	result := &internalpb.RetrieveResults{
+		AllRetrieveCount:   99,
+		HasMoreResult:      true,
+		ScannedRemoteBytes: 100,
+		ScannedTotalBytes:  200,
+		MvccTimestamp:      300,
+		FieldsData: []*schemapb.FieldData{
+			makeInt64Field(101, "tenant", []int64{2, 1, 1}),
+			makeStringField(102, "region", []string{"a", "z", "a"}),
+			{
+				Type:      schemapb.DataType_Array,
+				FieldName: "samples",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{
+						ElementType: schemapb.DataType_Int64,
+						Data: []*schemapb.ScalarField{
+							{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{20, 21}}}},
+							{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 11, 12}}}},
+							{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}},
+						},
+					}},
+				}},
+			},
+		}}
+	order := []*orderby.OrderByField{
+		{FieldID: 101, FieldName: "tenant", Ascending: true, NullsFirst: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 102, FieldName: "region", Ascending: true, NullsFirst: true, DataType: schemapb.DataType_VarChar},
+	}
+
+	indices, err := SelectTopKRowIndices(result, order, []int{0, 1}, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{2, 1}, indices)
+
+	selected, err := SliceRetrieveResultRows(result, indices)
+	require.NoError(t, err)
+	arrays := selected.GetFieldsData()[2].GetScalars().GetArrayData()
+	assert.Equal(t, schemapb.DataType_Int64, arrays.GetElementType())
+	require.Len(t, arrays.GetData(), 2)
+	assert.Equal(t, []int64{1}, arrays.GetData()[0].GetLongData().GetData())
+	assert.Equal(t, []int64{10, 11, 12}, arrays.GetData()[1].GetLongData().GetData())
+	assert.Equal(t, int64(99), selected.GetAllRetrieveCount())
+	assert.True(t, selected.GetHasMoreResult())
+	assert.Equal(t, int64(100), selected.GetScannedRemoteBytes())
+	assert.Equal(t, int64(200), selected.GetScannedTotalBytes())
+	assert.Equal(t, uint64(300), selected.GetMvccTimestamp())
+
+	empty, err := SliceRetrieveResultRows(result, []int{})
+	require.NoError(t, err)
+	emptyArrays := empty.GetFieldsData()[2].GetScalars().GetArrayData()
+	assert.Equal(t, schemapb.DataType_Int64, emptyArrays.GetElementType())
+	assert.Empty(t, emptyArrays.GetData())
+}
+
+func TestOrderByLimitOperatorFloatSignedZeroAndNullOrdering(t *testing.T) {
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		t.Run(dataType.String(), func(t *testing.T) {
+			field := &schemapb.FieldData{
+				Type:      dataType,
+				FieldName: "group_key",
+				FieldId:   101,
+				ValidData: []bool{true, true, true, true, false},
+			}
+			if dataType == schemapb.DataType_Float {
+				field.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{
+						Data: []float32{float32(math.Copysign(0, -1)), 0, -1, 1, 0},
+					}},
+				}}
+			} else {
+				field.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{
+						Data: []float64{math.Copysign(0, -1), 0, -1, 1, 0},
+					}},
+				}}
+			}
+			result := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{field}}
+
+			ascending := NewOrderByLimitOperatorWithPositions([]*orderby.OrderByField{{
+				FieldID: 101, FieldName: "group_key", DataType: dataType,
+				Ascending: true, NullsFirst: true,
+			}}, []int{0}, 0)
+			assert.Zero(t, ascending.compareRowsAt(result, 0, 1), "-0 and +0 are the same group key")
+			assert.Negative(t, ascending.compareRowsAt(result, 4, 2), "NULL FIRST is applied before value ordering")
+			assert.Negative(t, ascending.compareRowsAt(result, 2, 0))
+
+			descending := NewOrderByLimitOperatorWithPositions([]*orderby.OrderByField{{
+				FieldID: 101, FieldName: "group_key", DataType: dataType,
+				Ascending: false, NullsFirst: false,
+			}}, []int{0}, 0)
+			assert.Zero(t, descending.compareRowsAt(result, 0, 1), "direction does not distinguish signed zero")
+			assert.Positive(t, descending.compareRowsAt(result, 4, 3), "NULL LAST is independent of DESC")
+			assert.Negative(t, descending.compareRowsAt(result, 3, 0))
+		})
+	}
 }
 
 func TestOrderByLimitOperator_PartialSortDescending(t *testing.T) {

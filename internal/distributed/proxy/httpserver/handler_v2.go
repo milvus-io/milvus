@@ -1670,6 +1670,9 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	}
 	req.ExprTemplateValues = templateValues
 	c.Set(ContextRequest, req)
+	if httpReq.PercentileBuckets != nil {
+		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: "percentile_buckets", Value: strconv.Itoa(*httpReq.PercentileBuckets)})
+	}
 	if httpReq.Offset > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	}

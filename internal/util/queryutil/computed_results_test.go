@@ -319,7 +319,7 @@ func TestComputedSelectionDoesNotRevalidatePayloads(t *testing.T) {
 	// Each input contains one opaque JSON computed column.
 	require.Equal(t, 2, calls)
 	merged := out[0].(*internalpb.RetrieveResults)
-	reordered, err := (&OrderByLimitOperator{}).reorderResult(merged, []int{1, 0})
+	reordered, err := SliceRetrieveResultRows(merged, []int{1, 0})
 	require.NoError(t, err)
 	page, err := rangeSliceRetrieveResults(reordered, 0, 1)
 	require.NoError(t, err)

@@ -26,6 +26,30 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 )
 
+func TestFloatFieldAccessorCanonicalizesSignedZeroHash(t *testing.T) {
+	float32Accessor := newFloat32FieldAccessor()
+	float32Accessor.SetVals(&schemapb.FieldData{
+		Type: schemapb.DataType_Float,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{
+				Data: []float32{float32(math.Copysign(0, -1)), 0},
+			}},
+		}},
+	})
+	require.Equal(t, float32Accessor.Hash(0), float32Accessor.Hash(1))
+
+	float64Accessor := newFloat64FieldAccessor()
+	float64Accessor.SetVals(&schemapb.FieldData{
+		Type: schemapb.DataType_Double,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{
+				Data: []float64{math.Copysign(0, -1), 0},
+			}},
+		}},
+	})
+	require.Equal(t, float64Accessor.Hash(0), float64Accessor.Hash(1))
+}
+
 func TestNewAggregationFieldMap_GroupByInvalidField(t *testing.T) {
 	// GROUP BY query with an output field that's neither group_by column nor aggregate
 	countAggs, err := NewAggregate("count", 500, "count(*)", 0)

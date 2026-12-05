@@ -886,6 +886,12 @@ InitScalarFieldData(const DataType& type, bool nullable, int64_t cap_rows) {
 }
 
 FieldDataPtr
+InitArrayFieldData(DataType element_type, int64_t length) {
+    return std::make_shared<FieldData<Array>>(
+        DataType::ARRAY, false, length, element_type);
+}
+
+FieldDataPtr
 InitScalarFieldDataWithLength(const DataType& type, int64_t length) {
     switch (type) {
         case DataType::BOOL:
@@ -986,6 +992,15 @@ ResizeScalarFieldData(const DataType& type,
                       "ResizeScalarFieldData not support data type {}",
                       GetDataTypeName(type));
     }
+}
+
+void
+ResizeArrayFieldData(int64_t new_size, FieldDataPtr& field_data) {
+    auto array_field_data =
+        std::dynamic_pointer_cast<FieldData<Array>>(field_data);
+    AssertInfo(array_field_data != nullptr,
+               "ARRAY ColumnVector requires FieldData<Array> backing");
+    array_field_data->resize_array_data(new_size);
 }
 
 }  // namespace milvus

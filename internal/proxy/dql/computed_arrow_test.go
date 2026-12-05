@@ -82,7 +82,7 @@ func TestQueryComputedArrowColumnsThroughReducers(t *testing.T) {
 	require.NoError(t, err)
 	merged := msg[queryutil.PipelineOutput].(*internalpb.RetrieveResults)
 	require.Equal(t, []string{"one", "two", "latest"}, merged.ComputedResults[0].GetScalars().GetStringData().Data)
-	proxy, err := NewQueryPipeline(testSchema(), 2, 1, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+	proxy, err := NewQueryPipeline(testSchema(), 2, 1, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 	require.NoError(t, err)
 	result, err := proxy.Execute(ctx, []*internalpb.RetrieveResults{merged})
 	require.NoError(t, err)

@@ -397,6 +397,12 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
+        results->ByteSizeLong() > limit_size) {
+        ThrowInfo(RetrieveError,
+                  "query aggregate results exceed the limit size {}",
+                  limit_size);
+    }
     return results;
 }
 

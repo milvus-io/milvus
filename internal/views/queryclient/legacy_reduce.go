@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/reduce"
@@ -44,6 +45,11 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.MvccTimestamp = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
+		if agg.HasPercentile(req.Req.Aggregates) {
+			if err := segments.CheckAggregationOutputSize(result); err != nil {
+				return nil, err
+			}
+		}
 		results = append(results, result)
 	}
 	return results, nil

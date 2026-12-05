@@ -46,6 +46,7 @@ const (
 	spRoundDecimal    = `round_decimal`
 	spIgnoreGrowing   = `ignore_growing`
 	spGroupBy         = `group_by_field`
+	spGroupByFields   = `group_by_fields`
 	spGroupSize       = `group_size`
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
@@ -874,6 +875,15 @@ func (opt *queryOption) WithTemplateParam(key string, val any) *queryOption {
 	return opt
 }
 
+// WithPercentileBuckets sets the number of summary buckets per segment and group.
+func (opt *queryOption) WithPercentileBuckets(buckets int) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams["percentile_buckets"] = strconv.Itoa(buckets)
+	return opt
+}
+
 func (opt *queryOption) WithOffset(offset int) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)
@@ -898,6 +908,15 @@ func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 		opt.queryParams = make(map[string]string)
 	}
 	opt.queryParams[spOrderByFields] = strings.Join(fields, ",")
+	return opt
+}
+
+// WithGroupByFields groups query aggregation results by the given scalar fields.
+func (opt *queryOption) WithGroupByFields(fields ...string) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spGroupByFields] = strings.Join(fields, ",")
 	return opt
 }
 

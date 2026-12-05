@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "common/Array.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -246,6 +247,17 @@ fillDataArrayFromColumnVector(const ColumnVectorPtr& column_vector,
                 column_raw_data, column_data_size, string_data->mutable_data());
             break;
         }
+        case DataType::ARRAY: {
+            auto* arrays = column_vector->RawAsValues<Array>();
+            auto* array_data =
+                data_array.mutable_scalars()->mutable_array_data();
+            for (size_t row = 0; row < column_data_size; ++row) {
+                if (column_vector->ValidAt(row)) {
+                    arrays[row].output_data(*array_data->mutable_data(row));
+                }
+            }
+            break;
+        }
         default: {
             ThrowInfo(
                 DataTypeInvalid,
@@ -330,7 +342,11 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                 DataArray data_array;
                 auto col_type = output_type->column_type(i);
                 milvus::segcore::CreateScalarDataArray(
-                    data_array, 0, col_type, col_type, false);
+                    data_array,
+                    0,
+                    col_type,
+                    output_type->column_element_type(i),
+                    false);
                 tmp_retrieve_result.field_data_[i] = std::move(data_array);
             }
         }
@@ -405,7 +421,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             milvus::segcore::CreateScalarDataArray(data_array,
                                                    column_vec->size(),
                                                    column_vec->type(),
-                                                   column_vec->type(),
+                                                   column_vec->element_type(),
                                                    true);
             fillDataArrayFromColumnVector(column_vec, data_array);
             tmp_retrieve_result.field_data_[i] = std::move(data_array);

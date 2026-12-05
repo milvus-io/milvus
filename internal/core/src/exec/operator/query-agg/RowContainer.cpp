@@ -27,22 +27,88 @@
 namespace milvus {
 namespace exec {
 
+namespace {
+
+int32_t
+KeyAlignment(DataType type) {
+    if (IsStringDataType(type) || type == DataType::ARRAY) {
+        return alignof(void*);
+    }
+
+    switch (type) {
+        case DataType::BOOL:
+            return alignof(bool);
+        case DataType::INT8:
+            return alignof(int8_t);
+        case DataType::INT16:
+            return alignof(int16_t);
+        case DataType::INT32:
+            return alignof(int32_t);
+        case DataType::INT64:
+        case DataType::TIMESTAMPTZ:
+            return alignof(int64_t);
+        case DataType::FLOAT:
+        case DataType::VECTOR_FLOAT:
+            return alignof(float);
+        case DataType::DOUBLE:
+            return alignof(double);
+        case DataType::VECTOR_BINARY:
+            return alignof(uint8_t);
+        case DataType::VECTOR_FLOAT16:
+            return alignof(float16);
+        case DataType::VECTOR_BFLOAT16:
+            return alignof(bfloat16);
+        case DataType::VECTOR_INT8:
+            return alignof(int8);
+        default:
+            return 1;
+    }
+}
+
+}  // namespace
+
 RowContainer::RowContainer(const std::vector<DataType>& keyTypes,
-                           const std::vector<Accumulator>& accumulators)
-    : keyTypes_(keyTypes), accumulators_(accumulators) {
+                           const std::vector<Accumulator>& accumulators,
+                           const std::vector<DataType>& keyElementTypes)
+    : keyTypes_(keyTypes),
+      keyElementTypes_(keyElementTypes),
+      accumulators_(accumulators) {
+    if (keyElementTypes_.empty()) {
+        keyElementTypes_.resize(keyTypes_.size(), DataType::NONE);
+    }
+    AssertInfo(keyElementTypes_.size() == keyTypes_.size(),
+               "RowContainer element type count {} must match key type count "
+               "{}",
+               keyElementTypes_.size(),
+               keyTypes_.size());
     int32_t offset = 0;
     bool isVariableWidth = false;
     int idx = 0;
     for (auto type : keyTypes_) {
+        if (type == DataType::ARRAY) {
+            AssertInfo(keyElementTypes_[idx] != DataType::NONE,
+                       "RowContainer ARRAY column {} must specify an element "
+                       "type",
+                       idx);
+        } else {
+            AssertInfo(keyElementTypes_[idx] == DataType::NONE,
+                       "RowContainer non-ARRAY column {} must not specify "
+                       "element type {}",
+                       idx,
+                       keyElementTypes_[idx]);
+        }
         bool varLength = !IsFixedSizeType(type);
         isVariableWidth |= varLength;
+        const auto key_alignment = KeyAlignment(type);
+        offset = milvus::bits::roundUp(offset, key_alignment);
+        alignment_ = combineAlignments(key_alignment, alignment_);
         if (varLength) {
             variable_offsets_.emplace_back(offset);
             variable_idxes_.emplace_back(idx);
         }
         offsets_.push_back(offset);
-        if (type == DataType::VARCHAR || type == DataType::STRING) {
-            offset += 8;  //use a pointer to store string
+        if (IsStringDataType(type) || type == DataType::ARRAY) {
+            offset += sizeof(void*);
         } else {
             offset += GetDataTypeSize(type, 1);
         }
@@ -105,6 +171,15 @@ RowContainer::store(const milvus::ColumnVectorPtr& column_data,
     AssertInfo(isKey || accumulators_.empty(),
                "Should only store into rows for key");
     auto rowColumn = rowColumns_[column_index];
+    AssertInfo(column_data->type() == keyTypes_[column_index],
+               "RowContainer column type {} does not match expected type {}",
+               column_data->type(),
+               keyTypes_[column_index]);
+    AssertInfo(column_data->element_type() == keyElementTypes_[column_index],
+               "RowContainer column element type {} does not match expected "
+               "element type {}",
+               column_data->element_type(),
+               keyElementTypes_[column_index]);
     MILVUS_DYNAMIC_TYPE_DISPATCH(storeWithNull,
                                  keyTypes_[column_index],
                                  column_data,

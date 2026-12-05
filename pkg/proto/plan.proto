@@ -378,11 +378,27 @@ enum AggregateOp {
   // mean, count and m2, m2 being the sum of squared deviations from the mean.
   m2 = 5;
   mean = 6;
+  exact_percentile = 7;
+}
+
+// Value words preserve the ordering of the original integer or floating column.
+message PercentileTarget {
+  bytes group_key = 1;
+  repeated sint64 edges = 2;
+  // Collect original values between edges[i] and edges[i+1].
+  repeated bool collect_after = 3;
+}
+
+message PercentileScan {
+  uint32 buckets = 1;
+  repeated PercentileTarget targets = 2;
 }
 
 message Aggregate {
   AggregateOp op = 1;
   int64 field_id = 2;
+  schema.DataType input_type = 4;
+  PercentileScan percentile = 5;
 }
 
 // OrderByField specifies a single field for ORDER BY sorting
