@@ -356,6 +356,11 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		task = compactor.NewBumpSchemaVersionCompactionTask(taskCtx, cm, req, compactionParams)
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
+		}
+		task = compactor.NewClusterShuffleCompactionTask(taskCtx, binlogIO, req, compactionParams)
 	default:
 		mlog.Warn(context.TODO(), "Unknown compaction type", mlog.String("type", req.GetType().String()))
 		return merr.Status(merr.WrapErrServiceInternalMsg("Unknown compaction type: %v", req.GetType().String())), nil

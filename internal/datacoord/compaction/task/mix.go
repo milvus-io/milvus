@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -544,6 +545,11 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
 		return nil, err
+	}
+	if taskProto.GetType() == datapb.CompactionType_MixCompaction {
+		if _, err := clusterutil.MixOutputLevel(plan.GetSegmentBinlogs()); err != nil {
+			return nil, err
+		}
 	}
 
 	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, taskSchema)

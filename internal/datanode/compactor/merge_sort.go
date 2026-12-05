@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -52,6 +53,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
+	if len(binlogs) > 0 && clusterutil.HasClusterOwnership(binlogs[0]) {
+		writer.SetClusterOwnership(binlogs[0].GetClusterGroupId(), binlogs[0].GetClusterFieldId(), clusterutil.MinClusterSnapshotVersion(binlogs))
+	} else {
+		writer.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(binlogs))
+	}
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {
@@ -121,7 +127,10 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				return false
+			}
+			return true
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
@@ -135,7 +144,10 @@ func mergeSortMultipleSegments(ctx context.Context,
 					expireTs = col.Value(i)
 				}
 			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
+			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
+				return false
+			}
+			return true
 		}
 	default:
 		log.Warn(ctx, "compaction only support int64 and varchar pk field")
