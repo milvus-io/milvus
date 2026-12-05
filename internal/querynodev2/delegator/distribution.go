@@ -428,28 +428,43 @@ func (d *distribution) AddGrowing(entries ...SegmentEntry) {
 	d.mut.Unlock()
 }
 
-// AddOffline set segmentIDs to offlines.
-func (d *distribution) MarkOfflineSegments(segmentIDs ...int64) {
+// MarkOfflineSegments marks sealed segments still owned by the worker whose RPC failed.
+func (d *distribution) MarkOfflineSegments(nodeID int64, segmentIDs []int64) {
+	d.markOfflineSegmentsByNode(map[int64][]int64{nodeID: segmentIDs})
+}
+
+// Publish all failures from a delete batch in the same snapshot.
+func (d *distribution) markOfflineSegmentsByNode(segmentsByNode map[int64][]int64) {
+	if len(segmentsByNode) == 0 {
+		return
+	}
 	d.mut.Lock()
 	defer d.mut.Unlock()
 
 	updated := false
-	for _, segmentID := range segmentIDs {
-		entry, ok := d.sealedSegments[segmentID]
-		if !ok {
-			continue
+	for nodeID, segmentIDs := range segmentsByNode {
+		var marked []int64
+		for _, segmentID := range segmentIDs {
+			entry, ok := d.sealedSegments[segmentID]
+			if !ok || entry.NodeID != nodeID || entry.Offline {
+				continue
+			}
+			entry.Offline = true
+			entry.Version = unreadableTargetVersion
+			entry.NodeID = -1
+			d.sealedSegments[segmentID] = entry
+			marked = append(marked, segmentID)
 		}
-		updated = true
-		entry.Offline = true
-		entry.Version = unreadableTargetVersion
-		entry.NodeID = -1
-		d.sealedSegments[segmentID] = entry
+		if len(marked) > 0 {
+			updated = true
+			mlog.Info(context.TODO(), "mark sealed segment offline from distribution",
+				mlog.String("channelName", d.channelName),
+				mlog.FieldNodeID(nodeID),
+				mlog.Int64s("segmentIDs", marked))
+		}
 	}
 
 	if updated {
-		mlog.Info(context.TODO(), "mark sealed segment offline from distribution",
-			mlog.String("channelName", d.channelName),
-			mlog.Int64s("segmentIDs", segmentIDs))
 		d.genSnapshot()
 		d.updateServiceable("MarkOfflineSegments")
 	}
