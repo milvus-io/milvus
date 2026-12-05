@@ -157,3 +157,49 @@ func TestDualFrontierPublishChangePreservesCursorAlignment(t *testing.T) {
 	require.Equal(t, []uint64{60, 80}, view.Shards[0].Partitions[0].GetSegmentTransformStartAfterTimeticks())
 	require.Equal(t, uint64(60), transformStart(view.Shards[0]))
 }
+
+func TestDualFrontierPublishChangeAllExpiredDoesNotSelfFenceSuperseded(t *testing.T) {
+	healthy := map[int64]uint64{10: 30}
+	m := newPublicationTestManager(t)
+	m.pendingTransformProjector = func(_ context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+		selected := make(map[int64]struct{})
+		for _, shard := range view.GetShards() {
+			for _, p := range shard.GetPartitions() {
+				for _, id := range p.GetSegmentIds() {
+					selected[id] = struct{}{}
+				}
+			}
+		}
+		bounds := make(map[string]uint64)
+		for id, start := range healthy {
+			if _, ok := selected[id]; !ok {
+				if old, exists := bounds["v1"]; !exists || start < old {
+					bounds["v1"] = start
+				}
+			}
+		}
+		return bounds, nil
+	}
+	_, err := m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}, TransformStarts: map[string]uint64{"v1": 10}})
+	require.NoError(t, err)
+	_, commit, _, err := m.PrepareFlush(t.Context(), FlushDataViewEvent{
+		CollectionID:           1,
+		GrowingTransformStarts: map[string]uint64{"v1": 100},
+		Segments:               []LoadableSegment{{SegmentID: 10, VChannel: "v1", PartitionID: 1, ManifestVersion: 1, TransformStartAfterTimetick: 30}},
+	})
+	require.NoError(t, err)
+	commit()
+
+	// Concurrent unpublished segment 20 at 40 must still fence an empty compaction output.
+	healthy[20] = 40
+	_, _, _, err = m.PublishChange(t.Context(), ChangeGroupDataViewEvent{CollectionID: 1, SupersededSegmentIDs: []int64{10}})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	delete(healthy, 20)
+
+	// Retiring segment 10 into an empty output (all rows expired/deleted) must not self-fence on 10 before SegmentMeta drops 10.
+	view, commit, _, err := m.PublishChange(t.Context(), ChangeGroupDataViewEvent{CollectionID: 1, SupersededSegmentIDs: []int64{10}})
+	require.NoError(t, err)
+	commit()
+	require.Empty(t, view.Shards[0].Partitions[0].GetSegmentIds())
+	require.Equal(t, uint64(100), transformStart(view.Shards[0]))
+}

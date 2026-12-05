@@ -206,7 +206,8 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 			}
 			assignments[node][info.PartitionID] = append(assignments[node][info.PartitionID], segment)
 		}
-		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(cfg, data.DataVersion, data.Shard(id.VChannel)), id.VChannel).
+		metadata := shardQueryViewMetadata(cfg.CollectionID, data.DataVersion, data.Shard(id.VChannel))
+		builders[id] = qviews.NewQueryViewAtCoordBuilderFromMetadata(id, metadata).
 			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
 			SetPreparationPriority(priorities.preparationPriority(id))
 	}

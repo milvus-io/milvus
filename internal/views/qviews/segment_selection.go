@@ -56,12 +56,18 @@ func FilterSelectedSegments(view *viewpb.QueryViewOfQueryNode, selection *viewpb
 	accepts := SegmentSelector(selection)
 	result := &viewpb.QueryViewOfQueryNode{NodeId: view.GetNodeId()}
 	for _, part := range view.GetPartitions() {
-		selected := &viewpb.QueryViewOfPartition{PartitionId: part.GetPartitionId()}
+		selected := &viewpb.QueryViewOfPartition{PartitionId: part.GetPartitionId(), ClusterStats: part.GetClusterStats()}
 		for i, id := range part.GetSegmentIds() {
 			if !accepts(id) {
 				continue
 			}
 			selected.SegmentIds = append(selected.SegmentIds, id)
+			if binding := part.GetClusterSegments()[id]; binding != nil {
+				if selected.ClusterSegments == nil {
+					selected.ClusterSegments = make(map[int64]*viewpb.ClusterSegmentBinding)
+				}
+				selected.ClusterSegments[id] = binding
+			}
 			if i < len(part.GetSegmentManifestVersions()) {
 				selected.SegmentManifestVersions = append(selected.SegmentManifestVersions, part.GetSegmentManifestVersions()[i])
 			}

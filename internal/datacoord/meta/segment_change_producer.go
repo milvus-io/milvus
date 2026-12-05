@@ -60,12 +60,18 @@ func (m *Meta) ProducerChangeGroup(source model.SegmentChangeSource, jobID int64
 }
 
 func (m *Meta) producerChangeGroupLocked(source model.SegmentChangeSource, jobID int64, channel string) *model.SegmentChangeGroup {
+	var latest *model.SegmentChangeGroup
 	for _, g := range m.segmentChangeGroups {
 		if g.Source == source && g.SourceJobID == jobID && g.VChannel == channel {
-			return g
+			if !g.HasCluster() || g.State == model.SegmentChangeStateCommitted {
+				return g
+			}
+			if latest == nil || g.GroupID > latest.GroupID {
+				latest = g
+			}
 		}
 	}
-	return nil
+	return latest
 }
 
 func (m *Meta) ProducerChangeGroups(source model.SegmentChangeSource, jobID int64, channel string) []*model.SegmentChangeGroup {
@@ -90,7 +96,7 @@ func (m *Meta) StageExistingChange(ctx context.Context, g *model.SegmentChangeGr
 func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGroup, admitted bool, operators ...UpdateOperator) (*model.SegmentChangeGroup, bool, error) {
 	current := m.GetSegmentChangeGroup(ctx, 0, g.GroupID)
 	if current != nil {
-		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel {
+		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel || !matchesProducerClusterGroup(current, g) {
 			return nil, true, merr.WrapErrDataIntegrityMsg("producer %d conflicts with its registered group", g.SourceJobID)
 		}
 		return current.Clone(), true, nil
@@ -116,7 +122,7 @@ func (m *Meta) StageAdmittedChange(ctx context.Context, g *model.SegmentChangeGr
 	// Another registration may have won while operators waited for a writer
 	// lock. Recover its identity without overwriting its already-staged output.
 	if current := m.segmentChangeGroups[g.GroupID]; current != nil {
-		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel {
+		if current.CollectionID != g.CollectionID || current.Source != g.Source || current.SourceJobID != g.SourceJobID || current.VChannel != g.VChannel || !matchesProducerClusterGroup(current, g) {
 			return nil, true, merr.WrapErrDataIntegrityMsg("producer %d conflicts with its registered group", g.SourceJobID)
 		}
 		return current.Clone(), true, nil

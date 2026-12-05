@@ -382,13 +382,17 @@ func (t *MixCompactionTask) NeedReAssignNodeID() bool {
 }
 
 func (t *MixCompactionTask) processCompleted() bool {
-	t.resetSegmentCompacting()
+	if err := t.resetSegmentCompacting(); err != nil {
+		return false
+	}
 	mlog.Info(context.TODO(), "mixCompactionTask processCompleted done")
 	return true
 }
 
-func (t *MixCompactionTask) resetSegmentCompacting() {
-	t.Meta.SetSegmentsCompacting(context.TODO(), t.taskProto.Load().(*datapb.CompactionTask).GetInputSegments(), false)
+func (t *MixCompactionTask) resetSegmentCompacting() error {
+	plan := t.GetTaskProto()
+	t.Meta.SetSegmentsCompacting(context.TODO(), plan.GetInputSegments(), false)
+	return nil
 }
 
 func (t *MixCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {
@@ -492,11 +496,12 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	if taskProto.GetType() == datapb.CompactionType_SortCompaction && len(taskProto.GetInputSegments()) == 1 {
 		{
 			m := t.Meta
-			if g := m.GetSegmentChangeGroupBySegmentID(m.CompactionContext(), taskProto.GetInputSegments()[0]); g != nil && g.AwaitCommitFence {
+			if g := m.GetSegmentChangeGroupBySegmentID(m.CompactionContext(), taskProto.GetInputSegments()[0]); g != nil && (g.AwaitCommitFence || g.HasCluster()) {
 				// Pending import rows acquire their effective timestamp at the
-				// commit fence. Their provisional file timestamps must not cause
-				// relative collection TTL to remove rows during preparation.
+				// commit fence, and staged cluster mapping outputs already
+				// filtered TTL once when computing exact live cluster_counts.
 				plan.CollectionTtl = 0
+				plan.DisableEntityTtl = true
 			}
 		}
 	}
@@ -524,20 +529,24 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("compaction task schema version %d is older than input segment %d schema version %d", taskSchemaVersion, segInfo.GetID(), segInfo.GetSchemaVersion())
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:              segID,
+			CollectionID:           segInfo.GetCollectionID(),
+			PartitionID:            segInfo.GetPartitionID(),
+			Level:                  segInfo.GetLevel(),
+			ClusterGroupId:         segInfo.GetClusterGroupId(),
+			ClusterFieldId:         segInfo.GetClusterFieldId(),
+			ClusterStatsLogs:       segInfo.GetClusterStatsLogs(),
+			ClusterSnapshotVersion: segInfo.GetClusterSnapshotVersion(),
+			InsertChannel:          segInfo.GetInsertChannel(),
+			FieldBinlogs:           segInfo.GetBinlogs(),
+			Field2StatslogPaths:    segInfo.GetStatslogs(),
+			Deltalogs:              segInfo.GetDeltalogs(),
+			IsSorted:               segInfo.GetIsSorted(),
+			IsSortedByNamespace:    segInfo.GetIsSortedByNamespace(),
+			StorageVersion:         segInfo.GetStorageVersion(),
+			Manifest:               segInfo.GetManifestPath(),
+			FieldLogicalSizes:      meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
+			CommitTimestamp:        segInfo.GetCommitTimestamp(),
 		})
 		segIDMap[segID] = segInfo.GetDeltalogs()
 		segments = append(segments, segInfo)

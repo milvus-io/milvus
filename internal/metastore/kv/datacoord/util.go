@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -246,6 +247,11 @@ func marshalSegmentInfo(segment *datapb.SegmentInfo) (string, error) {
 	// Keep etcd metadata compact and format-stable. Runtime paths are rebuilt after loading.
 	metautil.ExtractTextLogFilenames(segment.GetTextStatsLogs())
 	metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+	if isV3Segment(segment) {
+		segment.ClusterStatsLogs = nil
+	} else if err := binlog.CompressFieldBinlogs(segment.ClusterStatsLogs); err != nil {
+		return "", err
+	}
 
 	segBytes, err := proto.Marshal(segment)
 	if err != nil {
