@@ -969,17 +969,10 @@ func (struts *SearchReduceUtilTestSuite) TestReduceAdvanceGroupBy_ReturnsSetupId
 }
 
 func (struts *SearchReduceUtilTestSuite) TestReduceAdvanceGroupBy_UsesFirstShardWithGroupByFieldAsTemplate() {
-	emptyShard := &schemapb.SearchResultData{
-		NumQueries: 1,
-		TopK:       2,
-		Topks:      []int64{0},
-		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
-		Scores:     []float32{},
-	}
 	dataShard := &schemapb.SearchResultData{
-		NumQueries: 1,
+		NumQueries: 2,
 		TopK:       2,
-		Topks:      []int64{2},
+		Topks:      []int64{1, 1},
 		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
 		Scores:     []float32{0.9, 0.8},
 		GroupByFieldValues: []*schemapb.FieldData{
@@ -987,15 +980,25 @@ func (struts *SearchReduceUtilTestSuite) TestReduceAdvanceGroupBy_UsesFirstShard
 		},
 	}
 
-	ret, err := reduceAdvanceGroupBy(context.Background(), []*schemapb.SearchResultData{emptyShard, dataShard}, 1, 2, schemapb.DataType_Int64, metric.IP, []int64{101}, false)
+	for _, tc := range []struct {
+		name  string
+		topks []int64
+	}{
+		{name: "zero_counts", topks: []int64{0, 0}},
+		{name: "omitted_counts"},
+	} {
+		struts.Run(tc.name, func() {
+			emptyShard := &schemapb.SearchResultData{NumQueries: 2, TopK: 2, Topks: tc.topks}
+			ret, err := reduceAdvanceGroupBy(context.Background(), []*schemapb.SearchResultData{emptyShard, dataShard}, 2, 2, schemapb.DataType_Int64, metric.IP, []int64{101}, false)
 
-	struts.Require().NoError(err)
-	struts.Require().NotNil(ret)
-	res := ret.GetResults()
-	struts.Equal([]int64{2}, res.GetTopks())
-	struts.Equal([]int64{1, 2}, res.GetIds().GetIntId().GetData())
-	struts.Require().Len(res.GetGroupByFieldValues(), 1)
-	struts.Equal([]string{"A", "B"}, res.GetGroupByFieldValues()[0].GetScalars().GetStringData().GetData())
+			struts.Require().NoError(err)
+			res := ret.GetResults()
+			struts.Equal([]int64{1, 1}, res.GetTopks())
+			struts.Equal([]int64{1, 2}, res.GetIds().GetIntId().GetData())
+			struts.Require().Len(res.GetGroupByFieldValues(), 1)
+			struts.Equal([]string{"A", "B"}, res.GetGroupByFieldValues()[0].GetScalars().GetStringData().GetData())
+		})
+	}
 }
 
 func (struts *SearchReduceUtilTestSuite) TestReduceSearchResult_MultiGroupByMissingColumnReturnsError() {

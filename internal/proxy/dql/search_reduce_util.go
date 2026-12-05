@@ -432,6 +432,20 @@ func reduceAdvanceGroupBy(ctx context.Context, subSearchResultData []*schemapb.S
 	nq int64, topK int64, pkType schemapb.DataType, metricType string, groupByFieldIDs []int64,
 	scoreRewritten bool,
 ) (*milvuspb.SearchResults, error) {
+	for i, result := range subSearchResultData {
+		topks := result.GetTopks()
+		if int64(len(topks)) == nq {
+			continue
+		}
+		// Older QueryNodes omit per-query counts when a shard has no results.
+		if len(topks) == 0 && result.GetNumQueries() == nq &&
+			typeutil.GetSizeOfIDs(result.GetIds()) == 0 && len(result.GetScores()) == 0 {
+			result.Topks = make([]int64, nq)
+			continue
+		}
+		return nil, merr.WrapErrServiceInternalMsg("invalid grouped search result topks length at shard %d: got %d, expected %d", i, len(topks), nq)
+	}
+
 	allowSingularFallback := len(groupByFieldIDs) == 1
 	if err := reduce.ValidateGroupByFieldsPresent(subSearchResultData, groupByFieldIDs, allowSingularFallback); err != nil {
 		return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{}}, err
