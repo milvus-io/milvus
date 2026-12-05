@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"crypto/x509"
+	"fmt"
 	"os"
 	"time"
 
@@ -51,15 +52,27 @@ func EnableInternalTLS(NodeType string) grpc.ServerOption {
 	Params := paramtable.Get()
 	certFile := Params.InternalTLSCfg.InternalTLSServerPemPath.GetValue()
 	keyFile := Params.InternalTLSCfg.InternalTLSServerKeyPath.GetValue()
-	internaltlsEnabled := Params.InternalTLSCfg.InternalTLSEnabled.GetAsBool()
+	serverMode := Params.InternalTLSCfg.GetServerMode()
 
-	mlog.Info(context.TODO(), "Internal TLS Enabled", mlog.Bool("value", internaltlsEnabled))
+	mlog.Info(context.TODO(), "Internal TLS server mode", mlog.String("value", serverMode))
 
-	if internaltlsEnabled {
-		creds := getTLSCreds(certFile, keyFile, NodeType)
-		return grpc.Creds(creds)
+	switch serverMode {
+	case paramtable.InternalTLSServerModeTLS:
+		return grpc.Creds(getTLSCreds(certFile, keyFile, NodeType))
+	case paramtable.InternalTLSServerModeMixed:
+		tlsCreds := getTLSCreds(certFile, keyFile, NodeType)
+		// Same fallback as tls mode: no creds means a plaintext server.
+		if tlsCreds == nil {
+			return grpc.Creds(nil)
+		}
+		return grpc.Creds(newPlaintextOrTLSCreds(tlsCreds))
+	case paramtable.InternalTLSServerModePlain:
+		return grpc.Creds(nil)
+	default:
+		panic(fmt.Sprintf("unknown %s %q, expected %s, %s or %s",
+			Params.InternalTLSCfg.InternalTLSServerMode.Key, serverMode,
+			paramtable.InternalTLSServerModeTLS, paramtable.InternalTLSServerModePlain, paramtable.InternalTLSServerModeMixed))
 	}
-	return grpc.Creds(nil)
 }
 
 func CreateCertPoolforClient(caFile string, nodeType string) (*x509.CertPool, error) {
