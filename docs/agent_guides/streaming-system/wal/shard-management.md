@@ -37,6 +37,31 @@ See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/
 
 The shard interceptor writes assigned segment IDs into the header after successful batch assignment. Flush and schema operations write the complete local segment list, including an empty list. The WAL adaptor chunks oversized headers together with the body.
 
+## Primary key index write path
+
+When `InterceptorBuildParam.PKIndexLookup` is non-nil, the shard builder
+installs `InterceptorBuildParam.PKIndexGuard` to resolve per-vchannel
+`dedup.Decider` instances on the write path.
+
+- Transactional `Insert`/`Upsert` and legacy `Insert V1` are rejected as
+  unrecoverable on pkindex-enabled vchannels; intra-batch duplicate primary keys
+  are rejected with `InvalidArgument`.
+- In `handleInsertOrUpsert`, after sizing and before `AssignSegments`,
+  `buildUpsertWithCompanionDeletes` attaches companion delete PKs decided during
+  `PKIndexGuard.Acquire` by calling `message.WithUpsertDeleteEffects` without
+  mutating the original `msg`: `Insert V2` becomes a new `Upsert V2` while
+  keeping field-1 `InsertRows` bytes untouched, and `Upsert V2` appends only
+  keys not already covered by an existing `AllPartitions` delete effect
+  (preserving partition-scoped delete effects and `PartialUpdateCas`).
+  `WithUpsertDeleteEffects` also returns the normalized delete-effect byte size
+  directly, avoiding redundant projection scans.
+- Because the original `msg` is never mutated, any error or `ErrRedo` simply
+  discards the derived message. On dispatch, `shard` records the derived
+  message via `utility.SetAppendResultMessage(ctx, outMsg)` so `timetick`
+  consumes it (`utility.TakeAppendResultMessage`) for `IntoImmutableMessage`
+  (WAB / `QueryMVCC.Publish`), `MVCCManager.UpdateMVCC`, and append metrics.
+  See [Primary Key Index Write Path](../../../design-docs/design_docs/primary-key-index/write-path.md).
+
 ## Seal Policies
 
 Growing segments are sealed when any registered policy triggers. See `internal/streamingnode/server/wal/interceptors/shard/policy/seal_policy.go` for the full list of policies.

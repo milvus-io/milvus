@@ -253,7 +253,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		}
 		return nil, err
 	}
-	w.appendRateCounter.Add(int64(msg.EstimateSize()))
+	w.appendRateCounter.Add(int64(appendMetrics.Message().EstimateSize()))
 
 	var extra *anypb.Any
 	if extraAppendResult.Extra != nil {
