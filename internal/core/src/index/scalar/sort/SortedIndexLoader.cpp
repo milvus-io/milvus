@@ -233,11 +233,12 @@ ReadStringMeta(bool use_async, storage::FileSource& source) {
         result.nested = *nested;
         result.has_nested = true;
     }
-    if (version != sort_format::kStringVersion) {
+    if (!sort_format::IsSupportedStringVersion(version)) {
         ThrowInfo(Unsupported,
-                  "unsupported sorted string version {}, expected {}",
+                  "unsupported sorted string version {}, expected {} or {}",
                   version,
-                  sort_format::kStringVersion);
+                  sort_format::kStringVersion,
+                  sort_format::kStringWrappedVersion);
     }
     co_return result;
 }
@@ -818,7 +819,7 @@ SortedIndexLoader::PreparePackedState(const storage::IndexEntryDirectory&,
     if (string) {
         const auto version = ReadRequiredIndexMeta<uint32_t>(
             metadata, sort_format::kVersion.data());
-        if (version != sort_format::kStringVersion) {
+        if (!sort_format::IsSupportedStringVersion(version)) {
             ThrowInfo(
                 Unsupported, "unsupported sorted string version {}", version);
         }
