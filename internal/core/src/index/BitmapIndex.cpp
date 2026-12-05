@@ -1228,7 +1228,7 @@ BitmapIndex<T>::RangeForRoaring(const T& lower_value,
 }
 
 template <typename T>
-T
+const T&
 BitmapIndex<T>::Reverse_Lookup_InCache(size_t idx) const {
     if (is_mmap_) {
         Assert(build_mode_ == BitmapIndexBuildMode::ROARING);
@@ -1245,36 +1245,57 @@ BitmapIndex<T>::Reverse_Lookup_InCache(size_t idx) const {
 template <typename T>
 std::optional<T>
 BitmapIndex<T>::Reverse_Lookup(size_t idx) const {
+    auto* value = Reverse_Lookup_Ptr(idx);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return *value;
+}
+
+template <typename T>
+bool
+BitmapIndex<T>::Reverse_Lookup(size_t idx, T& output) const {
+    auto* value = Reverse_Lookup_Ptr(idx);
+    if (value == nullptr) {
+        return false;
+    }
+    output = *value;
+    return true;
+}
+
+template <typename T>
+const T*
+BitmapIndex<T>::Reverse_Lookup_Ptr(size_t idx) const {
     AssertInfo(is_built_, "index has not been built");
     AssertInfo(idx < total_num_rows_, "out of range of total count");
     tracer::AutoSpan span("BitmapIndex::Reverse_Lookup", tracer::GetRootSpan());
 
     if (!valid_bitset_[idx]) {
-        return std::nullopt;
+        return nullptr;
     }
 
     if (use_offset_cache_) {
-        return Reverse_Lookup_InCache(idx);
+        return &Reverse_Lookup_InCache(idx);
     }
 
     if (is_mmap_) {
         for (auto it = bitmap_info_map_.begin(); it != bitmap_info_map_.end();
              it++) {
             if (it->second.contains(idx)) {
-                return it->first;
+                return &it->first;
             }
         }
     } else {
         if (build_mode_ == BitmapIndexBuildMode::ROARING) {
             for (auto it = data_.begin(); it != data_.end(); it++) {
                 if (it->second.contains(idx)) {
-                    return it->first;
+                    return &it->first;
                 }
             }
         } else {
             for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
                 if (it->second[idx]) {
-                    return it->first;
+                    return &it->first;
                 }
             }
         }
@@ -1283,7 +1304,7 @@ BitmapIndex<T>::Reverse_Lookup(size_t idx) const {
               fmt::format(
                   "scalar bitmap index can not lookup target value of index {}",
                   idx));
-    return std::nullopt;
+    return nullptr;
 }
 
 template <typename T>

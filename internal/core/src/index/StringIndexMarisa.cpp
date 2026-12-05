@@ -812,6 +812,21 @@ StringIndexMarisa::Reverse_Lookup(size_t offset) const {
 }
 
 bool
+StringIndexMarisa::Reverse_Lookup(size_t offset, std::string& output) const {
+    tracer::AutoSpan span("StringIndexMarisa::Reverse_Lookup",
+                          tracer::GetRootSpan());
+    AssertInfo(offset < str_ids_size_, "out of range of total count");
+    if (str_ids_ptr_[offset] < 0) {
+        return false;
+    }
+    marisa::Agent agent;
+    agent.set_query(str_ids_ptr_[offset]);
+    trie_.reverse_lookup(agent);
+    output.assign(agent.key().ptr(), agent.key().length());
+    return true;
+}
+
+bool
 StringIndexMarisa::in_lexicographic_order() {
     // by default, marisa trie uses `MARISA_WEIGHT_ORDER` to build trie
     // so `predictive_search` will not iterate in lexicographic order
