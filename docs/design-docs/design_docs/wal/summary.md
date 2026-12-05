@@ -307,6 +307,10 @@ invariant failures, notify the owning RecoveryStorage once outside Summary
 locks. The owner marks the WAL unavailable through its existing fatal handler;
 it does not synchronously close the WAL from the failing task. Ordinary storage
 outages remain retryable and normal shutdown does not report a fatal failure.
+`ReadIdempotencyRecovery` checks the terminal error before planning and after
+reading chunks, including when the idempotency cache is disabled. WAL open
+therefore fails instead of accepting a partial recovery result from a terminal
+Summary.
 
 ### 3.2 Confirmation And The First Publication Of A Term
 

@@ -1,0 +1,109 @@
+package producer
+
+import (
+	"context"
+	"io"
+	"testing"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
+	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
+	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+)
+
+func producerCASUpsert(t *testing.T) message.MutableMessage {
+	t.Helper()
+	b := message.NewUpsertMessageBuilderV2().WithVChannel("test-v").
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
+		WithBody(&message.UpsertMessageBody{})
+	require.NoError(t, b.AddPartialUpdateCAS(validProducerPartialUpdateCAS()))
+	return b.MustBuildMutable()
+}
+
+func casTestProducer(t *testing.T, p *mock_producer.MockProducer) *ResumableProducer {
+	t.Helper()
+	p.EXPECT().Available().Return(make(chan struct{})).Maybe()
+	p.EXPECT().IsAvailable().Return(true).Maybe()
+	p.EXPECT().Close().Return().Maybe()
+	rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (handlerproducer.Producer, error) {
+		return p, nil
+	}, &ProducerOptions{PChannel: "test"})
+	t.Cleanup(rp.Close)
+	return rp
+}
+
+func TestCASUpsertGuardUsesOneAutocommit(t *testing.T) {
+	p := mock_producer.NewMockProducer(t)
+	want := &types.AppendResult{TimeTick: 123}
+	p.EXPECT().Append(mock.Anything, mock.MatchedBy(func(m message.MutableMessage) bool {
+		return m.MessageType() == message.MessageTypeUpsert && message.HasPartialUpdateCAS(m) && m.TxnContext() == nil
+	})).Return(want, nil).Once()
+	g := &ProduceGuard{producer: casTestProducer(t, p), msgs: []message.MutableMessage{producerCASUpsert(t)}}
+	got, err := g.commit(t.Context())
+	require.NoError(t, err)
+	require.Same(t, want, got)
+}
+
+func TestCASAutocommitDoesNotResendAmbiguousAppend(t *testing.T) {
+	for _, cause := range []error{
+		io.ErrUnexpectedEOF, context.Canceled, context.DeadlineExceeded,
+		status.NewUnknownError("request sent but no response returned"), status.NewInner("stream closed"),
+		status.NewChannelFenced("test"), status.NewOnShutdownError("recv arm closed"),
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			// The server may have committed before the response was lost. A
+			// second call would return a CAS conflict with that first write.
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, cause).Once()
+			rp := casTestProducer(t, p)
+			_, err := rp.produceInternal(t.Context(), producerCASUpsert(t))
+			require.True(t, status.IsAppendOutcomeUnknown(err), "%v", err)
+			require.ErrorIs(t, err, cause)
+		})
+	}
+}
+
+func TestCASAutocommitPreservesAdmissionRejections(t *testing.T) {
+	for _, cause := range []error{
+		status.NewPartialUpdateRetryable("conflict"),
+		status.NewSchemaVersionMismatch("schema changed"), status.NewInvalidArgument("malformed body"),
+		status.NewUnrecoverableError("malformed proof"), status.NewReplicateViolation("secondary"),
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, cause).Once()
+			_, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t))
+			require.ErrorIs(t, err, cause)
+			require.False(t, status.IsAppendOutcomeUnknown(err))
+		})
+	}
+}
+
+func TestCASAutocommitRetriesDefiniteNonAdmission(t *testing.T) {
+	for _, cause := range []error{
+		status.NewRateLimitRejected("pressure"), status.NewChannelNotExist("test"),
+		status.NewUnmatchedChannelTerm("test", 1, 2),
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, cause).Once()
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once().NotBefore(first)
+			result, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t))
+			require.NoError(t, err)
+			require.EqualValues(t, 123, result.TimeTick)
+		})
+	}
+}
+
+func TestTransactionalCASStillResendsSameBody(t *testing.T) {
+	p := mock_producer.NewMockProducer(t)
+	first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, io.ErrUnexpectedEOF).Once()
+	p.EXPECT().Append(mock.Anything, mock.Anything).Return(&types.AppendResult{TimeTick: 123}, nil).Once().NotBefore(first)
+	_, err := casTestProducer(t, p).produceInternal(t.Context(), producerCASUpsert(t).WithTxnContext(message.TxnContext{TxnID: 7}))
+	require.NoError(t, err)
+}

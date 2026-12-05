@@ -13,7 +13,21 @@ Broadcaster's ResourceKey lock. PChannel-level messages sent through the CChanne
 
 See [Message Semantic Docs](../message/message.md) for per-message lock requirements.
 
+The lock interceptor captures the active backend's effective record budget after
+acquiring the WAL lock. Shard DML checks and physical chunking reuse that value
+through the attempt; config refresh affects subsequent attempts. Redo re-enters
+the lock and captures a fresh budget, including after an intervening AlterWAL.
+The lock interceptor does not inspect message properties or clone replicated DDL.
+
 ## Local flush and replication
+
+With partial-update CAS enabled, the lock interceptor also acquires local row
+locks before TimeTick allocation. A standalone CAS Upsert locks the union of
+inserted and explicit delete PKs exclusively. Its proof and write set belong to
+one append attempt. Locks remain held through CAS validation, durable append,
+PK-version publication and TimeTick ACK/MVCC completion; redo releases them and
+repeats admission. Replicated messages bypass this local row-lock hook. See
+[CAS autocommit Upsert](../../../design-docs/design_docs/wal/partial_update_autocommit.md).
 
 Every successfully appended exclusive operation aborts transactions in its lock
 scope, regardless of their local or replicated origin. `DoAppend` explicitly

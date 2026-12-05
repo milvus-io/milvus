@@ -62,7 +62,7 @@ func TestReplicaOrFlushAppendStopsOnWALCancellation(t *testing.T) {
 	}
 }
 
-func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *testing.T) {
+func TestOversizedAppendChunksBelowInterceptorChain(t *testing.T) {
 	var persisted atomic.Int32
 	walImpls := &chunkRetryTestWALImpls{firstTimeTickWALImpls: newFirstTimeTickWALImpls(
 		func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
@@ -73,10 +73,9 @@ func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *test
 	observer := &countingAppendInterceptor{}
 	w := newFenceTestWAL(t, walImpls, observer)
 
-	const chunkBudget = 2048
+	const chunkBudget = paramtable.MinWALRecordBudget
 	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("false")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
+
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
@@ -92,7 +91,7 @@ func TestOversizedAppendWithSNChunkingDisabledUsesLegacySingleRecordPath(t *test
 	_, err := w.Append(context.Background(), msg)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), observer.calls.Load())
-	assert.Equal(t, int32(1), persisted.Load())
+	assert.Greater(t, persisted.Load(), int32(1))
 }
 
 // The WAL detaches an append from its caller: client cancellation must not
