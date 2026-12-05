@@ -367,6 +367,16 @@ func waitGateResolved(t *testing.T, c *confirmator) {
 // server, so later tests can point their own confirmator client at it.
 var embedEtcdClientPort int
 
+// embedEtcdDataDir and embedEtcdCfgFile are the data dir and config file of the
+// singleton embedded etcd server. The server is a process-wide singleton stopped
+// only in TestMain, so these outlive every test; removing them in a test's
+// Cleanup would make etcd's periodic snapshot purger (30s) crash on a missing
+// member/snap. They are cleaned up in TestMain after StopEtcdServer.
+var (
+	embedEtcdDataDir string
+	embedEtcdCfgFile string
+)
+
 // setupEmbedEtcd starts the embedded etcd server (singleton) and returns a
 // client plus the client port. The server is stopped by TestMain after all
 // tests.
@@ -393,10 +403,12 @@ initial-cluster-state: new
 `, dataDir, clientPort, clientPort, peerPort, peerPort, peerPort)
 	require.NoError(t, err)
 	require.NoError(t, cfgFile.Close())
-	t.Cleanup(func() {
-		os.RemoveAll(dataDir)
-		os.Remove(cfgFile.Name())
-	})
+	// Do not remove the data dir (or config file) here: the embedded etcd
+	// server is a singleton that keeps running after this test, so deleting its
+	// data dir would crash etcd's periodic snapshot purger. TestMain removes
+	// both after stopping the server.
+	embedEtcdDataDir = dataDir
+	embedEtcdCfgFile = cfgFile.Name()
 
 	require.NoError(t, etcdkv.InitEtcdServer(true, cfgFile.Name(), dataDir, "stdout", "error"))
 	cli, err := etcdkv.GetEmbedEtcdClient()
