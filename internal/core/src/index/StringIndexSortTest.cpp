@@ -1172,8 +1172,8 @@ TEST(StringIndexSortOffsetTableTest, AdjacentOffsetsCloserThanLengthPrefix) {
              {0, 3}, {0, 8, 8}, {0, 0xFFFFFFFEU, 1}}) {
         const auto bytes = OffsetTable(offsets);
         ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
-            static_cast<void>(StringIndexSortOffsetTable::Scan(bytes.data(),
-                                                               offsets.size()));
+            static_cast<void>(
+                StringIndexSortOffsetTable::Scan(bytes.data(), offsets.size()));
         });
     }
 }
@@ -1273,9 +1273,9 @@ TEST(StringIndexSortVersionTest, UnwrappedPayloadKeepsVersionOneBytes) {
     auto index_data = binary_set.GetByName("index_data");
     ASSERT_NE(index_data, nullptr);
     ASSERT_EQ(static_cast<size_t>(index_data->size), expected.size());
-    EXPECT_EQ(std::memcmp(
-                  index_data->data.get(), expected.data(), expected.size()),
-              0);
+    EXPECT_EQ(
+        std::memcmp(index_data->data.get(), expected.data(), expected.size()),
+        0);
 
     auto version = binary_set.GetByName("version");
     ASSERT_NE(version, nullptr);
@@ -1290,10 +1290,10 @@ TEST(StringIndexSortVersionTest, LoadAcceptsVersionOneAndTwoOnly) {
     index->Build(values.size(), values.data());
     const std::string key = "a";
 
-    for (const uint32_t version : {StringIndexSort::SERIALIZATION_VERSION,
-                                   StringIndexSort::WRAPPED_OFFSETS_VERSION,
-                                   StringIndexSort::WRAPPED_OFFSETS_VERSION +
-                                       1}) {
+    for (const uint32_t version :
+         {StringIndexSort::SERIALIZATION_VERSION,
+          StringIndexSort::WRAPPED_OFFSETS_VERSION,
+          StringIndexSort::WRAPPED_OFFSETS_VERSION + 1}) {
         for (const bool mmap : {false, true}) {
             SCOPED_TRACE(::testing::Message()
                          << "version " << version << " mmap " << mmap);
@@ -1305,9 +1305,9 @@ TEST(StringIndexSortVersionTest, LoadAcceptsVersionOneAndTwoOnly) {
 
             Config config;
             if (mmap) {
-                config[MMAP_FILE_PATH] =
-                    TestLocalPath + "string_index_sort_version_" +
-                    std::to_string(version) + ".idx";
+                config[MMAP_FILE_PATH] = TestLocalPath +
+                                         "string_index_sort_version_" +
+                                         std::to_string(version) + ".idx";
             }
             auto loaded = CreateStringIndexSort({});
             if (version == StringIndexSort::WRAPPED_OFFSETS_VERSION + 1) {
@@ -1391,9 +1391,8 @@ WriteSparsePayload(int fd,
         const auto at = string_data + section;
         write_u32(at, static_cast<uint32_t>(values[i].length));
         write_at(at + sizeof(uint32_t), &values[i].first, 1);
-        write_at(at + sizeof(uint32_t) + values[i].length - 1,
-                 &values[i].last,
-                 1);
+        write_at(
+            at + sizeof(uint32_t) + values[i].length - 1, &values[i].last, 1);
         section += sizeof(uint32_t) + values[i].length;
     }
     const size_t posting_offsets = string_data + section;
@@ -1512,9 +1511,9 @@ TEST(StringIndexSortOver4GiBTest, MmapStringSectionWithWrappedOffsets) {
                       .value_or("<null>"),
                   expected);
     }
-    EXPECT_FALSE(impl.Reverse_Lookup(
-                         6, kRows, valid, idx_to_offsets.data(), kRows)
-                     .has_value());
+    EXPECT_FALSE(
+        impl.Reverse_Lookup(6, kRows, valid, idx_to_offsets.data(), kRows)
+            .has_value());
 }
 
 TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
@@ -1523,8 +1522,7 @@ TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
     // first posting list is a hole of kMaxRows row ids that is never read.
     const std::vector<SparseValue> values{
         {1, 'a', 'a'}, {1, 'b', 'b'}, {1, 'c', 'c'}};
-    const std::vector<SparsePosting> postings{
-        {kMaxRows, 0}, {1, 1}, {1, 2}};
+    const std::vector<SparsePosting> postings{{kMaxRows, 0}, {1, 1}, {1, 2}};
     constexpr size_t kRows = 3;
 
     StringIndexSortSparseFile file("string_index_sort_over_4gib_postings.idx");
@@ -1548,10 +1546,9 @@ TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
               (Rows{1, 2}));
     EXPECT_EQ(SetRows(impl.Range("a", milvus::OpType::GreaterThan, kRows)),
               (Rows{1, 2}));
-    EXPECT_EQ(
-        impl.Reverse_Lookup(2, kRows, valid, idx_to_offsets.data(), kRows)
-            .value_or("<null>"),
-        "c");
+    EXPECT_EQ(impl.Reverse_Lookup(2, kRows, valid, idx_to_offsets.data(), kRows)
+                  .value_or("<null>"),
+              "c");
 }
 
 TEST(StringIndexSortOver4GiBTest, LargePayloadWithBrokenOffsetTable) {
