@@ -227,7 +227,8 @@ BuildJsonStatsIndex(const std::vector<std::string>& json_strings,
                     int64_t field_id,
                     int64_t build_id,
                     int64_t version_id,
-                    const std::vector<uint8_t>* valid_data = nullptr) {
+                    const std::vector<uint8_t>* valid_data = nullptr,
+                    size_t max_batch_bytes = kJsonStatsMaxBatchBytes) {
     std::vector<milvus::Json> data;
     data.reserve(json_strings.size());
     for (const auto& s : json_strings) {
@@ -283,7 +284,14 @@ BuildJsonStatsIndex(const std::vector<std::string>& json_strings,
     Config build_config;
     build_config[INSERT_FILES_KEY] = std::vector<std::string>{log_path};
 
-    auto builder = std::make_shared<JsonKeyStats>(ctx, false);
+    auto builder = std::make_shared<JsonKeyStats>(
+        ctx,
+        false,
+        /*json_stats_max_shredding_columns=*/1024,
+        /*json_stats_shredding_ratio_threshold=*/0.3,
+        /*json_stats_write_batch_size=*/81920,
+        TANTIVY_INDEX_LATEST_VERSION,
+        max_batch_bytes);
     builder->Build(build_config);
 
     auto create_index_result = builder->Upload(build_config);
@@ -2013,4 +2021,42 @@ TEST(JsonStatsExecPathTest, TypedArrayIndexWinsOverJsonStatsForContains) {
     ExecPathProbe<exec::PhyJsonContainsFilterExpr> unsafe_phy(
         {}, unsafe, "contains-probe", nullptr, f.segment.get(), f.n, f.n, 0);
     EXPECT_EQ(unsafe_phy.Path(), exec::ExprExecPath::JsonStats);
+}
+
+TEST(JsonStatsBuildBatchBytesTest, ByteLimitedBuildKeepsRowOrder) {
+    // A 64-byte limit closes a batch after every row or two, so the stats are
+    // written as many row groups and must still read back in row order.
+    constexpr int64_t kRows = 2000;
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    std::vector<std::string> documents;
+    documents.reserve(kRows);
+    for (int64_t row = 0; row < kRows; ++row) {
+        documents.push_back(fmt::format(
+            R"({{"n": {}, "s": "value-{}", "o": {{"k{}": {}}}}})",
+            row,
+            row,
+            row % 7,
+            row));
+    }
+    auto built_index = BuildJsonStatsIndex(documents,
+                                           json_fid,
+                                           TestLocalPath,
+                                           1901,
+                                           2901,
+                                           3901,
+                                           json_fid.get(),
+                                           5901,
+                                           1,
+                                           nullptr,
+                                           /*max_batch_bytes=*/64);
+    auto stats = LoadBuiltJsonStatsIndex(built_index);
+    const auto field = stats->GetShreddingField("/n", JSONType::INT64);
+    ASSERT_FALSE(field.empty());
+    for (const int64_t expected : {int64_t{0}, kRows / 2, kRows - 1}) {
+        const auto result = ReadJsonStatsInt64Equal(
+            *stats, field, expected, static_cast<size_t>(kRows));
+        EXPECT_EQ(result.count(), 1);
+        EXPECT_TRUE(result[expected]);
+    }
 }
