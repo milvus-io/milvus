@@ -406,7 +406,7 @@ func TestBuildReshardTaskPlanDerivesExecutionInput(t *testing.T) {
 		Files: []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.json"}}, {Id: 2, Paths: []string{"b.json"}}},
 	}}
 	task := &datapb.ReshardTask{JobId: 1, TaskId: 10, CollectionId: 2, FileIds: []int64{2}}
-	plan, err := reshardPlan(job, task, getImportV3Config())
+	plan, err := reshardPlan(job, task, getImportV3Config(), 0, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.GetCollectionId())
 	require.Len(t, plan.GetFiles(), 1)
@@ -417,7 +417,7 @@ func TestBuildReshardTaskPlanDerivesExecutionInput(t *testing.T) {
 	require.Greater(t, plan.GetFragmentSize(), int64(0))
 
 	task.FileIds = []int64{9}
-	_, err = reshardPlan(job, task, getImportV3Config())
+	_, err = reshardPlan(job, task, getImportV3Config(), 0, 0)
 	require.Error(t, err)
 }
 
@@ -443,7 +443,7 @@ func TestCreateReshardTaskRejectsInvalidFragmentSize(t *testing.T) {
 
 	for _, invalid := range []string{"0", "", "not-a-number", "-4"} {
 		paramtable.Get().Save(liveKey, invalid)
-		_, err := reshardPlan(job, task, getImportV3Config())
+		_, err := reshardPlan(job, task, getImportV3Config(), 0, 0)
 		require.Error(t, err, "value=%q", invalid)
 		require.Contains(t, err.Error(), "fragmentSizeInMB")
 
