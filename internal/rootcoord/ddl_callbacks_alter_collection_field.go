@@ -136,7 +136,7 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		propertyKeys = append(propertyKeys, prop.GetKey())
 	}
 	propertyKeys = append(propertyKeys, req.GetDeleteKeys()...)
-	if err := schemautil.RejectStructSubFieldOriginMarkerKeys(req.GetFieldName(), propertyKeys...); err != nil {
+	if err := schemautil.RejectInternalFieldTypeParamKeys(req.GetFieldName(), propertyKeys...); err != nil {
 		return err
 	}
 	// Check struct targets before the no-change shortcut below, so a rejected

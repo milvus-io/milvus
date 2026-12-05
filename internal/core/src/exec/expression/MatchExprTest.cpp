@@ -57,6 +57,7 @@
 #include "gtest/gtest.h"
 #include "index/Index.h"
 #include "index/InvertedIndexTantivy.h"
+#include "index/TextMatchIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
@@ -4770,3 +4771,356 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<IntTypeTestParam>& info) {
         return info.param.type_name;
     });
+
+class MatchExprStructText : public ::testing::TestWithParam<bool> {};
+
+TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(GetParam());
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+    const std::vector<std::vector<std::string>> texts = {
+        {"new", "york"}, {"new york", "new york"}, {}, {"new york", "x"}, {}};
+    const int64_t n = texts.size();
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<proto::schema::ScalarField> bodies(n), scores(n);
+    for (int64_t i = 0; i < n; ++i) {
+        auto* strings = bodies[i].mutable_string_data();
+        auto* integers = scores[i].mutable_int_data();
+        for (size_t j = 0; j < texts[i].size(); ++j) {
+            if (GetParam()) {
+                bodies[i].add_valid_data(!(i == 3 && j == 1));
+            }
+            strings->add_data(texts[i][j]);
+            integers->add_data(i == 3 && j == 0 ? 0 : 1);
+        }
+    }
+    auto insert = std::make_unique<InsertRecordProto>();
+    insert->set_num_rows(n);
+    auto* fields = insert->mutable_fields_data();
+    fields->AddAllocated(
+        CreateDataArrayFrom(ids.data(), nullptr, n, (*schema)[pk]).release());
+    fields->AddAllocated(
+        CreateDataArrayFrom(bodies.data(), nullptr, n, (*schema)[body])
+            .release());
+    fields->AddAllocated(
+        CreateDataArrayFrom(scores.data(), nullptr, n, (*schema)[score])
+            .release());
+    GeneratedData generated;
+    generated.raw_ = insert.release();
+    generated.schema_ = schema;
+    generated.row_ids_ = ids;
+    generated.timestamps_.assign(ids.begin(), ids.end());
+    ScopedSchemaHandle handle(*schema);
+    for (bool sealed : {false, true}) {
+        SCOPED_TRACE(sealed);
+        std::unique_ptr<SegmentInternalInterface> segment;
+        if (sealed) {
+            if (GetParam()) {
+                // Element-nullable arrays are written as native lists in Storage V3.
+                auto storage_proto = schema->ToProto();
+                for (auto [id, name] :
+                     {std::pair{RowFieldID, "RowID"},
+                      std::pair{TimestampFieldID, "Timestamp"}}) {
+                    auto* system = storage_proto.add_fields();
+                    system->set_fieldid(id.get());
+                    system->set_name(name);
+                    system->set_data_type(proto::schema::DataType::Int64);
+                }
+                auto storage_schema = Schema::ParseFrom(storage_proto);
+                arrow::Int64Builder id_builder;
+                ASSERT_TRUE(id_builder.AppendValues(ids).ok());
+                auto ids_column = id_builder.Finish().ValueOrDie();
+                auto strings = std::make_shared<arrow::StringBuilder>();
+                arrow::ListBuilder list(arrow::default_memory_pool(),
+                                        strings,
+                                        GetArrowDataType((*schema)[body]));
+                arrow::BinaryBuilder score_builder;
+                for (int64_t i = 0; i < n; ++i) {
+                    ASSERT_TRUE(list.Append().ok());
+                    for (size_t j = 0; j < texts[i].size(); ++j) {
+                        ASSERT_TRUE((bodies[i].valid_data(j)
+                                         ? strings->Append(texts[i][j])
+                                         : strings->AppendNull())
+                                        .ok());
+                    }
+                    ASSERT_TRUE(
+                        score_builder.Append(scores[i].SerializeAsString())
+                            .ok());
+                }
+                auto body_column = list.Finish().ValueOrDie();
+                auto score_column = score_builder.Finish().ValueOrDie();
+                arrow::ArrayVector columns;
+                for (const auto id : storage_schema->get_field_ids()) {
+                    columns.push_back(
+                        id == body ? body_column
+                                   : (id == score ? score_column : ids_column));
+                }
+                auto batch = arrow::RecordBatch::Make(
+                    storage_schema->ConvertToLoonArrowSchema(),
+                    n,
+                    std::move(columns));
+                const auto path = TestRemotePath + "/struct-text";
+                auto version = test::WriteRecordBatchesToV3(
+                    storage_schema,
+                    path,
+                    {batch},
+                    test::GenerateColumnGroupPattern(storage_schema));
+                proto::segcore::SegmentLoadInfo info;
+                info.set_collectionid(1);
+                info.set_partitionid(2);
+                info.set_segmentid(3);
+                info.set_storageversion(STORAGE_V3);
+                info.set_num_of_rows(n);
+                info.set_manifest_path(nlohmann::json{
+                    {"base_path", path},
+                    {"ver", version}}.dump());
+                auto loaded =
+                    CreateSealedSegment(storage_schema, empty_index_meta, 3);
+                loaded->SetLoadInfo(info);
+                tracer::TraceContext trace;
+                loaded->Load(trace, nullptr);
+                segment = std::move(loaded);
+            } else {
+                auto loaded =
+                    CreateSealedWithFieldDataLoaded(schema, generated);
+                loaded->CreateTextIndex(body);
+                segment = std::move(loaded);
+            }
+        } else {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            growing->PreInsert(n);
+            growing->Insert(
+                0, n, ids.data(), generated.timestamps_.data(), generated.raw_);
+            auto idx = growing->GetTextIndex(nullptr, body);
+            idx.get()->Commit();
+            idx.get()->Reload();
+            segment = std::move(growing);
+        }
+        const std::vector<std::pair<std::string, std::vector<bool>>> cases{
+            {R"(match_any(reviews, phrase_match($[body], "new york", 99)))",
+             {false, true, false, true, false}},
+            {R"(match_all(reviews, text_match($[body], "new")))",
+             {false, true, true, false, true}},
+            {R"(match_exact(reviews, phrase_match($[body], "new york"), threshold=2))",
+             {false, true, false, false, false}},
+            {R"(match_least(reviews, text_match($[body], "new york", minimum_should_match=2), threshold=1))",
+             {false, true, false, true, false}},
+            {R"(match_most(reviews, text_match($[body], "york"), threshold=0))",
+             {false, false, true, false, true}},
+            {R"(match_any(reviews, not text_match($[body], "new")))",
+             {true, false, false, !GetParam(), false}},
+            {R"(match_any(reviews, $[score] == 1 && phrase_match($[body], "new york")))",
+             {false, true, false, false, false}},
+            {R"(match_any(reviews, text_match_fuzzy($[body], "yorl", max_edit_distance=1)))",
+             {true, true, false, true, false}},
+            {R"(match_any(reviews, text_match_fuzzy($[body], "yorl", max_edit_distance=0)))",
+             {false, false, false, false, false}},
+        };
+        for (const auto& [query, expected] : cases) {
+            SCOPED_TRACE(query);
+            auto bytes = handle.Parse(query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            auto hits = ExecuteQueryExpr(node, segment.get(), n, MAX_TIMESTAMP);
+            ASSERT_EQ(hits.size(), n);
+            for (int64_t i = 0; i < n; ++i)
+                EXPECT_EQ(bool(hits[i]), expected[i]);
+
+            exec::OffsetVector offsets{3, 1, 3, 2, 0};
+            auto batch = test::gen_filter_res(
+                node.get(), segment.get(), n, MAX_TIMESTAMP, &offsets);
+            ASSERT_EQ(batch->size(), offsets.size());
+            TargetBitmapView selected(batch->GetRawData(), batch->size());
+            for (size_t i = 0; i < offsets.size(); ++i)
+                EXPECT_EQ(bool(selected[i]), expected[offsets[i]]);
+        }
+    }
+}
+
+TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(GetParam());
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+
+    auto make_insert = [&](const std::vector<int64_t>& ids,
+                           const std::vector<std::vector<std::string>>& texts,
+                           const std::vector<std::vector<int32_t>>& scores_in) {
+        const auto count = static_cast<int64_t>(ids.size());
+        std::vector<proto::schema::ScalarField> bodies(count), scores(count);
+        for (int64_t i = 0; i < count; ++i) {
+            auto* strings = bodies[i].mutable_string_data();
+            auto* integers = scores[i].mutable_int_data();
+            for (size_t j = 0; j < texts[i].size(); ++j) {
+                if (GetParam()) {
+                    bodies[i].add_valid_data(true);
+                }
+                strings->add_data(texts[i][j]);
+                integers->add_data(scores_in[i][j]);
+            }
+        }
+        auto insert = std::make_unique<InsertRecordProto>();
+        insert->set_num_rows(count);
+        auto* fields = insert->mutable_fields_data();
+        fields->AddAllocated(
+            CreateDataArrayFrom(ids.data(), nullptr, count, (*schema)[pk])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(bodies.data(), nullptr, count, (*schema)[body])
+                .release());
+        fields->AddAllocated(
+            CreateDataArrayFrom(scores.data(), nullptr, count, (*schema)[score])
+                .release());
+        return insert;
+    };
+
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+
+    // Batch 1 (2 rows, 2 elements): force commit and reset commit clock so
+    // the next batch stays uncommitted within the 200ms growing window.
+    std::vector<int64_t> ids1{0, 1};
+    std::vector<Timestamp> ts1{0, 1};
+    auto insert1 = make_insert(ids1, {{"alpha"}, {"new york"}}, {{1}, {1}});
+    growing->PreInsert(2);
+    growing->Insert(0, 2, ids1.data(), ts1.data(), insert1.get());
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+        ASSERT_EQ(idx.get()->Count(), 2);
+    }
+
+    // Batch 2 (2 rows, 3 elements): visible in active_count (4), uncommitted.
+    std::vector<int64_t> ids2{2, 3};
+    std::vector<Timestamp> ts2{2, 3};
+    auto insert2 =
+        make_insert(ids2, {{"new york"}, {"new york", "x"}}, {{1}, {1, 1}});
+    growing->PreInsert(2);
+    growing->Insert(2, 2, ids2.data(), ts2.data(), insert2.get());
+    ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    const std::vector<std::pair<std::string, std::vector<bool>>> cases{
+        {R"(not match_any(reviews, text_match($[body], "new")))",
+         {true, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "new"), threshold=0))",
+         {true, false, false, false}},
+        {R"(match_exact(reviews, text_match($[body], "new"), threshold=0))",
+         {true, false, false, false}},
+        {R"(not match_all(reviews, text_match($[body], "new")))",
+         {true, false, false, true}},
+        {R"(match_any(reviews, text_match($[body], "new")))",
+         {false, true, true, true}},
+        {R"(match_any(reviews, $[score] == 1 && text_match($[body], "new")))",
+         {false, true, true, true}},
+        {R"(match_any(reviews, not text_match($[body], "new")))",
+         {true, false, false, true}},
+    };
+
+    ScopedSchemaHandle handle(*schema);
+    // Phase A: within the 200ms commit window, uncommitted rows 2 & 3 must stay
+    // UNKNOWN (value=false, valid=false) and never false-positive.
+    for (const auto& [query, expected] : cases) {
+        SCOPED_TRACE("uncommitted: " + query);
+        auto bytes = handle.Parse(query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        ASSERT_EQ(hits.size(), 4);
+        EXPECT_EQ(bool(hits[0]), expected[0]);
+        EXPECT_EQ(bool(hits[1]), expected[1]);
+        EXPECT_FALSE(bool(hits[2]));
+        EXPECT_FALSE(bool(hits[3]));
+
+        exec::OffsetVector offsets{3, 1, 2, 0};
+        auto batch = test::gen_filter_res(
+            node.get(), growing.get(), 4, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(batch->size(), offsets.size());
+        TargetBitmapView data(batch->GetRawData(), batch->size());
+        TargetBitmapView valid(batch->GetValidRawData(), batch->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            if (offsets[i] < 2) {
+                EXPECT_TRUE(bool(valid[i]));
+                EXPECT_EQ(bool(data[i]), expected[offsets[i]]);
+            } else {
+                EXPECT_FALSE(bool(valid[i]));
+                EXPECT_FALSE(bool(data[i]));
+            }
+        }
+    }
+    ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    // Phase B: after the 200ms interval passes, commit/reload makes all 5
+    // elements visible and all rows definite.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    for (size_t idx_case = 0; idx_case < cases.size(); ++idx_case) {
+        const auto& [query, expected] = cases[idx_case];
+        SCOPED_TRACE("committed: " + query);
+        auto bytes = handle.Parse(query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        if (idx_case == 0) {
+            ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 5);
+        }
+        ASSERT_EQ(hits.size(), 4);
+        for (int64_t i = 0; i < 4; ++i) {
+            EXPECT_EQ(bool(hits[i]), expected[i]);
+        }
+
+        exec::OffsetVector offsets{3, 1, 2, 0};
+        auto batch = test::gen_filter_res(
+            node.get(), growing.get(), 4, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(batch->size(), offsets.size());
+        TargetBitmapView data(batch->GetRawData(), batch->size());
+        TargetBitmapView valid(batch->GetValidRawData(), batch->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_TRUE(bool(valid[i]));
+            EXPECT_EQ(bool(data[i]), expected[offsets[i]]);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageFormats,
+                         MatchExprStructText,
+                         ::testing::Bool());

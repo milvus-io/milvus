@@ -30,6 +30,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <unordered_set>
 #include "common/FastMem.h"
 
 #include "arrow/array/builder_binary.h"
@@ -1614,12 +1615,14 @@ FetchFieldData(ChunkManager* cm, const std::vector<std::string>& remote_files) {
 }
 
 std::vector<FieldDataPtr>
-GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
-                           int64_t field_id,
-                           DataType data_type,
-                           DataType element_type,
-                           int64_t dim,
-                           milvus_storage::ArrowFileSystemPtr fs) {
+GetFieldDatasFromStorageV2(
+    std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    std::optional<proto::schema::TypeSchema> array_type) {
     AssertInfo(remote_files.size() > 0, "[StorageV2] remote files size is 0");
     std::vector<FieldDataPtr> field_data_list;
 
@@ -1734,7 +1737,7 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
 
         // create a schema with only the field id
         auto field_schema = reader->schema()->field(col_offset)->Copy();
-        if (data_type == DataType::ARRAY &&
+        if (!array_type.has_value() && data_type == DataType::ARRAY &&
             field_schema->type()->id() == arrow::Type::LIST) {
             const auto outer =
                 std::static_pointer_cast<arrow::ListType>(field_schema->type());
@@ -1789,7 +1792,8 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
                                              element_type,
                                              field_schema->nullable(),
                                              dim,
-                                             num_rows);
+                                             num_rows,
+                                             array_type);
                 for (const auto& chunked_array : chunked_arrays) {
                     field_data->FillFieldData(chunked_array);
                 }
@@ -1993,7 +1997,8 @@ IterateFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes) {
+    int64_t max_inflight_bytes,
+    std::optional<proto::schema::TypeSchema> array_type) {
     AssertInfo(max_inflight_bytes > 0,
                "max_inflight_bytes must be positive, got {}",
                max_inflight_bytes);
@@ -2289,6 +2294,7 @@ IterateFieldDataFromManifest(
                                           dim,
                                           nullable,
                                           normalize_field_meta,
+                                          array_type,
                                           num_rows]() -> FieldDataPtr {
             auto raw_column = batch->GetColumnByName(column_name);
             if (is_external) {
@@ -2302,8 +2308,12 @@ IterateFieldDataFromManifest(
             }
             auto chunked_array =
                 std::make_shared<arrow::ChunkedArray>(raw_column);
-            auto field_data = CreateFieldData(
-                data_type_v, element_type_v, nullable, dim, num_rows);
+            auto field_data = CreateFieldData(data_type_v,
+                                              element_type_v,
+                                              nullable,
+                                              dim,
+                                              num_rows,
+                                              array_type);
             field_data->FillFieldData(chunked_array);
             return field_data;
         });
@@ -2360,7 +2370,8 @@ GetFieldDatasFromManifest(
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
-    std::optional<StorageColumnMapping> storage_column_mapping) {
+    std::optional<StorageColumnMapping> storage_column_mapping,
+    std::optional<proto::schema::TypeSchema> array_type) {
     std::vector<FieldDataPtr> field_datas;
     IterateFieldDataFromManifest(
         manifest_path,
@@ -2377,7 +2388,8 @@ GetFieldDatasFromManifest(
         // would only pin extra source arrow batches on top of the full
         // column. Keep it small; overlap still happens, the peak does not
         // grow by half a gigabyte per concurrent build.
-        kAccumulatingInflightBytes);
+        kAccumulatingInflightBytes,
+        std::move(array_type));
     return field_datas;
 }
 
@@ -2559,6 +2571,128 @@ GetTextFieldDatasFromManifest(
     return field_datas;
 }
 
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling) {
+    AssertInfo(
+        meta.is_struct_varchar() && meta.is_element_nullable(),
+        "missing text elements require an element-nullable struct child");
+    AssertInfo(sibling != nullptr, "missing struct text sibling batch is null");
+    const int64_t rows = sibling->Length();
+    if (rows == 0) {
+        return 0;
+    }
+    const auto sibling_type = sibling->get_data_type();
+    const bool native_array =
+        sibling_type == DataType::ARRAY &&
+        dynamic_cast<const FieldData<ArrayValue>*>(sibling.get()) != nullptr;
+    const ArrayValue* array_values =
+        native_array ? static_cast<const ArrayValue*>(sibling->Data())
+                     : nullptr;
+    const Array* legacy_arrays =
+        (sibling_type == DataType::ARRAY && !native_array)
+            ? static_cast<const Array*>(sibling->Data())
+            : nullptr;
+    const FieldData<VectorArray>* vector_array = nullptr;
+    const VectorArray* vec_arrays = nullptr;
+    int64_t valid_rows = 0;
+    if (sibling_type == DataType::ARRAY) {
+    } else if (sibling_type == DataType::VECTOR_ARRAY) {
+        vector_array =
+            dynamic_cast<const FieldData<VectorArray>*>(sibling.get());
+        AssertInfo(vector_array != nullptr,
+                   "struct text shape source has incompatible vector array "
+                   "field data");
+        valid_rows = vector_array->get_valid_rows();
+        vec_arrays = static_cast<const VectorArray*>(sibling->Data());
+    } else {
+        ThrowInfo(DataFormatBroken,
+                  "struct text shape source has incompatible type {}",
+                  sibling_type);
+    }
+
+    const uint8_t* valid_data =
+        sibling->IsNullable() ? sibling->ValidData() : nullptr;
+    AssertInfo(!sibling->IsNullable() || valid_data != nullptr,
+               "nullable struct text sibling batch has no validity bitmap");
+
+    int64_t elements = 0;
+    for (int64_t row = 0, physical_row = 0; row < rows; ++row) {
+        if (valid_data != nullptr &&
+            ((valid_data[row >> 3] >> (row & 0x07)) & 1) == 0) {
+            if (!meta.is_nullable()) {
+                ThrowInfo(DataFormatBroken,
+                          "non-nullable struct text field {} has null sibling "
+                          "row {}",
+                          meta.get_id().get(),
+                          row);
+            }
+            continue;
+        }
+        if (sibling_type == DataType::ARRAY) {
+            elements += native_array ? array_values[row].size()
+                                     : legacy_arrays[row].length();
+        } else {
+            // FieldDataVectorArrayImpl compacts valid rows in data_ without
+            // overriding RawValue, so read via physical valid-row index.
+            AssertInfo(physical_row < valid_rows,
+                       "vector array sibling valid row count mismatch");
+            elements += vec_arrays[physical_row++].length();
+        }
+    }
+    return elements;
+}
+
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings) {
+    AssertInfo(loon_ffi_properties != nullptr,
+               "manifest reader properties are missing");
+    auto loon_manifest = GetLoonManifest(manifest_path, loon_ffi_properties);
+    const auto& column_groups = loon_manifest->columnGroups();
+    std::unordered_set<std::string> present_columns;
+    for (size_t i = 0; i < column_groups.size(); ++i) {
+        const auto& group = column_groups[i];
+        present_columns.insert(group->columns.begin(), group->columns.end());
+    }
+    if (present_columns.empty()) {
+        ThrowInfo(
+            DataFormatBroken,
+            "struct text-index source manifest contains no physical fields");
+    }
+    const auto field_id_mapping = ReadMilvusTableFieldIdMapping(column_groups);
+    for (const auto& candidate : candidates) {
+        std::string column_name;
+        if (field_id_mapping != nullptr) {
+            const auto mapped =
+                field_id_mapping->physical_columns.find(candidate.fieldid());
+            if (mapped == field_id_mapping->physical_columns.end()) {
+                continue;
+            }
+            column_name = mapped->second;
+        } else {
+            const auto it = storage_column_mappings.find(candidate.fieldid());
+            if (it != storage_column_mappings.end() &&
+                !it->second.storage_column_name.empty()) {
+                column_name = it->second.storage_column_name;
+            } else if (!candidate.external_field().empty()) {
+                column_name = candidate.external_field();
+            } else {
+                column_name = std::to_string(candidate.fieldid());
+            }
+        }
+        if (present_columns.count(column_name) > 0) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<FieldDataPtr>
 CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
                            const Config& config) {
@@ -2570,6 +2704,17 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
             .value_or(0);
     for (auto& field_data : field_datas) {
         lack_binlog_rows -= field_data->get_num_rows();
+    }
+
+    const auto& field_schema = file_manager->GetFieldDataMeta().field_schema;
+    if (index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false) &&
+        field_schema.data_type() == proto::schema::DataType::Array &&
+        IsStructSubField(field_schema.name()) && lack_binlog_rows != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "struct text field {} does not cover every segment row; "
+                  "missing row positions are unknown",
+                  field_schema.fieldid());
     }
 
     if (lack_binlog_rows > 0) {

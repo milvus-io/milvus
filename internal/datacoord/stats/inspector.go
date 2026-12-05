@@ -240,13 +240,7 @@ func (si *Inspector) triggerTextStatsTask() {
 		if !si.canSubmitStatsTask(indexpb.StatsSubJob_TextIndexJob) {
 			return
 		}
-		needTriggerFieldIDs := make([]UniqueID, 0)
-		for _, field := range collection.Schema.GetFields() {
-			if !typeutil.IsTextMatchEnabled(field) {
-				continue
-			}
-			needTriggerFieldIDs = append(needTriggerFieldIDs, field.GetFieldID())
-		}
+		needTriggerFieldIDs := statsTaskFieldIDs(collection.Schema, indexpb.StatsSubJob_TextIndexJob)
 		// needDoTextIndex is false for every segment once there is no field to
 		// index, so skip the collection before scanning all of its segments.
 		if len(needTriggerFieldIDs) == 0 {
@@ -528,7 +522,7 @@ func statsTaskFieldIDs(schema *schemapb.CollectionSchema, subJobType indexpb.Sta
 	}
 
 	fieldIDs := make([]int64, 0)
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if predicate(field) {
 			fieldIDs = append(fieldIDs, field.GetFieldID())
 		}

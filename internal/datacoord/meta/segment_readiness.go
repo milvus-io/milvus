@@ -90,6 +90,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		if typeutil.IsVectorType(field.GetDataType()) {
 			vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 		}
+	}
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
