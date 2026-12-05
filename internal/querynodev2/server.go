@@ -143,6 +143,8 @@ type QueryNode struct {
 	distDeltaTracker *dataDistributionDeltaTracker
 
 	metricsRequest *metricsinfo.MetricsRequest
+
+	allocateTimestamp func(context.Context) (uint64, error)
 }
 
 // NewQueryNode will return a QueryNode with abnormal state.
@@ -605,6 +607,11 @@ func (node *QueryNode) UpdateStateCode(code commonpb.StateCode) {
 // SetEtcdClient assigns parameter client to its member etcdCli
 func (node *QueryNode) SetEtcdClient(client *clientv3.Client) {
 	node.etcdCli = client
+}
+
+// SetTimestampAllocator supplies fresh timestamps for growing segment retirement.
+func (node *QueryNode) SetTimestampAllocator(allocate func(context.Context) (uint64, error)) {
+	node.allocateTimestamp = allocate
 }
 
 func (node *QueryNode) GetAddress() string {
