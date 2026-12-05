@@ -140,11 +140,12 @@ func TestPartitionDeleteNoopInputs(t *testing.T) {
 	patch := mockey.Mock((*growingSegment).applyDelete).Return(context.Canceled).Build()
 	defer patch.UnPatch()
 	ctx := context.Background()
-	require.NoError(t, r.applyDeleteRequest(ctx, 100, nil))
-	require.NoError(t, r.applyDeleteRequest(ctx, 100, &msgpb.DeleteRequest{
+	empty := message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).WithBody(&msgpb.DeleteRequest{
 		PartitionID: 10,
 		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
-	}))
+	}).MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(100))
+	require.NoError(t, r.applyLiveDeleteMessage(ctx, empty))
 	require.NoError(t, r.applyTransformLogEntry(ctx, nil))
 	require.NoError(t, r.applyTransformLogEntry(ctx, &streamingpb.TransformLogEntry{}))
 	require.Zero(t, patch.Times(), "empty deletes must not reach segcore")

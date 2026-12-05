@@ -94,7 +94,9 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 			require.Len(t, (*batches)[2].Entries, 1)
 			require.Equal(t, uint64(130), (*batches)[2].Entries[0].GetTimeTick())
 			require.Len(t, *tasks, 3, "the small post-boundary tail must not be forced")
-			require.Equal(t, deleteBytes(walDelete(150)), m.pendingBytes)
+			size, err := deleteBytes(context.Background(), walDelete(150))
+			require.NoError(t, err)
+			require.Equal(t, size, m.pendingBytes)
 			m.RequestPersistThrough(150)
 			require.NoError(t, (*tasks)[3].Execute(context.Background()))
 			require.Zero(t, m.pendingBytes)
@@ -135,7 +137,7 @@ func TestWALMaterializerImplicitTriggersKeepBatching(t *testing.T) {
 func walObserve(m *WALMaterializer, tracker *messageack.Tracker, msg message.ImmutableMessage) {
 	owner := tracker.Track(msg)
 	retained := owner.Clone()
-	m.ObserveMessage(retained)
+	m.ObserveMessage(context.Background(), retained)
 	retained.Release()
 	owner.Release()
 }
