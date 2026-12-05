@@ -212,13 +212,8 @@ func (sd *shardDelegator) ProcessInsert(insertRecords map[int64]*InsertData) {
 
 		if newGrowingSegment {
 			sd.growingSegmentLock.Lock()
-			// Forbid create growing segment in excluded segment
-			// 	(Now excluded ts may not worked for growing segment with multiple partition.
-			//	Because use checkpoint ts as excluded ts when add excluded, but it may less than last message ts.
-			//	And cause some invalid message not filtered out and create growing again.
-			//	So we forbid all segment in excluded segment create here.)
-			// TODO:
-			//	Use right ts when add excluded segment. And Verify with insert ts here.
+			// Recheck under the same lock as retirement: an insert can already
+			// be queued downstream when the target changes.
 			if ok := sd.VerifyExcludedSegments(segmentID, 0); !ok {
 				log.Warn(context.TODO(), "try to insert data into released segment, skip it", mlog.FieldSegmentID(segmentID))
 				sd.growingSegmentLock.Unlock()
@@ -1311,6 +1306,11 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 		sealed = lo.Map(req.GetSegmentIDs(), convertSealed)
 	}
 
+	if len(growing) > 0 {
+		sd.growingSegmentLock.Lock()
+		sd.tombstones.retire(req.GetSegmentIDs())
+		sd.growingSegmentLock.Unlock()
+	}
 	signal := sd.distribution.RemoveDistributions(sealed, growing)
 	// wait cleared signal
 	<-signal
@@ -1318,17 +1318,6 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 	if len(growing) > 0 {
 		sd.growingSegmentLock.Lock()
 	}
-	// when we try to release a segment, add it to pipeline's exclude list first
-	// in case of consumed it's growing segment again
-	droppedInfos := lo.SliceToMap(req.GetSegmentIDs(), func(id int64) (int64, uint64) {
-		if req.GetCheckpoint() == nil {
-			return id, typeutil.MaxTimestamp
-		}
-
-		return id, req.GetCheckpoint().GetTimestamp()
-	})
-	sd.AddExcludedSegments(droppedInfos)
-
 	var releaseErr error
 	if !force {
 		worker, err := sd.workerManager.GetWorker(ctx, targetNodeID)
@@ -1359,6 +1348,10 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 }
 
 func (sd *shardDelegator) SyncTargetVersion(action *querypb.SyncAction, partitions []int64) {
+	sd.growingSegmentLock.Lock()
+	sd.tombstones.retire(action.GetSealedInTarget())
+	sd.tombstones.retire(action.GetDroppedInTarget())
+	sd.growingSegmentLock.Unlock()
 	sd.distribution.SyncTargetVersion(action, partitions)
 	// clean delete buffer after distribution becomes serviceable
 	if sd.distribution.queryView.Serviceable() {
@@ -1404,7 +1397,7 @@ func (sd *shardDelegator) AddExcludedSegments(excludeInfo map[int64]uint64) {
 }
 
 func (sd *shardDelegator) VerifyExcludedSegments(segmentID int64, ts uint64) bool {
-	return sd.excludedSegments.Verify(segmentID, ts)
+	return !sd.tombstones.contains(segmentID) && sd.excludedSegments.Verify(segmentID, ts)
 }
 
 func (sd *shardDelegator) TryCleanExcludedSegments(ts uint64) {
