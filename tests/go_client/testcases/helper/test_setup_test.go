@@ -197,6 +197,36 @@ func TestManagementBaseURL(t *testing.T) {
 	})
 }
 
+func TestMixcoordFallbackURL(t *testing.T) {
+	t.Run("k8s service with namespace", func(t *testing.T) {
+		got, ok := mixcoordFallbackURL("http://gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:9091")
+		require.True(t, ok)
+		require.Equal(t, "http://gosdk-4823-wp-s1-milvus-mixcoord.jenkins-milvus-ci:9091", got)
+	})
+
+	t.Run("short service name", func(t *testing.T) {
+		got, ok := mixcoordFallbackURL("http://gosdk-milvus:9091")
+		require.True(t, ok)
+		require.Equal(t, "http://gosdk-milvus-mixcoord:9091", got)
+	})
+
+	t.Run("skips hosts already ending in mixcoord", func(t *testing.T) {
+		_, ok := mixcoordFallbackURL("http://gosdk-milvus-mixcoord.jenkins-milvus-ci:9091")
+		require.False(t, ok)
+	})
+
+	t.Run("skips localhost and IP literals", func(t *testing.T) {
+		for _, baseURL := range []string{
+			"http://localhost:9091",
+			"http://127.0.0.1:9091",
+			"http://[::1]:9091",
+		} {
+			_, ok := mixcoordFallbackURL(baseURL)
+			require.False(t, ok, baseURL)
+		}
+	})
+}
+
 func TestGetServerConfig(t *testing.T) {
 	configKey := "queryNode.internalCollection.useTakeForOutput"
 
@@ -262,6 +292,58 @@ func TestGetServerConfig(t *testing.T) {
 		_, err := GetServerConfig(configKey)
 		require.ErrorContains(t, err, "dial failed")
 	})
+
+	t.Run("falls back to mixcoord on proxy 404", func(t *testing.T) {
+		t.Setenv("MILVUS_MANAGEMENT_URL", "")
+		withTestAddr(t, "gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:19530")
+		var hosts []string
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			if req.URL.Host == "gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:9091" {
+				return managementResponse(http.StatusNotFound, "404 page not found"), nil
+			}
+			require.Equal(t, "gosdk-4823-wp-s1-milvus-mixcoord.jenkins-milvus-ci:9091", req.URL.Host)
+			return managementResponse(http.StatusOK,
+				`{"configs":[{"key":"`+configKey+`","value":"true"}]}`), nil
+		})
+
+		value, err := GetServerConfig(configKey)
+		require.NoError(t, err)
+		require.Equal(t, "true", value)
+		require.Equal(t, []string{
+			"gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:9091",
+			"gosdk-4823-wp-s1-milvus-mixcoord.jenkins-milvus-ci:9091",
+		}, hosts)
+	})
+
+	t.Run("does not fall back when MILVUS_MANAGEMENT_URL is set", func(t *testing.T) {
+		t.Setenv("MILVUS_MANAGEMENT_URL", "http://explicit-host.ns:9091")
+		var attempts int
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			attempts++
+			require.Equal(t, "explicit-host.ns:9091", req.URL.Host)
+			return managementResponse(http.StatusNotFound, "404 page not found"), nil
+		})
+
+		_, err := GetServerConfig(configKey)
+		require.ErrorContains(t, err, "HTTP 404")
+		require.Equal(t, 1, attempts)
+	})
+
+	t.Run("preserves primary 404 when mixcoord fallback is unreachable", func(t *testing.T) {
+		t.Setenv("MILVUS_MANAGEMENT_URL", "")
+		withTestAddr(t, "gosdk-4823-milvus.jenkins-milvus-ci:19530")
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "gosdk-4823-milvus.jenkins-milvus-ci:9091" {
+				return managementResponse(http.StatusNotFound, "404 page not found"), nil
+			}
+			return nil, errors.New("no such host")
+		})
+
+		_, err := GetServerConfig(configKey)
+		require.ErrorContains(t, err, "HTTP 404")
+		require.ErrorContains(t, err, "404 page not found")
+	})
 }
 
 func TestAlterServerConfig(t *testing.T) {
@@ -323,5 +405,46 @@ func TestAlterServerConfig(t *testing.T) {
 		_, err := AlterServerConfig(configKey, "true")
 		require.ErrorContains(t, err, "management API unreachable")
 		require.ErrorContains(t, err, "connection refused")
+	})
+
+	t.Run("falls back to mixcoord on proxy 404 and preserves body", func(t *testing.T) {
+		t.Setenv("MILVUS_MANAGEMENT_URL", "")
+		withTestAddr(t, "gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:19530")
+		var postHosts []string
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:9091" {
+				if req.Method == http.MethodPost {
+					postHosts = append(postHosts, req.URL.Host)
+					_, _ = io.ReadAll(req.Body)
+				}
+				return managementResponse(http.StatusNotFound, "404 page not found"), nil
+			}
+			require.Equal(t, "gosdk-4823-wp-s1-milvus-mixcoord.jenkins-milvus-ci:9091", req.URL.Host)
+			switch req.Method {
+			case http.MethodGet:
+				return managementResponse(http.StatusOK,
+					`{"configs":[{"key":"`+configKey+`","value":"true"}]}`), nil
+			case http.MethodPost:
+				postHosts = append(postHosts, req.URL.Host)
+				require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+				body, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.JSONEq(t,
+					`{"key":"`+configKey+`","value":"false"}`,
+					string(body))
+				return managementResponse(http.StatusOK, `{"msg":"OK"}`), nil
+			default:
+				require.FailNow(t, "unexpected method", req.Method)
+				return nil, nil
+			}
+		})
+
+		prev, err := AlterServerConfig(configKey, "false")
+		require.NoError(t, err)
+		require.Equal(t, "true", prev)
+		require.Equal(t, []string{
+			"gosdk-4823-wp-s1-milvus.jenkins-milvus-ci:9091",
+			"gosdk-4823-wp-s1-milvus-mixcoord.jenkins-milvus-ci:9091",
+		}, postHosts)
 	})
 }

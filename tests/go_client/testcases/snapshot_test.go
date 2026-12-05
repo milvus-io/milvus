@@ -3798,14 +3798,34 @@ func TestMilvusTableAddedStructFieldSnapshot(t *testing.T) {
 				WithField(entity.NewField().WithName("vector").WithDataType(entity.FieldTypeFloatVector).WithDim(2)).
 				WithField(entity.NewField().WithName("clips").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).
 					WithMaxCapacity(4).WithNullable(true).WithStructSchema(children))
-			require.NoError(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(source, schema).WithConsistencyLevel(entity.ClStrong)))
+			createSource := client.NewCreateCollectionOption(source, schema).WithConsistencyLevel(entity.ClStrong)
+			if oldSegment {
+				createSource.WithProperty(pkcommon.CollectionAutoCompactionKey, false)
+			}
+			require.NoError(t, mc.CreateCollection(ctx, createSource))
 			defer mc.DropCollection(context.Background(), client.NewDropCollectionOption(source))
 			if oldSegment {
-				_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(source).
+				// Prevent background schema-version backfill from populating clips[added]
+				// on the pre-add segment before CreateSnapshot runs.
+				const bumpSchemaVersion = "dataCoord.compaction.bumpSchemaVersion.enabled"
+				previousBackfill, err := hp.GetServerConfig(bumpSchemaVersion)
+				require.NoError(t, err)
+				require.NotEmpty(t, previousBackfill)
+				_, err = hp.AlterServerConfig(bumpSchemaVersion, "false")
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, err := hp.AlterServerConfig(bumpSchemaVersion, previousBackfill)
+					assert.NoError(t, err)
+				})
+
+				_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(source).
 					WithInt64Column("id", []int64{100}).WithFloatVectorColumn("vector", 2, [][]float32{{1, 0}}).
 					WithStructArrayColumn("clips", children, []map[string]any{{"base": []int64{1}}}))
 				require.NoError(t, err)
 				require.NoError(t, flushWithRetry(ctx, mc, source))
+				// Complete SortCompaction under the pre-add schema so a post-add
+				// sort rewrite cannot materialize clips[added] into the old segment.
+				indexAndLoadCollection(ctx, t, mc, source, "vector")
 			}
 			require.NoError(t, mc.AddCollectionField(ctx, client.NewAddCollectionFieldOption(source,
 				entity.NewField().WithName("clips[added]").WithDataType(entity.FieldTypeInt64).WithNullable(true))))
@@ -3843,7 +3863,7 @@ func TestMilvusTableAddedStructFieldSnapshot(t *testing.T) {
 					WithStructArrayColumn("clips", children, rows))
 				require.NoError(t, err)
 				require.NoError(t, flushWithRetry(ctx, mc, source))
-				if round == 0 {
+				if round == 0 && !oldSegment {
 					indexAndLoadCollection(ctx, t, mc, source, "vector")
 				}
 				snapshot := common.GenRandomString("added_snapshot", 6)

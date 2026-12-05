@@ -216,6 +216,75 @@ func managementBaseURL() string {
 	return fmt.Sprintf("http://%s", net.JoinHostPort(host, "9091"))
 }
 
+// mixcoordFallbackURL derives the standard Helm MixCoord management endpoint
+// from a Proxy management URL (e.g. http://<release>-milvus.<ns>:9091 ->
+// http://<release>-milvus-mixcoord.<ns>:9091).
+func mixcoordFallbackURL(baseURL string) (string, bool) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", false
+	}
+	host := u.Hostname()
+	if host == "" || strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil {
+		return "", false
+	}
+	service, domain, hasDomain := strings.Cut(host, ".")
+	if service == "" || strings.HasSuffix(service, "-mixcoord") {
+		return "", false
+	}
+	fallbackHost := service + "-mixcoord"
+	if hasDomain {
+		fallbackHost += "." + domain
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(fallbackHost, port)
+	} else {
+		u.Host = fallbackHost
+	}
+	return u.String(), true
+}
+
+func executeManagementRequest(httpClient *http.Client, baseURL string, buildReq func(baseURL string) (*http.Request, error)) (int, []byte, error) {
+	req, err := buildReq(baseURL)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+// doManagementRequest sends a management config HTTP request and, when
+// MILVUS_MANAGEMENT_URL is unset and the Proxy endpoint returns HTTP 404
+// (distributed mode), retries against the sibling MixCoord management service.
+func doManagementRequest(httpClient *http.Client, buildReq func(baseURL string) (*http.Request, error)) (int, []byte, error) {
+	baseURL := managementBaseURL()
+	statusCode, respBody, err := executeManagementRequest(httpClient, baseURL, buildReq)
+	if err != nil || statusCode != http.StatusNotFound || strings.TrimSpace(os.Getenv("MILVUS_MANAGEMENT_URL")) != "" {
+		return statusCode, respBody, err
+	}
+	fallbackURL, ok := mixcoordFallbackURL(baseURL)
+	if !ok {
+		return statusCode, respBody, nil
+	}
+	fallbackStatus, fallbackBody, fallbackErr := executeManagementRequest(httpClient, fallbackURL, buildReq)
+	if fallbackErr != nil {
+		mlog.Warn(context.TODO(), "mixcoord management fallback failed",
+			mlog.String("primaryURL", baseURL),
+			mlog.String("fallbackURL", fallbackURL),
+			mlog.Err(fallbackErr))
+		return statusCode, respBody, nil
+	}
+	return fallbackStatus, fallbackBody, nil
+}
+
 // AlterServerConfig changes a Milvus server config via the management HTTP API.
 // It returns the previous value so the caller can restore it.
 // If the management API is unreachable, it returns ("", error).
@@ -225,15 +294,19 @@ func AlterServerConfig(key, value string) (string, error) {
 
 	body, _ := json.Marshal(map[string]string{"key": key, "value": value})
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Post(managementBaseURL()+"/management/config/alter",
-		"application/json", bytes.NewReader(body))
+	statusCode, respBody, err := doManagementRequest(httpClient, func(baseURL string) (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/management/config/alter", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return "", fmt.Errorf("management API unreachable: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("alter config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	if statusCode != http.StatusOK {
+		return "", fmt.Errorf("alter config failed (HTTP %d): %s", statusCode, string(respBody))
 	}
 	mlog.Info(context.TODO(), "AlterServerConfig", mlog.String("key", key), mlog.String("value", value), mlog.String("prev", prev))
 	return prev, nil
@@ -242,14 +315,14 @@ func AlterServerConfig(key, value string) (string, error) {
 // GetServerConfig reads a config value from the management API.
 func GetServerConfig(key string) (string, error) {
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Get(managementBaseURL() + "/management/config/get?keys=" + url.QueryEscape(key))
+	statusCode, respBody, err := doManagementRequest(httpClient, func(baseURL string) (*http.Request, error) {
+		return http.NewRequest(http.MethodGet, baseURL+"/management/config/get?keys="+url.QueryEscape(key), nil)
+	})
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("get config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	if statusCode != http.StatusOK {
+		return "", fmt.Errorf("get config failed (HTTP %d): %s", statusCode, string(respBody))
 	}
 	var result struct {
 		Configs []struct {
