@@ -948,3 +948,16 @@ func TestCheckStructArrayFieldSchemaNestedNullable(t *testing.T) {
 		}},
 	}}))
 }
+
+func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
+	field := func(name, wkt string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Geometry, Nullable: true,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+		}
+	}
+	first := field("first", "POINT (1 1)")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
+	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
+	require.ErrorContains(t, err, "invalid default value for geometry field")
+}
