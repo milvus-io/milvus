@@ -146,6 +146,16 @@ Pipeline output: [pk, B, C, (A if single-project), SegOffset]
 
 If a field appears in both ORDER BY and output_fields, it occupies only the ORDER BY position and is not repeated.
 
+For an ordinary row query with one non-null integer sort key, a sealed segment
+with a sorted scalar index can select offsets **before** projection. Project
+walks the index in the requested direction and skips rows excluded by the
+filter/MVCC bitmap. It stops at the segment window (offset + limit); Proxy
+still applies the offset. If eight index entries per requested row do not fill
+the window, Project discards the partial walk and selects from the original
+bitmap. Exhausting the entire index gives a complete result even if it is short.
+Both paths use the same final SortBuffer and result assembly. Nullable, grouped,
+element-level and multi-key orders use the existing path.
+
 ### 4.5 OrderByNode & SortBuffer
 
 The OrderByNode wraps a SortBuffer:
