@@ -130,6 +130,9 @@ class ScalarIndexSort : public ScalarIndex<T> {
     std::optional<T>
     Reverse_Lookup(size_t offset) const override;
 
+    bool
+    Reverse_Lookup(size_t offset, T& output) const override;
+
     int64_t
     Size() override {
         return (int64_t)size_;

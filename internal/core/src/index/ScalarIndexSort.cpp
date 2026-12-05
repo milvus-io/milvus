@@ -651,6 +651,18 @@ ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
 
 template <typename T>
 bool
+ScalarIndexSort<T>::Reverse_Lookup(size_t idx, T& output) const {
+    AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
+    AssertInfo(is_built_, "index has not been built");
+    if (!valid_bitset_[idx]) {
+        return false;
+    }
+    output = operator[](idx_to_offsets_ptr_[idx]).a_;
+    return true;
+}
+
+template <typename T>
+bool
 ScalarIndexSort<T>::ShouldSkip(const T lower_value,
                                const T upper_value,
                                const milvus::OpType op) {

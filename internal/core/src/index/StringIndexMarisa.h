@@ -117,6 +117,9 @@ class StringIndexMarisa : public StringIndex {
     std::optional<std::string>
     Reverse_Lookup(size_t offset) const override;
 
+    bool
+    Reverse_Lookup(size_t offset, std::string& output) const override;
+
     IndexStatsPtr
     Upload(const Config& config = {}) override;
 
