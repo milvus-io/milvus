@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -69,6 +70,26 @@ func InitWithBaseTable(baseTable *BaseTable) {
 		hookBaseTable := NewBaseTableFromYamlOnly(hookYamlFile)
 		hookParams.init(hookBaseTable)
 		cipherParams.init(hookBaseTable)
+		initialized.Store(true)
+	})
+}
+
+// InitForClient supplies defaults for packages linked into a client-only
+// command. Neither the server nor the plugin configuration should be read
+// from the build machine's filesystem or a local etcd instance.
+func InitForClient() {
+	once.Do(func() {
+		// Start without any file, environment or remote configuration sources.
+		emptyTable := func() *BaseTable {
+			return &BaseTable{mgr: config.NewManager(), config: &baseTableConfig{skipRemote: true, skipEnv: true}}
+		}
+		base := emptyTable()
+		// An unset capacity probes or creates the query node data directory.
+		base.mgr.SetConfig("LOCAL_STORAGE_SIZE", "0")
+		params.Init(base)
+		plugins := emptyTable()
+		hookParams.init(plugins)
+		cipherParams.init(plugins)
 		initialized.Store(true)
 	})
 }

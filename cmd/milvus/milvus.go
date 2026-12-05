@@ -62,6 +62,8 @@ func runMilvus(args []string) error {
 		c = &dryRun{}
 	case MckCmd:
 		c = &mck{}
+	case ExplainCmd:
+		c = &explain{}
 	default:
 		c = &defaultCommand{}
 	}
