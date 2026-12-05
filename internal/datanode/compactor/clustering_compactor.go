@@ -494,12 +494,7 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 
 		fieldStats.SetVectorCentroids(centroidValues...)
 
-		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
-		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
-			t.partitionID, t.collectionID, t.plan.Channel, 100,
-			t.getWriterOpts()...,
-		)
+		writer, err := t.newBucketWriter(ctx)
 		if err != nil {
 			return err
 		}
@@ -1174,13 +1169,22 @@ func (t *clusteringCompactionTask) scalarBucketBounds(counts map[any]int64) []st
 	return upper
 }
 
+// newBucketWriter creates the writer of one bucket. The writer cuts an output
+// segment on bytes (plan.MaxSize) and, under the row cap, on rows: one key
+// with more rows than the bucket budget, or the null bucket, would otherwise
+// become one segment above the cap.
 func (t *clusteringCompactionTask) newBucketWriter(ctx context.Context) (*MultiSegmentWriter, error) {
 	alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
-	return NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
+	writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
 		t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
 		t.partitionID, t.collectionID, t.plan.Channel, 100,
 		t.getWriterOpts()...,
 	)
+	if err != nil {
+		return nil, err
+	}
+	writer.SetSegmentMaxRows(t.compactionParams.SegmentMaxRows)
+	return writer, nil
 }
 
 func (t *clusteringCompactionTask) GetSlotUsage() int64 {
