@@ -755,6 +755,7 @@ func (suite *ServerSuite) hackServer() {
 		suite.server.nodeMgr,
 		suite.server.dist,
 		suite.server.targetMgr,
+		suite.server.broker,
 		suite.server.taskScheduler,
 		suite.server.leaderCacheObserver.RegisterEvent,
 		// Read the observer when triggered: it is replaced below.
@@ -987,7 +988,7 @@ func TestHandleNodeDownMetricsCleanup(t *testing.T) {
 		ctx:                 ctx,
 		taskScheduler:       task.NewScheduler(ctx, nil, nil, nil, nil, nil, nil),
 		dist:                meta.NewDistributionManager(session.NewNodeManager()),
-		distController:      dist.NewDistController(nil, nil, nil, nil, nil, nil, nil),
+		distController:      dist.NewDistController(nil, nil, nil, nil, nil, nil, nil, nil),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
 		meta: &meta.Meta{
 			ResourceManager: meta.NewResourceManager(nil, nil),

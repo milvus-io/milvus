@@ -183,8 +183,8 @@ func (s *mixCoordImpl) initInternal() error {
 		return err
 	}
 
-	// DataCoord and QueryCoord are independent of each other;
-	// both only depend on RootCoord being ready. Initialize and start them in parallel.
+	// Initialize both coordinators in parallel. The first QueryCoord distribution
+	// sync may need segment row counts from a healthy DataCoord.
 	g, _ := errgroup.WithContext(s.ctx)
 	g.Go(func() error {
 		if err := s.datacoordServer.Init(); err != nil {
@@ -202,13 +202,13 @@ func (s *mixCoordImpl) initInternal() error {
 			log.Error("queryCoord init failed", zap.Error(err))
 			return err
 		}
-		if err := s.queryCoordServer.Start(); err != nil {
-			log.Error("queryCoord start failed", zap.Error(err))
-			return err
-		}
 		return nil
 	})
 	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := s.queryCoordServer.Start(); err != nil {
+		log.Error("queryCoord start failed", zap.Error(err))
 		return err
 	}
 	return nil
