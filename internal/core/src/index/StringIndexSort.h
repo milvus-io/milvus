@@ -637,7 +637,8 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     MmapEntry
     GetEntry(size_t idx) const {
         const uint8_t* str_ptr =
-            string_data_start_ + string_table_.Unwrap(idx, string_offsets_[idx]);
+            string_data_start_ +
+            string_table_.Unwrap(idx, string_offsets_[idx]);
         const uint8_t* post_list_ptr =
             post_list_data_start_ +
             post_list_table_.Unwrap(idx, post_list_offsets_[idx]);

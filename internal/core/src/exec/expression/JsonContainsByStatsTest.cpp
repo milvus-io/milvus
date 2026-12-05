@@ -2400,12 +2400,12 @@ TEST(JsonStatsBuildBatchBytesTest, ByteLimitedBuildKeepsRowOrder) {
     std::vector<std::string> documents;
     documents.reserve(kRows);
     for (int64_t row = 0; row < kRows; ++row) {
-        documents.push_back(fmt::format(
-            R"({{"n": {}, "s": "value-{}", "o": {{"k{}": {}}}}})",
-            row,
-            row,
-            row % 7,
-            row));
+        documents.push_back(
+            fmt::format(R"({{"n": {}, "s": "value-{}", "o": {{"k{}": {}}}}})",
+                        row,
+                        row,
+                        row % 7,
+                        row));
     }
     auto built_index = BuildJsonStatsIndex(documents,
                                            json_fid,

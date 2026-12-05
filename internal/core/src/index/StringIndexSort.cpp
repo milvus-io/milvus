@@ -209,10 +209,10 @@ PlanStringIndexSortPayload(size_t unique_count,
     // Section start offsets grow monotonically, so the last entry of each
     // section tells whether any stored offset wrapped.
     constexpr size_t kMaxUnwrapped = std::numeric_limits<uint32_t>::max();
-    plan.version = last_string_start > kMaxUnwrapped ||
-                           last_posting_start > kMaxUnwrapped
-                       ? StringIndexSort::WRAPPED_OFFSETS_VERSION
-                       : StringIndexSort::SERIALIZATION_VERSION;
+    plan.version =
+        last_string_start > kMaxUnwrapped || last_posting_start > kMaxUnwrapped
+            ? StringIndexSort::WRAPPED_OFFSETS_VERSION
+            : StringIndexSort::SERIALIZATION_VERSION;
     return plan;
 }
 
@@ -286,10 +286,8 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
             data + string_offsets_at, result.unique_count);
     }
     const size_t last_string = result.StringOffset(last);
-    RequireRange(string_data_at,
-                 last_string,
-                 magic_offset,
-                 "last string offset");
+    RequireRange(
+        string_data_at, last_string, magic_offset, "last string offset");
     RequireRange(string_data_at + last_string,
                  sizeof(uint32_t),
                  magic_offset,
