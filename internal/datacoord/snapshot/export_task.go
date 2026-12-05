@@ -28,9 +28,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -70,7 +71,7 @@ func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *s
 	if pinID := job.record.GetPinId(); pinID != 0 && !snapshotHasActivePin(info, pinID, time.Now().UnixMilli()) {
 		return nil, merr.WrapErrServiceInternalMsg("snapshot export pin %d is no longer active", pinID)
 	}
-	req := &datapb.SnapshotExportCopyRequest{TaskSlot: Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(), ClusterId: Params.CommonCfg.ClusterPrefix.GetValue(), JobId: job.record.GetJobId(), DeadlineTime: job.record.GetDeadlineTime(), TargetUri: job.record.GetTargetS3Path(), ExternalSpec: job.record.GetExternalSpec(), SourceStorageConfig: snapshotstorage.StorageConfigFromInstance(Params), SnapshotMetadataPath: info.GetS3Location(), SnapshotId: info.GetId(), CollectionId: info.GetCollectionId()}
+	req := &datapb.SnapshotExportCopyRequest{TaskSlot: Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(), ClusterId: Params.CommonCfg.ClusterPrefix.GetValue(), JobId: job.record.GetJobId(), DeadlineTime: job.record.GetDeadlineTime(), TargetUri: job.record.GetTargetS3Path(), ExternalSpec: job.record.GetExternalSpec(), SourceStorageConfig: snapshotadapter.StorageConfigFromInstance(Params), SnapshotMetadataPath: info.GetS3Location(), SnapshotId: info.GetId(), CollectionId: info.GetCollectionId()}
 	if proto.Size(req)+32 > snapshotstorage.SnapshotExportMaxRequestBytes {
 		return nil, merr.WrapErrServiceInternalMsg("snapshot export request exceeds size limit")
 	}
@@ -118,7 +119,7 @@ func snapshotExportExecutionRequest(frozen *datapb.SnapshotExportCopyRequest) *d
 		(cfg.GetCloudProvider() != objectstorage.CloudProviderAzure && cfg.GetAccessKeyID() != "") {
 		return req
 	}
-	auth := snapshotstorage.StorageConfigFromInstance(Params)
+	auth := snapshotadapter.StorageConfigFromInstance(Params)
 	if cfg.GetCloudProvider() != objectstorage.CloudProviderAzure {
 		cfg.AccessKeyID = auth.GetAccessKeyID()
 	}

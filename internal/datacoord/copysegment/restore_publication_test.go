@@ -38,7 +38,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -46,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -242,13 +242,13 @@ type restoreLocalIndexCopier struct {
 	removeBeforeCopy string
 }
 
-func (copier restoreLocalIndexCopier) CopyCrossBucket(ctx context.Context, _, source, _, target string) error {
+func (copier restoreLocalIndexCopier) Copy(ctx context.Context, source, target string) error {
 	if source == copier.removeBeforeCopy {
 		if err := copier.Remove(ctx, source); err != nil {
 			return err
 		}
 	}
-	return copier.Copy(ctx, source, target)
+	return copier.LocalChunkManager.Copy(ctx, source, target)
 }
 
 func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
@@ -361,7 +361,7 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			}
 			copyFiles := func(removeBeforeCopy string) (*datapb.CopySegmentResult, []string, error) {
 				copier := restoreLocalIndexCopier{LocalChunkManager: cm, removeBeforeCopy: removeBeforeCopy}
-				return importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
+				return importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, storage.NewObjectStore(copier), "", "",
 					request.GetSources()[0], target, nil)
 			}
 			_, _, err = copyFiles(dataFile)
