@@ -862,6 +862,10 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID) 
 		for id, jsonStats := range segInfo.GetJsonKeyStats() {
 			uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
 		}
+		var sizes *datapb.FieldLogicalSizes
+		if !typeutil.IsExternalCollection(resp.GetSchema()) {
+			sizes = meta.SegmentFieldLogicalSizes(segInfo)
+		}
 		return &datapb.SegmentDescription{
 			SegmentId:         segInfo.GetID(),
 			SegmentLevel:      segInfo.GetLevel(),
@@ -881,6 +885,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID) 
 			TextIndexFiles:    segInfo.GetTextStatsLogs(),
 			ManifestPath:      segInfo.GetManifestPath(),
 			CommitTimestamp:   segInfo.GetCommitTimestamp(),
+			FieldLogicalSizes: sizes,
 		}
 	})
 

@@ -371,7 +371,7 @@ func (s *SyncTaskSuite) TestBulkPackWriterRetriesTransientKeyLookup() {
 				}).Build()
 				defer openMock.UnPatch()
 				basePath := path.Join(root, "insert_log/1/2/3")
-				_, _, err = NewBulkPackWriterV3(s.metacache, schema, s.chunkManager, s.allocator, packed.DefaultWriteBufferSize, 0, cfg, colGroups,
+				_, _, _, err = NewBulkPackWriterV3(s.metacache, schema, s.chunkManager, s.allocator, packed.DefaultWriteBufferSize, 0, cfg, colGroups,
 					packed.MarshalManifestPath(basePath, packed.ManifestEarliest), retryOpts...).writeInserts(context.Background(), pack, basePath)
 			}
 			s.Require().ErrorIs(err, merr.ErrSegcoreUnsupported)

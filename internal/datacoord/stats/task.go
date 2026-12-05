@@ -790,7 +790,7 @@ func updateStatsResultIfManifestMatches(ctx context.Context, segmentID, taskID i
 			}
 		}
 		if result.GetManifest() != "" && segment.GetManifestPath() != result.GetManifest() {
-			segment.ManifestPath = result.GetManifest()
+			meta.ApplyBackfillFieldSizes(segment.SegmentInfo, result.GetManifest(), map[int64]struct{}{}, nil)
 		}
 		return true
 	}
