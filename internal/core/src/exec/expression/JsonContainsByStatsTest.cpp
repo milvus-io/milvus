@@ -84,7 +84,8 @@ BuildAndLoadJsonKeyStats(const std::vector<std::string>& json_strings,
                          int64_t field_id,
                          int64_t build_id,
                          int64_t version_id,
-                         const std::vector<uint8_t>* valid_data = nullptr) {
+                         const std::vector<uint8_t>* valid_data = nullptr,
+                         size_t max_batch_bytes = kJsonStatsMaxBatchBytes) {
     std::vector<milvus::Json> data;
     data.reserve(json_strings.size());
     for (const auto& s : json_strings) {
@@ -140,7 +141,14 @@ BuildAndLoadJsonKeyStats(const std::vector<std::string>& json_strings,
     Config build_config;
     build_config[INSERT_FILES_KEY] = std::vector<std::string>{log_path};
 
-    auto builder = std::make_shared<JsonKeyStats>(ctx, false);
+    auto builder = std::make_shared<JsonKeyStats>(
+        ctx,
+        false,
+        /*json_stats_max_shredding_columns=*/1024,
+        /*json_stats_shredding_ratio_threshold=*/0.3,
+        /*json_stats_write_batch_size=*/81920,
+        TANTIVY_INDEX_LATEST_VERSION,
+        max_batch_bytes);
     builder->Build(build_config);
 
     auto create_index_result = builder->Upload(build_config);
@@ -952,4 +960,65 @@ TEST(JsonStatsBinaryRangeTest, ShreddingMatchesRawData) {
         };
     expect_nan_range_matches_raw("n", {0, 1, 2, 6});
     expect_nan_range_matches_raw("rare", {0});
+}
+
+TEST(JsonStatsBuildBatchBytesTest, ByteLimitedBuildKeepsRowOrder) {
+    // A 64-byte limit closes a batch after every row or two, so the stats are
+    // written as many record batches and must still read back in row order.
+    constexpr int64_t kRows = 2000;
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    std::vector<std::string> documents;
+    documents.reserve(kRows);
+    for (int64_t row = 0; row < kRows; ++row) {
+        documents.push_back(
+            fmt::format(R"({{"n": {}, "s": "value-{}"}})", row, row));
+    }
+    auto stats = BuildAndLoadJsonKeyStats(documents,
+                                          json_fid,
+                                          TestLocalPath,
+                                          1901,
+                                          2901,
+                                          3901,
+                                          json_fid.get(),
+                                          5901,
+                                          1,
+                                          nullptr,
+                                          /*max_batch_bytes=*/64);
+    auto segment = segcore::CreateSealedSegment(schema);
+    segment->LoadJsonStats(json_fid, stats);
+    auto pinned_stats = segment->GetJsonStats(nullptr, json_fid);
+    ASSERT_NE(pinned_stats.get(), nullptr);
+    ASSERT_FALSE(pinned_stats.get()
+                     ->GetShreddingField(JsonPointer({"n"}), JSONType::INT64)
+                     .empty());
+    ASSERT_FALSE(pinned_stats.get()
+                     ->GetShreddingField(JsonPointer({"s"}), JSONType::STRING)
+                     .empty());
+    // Raw JSON is not loaded, so results come from the stats only.
+    ASSERT_FALSE(segment->HasFieldData(json_fid));
+
+    for (const int64_t expected : {int64_t{0}, kRows / 2 + 1, kRows - 1}) {
+        SCOPED_TRACE(fmt::format("row={}", expected));
+        proto::plan::GenericValue int_val;
+        int_val.set_int64_val(expected);
+        proto::plan::GenericValue str_val;
+        str_val.set_string_val(fmt::format("value-{}", expected));
+        for (const auto& [path, val] :
+             std::vector<std::pair<std::string, proto::plan::GenericValue>>{
+                 {"n", int_val}, {"s", str_val}}) {
+            auto expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(json_fid, DataType::JSON, {path}),
+                proto::plan::OpType::Equal,
+                val,
+                std::vector<proto::plan::GenericValue>());
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expr);
+            auto result = query::ExecuteQueryExpr(
+                plan, segment.get(), kRows, MAX_TIMESTAMP);
+            ASSERT_EQ(result.size(), kRows);
+            EXPECT_EQ(result.count(), 1) << path;
+            EXPECT_TRUE(result[expected]) << path;
+        }
+    }
 }
