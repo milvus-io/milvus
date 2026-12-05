@@ -503,6 +503,7 @@ type commonConfig struct {
 	EnableFastPB                      ParamItem `refreshable:"true"`
 	EnabledOptimizeExpr               ParamItem `refreshable:"true"`
 	EnableDriverPrefetch              ParamItem `refreshable:"true"`
+	EnableSearchOperatorTiming        ParamItem `refreshable:"true"`
 	EnabledJSONKeyStats               ParamItem `refreshable:"true"`
 	EnabledGrowingSegmentJSONKeyStats ParamItem `refreshable:"true"`
 
@@ -2012,6 +2013,15 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		Export:       true,
 	}
 	p.EnableDriverPrefetch.Init(base.mgr)
+
+	p.EnableSearchOperatorTiming = ParamItem{
+		Key:          "common.enableSearchOperatorTiming",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Indicates whether segcore times each operator of a search plan, logged as op.* stages of slow searches.",
+		Export:       true,
+	}
+	p.EnableSearchOperatorTiming.Init(base.mgr)
 
 	p.UsingJSONStatsForQuery = ParamItem{
 		Key:          "common.usingJSONShreddingForQuery",

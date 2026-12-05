@@ -510,6 +510,24 @@ func (suite *SearchSuite) TestSearchGrowingRecordsOperatorStages() {
 	suite.requireSegmentStages(profile, suite.growing.ID())
 }
 
+// With search operator timing disabled, segcore times no operator, so only the
+// segment search is recorded.
+func (suite *SearchSuite) TestSearchOperatorTimingDisabledRecordsNoOperators() {
+	initcore.UpdateDefaultSearchOperatorTimingEnable(false)
+	defer initcore.UpdateDefaultSearchOperatorTimingEnable(true)
+	profile := searchprofile.NewRecorder(1)
+	ctx := searchprofile.WithRecorder(context.Background(), profile)
+	searchReq, err := mock_segcore.GenSearchPlanAndRequests(suite.collection.GetCCollection(), []int64{suite.sealed.ID()}, mock_segcore.IndexFaissIDMap, 10)
+	suite.Require().NoError(err)
+
+	_, segments, err := SearchHistorical(ctx, suite.manager, searchReq, suite.collectionID, nil, []int64{suite.sealed.ID()})
+	suite.Require().NoError(err)
+	suite.manager.Segment.Unpin(segments)
+	stages := profile.Stages()
+	suite.Require().Len(stages, 1, searchprofile.Format(stages))
+	suite.Equal(searchprofile.QNSegmentSearch, stages[0].Name)
+}
+
 // A segment with no row visible at the query timestamp returns before any
 // operator runs, so only the segment search is recorded.
 func (suite *SearchSuite) TestSearchNothingVisibleRecordsNoOperators() {

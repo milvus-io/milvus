@@ -874,7 +874,8 @@ func stagesByName(profile *searchprofile.Recorder) map[string]searchprofile.Stag
 
 // A streamed shard search takes the stages each work node attached to its first
 // Chunk out before the reducer, and merges them into the profile when the shard's
-// stream is closed, even if the reducer stopped reading before EOF.
+// stream is closed, even if the reducer stopped reading before EOF. Every RPC is
+// timed, also one whose node sent no stages.
 func TestShardSearchStreamTakesStagesFromFirstChunk(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -883,7 +884,7 @@ func TestShardSearchStreamTakesStagesFromFirstChunk(t *testing.T) {
 	plan, planResponse := newStreamTestPlan(shardID, request, leftNode, rightNode)
 
 	leftFirst := stagedSearchChunk([]int64{1, 2}, []float32{0.9, 0.8}, 11, 101, 5)
-	rightFirst := stagedSearchChunk([]int64{4}, []float32{0.85}, 12, 102, 7)
+	rightFirst := newTestSearchChunk(3, []int64{4}, []float32{0.85}) // a node that sends no stages
 	streams := map[string]*fakeSearchStream{
 		leftNode.Key():  {recv: []fakeSearchStreamRecv{{chunk: leftFirst}}},
 		rightNode.Key(): {recv: []fakeSearchStreamRecv{{chunk: rightFirst}, {chunk: newTestSearchChunk(3, []int64{3}, []float32{0.7})}}},
@@ -906,22 +907,24 @@ func TestShardSearchStreamTakesStagesFromFirstChunk(t *testing.T) {
 	chunk, err := shardStreams[0].Recv()
 	require.NoError(t, err)
 	require.NotContains(t, chunk.GetStatus().GetExtraInfo(), searchprofile.ExtraInfoKey)
-	require.NotContains(t, stagesByName(profile), searchprofile.ProxyShardRPC, "worker stages are merged when the shard stream ends")
+	require.NotContains(t, stagesByName(profile), searchprofile.QNSegmentSearch, "worker stages are merged when the shard stream ends")
 	require.NoError(t, shardStreams[0].Close())
 
 	stages := stagesByName(profile)
 	require.EqualValues(t, 1, stages[searchprofile.ProxyQueryPlan].Count)
-	require.EqualValues(t, 2, stages[searchprofile.ProxyShardRPC].Count)
+	require.EqualValues(t, 2, stages[searchprofile.ProxyShardRPC].Count, "the node without stages is timed too")
 	require.Equal(t, searchprofile.Stage{
-		Name: searchprofile.QNSegmentSearch, SumUs: 12, MaxUs: 7, Count: 2, MaxNodeID: 12, MaxID: 102,
+		Name: searchprofile.QNSegmentSearch, SumUs: 5, MaxUs: 5, Count: 1, MaxNodeID: 11, MaxID: 101,
 	}, stages[searchprofile.QNSegmentSearch])
 	require.NotContains(t, leftFirst.GetStatus().GetExtraInfo(), searchprofile.ExtraInfoKey)
 	require.NotContains(t, rightFirst.GetStatus().GetExtraInfo(), searchprofile.ExtraInfoKey)
 }
 
 // When a worker fails before the shard returns its first Chunk, the shard
-// retries; the stages of the failed attempt, including those of a worker that
-// finished, are dropped, and only the attempt whose results are kept counts.
+// retries; the stages the workers of the failed attempt reported, including
+// those of a worker that finished, are dropped, and only the attempt whose
+// results are kept counts. The Proxy's own query_plan and shard_rpc count every
+// call, so the time the failed attempt cost still shows.
 func TestShardSearchStreamRetryKeepsOnlyWinningAttempt(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -964,7 +967,9 @@ func TestShardSearchStreamRetryKeepsOnlyWinningAttempt(t *testing.T) {
 	require.Equal(t, 2, planClient.planReqCount, "the shard retried once")
 	stages := stagesByName(profile)
 	require.EqualValues(t, 2, stages[searchprofile.ProxyQueryPlan].Count, "query_plan counts every attempt")
-	require.EqualValues(t, 2, stages[searchprofile.ProxyShardRPC].Count, "only the winning attempt's RPCs")
+	// The failed worker's RPC and the two of the winning attempt; the worker that
+	// finished in the failed attempt counts too if the shard read it before failing.
+	require.GreaterOrEqual(t, stages[searchprofile.ProxyShardRPC].Count, int64(3), "the failed RPC counts too")
 	require.Equal(t, searchprofile.Stage{
 		Name: searchprofile.QNSegmentSearch, SumUs: 16, MaxUs: 9, Count: 2, MaxNodeID: 12, MaxID: 102,
 	}, stages[searchprofile.QNSegmentSearch])

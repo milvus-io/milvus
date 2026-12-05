@@ -154,6 +154,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cDriverPrefetchEnabled := C.bool(paramtable.Get().CommonCfg.EnableDriverPrefetch.GetAsBool())
 	C.SetDefaultDriverPrefetchEnable(cDriverPrefetchEnabled)
 
+	cSearchOperatorTimingEnabled := C.bool(paramtable.Get().CommonCfg.EnableSearchOperatorTiming.GetAsBool())
+	C.SetDefaultSearchOperatorTimingEnable(cSearchOperatorTimingEnabled)
+
 	cJSONKeyStatsEnabled := C.bool(paramtable.Get().CommonCfg.EnabledJSONKeyStats.GetAsBool())
 	C.SetDefaultJSONKeyStatsEnable(cJSONKeyStatsEnabled)
 

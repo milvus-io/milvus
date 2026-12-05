@@ -116,6 +116,7 @@ const std::string JSON_PATH = "json_path";
 const std::string JSON_CAST_FUNCTION = "json_cast_function";
 const bool DEFAULT_OPTIMIZE_EXPR_ENABLED = true;
 const bool DEFAULT_ENABLE_DRIVER_PREFETCH = true;
+const bool DEFAULT_ENABLE_SEARCH_OPERATOR_TIMING = true;
 const bool DEFAULT_JSON_KEY_STATS_ENABLED = true;
 const bool DEFAULT_GROWING_JSON_KEY_STATS_ENABLED = false;
 const bool DEFAULT_CONFIG_PARAM_TYPE_CHECK_ENABLED = true;

@@ -342,11 +342,18 @@ Driver::Next(std::shared_ptr<BlockingState>& blocking_state) {
 
 // TimeOperator returns a guard that adds the time until it is destroyed to
 // op's cost in query_context. Only GetOutput is timed: it is where every
-// search operator does its work, AddInput only stores the input.
+// search operator does its work, AddInput only stores the input. It does
+// nothing when search operator timing is disabled.
 static auto
 TimeOperator(QueryContext* query_context, const Operator* op) {
-    auto start = std::chrono::steady_clock::now();
-    return folly::makeGuard([query_context, op, start]() {
+    const bool enabled =
+        ENABLE_SEARCH_OPERATOR_TIMING.load(std::memory_order_relaxed);
+    const auto start = enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    return folly::makeGuard([query_context, op, start, enabled]() {
+        if (!enabled) {
+            return;
+        }
         query_context->AddOperatorCost(
             op->get_operator_type(),
             std::chrono::duration_cast<std::chrono::nanoseconds>(

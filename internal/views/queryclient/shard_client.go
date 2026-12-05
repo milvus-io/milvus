@@ -53,12 +53,17 @@ type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
 	node         qviews.WorkNode
 	shardID      qviews.ShardID
+	onFirstRecv  func()  // Runs once, when the first Recv returns, whether it failed or not.
 	onFirstChunk func(T) // Adds attempt-local Search filter metadata exactly once.
 	onChunk      func(T) // Sees every Chunk before the reducer, e.g. to take the node's stages out.
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
+	if s.onFirstRecv != nil {
+		s.onFirstRecv()
+		s.onFirstRecv = nil
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
 	}
@@ -260,12 +265,14 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 				Version:          plan.Version,
 				Mvcc:             plan.GetMvcc(),
 			})
+			// Like ProxyQueryPlan, every RPC counts, also one that failed or
+			// whose attempt is retried, so that the time a retry cost shows.
+			profile.ObserveSince(searchprofile.ProxyShardRPC, rpcStart, workNodeID(node))
 			if err != nil {
 				return err
 			}
 			// Taken out of the Status before the reducer, so that the node's
 			// stages do not travel further with its result.
-			attempt.ObserveSince(searchprofile.ProxyShardRPC, rpcStart, workNodeID(node))
 			attempt.Merge(searchprofile.Take(resp.GetLegacyResults().GetStatus()))
 			stage.mergeFeatures(node, resp)
 			return req.Reducer.Add(shardID, resp)
@@ -412,14 +419,16 @@ func (s *shardViewQueryClient) SearchStreams(
 					attempt := attempts[index]
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
-						// The node attaches its stages to its first Chunk, sent after its
-						// search finished. They are taken out before the reducer, so they go
-						// no further, and the RPC is timed from opening to that Chunk.
+						// The node sends its first Chunk, or its error, after its search
+						// finished, so the RPC is timed from opening to that first receive.
+						// Like in Search, every RPC counts, whether its attempt is kept or not.
+						onFirstRecv: func() {
+							profile.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
+						},
+						// The node attaches its stages to its first Chunk. They are taken
+						// out before the reducer, so they go no further.
 						onChunk: func(chunk *internalpb.SearchResults) {
-							if stages := searchprofile.Take(chunk.GetStatus()); len(stages) > 0 {
-								attempt.ObserveSince(searchprofile.ProxyShardRPC, opened, workNodeID(node))
-								attempt.Merge(stages)
-							}
+							attempt.Merge(searchprofile.Take(chunk.GetStatus()))
 						},
 					}
 					if stage.filters != nil {
