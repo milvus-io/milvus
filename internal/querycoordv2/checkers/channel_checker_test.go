@@ -130,7 +130,7 @@ func (suite *ChannelCheckerTestSuite) TestLoadChannel() {
 		Address:  "localhost",
 		Hostname: "localhost",
 	}))
-	checker.meta.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(checker.meta.ReconcileNodes(ctx))
 
 	channels := []*datapb.VchannelInfo{
 		{
