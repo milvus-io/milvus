@@ -23,6 +23,7 @@
 #include <string>
 #include <map>
 #include <cstring>
+#include <functional>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <boost/container/vector.hpp>
@@ -39,10 +40,68 @@ namespace milvus::index {
 // Forward declaration
 class StringIndexSortImpl;
 
+// A string or posting offset table of the serialized index stores each entry's
+// section offset modulo 2^32. Adjacent entries differ by 4 + payload bytes, and
+// the writer keeps that difference in [4, 2^32), so a stored offset smaller
+// than its predecessor marks exactly one wrap. The table keeps only the wrap
+// positions, about one per 4 GiB of section bytes.
+class StringIndexSortOffsetTable {
+ public:
+    // Validates a uint32 offset table and records its wraps. Throws
+    // DataFormatBroken if the first offset is not 0 or if two adjacent offsets
+    // differ by less than 4 bytes.
+    static StringIndexSortOffsetTable
+    Scan(const uint8_t* table, size_t count);
+
+    // Returns the true section offset of entry `index` from its stored value.
+    uint64_t
+    Unwrap(size_t index, uint32_t stored) const {
+        const auto wraps = static_cast<uint64_t>(
+            std::upper_bound(wraps_.begin(), wraps_.end(), index) -
+            wraps_.begin());
+        return static_cast<uint64_t>(stored) + (wraps << 32);
+    }
+
+    size_t
+    WrapCount() const {
+        return wraps_.size();
+    }
+
+ private:
+    // Sorted indexes i where stored[i] < stored[i - 1].
+    std::vector<uint32_t> wraps_;
+};
+
+struct StringIndexSortPayloadPlan {
+    size_t bytes{0};
+    uint32_t version{0};
+};
+
+// Computes the serialized payload size and the format version to persist for
+// `unique_count` entries whose value lengths and posting row counts are given
+// by `value_length` and `posting_rows`. Throws Unsupported if an entry exceeds
+// a format limit.
+StringIndexSortPayloadPlan
+PlanStringIndexSortPayload(size_t unique_count,
+                           const std::function<size_t(size_t)>& value_length,
+                           const std::function<size_t(size_t)>& posting_rows);
+
 // Main StringIndexSort class using pImpl pattern
 class StringIndexSort : public StringIndex {
  public:
+    // Versions 1 and 2 share one byte layout. String and posting offsets are
+    // stored modulo 2^32 (see StringIndexSortOffsetTable). Version 2 is written
+    // only when at least one stored offset wrapped, so readers that predate
+    // wrapped offsets reject the payload instead of misreading it. Old writers
+    // produced wrapped offsets under version 1, so readers treat both versions
+    // the same way.
     static constexpr uint32_t SERIALIZATION_VERSION = 1;
+    static constexpr uint32_t WRAPPED_OFFSETS_VERSION = 2;
+
+    // Throws Unsupported unless `version` is a readable serialization version.
+    static void
+    CheckSerializationVersion(uint32_t version);
+
     static constexpr uint64_t MAGIC_CODE =
         0x5354524E47534F52;  // "STRNGSOR" in hex
 
@@ -199,6 +258,18 @@ class StringIndexSortImpl {
         const uint8_t* string_data_start;
         const uint32_t* post_list_offsets;
         const uint8_t* post_list_data_start;
+        StringIndexSortOffsetTable string_table;
+        StringIndexSortOffsetTable post_list_table;
+
+        uint64_t
+        StringOffset(size_t idx) const {
+            return string_table.Unwrap(idx, string_offsets[idx]);
+        }
+
+        uint64_t
+        PostListOffset(size_t idx) const {
+            return post_list_table.Unwrap(idx, post_list_offsets[idx]);
+        }
     };
 
     static ParsedData
@@ -278,8 +349,9 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
     void
     SerializeToBinary(uint8_t* ptr, size_t& offset) const;
 
-    size_t
-    GetSerializedSize() const;
+    // Size and format version of the SerializeToBinary output.
+    StringIndexSortPayloadPlan
+    PlanSerialization() const;
 
     void
     LoadFromBinary(const BinarySet& binary_set,
@@ -529,11 +601,17 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
 
     MmapEntry
     GetEntry(size_t idx) const {
-        const uint8_t* str_ptr = string_data_start_ + string_offsets_[idx];
+        const uint8_t* str_ptr =
+            string_data_start_ +
+            string_table_.Unwrap(idx, string_offsets_[idx]);
         const uint8_t* post_list_ptr =
-            post_list_data_start_ + post_list_offsets_[idx];
+            post_list_data_start_ +
+            post_list_table_.Unwrap(idx, post_list_offsets_[idx]);
         return MmapEntry(str_ptr, post_list_ptr);
     }
+
+    void
+    SetParsedData(ParsedData&& parsed);
 
  private:
     char* mmap_data_ = nullptr;
@@ -548,6 +626,8 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     const uint8_t* string_data_start_ = nullptr;
     const uint32_t* post_list_offsets_ = nullptr;
     const uint8_t* post_list_data_start_ = nullptr;
+    StringIndexSortOffsetTable string_table_;
+    StringIndexSortOffsetTable post_list_table_;
 };
 
 using StringIndexSortPtr = std::unique_ptr<StringIndexSort>;

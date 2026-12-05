@@ -70,12 +70,167 @@ SetIdxToOffset(std::vector<int32_t>& idx_to_offsets,
     idx_to_offsets[row_id] = unique_idx;
 }
 
+// Posting lists store row ids as uint32.
+void
+CheckRowCount(size_t total_num_rows) {
+    if (total_num_rows > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(Unsupported,
+                  "StringIndexSort supports at most {} rows, got {}",
+                  std::numeric_limits<uint32_t>::max(),
+                  total_num_rows);
+    }
+}
+
+uint32_t
+ReadUint32(const uint8_t* ptr) {
+    uint32_t value;
+    memcpy(&value, ptr, sizeof(uint32_t));
+    return value;
+}
+
+// Throws DataFormatBroken unless [begin, begin + length) lies within
+// [0, limit).
+void
+RequireRange(size_t begin, size_t length, size_t limit, const char* what) {
+    if (begin > limit || length > limit - begin) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort {} [{}, +{}) exceeds payload bound {}",
+                  what,
+                  begin,
+                  length,
+                  limit);
+    }
+}
+
+// Each string or posting entry is a 4-byte length followed by its payload.
+// Readers recover offsets stored modulo 2^32 only if every entry is shorter
+// than 2^32 bytes, so the entry sizes below are hard format limits.
+constexpr size_t kMaxEntryBytes = std::numeric_limits<uint32_t>::max();
+constexpr size_t kMaxValueLength = kMaxEntryBytes - sizeof(uint32_t);
+constexpr size_t kMaxPostingRows =
+    (kMaxEntryBytes - sizeof(uint32_t)) / sizeof(uint32_t);
+
 }  // namespace
 
+StringIndexSortOffsetTable
+StringIndexSortOffsetTable::Scan(const uint8_t* table, size_t count) {
+    StringIndexSortOffsetTable result;
+    if (count == 0) {
+        return result;
+    }
+    AssertInfo(table != nullptr, "StringIndexSort offset table is null");
+    if (count > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort offset table has too many entries: {}",
+                  count);
+    }
+    uint32_t previous = ReadUint32(table);
+    if (previous != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort offset table starts at {}, expected 0",
+                  previous);
+    }
+    for (size_t i = 1; i < count; ++i) {
+        const auto current = ReadUint32(table + i * sizeof(uint32_t));
+        // Unsigned subtraction recovers the true distance across a wrap.
+        const auto delta = static_cast<uint32_t>(current - previous);
+        if (delta < sizeof(uint32_t)) {
+            ThrowInfo(DataFormatBroken,
+                      "StringIndexSort offset {} at entry {} is {} bytes after "
+                      "the previous entry, expected at least {}",
+                      current,
+                      i,
+                      delta,
+                      sizeof(uint32_t));
+        }
+        if (current < previous) {
+            result.wraps_.push_back(static_cast<uint32_t>(i));
+        }
+        previous = current;
+    }
+    return result;
+}
+
+StringIndexSortPayloadPlan
+PlanStringIndexSortPayload(size_t unique_count,
+                           const std::function<size_t(size_t)>& value_length,
+                           const std::function<size_t(size_t)>& posting_rows) {
+    // idx_to_offsets stores unique value indexes as int32 with -1 for null.
+    if (unique_count >
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        ThrowInfo(Unsupported,
+                  "StringIndexSort has too many unique values: {}",
+                  unique_count);
+    }
+    const size_t offsets_bytes = unique_count * sizeof(uint32_t);
+
+    size_t string_bytes = 0;
+    size_t last_string_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto length = value_length(i);
+        if (length > kMaxValueLength) {
+            ThrowInfo(Unsupported,
+                      "StringIndexSort value length {} exceeds limit {}",
+                      length,
+                      kMaxValueLength);
+        }
+        last_string_start = string_bytes;
+        string_bytes += sizeof(uint32_t) + length;
+    }
+
+    size_t posting_bytes = 0;
+    size_t last_posting_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto rows = posting_rows(i);
+        if (rows > kMaxPostingRows) {
+            ThrowInfo(Unsupported,
+                      "StringIndexSort posting list has {} rows, limit {}",
+                      rows,
+                      kMaxPostingRows);
+        }
+        last_posting_start = posting_bytes;
+        posting_bytes += sizeof(uint32_t) + rows * sizeof(uint32_t);
+    }
+
+    StringIndexSortPayloadPlan plan;
+    plan.bytes = sizeof(uint32_t) + offsets_bytes + string_bytes +
+                 offsets_bytes + posting_bytes + sizeof(uint64_t);
+    // Section start offsets grow monotonically, so the last entry of each
+    // section tells whether any stored offset wrapped.
+    constexpr size_t kMaxUnwrapped = std::numeric_limits<uint32_t>::max();
+    plan.version =
+        last_string_start > kMaxUnwrapped || last_posting_start > kMaxUnwrapped
+            ? StringIndexSort::WRAPPED_OFFSETS_VERSION
+            : StringIndexSort::SERIALIZATION_VERSION;
+    return plan;
+}
+
+void
+StringIndexSort::CheckSerializationVersion(uint32_t version) {
+    if (version != SERIALIZATION_VERSION &&
+        version != WRAPPED_OFFSETS_VERSION) {
+        ThrowInfo(milvus::ErrorCode::Unsupported,
+                  "Unsupported StringIndexSort serialization version: {}, "
+                  "expected: {} or {}",
+                  version,
+                  SERIALIZATION_VERSION,
+                  WRAPPED_OFFSETS_VERSION);
+    }
+}
+
+// Locates the sections of a serialized payload. A payload of at most
+// UINT32_MAX bytes cannot hold a wrapped offset, so its offset tables are not
+// scanned and load keeps a constant number of reads. A larger payload may hold
+// offsets stored modulo 2^32, so both offset tables are scanned once to record
+// where they wrap.
 StringIndexSortImpl::ParsedData
 StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
     ParsedData result;
-    const uint8_t* ptr = data;
+    if (data_size < sizeof(uint32_t) + sizeof(uint64_t)) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort payload of {} bytes is too small",
+                  data_size);
+    }
 
     // Verify magic code at the end first
     uint64_t magic_at_end;
@@ -87,10 +242,11 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
                               StringIndexSort::MAGIC_CODE,
                               magic_at_end));
     }
+    const size_t magic_offset = data_size - sizeof(uint64_t);
 
     // Read unique count
-    memcpy(&result.unique_count, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    result.unique_count = ReadUint32(data);
+    const uint8_t* ptr = data + sizeof(uint32_t);
 
     // Handle all-null case where unique_count is 0
     if (result.unique_count == 0) {
@@ -101,28 +257,72 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
         return result;
     }
 
-    // Read string offsets
-    result.string_offsets = reinterpret_cast<const uint32_t*>(ptr);
-    ptr += result.unique_count * sizeof(uint32_t);
+    const bool may_wrap = data_size > std::numeric_limits<uint32_t>::max();
+    const size_t offsets_bytes =
+        static_cast<size_t>(result.unique_count) * sizeof(uint32_t);
+    const size_t last = result.unique_count - 1;
 
-    result.string_data_start = ptr;
+    // String offsets and string section
+    const size_t string_offsets_at = sizeof(uint32_t);
+    RequireRange(
+        string_offsets_at, offsets_bytes, magic_offset, "string offsets");
+    result.string_offsets =
+        reinterpret_cast<const uint32_t*>(data + string_offsets_at);
+    const size_t string_data_at = string_offsets_at + offsets_bytes;
+    result.string_data_start = data + string_data_at;
+    if (may_wrap) {
+        result.string_table = StringIndexSortOffsetTable::Scan(
+            data + string_offsets_at, result.unique_count);
+    }
+    const size_t last_string = result.StringOffset(last);
+    RequireRange(
+        string_data_at, last_string, magic_offset, "last string offset");
+    RequireRange(string_data_at + last_string,
+                 sizeof(uint32_t),
+                 magic_offset,
+                 "last string length");
+    const uint32_t last_str_len =
+        ReadUint32(result.string_data_start + last_string);
+    const size_t total_string_size =
+        last_string + sizeof(uint32_t) + last_str_len;
+    RequireRange(
+        string_data_at, total_string_size, magic_offset, "string section");
 
-    // Calculate total string section size
-    size_t total_string_size = 0;
-    const uint8_t* last_str_ptr =
-        result.string_data_start +
-        result.string_offsets[result.unique_count - 1];
-    uint32_t last_str_len;
-    memcpy(&last_str_len, last_str_ptr, sizeof(uint32_t));
-    total_string_size = result.string_offsets[result.unique_count - 1] +
-                        sizeof(uint32_t) + last_str_len;
-
-    // Skip past string section to posting list offsets
-    ptr = result.string_data_start + total_string_size;
-    result.post_list_offsets = reinterpret_cast<const uint32_t*>(ptr);
-    ptr += result.unique_count * sizeof(uint32_t);
-
-    result.post_list_data_start = ptr;
+    // Posting list offsets and posting list section
+    const size_t post_list_offsets_at = string_data_at + total_string_size;
+    RequireRange(post_list_offsets_at,
+                 offsets_bytes,
+                 magic_offset,
+                 "posting list offsets");
+    result.post_list_offsets =
+        reinterpret_cast<const uint32_t*>(data + post_list_offsets_at);
+    const size_t post_list_data_at = post_list_offsets_at + offsets_bytes;
+    result.post_list_data_start = data + post_list_data_at;
+    if (may_wrap) {
+        result.post_list_table = StringIndexSortOffsetTable::Scan(
+            data + post_list_offsets_at, result.unique_count);
+    }
+    const size_t last_post_list = result.PostListOffset(last);
+    RequireRange(post_list_data_at,
+                 last_post_list,
+                 magic_offset,
+                 "last posting list offset");
+    RequireRange(post_list_data_at + last_post_list,
+                 sizeof(uint32_t),
+                 magic_offset,
+                 "last posting list length");
+    const uint32_t last_post_list_len =
+        ReadUint32(result.post_list_data_start + last_post_list);
+    const size_t total_post_list_size =
+        last_post_list + sizeof(uint32_t) +
+        static_cast<size_t>(last_post_list_len) * sizeof(uint32_t);
+    if (post_list_data_at + total_post_list_size != magic_offset) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort posting list section ends at {}, expected "
+                  "{}",
+                  post_list_data_at + total_post_list_size,
+                  magic_offset);
+    }
 
     return result;
 }
@@ -163,6 +363,7 @@ StringIndexSort::Build(size_t n,
     if (n == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
     }
+    CheckRowCount(n);
 
     index_build_begin_ = std::chrono::system_clock::now();
     total_num_rows_ = n;
@@ -214,6 +415,7 @@ StringIndexSort::BuildWithFieldData(
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
     }
+    CheckRowCount(total_num_rows_);
 
     // Initialize structures
     valid_bitset_ = TargetBitmap(total_num_rows_, false);
@@ -239,14 +441,15 @@ StringIndexSort::Serialize(const Config& config) {
 
     BinarySet res_set;
 
-    std::shared_ptr<uint8_t[]> version_buf(new uint8_t[sizeof(uint32_t)]);
-    uint32_t version = SERIALIZATION_VERSION;
-    memcpy(version_buf.get(), &version, sizeof(uint32_t));
-    res_set.Append("version", version_buf, sizeof(uint32_t));
-
     // Use MemoryImpl to serialize
     auto* memory_impl = static_cast<StringIndexSortMemoryImpl*>(impl_.get());
-    size_t total_size = memory_impl->GetSerializedSize();
+    const auto plan = memory_impl->PlanSerialization();
+    size_t total_size = plan.bytes;
+
+    std::shared_ptr<uint8_t[]> version_buf(new uint8_t[sizeof(uint32_t)]);
+    uint32_t version = plan.version;
+    memcpy(version_buf.get(), &version, sizeof(uint32_t));
+    res_set.Append("version", version_buf, sizeof(uint32_t));
 
     std::shared_ptr<uint8_t[]> data_buffer(new uint8_t[total_size]);
     size_t offset = 0;
@@ -354,14 +557,7 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
 
     uint32_t version;
     memcpy(&version, version_data->data.get(), sizeof(uint32_t));
-
-    if (version != SERIALIZATION_VERSION) {
-        ThrowInfo(milvus::ErrorCode::Unsupported,
-                  fmt::format("Unsupported StringIndexSort serialization "
-                              "version: {}, expected: {}",
-                              version,
-                              SERIALIZATION_VERSION));
-    }
+    CheckSerializationVersion(version);
 
     // Check if mmap is enabled
     if (config.contains(MMAP_FILE_PATH)) {
@@ -523,7 +719,8 @@ StringIndexSort::WriteEntries(storage::IndexEntryWriter* writer) {
     AssertInfo(memory_impl != nullptr,
                "WriteEntries requires StringIndexSortMemoryImpl");
 
-    size_t total_size = memory_impl->GetSerializedSize();
+    const auto plan = memory_impl->PlanSerialization();
+    size_t total_size = plan.bytes;
     std::vector<uint8_t> data_buffer(total_size);
     size_t offset = 0;
     memory_impl->SerializeToBinary(data_buffer.data(), offset);
@@ -536,7 +733,7 @@ StringIndexSort::WriteEntries(storage::IndexEntryWriter* writer) {
         }
     }
 
-    writer->PutMeta("version", SERIALIZATION_VERSION);
+    writer->PutMeta("version", plan.version);
     writer->PutMeta("num_rows", total_num_rows_);
     writer->PutMeta("is_nested", false);
     writer->WriteEntry("index_data", data_buffer.data(), total_size);
@@ -552,14 +749,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                              const Config& config) {
     config_ = config;
 
-    uint32_t version = reader.GetMeta<uint32_t>("version");
-    if (version != SERIALIZATION_VERSION) {
-        ThrowInfo(milvus::ErrorCode::Unsupported,
-                  fmt::format("Unsupported StringIndexSort serialization "
-                              "version: {}, expected: {}",
-                              version,
-                              SERIALIZATION_VERSION));
-    }
+    CheckSerializationVersion(reader.GetMeta<uint32_t>("version"));
     total_num_rows_ = reader.GetMeta<size_t>("num_rows");
     auto is_nested = reader.GetMeta<bool>("is_nested");
     AssertInfo(!is_nested, "nested string sort index is not supported in 2.6");
@@ -830,32 +1020,12 @@ StringIndexSortMemoryImpl::BuildFromFieldData(
     BuildFromMap(std::move(map), total_num_rows, idx_to_offsets);
 }
 
-size_t
-StringIndexSortMemoryImpl::GetSerializedSize() const {
-    size_t total_size = sizeof(uint32_t);  // unique_count
-
-    // String offsets array
-    total_size += unique_values_.size() * sizeof(uint32_t);
-
-    // String data section
-    for (size_t i = 0; i < unique_values_.size(); ++i) {
-        total_size += sizeof(uint32_t);          // str_len
-        total_size += unique_values_[i].size();  // string content
-    }
-
-    // Posting list offsets array
-    total_size += posting_lists_.size() * sizeof(uint32_t);
-
-    // Posting list data section
-    for (size_t i = 0; i < posting_lists_.size(); ++i) {
-        total_size += sizeof(uint32_t);  // post_list_len
-        total_size += posting_lists_[i].size() * sizeof(uint32_t);  // row_ids
-    }
-
-    // Magic code at end
-    total_size += sizeof(uint64_t);
-
-    return total_size;
+StringIndexSortPayloadPlan
+StringIndexSortMemoryImpl::PlanSerialization() const {
+    return PlanStringIndexSortPayload(
+        unique_values_.size(),
+        [this](size_t i) { return unique_values_[i].size(); },
+        [this](size_t i) { return posting_lists_[i].size(); });
 }
 
 void
@@ -876,6 +1046,9 @@ StringIndexSortMemoryImpl::SerializeToBinary(uint8_t* ptr,
 
     // Write string data section
     for (size_t i = 0; i < unique_values_.size(); ++i) {
+        // Offsets are stored modulo 2^32 on purpose. PlanSerialization keeps
+        // adjacent offsets less than 2^32 apart and selects the version that
+        // tells readers offsets may have wrapped.
         string_offsets.push_back(
             static_cast<uint32_t>(offset - string_data_start));
 
@@ -902,6 +1075,7 @@ StringIndexSortMemoryImpl::SerializeToBinary(uint8_t* ptr,
 
     // Write posting list data section
     for (size_t i = 0; i < posting_lists_.size(); ++i) {
+        // Stored modulo 2^32, see the string offsets above.
         post_list_offsets.push_back(
             static_cast<uint32_t>(offset - post_list_data_start));
 
@@ -964,7 +1138,7 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
          ++unique_idx) {
         // Read string
         const uint8_t* str_ptr =
-            parsed.string_data_start + parsed.string_offsets[unique_idx];
+            parsed.string_data_start + parsed.StringOffset(unique_idx);
         uint32_t str_len;
         memcpy(&str_len, str_ptr, sizeof(uint32_t));
         str_ptr += sizeof(uint32_t);
@@ -972,7 +1146,7 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
 
         // Read posting list
         const uint8_t* post_list_ptr =
-            parsed.post_list_data_start + parsed.post_list_offsets[unique_idx];
+            parsed.post_list_data_start + parsed.PostListOffset(unique_idx);
         uint32_t post_list_len;
         memcpy(&post_list_len, post_list_ptr, sizeof(uint32_t));
         post_list_ptr += sizeof(uint32_t);
@@ -1330,6 +1504,17 @@ StringIndexSortMmapImpl::~StringIndexSortMmapImpl() {
 }
 
 void
+StringIndexSortMmapImpl::SetParsedData(ParsedData&& parsed) {
+    unique_count_ = parsed.unique_count;
+    string_offsets_ = parsed.string_offsets;
+    string_data_start_ = parsed.string_data_start;
+    post_list_offsets_ = parsed.post_list_offsets;
+    post_list_data_start_ = parsed.post_list_data_start;
+    string_table_ = std::move(parsed.string_table);
+    post_list_table_ = std::move(parsed.post_list_table);
+}
+
+void
 StringIndexSortMmapImpl::LoadFromBinary(const BinarySet& binary_set,
                                         size_t total_num_rows,
                                         TargetBitmap& valid_bitset,
@@ -1405,13 +1590,8 @@ StringIndexSortMmapImpl::LoadFromBuffer(std::vector<uint8_t>&& buffer,
     mmap_data_ = reinterpret_cast<char*>(owned_data_.data());
     mmap_size_ = 0;
 
-    auto parsed = ParseBinaryData(reinterpret_cast<const uint8_t*>(mmap_data_),
-                                  data_size_);
-    unique_count_ = parsed.unique_count;
-    string_offsets_ = parsed.string_offsets;
-    string_data_start_ = parsed.string_data_start;
-    post_list_offsets_ = parsed.post_list_offsets;
-    post_list_data_start_ = parsed.post_list_data_start;
+    SetParsedData(ParseBinaryData(reinterpret_cast<const uint8_t*>(mmap_data_),
+                                  data_size_));
 
     if (!skip_idx_to_offsets) {
         std::fill(idx_to_offsets.begin(), idx_to_offsets.end(), -1);
@@ -1457,12 +1637,7 @@ StringIndexSortMmapImpl::MmapAndParse(size_t data_size,
 
     const uint8_t* data_start = reinterpret_cast<const uint8_t*>(mmap_data_);
 
-    auto parsed = ParseBinaryData(data_start, data_size_);
-    unique_count_ = parsed.unique_count;
-    string_offsets_ = parsed.string_offsets;
-    string_data_start_ = parsed.string_data_start;
-    post_list_offsets_ = parsed.post_list_offsets;
-    post_list_data_start_ = parsed.post_list_data_start;
+    SetParsedData(ParseBinaryData(data_start, data_size_));
 
     if (!skip_idx_to_offsets) {
         std::fill(idx_to_offsets.begin(), idx_to_offsets.end(), -1);
