@@ -107,7 +107,7 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
     result.string_data_start = ptr;
 
     // Calculate total string section size
-    auto total_string_size = 0;
+    size_t total_string_size = 0;
     const uint8_t* last_str_ptr =
         result.string_data_start +
         result.string_offsets[result.unique_count - 1];
