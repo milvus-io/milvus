@@ -43,7 +43,7 @@ func TestHandoverCycle(t *testing.T) {
 	}
 	require.NoError(t, e.Write(ctx, muts))
 
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []Generation{gen}, e.FrozenGenerations())
 	// data stays readable while its DB is frozen
@@ -63,7 +63,7 @@ func TestHandoverCycle(t *testing.T) {
 
 	// the committed set answers now, and the generation is gone from disk
 	requireSegment(t, e, pk(42), 42)
-	_, err = os.Stat(filepath.Join(e.cfg.Dir, "increment-1"))
+	_, err = os.Stat(filepath.Join(e.cfg.Dir, "gen-1"))
 	assert.True(t, os.IsNotExist(err))
 	_, err = os.Stat(filepath.Join(e.cfg.Dir, "staged-1"))
 	assert.True(t, os.IsNotExist(err), "retiring a generation removes its staging")
@@ -97,7 +97,7 @@ func TestStageFrozenOrdersNewestFirst(t *testing.T) {
 	flushActive()
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(2), Value: entry(22)}}))
 
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestRotateKeepsConcurrentWrites(t *testing.T) {
 	// run full handover cycles while the writers are running
 	var tables []CommittedTable
 	for round := 0; round < 3; round++ {
-		gen, err := e.RotateIncrement(ctx)
+		gen, err := e.RotateGeneration(ctx)
 		require.NoError(t, err)
 		infos, err := e.StageFrozen(ctx, gen)
 		require.NoError(t, err)
@@ -150,7 +150,7 @@ func TestRotateKeepsConcurrentWrites(t *testing.T) {
 	wg.Wait()
 
 	// one final cycle to absorb whatever the writers wrote after the last one
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -170,7 +170,7 @@ func TestDropFrozenRequiresRotate(t *testing.T) {
 	assert.Error(t, err, "the active generation is not frozen")
 	assert.Error(t, e.DropFrozen(ctx, 1))
 
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	require.NoError(t, e.DropFrozen(ctx, gen))
 	assert.Error(t, e.DropFrozen(ctx, gen), "dropping twice must fail")
@@ -194,7 +194,7 @@ func TestDrainUnknownGeneration(t *testing.T) {
 	assert.Contains(t, err.Error(), "42")
 
 	// a generation that was retired already is no longer frozen either
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	require.NoError(t, e.DropFrozen(ctx, gen))
 	assert.True(t, errors.Is(e.DropFrozen(ctx, gen), ErrNotFrozen))
@@ -213,7 +213,7 @@ func TestRotateOpensNewGenerationOutsideLock(t *testing.T) {
 
 	rotated := make(chan error, 1)
 	go func() {
-		_, err := e.RotateIncrement(context.Background())
+		_, err := e.RotateGeneration(context.Background())
 		rotated <- err
 	}()
 	<-entered
@@ -228,7 +228,7 @@ func TestRotateOpensNewGenerationOutsideLock(t *testing.T) {
 func TestDropRemovesGenerationOutsideLock(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -261,7 +261,7 @@ func TestDrainedTablesCarryBloomFilter(t *testing.T) {
 		muts = append(muts, Mutation{Key: pk(i * 2), Value: entry(i)})
 	}
 	require.NoError(t, e.Write(ctx, muts))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -288,7 +288,7 @@ func TestFlushOutputUsesPinnedTableFormat(t *testing.T) {
 		{Key: pk(1), Value: entry(10)},
 		{Key: pk(2), Value: entry(20)},
 	}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -314,7 +314,7 @@ func TestInstallAndRetireAreOneStep(t *testing.T) {
 	ctx := context.Background()
 	dstDir := t.TempDir()
 	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10)}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	flushed, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
@@ -374,7 +374,7 @@ func TestInstallCommittedRejectsDuplicateRetire(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(10)}}))
-	gen, err := e.RotateIncrement(ctx)
+	gen, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	err = e.InstallCommitted(ctx, nil, gen, gen)
@@ -396,10 +396,10 @@ func TestRetireMustBeOldestFrozen(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(10)}}))
-	older, err := e.RotateIncrement(ctx)
+	older, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(20)}}))
-	newer, err := e.RotateIncrement(ctx)
+	newer, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []Generation{newer, older}, e.FrozenGenerations())
 
@@ -430,9 +430,9 @@ func TestDropFrozenRetiresSeveralAtOnce(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(1), Value: entry(10)}}))
-	older, err := e.RotateIncrement(ctx)
+	older, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
-	newer, err := e.RotateIncrement(ctx)
+	newer, err := e.RotateGeneration(ctx)
 	require.NoError(t, err)
 
 	err = e.DropFrozen(ctx, newer, newer)

@@ -21,6 +21,18 @@ type (
 	Append = func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error)
 )
 
+// WaitRequiredError is returned by an inner interceptor when the append must
+// wait for a condition that needs the WAL lock to be free. Nothing of the
+// message is appended when it is returned. The redo interceptor calls Wait
+// without holding any lock and then runs the chain again.
+type WaitRequiredError struct {
+	Wait func(ctx context.Context) error
+}
+
+func (e *WaitRequiredError) Error() string {
+	return "the append must wait outside the WAL lock"
+}
+
 type appendWaitKey struct{}
 
 // WithAppendWait lets an outer interceptor suspend its admission lock while
@@ -61,6 +73,7 @@ type InterceptorBuildParam struct {
 	MVCCManager            *mvcc.MVCCManager            // The MVCC manager for the wal, can be used to get the latest mvcc timetick.
 	InitialRecoverSnapshot *recovery.RecoverySnapshot   // The initial recover snapshot for the wal, used to recover the wal state.
 	RecoveryStorage        recovery.RecoveryStorage     // The recovery storage owned by the wal lifecycle.
+	OnFatal                func(error)                  // OnFatal marks the WAL unavailable. It must not block.
 	TxnManager             *txn.TxnManager              // The transaction manager for the wal, used to manage the transactions.
 	ShardManager           shards.ShardManager          // The shard manager for the wal, used to manage the shards, segment assignment, partition.
 	ReplicateManager       replicates.ReplicatesManager // The replicates manager for the wal, used to manage the replicates.

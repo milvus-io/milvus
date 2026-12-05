@@ -267,6 +267,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		return nil, errors.Wrap(err, "when recovering recovery storage")
 	}
 	param.RecoveryStorage = rs
+	param.OnFatal = roWAL.markUnavailable
 
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
 	param.InitialRecoverSnapshot = snapshot

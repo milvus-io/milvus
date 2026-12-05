@@ -282,12 +282,12 @@ func (_c *MockLifecycle_InstallCommitted_Call) RunAndReturn(run func(context.Con
 	return _c
 }
 
-// RotateIncrement provides a mock function with given fields: ctx
-func (_m *MockLifecycle) RotateIncrement(ctx context.Context) (engine.Generation, error) {
+// RotateGeneration provides a mock function with given fields: ctx
+func (_m *MockLifecycle) RotateGeneration(ctx context.Context) (engine.Generation, error) {
 	ret := _m.Called(ctx)
 
 	if len(ret) == 0 {
-		panic("no return value specified for RotateIncrement")
+		panic("no return value specified for RotateGeneration")
 	}
 
 	var r0 engine.Generation
@@ -310,30 +310,30 @@ func (_m *MockLifecycle) RotateIncrement(ctx context.Context) (engine.Generation
 	return r0, r1
 }
 
-// MockLifecycle_RotateIncrement_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RotateIncrement'
-type MockLifecycle_RotateIncrement_Call struct {
+// MockLifecycle_RotateGeneration_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RotateGeneration'
+type MockLifecycle_RotateGeneration_Call struct {
 	*mock.Call
 }
 
-// RotateIncrement is a helper method to define mock.On call
+// RotateGeneration is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockLifecycle_Expecter) RotateIncrement(ctx interface{}) *MockLifecycle_RotateIncrement_Call {
-	return &MockLifecycle_RotateIncrement_Call{Call: _e.mock.On("RotateIncrement", ctx)}
+func (_e *MockLifecycle_Expecter) RotateGeneration(ctx interface{}) *MockLifecycle_RotateGeneration_Call {
+	return &MockLifecycle_RotateGeneration_Call{Call: _e.mock.On("RotateGeneration", ctx)}
 }
 
-func (_c *MockLifecycle_RotateIncrement_Call) Run(run func(ctx context.Context)) *MockLifecycle_RotateIncrement_Call {
+func (_c *MockLifecycle_RotateGeneration_Call) Run(run func(ctx context.Context)) *MockLifecycle_RotateGeneration_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		run(args[0].(context.Context))
 	})
 	return _c
 }
 
-func (_c *MockLifecycle_RotateIncrement_Call) Return(_a0 engine.Generation, _a1 error) *MockLifecycle_RotateIncrement_Call {
+func (_c *MockLifecycle_RotateGeneration_Call) Return(_a0 engine.Generation, _a1 error) *MockLifecycle_RotateGeneration_Call {
 	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *MockLifecycle_RotateIncrement_Call) RunAndReturn(run func(context.Context) (engine.Generation, error)) *MockLifecycle_RotateIncrement_Call {
+func (_c *MockLifecycle_RotateGeneration_Call) RunAndReturn(run func(context.Context) (engine.Generation, error)) *MockLifecycle_RotateGeneration_Call {
 	_c.Call.Return(run)
 	return _c
 }
