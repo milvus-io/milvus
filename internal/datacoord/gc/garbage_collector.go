@@ -406,7 +406,6 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 			gc.recycleUnusedIndexes(ctx, signal)
 			gc.RecycleUnusedSegIndexes(ctx, signal)
 			gc.RecycleUnusedAnalyzeFiles(ctx, signal)
-			gc.RecycleClusterAttempts(ctx, signal)
 			gc.RecycleUnusedTextIndexFiles(ctx, signal)
 			gc.RecycleUnusedJSONIndexFiles(ctx, signal)
 			gc.RecycleUnusedJSONStatsFiles(ctx, signal)
@@ -421,7 +420,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 			gc.RecycleUnusedIndexFilesV0(ctx)
 			gc.recycleUnusedIndexFilesV1(ctx)
 			gc.recycleUnusedImportV3Prefixes(ctx)
-			gc.RecycleOrphanClusterDriftPartials(ctx)
+			gc.RecycleClusterArtifacts(ctx, signal)
 		})
 	}()
 	go func() {
@@ -991,7 +990,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			}
 		}
 
-		if gc.Meta.ClusterOutputReserved(candidateSegmentID) {
+		if gc.Meta.GetSegmentChangeGroupBySegmentID(ctx, candidateSegmentID) != nil {
 			valid++
 			return true
 		}
@@ -1000,7 +999,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 		file := chunkInfo.FilePath
 
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			if gc.Meta.ClusterOutputReserved(candidateSegmentID) || (missingSegment && gc.Meta.GetSegment(ctx, candidateSegmentID) != nil) {
+			if gc.Meta.GetSegmentChangeGroupBySegmentID(ctx, candidateSegmentID) != nil || (missingSegment && gc.Meta.GetSegment(ctx, candidateSegmentID) != nil) {
 				return struct{}{}, nil
 			}
 			if indexBuildID != 0 {
@@ -1262,6 +1261,15 @@ func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]in
 		protected = gc.Meta.DataViewManager.ReferencedSegments()
 	}
 	gc.Meta.ProtectClusterPublicationSegments(protected)
+	if gc.Option.AnalyzeMeta != nil {
+		for _, task := range gc.Option.AnalyzeMeta.GetAllTasks() {
+			if task != nil && !terminalClusterJob(task.GetState()) {
+				for _, segID := range task.GetSegmentIDs() {
+					protected[segID] = struct{}{}
+				}
+			}
+		}
+	}
 	queue := make([]int64, 0, len(protected))
 	for id := range protected {
 		queue = append(queue, id)

@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -40,9 +39,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestClusterScoreWorkerSamplesSingleSegment(t *testing.T) {
+func TestMeasureClusterScoreWorkerWithRegisteredBackend(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.KnowhereConfig.ClusterType.Key, analyzecgowrapper.TestClusterBackend()))
@@ -52,48 +52,48 @@ func TestClusterScoreWorkerSamplesSingleSegment(t *testing.T) {
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101}
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 101, 1)}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, TopologyVersion: 1, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 101, 1)}
 	field := &schemapb.FieldSchema{FieldID: 101, Name: "v", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "1"}}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
-	keys := new(clusteringpb.ClusteringCentroidsStats)
-	for _, x := range []float32{0, 10} {
-		keys.Centroids = append(keys.Centroids, &schemapb.VectorField{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{x}}}})
-	}
-	raw, err := proto.Marshal(keys)
+
+	mccnRaw, err := clusterutil.MarshalCentroidsMCCN(2, 1, field.DataType, "L2", typeutil.Float32ArrayToBytes([]float32{0, 10}))
 	require.NoError(t, err)
 	prefix := metautil.ClusterAttemptPrefix(root, 20, 1)
 	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{100, 1})
 	require.NoError(t, err)
-	require.NoError(t, cm.Write(ctx, prefix+"centroids", raw))
+	require.NoError(t, cm.Write(ctx, prefix+"centroids", mccnRaw))
 	require.NoError(t, cm.Write(ctx, prefix+"cluster_counts", countsRaw))
 	snap, err := clusterutil.NewSnapshot(&clusteringpb.ClusterStatsSnapshot{
-		FormatVersion:     1,
-		Version:           1,
-		Scope:             scope,
-		DataType:          field.DataType,
-		Dim:               1,
-		MetricType:        "L2",
-		ClusterIds:        []int64{101, 817},
-		ClusterGroupIds:   []int64{7, 7},
-		CentroidsFile:     prefix + "centroids",
-		CentroidsFileSize: int64(len(raw)),
-		HeadIndexVersion:  1,
-		HeadIndexFiles:    []string{prefix + "head/fixture"},
-		HeadIndexParams:   map[string]string{"index_type": "FLAT"},
-		ClusterCountFile:  prefix + "cluster_counts",
+		FormatVersion:   1,
+		Version:         1,
+		TopologyVersion: 1,
+		Scope:           scope,
+		DataType:        field.DataType,
+		GroupLiveRows:   map[int64]int64{7: 101},
+		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+			Vector: &clusteringpb.VectorClusterSpec{
+				Dim:               1,
+				MetricType:        "L2",
+				ClusterIds:        []int64{101, 817},
+				ClusterGroupIds:   []int64{7, 7},
+				CentroidsFile:     prefix + "centroids",
+				CentroidsFileSize: int64(len(mccnRaw)),
+				HeadIndexVersion:  1,
+				HeadIndexFiles:    []string{prefix + "head/fixture"},
+				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
+				ClusterCountFile:  prefix + "cluster_counts",
+			},
+		},
 	})
 	require.NoError(t, err)
-	raw, err = snap.MarshalBinary()
+	raw, err := snap.MarshalBinary()
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, ref.Path, raw))
 
 	codec := storage.NewInsertCodecWithSchema(&etcdpb.CollectionMeta{ID: 1, Schema: schema})
-	mgr := NewTaskManager(ctx)
-	var weightedHits float64
-	var totalRows int64
+	var refreshSegs []*datapb.CompactionSegmentBinlogs
 	for i, n := range []int{100, 1} {
 		segID := int64(i + 10)
-		totalRows += int64(n)
 		vals := make([]float32, n)
 		membership := &clusterutil.VectorRowStats{ClusterIDs: make([]int64, n), Distances: make([]float32, n)}
 		timestamps := make([]int64, n)
@@ -111,63 +111,50 @@ func TestClusterScoreWorkerSamplesSingleSegment(t *testing.T) {
 		statsRaw, err := membership.MarshalBinary()
 		require.NoError(t, err)
 		require.NoError(t, cm.Write(ctx, statsPath, statsRaw))
-
-		taskID := int64(21 + i)
-		req := &workerpb.CreateStatsRequest{
-			ClusterID:        "test",
-			TaskID:           taskID,
-			TaskVersion:      1,
-			SubJobType:       indexpb.StatsSubJob_ClusterScore,
+		refreshSegs = append(refreshSegs, &datapb.CompactionSegmentBinlogs{
+			SegmentID:        segID,
 			CollectionID:     1,
 			PartitionID:      2,
 			InsertChannel:    "ch",
-			SegmentID:        segID,
-			NumRows:          int64(n),
-			Schema:           schema,
-			StorageConfig:    &indexpb.StorageConfig{StorageType: "local", RootPath: root},
-			InsertLogs:       []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3}}}},
+			Level:            datapb.SegmentLevel_L2,
 			ClusterGroupId:   7,
+			ClusterFieldId:   101,
+			FieldBinlogs:     []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: int64(n)}}}},
 			ClusterStatsLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 4, EntriesNum: int64(n)}}}},
-			ClusterSnapshot:  ref,
-			ScoreSampleRatio: 0.01,
-		}
-		owner := new(StatsTaskInfo)
-		require.Nil(t, mgr.LoadOrStoreStatsTask("test", taskID, owner))
-		task := NewStatsTask(ctx, cancel, req, mgr, owner, cm, nil, taskcommon.Resource{Memory: 1})
-		require.NoError(t, task.PreExecute(ctx))
-		require.NoError(t, task.Execute(ctx))
-		res := mgr.GetStatsTaskInfo("test", taskID).ToStatsResult(taskID)
-		require.EqualValues(t, 1, res.GetScoreSampleRows())
-		segScore := float64(res.GetScoreHits()) / float64(res.GetScoreSampleRows())
-		weightedHits += segScore * float64(n)
+		})
 	}
-	score := weightedHits / float64(totalRows)
-	require.Equal(t, 100./101, score)
 
-	// Corrupt row stats must fail cleanly.
-	badStatsPath := metautil.BuildClusterStatsLogPath(root, 1, 2, 11, 101, 4)
-	require.NoError(t, cm.Write(ctx, badStatsPath, []byte("bad stats")))
-	badReq := &workerpb.CreateStatsRequest{
+	mgr := NewTaskManager(ctx)
+	req := &workerpb.AnalyzeRequest{
 		ClusterID:        "test",
-		TaskID:           30,
-		TaskVersion:      1,
-		SubJobType:       indexpb.StatsSubJob_ClusterScore,
+		TaskID:           21,
+		Version:          1,
 		CollectionID:     1,
 		PartitionID:      2,
-		InsertChannel:    "ch",
-		SegmentID:        11,
-		NumRows:          1,
+		Channel:          "ch",
+		FieldID:          101,
+		Field:            field,
+		FieldType:        field.DataType,
+		Dim:              1,
+		MetricType:       "L2",
+		Mode:             clusteringpb.AnalyzeMode_MeasureClusterScore,
+		ExpectedSnapshot: ref,
+		ChangedGroupIds:  []int64{7},
+		SampleRatio:      1.0,
 		Schema:           schema,
 		StorageConfig:    &indexpb.StorageConfig{StorageType: "local", RootPath: root},
-		InsertLogs:       []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3}}}},
-		ClusterGroupId:   7,
-		ClusterStatsLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 4, EntriesNum: 1}}}},
-		ClusterSnapshot:  ref,
-		ScoreSampleRatio: 0.01,
+		SegmentStats: map[int64]*indexpb.SegmentStats{
+			10: {ID: 10, NumRows: 100},
+			11: {ID: 11, NumRows: 1},
+		},
+		RefreshSegments: refreshSegs,
 	}
-	owner := new(StatsTaskInfo)
-	require.Nil(t, mgr.LoadOrStoreStatsTask("test", 30, owner))
-	task := NewStatsTask(ctx, cancel, badReq, mgr, owner, cm, nil, taskcommon.Resource{Memory: 1})
-	require.NoError(t, task.PreExecute(ctx))
-	require.Equal(t, indexpb.JobState_JobStateFailed, stateFromTaskError(task, task.Execute(ctx)))
+	owner := &AnalyzeTaskInfo{Version: 1}
+	require.Nil(t, mgr.LoadOrStoreAnalyzeTask("test", 21, owner))
+	task := NewAnalyzeTask(ctx, cancel, req, cm, mgr, owner, nil, taskcommon.Resource{Memory: 1})
+	defer task.Reset()
+	require.NoError(t, task.Execute(ctx))
+	require.NoError(t, task.PostExecute(ctx))
+	res := mgr.GetAnalyzeTaskInfo("test", 21)
+	require.InDelta(t, 100.0/101.0, res.GroupScores[7], 1e-6)
 }

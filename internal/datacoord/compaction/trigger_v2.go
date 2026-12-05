@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -60,7 +61,6 @@ const (
 	BumpSchemaVersionTicker
 	StorageVersionTicker
 	TargetTicker
-	ClusterMaintenanceTicker
 )
 
 type TriggerManager interface {
@@ -88,7 +88,6 @@ type CompactionTriggerManager struct {
 
 	l0Policy                    *policy.L0CompactionPolicy
 	clusteringPolicy            *policy.ClusteringCompactionPolicy
-	clusterMaintenancePolicy    *policy.ClusterMaintenancePolicy
 	singlePolicy                *policy.SingleCompactionPolicy
 	forceMergePolicy            *policy.ForceMergeCompactionPolicy
 	upgradeStorageVersionPolicy *policy.StorageVersionUpgradePolicy
@@ -103,7 +102,7 @@ type CompactionTriggerManager struct {
 
 func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler, inspector CompactionInspector, mt *meta.Meta,
 	indexMeta *index.IndexMeta, compactionTaskMeta *ctask.CompactionTaskMeta, partitionStatsMeta *partitionstats.PartitionStatsMeta, compactionTargetMeta *targets.CompactionTargetMeta,
-	versionManager index.IndexEngineVersionManager, score ...policy.ScoreTracker,
+	versionManager index.IndexEngineVersionManager,
 ) *CompactionTriggerManager {
 	m := &CompactionTriggerManager{
 		allocator:            alloc,
@@ -118,12 +117,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 
 	m.l0Policy = policy.NewL0CompactionPolicy(mt, alloc)
 	m.clusteringPolicy = policy.NewClusteringCompactionPolicy(mt, compactionTaskMeta, partitionStatsMeta, m.allocator, m.handler)
-	var scoreTracker policy.ScoreTracker
-	if len(score) > 0 {
-		scoreTracker = score[0]
-	}
-	m.clusteringPolicy.SetGlobalIndexCatalogs(indexMeta, scoreTracker)
-	m.clusterMaintenancePolicy = policy.NewClusterMaintenancePolicy(mt, compactionTaskMeta, m.allocator, m.handler)
+	m.clusteringPolicy.SetClusterIndexCatalogs(indexMeta)
 	m.singlePolicy = policy.NewSingleCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
 
 	m.forceMergePolicy = policy.NewForceMergeCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
@@ -136,7 +130,6 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 	// Initialize policies map for ticker handling
 	m.policies[L0Ticker] = m.l0Policy
 	m.policies[ClusteringTicker] = m.clusteringPolicy
-	m.policies[ClusterMaintenanceTicker] = m.clusterMaintenancePolicy
 	m.policies[SingleTicker] = m.singlePolicy
 	m.policies[BumpSchemaVersionTicker] = m.bumpSchemaVersionPolicy
 	m.policies[StorageVersionTicker] = m.upgradeStorageVersionPolicy
@@ -192,12 +185,6 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	defer l0Ticker.Stop()
 	clusteringTicker := time.NewTicker(Params.DataCoordCfg.ClusteringCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer clusteringTicker.Stop()
-	maintenanceInterval := Params.DataCoordCfg.GlobalIndexMaintenanceTriggerInterval.GetAsDuration(time.Second)
-	if maintenanceInterval <= 0 {
-		maintenanceInterval = 5 * time.Second
-	}
-	clusterMaintenanceTicker := time.NewTicker(maintenanceInterval)
-	defer clusterMaintenanceTicker.Stop()
 	singleTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer singleTicker.Stop()
 	storageVersionTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
@@ -216,8 +203,6 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			m.handleTicker(ctx, L0Ticker)
 		case <-clusteringTicker.C:
 			m.handleTicker(ctx, ClusteringTicker)
-		case <-clusterMaintenanceTicker.C:
-			m.handleTicker(ctx, ClusterMaintenanceTicker)
 		case <-singleTicker.C:
 			m.handleTicker(ctx, SingleTicker)
 		case <-storageVersionTicker.C:
@@ -281,7 +266,7 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		return
 	}
 
-	if m.inspector.isFull() && !(tickerType == L0Ticker && m.canPlanL0AtCapacity("")) {
+	if m.inspector.isFull() {
 		mlog.RatedInfo(ctx, rate.Limit(10), "Skip dispatching compaction events since inspector is full",
 			mlog.String("policy", pol.Name()))
 		return
@@ -342,11 +327,6 @@ func (m *CompactionTriggerManager) scheduleRequiredGroupSort(ctx context.Context
 	}
 }
 
-func (m *CompactionTriggerManager) canPlanL0AtCapacity(channel string) bool {
-	inspector, ok := m.inspector.(interface{ canPlanL0AtCapacity(string) bool })
-	return ok && inspector.canPlanL0AtCapacity(channel)
-}
-
 func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvuspb.ManualCompactionRequest) (UniqueID, error) {
 	lifecycleCtx := m.lifecycleCtx()
 	if lifecycleCtx.Err() != nil {
@@ -402,22 +382,11 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 		events[policy.TriggerTypeLevelZeroViewManual] = views
 	} else if isClustering {
 		views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
-		events[policy.TriggerTypeClustering] = views
-		if err == nil && m.clusterMaintenancePolicy != nil {
-			maintViews, maintTriggerID, maintErr := m.clusterMaintenancePolicy.TriggerOneCollection(ctx, collectionID, true)
-			if maintErr != nil {
-				mlog.Warn(ctx, "manual cluster maintenance trigger failed", mlog.FieldCollectionID(collectionID), mlog.Err(maintErr))
-			} else if len(maintViews) > 0 {
-				if triggerID == 0 {
-					triggerID = maintTriggerID
-				} else {
-					for _, mv := range maintViews {
-						if cmv, ok := mv.(*policy.ClusterMaintenanceView); ok {
-							cmv.TriggerID = triggerID
-						}
-					}
-				}
-				events[policy.TriggerTypeClusterMaintenance] = maintViews
+		for _, cv := range views {
+			if csv, ok := cv.(*policy.ClusteringSegmentsView); ok && csv.ClusterPlan != nil && csv.ClusterPlan.IsShuffle {
+				events[policy.TriggerTypeClusterShuffle] = append(events[policy.TriggerTypeClusterShuffle], cv)
+			} else {
+				events[policy.TriggerTypeClustering] = append(events[policy.TriggerTypeClustering], cv)
 			}
 		}
 	}
@@ -524,15 +493,9 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 			}
 			if outView != nil {
 				if capped && m.inspector.isFull() {
-					if eventType == policy.TriggerTypeLevelZeroViewChange || eventType == policy.TriggerTypeLevelZeroViewIDLE {
-						if !m.canPlanL0AtCapacity(outView.GetGroupLabel().Channel) {
-							continue
-						}
-					} else {
-						log.RatedInfo(ctx, rate.Limit(1), "Stop submitting compactions since inspector is full",
-							mlog.String("eventType", eventType.String()))
-						return
-					}
+					log.RatedInfo(ctx, rate.Limit(1), "Stop submitting compactions since inspector is full",
+						mlog.String("eventType", eventType.String()))
+					return
 				}
 				log.Info(ctx, "Success to trigger a compaction, try to submit",
 					mlog.String("eventType", eventType.String()),
@@ -545,12 +508,8 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 					if m.SubmitL0ViewToScheduler(ctx, outView) {
 						enqueued = true
 					}
-				case policy.TriggerTypeClustering:
+				case policy.TriggerTypeClustering, policy.TriggerTypeClusterShuffle:
 					if m.SubmitClusteringViewToScheduler(ctx, outView) {
-						enqueued = true
-					}
-				case policy.TriggerTypeClusterMaintenance:
-					if m.SubmitClusterMaintenanceViewToScheduler(ctx, outView) {
 						enqueued = true
 					}
 				case policy.TriggerTypeSingle, policy.TriggerTypeSort, policy.TriggerTypeStorageVersionUpgrade:
@@ -665,24 +624,30 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 
 	totalSize := policy.RowCappedSize(cv.GetTotalSize(), totalRows, expectedSegmentSize, maxRows)
 	preferSegmentSize := float64(expectedSegmentSize) * paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
-	globalPlan := cv.(*policy.ClusteringSegmentsView).GlobalPlan
+	csv := cv.(*policy.ClusteringSegmentsView)
+	clusterPlan := csv.ClusterPlan
 	var planID, analyzeTaskID int64
 	var preAllocatedSegmentIDs *datapb.IDRange
-	if globalPlan != nil {
-		// The legacy ID expansion factor defaults to 10,000. A global plan
-		// records every reserved output in a single catalog transaction.
-		// Bound this explicit reservation to the publication member limit.
+	if clusterPlan != nil {
+		// Bound explicit output reservation to the publication member limit.
 		limit := Params.DataCoordCfg.SegmentChangeGroupMaxMembers.GetAsInt64()
 		if limit <= 0 || limit > math.MaxInt32-2 || estimateResultSegmentCount(totalSize, preferSegmentSize) > limit {
-			log.Warn(ctx, "global cluster plan exceeds publication capacity", mlog.Int64("maxMembers", limit))
+			log.Warn(ctx, "cluster index plan exceeds publication capacity", mlog.Int64("maxMembers", limit))
 			return
 		}
+		metaIDCount := int64(1)
+		if !clusterPlan.IsShuffle && !clusterPlan.IsScalar {
+			metaIDCount = 2 // PlanID + AnalyzeTaskID for Vector R0 / FullRetrain
+		}
 		var start, end int64
-		start, end, err = m.allocator.AllocN(limit + 2)
-		if err == nil && (start <= 0 || end-start != limit+2) {
+		start, end, err = m.allocator.AllocN(limit + metaIDCount)
+		if err == nil && (start <= 0 || end-start != limit+metaIDCount) {
 			err = merr.WrapErrDataIntegrityMsg("invalid cluster publication allocation")
 		}
-		planID, analyzeTaskID = start+limit, start+limit+1
+		planID = start + limit
+		if metaIDCount == 2 {
+			analyzeTaskID = start + limit + 1
+		}
 		preAllocatedSegmentIDs = &datapb.IDRange{Begin: start, End: start + limit}
 	} else {
 		planID, analyzeTaskID, preAllocatedSegmentIDs, err = allocClusteringCompactionPlanIDs(ctx, m.allocator, totalSize, preferSegmentSize)
@@ -692,18 +657,22 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		return
 	}
 	now := time.Now().Unix()
+	compactionType := datapb.CompactionType_ClusteringCompaction
+	if clusterPlan != nil && clusterPlan.IsShuffle {
+		compactionType = datapb.CompactionType_ClusterShuffleCompaction
+	}
 	task := &datapb.CompactionTask{
 		PlanID:                 planID,
-		TriggerID:              cv.(*policy.ClusteringSegmentsView).TriggerID,
+		TriggerID:              csv.TriggerID,
 		State:                  datapb.CompactionTaskState_pipelining,
 		StartTime:              now,
 		CollectionTtl:          cv.GetCollectionTTL().Nanoseconds(),
-		Type:                   datapb.CompactionType_ClusteringCompaction,
+		Type:                   compactionType,
 		CollectionID:           cv.GetGroupLabel().CollectionID,
 		PartitionID:            cv.GetGroupLabel().PartitionID,
 		Channel:                cv.GetGroupLabel().Channel,
 		Schema:                 collection.Schema,
-		ClusteringKeyField:     cv.(*policy.ClusteringSegmentsView).ClusteringKeyField,
+		ClusteringKeyField:     csv.ClusteringKeyField,
 		InputSegments:          lo.Map(cv.GetSegmentsView(), func(segmentView *view.SegmentView, _ int) int64 { return segmentView.ID }),
 		ResultSegments:         []int64{},
 		MaxSegmentRows:         maxSegmentRows,
@@ -714,14 +683,33 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
 		MaxSize:                expectedSegmentSize,
 	}
-	if globalPlan != nil {
-		task.AnalyzeMode = globalPlan.Mode
-		if globalPlan.ExpectedSnapshot != nil {
-			task.ExpectedSnapshot = proto.Clone(globalPlan.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	if clusterPlan != nil {
+		if clusterPlan.ExpectedSnapshot != nil {
+			task.ExpectedSnapshot = proto.Clone(clusterPlan.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
 		}
-		task.ClusterAttempt = 1
-		task.NumClusters = globalPlan.NumClusters
-		task.ClusterMetricType = globalPlan.MetricType
+		task.NumClusters = clusterPlan.NumClusters
+		task.ClusterMetricType = clusterPlan.MetricType
+		if clusterPlan.IsShuffle {
+			task.ClusterRepairGroupIds = slices.Clone(clusterPlan.RepairGroupIDs)
+		} else {
+			task.AnalyzeMode = clusterPlan.Mode
+			scope := &clusteringpb.ClusterScope{
+				CollectionId: task.GetCollectionID(),
+				PartitionId:  task.GetPartitionID(),
+				Channel:      task.GetChannel(),
+				FieldId:      csv.ClusteringKeyField.GetFieldID(),
+			}
+			nextVersion := planID
+			if exp := task.GetExpectedSnapshot(); exp != nil && nextVersion <= exp.GetVersion() {
+				nextVersion = exp.GetVersion() + 1
+			}
+			task.CandidateSnapshot = &clusteringpb.ClusterSnapshotRef{
+				Scope:           scope,
+				Version:         nextVersion,
+				Path:            metautil.BuildClusterStatsSnapshotPath(m.meta.CompactionStorageRoot(), scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), nextVersion),
+				TopologyVersion: nextVersion,
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return
@@ -1064,63 +1052,4 @@ func (m *CompactionTriggerManager) SubmitBumpSchemaVersionViewToScheduler(ctx co
 		mlog.String("type", task.GetType().String()),
 	)
 	return enqueued
-}
-
-func (m *CompactionTriggerManager) SubmitClusterMaintenanceViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
-	log := mlog.With(mlog.String("view", cv.String()))
-	mv, ok := cv.(*policy.ClusterMaintenanceView)
-	if !ok || mv.Scope == nil || mv.ExpectedSnapshot == nil || len(mv.Deltas) == 0 {
-		log.Warn(ctx, "invalid cluster maintenance compaction view")
-		return false
-	}
-	collection, err := m.handler.GetCollection(ctx, mv.Scope.GetCollectionId())
-	if err != nil {
-		log.Warn(ctx, "Failed to submit cluster maintenance compaction because get collection fail", mlog.Err(err))
-		return false
-	}
-	if collection == nil || collection.IsExternal() {
-		return false
-	}
-	planID, err := m.allocator.AllocID(ctx)
-	if err != nil {
-		log.Warn(ctx, "Failed to allocate plan ID for cluster maintenance compaction", mlog.Err(err))
-		return false
-	}
-	now := time.Now().Unix()
-	deltas := make([]*clusteringpb.ClusterDeltaRef, 0, len(mv.Deltas))
-	for _, d := range mv.Deltas {
-		deltas = append(deltas, proto.Clone(d).(*clusteringpb.ClusterDeltaRef))
-	}
-	task := &datapb.CompactionTask{
-		PlanID:             planID,
-		TriggerID:          mv.TriggerID,
-		State:              datapb.CompactionTaskState_pipelining,
-		StartTime:          now,
-		LastStateStartTime: now,
-		Type:               datapb.CompactionType_ClusterMaintenanceCompaction,
-		CollectionID:       mv.Scope.GetCollectionId(),
-		PartitionID:        mv.Scope.GetPartitionId(),
-		Channel:            mv.Scope.GetChannel(),
-		Schema:             collection.Schema,
-		ExpectedSnapshot:   proto.Clone(mv.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef),
-		ClusterDeltas:      deltas,
-		ClusterScope:       proto.Clone(mv.Scope).(*clusteringpb.ClusterScope),
-		ClusterAttempt:     1,
-	}
-	if ctx.Err() != nil {
-		return false
-	}
-	if err := enqueueCompaction(ctx, m.inspector, task); err != nil {
-		log.Warn(ctx, "Failed to enqueue cluster maintenance compaction task",
-			mlog.Int64("triggerID", task.GetTriggerID()),
-			mlog.Int64("planID", task.GetPlanID()),
-			mlog.Err(err))
-		return false
-	}
-	log.Info(ctx, "Finish to submit a cluster maintenance compaction task",
-		mlog.Int64("triggerID", task.GetTriggerID()),
-		mlog.Int64("planID", task.GetPlanID()),
-		mlog.Int("deltas", len(deltas)),
-	)
-	return true
 }

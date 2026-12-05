@@ -179,12 +179,18 @@ int64_t
 TrainingSampleRows(int64_t rows,
                    int64_t clusters,
                    int64_t max_train_bytes,
-                   int64_t row_bytes) {
+                   int64_t row_bytes,
+                   double sample_ratio) {
     if (clusters <= 0 || rows < clusters) {
         ThrowInfo(DataFormatBroken,
                   "frozen Analyze input has fewer rows than keys");
     }
-    int64_t samples = std::max(clusters, rows / 10 + (rows % 10 != 0));
+    if (!(sample_ratio > 0.0 && sample_ratio <= 1.0)) {
+        sample_ratio = 0.10;
+    }
+    int64_t ratio_rows =
+        static_cast<int64_t>(std::ceil(static_cast<double>(rows) * sample_ratio));
+    int64_t samples = std::min(rows, std::max(clusters, ratio_rows));
     if (max_train_bytes > 0 && row_bytes > 0) {
         samples =
             std::min(samples, std::max(clusters, max_train_bytes / row_bytes));

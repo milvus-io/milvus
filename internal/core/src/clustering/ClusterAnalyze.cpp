@@ -25,47 +25,17 @@
 #include <random>
 #include <vector>
 
-#include <arrow/api.h>
-
 #include "clustering/CentroidDataset.h"
 #include "clustering/TrainingSample.h"
 #include "log/Log.h"
 #include "common/Consts.h"
 #include "common/Utils.h"
 #include "knowhere/cluster/cluster_factory.h"
-#include "milvus-storage/common/constants.h"
-#include "milvus-storage/packed/writer.h"
-#include "storage/StatusToErrorCode.h"
 #include "storage/Util.h"
 
 namespace milvus::clustering {
 namespace {
 using proto::clustering::AnalyzeInfo;
-
-void
-CheckAssignmentStatus(const arrow::Status& status) {
-    if (!status.ok()) {
-        ThrowInfo(storage::ArrowStatusToErrorCode(status),
-                  "Analyze assignment storage failed: {}",
-                  status.ToString());
-    }
-}
-
-std::shared_ptr<arrow::Schema>
-AssignmentSchema() {
-    return arrow::schema(
-        {arrow::field("centroid_offset",
-                      arrow::uint32(),
-                      false,
-                      arrow::key_value_metadata(
-                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"0"})),
-         arrow::field("distance",
-                      arrow::float32(),
-                      false,
-                      arrow::key_value_metadata(
-                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"1"}))});
-}
-
 }  // namespace
 
 ClusterAnalyze::ClusterAnalyze(const storage::FileManagerContext& context,
@@ -93,24 +63,6 @@ ClusterAnalyze::Prefix(const AnalyzeInfo& info) const {
            std::to_string(info.collectionid()) + "/" +
            std::to_string(info.partitionid()) + "/" +
            std::to_string(info.field_schema().fieldid());
-}
-
-int64_t
-ClusterAnalyze::WriteProto(const std::string& path,
-                           const google::protobuf::Message& message) {
-    CheckCanceled();
-    const auto size = message.ByteSizeLong();
-    if (size > std::numeric_limits<int>::max()) {
-        ThrowInfo(DataFormatBroken,
-                  "Analyze artifact exceeds protobuf size limit");
-    }
-    std::string bytes;
-    if (!message.SerializeToString(&bytes)) {
-        ThrowInfo(DataFormatBroken, "cannot serialize Analyze artifact");
-    }
-    context_.chunkManagerPtr->Write(path, bytes.data(), bytes.size());
-    CheckCanceled();
-    return bytes.size();
 }
 
 void
@@ -180,7 +132,7 @@ ClusterAnalyze::VisitSample(
     const std::function<void(int64_t, const uint8_t*, int64_t)>& visit) {
     if (info.field_schema().nullable()) {
         ThrowInfo(DataFormatBroken,
-                  "nullable fields do not support global clustering");
+                  "nullable fields do not support vector cluster index");
     }
     const auto dtype = static_cast<DataType>(info.field_schema().data_type());
     if (dtype != DataType::VECTOR_FLOAT && dtype != DataType::VECTOR_FLOAT16 &&
@@ -303,8 +255,7 @@ ClusterAnalyze::Run(const AnalyzeInfo& info) {
     centroids_path_.clear();
     centroids_size_ = 0;
     CheckCanceled();
-    if (info.mode() != proto::clustering::TrainAndAssign &&
-        info.mode() != proto::clustering::AssignOnly) {
+    if (info.mode() != proto::clustering::TrainAndAssign) {
         ThrowInfo(Unsupported, "unsupported Analyze mode {}", int(info.mode()));
     }
     if (info.dim() <= 0 || info.dim() > INT32_MAX || info.num_clusters() <= 0 ||
@@ -313,7 +264,7 @@ ClusterAnalyze::Run(const AnalyzeInfo& info) {
     }
     if (info.field_schema().nullable()) {
         ThrowInfo(DataFormatBroken,
-                  "nullable fields do not support global clustering");
+                  "nullable fields do not support vector cluster index");
     }
     PrepareInputs(info);
     switch (static_cast<DataType>(info.field_schema().data_type())) {
@@ -357,115 +308,87 @@ ClusterAnalyze::RunTyped(const AnalyzeInfo& info) {
     params["dim"] = dim;
     params["num_clusters"] = count;
     knowhere::DataSetPtr keys;
-    if (info.mode() == proto::clustering::TrainAndAssign) {
-        if (!info.centroids_file().empty()) {
+    int64_t rows = 0;
+    for (const auto& [id, input] : inputs_) rows += input.rows;
+    const int64_t train_row_bytes =
+        static_cast<int64_t>(sizeof(T) + sizeof(float)) * dim;
+    const double sample_ratio =
+        info.train_sample_ratio() > 0.0 ? info.train_sample_ratio() : 0.10;
+    const int64_t samples = TrainingSampleRows(
+        rows, count, info.max_train_bytes(), train_row_bytes, sample_ratio);
+    if (static_cast<uint64_t>(samples) >
+        std::vector<T>().max_size() / dim) {
+        ThrowInfo(DataFormatBroken,
+                  "Analyze sample shape exceeds addressable vector size");
+    }
+    std::vector<T> training(samples * dim);
+    std::mt19937_64 rng(0);
+    // Use the owned JSON map. Protobuf string-map hashes may come from
+    // another shared library's Abseil seed after parsing across the C API.
+    auto seed = params.find("random_state");
+    if (seed != params.end()) {
+        try {
+            rng.seed(std::stoull(seed->get<std::string>()));
+        } catch (const std::exception&) {
             ThrowInfo(DataFormatBroken,
-                      "TrainAndAssign must not receive existing centroids");
+                      "invalid frozen Analyze random seed");
         }
-        int64_t rows = 0;
-        for (const auto& [id, input] : inputs_) rows += input.rows;
-        const int64_t train_row_bytes =
-            static_cast<int64_t>(sizeof(T) + sizeof(float)) * dim;
-        const int64_t samples = TrainingSampleRows(
-            rows, count, info.max_train_bytes(), train_row_bytes);
-        if (static_cast<uint64_t>(samples) >
-            std::vector<T>().max_size() / dim) {
-            ThrowInfo(DataFormatBroken,
-                      "Analyze sample shape exceeds addressable vector size");
+    }
+    std::vector<TrainingSegment> segments;
+    segments.reserve(inputs_.size());
+    for (const auto& [id, input] : inputs_) {
+        TrainingSegment source{id, input.rows, {}, input.manifest};
+        if (input.source == SegmentInput::Source::Packed) {
+            source.packed_files = input.paths;
+            storage::SortBinlogPaths(source.packed_files);
         }
-        std::vector<T> training(samples * dim);
-        std::mt19937_64 rng(0);
-        // Use the owned JSON map. Protobuf string-map hashes may come from
-        // another shared library's Abseil seed after parsing across the C API.
-        auto seed = params.find("random_state");
-        if (seed != params.end()) {
-            try {
-                rng.seed(std::stoull(seed->get<std::string>()));
-            } catch (const std::exception&) {
-                ThrowInfo(DataFormatBroken,
-                          "invalid frozen Analyze random seed");
-            }
-        }
-        std::vector<TrainingSegment> segments;
-        segments.reserve(inputs_.size());
-        for (const auto& [id, input] : inputs_) {
-            TrainingSegment source{id, input.rows, {}, input.manifest};
-            if (input.source == SegmentInput::Source::Packed) {
-                source.packed_files = input.paths;
-                storage::SortBinlogPaths(source.packed_files);
-            }
-            segments.push_back(std::move(source));
-        }
-        const auto io = ReadTrainingBlocks(
-            context_,
-            info.field_schema().fieldid(),
-            static_cast<DataType>(info.field_schema().data_type()),
-            static_cast<int>(dim),
-            segments,
-            samples,
-            rng,
-            reinterpret_cast<uint8_t*>(training.data()),
-            [&] { CheckCanceled(); },
-            [&](int64_t id, const TrainingBatchVisitor& consume) {
-                VisitSegment(info, id, [&](const FieldDataPtr& data) {
-                    consume(static_cast<const uint8_t*>(data->Data()),
-                            data->Length());
-                });
+        segments.push_back(std::move(source));
+    }
+    const auto io = ReadTrainingBlocks(
+        context_,
+        info.field_schema().fieldid(),
+        static_cast<DataType>(info.field_schema().data_type()),
+        static_cast<int>(dim),
+        segments,
+        samples,
+        rng,
+        reinterpret_cast<uint8_t*>(training.data()),
+        [&] { CheckCanceled(); },
+        [&](int64_t id, const TrainingBatchVisitor& consume) {
+            VisitSegment(info, id, [&](const FieldDataPtr& data) {
+                consume(static_cast<const uint8_t*>(data->Data()),
+                        data->Length());
             });
-        LOG_INFO(
-            "Analyze {} training: {} input rows, {} sampled; read {} of {} "
-            "blocks ({} physical rows)",
-            info.buildid(),
-            rows,
-            samples,
-            io.blocks_read,
-            io.blocks,
-            io.rows_read);
-        auto dataset = knowhere::GenDataSet(samples, dim, training.data());
-        CheckCanceled();
-        auto trained = node.Train(*dataset, params);
-        CheckCanceled();
-        if (!trained.has_value()) {
-            ThrowInfo(KnowhereStatusToErrorCode(trained.error()),
-                      "Analyze training failed: {}",
-                      trained.what());
-        }
-        auto result = node.GetCentroids();
-        if (!result.has_value()) {
-            ThrowInfo(KnowhereStatusToErrorCode(result.error()),
-                      "Analyze keys unavailable: {}",
-                      result.what());
-        }
-        keys = std::move(result.value());
-        if (!(keys && keys->GetRows() == count && keys->GetDim() == dim &&
-              keys->GetTensor())) {
-            ThrowInfo(DataFormatBroken, "invalid Analyze trained key shape");
-        }
-    } else {
-        if (info.centroids_file().empty()) {
-            ThrowInfo(DataFormatBroken, "AssignOnly requires keys");
-        }
-        const auto bytes =
-            context_.chunkManagerPtr->Size(info.centroids_file());
-        if (bytes > INT32_MAX) {
-            ThrowInfo(DataFormatBroken,
-                      "Analyze centroid file exceeds protobuf size limit");
-        }
-        std::string data(bytes, '\0');
-        if (context_.chunkManagerPtr->Read(
-                info.centroids_file(), data.data(), bytes) != bytes) {
-            ThrowInfo(DataFormatBroken, "truncated Analyze centroid file");
-        }
-        proto::clustering::ClusteringCentroidsStats stored;
-        if (!stored.ParseFromString(data)) {
-            ThrowInfo(DataFormatBroken, "invalid Analyze centroid protobuf");
-        }
-        keys = BuildTypedCentroidDataset<T>(stored);
-        if (keys->GetRows() != count || keys->GetDim() != dim) {
-            ThrowInfo(DataFormatBroken,
-                      "AssignOnly key shape differs from plan");
-        }
-        // Import the backend's frozen centroid representation unchanged.
+        });
+    LOG_INFO(
+        "Analyze {} training: {} input rows, {} sampled (ratio={}); read {} of {} "
+        "blocks ({} physical rows)",
+        info.buildid(),
+        rows,
+        samples,
+        sample_ratio,
+        io.blocks_read,
+        io.blocks,
+        io.rows_read);
+    auto dataset = knowhere::GenDataSet(samples, dim, training.data());
+    CheckCanceled();
+    auto trained = node.Train(*dataset, params);
+    CheckCanceled();
+    if (!trained.has_value()) {
+        ThrowInfo(KnowhereStatusToErrorCode(trained.error()),
+                  "Analyze training failed: {}",
+                  trained.what());
+    }
+    auto result = node.GetCentroids();
+    if (!result.has_value()) {
+        ThrowInfo(KnowhereStatusToErrorCode(result.error()),
+                  "Analyze keys unavailable: {}",
+                  result.what());
+    }
+    keys = std::move(result.value());
+    if (!(keys && keys->GetRows() == count && keys->GetDim() == dim &&
+          keys->GetTensor())) {
+        ThrowInfo(DataFormatBroken, "invalid Analyze trained key shape");
     }
     CheckCanceled();
     auto status = node.SetCentroids(*keys);
@@ -473,114 +396,67 @@ ClusterAnalyze::RunTyped(const AnalyzeInfo& info) {
         ThrowInfo(KnowhereStatusToErrorCode(status),
                   "Analyze SetCentroids failed");
     }
+    // Estimate per-centroid counts directly on the in-memory training sample
+    // (exact when samples == rows; scaled proportionally otherwise) for
+    // BuildCompactionPlan group packing. Compactor computes exact post-TTL
+    // live counts via ClusterAssigner without writing intermediate parquet files.
     std::vector<int64_t> counts(count, 0);
-    std::vector<T> batch;
-    batch.reserve(batch_rows * dim);
-    const auto assignment_schema = AssignmentSchema();
-    for (const auto& [id, input] : inputs_) {
-        const auto rows = input.rows;
-        if (rows == 0) {
-            continue;
-        }
+    for (int64_t cursor = 0; cursor < samples; cursor += batch_rows) {
         CheckCanceled();
-        const auto path =
-            Prefix(info) + "/" + std::to_string(id) + "/assignments.parquet";
-        std::vector<std::string> paths{path};
-        std::vector<std::vector<int>> column_groups{{0, 1}};
-        milvus_storage::StorageConfig storage_config;
-        // Keep only one assignment batch outside the storage-managed row
-        // group buffer. No physical chunk inventory crosses the Analyze wire.
-        auto writer_result = milvus_storage::PackedRecordBatchWriter::Make(
-            context_.fs,
-            paths,
-            assignment_schema,
-            storage_config,
-            column_groups,
-            batch_rows * (sizeof(uint32_t) + sizeof(float)));
-        CheckAssignmentStatus(writer_result.status());
-        auto writer = std::move(writer_result).ValueUnsafe();
-        int64_t offset = 0;
-        auto flush = [&] {
-            if (batch.empty())
-                return;
-            CheckCanceled();
-            const auto n = static_cast<int64_t>(batch.size()) / dim;
-            auto dataset = knowhere::GenDataSet(n, dim, batch.data());
-            auto assigned = node.AssignWithDistance(*dataset, params);
-            if (!assigned.has_value()) {
-                ThrowInfo(KnowhereStatusToErrorCode(assigned.error()),
-                          "Analyze assignment failed: {}",
-                          assigned.what());
-            }
-            CheckCanceled();
-            const auto& result = assigned.value();
-            if (!(result && result->GetRows() == n && result->GetIds() &&
-                  result->GetDistance())) {
-                ThrowInfo(DataFormatBroken, "invalid Analyze assignment shape");
-            }
-            arrow::UInt32Builder offsets;
-            arrow::FloatBuilder distances;
-            CheckAssignmentStatus(offsets.Reserve(n));
-            CheckAssignmentStatus(distances.Reserve(n));
-            for (int64_t r = 0; r < n; ++r) {
-                const auto key = result->GetIds()[r];
-                if (key < 0 || key >= count) {
-                    ThrowInfo(DataFormatBroken,
-                              "Analyze assignment key out of range");
-                }
-                offsets.UnsafeAppend(static_cast<uint32_t>(key));
-                const auto distance = result->GetDistance()[r];
-                if (!std::isfinite(distance) || distance < 0) {
-                    ThrowInfo(DataFormatBroken,
-                              "invalid Analyze assignment distance");
-                }
-                distances.UnsafeAppend(distance);
-                ++counts[key];
-            }
-            std::shared_ptr<arrow::Array> offset_array;
-            std::shared_ptr<arrow::Array> distance_array;
-            CheckAssignmentStatus(offsets.Finish(&offset_array));
-            CheckAssignmentStatus(distances.Finish(&distance_array));
-            CheckAssignmentStatus(writer->Write(arrow::RecordBatch::Make(
-                assignment_schema, n, {offset_array, distance_array})));
-            CheckCanceled();
-            offset += n;
-            batch.clear();
-        };
-        VisitSegment(info, id, [&](const FieldDataPtr& data) {
-            const auto* src = static_cast<const T*>(data->Data());
-            int64_t cursor = 0;
-            while (cursor < data->Length()) {
-                const int64_t take = std::min(
-                    batch_rows - static_cast<int64_t>(batch.size()) / dim,
-                    static_cast<int64_t>(data->Length()) - cursor);
-                batch.insert(batch.end(),
-                             src + cursor * dim,
-                             src + (cursor + take) * dim);
-                cursor += take;
-                if (batch.size() == batch_rows * dim)
-                    flush();
-            }
-        });
-        flush();
-        if (offset != rows) {
-            ThrowInfo(DataFormatBroken, "Analyze output row count mismatch");
+        const int64_t n = std::min(batch_rows, samples - cursor);
+        auto assign_ds =
+            knowhere::GenDataSet(n, dim, training.data() + cursor * dim);
+        auto assigned = node.AssignWithDistance(*assign_ds, params);
+        if (!assigned.has_value()) {
+            ThrowInfo(KnowhereStatusToErrorCode(assigned.error()),
+                      "Analyze sample assignment failed: {}",
+                      assigned.what());
         }
-        CheckAssignmentStatus(writer->Close());
-        CheckCanceled();
-    }
-    if (info.mode() == proto::clustering::TrainAndAssign) {
-        centroids_path_ = Prefix(info) + "/" + CENTROIDS_NAME;
-        auto encoded = EncodeCentroids(
-            static_cast<const T*>(keys->GetTensor()), count, dim);
-        for (auto value : counts) {
-            encoded.add_num_in_centroid(value);
+        const auto& res = assigned.value();
+        if (!(res && res->GetRows() == n && res->GetIds() &&
+              res->GetDistance())) {
+            ThrowInfo(DataFormatBroken, "invalid Analyze assignment shape");
         }
-        centroids_size_ = WriteProto(centroids_path_, encoded);
-    } else {
-        centroids_path_ = info.centroids_file();
-        centroids_size_ = context_.chunkManagerPtr->Size(info.centroids_file());
+        for (int64_t r = 0; r < n; ++r) {
+            const auto key = res->GetIds()[r];
+            if (key < 0 || key >= count) {
+                ThrowInfo(DataFormatBroken,
+                          "Analyze assignment key out of range");
+            }
+            const auto distance = res->GetDistance()[r];
+            if (!std::isfinite(distance) || distance < 0) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid Analyze assignment distance");
+            }
+            ++counts[key];
+        }
     }
+    if (samples > 0 && rows > samples) {
+        const double scale =
+            static_cast<double>(rows) / static_cast<double>(samples);
+        for (auto& c : counts) {
+            if (c > 0) {
+                c = std::max<int64_t>(
+                    1, static_cast<int64_t>(std::llround(c * scale)));
+            }
+        }
+    }
+    centroids_path_ = Prefix(info) + "/" + CENTROIDS_NAME;
+    auto mccn_bytes = EncodeCentroidsMCCN(
+        static_cast<const T*>(keys->GetTensor()),
+        count,
+        dim,
+        info.metric_type());
+    CheckCanceled();
+    context_.chunkManagerPtr->Write(
+        centroids_path_, mccn_bytes.data(), mccn_bytes.size());
+    centroids_size_ = static_cast<int64_t>(mccn_bytes.size());
+
+    const auto counts_path = Prefix(info) + "/" + CLUSTER_COUNTS_NAME;
+    auto mccc_bytes = EncodeClusterCountsMCCC(counts);
+    CheckCanceled();
+    context_.chunkManagerPtr->Write(
+        counts_path, mccc_bytes.data(), mccc_bytes.size());
     CheckCanceled();
 }
 }  // namespace milvus::clustering

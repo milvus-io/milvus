@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -203,6 +204,14 @@ func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) e
 	cloneT.State = result.GetState()
 	cloneT.FailReason = result.GetFailReason()
 	cloneT.CentroidsFile = result.GetCentroidsFile()
+	if result.GetPublishedSnapshot() != nil {
+		cloneT.PublishedSnapshot = proto.Clone(result.GetPublishedSnapshot()).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if len(result.GetGroupScores()) > 0 {
+		cloneT.GroupScores = maps.Clone(result.GetGroupScores())
+	}
+	cloneT.CentroidsUpdated = result.GetCentroidsUpdated()
+	cloneT.DriftedGroupIds = append([]int64(nil), result.GetDriftedGroupIds()...)
 	return m.saveTask(cloneT)
 }
 

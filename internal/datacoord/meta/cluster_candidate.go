@@ -34,126 +34,97 @@ type clusterPublicationStore interface {
 	Size(context.Context, string) (int64, error)
 }
 
-// Read and verify a new immutable candidate (or delta artifact) outside writer locks.
-func loadClusterPublicationGroups(ctx context.Context, g *model.SegmentChangeGroup, store clusterPublicationStore, hasRows bool) (map[int64]struct{}, error) {
+// loadClusterPublicationGroups reads and verifies the target snapshot outside writer locks.
+// Returns (validGroupDomain, isScalarSnapshot, error).
+func loadClusterPublicationGroups(ctx context.Context, g *model.SegmentChangeGroup, store clusterPublicationStore, hasRows bool) (map[int64]struct{}, bool, error) {
 	c := g.Cluster
 	if c == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	kind := c.EffectiveKind()
-	if kind == model.ClusterChangeKindDeltaAppend {
-		if c.ProducedDelta != nil {
-			if err := clusterutil.ValidateDeltaRef(c.ProducedDelta); err != nil {
-				return nil, err
-			}
-			if store == nil {
-				return nil, merr.WrapErrServiceNotReadyMsg("cluster delta publication requires object storage")
-			}
-			scope, deltaID, _, ok := metautil.ParseClusterDeltaPath(store.RootPath(), c.ProducedDelta.GetPath())
-			if !ok || !proto.Equal(scope, c.Scope()) || deltaID != c.ProducedDelta.GetDeltaId() {
-				return nil, merr.WrapErrDataIntegrityMsg("cluster delta %d outside its storage root or scope", c.ProducedDelta.GetDeltaId())
-			}
-			n, err := store.Size(ctx, c.ProducedDelta.GetPath())
-			if err != nil {
-				return nil, merr.Wrap(err, "stat cluster delta artifact")
-			}
-			if n != c.ProducedDelta.GetFileSize() {
-				return nil, merr.WrapErrDataIntegrityMsg("cluster delta %d size mismatch: got %d, want %d", c.ProducedDelta.GetDeltaId(), n, c.ProducedDelta.GetFileSize())
-			}
-		}
+	if kind == model.ClusterChangeKindShuffle {
 		if !hasRows || c.ExpectedSnapshot == nil {
-			return nil, nil
+			return nil, false, nil
 		}
 		if store == nil {
-			return nil, merr.WrapErrServiceNotReadyMsg("cluster publication requires object storage")
+			return nil, false, merr.WrapErrServiceNotReadyMsg("cluster publication requires object storage")
 		}
 		snapshot, err := readClusterDescriptor(ctx, store, c.ExpectedSnapshot)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		s := snapshot.Metadata()
 		if err := clusterutil.ValidateSnapshotBinding(s, c.ExpectedSnapshot); err != nil {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid pinned mapping snapshot binding: %v", err)
+			return nil, false, merr.WrapErrDataIntegrityMsg("invalid shuffle snapshot binding: %v", err)
 		}
-		groups := make(map[int64]struct{}, len(s.GetClusterGroupIds()))
-		for _, id := range s.GetClusterGroupIds() {
-			groups[id] = struct{}{}
-		}
-		return groups, nil
+		return clusterutil.SnapshotGroupDomain(s), clusterutil.IsScalarSnapshot(s), nil
 	}
 
 	unchanged := proto.Equal(c.ExpectedSnapshot, c.PublishedSnapshot)
 	if unchanged && !hasRows {
-		return nil, nil
+		return nil, false, nil
 	}
 	if store == nil {
-		return nil, merr.WrapErrServiceNotReadyMsg("cluster publication requires object storage")
+		return nil, false, merr.WrapErrServiceNotReadyMsg("cluster publication requires object storage")
 	}
 	ref := c.PublishedSnapshot
+	if ref == nil {
+		return nil, false, nil
+	}
 	root := store.RootPath()
 	snapshot, err := readClusterDescriptor(ctx, store, ref)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	s := snapshot.Metadata()
-	groups := make(map[int64]struct{}, len(s.GetClusterGroupIds()))
-	for _, id := range s.GetClusterGroupIds() {
-		groups[id] = struct{}{}
-	}
-	if unchanged {
-		if err := clusterutil.ValidateSnapshotBinding(s, ref); err != nil {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid chosen snapshot binding: %v", err)
-		}
-		return groups, nil
-	}
-	var prevMeta *clusteringpb.ClusterStatsSnapshot
+	groups := clusterutil.SnapshotGroupDomain(s)
+	isScalar := clusterutil.IsScalarSnapshot(s)
 	if expected := c.ExpectedSnapshot; expected != nil {
 		previous, err := readClusterDescriptor(ctx, store, expected)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := clusterutil.ValidateSnapshotBinding(previous.Metadata(), expected); err != nil {
-			return nil, merr.WrapErrDataIntegrityMsg("cluster plan %d predecessor does not match its frozen reference: %v", g.SourceJobID, err)
+			return nil, false, merr.WrapErrDataIntegrityMsg("cluster plan %d predecessor does not match its reference: %v", g.SourceJobID, err)
 		}
-		if c.FullRetrain {
-			if !proto.Equal(previous.Metadata().GetScope(), s.GetScope()) || s.GetVersion() <= previous.Metadata().GetVersion() ||
-				s.GetDim() != previous.Metadata().GetDim() || s.GetDataType() != previous.Metadata().GetDataType() {
-				return nil, merr.WrapErrDataIntegrityMsg("cluster plan %d invalid full-retrain scope, version, or vector type", g.SourceJobID)
-			}
-		} else {
-			if err := previous.ValidateSuccessor(s); err != nil {
-				return nil, merr.WrapErrDataIntegrityMsg("cluster plan %d cannot replace snapshot %d with %d: %v", g.SourceJobID, expected.GetVersion(), ref.GetVersion(), err)
-			}
-			prevMeta = previous.Metadata()
+		if !proto.Equal(previous.Metadata().GetScope(), s.GetScope()) || s.GetVersion() <= previous.Metadata().GetVersion() ||
+			s.GetDataType() != previous.Metadata().GetDataType() {
+			return nil, false, merr.WrapErrDataIntegrityMsg("cluster plan %d invalid retrain scope, version, or data type", g.SourceJobID)
+		}
+		if !isScalar && s.GetVector().GetDim() != previous.Metadata().GetVector().GetDim() {
+			return nil, false, merr.WrapErrDataIntegrityMsg("cluster plan %d changed vector dim", g.SourceJobID)
 		}
 	}
-	if err := clusterutil.ValidatePublicationArtifacts(s, prevMeta, ref, root, g.SourceJobID, c.Attempt); err != nil {
-		return nil, merr.WrapErrDataIntegrityMsg("cluster candidate descriptor for plan %d is invalid: %v", g.SourceJobID, err)
+	// Verify external artifacts for vector snapshots (scalar snapshots are fully inline).
+	if err := clusterutil.ValidatePublicationArtifacts(s, nil, ref, root, g.SourceJobID, 1); err != nil {
+		return nil, false, merr.WrapErrDataIntegrityMsg("cluster candidate descriptor for plan %d is invalid: %v", g.SourceJobID, err)
 	}
-	n, err := store.Size(ctx, s.GetCentroidsFile())
-	if err != nil {
-		return nil, merr.Wrap(err, "stat cluster candidate centroids")
-	}
-	if n != s.GetCentroidsFileSize() {
-		return nil, merr.WrapErrDataIntegrityMsg("cluster candidate centroid size mismatch")
-	}
-	for _, key := range s.GetHeadIndexFiles() {
-		n, err := store.Size(ctx, key)
+	if vec := s.GetVector(); vec != nil {
+		n, err := store.Size(ctx, vec.GetCentroidsFile())
 		if err != nil {
-			return nil, merr.Wrap(err, "stat cluster candidate head")
+			return nil, false, merr.Wrap(err, "stat cluster candidate centroids")
 		}
-		if n <= 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("empty cluster candidate head object")
+		if n != vec.GetCentroidsFileSize() {
+			return nil, false, merr.WrapErrDataIntegrityMsg("cluster candidate centroid size mismatch")
+		}
+		for _, key := range vec.GetHeadIndexFiles() {
+			n, err := store.Size(ctx, key)
+			if err != nil {
+				return nil, false, merr.Wrap(err, "stat cluster candidate head")
+			}
+			if n <= 0 {
+				return nil, false, merr.WrapErrDataIntegrityMsg("empty cluster candidate head object")
+			}
+		}
+		countData, err := store.Read(ctx, vec.GetClusterCountFile())
+		if err != nil {
+			return nil, false, merr.Wrap(err, "read cluster candidate count file")
+		}
+		if _, err := clusterutil.UnmarshalClusterCounts(countData, len(vec.GetClusterIds())); err != nil {
+			return nil, false, merr.WrapErrDataIntegrityMsg("invalid cluster candidate count file: %v", err)
 		}
 	}
-	countData, err := store.Read(ctx, s.GetClusterCountFile())
-	if err != nil {
-		return nil, merr.Wrap(err, "read cluster candidate count file")
-	}
-	if _, err := clusterutil.UnmarshalClusterCounts(countData, len(s.GetClusterIds())); err != nil {
-		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster candidate count file: %v", err)
-	}
-	return groups, nil
+	return groups, isScalar, nil
 }
 
 func readClusterDescriptor(ctx context.Context, store clusterPublicationStore, ref *clusteringpb.ClusterSnapshotRef) (*clusterutil.Snapshot, error) {

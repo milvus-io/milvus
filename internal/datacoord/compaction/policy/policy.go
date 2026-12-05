@@ -36,7 +36,7 @@ const (
 	TriggerTypeForceMerge
 	TriggerTypeStorageVersionUpgrade
 	TriggerTypeBumpSchemaVersion
-	TriggerTypeClusterMaintenance
+	TriggerTypeClusterShuffle
 )
 
 func (t CompactionTriggerType) GetCompactionType() datapb.CompactionType {
@@ -53,8 +53,8 @@ func (t CompactionTriggerType) GetCompactionType() datapb.CompactionType {
 		return datapb.CompactionType_MixCompaction
 	case TriggerTypeBumpSchemaVersion:
 		return datapb.CompactionType_BumpSchemaVersionCompaction
-	case TriggerTypeClusterMaintenance:
-		return datapb.CompactionType_ClusterMaintenanceCompaction
+	case TriggerTypeClusterShuffle:
+		return datapb.CompactionType_ClusterShuffleCompaction
 	default:
 		return datapb.CompactionType_MixCompaction
 	}
@@ -82,8 +82,8 @@ func (t CompactionTriggerType) String() string {
 		return "StorageVersionUpgrade"
 	case TriggerTypeBumpSchemaVersion:
 		return "BumpSchemaVersion"
-	case TriggerTypeClusterMaintenance:
-		return "ClusterMaintenance"
+	case TriggerTypeClusterShuffle:
+		return "ClusterShuffle"
 	default:
 		return ""
 	}

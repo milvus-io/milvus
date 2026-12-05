@@ -37,7 +37,7 @@ if ( INDEX_ENGINE STREQUAL "cardinal" )
 else ()
     set(WITH_CARDINAL OFF CACHE BOOL "" FORCE )
     set(MILVUS_TEST_CLUSTER_BACKEND ON CACHE INTERNAL "Test the registered vector clustering backend")
-    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "FAISS_KMEANS" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
+    set(MILVUS_TEST_CLUSTER_BACKEND_NAME "KMEANS" CACHE INTERNAL "Registered vector clustering backend name for backend tests")
 endif()
 
 if ( WITH_GPU AND NOT WITH_CARDINAL )

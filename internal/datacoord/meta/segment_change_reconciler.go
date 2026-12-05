@@ -18,7 +18,6 @@ package meta
 
 import (
 	"context"
-	"slices"
 	"sort"
 
 	"github.com/cockroachdb/errors"
@@ -54,14 +53,14 @@ func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator
 		return merr.WrapErrServiceInternalMsg("segment change recovery must precede DataView recovery")
 	}
 	groups := m.GetSegmentChangeGroupsByCollection(ctx, 0)
-	if slices.ContainsFunc(groups, func(g *model.SegmentChangeGroup) bool { return !g.ClusterDropped() }) && live == nil {
+	if len(groups) > 0 && live == nil {
 		return merr.WrapErrServiceInternalMsg("segment change recovery requires a collection recovery validator")
 	}
 	sort.Slice(groups, func(i, j int) bool { return groups[i].GroupID < groups[j].GroupID })
 	// One drop removes every group of a collection: skip its other groups.
 	dropped := make(map[int64]bool)
 	for _, g := range groups {
-		if g.ClusterDropped() || dropped[g.CollectionID] {
+		if dropped[g.CollectionID] {
 			continue
 		}
 		keep, err := live(ctx, g.CollectionID)
@@ -97,9 +96,7 @@ func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator
 func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager dataview.Manager) error {
 	collections := make(map[int64]struct{})
 	for _, g := range m.GetSegmentChangeGroupsByCollection(ctx, 0) {
-		if !g.ClusterDropped() {
-			collections[g.CollectionID] = struct{}{}
-		}
+		collections[g.CollectionID] = struct{}{}
 	}
 	for collectionID := range collections {
 		ref, err := manager.Latest(ctx, collectionID)
@@ -124,11 +121,8 @@ func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager data
 }
 
 func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator, options ...dataview.Option) error {
-	if g.HasCluster() && g.Cluster.AwaitingOutputs {
-		if !m.ClusterScopeLive(g.Cluster.Scope()) {
-			return m.AbortProducerChange(ctx, g, "cluster scope dropped during upload")
-		}
-		return nil
+	if g.HasCluster() && !m.ClusterScopeLive(g.Cluster.Scope()) {
+		return m.AbortProducerChange(ctx, g, "cluster scope dropped")
 	}
 	visible, incomplete, allEmpty := false, false, true
 	commitTS := g.CommitTS
@@ -470,13 +464,6 @@ func (m *Meta) abortInterruptedClusterChange(ctx context.Context, g *model.Segme
 			if binding.GetScope().GetFieldId() == scope.GetFieldId() && !proto.Equal(binding, g.Cluster.ExpectedSnapshot) {
 				return merr.WrapErrDataIntegrityMsg("cluster rollback snapshot changed for group %d", g.GroupID)
 			}
-		}
-		digest, err := m.clusterInputRevisions(g, part.GetSegmentIds(), true)
-		if err != nil {
-			return err
-		}
-		if digest != g.Cluster.InputDigest {
-			return merr.WrapErrDataIntegrityMsg("cluster rollback sources changed for group %d", g.GroupID)
 		}
 	}
 	var ops []UpdateOperator

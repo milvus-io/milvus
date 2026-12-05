@@ -89,21 +89,14 @@ func populateClusterDataViewEvent(ev *dataview.ChangeGroupDataViewEvent, g *mode
 	c := g.Cluster
 	ev.ClusterPlanID = g.SourceJobID
 	ev.ClusterSourceIDs = g.SupersededSegmentIDs
-	ev.ClusterDeltaScope = c.Scope()
+	ev.ClusterScope = c.Scope()
 	switch c.EffectiveKind() {
-	case model.ClusterChangeKindDeltaAppend:
+	case model.ClusterChangeKindShuffle:
 		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
 		ev.ClusterTopologyVersion = c.TopologyVersion
-		ev.ProducedClusterDelta = c.ProducedDelta
-		ev.ClusterDeltaAppendOptional = g.Source == model.SegmentChangeSourceMixCompaction
-	case model.ClusterChangeKindMaintenance:
-		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
-		ev.PublishedClusterSnapshot = c.PublishedSnapshot
-		ev.ConsumedClusterDeltaIDs = c.ConsumedDeltaIDs
 	default:
 		ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
 		ev.PublishedClusterSnapshot = c.PublishedSnapshot
-		ev.ClusterClearDeltas = true
 	}
 }
 
@@ -185,7 +178,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for subgroup %d", g.GroupID, g.PreviousGroupID)
 		}
 	}
-	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 		if m.IsCollectionCompactionBlocked(g.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for collection snapshot protection", g.GroupID)
 		}
@@ -331,6 +324,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	if commitView != nil {
 		commitView()
 	}
+	m.recordPublishedGroupTurnover(ctx, g)
 	mlog.Info(ctx, "segment change group published",
 		mlog.Int64("groupID", g.GroupID),
 		mlog.FieldCollectionID(g.CollectionID),
@@ -365,7 +359,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	}
 	for _, id := range g.SupersededSegmentIDs {
 		operators = append(operators, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 			operators = append(operators, UpdateCompactedOperator(id))
 		}
 	}

@@ -267,7 +267,7 @@ func (h *readSchemaHandle) Release() {
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
-	return globalOptimizer{resources: r.resources, schema: r.Schema(), partitionStats: r.partitionStats, idf: r.idf, functionRunnerKey: r.schema.functionKey}
+	return globalOptimizer{resources: r.resources, schema: r.Schema(), partitionStats: r.partitionStats, clusterHeads: r.clusterHeads, idf: r.idf, functionRunnerKey: r.schema.functionKey}
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }

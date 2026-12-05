@@ -60,27 +60,3 @@ func TestClusterPublishedSegmentArtifactOwnership(t *testing.T) {
 	v3Path := BuildClusterStatsLogPathV3("legacy/insert_log/1/2/3", 4, 7)
 	require.True(t, MatchesClusterRowStatsPaths("files", "legacy/insert_log/1/2/3", 1, 2, 3, 4, []string{v3Path}))
 }
-
-func TestClusterDeltaKeyRoundTrip(t *testing.T) {
-	for _, root := range []string{"", "/", "/tmp/store", "remote//./prefix/../bucket/"} {
-		for _, channel := range []string{"ch", "p/a%2Fb", ".", ".."} {
-			key := BuildClusterDeltaPath(root, 1, 2, channel, 100, 55, 2)
-			require.NotContains(t, key[len(root):], "/../")
-			scope, deltaID, attempt, ok := ParseClusterDeltaPath(root, key)
-			require.True(t, ok)
-			require.Equal(t, channel, scope.GetChannel())
-			require.Equal(t, int64(1), scope.GetCollectionId())
-			require.Equal(t, int64(2), scope.GetPartitionId())
-			require.Equal(t, int64(100), scope.GetFieldId())
-			require.Equal(t, int64(55), deltaID)
-			require.Equal(t, int64(2), attempt)
-			require.True(t, MatchesClusterDeltaPath(&clusteringpb.ClusterDeltaRef{Scope: scope, DeltaId: deltaID, Path: key}))
-			_, _, _, ok = ParseClusterDeltaPath(root+"another-root", key)
-			require.False(t, ok)
-		}
-	}
-	for _, key := range []string{"other/cluster_delta/1/2/ch/3/4/1", "files/cluster_delta/1/2/ch/3/4/0", "files/cluster_delta/1/2/ch/3/4", "files/cluster_delta/1/2/../3/4/1"} {
-		_, _, _, ok := ParseClusterDeltaPath("files", key)
-		require.False(t, ok, key)
-	}
-}

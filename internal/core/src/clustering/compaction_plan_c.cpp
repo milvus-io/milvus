@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "clustering/cluster_drift_c.h"
+#include "clustering/cluster_refresh_c.h"
 #include <algorithm>
 #include <vector>
 #include "common/CGoCatch.h"
@@ -27,13 +27,14 @@ using namespace milvus;
 namespace {
 template <typename T>
 void
-BuildTypedGroups(const proto::clustering::ClusteringCentroidsStats& stored,
+BuildTypedGroups(const uint8_t* mccn_bytes,
+                 size_t mccn_size,
                  const std::vector<uint64_t>& counts,
                  const char* type,
                  knowhere::Json params,
                  int64_t target,
                  int32_t* offsets) {
-    auto keys = clustering::BuildTypedCentroidDataset<T>(stored);
+    auto keys = clustering::BuildTypedCentroidDatasetFromMCCN<T>(mccn_bytes, mccn_size);
     auto created = knowhere::ClusterFactory::Instance().Create<T>(type);
     if (!created.has_value()) {
         const auto code =
@@ -100,16 +101,13 @@ BuildClusterGroups(const uint8_t* serialized,
                    int64_t target,
                    int32_t* offsets) {
     try {
-        AssertInfo(serialized && size > 0 && size <= INT32_MAX &&
+        AssertInfo(serialized && size > 0 &&
                        input_counts && count > 0 && count <= INT32_MAX &&
                        type && *type && offsets && target > 0 &&
                        target <= INT32_MAX,
                    "invalid cluster grouping arguments");
-        proto::clustering::ClusteringCentroidsStats keys;
-        if (!keys.ParseFromArray(serialized, size)) {
-            ThrowInfo(DataFormatBroken, "invalid cluster centroid protobuf");
-        }
-        AssertInfo(keys.centroids_size() == count,
+        const auto hdr = clustering::ParseCentroidsMCCN(serialized, static_cast<size_t>(size));
+        AssertInfo(hdr.count == count,
                    "cluster counts and keys disagree");
         std::vector<uint64_t> counts(count);
         int64_t total = 0;
@@ -125,15 +123,15 @@ BuildClusterGroups(const uint8_t* serialized,
         switch (static_cast<DataType>(field_type)) {
             case DataType::VECTOR_FLOAT:
                 BuildTypedGroups<float>(
-                    keys, counts, type, params, target, offsets);
+                    serialized, static_cast<size_t>(size), counts, type, params, target, offsets);
                 break;
             case DataType::VECTOR_FLOAT16:
                 BuildTypedGroups<knowhere::fp16>(
-                    keys, counts, type, params, target, offsets);
+                    serialized, static_cast<size_t>(size), counts, type, params, target, offsets);
                 break;
             case DataType::VECTOR_BFLOAT16:
                 BuildTypedGroups<knowhere::bf16>(
-                    keys, counts, type, params, target, offsets);
+                    serialized, static_cast<size_t>(size), counts, type, params, target, offsets);
                 break;
             default:
                 ThrowInfo(UnexpectedError,

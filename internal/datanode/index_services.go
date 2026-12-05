@@ -361,7 +361,11 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		return merr.Status(err), nil
 	}
 
-	if req.GetMode() != clusteringpb.AnalyzeMode_TrainAndAssign && req.GetMode() != clusteringpb.AnalyzeMode_AssignOnly {
+	switch req.GetMode() {
+	case clusteringpb.AnalyzeMode_TrainAndAssign,
+		clusteringpb.AnalyzeMode_RefreshStats,
+		clusteringpb.AnalyzeMode_MeasureClusterScore:
+	default:
 		return merr.Status(merr.WrapErrParameterInvalidMsg("unsupported Analyze mode %s", req.GetMode())), nil
 	}
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
@@ -552,11 +556,15 @@ func (node *DataNode) queryAnalyzeTask(ctx context.Context, req *workerpb.QueryJ
 		info := node.taskManager.GetAnalyzeTaskInfo(req.GetClusterID(), taskID)
 		if info != nil {
 			results = append(results, &workerpb.AnalyzeResult{
-				TaskID:        taskID,
-				State:         info.State,
-				FailReason:    info.FailReason,
-				Version:       info.Version,
-				CentroidsFile: info.CentroidsFile,
+				TaskID:            taskID,
+				State:             info.State,
+				FailReason:        info.FailReason,
+				Version:           info.Version,
+				CentroidsFile:     info.CentroidsFile,
+				PublishedSnapshot: info.PublishedSnapshot,
+				GroupScores:       info.GroupScores,
+				CentroidsUpdated:  info.CentroidsUpdated,
+				DriftedGroupIds:   info.DriftedGroupIDs,
 			})
 		}
 	}

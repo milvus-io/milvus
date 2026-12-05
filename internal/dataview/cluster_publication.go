@@ -17,6 +17,7 @@
 package dataview
 
 import (
+	"context"
 	"slices"
 	"sort"
 
@@ -47,16 +48,6 @@ func ClusterPartition(view *viewpb.DataViewOfCollection, scope *clusteringpb.Clu
 	return nil
 }
 
-func sortClusterDeltas(deltas []*clusteringpb.ClusterDeltaRef) {
-	sort.Slice(deltas, func(i, j int) bool {
-		fi, fj := deltas[i].GetScope().GetFieldId(), deltas[j].GetScope().GetFieldId()
-		if fi != fj {
-			return fi < fj
-		}
-		return deltas[i].GetDeltaId() < deltas[j].GetDeltaId()
-	})
-}
-
 func findScopeClusterSnapshot(partition *viewpb.DataViewOfPartition, fieldID int64) (*clusteringpb.ClusterSnapshotRef, int, error) {
 	currentIndex := -1
 	var current *clusteringpb.ClusterSnapshotRef
@@ -73,31 +64,25 @@ func findScopeClusterSnapshot(partition *viewpb.DataViewOfPartition, fieldID int
 
 func applyClusterEvent(view *viewpb.DataViewOfCollection, event ChangeGroupDataViewEvent) error {
 	if event.PublishedClusterSnapshot != nil {
-		if err := bindClusterSnapshot(view, event.ClusterPlanID, event.ExpectedClusterSnapshot, event.PublishedClusterSnapshot, event.ClusterSourceIDs, event.ConsumedClusterDeltaIDs, event.ClusterClearDeltas); err != nil {
-			return err
-		}
-		return nil
+		return bindClusterSnapshot(view, event.ClusterPlanID, event.ExpectedClusterSnapshot, event.PublishedClusterSnapshot, event.ClusterSourceIDs)
 	}
 	if event.ClusterTopologyVersion > 0 {
-		return appendClusterDelta(view, event)
+		return verifyClusterShuffleTopology(view, event)
 	}
 	return nil
 }
 
+// bindClusterSnapshot atomically binds a new topology snapshot (ClusterCompaction: R0 / FullRetrain / future Split&Merge).
 func bindClusterSnapshot(
 	view *viewpb.DataViewOfCollection,
 	planID int64,
 	expected, target *clusteringpb.ClusterSnapshotRef,
 	parents []int64,
-	consumedDeltaIDs []int64,
-	clearScopeDeltas bool,
 ) error {
 	scope := target.GetScope()
 	partition := ClusterPartition(view, scope)
-	isMaintenance := expected != nil && len(consumedDeltaIDs) > 0 && len(parents) == 0
-	isCalibration := expected != nil && target.GetVersion() > expected.GetVersion() && len(parents) == 0 && len(partition.GetSegmentIds()) > 0
-	if partition == nil || !metautil.MatchesClusterStatsSnapshotPath(target) || (len(parents) == 0 && !isMaintenance && !isCalibration) {
-		return merr.WrapErrDataIntegrityMsg("cluster plan %d has no live partition, snapshot, or frozen sources", planID)
+	if partition == nil || !metautil.MatchesClusterStatsSnapshotPath(target) || len(parents) == 0 {
+		return merr.WrapErrDataIntegrityMsg("cluster plan %d has no live partition, snapshot, or sources", planID)
 	}
 	present := make(map[int64]struct{}, len(partition.SegmentIds))
 	for _, id := range partition.SegmentIds {
@@ -124,49 +109,19 @@ func bindClusterSnapshot(
 			return partition.ClusterStats[i].GetScope().GetFieldId() < partition.ClusterStats[j].GetScope().GetFieldId()
 		})
 	}
-	if clearScopeDeltas {
-		partition.ClusterDeltas = slices.DeleteFunc(partition.ClusterDeltas, func(d *clusteringpb.ClusterDeltaRef) bool {
-			return proto.Equal(d.GetScope(), scope)
-		})
-	} else if len(consumedDeltaIDs) > 0 {
-		consumed := make(map[int64]bool, len(consumedDeltaIDs))
-		for _, id := range consumedDeltaIDs {
-			consumed[id] = false
-		}
-		kept := partition.ClusterDeltas[:0]
-		for _, d := range partition.ClusterDeltas {
-			if proto.Equal(d.GetScope(), scope) {
-				if _, ok := consumed[d.GetDeltaId()]; ok {
-					consumed[d.GetDeltaId()] = true
-					continue
-				}
-			}
-			kept = append(kept, d)
-		}
-		for id, found := range consumed {
-			if !found {
-				return merr.WrapErrDataIntegrityMsg("cluster maintenance plan %d consumed delta %d is absent from scope", planID, id)
-			}
-		}
-		partition.ClusterDeltas = kept
-	}
 	return nil
 }
 
-func appendClusterDelta(view *viewpb.DataViewOfCollection, event ChangeGroupDataViewEvent) error {
-	scope := event.ClusterDeltaScope
-	if scope == nil && event.ProducedClusterDelta != nil {
-		scope = event.ProducedClusterDelta.GetScope()
-	}
+// verifyClusterShuffleTopology validates that a segment-only ClusterShuffleCompaction commit
+// still targets the live TopologyVersion (concurrent RefreshStats may have bumped Snapshot.Version).
+func verifyClusterShuffleTopology(view *viewpb.DataViewOfCollection, event ChangeGroupDataViewEvent) error {
+	scope := event.ClusterScope
 	if scope == nil && event.ExpectedClusterSnapshot != nil {
 		scope = event.ExpectedClusterSnapshot.GetScope()
 	}
 	partition := ClusterPartition(view, scope)
 	if partition == nil {
-		if event.ClusterDeltaAppendOptional {
-			return nil
-		}
-		return merr.WrapErrDataIntegrityMsg("cluster delta plan %d has no live partition", event.ClusterPlanID)
+		return merr.WrapErrDataIntegrityMsg("cluster shuffle plan %d has no live partition", event.ClusterPlanID)
 	}
 	present := make(map[int64]struct{}, len(partition.SegmentIds))
 	for _, id := range partition.SegmentIds {
@@ -174,7 +129,7 @@ func appendClusterDelta(view *viewpb.DataViewOfCollection, event ChangeGroupData
 	}
 	for _, id := range event.ClusterSourceIDs {
 		if _, ok := present[id]; !ok {
-			return merr.WrapErrDataIntegrityMsg("cluster delta plan %d source %d is no longer visible in scope", event.ClusterPlanID, id)
+			return merr.WrapErrDataIntegrityMsg("cluster shuffle plan %d source %d is no longer visible in scope", event.ClusterPlanID, id)
 		}
 	}
 	current, _, err := findScopeClusterSnapshot(partition, scope.GetFieldId())
@@ -182,34 +137,63 @@ func appendClusterDelta(view *viewpb.DataViewOfCollection, event ChangeGroupData
 		return err
 	}
 	if current == nil || clusterutil.EffectiveRefTopologyVersion(current) != event.ClusterTopologyVersion {
-		if event.ClusterDeltaAppendOptional {
-			// E.g. an L2 Mix compaction whose deletes belong to a superseded topology epoch:
-			// still publish the compacted segments, just drop the stale delta.
-			return nil
-		}
-		return merr.WrapErrDataIntegrityMsg("cluster delta plan %d topology version %d no longer matches scope", event.ClusterPlanID, event.ClusterTopologyVersion)
+		return merr.WrapErrDataIntegrityMsg("cluster shuffle plan %d topology version %d no longer matches scope", event.ClusterPlanID, event.ClusterTopologyVersion)
 	}
-	delta := event.ProducedClusterDelta
-	if delta == nil {
+	return nil
+}
+
+// UpdateClusterStatsSnapshot performs a direct single-field CAS update on DataView.cluster_stats
+// for AnalyzeMode_RefreshStats, bypassing SegmentChangeGroup completely because zero segments change.
+func (m *dataViewManager) UpdateClusterStatsSnapshot(ctx context.Context, expected, nextRef *clusteringpb.ClusterSnapshotRef) error {
+	if expected == nil || nextRef == nil || !metautil.MatchesClusterStatsSnapshotPath(nextRef) {
+		return merr.WrapErrParameterInvalidMsg("invalid cluster snapshot CAS refs")
+	}
+	scope := nextRef.GetScope()
+	if !proto.Equal(expected.GetScope(), scope) {
+		return merr.WrapErrDataIntegrityMsg("cluster stats CAS scope mismatch")
+	}
+	if nextRef.GetVersion() <= expected.GetVersion() {
+		return merr.WrapErrDataIntegrityMsg("cluster stats CAS version %d not greater than expected %d", nextRef.GetVersion(), expected.GetVersion())
+	}
+	if clusterutil.EffectiveRefTopologyVersion(expected) != clusterutil.EffectiveRefTopologyVersion(nextRef) {
+		return merr.WrapErrDataIntegrityMsg("RefreshStats cannot change topology version")
+	}
+	state, unlock := m.lockStateForMutation(scope.GetCollectionId())
+	if state == nil {
 		return nil
 	}
-	if err := clusterutil.ValidateDeltaRef(delta); err != nil {
+	defer unlock()
+
+	base := latestView(state)
+	next := canonicalDataViewClone(base)
+	if next == nil {
+		return merr.WrapErrDataIntegrityMsg("missing DataView for collection %d", scope.GetCollectionId())
+	}
+	partition := ClusterPartition(next, scope)
+	if partition == nil {
+		return merr.WrapErrDataIntegrityMsg("missing DataView partition for scope")
+	}
+	current, idx, err := findScopeClusterSnapshot(partition, scope.GetFieldId())
+	if err != nil {
 		return err
 	}
-	if !proto.Equal(delta.GetScope(), scope) || delta.GetTopologyVersion() != event.ClusterTopologyVersion {
-		return merr.WrapErrDataIntegrityMsg("cluster delta %d mismatches plan %d scope/topology", delta.GetDeltaId(), event.ClusterPlanID)
+	if !proto.Equal(current, expected) {
+		return merr.WrapErrDataIntegrityMsg("cluster stats CAS conflict: expected version %d, current version %d", expected.GetVersion(), current.GetVersion())
 	}
-	for _, existing := range partition.ClusterDeltas {
-		if existing.GetDeltaId() == delta.GetDeltaId() && proto.Equal(existing.GetScope(), scope) {
-			if !proto.Equal(existing, delta) {
-				return merr.WrapErrDataIntegrityMsg("conflicting cluster delta %d already in DataView", delta.GetDeltaId())
-			}
-			return nil
+	partition.ClusterStats[idx] = proto.Clone(nextRef).(*clusteringpb.ClusterSnapshotRef)
+	canonicalizeDataView(next)
+	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+
+	if err := m.catalog.SaveDataView(ctx, next); err != nil {
+		return err
+	}
+	stats := make(map[int64]SegmentStats)
+	if baseEntry := state.latest; baseEntry != nil {
+		for segID, s := range baseEntry.stats {
+			stats[segID] = s
 		}
 	}
-	partition.ClusterDeltas = append(partition.ClusterDeltas, proto.Clone(delta).(*clusteringpb.ClusterDeltaRef))
-	sortClusterDeltas(partition.ClusterDeltas)
-	return nil
+	return m.persistMemoryLockedWithStats(state, next, stats)
 }
 
 // Recompute consults the coordinator's authoritative schema for DDL retirement.
@@ -221,9 +205,6 @@ func pruneDroppedClusterScopes(view *viewpb.DataViewOfCollection, live func(*clu
 	for _, shard := range view.GetShards() {
 		for _, partition := range shard.GetPartitions() {
 			partition.ClusterStats = slices.DeleteFunc(partition.ClusterStats, func(ref *clusteringpb.ClusterSnapshotRef) bool {
-				return !live(ref.GetScope())
-			})
-			partition.ClusterDeltas = slices.DeleteFunc(partition.ClusterDeltas, func(ref *clusteringpb.ClusterDeltaRef) bool {
 				return !live(ref.GetScope())
 			})
 		}
@@ -245,49 +226,11 @@ func clusterChangeAlreadyApplied(base *viewpb.DataViewOfCollection, event Change
 		if err != nil {
 			return nil, false, err
 		}
-		if len(event.ConsumedClusterDeltaIDs) > 0 {
-			// Maintenance replay: snapshot is at/past target (same topology) and none of ConsumedDeltaIDs remain.
-			if current == nil || current.GetVersion() < target.GetVersion() {
-				return nil, false, nil
-			}
-			if current.GetVersion() == target.GetVersion() && !proto.Equal(current, target) {
-				return nil, false, nil
-			}
-			consumed := make(map[int64]struct{}, len(event.ConsumedClusterDeltaIDs))
-			for _, id := range event.ConsumedClusterDeltaIDs {
-				consumed[id] = struct{}{}
-			}
-			for _, d := range partition.GetClusterDeltas() {
-				if proto.Equal(d.GetScope(), scope) {
-					if _, stillPresent := consumed[d.GetDeltaId()]; stillPresent {
-						return nil, false, nil
-					}
-				}
-			}
-			return canonicalDataViewClone(base), true, nil
-		}
 		if !proto.Equal(current, target) {
 			return nil, false, nil
 		}
-		check := canonicalDataViewClone(base)
-		if err := rejectMemberSupersededOverlap(event.NewSegments, event.SupersededSegmentIDs); err != nil {
-			return nil, false, err
-		}
-		if err := addSegments(check, event.NewSegments); err != nil {
-			return nil, false, err
-		}
-		if err := removeSegments(check, event.SupersededSegmentIDs); err != nil {
-			return nil, false, err
-		}
-		canonicalizeDataView(check)
-		if !dataViewMembershipEqual(base, check) {
-			return nil, false, nil
-		}
-		return check, true, nil
 	}
-	if event.ClusterTopologyVersion > 0 {
-		// DeltaAppend replay: check segment membership already switched (delta may already
-		// be present in ClusterDeltas or already consumed by a subsequent Maintenance commit).
+	if event.PublishedClusterSnapshot != nil || event.ClusterTopologyVersion > 0 {
 		check := canonicalDataViewClone(base)
 		if err := rejectMemberSupersededOverlap(event.NewSegments, event.SupersededSegmentIDs); err != nil {
 			return nil, false, err

@@ -106,8 +106,6 @@ message DataViewOfPartition {
     // Immutable object version; zero means no clustering statistics.
     int64 partition_stats_version = 5;
     repeated clustering.ClusterSnapshotRef cluster_stats = 6;
-    // Committed incremental centroid drift deltas waiting for ClusterMaintenanceCompaction.
-    repeated clustering.ClusterDeltaRef cluster_deltas = 7;
 }
 
 // QueryViewState represents the distributed lifecycle of a QueryView.

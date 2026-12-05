@@ -102,10 +102,7 @@ type CompactionQueue struct {
 	prioritizer     Prioritizer
 	prioritizerName *string
 	capacity        int
-	queuedProducers int
 	queuedL0        map[string]int
-	reservedL0      map[string]bool
-	reserved        int // producer admissions persisting their task before entering the heap
 }
 
 func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue {
@@ -115,7 +112,6 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 		prioritizer: prioritizer,
 		capacity:    capacity,
 		queuedL0:    make(map[string]int),
-		reservedL0:  make(map[string]bool),
 	}
 }
 
@@ -123,53 +119,22 @@ func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
 	return q.enqueue(t, false)
 }
 
-func (q *CompactionQueue) reserveSlot() bool {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	if q.capacity > 0 && len(q.pq)+q.reserved >= q.capacity {
-		return false
-	}
-	q.reserved++
-	return true
+func (q *CompactionQueue) hasQueuedL0(channel string) bool {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return q.queuedL0[channel] > 0
 }
 
-// During saturation, one delete plan per contended channel may acquire a
-// queue turn. Hold the reservation through catalog persistence so concurrent
-// manual and automatic triggers cannot both take the extra slot.
-func (q *CompactionQueue) reserveL0Turn(channel string) bool {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	if q.reservedL0[channel] || q.queuedL0[channel] != 0 {
-		return false
-	}
-	q.reservedL0[channel] = true
-	return true
-}
-
-func (q *CompactionQueue) releaseL0Turn(channel string) {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	delete(q.reservedL0, channel)
-}
-
-func (q *CompactionQueue) releaseSlot() {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	q.reserved--
-}
-
-// Required dependencies and tasks restored to their queue slot must still fit
-// when unrelated producers have filled the admission budget.
+// Required dependencies (staged cluster sorts) and recovered tasks bypass
+// ordinary queue capacity so in-flight publications can drain cleanly.
 func (q *CompactionQueue) enqueue(t ctask.CompactionTask, required bool) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if !required && q.capacity > 0 && len(q.pq)+q.reserved >= q.capacity {
+	if !required && q.capacity > 0 && len(q.pq) >= q.capacity {
 		return errFull
 	}
 
-	if clusterProducer(t.GetTaskProto()) {
-		q.queuedProducers++
-	} else if ctask.IsL0Compaction(t.GetTaskProto().GetType()) {
+	if ctask.IsL0Compaction(t.GetTaskProto().GetType()) {
 		q.queuedL0[t.GetTaskProto().GetChannel()]++
 	}
 	heap.Push(&q.pq, &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)})
@@ -184,21 +149,13 @@ func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
 		return nil, errNoSuchElement
 	}
 
-	return q.removeAt(0), nil
-}
-
-// q.lock is held for writing. Heap indices stay valid across concurrent pushes
-// and channel removals while a scheduler pass holds references to older items.
-func (q *CompactionQueue) removeAt(index int) ctask.CompactionTask {
-	item := heap.Remove(&q.pq, index).(*Item[ctask.CompactionTask])
+	item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
 	q.removed(item.value.GetTaskProto())
-	return item.value
+	return item.value, nil
 }
 
 func (q *CompactionQueue) removed(p *datapb.CompactionTask) {
-	if clusterProducer(p) {
-		q.queuedProducers--
-	} else if ctask.IsL0Compaction(p.GetType()) {
+	if ctask.IsL0Compaction(p.GetType()) {
 		channel := p.GetChannel()
 		q.queuedL0[channel]--
 		if q.queuedL0[channel] == 0 {
@@ -283,7 +240,7 @@ var (
 			return 10
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 10
-		case datapb.CompactionType_ClusterMaintenanceCompaction:
+		case datapb.CompactionType_ClusterShuffleCompaction:
 			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
@@ -300,7 +257,7 @@ var (
 			return 1
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 1
-		case datapb.CompactionType_ClusterMaintenanceCompaction:
+		case datapb.CompactionType_ClusterShuffleCompaction:
 			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100

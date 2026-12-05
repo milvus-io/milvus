@@ -242,19 +242,17 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		return merr.Status(err), nil
 	}
 
-	if req.GetType() != datapb.CompactionType_ClusterMaintenanceCompaction {
-		if len(req.GetSegmentBinlogs()) == 0 {
-			mlog.Info(context.TODO(), "no segments to compact")
-			return merr.Success(), nil
-		}
+	if len(req.GetSegmentBinlogs()) == 0 {
+		mlog.Info(context.TODO(), "no segments to compact")
+		return merr.Success(), nil
+	}
 
-		if req.GetBeginLogID() == 0 {
-			return merr.Status(merr.WrapErrServiceInternalMsg("invalid beginLogID")), nil
-		}
+	if req.GetBeginLogID() == 0 {
+		return merr.Status(merr.WrapErrServiceInternalMsg("invalid beginLogID")), nil
+	}
 
-		if req.GetPreAllocatedLogIDs().GetBegin() == 0 || req.GetPreAllocatedLogIDs().GetEnd() == 0 {
-			return merr.Status(merr.WrapErrServiceInternalMsg(fmt.Sprintf("invalid beginID %d or invalid endID %d", req.GetPreAllocatedLogIDs().GetBegin(), req.GetPreAllocatedLogIDs().GetEnd()))), nil
-		}
+	if req.GetPreAllocatedLogIDs().GetBegin() == 0 || req.GetPreAllocatedLogIDs().GetEnd() == 0 {
+		return merr.Status(merr.WrapErrServiceInternalMsg(fmt.Sprintf("invalid beginID %d or invalid endID %d", req.GetPreAllocatedLogIDs().GetBegin(), req.GetPreAllocatedLogIDs().GetEnd()))), nil
 	}
 
 	/*
@@ -337,8 +335,11 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		task = compactor.NewBumpSchemaVersionCompactionTask(taskCtx, cm, req, compactionParams)
-	case datapb.CompactionType_ClusterMaintenanceCompaction:
-		task = compactor.NewClusterMaintenanceCompactionTask(taskCtx, binlogIO, req, compactionParams)
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
+		}
+		task = compactor.NewClusterShuffleCompactionTask(taskCtx, binlogIO, req, compactionParams)
 	default:
 		mlog.Warn(context.TODO(), "Unknown compaction type", mlog.String("type", req.GetType().String()))
 		return merr.Status(merr.WrapErrServiceInternalMsg("Unknown compaction type: %v", req.GetType().String())), nil

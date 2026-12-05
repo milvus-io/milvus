@@ -246,7 +246,11 @@ func (s *analyzeTaskSuite) TestDropTaskOnWorker() {
 }
 
 func (s *analyzeTaskSuite) TestExplicitAnalyzeRecoversAfterWorkerLeaves() {
-	for _, mode := range []clusteringpb.AnalyzeMode{clusteringpb.AnalyzeMode_TrainAndAssign, clusteringpb.AnalyzeMode_AssignOnly} {
+	for _, mode := range []clusteringpb.AnalyzeMode{
+		clusteringpb.AnalyzeMode_TrainAndAssign,
+		clusteringpb.AnalyzeMode_RefreshStats,
+		clusteringpb.AnalyzeMode_MeasureClusterScore,
+	} {
 		s.Run(mode.String(), func() {
 			task := &indexpb.AnalyzeTask{
 				TaskID:       888,

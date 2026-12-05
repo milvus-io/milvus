@@ -50,7 +50,8 @@ class Ownership {
 template <typename T>
 class TypedOwnership final : public Ownership {
  public:
-    TypedOwnership(const proto::clustering::ClusteringCentroidsStats& keys,
+    TypedOwnership(const uint8_t* mccn_bytes,
+                   size_t mccn_size,
                    const char* metric,
                    const char* cluster_type) {
         if (!metric || !*metric) {
@@ -67,7 +68,7 @@ class TypedOwnership final : public Ownership {
                 code, "cannot open ownership backend: {}", created.what());
         }
         node_ = std::move(created.value());
-        auto data = BuildTypedCentroidDataset<T>(keys);
+        auto data = BuildTypedCentroidDatasetFromMCCN<T>(mccn_bytes, mccn_size);
         const auto status = node_.SetCentroids(*data);
         if (status != knowhere::Status::success) {
             ThrowInfo(KnowhereStatusToErrorCode(status),
@@ -149,29 +150,24 @@ OpenClusterOwnership(CClusterOwnership* result,
         *result = nullptr;
 #if __has_include("knowhere/cluster/centroid_drift.h")
         if (!serialized_centroids || centroids_size <= 0 ||
-            centroids_size > INT32_MAX || !metric_type || !cluster_type) {
+            !metric_type || !cluster_type) {
             ThrowInfo(DataFormatBroken, "invalid frozen ownership inputs");
-        }
-        proto::clustering::ClusteringCentroidsStats keys;
-        if (!keys.ParseFromArray(serialized_centroids,
-                                 static_cast<int>(centroids_size))) {
-            ThrowInfo(DataFormatBroken, "invalid ownership centroid protobuf");
         }
         std::unique_ptr<clustering::Ownership> handle;
         switch (static_cast<DataType>(field_type)) {
             case DataType::VECTOR_FLOAT:
                 handle = std::make_unique<clustering::TypedOwnership<float>>(
-                    keys, metric_type, cluster_type);
+                    serialized_centroids, static_cast<size_t>(centroids_size), metric_type, cluster_type);
                 break;
             case DataType::VECTOR_FLOAT16:
                 handle = std::make_unique<
                     clustering::TypedOwnership<knowhere::fp16>>(
-                    keys, metric_type, cluster_type);
+                    serialized_centroids, static_cast<size_t>(centroids_size), metric_type, cluster_type);
                 break;
             case DataType::VECTOR_BFLOAT16:
                 handle = std::make_unique<
                     clustering::TypedOwnership<knowhere::bf16>>(
-                    keys, metric_type, cluster_type);
+                    serialized_centroids, static_cast<size_t>(centroids_size), metric_type, cluster_type);
                 break;
             default:
                 ThrowInfo(Unsupported,

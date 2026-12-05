@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -46,9 +47,10 @@ import (
 )
 
 func TestGlobalClusterJobErrorsAreTerminal(t *testing.T) {
-	scoreTask := &statsTask{req: &workerpb.CreateStatsRequest{SubJobType: indexpb.StatsSubJob_ClusterScore}}
+	scoreTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_MeasureClusterScore}}
+	refreshTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_RefreshStats}}
 	oom := fmt.Errorf("training: %w", merr.SegcoreError(int32(merr.CodeMemAllocateFailed), "allocator failed"))
-	for _, task := range []Task{&analyzeTask{}, scoreTask} {
+	for _, task := range []Task{&analyzeTask{}, scoreTask, refreshTask} {
 		for _, err := range []error{oom, syscall.ENOMEM, merr.ErrServiceMemoryLimitExceeded, merr.ErrDataIntegrity, merr.SegcoreError(int32(merr.CodeDataFormatBroken), "invalid vector shape")} {
 			require.Equal(t, indexpb.JobState_JobStateFailed, stateFromTaskError(task, err))
 		}

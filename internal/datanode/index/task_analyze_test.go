@@ -49,7 +49,7 @@ func TestExplicitAnalyzeUsesPhysicalColumnGroup(t *testing.T) {
 	assert.NoError(t, params.Save("knowhere.cluster.analyze.max_iter", "15"))
 	t.Cleanup(func() { _ = params.Remove("knowhere.cluster.analyze.max_iter") })
 	req := &workerpb.AnalyzeRequest{
-		CollectionID: 1, PartitionID: 2, FieldID: 100, Mode: clusteringpb.AnalyzeMode_AssignOnly,
+		CollectionID: 1, PartitionID: 2, FieldID: 100, Mode: clusteringpb.AnalyzeMode_TrainAndAssign,
 		StorageConfig: &indexpb.StorageConfig{RootPath: "files"},
 		SegmentStats:  map[int64]*indexpb.SegmentStats{3: {ID: 3, NumRows: 2, PackedLog: &indexpb.AnalyzeColumnGroup{GroupId: 7, LogIds: []int64{17, 23}}}},
 	}

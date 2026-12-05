@@ -18,6 +18,7 @@
 #include <folly/CancellationToken.h>
 #include <memory>
 
+#include "clustering/CentroidDataset.h"
 #include "clustering/head_index_c.h"
 #include "common/Types.h"
 #include "knowhere/operands.h"
@@ -42,33 +43,20 @@ CheckHead(proto::schema::DataType dtype,
           const std::string& index_type = "FLAT") {
     proto::clustering::ClusterStatsSnapshot snapshot;
     snapshot.set_data_type(dtype);
-    snapshot.set_dim(2);
-    snapshot.set_metric_type(metric);
-    snapshot.set_head_index_version(ClusterHeadCurrentVersion());
-    (*snapshot.mutable_head_index_params())["index_type"] = index_type;
-    (*snapshot.mutable_head_index_params())["nlist"] = "1";
-    (*snapshot.mutable_head_index_params())["nprobe"] = "1";
+    auto* vec = snapshot.mutable_vector();
+    vec->set_dim(2);
+    vec->set_metric_type(metric);
+    vec->set_head_index_version(ClusterHeadCurrentVersion());
+    (*vec->mutable_head_index_params())["index_type"] = index_type;
+    (*vec->mutable_head_index_params())["nlist"] = "1";
+    (*vec->mutable_head_index_params())["nprobe"] = "1";
     for (auto id : {11, 1001, 777777}) {
-        snapshot.add_cluster_ids(id);
-        snapshot.add_cluster_group_ids(19);
+        vec->add_cluster_ids(id);
+        vec->add_cluster_group_ids(19);
     }
-    proto::clustering::ClusteringCentroidsStats centroids;
     std::vector<T> tensor{T(1), T(0), T(0), T(1), T(-1), T(0)};
-    for (int i = 0; i < 3; ++i) {
-        auto* key = centroids.add_centroids();
-        key->set_dim(2);
-        if constexpr (std::is_same_v<T, float>) {
-            for (int d = 0; d < 2; ++d) {
-                key->mutable_float_vector()->add_data(tensor[2 * i + d]);
-            }
-        } else if constexpr (std::is_same_v<T, knowhere::fp16>) {
-            key->set_float16_vector(tensor.data() + 2 * i, 2 * sizeof(T));
-        } else {
-            key->set_bfloat16_vector(tensor.data() + 2 * i, 2 * sizeof(T));
-        }
-    }
-    auto meta = snapshot.SerializeAsString(),
-         keys = centroids.SerializeAsString();
+    auto meta = snapshot.SerializeAsString();
+    auto keys = EncodeCentroidsMCCN<T>(tensor.data(), 3, 2, metric);
     SCOPED_TRACE(snapshot.ShortDebugString());
     struct Collected {
         std::vector<std::string> names;
@@ -166,26 +154,26 @@ TEST(ClusterHeadIndex, OrdinaryKnowhereIndexType) {
 TEST(ClusterHeadIndex, AllowsUnfilledNegativeOnePadding) {
     proto::clustering::ClusterStatsSnapshot snapshot;
     snapshot.set_data_type(proto::schema::FloatVector);
-    snapshot.set_dim(2);
-    snapshot.set_metric_type("L2");
-    snapshot.set_head_index_version(ClusterHeadCurrentVersion());
-    (*snapshot.mutable_head_index_params())["index_type"] = "IVF_FLAT";
-    (*snapshot.mutable_head_index_params())["nlist"] = "2";
-    (*snapshot.mutable_head_index_params())["nprobe"] = "1";
-    proto::clustering::ClusteringCentroidsStats centroids;
+    auto* vec = snapshot.mutable_vector();
+    vec->set_dim(2);
+    vec->set_metric_type("L2");
+    vec->set_head_index_version(ClusterHeadCurrentVersion());
+    (*vec->mutable_head_index_params())["index_type"] = "IVF_FLAT";
+    (*vec->mutable_head_index_params())["nlist"] = "2";
+    (*vec->mutable_head_index_params())["nprobe"] = "1";
     constexpr int kHalf = 40;
+    std::vector<float> tensor;
+    tensor.reserve(2 * kHalf * 2);
     for (int i = 0; i < 2 * kHalf; ++i) {
-        snapshot.add_cluster_ids(1000 + i);
-        snapshot.add_cluster_group_ids(19);
-        auto* key = centroids.add_centroids();
-        key->set_dim(2);
+        vec->add_cluster_ids(1000 + i);
+        vec->add_cluster_group_ids(19);
         const float x = i < kHalf ? (100.0f + 0.01f * static_cast<float>(i))
                                   : (-100.0f - 0.01f * static_cast<float>(i));
-        key->mutable_float_vector()->add_data(x);
-        key->mutable_float_vector()->add_data(0.0f);
+        tensor.push_back(x);
+        tensor.push_back(0.0f);
     }
     auto meta = snapshot.SerializeAsString();
-    auto keys = centroids.SerializeAsString();
+    auto keys = EncodeCentroidsMCCN<float>(tensor.data(), 2 * kHalf, 2, "L2");
     struct Collected {
         std::vector<std::string> names;
         std::vector<std::vector<uint8_t>> datas;

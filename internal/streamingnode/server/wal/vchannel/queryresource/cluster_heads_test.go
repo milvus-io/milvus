@@ -29,8 +29,48 @@ import (
 	"github.com/milvus-io/milvus/internal/util/clusteringindex"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func testCentroidsMCCN(t *testing.T) []byte {
+	t.Helper()
+	payload := typeutil.Float32ArrayToBytes([]float32{0, 9})
+	raw, err := clusterutil.MarshalCentroidsMCCN(2, 1, schemapb.DataType_FloatVector, "L2", payload)
+	require.NoError(t, err)
+	return raw
+}
+
+func testVectorSnapshot(t *testing.T, cm storage.ChunkManager, scope *clusteringpb.ClusterScope, ver int64, centroidsMCCN []byte) *clusteringpb.ClusterStatsSnapshot {
+	t.Helper()
+	countsPath := cm.RootPath() + "/counts.bin"
+	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{10, 20})
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(t.Context(), countsPath, countsRaw))
+	centroidsPath := cm.RootPath() + "/centroids.bin"
+	require.NoError(t, cm.Write(t.Context(), centroidsPath, centroidsMCCN))
+	return &clusteringpb.ClusterStatsSnapshot{
+		FormatVersion:   clusterutil.SnapshotFormatVersion,
+		Scope:           scope,
+		Version:         ver,
+		TopologyVersion: ver,
+		DataType:        schemapb.DataType_FloatVector,
+		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+			Vector: &clusteringpb.VectorClusterSpec{
+				MetricType:        "L2",
+				Dim:               1,
+				ClusterIds:        []int64{1011, 1099},
+				ClusterGroupIds:   []int64{19, 29},
+				CentroidsFile:     centroidsPath,
+				CentroidsFileSize: int64(len(centroidsMCCN)),
+				ClusterCountFile:  countsPath,
+				HeadIndexVersion:  clusteringindex.DefaultHeadVersion(),
+				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
+			},
+		},
+	}
+}
 
 type blockedSnapshotRead struct {
 	storage.ChunkManager
@@ -59,20 +99,11 @@ func TestClusterHeadsRetainPinnedVersion(t *testing.T) {
 	store := &blockedSnapshotRead{ChunkManager: cm, key: slow.Path, started: make(chan struct{})}
 	heads := clusterHeads{cm: store}
 	t.Cleanup(heads.close)
-	centroids := &clusteringpb.ClusteringCentroidsStats{Centroids: []*schemapb.VectorField{
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{0}}}},
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{9}}}},
-	}}
-	snapshot := &clusteringpb.ClusterStatsSnapshot{
-		FormatVersion: 1, Scope: healthy.Scope, Version: 7, DataType: schemapb.DataType_FloatVector,
-		MetricType: "L2", Dim: 1, ClusterIds: []int64{1011, 1099}, ClusterGroupIds: []int64{19, 29},
-		CentroidsFile: cm.RootPath() + "/keys.pb", CentroidsFileSize: int64(proto.Size(centroids)),
-		ClusterCountFile: cm.RootPath() + "/counts.bin",
-		HeadIndexVersion: clusteringindex.DefaultHeadVersion(), HeadIndexParams: map[string]string{"index_type": "FLAT"},
-	}
+	centroids := testCentroidsMCCN(t)
+	snapshot := testVectorSnapshot(t, cm, healthy.Scope, 7, centroids)
 	files, err := clusteringindex.Build(ctx, cm, snapshot, centroids, cm.RootPath()+"/head")
 	require.NoError(t, err)
-	snapshot.HeadIndexFiles = files
+	snapshot.GetVector().HeadIndexFiles = files
 	bytes, err := proto.Marshal(snapshot)
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, healthy.Path, bytes))
@@ -120,20 +151,11 @@ func TestClusterHeadsRetainPinnedVersion(t *testing.T) {
 func TestClusterHeadsSharedIndexSurvivesEvictionAndReacquire(t *testing.T) {
 	ctx := t.Context()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	centroids := &clusteringpb.ClusteringCentroidsStats{Centroids: []*schemapb.VectorField{
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{0}}}},
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{9}}}},
-	}}
+	centroids := testCentroidsMCCN(t)
 	scopeFor := func(p int64) *clusteringpb.ClusterScope {
 		return &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: p, Channel: "ch", FieldId: 101}
 	}
-	baseSnap := &clusteringpb.ClusterStatsSnapshot{
-		FormatVersion: 1, Scope: scopeFor(2), Version: 7, DataType: schemapb.DataType_FloatVector,
-		MetricType: "L2", Dim: 1, ClusterIds: []int64{1011, 1099}, ClusterGroupIds: []int64{19, 29},
-		CentroidsFile: cm.RootPath() + "/keys.pb", CentroidsFileSize: int64(proto.Size(centroids)),
-		ClusterCountFile: cm.RootPath() + "/counts.bin",
-		HeadIndexVersion: clusteringindex.DefaultHeadVersion(), HeadIndexParams: map[string]string{"index_type": "FLAT"},
-	}
+	baseSnap := testVectorSnapshot(t, cm, scopeFor(2), 7, centroids)
 	sharedFiles, err := clusteringindex.Build(ctx, cm, baseSnap, centroids, cm.RootPath()+"/head_shared")
 	require.NoError(t, err)
 	otherFiles, err := clusteringindex.Build(ctx, cm, baseSnap, centroids, cm.RootPath()+"/head_other")
@@ -143,8 +165,8 @@ func TestClusterHeadsSharedIndexSurvivesEvictionAndReacquire(t *testing.T) {
 		s := proto.Clone(baseSnap).(*clusteringpb.ClusterStatsSnapshot)
 		s.Scope = scopeFor(part)
 		s.Version = ver
-		s.CentroidsVersion = 7
-		s.HeadIndexFiles = files
+		s.GetVector().CentroidsVersion = 7
+		s.GetVector().HeadIndexFiles = files
 		raw, mErr := proto.Marshal(s)
 		require.NoError(t, mErr)
 		path := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 1, part, "ch", 101, ver)
@@ -180,22 +202,13 @@ func TestClusterHeadsSharedIndexSurvivesEvictionAndReacquire(t *testing.T) {
 func TestClusterHeadsAsyncWarmupAndMemoryBudgetEviction(t *testing.T) {
 	ctx := t.Context()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	centroids := &clusteringpb.ClusteringCentroidsStats{Centroids: []*schemapb.VectorField{
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{0}}}},
-		{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{9}}}},
-	}}
+	centroids := testCentroidsMCCN(t)
 	writeScope := func(part int64) *clusteringpb.ClusterSnapshotRef {
 		scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: part, Channel: "ch", FieldId: 101}
-		snap := &clusteringpb.ClusterStatsSnapshot{
-			FormatVersion: 1, Scope: scope, Version: 7, DataType: schemapb.DataType_FloatVector,
-			MetricType: "L2", Dim: 1, ClusterIds: []int64{1011, 1099}, ClusterGroupIds: []int64{19, 29},
-			CentroidsFile: cm.RootPath() + "/keys.pb", CentroidsFileSize: int64(proto.Size(centroids)),
-			ClusterCountFile: cm.RootPath() + "/counts.bin",
-			HeadIndexVersion: clusteringindex.DefaultHeadVersion(), HeadIndexParams: map[string]string{"index_type": "FLAT"},
-		}
+		snap := testVectorSnapshot(t, cm, scope, 7, centroids)
 		files, err := clusteringindex.Build(ctx, cm, snap, centroids, cm.RootPath()+"/head_p"+string(rune('0'+part)))
 		require.NoError(t, err)
-		snap.HeadIndexFiles = files
+		snap.GetVector().HeadIndexFiles = files
 		raw, err := proto.Marshal(snap)
 		require.NoError(t, err)
 		path := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 1, part, "ch", 101, 7)

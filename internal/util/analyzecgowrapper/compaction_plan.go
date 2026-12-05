@@ -19,7 +19,7 @@ package analyzecgowrapper
 /*
 #cgo pkg-config: milvus_core
 #include <stdlib.h>
-#include "clustering/cluster_drift_c.h"
+#include "clustering/cluster_refresh_c.h"
 */
 import "C"
 
@@ -30,24 +30,26 @@ import (
 	"strings"
 	"unsafe"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// BuildCompactionPlan returns task-local key -> group offsets. Empty keys are
-// -1, so callers can omit them before allocating persistent identities. Native
-// inputs remain owned until the synchronous provider call has finished.
-func BuildCompactionPlan(ctx context.Context, centroids *clusteringpb.ClusteringCentroidsStats,
+// BuildCompactionPlan returns task-local key -> group offsets using MCCN binary centroids.
+// Empty keys are -1, so callers can omit them before allocating persistent identities.
+func BuildCompactionPlan(ctx context.Context, centroidsMCCN []byte,
 	fieldType schemapb.DataType, counts []int64, clusterType string, params map[string]string,
 	targetRows int64,
 ) ([]int32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, merr.Wrap(err, "cluster grouping canceled")
 	}
-	if len(counts) == 0 || len(counts) > math.MaxInt32 || len(counts) != len(centroids.GetCentroids()) ||
+	hdr, _, err := clusterutil.UnmarshalCentroidsMCCN(centroidsMCCN)
+	if err != nil {
+		return nil, err
+	}
+	if len(counts) == 0 || len(counts) > math.MaxInt32 || int64(len(counts)) != hdr.Count ||
+		hdr.DataType != fieldType ||
 		strings.TrimSpace(clusterType) == "" || strings.ContainsRune(clusterType, 0) || targetRows <= 0 || targetRows > math.MaxInt32 {
 		return nil, merr.WrapErrServiceInternalMsg("invalid cluster grouping shape or provider")
 	}
@@ -66,15 +68,11 @@ func BuildCompactionPlan(ctx context.Context, centroids *clusteringpb.Clustering
 	if err != nil {
 		return nil, merr.WrapErrSerializationFailed(err, "cluster grouping parameters")
 	}
-	keys, err := proto.Marshal(centroids)
-	if err != nil {
-		return nil, merr.WrapErrSerializationFailed(err, "cluster grouping centroids")
-	}
 	typeName, configJSON := C.CString(clusterType), C.CString(string(config))
 	defer C.free(unsafe.Pointer(typeName))
 	defer C.free(unsafe.Pointer(configJSON))
 	groups := make([]int32, len(counts))
-	status := C.BuildClusterGroups((*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(keys))), C.int64_t(len(keys)),
+	status := C.BuildClusterGroups((*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(centroidsMCCN))), C.int64_t(len(centroidsMCCN)),
 		C.int32_t(fieldType), (*C.int64_t)(unsafe.Pointer(unsafe.SliceData(counts))), C.int64_t(len(counts)),
 		typeName, configJSON, C.int64_t(targetRows), (*C.int32_t)(unsafe.Pointer(unsafe.SliceData(groups))))
 	if err := HandleCStatus(&status, "build cluster grouping"); err != nil {

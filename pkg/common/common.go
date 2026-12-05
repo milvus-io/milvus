@@ -197,7 +197,6 @@ const (
 	SegmentClusterStatsLogPath = `cluster_stats`
 	ClusterStatsSnapshotPath   = `cluster_snapshot`
 	ClusterAttemptPath         = `cluster_attempt`
-	ClusterDeltaPath           = `cluster_delta`
 
 	// PartitionStatsPath storage path const for partition stats files
 	PartitionStatsPath = `part_stats`
@@ -205,7 +204,7 @@ const (
 	// AnalyzeStatsPath storage path const for analyze.
 	AnalyzeStatsPath = `analyze_stats`
 	OffsetMapping    = `offset_mapping`
-	Centroids        = "centroids"
+	Centroids        = "centroids.bin"
 
 	// TextIndexPath storage path const for text index
 	TextIndexPath = "text_log"
@@ -299,7 +298,6 @@ var InternalStorageRootSegments = []string{
 	SegmentClusterStatsLogPath,
 	ClusterStatsSnapshotPath,
 	ClusterAttemptPath,
-	ClusterDeltaPath,
 	PartitionStatsPath,
 	AnalyzeStatsPath,
 	TextIndexPath,

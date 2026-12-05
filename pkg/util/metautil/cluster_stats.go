@@ -52,38 +52,6 @@ func BuildClusterCentroidsPath(analyzeResultPath string, collectionID, partition
 	return appendClusterStoragePath(analyzeResultPath, JoinIDPath(collectionID, partitionID, fieldID)+"/"+common.Centroids)
 }
 
-func BuildClusterAssignmentPath(analyzeResultPath string, collectionID, partitionID, fieldID, segmentID int64) string {
-	return appendClusterStoragePath(analyzeResultPath, JoinIDPath(collectionID, partitionID, fieldID, segmentID)+"/assignments.parquet")
-}
-
-func BuildClusterDriftPartialPath(root string, planID, attempt int64) string {
-	return ClusterAttemptPrefix(root, planID, attempt) + "drift_partial"
-}
-
-func ParseClusterDriftPartialPath(root, key string) (int64, int64, bool) {
-	suffix, ok := strings.CutPrefix(key, ClusterAttemptsPrefix(root))
-	if !ok {
-		return 0, 0, false
-	}
-	parts := strings.SplitN(suffix, "/", 4)
-	if len(parts) != 3 || parts[2] != "drift_partial" {
-		return 0, 0, false
-	}
-	planID, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || planID <= 0 {
-		return 0, 0, false
-	}
-	attempt, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || attempt <= 0 || BuildClusterDriftPartialPath(root, planID, attempt) != key {
-		return 0, 0, false
-	}
-	return planID, attempt, true
-}
-
-func ClusterDeltasPrefix(root string) string {
-	return appendClusterStoragePath(root, common.ClusterDeltaPath+"/")
-}
-
 func escapeClusterChannel(channel string) string {
 	ch := url.PathEscape(channel)
 	// PathEscape leaves dot segments unchanged. These must remain distinct
@@ -92,54 +60,6 @@ func escapeClusterChannel(channel string) string {
 		ch = strings.ReplaceAll(ch, ".", "%2E")
 	}
 	return ch
-}
-
-// BuildClusterDeltaPath builds the canonical object-storage path for one MCDP delta file:
-// <root>/cluster_delta/<collectionID>/<partitionID>/<escapedChannel>/<fieldID>/<deltaID>/<attempt>
-func BuildClusterDeltaPath(root string, collectionID, partitionID int64, channel string, fieldID, deltaID, attempt int64) string {
-	return appendClusterStoragePath(root, common.ClusterDeltaPath+"/"+JoinIDPath(collectionID, partitionID)+"/"+escapeClusterChannel(channel)+"/"+JoinIDPath(fieldID, deltaID, attempt))
-}
-
-// MatchesClusterDeltaPath verifies that ref.Path matches ref's scope and delta_id (any positive attempt).
-func MatchesClusterDeltaPath(ref *clusteringpb.ClusterDeltaRef) bool {
-	scope := ref.GetScope()
-	if scope.GetCollectionId() <= 0 || scope.GetPartitionId() <= 0 || scope.GetChannel() == "" || scope.GetFieldId() <= 0 || ref.GetDeltaId() <= 0 {
-		return false
-	}
-	prefix := common.ClusterDeltaPath + "/" + JoinIDPath(scope.GetCollectionId(), scope.GetPartitionId()) + "/" + escapeClusterChannel(scope.GetChannel()) + "/" + JoinIDPath(scope.GetFieldId(), ref.GetDeltaId()) + "/"
-	key := ref.GetPath()
-	var suffix string
-	if after, ok := strings.CutPrefix(key, prefix); ok {
-		suffix = after
-	} else if idx := strings.LastIndex(key, "/"+prefix); idx >= 0 {
-		suffix = key[idx+1+len(prefix):]
-	} else {
-		return false
-	}
-	attempt, err := strconv.ParseInt(suffix, 10, 64)
-	return err == nil && attempt > 0 && strconv.FormatInt(attempt, 10) == suffix
-}
-
-// ParseClusterDeltaPath verifies the exact owning root and canonical scope/delta/attempt encoding.
-func ParseClusterDeltaPath(root, key string) (*clusteringpb.ClusterScope, int64, int64, bool) {
-	suffix, ok := strings.CutPrefix(key, ClusterDeltasPrefix(root))
-	parts := strings.SplitN(suffix, "/", 7)
-	if !ok || len(parts) != 6 {
-		return nil, 0, 0, false
-	}
-	ids := [5]int64{}
-	for i, part := range []string{parts[0], parts[1], parts[3], parts[4], parts[5]} {
-		v, err := strconv.ParseInt(part, 10, 64)
-		if err != nil || v <= 0 {
-			return nil, 0, 0, false
-		}
-		ids[i] = v
-	}
-	channel, err := url.PathUnescape(parts[2])
-	if err != nil || channel == "" || BuildClusterDeltaPath(root, ids[0], ids[1], channel, ids[2], ids[3], ids[4]) != key {
-		return nil, 0, 0, false
-	}
-	return &clusteringpb.ClusterScope{CollectionId: ids[0], PartitionId: ids[1], Channel: channel, FieldId: ids[2]}, ids[3], ids[4], true
 }
 
 func BuildClusterStatsSnapshotPath(root string, collectionID, partitionID int64, channel string, fieldID, version int64) string {
@@ -182,6 +102,10 @@ func ParseClusterStatsSnapshotPath(root, key string) (*clusteringpb.ClusterScope
 	return &clusteringpb.ClusterScope{CollectionId: ids[0], PartitionId: ids[1], Channel: channel, FieldId: ids[2]}, ids[3], true
 }
 
+func ClusterSnapshotsPrefix(root string) string {
+	return appendClusterStoragePath(root, common.ClusterStatsSnapshotPath+"/")
+}
+
 func ClusterAttemptsPrefix(root string) string {
 	return appendClusterStoragePath(root, common.ClusterAttemptPath+"/")
 }
@@ -194,7 +118,7 @@ func ClusterAttemptPrefix(root string, planID, attempt int64) string {
 
 func IsClusterAttemptObject(root string, planID, attempt int64, key string) bool {
 	name, ok := strings.CutPrefix(key, ClusterAttemptPrefix(root, planID, attempt))
-	return ok && planID > 0 && attempt > 0 && name != "." && name != "drift_partial" && !strings.Contains(name, `\`) && fs.ValidPath(name)
+	return ok && planID > 0 && attempt > 0 && name != "." && !strings.Contains(name, `\`) && fs.ValidPath(name)
 }
 
 // MatchesClusterRowStatsPaths verifies the concrete owning segment and column.

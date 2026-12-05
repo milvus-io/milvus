@@ -110,6 +110,7 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		clusterType = cfg.ClusterType.GetValue()
 		clusterParams = maps.Clone(cfg.GetAnalyzeParams())
 	}
+	var trainSampleRatio float64
 	if req.GetMode() == clusteringpb.AnalyzeMode_TrainAndAssign {
 		ratio := req.GetMaxTrainSizeRatio()
 		if ratio <= 0 {
@@ -117,6 +118,10 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		}
 		if ratio > 0 {
 			maxTrainBytes = int64(float64(hardware.GetMemoryCount()) * ratio)
+		}
+		trainSampleRatio = req.GetTrainSampleRatio()
+		if trainSampleRatio <= 0 {
+			trainSampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexTrainSampleRatio.GetAsFloat()
 		}
 	}
 
@@ -139,5 +144,6 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		ClusterParams:     clusterParams,
 		PackedInsertFiles: packedFiles,
 		MaxTrainBytes:     maxTrainBytes,
+		TrainSampleRatio:  trainSampleRatio,
 	}
 }

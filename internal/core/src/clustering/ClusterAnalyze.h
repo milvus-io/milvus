@@ -29,8 +29,8 @@
 
 namespace milvus::clustering {
 
-// Vector Analyze produces row-aligned assignment files for each input segment.
-// Scalar clustering computes its keys separately in the compactor.
+// Vector Analyze trains K-Means centroids (MCCN) and estimated cluster counts (MCCC)
+// on sampled rows. Scalar clustering computes its keys separately in the compactor.
 class ClusterAnalyze {
  public:
     explicit ClusterAnalyze(const storage::FileManagerContext& context,
@@ -79,10 +79,6 @@ class ClusterAnalyze {
     template <typename T>
     void
     RunTyped(const proto::clustering::AnalyzeInfo& info);
-
-    int64_t
-    WriteProto(const std::string& path,
-               const google::protobuf::Message& message);
 
     std::string
     Prefix(const proto::clustering::AnalyzeInfo& info) const;

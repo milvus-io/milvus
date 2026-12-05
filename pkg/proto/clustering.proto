@@ -57,25 +57,23 @@ message AnalyzeInfo {
   map<int64, string> manifest_paths = 17;
   AnalyzeMode mode = 18;
   string metric_type = 19;
-  // Complete key of the frozen centroids for AssignOnly.
-  string centroids_file = 20;
+  reserved 20; // formerly centroids_file for AssignOnly
   string cluster_type = 21;
   map<string, string> cluster_params = 22;
   // StorageV2 column group keys, in physical row order.
   map<int64, InsertFiles> packed_insert_files = 23;
   // Upper bound in bytes on the training sample buffer allocated on DataNode; 0 means unbounded.
   int64 max_train_bytes = 24;
-}
-
-message ClusteringCentroidsStats {
-  repeated schema.VectorField centroids = 1;
-  repeated int64 num_in_centroid = 2;
+  // Fraction of input rows sampled for K-Means training (default 0.10).
+  double train_sample_ratio = 25;
 }
 
 enum AnalyzeMode {
   AnalyzeModeUnspecified = 0;
   TrainAndAssign = 1;
-  AssignOnly = 2;
+  reserved 2; // formerly AssignOnly; incremental shuffle now runs via ClusterShuffleCompaction
+  RefreshStats = 3;
+  MeasureClusterScore = 4;
 }
 
 message ClusterScope {
@@ -85,32 +83,54 @@ message ClusterScope {
   int64 field_id = 4;
 }
 
-// Scope-level cluster manifest. Index i in both ID arrays corresponds to
-// centroid i in centroids_file and count i in cluster_count_file.
+// Ordered non-overlapping scalar range owned by one cluster_group_id.
+// Nil lower_bound means (-inf, ...); nil upper_bound means (..., +inf).
+message ScalarGroupRange {
+  int64 group_id = 1;
+  schema.ValueField lower_bound = 2;
+  schema.ValueField upper_bound = 3;
+  bool include_lower = 4;
+  bool include_upper = 5;
+  bool contains_null = 6;
+}
+
+message VectorClusterSpec {
+  string metric_type = 1;
+  int64 dim = 2;
+  repeated int64 cluster_ids = 3;
+  repeated int64 cluster_group_ids = 4;
+  // MCCN binary centroid file (centroids.bin).
+  string centroids_file = 5;
+  int64 centroids_file_size = 6;
+  // MCCC binary cluster live-row count file.
+  string cluster_count_file = 7;
+  repeated string head_index_files = 8;
+  map<string, string> head_index_params = 9;
+  int32 head_index_version = 10;
+  // Snapshot version that published centroids_file; 0 defaults to snapshot version.
+  int64 centroids_version = 11;
+  // Cumulative relative centroid drift in [0, +inf) per group since last score reset.
+  map<int64, double> group_cumulative_drift = 12;
+}
+
+message ScalarClusterSpec {
+  repeated ScalarGroupRange ranges = 1;
+}
+
+// Scope-level cluster manifest. Strictly ZERO segment_id references.
 message ClusterStatsSnapshot {
   uint32 format_version = 1;
   ClusterScope scope = 2;
   int64 version = 3;
-  string metric_type = 4;
+  // Topology epoch incremented only by ClusterCompaction (R0, FullRetrain, future Split/Merge).
+  int64 topology_version = 4;
   schema.DataType data_type = 5;
-  int64 dim = 6;
-  repeated int64 cluster_ids = 7;
-  repeated int64 cluster_group_ids = 8;
-  string centroids_file = 9;
-  repeated string head_index_files = 10;
-  int64 centroids_file_size = 11;
-  map<string, string> head_index_params = 12;
-  int32 head_index_version = 13;
-  string cluster_count_file = 14;
-  // Snapshot version that published centroids_file; 0 defaults to version.
-  int64 centroids_version = 15;
-  // Cumulative relative centroid drift in [0, +inf) per group since group_score_versions[group_id].
-  map<int64, double> group_cumulative_drift = 16;
-  // Effective snapshot version at which each group's score baseline was established; 0 defaults to centroids_version.
-  map<int64, int64> group_score_versions = 17;
-  // Coordinate topology epoch; incremented only on R0 initial training or FullRetrain (cluster_ids/group_ids change).
-  // Incremental centroid drift keeps topology_version unchanged so concurrent Shuffle/Mix can append deltas lock-free.
-  int64 topology_version = 18;
+  // Group-level live row counts (sum(MCCC[k]) for vector, group row count for scalar).
+  map<int64, int64> group_live_rows = 6;
+  oneof spec {
+    VectorClusterSpec vector = 10;
+    ScalarClusterSpec scalar = 11;
+  }
 }
 
 message ClusterSnapshotRef {
@@ -121,16 +141,13 @@ message ClusterSnapshotRef {
   int64 topology_version = 4;
 }
 
-// Committed incremental centroid drift delta waiting to be merged by ClusterMaintenanceCompaction.
-message ClusterDeltaRef {
+// Lightweight coordinator-only cluster health record stored in etcd (1 per scope, never in DataView).
+message ClusterGroupHealth {
   ClusterScope scope = 1;
-  int64 delta_id = 2;
-  int64 topology_version = 3;
-  string path = 4;
-  int64 file_size = 5;
-  uint64 positive_rows = 6;
-  uint64 negative_rows = 7;
-  int64 create_ts = 8;
+  int64 topology_version = 2;
+  int64 centroids_version = 3;
+  map<int64, double> group_scores = 4;
+  int64 last_score_ts = 5;
 }
 
 // present=false uses ordinary search; present=true with zero IDs selects no candidates.

@@ -347,13 +347,8 @@ func (sched *TaskScheduler) releaseResources(task Task) {
 func stateFromTaskError(t Task, err error) indexpb.JobState {
 	if merr.IsSegcoreAllocationFailure(err) || errors.Is(err, syscall.ENOMEM) ||
 		errors.Is(err, merr.ErrServiceMemoryLimitExceeded) || errors.Is(err, merr.KnowhereError) {
-		switch job := t.(type) {
-		case *analyzeTask:
+		if _, ok := t.(*analyzeTask); ok {
 			return indexpb.JobState_JobStateFailed
-		case *statsTask:
-			if job.req.GetSubJobType() == indexpb.StatsSubJob_ClusterScore {
-				return indexpb.JobState_JobStateFailed
-			}
 		}
 	}
 	return getStateFromError(err)

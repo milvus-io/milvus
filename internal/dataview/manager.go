@@ -108,6 +108,8 @@ type Manager interface {
 	RecomputeNow(ctx context.Context, collectionID int64, project Projector) (*viewpb.DataVersion, error)
 	AdvanceSchema(ctx context.Context, collectionID int64, schemaVersion int32, project Projector) (*viewpb.DataVersion, error)
 	OnDropCollection(ctx context.Context, collectionID int64) (*viewpb.DataVersion, error)
+	// UpdateClusterStatsSnapshot performs a direct single-field CAS on DataView.cluster_stats (RefreshStats).
+	UpdateClusterStatsSnapshot(ctx context.Context, expected, nextRef *clusteringpb.ClusterSnapshotRef) error
 
 	Latest(ctx context.Context, collectionID int64) (DataViewRef, error)
 	Get(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) (DataViewRef, error)
@@ -1239,11 +1241,10 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		// A field's immutable snapshot outlives its last physical segment.
 		partitions := shard.Partitions[:0]
 		for _, partition := range shard.Partitions {
-			if len(partition.GetClusterStats()) > 0 || len(partition.GetClusterDeltas()) > 0 {
+			if len(partition.GetClusterStats()) > 0 {
 				partitions = append(partitions, &viewpb.DataViewOfPartition{
-					PartitionId:   partition.GetPartitionId(),
-					ClusterStats:  partition.GetClusterStats(),
-					ClusterDeltas: partition.GetClusterDeltas(),
+					PartitionId:  partition.GetPartitionId(),
+					ClusterStats: partition.GetClusterStats(),
 				})
 			}
 		}
@@ -1403,9 +1404,6 @@ func canonicalizeDataView(view *viewpb.DataViewOfCollection) {
 		})
 		for _, partition := range shard.GetPartitions() {
 			canonicalizePartitionSegments(partition)
-			if len(partition.ClusterDeltas) > 1 {
-				sortClusterDeltas(partition.ClusterDeltas)
-			}
 		}
 	}
 }

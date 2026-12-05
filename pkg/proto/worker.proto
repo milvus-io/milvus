@@ -178,6 +178,16 @@ message AnalyzeRequest {
   clustering.AnalyzeMode mode = 20;
   clustering.ClusterSnapshotRef expected_snapshot = 21;
   string metric_type = 22;
+  clustering.ClusterSnapshotRef candidate_snapshot = 23;
+  repeated int64 changed_group_ids = 24;
+  double sample_ratio = 25;
+  double score_drift_tolerance = 26;
+  int64 collection_ttl_seconds = 27;
+  int64 ttl_field_id = 28;
+  schema.CollectionSchema schema = 29;
+  double train_sample_ratio = 30;
+  string channel = 31;
+  repeated data.CompactionSegmentBinlogs refresh_segments = 32;
 }
 
 message CreateStatsRequest {
@@ -222,10 +232,6 @@ message CreateStatsRequest {
   // Absent or false keeps the manifest transaction on the worker. Sort always
   // includes stats in its complete output manifest, regardless of this flag.
   bool enable_manifest_delta = 33;
-  int64 cluster_group_id = 45;
-  repeated data.FieldBinlog cluster_stats_logs = 46;
-  clustering.ClusterSnapshotRef cluster_snapshot = 47;
-  double score_sample_ratio = 48;
 }
 
 message CreateJobV2Request {
@@ -271,6 +277,10 @@ message AnalyzeResult {
   string fail_reason = 3;
   string centroids_file = 4;
   int64 version = 6;
+  clustering.ClusterSnapshotRef published_snapshot = 7;
+  map<int64, double> group_scores = 8;
+  bool centroids_updated = 9;
+  repeated int64 drifted_group_ids = 10;
 }
 
 message AnalyzeResults {
@@ -293,8 +303,6 @@ message StatsResult {
   map<int64, data.JsonKeyStats> json_key_stats_logs = 13;
   string manifest = 14;
   string base_manifest = 15;
-  int64 score_sample_rows = 16;
-  int64 score_hits = 17;
 }
 
 message StatsResults {

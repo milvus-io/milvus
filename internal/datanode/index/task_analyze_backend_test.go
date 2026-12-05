@@ -20,10 +20,10 @@ package index
 
 import (
 	"context"
+	"path"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -41,7 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestAnalyzeWorkerAssignOnlyWithRegisteredBackend(t *testing.T) {
+func TestAnalyzeWorkerTrainAndAssignWithRegisteredBackend(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.KnowhereConfig.ClusterType.Key, analyzecgowrapper.TestClusterBackend()))
@@ -58,60 +58,22 @@ func TestAnalyzeWorkerAssignOnlyWithRegisteredBackend(t *testing.T) {
 	require.Len(t, logs, 1)
 	require.NoError(t, cm.Write(ctx, metautil.BuildInsertLogPath(root, 1, 2, 11, 101, 3), logs[0].Value))
 
-	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, FieldId: 101, Channel: "ch"}
-	keys := &clusteringpb.ClusteringCentroidsStats{}
-	for _, x := range []float32{0, 10} {
-		keys.Centroids = append(keys.Centroids, &schemapb.VectorField{Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{x}}}})
-	}
-	centroids, err := proto.Marshal(keys)
-	require.NoError(t, err)
-	prefix := metautil.ClusterAttemptPrefix(root, 18, 1)
-	keyPath := prefix + "centroids"
-	headPath := prefix + "head/fixture"
-	countPath := prefix + "cluster_counts"
-	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{5, 5})
-	require.NoError(t, err)
-	require.NoError(t, cm.Write(ctx, headPath, []byte("head")))
-	require.NoError(t, cm.Write(ctx, keyPath, centroids))
-	require.NoError(t, cm.Write(ctx, countPath, countsRaw))
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: metautil.BuildClusterStatsSnapshotPath(root, 1, 2, "ch", 101, 1)}
-	snap, err := clusterutil.NewSnapshot(&clusteringpb.ClusterStatsSnapshot{
-		FormatVersion:     1,
-		Scope:             scope,
-		Version:           1,
-		MetricType:        "L2",
-		DataType:          field.DataType,
-		Dim:               1,
-		ClusterIds:        []int64{101, 817},
-		ClusterGroupIds:   []int64{7, 8},
-		CentroidsFile:     keyPath,
-		CentroidsFileSize: int64(len(centroids)),
-		HeadIndexFiles:    []string{headPath},
-		HeadIndexVersion:  1,
-		HeadIndexParams:   map[string]string{"index_type": "FLAT"},
-		ClusterCountFile:  countPath,
-	})
-	require.NoError(t, err)
-	raw, err := snap.MarshalBinary()
-	require.NoError(t, err)
-	require.NoError(t, cm.Write(ctx, ref.Path, raw))
-
 	req := &workerpb.AnalyzeRequest{
-		ClusterID:        "test",
-		TaskID:           20,
-		Version:          1,
-		CollectionID:     1,
-		PartitionID:      2,
-		FieldID:          101,
-		Field:            field,
-		FieldType:        field.DataType,
-		Dim:              1,
-		NumClusters:      2,
+		ClusterID:     "test",
+		TaskID:        20,
+		Version:       1,
+		CollectionID:  1,
+		PartitionID:   2,
+		FieldID:       101,
+		Field:         field,
+		FieldType:     field.DataType,
+		Dim:           1,
+		NumClusters:   2,
 		MetricType:       "L2",
-		Mode:             clusteringpb.AnalyzeMode_AssignOnly,
-		ExpectedSnapshot: ref,
+		Mode:             clusteringpb.AnalyzeMode_TrainAndAssign,
+		TrainSampleRatio: 1.0,
 		StorageConfig:    &indexpb.StorageConfig{StorageType: "local", RootPath: root},
-		SegmentStats:     map[int64]*indexpb.SegmentStats{11: {ID: 11, NumRows: 3, LogIDs: []int64{3}}},
+		SegmentStats:  map[int64]*indexpb.SegmentStats{11: {ID: 11, NumRows: 3, LogIDs: []int64{3}}},
 	}
 	manager := NewTaskManager(ctx)
 	owner := &AnalyzeTaskInfo{Version: 1}
@@ -121,10 +83,19 @@ func TestAnalyzeWorkerAssignOnlyWithRegisteredBackend(t *testing.T) {
 	require.NoError(t, task.Execute(ctx))
 	require.NoError(t, task.PostExecute(ctx))
 	result := manager.GetAnalyzeTaskInfo(req.ClusterID, req.TaskID)
-	require.Equal(t, keyPath, result.CentroidsFile)
-	analyzeResultPath := metautil.BuildClusterAnalyzeResultPath(root, 20, 1)
-	require.FileExists(t, metautil.BuildClusterAssignmentPath(analyzeResultPath, 1, 2, 101, 11))
-	after, err := cm.Read(ctx, keyPath)
+	require.NotEmpty(t, result.CentroidsFile)
+
+	mccnBytes, err := cm.Read(ctx, result.CentroidsFile)
 	require.NoError(t, err)
-	require.Equal(t, centroids, after)
+	hdr, _, err := clusterutil.UnmarshalCentroidsMCCN(mccnBytes)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, hdr.Count)
+	require.EqualValues(t, 1, hdr.Dim)
+
+	countsPath := path.Join(path.Dir(result.CentroidsFile), "cluster_counts.bin")
+	countsBytes, err := cm.Read(ctx, countsPath)
+	require.NoError(t, err)
+	counts, err := clusterutil.UnmarshalClusterCounts(countsBytes, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, int64(3), counts[0]+counts[1])
 }

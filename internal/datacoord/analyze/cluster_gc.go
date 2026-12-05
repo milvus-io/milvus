@@ -74,10 +74,10 @@ func (m *AnalyzeMeta) DropTerminalClusterTask(ctx context.Context, id int64, mod
 		return nil
 	}
 	if !clusterTaskOwner(t, id, mode, scope) {
-		return merr.WrapErrDataIntegrityMsg("global Analyze GC owner mismatch for task %d", id)
+		return merr.WrapErrDataIntegrityMsg("cluster Analyze GC owner mismatch for task %d", id)
 	}
 	if t.State != indexpb.JobState_JobStateFinished && t.State != indexpb.JobState_JobStateFailed {
-		return merr.WrapErrServiceNotReadyMsg("global Analyze task %d has not stopped", id)
+		return merr.WrapErrServiceNotReadyMsg("cluster Analyze task %d has not stopped", id)
 	}
 	if err := m.Catalog.Update(ctx, metastore.DropAnalyzeTask(id)); err != nil {
 		return err

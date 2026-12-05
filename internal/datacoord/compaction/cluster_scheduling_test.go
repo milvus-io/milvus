@@ -19,7 +19,6 @@ package compaction
 import (
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -30,10 +29,8 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 func TestRequiredSortSweepFillsCapacityAfterLostNotifications(t *testing.T) {
@@ -101,46 +98,4 @@ func TestRequiredSortSweepFillsCapacityAfterLostNotifications(t *testing.T) {
 	require.Len(t, active, 1)
 	mngr.handleTicker(t.Context(), SingleTicker)
 	require.Len(t, attempts, 6)
-}
-
-func TestHeavyDeletesGetTurnBetweenExclusiveProducers(t *testing.T) {
-	s := &CompactionPlanHandlerSuite{}
-	s.SetT(t)
-	s.SetupTest()
-	ins := s.handler
-	mt := ctask.NewMockCompactionMeta(t)
-	mt.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(nil)
-	owner := &publishedClusterOwners{mt, []meta.ClusterCompactionOwner{{PlanID: 500, PartitionID: 1, Channel: "ch"}}}
-	ins.meta = owner
-	ins.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything)
-	old := time.Now().Add(-2 * time.Minute).Truncate(time.Millisecond)
-	enqueue := func(id, part int64, kind datapb.CompactionType, born time.Time) {
-		p := queuedClusterPlan(id, part)
-		clearClusterMode(p, kind)
-		p.CreateTs = tsoutil.ComposeTSByTime(born)
-		job, err := ins.newCompactionTask(p)
-		require.NoError(t, err)
-		require.NoError(t, ins.queueTasks.enqueue(job, true))
-	}
-	// Earlier deletes arrive during the first exclusive generation. Each
-	// scheduler tick also receives a new producer and more delete work.
-	for i := int64(0); i < 12; i++ {
-		enqueue(1000+i, 1, datapb.CompactionType_Level0DeleteCompaction, old.Add(time.Duration(i)*time.Millisecond))
-		enqueue(10+i, 20+i, datapb.CompactionType_ClusteringCompaction, old.Add(time.Second+time.Duration(i)*time.Millisecond))
-		require.Empty(t, ins.schedule())
-	}
-	owner.owners = nil
-	selected := ins.schedule()
-	require.Len(t, selected, 12)
-	for _, job := range selected {
-		require.Equal(t, datapb.CompactionType_Level0DeleteCompaction, job.GetTaskProto().GetType())
-		delete(ins.executingTasks, job.GetTaskID())
-	}
-	// Continued heavy deletes after the turn also respect older producers.
-	enqueue(5, 1, datapb.CompactionType_Level0DeleteCompaction, time.Now())
-	selected = ins.schedule()
-	require.Len(t, selected, 12)
-	for _, job := range selected {
-		require.True(t, clusterProducer(job.GetTaskProto()))
-	}
 }

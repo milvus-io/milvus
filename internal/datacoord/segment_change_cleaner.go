@@ -56,7 +56,8 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 		}
 		switch g.Source {
 		case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-			model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
+			model.SegmentChangeSourceClustering, model.SegmentChangeSourceClusterShuffle,
+			model.SegmentChangeSourceForceMerge,
 			model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
 			needsCompactionTasks = true
 		}
@@ -92,7 +93,7 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 	for len(leaves) > 0 {
 		g := leaves[len(leaves)-1]
 		leaves = leaves[:len(leaves)-1]
-		if g.HasCluster() || !g.IsTerminal() || !c.producerFinished(ctx, g, compactionTasks) || !c.segmentsRetired(ctx, g) {
+		if !g.IsTerminal() || !c.producerFinished(ctx, g, compactionTasks) || !c.segmentsRetired(ctx, g) {
 			continue
 		}
 		if err := c.mt.DeleteSegmentChangeGroup(ctx, g.CollectionID, g.GroupID); err != nil {

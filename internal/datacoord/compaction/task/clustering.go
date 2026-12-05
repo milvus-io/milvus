@@ -145,11 +145,11 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 	// don't mark segment level to L2 before clustering compaction after v2.5.0
 
 	tp := t.GetTaskProto()
-	if typeutil.IsVectorType(tp.GetClusteringKeyField().GetDataType()) && !isGlobalClusterTask(tp) {
-		err = merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires an analyze mode", t.GetTaskID())
+	if typeutil.IsVectorType(tp.GetClusteringKeyField().GetDataType()) && !isClusterIndexTask(tp) {
+		err = merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires cluster index metadata", t.GetTaskID())
 		return
 	}
-	if isGlobalClusterTask(tp) && tp.GetAnalyzeVersion() == 0 {
+	if needsVectorAnalyze(tp) {
 		err = t.submitClusterAnalyze()
 		if err != nil {
 			mlog.Warn(context.TODO(), "fail to submit analyze task", mlog.Err(err))
@@ -166,26 +166,23 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 
 func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	tp := t.GetTaskProto()
-	g := t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, tp.GetPlanID(), tp.GetChannel())
-	if isGlobalClusterTask(tp) && g != nil && (!g.HasCluster() || g.Cluster.Attempt != tp.GetClusterAttempt() ||
-		(g.Cluster.EffectiveKind() == model.ClusterChangeKindTopologyReplace && !proto.Equal(g.Cluster.ExpectedSnapshot, tp.GetExpectedSnapshot()))) {
-		return
-	}
-	if g != nil && (!g.HasCluster() || !g.Cluster.AwaitingOutputs) {
-		if g.HasCluster() && tp.GetState() == datapb.CompactionTaskState_executing {
-			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_statistic), setTmpSegments(g.NewSegmentIDs)); err != nil {
-				return
+	if isClusterIndexTask(tp) {
+		g := t.meta.GetProducerChangeGroup(clusterChangeSource(tp), tp.GetPlanID(), tp.GetChannel())
+		if g != nil {
+			if tp.GetState() == datapb.CompactionTaskState_executing {
+				if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing), setResultSegments(g.NewSegmentIDs)); err != nil {
+					return
+				}
 			}
+			t.Process()
+			return
 		}
+	} else if g := t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, tp.GetPlanID(), tp.GetChannel()); g != nil {
 		t.Process()
 		return
 	}
-	// If task is in analyzing state, skip querying the DataNode — the compaction has not been
-	// submitted yet. The state transition (analyzing → pipelining) is driven by Process() /
-	// processAnalyzing(). Once the state becomes pipelining, the scheduler will move the task
-	// back to pendingTasks and CreateTaskOnWorker will call doCompact.
 	state := tp.GetState()
-	if state == datapb.CompactionTaskState_analyzing || (state == datapb.CompactionTaskState_pipelining && isGlobalClusterTask(tp)) {
+	if state == datapb.CompactionTaskState_analyzing || (state == datapb.CompactionTaskState_pipelining && isClusterIndexTask(tp)) {
 		return
 	}
 
@@ -208,9 +205,6 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			}
 		}
 		mlog.Warn(context.TODO(), "clusteringCompactionTask failed to get compaction result", mlog.Err(err))
-		if isGlobalClusterTask(tp) && g != nil && g.Cluster.AwaitingOutputs {
-			_ = t.meta.(*meta.Meta).AbortProducerChange(t.meta.CompactionContext(), g, "worker compaction result lost before materialization")
-		}
 		ops := []compactionTaskOpt{SetState(datapb.CompactionTaskState_pipelining)}
 		if errors.Is(err, merr.ErrCompactionResultNotFound) || errors.Is(err, merr.ErrNodeNotFound) {
 			ops = append(ops, SetNodeID(meta.NullNodeID))
@@ -226,7 +220,7 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
 		t.result = result
-		if len(result.GetSegments()) == 0 && !isGlobalClusterTask(t.GetTaskProto()) {
+		if len(result.GetSegments()) == 0 && !isClusterIndexTask(t.GetTaskProto()) {
 			mlog.Warn(context.TODO(), "illegal compaction results, this should not happen")
 			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason("compaction result is empty"))
 			if err != nil {
@@ -245,7 +239,7 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 
-		if isGlobalClusterTask(t.GetTaskProto()) {
+		if isClusterIndexTask(t.GetTaskProto()) {
 			root := t.meta.CompactionStorageRoot()
 			for _, seg := range result.GetSegments() {
 				if seg.GetManifest() != "" || len(seg.GetClusterStatsLogs()) == 0 {
@@ -272,10 +266,20 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 
-		if isGlobalClusterTask(t.GetTaskProto()) {
-			_, err = t.meta.(*meta.Meta).MaterializeClusterWorkerResult(t.meta.CompactionContext(), t.GetTaskProto(), t.result)
+		if isClusterIndexTask(t.GetTaskProto()) {
+			var staged *model.SegmentChangeGroup
+			staged, err = t.meta.(*meta.Meta).StageClusterCompactionResult(t.meta.CompactionContext(), t.GetTaskProto(), t.result)
 			if err == nil {
-				err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_statistic), setTmpSegments(resultSegmentIDs))
+				err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing), setTmpSegments(staged.NewSegmentIDs), setResultSegments(staged.NewSegmentIDs))
+				if err == nil {
+					meta.NotifySegmentIndexBuild(staged.NewSegmentIDs...)
+					for _, segID := range staged.NewSegmentIDs {
+						select {
+						case meta.GetStatsTaskChSingleton() <- segID:
+						default:
+						}
+					}
+				}
 			}
 			return
 		}
@@ -307,23 +311,6 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 				mlog.Int32("retryTimes", t.GetTaskProto().GetRetryTimes()),
 				mlog.Err(failErr))
-			if isGlobalClusterTask(tp) && g != nil && g.Cluster.AwaitingOutputs {
-				_ = t.meta.(*meta.Meta).AbortProducerChange(t.meta.CompactionContext(), g, failErr.Error())
-			}
-			// Persist the requeue FIRST and produce no worker-side effect here.
-			// This makes the transition recoverable in both orders: if the meta
-			// write fails, nothing has changed on the worker -- it still holds
-			// the failed task with its FailStatus -- so the next poll simply
-			// redoes this branch. The stale entry on the old node is removed
-			// idempotently by doCompact right before the resubmission (see
-			// there), which is why the old NodeID is kept instead of being reset
-			// to NullNodeID: the scheduler picks the next node from the slot
-			// heap and never reads it, and doCompact needs it to know where to
-			// drop.
-			// Deliberately NOT assigned to `err`: the deferred retryOnError
-			// would treat a transient etcd failure here as a task failure and
-			// spend retry budget (or, past the budget, persist a terminal
-			// failure) for something the next poll simply redoes.
 			if saveErr := t.UpdateAndSaveTaskMeta(
 				SetState(datapb.CompactionTaskState_pipelining),
 				setRetryTimes(t.GetTaskProto().GetRetryTimes()+1)); saveErr != nil {
@@ -473,15 +460,15 @@ func (t *ClusteringCompactionTask) Clean() bool {
 
 func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	if typeutil.IsVectorType(taskProto.GetClusteringKeyField().GetDataType()) && !isGlobalClusterTask(taskProto) {
-		return nil, merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires an analyze mode", taskProto.GetPlanID())
+	if typeutil.IsVectorType(taskProto.GetClusteringKeyField().GetDataType()) && !isClusterIndexTask(taskProto) {
+		return nil, merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires cluster index metadata", taskProto.GetPlanID())
 	}
 	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
 	if err != nil {
 		return nil, err
 	}
 	analyzeResultPath := path.Join(t.meta.CompactionStorageRoot(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.GetAnalyzeTaskID(), taskProto.GetAnalyzeVersion()))
-	if isGlobalClusterTask(taskProto) {
+	if taskProto.GetAnalyzeTaskID() > 0 && taskProto.GetAnalyzeVersion() > 0 {
 		analyzeResultPath = metautil.BuildClusterAnalyzeResultPath(t.meta.CompactionStorageRoot(), taskProto.GetAnalyzeTaskID(), taskProto.GetAnalyzeVersion())
 	}
 	plan := &datapb.CompactionPlan{
@@ -498,7 +485,6 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		AnalyzeResultPath:         analyzeResultPath,
 		AnalyzeSegmentIds:         taskProto.GetInputSegments(),
 		AnalyzeMode:               taskProto.GetAnalyzeMode(),
-		ClusterMappingSnapshot:    taskProto.GetMappingSnapshot(),
 		PreAllocatedSegmentIDs:    taskProto.GetPreAllocatedSegmentIDs(),
 		SlotUsage:                 t.GetSlotUsage(),
 		MaxSize:                   taskProto.GetMaxSize(),
@@ -544,40 +530,18 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 			CommitTimestamp:        segInfo.GetCommitTimestamp(),
 		})
 	}
-	if isGlobalClusterTask(taskProto) {
-		g, groupErr := t.meta.GetCompactionChangeGroup(taskProto)
-		if groupErr != nil {
-			return nil, groupErr
-		}
-		if g == nil || !g.HasCluster() || g.IsTerminal() || !g.Cluster.AwaitingOutputs {
-			return nil, merr.WrapErrDataIntegrityMsg("global compaction plan %d requires an active reservation", taskProto.GetPlanID())
-		}
+	if isClusterIndexTask(taskProto) {
 		if exp := taskProto.GetExpectedSnapshot(); exp != nil {
 			plan.ClusterExpectedSnapshot = proto.Clone(exp).(*clusteringpb.ClusterSnapshotRef)
 		}
-		plan.ClusterAttempt = g.Cluster.Attempt
+		if cand := taskProto.GetCandidateSnapshot(); cand != nil {
+			plan.ClusterCandidateSnapshot = proto.Clone(cand).(*clusteringpb.ClusterSnapshotRef)
+		}
 		plan.ClusterNumClusters = taskProto.GetNumClusters()
 		plan.ClusterMetricType = taskProto.GetClusterMetricType()
 		plan.ClusterStableIdBegin = taskProto.GetClusterStableIdBegin()
+		plan.ClusterGroupIdBegin = taskProto.GetClusterGroupIdBegin()
 		plan.AnalyzeCentroidsFile = taskProto.GetAnalyzeCentroidsFile()
-		plan.ScoreDriftTolerance = Params.DataCoordCfg.GlobalIndexScoreDriftTolerance.GetAsFloat()
-		if g.Cluster.EffectiveKind() == model.ClusterChangeKindTopologyReplace {
-			if g.Cluster.CandidateSnapshot == nil {
-				return nil, merr.WrapErrDataIntegrityMsg("TrainAndAssign plan %d missing candidate snapshot", taskProto.GetPlanID())
-			}
-			plan.ClusterCandidateSnapshot = proto.Clone(g.Cluster.CandidateSnapshot).(*clusteringpb.ClusterSnapshotRef)
-		} else {
-			scope := g.Cluster.Scope()
-			plan.ClusterDriftPartialPath = metautil.BuildClusterDeltaPath(
-				t.meta.CompactionStorageRoot(),
-				scope.GetCollectionId(),
-				scope.GetPartitionId(),
-				scope.GetChannel(),
-				scope.GetFieldId(),
-				taskProto.GetPlanID(),
-				g.Cluster.Attempt,
-			)
-		}
 	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
 		return nil, err
@@ -607,8 +571,8 @@ func (t *ClusteringCompactionTask) processMetaSaved() error {
 }
 
 func (t *ClusteringCompactionTask) processStats() error {
-	if isGlobalClusterTask(t.GetTaskProto()) {
-		return t.finalizeGlobalOutputs(t.meta.CompactionContext())
+	if isClusterIndexTask(t.GetTaskProto()) {
+		return t.pollClusterPublication()
 	}
 	// just the memory step, if it crashes at this step, the state after recovery is CompactionTaskState_statistic.
 	resultSegments := make([]int64, 0, len(t.GetTaskProto().GetTmpSegments()))
@@ -721,8 +685,8 @@ func (t *ClusteringCompactionTask) regeneratePartitionStats(tmpToResultSegments 
 }
 
 func (t *ClusteringCompactionTask) processIndexing() error {
-	if isGlobalClusterTask(t.GetTaskProto()) {
-		return t.pollGlobalPublication()
+	if isClusterIndexTask(t.GetTaskProto()) {
+		return t.pollClusterPublication()
 	}
 	{
 		m := t.meta
@@ -855,8 +819,8 @@ func (t *ClusteringCompactionTask) completeTask() error {
 }
 
 func (t *ClusteringCompactionTask) processAnalyzing() error {
-	if !isGlobalClusterTask(t.GetTaskProto()) {
-		return merr.WrapErrDataIntegrityMsg("analyzing plan %d requires an analyze mode", t.GetTaskID())
+	if !isClusterIndexTask(t.GetTaskProto()) {
+		return merr.WrapErrDataIntegrityMsg("analyzing plan %d requires cluster index metadata", t.GetTaskID())
 	}
 	analyzeTask := t.analyzeMeta.GetTask(t.GetTaskProto().GetAnalyzeTaskID())
 	if analyzeTask == nil {
@@ -867,7 +831,7 @@ func (t *ClusteringCompactionTask) processAnalyzing() error {
 		mlog.Int64("version", analyzeTask.GetVersion()), mlog.String("state", analyzeTask.State.String()))
 	switch analyzeTask.State {
 	case indexpb.JobState_JobStateFinished:
-		return t.prepareGlobalMapping(t.meta.CompactionContext(), analyzeTask)
+		return t.prepareVectorMapping(t.meta.CompactionContext(), analyzeTask)
 	case indexpb.JobState_JobStateFailed:
 		mlog.Warn(context.TODO(), "analyze task fail", mlog.Int64("analyzeID", t.GetTaskProto().GetAnalyzeTaskID()))
 		return merr.WrapErrServiceInternalMsg(analyzeTask.FailReason)
@@ -884,14 +848,9 @@ func (t *ClusteringCompactionTask) doClean() error {
 	{
 		m := t.meta
 		tp := t.GetTaskProto()
-		g := m.GetProducerChangeGroup(model.SegmentChangeSourceClustering, tp.GetPlanID(), tp.GetChannel())
-		if isGlobalClusterTask(tp) && g != nil && (!g.HasCluster() || g.Cluster.Attempt != tp.GetClusterAttempt() || !proto.Equal(g.Cluster.ExpectedSnapshot, tp.GetExpectedSnapshot())) {
-			// A later owner controls this plan's persisted task and input claim.
-			// Retire the stale in-process object without aborting or unlocking it.
-			return nil
-		}
-		if isGlobalClusterTask(tp) && tp.GetAnalyzeTaskID() > 0 {
-			if err := t.analyzeMeta.AbortClusterTask(m.CompactionContext(), tp.GetAnalyzeTaskID(), tp.GetAnalyzeMode(), globalTaskScope(tp), t.analyzeScheduler.AbortAndRemoveTask); err != nil {
+		g := m.GetProducerChangeGroup(clusterChangeSource(tp), tp.GetPlanID(), tp.GetChannel())
+		if isClusterIndexTask(tp) && tp.GetAnalyzeTaskID() > 0 && tp.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
+			if err := t.analyzeMeta.AbortClusterTask(m.CompactionContext(), tp.GetAnalyzeTaskID(), tp.GetAnalyzeMode(), clusterTaskScope(tp), t.analyzeScheduler.AbortAndRemoveTask); err != nil {
 				return err
 			}
 		}
@@ -906,7 +865,7 @@ func (t *ClusteringCompactionTask) doClean() error {
 			}
 		}
 	}
-	if isGlobalClusterTask(t.GetTaskProto()) {
+	if isClusterIndexTask(t.GetTaskProto()) {
 		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_cleaned)); err != nil {
 			return err
 		}
@@ -1015,9 +974,10 @@ func (t *ClusteringCompactionTask) doClean() error {
 func (t *ClusteringCompactionTask) submitClusterAnalyze() error {
 	tp := t.GetTaskProto()
 	ctx := t.meta.CompactionContext()
-	if err := t.reserveGlobalAttempt(ctx); err != nil {
+	if err := t.ensureCandidateSnapshot(ctx); err != nil {
 		return err
 	}
+	tp = t.GetTaskProto()
 	analyzeTask := t.analyzeMeta.GetTask(tp.GetAnalyzeTaskID())
 	if analyzeTask == nil {
 		analyzeTask = &indexpb.AnalyzeTask{
@@ -1033,6 +993,7 @@ func (t *ClusteringCompactionTask) submitClusterAnalyze() error {
 			ExpectedSnapshot: tp.GetExpectedSnapshot(),
 			NumClusters:      tp.GetNumClusters(),
 			MetricType:       tp.GetClusterMetricType(),
+			Channel:          tp.GetChannel(),
 		}
 		if err := t.analyzeMeta.AddAnalyzeTask(analyzeTask); err != nil {
 			mlog.Warn(context.TODO(), "failed to create analyze task", mlog.Int64("planID", tp.GetPlanID()), mlog.Err(err))
@@ -1048,8 +1009,8 @@ func (t *ClusteringCompactionTask) submitClusterAnalyze() error {
 
 func (t *ClusteringCompactionTask) doCompact(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) error {
 	var err error
-	if isGlobalClusterTask(t.GetTaskProto()) {
-		if err = t.reserveGlobalAttempt(t.meta.CompactionContext()); err != nil {
+	if isClusterIndexTask(t.GetTaskProto()) {
+		if err = t.ensureCandidateSnapshot(t.meta.CompactionContext()); err != nil {
 			return err
 		}
 	}

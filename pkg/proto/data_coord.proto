@@ -842,8 +842,8 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
-  // Asynchronous global-index centroid/head maintenance consuming committed MCDP deltas.
-  ClusterMaintenanceCompaction = 14;
+  // Single-stage incremental cluster shuffle & degraded-group defragmentation (segment_ids only).
+  ClusterShuffleCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -939,21 +939,14 @@ message CompactionPlan {
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
   clustering.AnalyzeMode analyze_mode = 33;
-  clustering.ClusterSnapshotRef cluster_mapping_snapshot = 34;
-  string cluster_drift_partial_path = 35;
   clustering.ClusterSnapshotRef cluster_expected_snapshot = 36;
   clustering.ClusterSnapshotRef cluster_candidate_snapshot = 37;
-  int64 cluster_attempt = 38;
   int64 cluster_num_clusters = 39;
   string cluster_metric_type = 40;
   int64 cluster_stable_id_begin = 41;
   string analyze_centroids_file = 42;
-  double score_drift_tolerance = 43;
   bool disable_entity_ttl = 44;
-  // Deltas consumed by ClusterMaintenanceCompaction (ordered by delta_id).
-  repeated clustering.ClusterDeltaRef cluster_deltas = 45;
-  // Minimum surviving old-row ratio alpha for subtractive centroid updates (default 0.5).
-  double min_survive_ratio = 46;
+  int64 cluster_group_id_begin = 45;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1060,13 +1053,9 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
-  // Complete key of the attempt's MCDP drift_partial written by this worker execution.
-  string cluster_drift_partial_path = 7;
-  // Snapshot reference materialized by the worker (CandidateSnapshot, ExpectedSnapshot, or nil on empty R0).
+  // Snapshot reference materialized by ClusterCompaction (CandidateSnapshot or nil on empty R0).
   clustering.ClusterSnapshotRef published_cluster_snapshot = 8;
   bool cluster_snapshot_decided = 9;
-  // MCDP delta produced by AssignOnly Shuffle or L2 Mix/Single compaction; nil when no bucket changed.
-  clustering.ClusterDeltaRef produced_cluster_delta = 10;
 }
 
 message CompactionStateResponse {
@@ -1975,17 +1964,15 @@ message CompactionTask{
   CompactionTaskState terminal_state = 31;
   clustering.AnalyzeMode analyze_mode = 32;
   clustering.ClusterSnapshotRef expected_snapshot = 33;
-  clustering.ClusterSnapshotRef mapping_snapshot = 34;
-  int64 cluster_owner_plan_id = 35;
-  int64 cluster_attempt = 36;
+  clustering.ClusterSnapshotRef candidate_snapshot = 34;
   int64 num_clusters = 37;
   string cluster_metric_type = 38;
   int64 cluster_stable_id_begin = 39;
   string analyze_centroids_file = 40;
-  // Deltas selected for consumption by ClusterMaintenanceCompaction.
-  repeated clustering.ClusterDeltaRef cluster_deltas = 41;
-  // Target scope for zero-segment ClusterMaintenanceCompaction tasks.
-  clustering.ClusterScope cluster_scope = 42;
+  int64 cluster_group_id_begin = 41;
+  repeated int64 cluster_repair_group_ids = 42;
+  clustering.ClusterSnapshotRef published_cluster_snapshot = 43;
+  bool cluster_snapshot_decided = 44;
 }
 
 message PartitionStatsInfo {

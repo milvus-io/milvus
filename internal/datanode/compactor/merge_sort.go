@@ -34,12 +34,7 @@ func mergeSortMultipleSegments(ctx context.Context,
 	writerOpts []storage.RwOption,
 	lobContext *compaction.LOBCompactionContext,
 	sortByFields []int64,
-	deleteAcc ...*l2DeleteDeltaAccumulator,
 ) ([]*datapb.CompactionSegment, error) {
-	var acc *l2DeleteDeltaAccumulator
-	if len(deleteAcc) > 0 {
-		acc = deleteAcc[0]
-	}
 	_ = tr.RecordSpan()
 
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "mergeSortMultipleSegments")
@@ -58,7 +53,11 @@ func mergeSortMultipleSegments(ctx context.Context,
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
-	writer.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(binlogs))
+	if len(binlogs) > 0 && clusterutil.HasClusterOwnership(binlogs[0]) {
+		writer.SetClusterOwnership(binlogs[0].GetClusterGroupId(), binlogs[0].GetClusterFieldId(), clusterutil.MinClusterSnapshotVersion(binlogs))
+	} else {
+		writer.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(binlogs))
+	}
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {
@@ -129,9 +128,6 @@ func mergeSortMultipleSegments(ctx context.Context,
 				}
 			}
 			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
-				if acc != nil {
-					_ = acc.RecordDeleted(r, i)
-				}
 				return false
 			}
 			return true
@@ -149,9 +145,6 @@ func mergeSortMultipleSegments(ctx context.Context,
 				}
 			}
 			if segmentFilters[ri].Filtered(pk, uint64(ts), expireTs) {
-				if acc != nil {
-					_ = acc.RecordDeleted(r, i)
-				}
 				return false
 			}
 			return true
@@ -180,12 +173,6 @@ func mergeSortMultipleSegments(ctx context.Context,
 			log.Warn(ctx, "failed to close writer after merge sort error", mlog.Err(closeErr))
 		}
 		return nil, err
-	}
-	if acc != nil && acc.Err() != nil {
-		if closeErr := writer.Close(); closeErr != nil {
-			log.Warn(ctx, "failed to close writer after L2 delete delta error", mlog.Err(closeErr))
-		}
-		return nil, acc.Err()
 	}
 
 	if lobContext != nil && lobContext.HasReuseAllFields() {

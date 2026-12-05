@@ -97,8 +97,7 @@ RunAnalyze(CAnalyze* res_analyze,
             return FailureCStatus(DataFormatBroken,
                                   "invalid serialized Analyze request");
         }
-        if (analyze_info.mode() != proto::clustering::TrainAndAssign &&
-            analyze_info.mode() != proto::clustering::AssignOnly) {
+        if (analyze_info.mode() != proto::clustering::TrainAndAssign) {
             return FailureCStatus(Unsupported, "unsupported Analyze mode");
         }
 #if !__has_include("knowhere/cluster/centroid_drift.h")

@@ -48,10 +48,11 @@ type HeadSearcher interface {
 // Binding is immutable and owned by a pinned view. Snapshot contains no segment
 // membership; that is supplied separately by the same view's visible segments.
 type Binding struct {
-	Snapshot *clusteringpb.ClusterStatsSnapshot
-	Head     HeadSearcher
-	once     sync.Once
-	groups   map[int64]struct{}
+	Snapshot      *clusteringpb.ClusterStatsSnapshot
+	Head          HeadSearcher
+	ClusterCounts []int64 // MCCC per-cluster exact live row counts (length K for Vector snapshots)
+	once          sync.Once
+	groups        map[int64]struct{}
 }
 
 // Validation and the membership of the stable group domain are properties of R.
@@ -60,8 +61,12 @@ func (b *Binding) groupDomain() map[int64]struct{} {
 		if clusterutil.ValidateSnapshot(b.Snapshot) != nil {
 			return
 		}
+		vec := b.Snapshot.GetVector()
+		if vec == nil {
+			return
+		}
 		b.groups = make(map[int64]struct{})
-		for _, group := range b.Snapshot.GetClusterGroupIds() {
+		for _, group := range vec.GetClusterGroupIds() {
 			b.groups[group] = struct{}{}
 		}
 	})
@@ -113,11 +118,6 @@ func RequestProbeShape(req *internalpb.SearchRequest) (ProbeShape, bool) {
 	}
 	var plan planpb.PlanNode
 	if proto.Unmarshal(req.GetSerializedExprPlan(), &plan) != nil || plan.GetVectorAnns() == nil || plan.GetVectorAnns().GetFieldId() != req.GetFieldId() {
-		return ProbeShape{}, false
-	}
-	// Filtered searches can select arbitrary sparse subsets whose top-K rows live
-	// outside the nearest pure-vector centroids; fall back to ordinary search.
-	if plan.GetPredicates() != nil || plan.GetVectorAnns().GetPredicates() != nil {
 		return ProbeShape{}, false
 	}
 	queryInfo := plan.GetVectorAnns().GetQueryInfo()
@@ -213,22 +213,25 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 	entries := 0
 	limit := *remainingBudget
 	for _, binding := range bindings {
-		if binding == nil || binding.Head == nil {
+		if binding == nil || binding.Head == nil || binding.Snapshot == nil || binding.Snapshot.GetVector() == nil {
 			continue
 		}
 		stats := binding.Snapshot
-		k := len(stats.GetClusterIds())
+		vec := stats.GetVector()
+		clusterIDs := vec.GetClusterIds()
+		clusterGroupIDs := vec.GetClusterGroupIds()
+		k := len(clusterIDs)
 		probeK := shape.probeCount(k)
 		// Probing every key cannot prune this scope, and oversized probe batches fall back safely.
 		if probeK <= 0 || probeK >= int64(k) || req.GetNq() > int64(limit)/probeK {
 			continue
 		}
 		groups := binding.groupDomain()
-		if len(groups) == 0 || stats.GetScope().GetCollectionId() != req.GetCollectionID() || stats.GetScope().GetFieldId() != req.GetFieldId() || stats.GetMetricType() != shape.metric {
+		if len(groups) == 0 || stats.GetScope().GetCollectionId() != req.GetCollectionID() || stats.GetScope().GetFieldId() != req.GetFieldId() || vec.GetMetricType() != shape.metric {
 			continue
 		}
 		width, kind := vectorLayout(stats.GetDataType())
-		if width == 0 || ph.GetType() != kind || stats.GetDim() > math.MaxInt/int64(width) || int64(queryBytes) != stats.GetDim()*int64(width) {
+		if width == 0 || ph.GetType() != kind || vec.GetDim() > math.MaxInt/int64(width) || int64(queryBytes) != vec.GetDim()*int64(width) {
 			continue
 		}
 		candidates := make(map[int64]*clusteringpb.SegmentSearchHints)
@@ -254,6 +257,19 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 		if len(candidates) == 0 {
 			continue
 		}
+		counts := binding.ClusterCounts
+		hasCounts := len(counts) == k
+		var totalLiveRows int64
+		if hasCounts {
+			for _, c := range counts {
+				if c > 0 {
+					totalLiveRows += c
+				}
+			}
+		} else {
+			totalLiveRows = totalClusteredRows
+		}
+
 		if tensor == nil {
 			tensor = make([]byte, 0, int(req.GetNq())*queryBytes)
 			for q, vector := range ph.GetValues() {
@@ -276,39 +292,75 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 		if err != nil || len(labels) != int(active*probeK) || len(distances) != len(labels) {
 			continue
 		}
-		hasCandidates := false
-		for i, q := range queryPositions {
-			selected := make([]int64, 0, probeK)
-			seen := make(map[int64]struct{}, probeK)
-			valid := true
-			for j := int64(i) * probeK; j < int64(i+1)*probeK; j++ {
-				offset, distance := labels[j], distances[j]
+		extractSelected := func(rawLabels []int64, rawDists []float32) ([]int64, int64, bool) {
+			selected := make([]int64, 0, len(rawLabels))
+			seen := make(map[int64]struct{}, len(rawLabels))
+			var matchedRows int64
+			var matchedGroups map[int64]struct{}
+			if !hasCounts {
+				matchedGroups = make(map[int64]struct{}, len(rawLabels))
+			}
+			for j := range rawLabels {
+				offset, distance := rawLabels[j], rawDists[j]
 				if offset == -1 {
 					continue
 				}
 				if offset < 0 || offset >= int64(k) || math.IsNaN(float64(distance)) || math.IsInf(float64(distance), 0) {
-					valid = false
-					break
+					return nil, 0, false
 				}
-				if _, exists := seen[offset]; !exists {
-					seen[offset] = struct{}{}
-					selected = append(selected, offset)
+				if _, exists := seen[offset]; exists {
+					continue
 				}
-			}
-			if !valid || len(selected) == 0 {
-				continue
-			}
-			if !shape.hasExplicitProbe {
-				matchedGroups := make(map[int64]struct{}, len(selected))
-				var matchedRows int64
-				for _, offset := range selected {
-					gid := stats.GetClusterGroupIds()[offset]
+				seen[offset] = struct{}{}
+				if hasCounts {
+					if counts[offset] <= 0 {
+						continue // Skip 0-row empty clusters using exact MCCC.
+					}
+					matchedRows += counts[offset]
+				} else {
+					gid := clusterGroupIDs[offset]
 					if _, counted := matchedGroups[gid]; !counted {
 						matchedGroups[gid] = struct{}{}
 						matchedRows += groupRows[gid]
 					}
 				}
-				if matchedRows < shape.topk && totalClusteredRows > matchedRows {
+				selected = append(selected, offset)
+			}
+			return selected, matchedRows, true
+		}
+
+		hasCandidates := false
+		for i, q := range queryPositions {
+			start := int64(i) * probeK
+			selected, matchedRows, valid := extractSelected(labels[start:start+probeK], distances[start:start+probeK])
+			if !valid {
+				continue
+			}
+			if !shape.hasExplicitProbe {
+				// Exact cluster-level MCCC live-row guardrail: expand probeK (doubling) until
+				// selected clusters cover at least effectiveTopK live rows, or fallback to full scan.
+				curProbeK := probeK
+				fellBack := false
+				for matchedRows < shape.topk && totalLiveRows > matchedRows {
+					nextProbeK := curProbeK * 2
+					if nextProbeK >= int64(k) {
+						fellBack = true
+						break
+					}
+					qVec := tensor[i*queryBytes : (i+1)*queryBytes]
+					qLabels, qDists, qErr := binding.Head.Search(ctx, qVec, 1, nextProbeK)
+					if qErr != nil || len(qLabels) != int(nextProbeK) || len(qDists) != int(nextProbeK) {
+						fellBack = true
+						break
+					}
+					selected, matchedRows, valid = extractSelected(qLabels, qDists)
+					if !valid {
+						fellBack = true
+						break
+					}
+					curProbeK = nextProbeK
+				}
+				if fellBack || len(selected) == 0 {
 					continue
 				}
 			}
@@ -317,12 +369,12 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 				candidate.Queries[q] = &clusteringpb.QueryClusterHint{Present: true}
 			}
 			for _, offset := range selected {
-				for _, id := range byGroup[stats.GetClusterGroupIds()[offset]] {
+				for _, id := range byGroup[clusterGroupIDs[offset]] {
 					entries++
 					if entries > limit {
 						return nil
 					}
-					candidates[id].Queries[q].ClusterIds = append(candidates[id].Queries[q].ClusterIds, stats.GetClusterIds()[offset])
+					candidates[id].Queries[q].ClusterIds = append(candidates[id].Queries[q].ClusterIds, clusterIDs[offset])
 				}
 			}
 		}

@@ -38,9 +38,12 @@ func NewSnapshot(metadata *clusteringpb.ClusterStatsSnapshot) (*Snapshot, error)
 }
 
 func ownSnapshot(copy *clusteringpb.ClusterStatsSnapshot) *Snapshot {
-	offsets := make(map[int64]int, len(copy.GetClusterIds()))
-	for i, id := range copy.GetClusterIds() {
-		offsets[id] = i
+	var offsets map[int64]int
+	if vec := copy.GetVector(); vec != nil {
+		offsets = make(map[int64]int, len(vec.GetClusterIds()))
+		for i, id := range vec.GetClusterIds() {
+			offsets[id] = i
+		}
 	}
 	return &Snapshot{metadata: copy, offsets: offsets}
 }
@@ -52,12 +55,16 @@ func (s *Snapshot) Metadata() *clusteringpb.ClusterStatsSnapshot {
 	return proto.Clone(s.metadata).(*clusteringpb.ClusterStatsSnapshot)
 }
 
-// ClusterID translates a centroid or head offset to its persisted identity.
+// ClusterID translates a centroid or head offset to its persisted identity (vector only).
 func (s *Snapshot) ClusterID(offset int) (int64, bool) {
-	if s == nil || offset < 0 || offset >= len(s.metadata.GetClusterIds()) {
+	if s == nil || s.metadata.GetVector() == nil {
 		return 0, false
 	}
-	return s.metadata.GetClusterIds()[offset], true
+	ids := s.metadata.GetVector().GetClusterIds()
+	if offset < 0 || offset >= len(ids) {
+		return 0, false
+	}
+	return ids[offset], true
 }
 
 func (s *Snapshot) Offset(clusterID int64) (int, bool) {
@@ -73,11 +80,10 @@ func (s *Snapshot) Group(clusterID int64) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return s.metadata.GetClusterGroupIds()[offset], true
+	return s.metadata.GetVector().GetClusterGroupIds()[offset], true
 }
 
-// ValidateSuccessor enforces the fixed identity/geometry contract after R0.
-// The centroid offset belongs to each version; durable identity is the ID.
+// ValidateSuccessor enforces the fixed identity/geometry contract for same-topology updates (RefreshStats).
 func (s *Snapshot) ValidateSuccessor(next *clusteringpb.ClusterStatsSnapshot) error {
 	if err := ValidateSnapshot(next); err != nil {
 		return err
@@ -89,15 +95,26 @@ func (s *Snapshot) ValidateSuccessor(next *clusteringpb.ClusterStatsSnapshot) er
 	if !proto.Equal(prev.GetScope(), next.GetScope()) || next.GetVersion() <= prev.GetVersion() {
 		return merr.WrapErrServiceInternalMsg("invalid successor cluster scope or version")
 	}
-	if next.GetMetricType() != prev.GetMetricType() || next.GetDim() != prev.GetDim() || next.GetDataType() != prev.GetDataType() || len(next.GetClusterIds()) != len(s.offsets) {
+	if prev.GetDataType() != next.GetDataType() {
+		return merr.WrapErrServiceInternalMsg("changed cluster data type")
+	}
+	prevVec := prev.GetVector()
+	nextVec := next.GetVector()
+	if prevVec == nil || nextVec == nil {
+		return merr.WrapErrServiceInternalMsg("same-topology successor validation requires vector snapshots")
+	}
+	if EffectiveTopologyVersion(prev) != EffectiveTopologyVersion(next) {
+		return merr.WrapErrServiceInternalMsg("successor snapshot changed topology version")
+	}
+	if nextVec.GetMetricType() != prevVec.GetMetricType() || nextVec.GetDim() != prevVec.GetDim() || len(nextVec.GetClusterIds()) != len(s.offsets) {
 		return merr.WrapErrServiceInternalMsg("changed cluster geometry or centroid count")
 	}
-	for i, id := range next.GetClusterIds() {
-		if group, ok := s.Group(id); !ok || group != next.GetClusterGroupIds()[i] {
+	for i, id := range nextVec.GetClusterIds() {
+		if group, ok := s.Group(id); !ok || group != nextVec.GetClusterGroupIds()[i] {
 			return merr.WrapErrServiceInternalMsg("changed stable identity or group for cluster %d", id)
 		}
 	}
-	reusedCentroids := next.GetCentroidsFile() == prev.GetCentroidsFile() && next.GetCentroidsFileSize() == prev.GetCentroidsFileSize()
+	reusedCentroids := nextVec.GetCentroidsFile() == prevVec.GetCentroidsFile() && nextVec.GetCentroidsFileSize() == prevVec.GetCentroidsFileSize()
 	wantCentroidsVersion := next.GetVersion()
 	if reusedCentroids {
 		wantCentroidsVersion = EffectiveCentroidsVersion(prev)

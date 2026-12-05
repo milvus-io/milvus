@@ -68,6 +68,9 @@ func (h *cachedHead) release() {
 	if h.refs.Add(-1) != 0 {
 		return
 	}
+	if h.shared == nil {
+		return
+	}
 	var toClose *clusteringindex.Index
 	s := h.owner
 	s.mu.Lock()
@@ -136,7 +139,7 @@ func (s *clusterHeads) initLocked() {
 	s.maxBytes = maxBytes
 	s.byFiles = make(map[string]*sharedHeadIndex)
 	s.cache, _ = lru.NewWithEvict(capSize, func(_ headKey, h *cachedHead) {
-		if h.shared.cacheRefs > 0 {
+		if h.shared != nil && h.shared.cacheRefs > 0 {
 			h.shared.cacheRefs--
 			if h.shared.cacheRefs == 0 {
 				s.cachedBytes -= h.shared.bytes
@@ -150,6 +153,9 @@ func (s *clusterHeads) initLocked() {
 
 func (s *clusterHeads) releaseHeadLocked(h *cachedHead) {
 	if h.refs.Add(-1) != 0 {
+		return
+	}
+	if h.shared == nil {
 		return
 	}
 	h.shared.refs--
@@ -219,11 +225,13 @@ func (s *clusterHeads) ensureLoadingLocked(key headKey, ref *clusteringpb.Cluste
 			if s.closed {
 				s.releaseHeadLocked(head)
 			} else {
-				s.byFiles[head.files] = head.shared
-				if head.shared.cacheRefs == 0 {
-					s.cachedBytes += head.shared.bytes
+				if head.shared != nil {
+					s.byFiles[head.files] = head.shared
+					if head.shared.cacheRefs == 0 {
+						s.cachedBytes += head.shared.bytes
+					}
+					head.shared.cacheRefs++
 				}
-				head.shared.cacheRefs++
 				s.cache.Add(key, head)
 				for s.cache.Len() > 1 && s.maxBytes > 0 && s.cachedBytes > s.maxBytes {
 					s.cache.RemoveOldest()
@@ -296,7 +304,20 @@ func (s *clusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapsh
 	if err != nil || proto.Unmarshal(blob, &snapshot) != nil || clusterutil.ValidateSnapshotBinding(&snapshot, ref) != nil {
 		return nil
 	}
-	fk := headFilesKey(snapshot.GetHeadIndexFiles())
+	// Scalar Cluster Index stores ranges inline and requires no head index or MCCC files.
+	if clusterutil.IsScalarSnapshot(&snapshot) {
+		head := &cachedHead{
+			owner:   s,
+			binding: clusterquery.Binding{Snapshot: &snapshot},
+		}
+		head.refs.Store(1)
+		return head
+	}
+	vec := snapshot.GetVector()
+	if vec == nil {
+		return nil
+	}
+	fk := headFilesKey(vec.GetHeadIndexFiles())
 	s.mu.Lock()
 	var shared *sharedHeadIndex
 	if existing := s.byFiles[fk]; existing != nil && !s.closed && existing.refs > 0 {
@@ -311,9 +332,17 @@ func (s *clusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapsh
 		}
 		shared = &sharedHeadIndex{index: index, bytes: index.ByteSize(), refs: 1}
 	}
+	var counts []int64
+	if countFile := vec.GetClusterCountFile(); countFile != "" {
+		if rawCounts, err := s.cm.Read(ctx, countFile); err == nil {
+			if decoded, err := clusterutil.UnmarshalClusterCounts(rawCounts, len(vec.GetClusterIds())); err == nil {
+				counts = decoded
+			}
+		}
+	}
 	head := &cachedHead{
 		owner:   s,
-		binding: clusterquery.Binding{Snapshot: &snapshot, Head: shared.index},
+		binding: clusterquery.Binding{Snapshot: &snapshot, Head: shared.index, ClusterCounts: counts},
 		shared:  shared,
 		files:   fk,
 	}

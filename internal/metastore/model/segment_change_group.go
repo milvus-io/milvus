@@ -17,10 +17,7 @@
 package model
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"maps"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -90,7 +87,7 @@ const (
 	SegmentChangeSourceCopySegment
 	SegmentChangeSourceExternalRefresh
 	SegmentChangeSourceCDCReplicated
-	SegmentChangeSourceClusterMaintenance
+	SegmentChangeSourceClusterShuffle
 )
 
 func (s SegmentChangeSource) String() string {
@@ -115,61 +112,33 @@ func (s SegmentChangeSource) String() string {
 		return "ExternalRefresh"
 	case SegmentChangeSourceCDCReplicated:
 		return "CDCReplicated"
-	case SegmentChangeSourceClusterMaintenance:
-		return "ClusterMaintenance"
+	case SegmentChangeSourceClusterShuffle:
+		return "ClusterShuffle"
 	default:
 		return fmt.Sprintf("SegmentChangeSource(%d)", int32(s))
 	}
 }
 
-type ClusterGCProgress uint8
-
-const (
-	ClusterAttemptRemoved ClusterGCProgress = 1 << iota
-	ClusterDescriptorRemoved
-	ClusterDropQuarantined
-)
-
-// ClusterChangeKind distinguishes the three global-index publication modes:
-//   - TopologyReplace: R0 / FullRetrain (exclusive on scope, replaces cluster_stats and clears deltas)
-//   - DeltaAppend: concurrent AssignOnly Shuffle or L2 Mix/Single with deletes (validates topology_version and appends MCDP delta)
-//   - Maintenance: zero-segment ClusterMaintenanceCompaction (CAS replaces cluster_stats and removes consumed delta IDs)
+// ClusterChangeKind distinguishes the two segment-mutating cluster publication modes:
+//   - TopologyReplace: ClusterCompaction (R0 / FullRetrain / future Split&Merge) — atomically updates segments AND cluster_stats and advances topology_version.
+//   - Shuffle: ClusterShuffleCompaction — atomically updates ONLY segments, CAS-verifying topology_version is unchanged.
 type ClusterChangeKind uint8
 
 const (
 	ClusterChangeKindUnspecified ClusterChangeKind = iota
 	ClusterChangeKindTopologyReplace
-	ClusterChangeKindDeltaAppend
-	ClusterChangeKindMaintenance
+	ClusterChangeKindShuffle
 )
 
-// ClusterChangeState encapsulates global vector clustering publication,
-// staging materialization, private Sort lineage, MCDP delta lifecycle, and attempt GC fences.
+// ClusterChangeState encapsulates post-hoc Cluster Index publication metadata on a SegmentChangeGroup.
 type ClusterChangeState struct {
-	Kind               ClusterChangeKind                `json:"kind,omitempty"`
-	Attempt            int64                            `json:"attempt,omitempty"`
-	TopologyVersion    int64                            `json:"topologyVersion,omitempty"`
-	ExpectedSnapshot   *clusteringpb.ClusterSnapshotRef `json:"expectedSnapshot,omitempty"`
-	CandidateSnapshot  *clusteringpb.ClusterSnapshotRef `json:"candidateSnapshot,omitempty"`
-	PublishedSnapshot  *clusteringpb.ClusterSnapshotRef `json:"publishedSnapshot,omitempty"`
-	DecidedSnapshot    *clusteringpb.ClusterSnapshotRef `json:"decidedSnapshot,omitempty"`
-	SnapshotDecided    bool                             `json:"snapshotDecided,omitempty"`
-	ProducedDelta      *clusteringpb.ClusterDeltaRef    `json:"producedDelta,omitempty"`
-	ConsumedDeltaIDs   []int64                          `json:"consumedDeltaIds,omitempty"`
-	ConsumedDeltaPaths []string                         `json:"consumedDeltaPaths,omitempty"`
-	RepairGroupIDs     []int64                          `json:"repairGroupIds,omitempty"`
-	AwaitingOutputs    bool                             `json:"awaitingOutputs,omitempty"`
-	FullRetrain        bool                             `json:"fullRetrain,omitempty"`
-	SortRequired       *bool                            `json:"sortRequired,omitempty"`
-	Finalized          bool                             `json:"finalized,omitempty"`
-	InputDigest        string                           `json:"inputDigest,omitempty"`
-	OutputDigest       string                           `json:"outputDigest,omitempty"`
-	DriftPartialPath   string                           `json:"driftPartialPath,omitempty"`
-	UnusedOutputIDs    []int64                          `json:"unusedOutputIds,omitempty"`
-	PendingSorts       map[int64]SegmentChangeSortJob   `json:"pendingSorts,omitempty"`
-	CollectionDropped  bool                             `json:"collectionDropped,omitempty"`
-	GC                 ClusterGCProgress                `json:"gc,omitempty"`
-	GCQuarantinedAt    int64                            `json:"gcQuarantinedAt,omitempty"`
+	Kind              ClusterChangeKind                `json:"kind,omitempty"`
+	TopologyVersion   int64                            `json:"topologyVersion,omitempty"`
+	ClusterScope      *clusteringpb.ClusterScope       `json:"clusterScope,omitempty"`
+	ExpectedSnapshot  *clusteringpb.ClusterSnapshotRef `json:"expectedSnapshot,omitempty"`
+	PublishedSnapshot *clusteringpb.ClusterSnapshotRef `json:"publishedSnapshot,omitempty"`
+	RepairGroupIDs    []int64                          `json:"repairGroupIds,omitempty"`
+	FullRetrain       bool                             `json:"fullRetrain,omitempty"`
 }
 
 func (c *ClusterChangeState) EffectiveKind() ClusterChangeKind {
@@ -179,11 +148,8 @@ func (c *ClusterChangeState) EffectiveKind() ClusterChangeKind {
 	if c.Kind != ClusterChangeKindUnspecified {
 		return c.Kind
 	}
-	if len(c.ConsumedDeltaIDs) > 0 {
-		return ClusterChangeKindMaintenance
-	}
-	if c.ProducedDelta != nil || (c.CandidateSnapshot == nil && c.PublishedSnapshot == nil && c.TopologyVersion > 0) {
-		return ClusterChangeKindDeltaAppend
+	if c.PublishedSnapshot == nil && c.TopologyVersion > 0 {
+		return ClusterChangeKindShuffle
 	}
 	return ClusterChangeKindTopologyReplace
 }
@@ -195,16 +161,10 @@ func (c *ClusterChangeState) Scope() *clusteringpb.ClusterScope {
 	if c.PublishedSnapshot != nil {
 		return c.PublishedSnapshot.GetScope()
 	}
-	if c.CandidateSnapshot != nil {
-		return c.CandidateSnapshot.GetScope()
-	}
 	if c.ExpectedSnapshot != nil {
 		return c.ExpectedSnapshot.GetScope()
 	}
-	if c.ProducedDelta != nil {
-		return c.ProducedDelta.GetScope()
-	}
-	return nil
+	return c.ClusterScope
 }
 
 func (c *ClusterChangeState) Clone() *ClusterChangeState {
@@ -212,29 +172,16 @@ func (c *ClusterChangeState) Clone() *ClusterChangeState {
 		return nil
 	}
 	out := *c
+	if c.ClusterScope != nil {
+		out.ClusterScope = proto.Clone(c.ClusterScope).(*clusteringpb.ClusterScope)
+	}
 	if c.ExpectedSnapshot != nil {
 		out.ExpectedSnapshot = proto.Clone(c.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
-	}
-	if c.CandidateSnapshot != nil {
-		out.CandidateSnapshot = proto.Clone(c.CandidateSnapshot).(*clusteringpb.ClusterSnapshotRef)
 	}
 	if c.PublishedSnapshot != nil {
 		out.PublishedSnapshot = proto.Clone(c.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
 	}
-	if c.DecidedSnapshot != nil {
-		out.DecidedSnapshot = proto.Clone(c.DecidedSnapshot).(*clusteringpb.ClusterSnapshotRef)
-	}
-	if c.ProducedDelta != nil {
-		out.ProducedDelta = proto.Clone(c.ProducedDelta).(*clusteringpb.ClusterDeltaRef)
-	}
-	if c.SortRequired != nil {
-		out.SortRequired = proto.Bool(*c.SortRequired)
-	}
-	out.ConsumedDeltaIDs = slices.Clone(c.ConsumedDeltaIDs)
-	out.ConsumedDeltaPaths = slices.Clone(c.ConsumedDeltaPaths)
 	out.RepairGroupIDs = slices.Clone(c.RepairGroupIDs)
-	out.UnusedOutputIDs = slices.Clone(c.UnusedOutputIDs)
-	out.PendingSorts = maps.Clone(c.PendingSorts)
 	return &out
 }
 
@@ -288,25 +235,9 @@ func (g *SegmentChangeGroup) HasCluster() bool {
 	return g != nil && g.Cluster != nil
 }
 
-func (g *SegmentChangeGroup) ClusterDropped() bool {
-	return g != nil && g.Cluster != nil && g.Cluster.CollectionDropped
-}
-
-// RequiresSort returns the Sort policy admitted with a global publication.
+// RequiresSort returns the Sort policy for a SegmentChangeGroup.
 func (g *SegmentChangeGroup) RequiresSort(defaultEnabled bool) bool {
-	if g == nil || g.Cluster == nil {
-		return defaultEnabled
-	}
-	if g.Cluster.EffectiveKind() == ClusterChangeKindMaintenance {
-		return false
-	}
-	if g.Source != SegmentChangeSourceClustering {
-		return defaultEnabled
-	}
-	if g.Cluster.SortRequired == nil {
-		return !g.Cluster.Finalized
-	}
-	return *g.Cluster.SortRequired
+	return defaultEnabled
 }
 
 // Clone returns a deep copy of the group.
@@ -335,24 +266,6 @@ func (g *SegmentChangeGroup) Clone() *SegmentChangeGroup {
 type SegmentChangeSortJob struct {
 	InputSegmentID  int64 `json:"inputSegmentID"`
 	OutputSegmentID int64 `json:"outputSegmentID"`
-}
-
-// ClusterOwnedOutputIDs includes every destination issued to this attempt.
-func (g *SegmentChangeGroup) ClusterOwnedOutputIDs() []int64 {
-	var unused []int64
-	var pending map[int64]SegmentChangeSortJob
-	if g != nil && g.Cluster != nil {
-		unused = g.Cluster.UnusedOutputIDs
-		pending = g.Cluster.PendingSorts
-	}
-	ids := slices.Concat(g.NewSegmentIDs, g.InitialSegmentIDs, unused)
-	for _, job := range g.SortJobs {
-		ids = append(ids, job.OutputSegmentID)
-	}
-	for _, job := range pending {
-		ids = append(ids, job.OutputSegmentID)
-	}
-	return ids
 }
 
 // UnpublishedSegmentIDs includes private sort inputs.
@@ -540,75 +453,33 @@ func (g *SegmentChangeGroup) validateCluster(c *ClusterChangeState) error {
 		if g.Source != SegmentChangeSourceClustering {
 			return merr.WrapErrDataIntegrityMsg("unexpected topology replace cluster source in group %d", g.GroupID)
 		}
-	case ClusterChangeKindDeltaAppend:
-		if g.Source != SegmentChangeSourceClustering && g.Source != SegmentChangeSourceMixCompaction {
-			return merr.WrapErrDataIntegrityMsg("unexpected delta append cluster source in group %d", g.GroupID)
-		}
-	case ClusterChangeKindMaintenance:
-		if g.Source != SegmentChangeSourceClusterMaintenance && g.Source != SegmentChangeSourceClustering {
-			return merr.WrapErrDataIntegrityMsg("unexpected maintenance cluster source in group %d", g.GroupID)
+	case ClusterChangeKindShuffle:
+		if g.Source != SegmentChangeSourceClusterShuffle && g.Source != SegmentChangeSourceClustering {
+			return merr.WrapErrDataIntegrityMsg("unexpected shuffle cluster source in group %d", g.GroupID)
 		}
 	default:
 		return merr.WrapErrDataIntegrityMsg("unknown cluster change kind %d in group %d", kind, g.GroupID)
 	}
-	if c.GC != 0 || c.GCQuarantinedAt != 0 {
-		const allowed = ClusterAttemptRemoved | ClusterDescriptorRemoved | ClusterDropQuarantined
-		if !g.IsTerminal() || c.GC & ^allowed != 0 ||
-			(c.GC&ClusterDropQuarantined != 0) != (c.GCQuarantinedAt > 0) ||
-			(c.GC&ClusterDropQuarantined != 0 && (!c.CollectionDropped || g.State == SegmentChangeStateCommitted)) {
-			return merr.WrapErrDataIntegrityMsg("invalid cluster retirement checkpoint for group %d", g.GroupID)
-		}
-	}
-	if c.CollectionDropped && !g.IsTerminal() {
-		return merr.WrapErrDataIntegrityMsg("invalid dropped cluster attempt in group %d", g.GroupID)
-	}
+	emptyR0 := kind == ClusterChangeKindTopologyReplace && c.ExpectedSnapshot == nil && c.PublishedSnapshot == nil && len(g.NewSegmentIDs) == 0
 	scope := c.Scope()
-	if scope == nil || scope.GetCollectionId() != g.CollectionID || scope.GetPartitionId() != g.PartitionID || scope.GetChannel() != g.VChannel {
+	if !emptyR0 && (scope == nil || scope.GetCollectionId() != g.CollectionID || scope.GetPartitionId() != g.PartitionID || scope.GetChannel() != g.VChannel) {
 		return merr.WrapErrDataIntegrityMsg("cluster publication scope mismatches group %d", g.GroupID)
 	}
 
-	if kind == ClusterChangeKindDeltaAppend {
-		if c.CandidateSnapshot != nil || c.PublishedSnapshot != nil || c.DecidedSnapshot != nil || c.SnapshotDecided {
-			return merr.WrapErrDataIntegrityMsg("delta append cluster group %d must not reserve or publish a snapshot", g.GroupID)
+	if kind == ClusterChangeKindShuffle {
+		if c.PublishedSnapshot != nil {
+			return merr.WrapErrDataIntegrityMsg("shuffle cluster group %d must not publish a snapshot", g.GroupID)
 		}
 		if c.ExpectedSnapshot != nil && (!metautil.MatchesClusterStatsSnapshotPath(c.ExpectedSnapshot) || !proto.Equal(c.ExpectedSnapshot.GetScope(), scope)) {
-			return merr.WrapErrDataIntegrityMsg("delta append cluster group %d has invalid pinned snapshot", g.GroupID)
+			return merr.WrapErrDataIntegrityMsg("shuffle cluster group %d has invalid expected snapshot", g.GroupID)
 		}
 		if c.TopologyVersion <= 0 {
-			return merr.WrapErrDataIntegrityMsg("delta append cluster group %d requires positive topology version", g.GroupID)
-		}
-		if c.ProducedDelta != nil {
-			if !proto.Equal(c.ProducedDelta.GetScope(), scope) || c.ProducedDelta.GetDeltaId() <= 0 || c.ProducedDelta.GetTopologyVersion() != c.TopologyVersion || !metautil.MatchesClusterDeltaPath(c.ProducedDelta) {
-				return merr.WrapErrDataIntegrityMsg("delta append cluster group %d has invalid produced delta", g.GroupID)
-			}
-		}
-		if digest := c.OutputDigest; digest != "" {
-			if _, err := hex.DecodeString(digest); err != nil || len(digest) != sha256.Size*2 {
-				return merr.WrapErrDataIntegrityMsg("invalid cluster output intent in group %d", g.GroupID)
-			}
-		}
-		if g.Source == SegmentChangeSourceClustering {
-			if c.Finalized && c.OutputDigest == "" {
-				return merr.WrapErrDataIntegrityMsg("cluster group %d finalized without an output intent", g.GroupID)
-			}
-			if (len(c.PendingSorts) > 0 || len(c.UnusedOutputIDs) > 0) && c.AwaitingOutputs {
-				return merr.WrapErrDataIntegrityMsg("cluster group %d contains orphaned private allocations", g.GroupID)
-			}
-			if c.Finalized && (c.AwaitingOutputs || len(c.PendingSorts) != 0) {
-				return merr.WrapErrDataIntegrityMsg("cluster group %d finalized with unfinished work", g.GroupID)
-			}
-			if !c.Finalized && (g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
-				return merr.WrapErrDataIntegrityMsg("cluster group %d must finalize after sorting", g.GroupID)
-			}
-		}
-		if c.AwaitingOutputs && (g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
-			return merr.WrapErrDataIntegrityMsg("unmaterialized cluster group %d cannot become ready", g.GroupID)
+			return merr.WrapErrDataIntegrityMsg("shuffle cluster group %d requires positive topology version", g.GroupID)
 		}
 		return nil
 	}
 
 	published := c.PublishedSnapshot
-	emptyR0 := kind == ClusterChangeKindTopologyReplace && c.Finalized && c.ExpectedSnapshot == nil && published == nil && c.CandidateSnapshot != nil
 	if !emptyR0 && !metautil.MatchesClusterStatsSnapshotPath(published) {
 		return merr.WrapErrDataIntegrityMsg("invalid cluster published snapshot in group %d", g.GroupID)
 	}
@@ -619,53 +490,6 @@ func (g *SegmentChangeGroup) validateCluster(c *ClusterChangeState) error {
 		if (expected.GetVersion() == published.GetVersion()) != (expected.GetPath() == published.GetPath()) {
 			return merr.WrapErrDataIntegrityMsg("inconsistent immutable cluster snapshot in group %d", g.GroupID)
 		}
-	}
-	if c.CandidateSnapshot != nil {
-		if !metautil.MatchesClusterStatsSnapshotPath(c.CandidateSnapshot) || !proto.Equal(c.CandidateSnapshot.GetScope(), scope) ||
-			(!proto.Equal(c.CandidateSnapshot, published) && !proto.Equal(c.ExpectedSnapshot, published)) {
-			return merr.WrapErrDataIntegrityMsg("cluster group %d selected an unreserved snapshot", g.GroupID)
-		}
-	}
-	if c.SnapshotDecided {
-		if c.CandidateSnapshot == nil || c.AwaitingOutputs ||
-			(!proto.Equal(c.DecidedSnapshot, c.CandidateSnapshot) && !proto.Equal(c.DecidedSnapshot, c.ExpectedSnapshot)) {
-			return merr.WrapErrDataIntegrityMsg("cluster group %d recorded an unreserved decided snapshot", g.GroupID)
-		}
-	} else if c.DecidedSnapshot != nil {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d has undecided snapshot value", g.GroupID)
-	}
-	if digest := c.OutputDigest; digest != "" {
-		if _, err := hex.DecodeString(digest); err != nil || len(digest) != sha256.Size*2 || c.CandidateSnapshot == nil {
-			return merr.WrapErrDataIntegrityMsg("invalid cluster output intent in group %d", g.GroupID)
-		}
-	}
-	if kind == ClusterChangeKindMaintenance {
-		if len(g.SupersededSegmentIDs) != 0 || len(g.NewSegmentIDs) != 0 || c.ExpectedSnapshot == nil || len(c.ConsumedDeltaIDs) == 0 {
-			return merr.WrapErrDataIntegrityMsg("invalid maintenance cluster group %d", g.GroupID)
-		}
-		if c.Finalized && c.AwaitingOutputs {
-			return merr.WrapErrDataIntegrityMsg("maintenance cluster group %d finalized while awaiting outputs", g.GroupID)
-		}
-		if !c.Finalized && (g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
-			return merr.WrapErrDataIntegrityMsg("maintenance cluster group %d must finalize before becoming ready", g.GroupID)
-		}
-		return nil
-	}
-	isCalibration := len(g.SupersededSegmentIDs) == 0 && len(g.NewSegmentIDs) == 0 && c.ExpectedSnapshot != nil && published.GetVersion() > c.ExpectedSnapshot.GetVersion()
-	if c.Finalized && c.OutputDigest == "" && !isCalibration {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d finalized without an output intent", g.GroupID)
-	}
-	if (len(c.PendingSorts) > 0 || len(c.UnusedOutputIDs) > 0) && (c.CandidateSnapshot == nil || c.AwaitingOutputs) {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d contains orphaned private allocations", g.GroupID)
-	}
-	if c.Finalized && (c.AwaitingOutputs || c.CandidateSnapshot == nil || len(c.PendingSorts) != 0) {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d finalized with unfinished work", g.GroupID)
-	}
-	if c.CandidateSnapshot != nil && !c.Finalized && (g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
-		return merr.WrapErrDataIntegrityMsg("cluster group %d must finalize its snapshot after sorting", g.GroupID)
-	}
-	if c.AwaitingOutputs && (c.CandidateSnapshot == nil || g.State == SegmentChangeStateReady || g.State == SegmentChangeStateCommitted) {
-		return merr.WrapErrDataIntegrityMsg("unmaterialized cluster group %d cannot become ready", g.GroupID)
 	}
 	return nil
 }

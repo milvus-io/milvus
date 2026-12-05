@@ -283,7 +283,8 @@ func (t *clusteringCompactionTask) GetCollection() int64 {
 }
 
 func (t *clusteringCompactionTask) init() error {
-	if t.plan.GetType() != datapb.CompactionType_ClusteringCompaction {
+	if t.plan.GetType() != datapb.CompactionType_ClusteringCompaction &&
+		t.plan.GetType() != datapb.CompactionType_ClusterShuffleCompaction {
 		return merr.WrapErrIllegalCompactionPlan("illegal compaction type")
 	}
 
@@ -329,7 +330,9 @@ func (t *clusteringCompactionTask) init() error {
 	t.primaryKeyField = pkField
 	t.clusteringKeyField = clusteringKeyField
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
-	if typeutil.IsVectorType(t.clusteringKeyField.DataType) && t.plan.GetAnalyzeMode() == clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
+	if t.plan.GetType() == datapb.CompactionType_ClusteringCompaction &&
+		typeutil.IsVectorType(t.clusteringKeyField.DataType) &&
+		t.plan.GetAnalyzeMode() == clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
 		return merr.WrapErrDataIntegrityMsg("vector clustering plan %d requires an analyze mode", t.plan.GetPlanID())
 	}
 	t.currentTime = time.Now()
@@ -370,9 +373,17 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		return nil, err
 	}
 
-	// 2, get analyze result
-	if t.plan.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
+	// 2, get analyze result / prepare cluster mapping
+	if t.plan.GetType() == datapb.CompactionType_ClusterShuffleCompaction {
+		if err := t.prepareClusterShuffle(ctx); err != nil {
+			return nil, err
+		}
+	} else if t.plan.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
 		if err := t.prepareStableMapping(ctx); err != nil {
+			return nil, err
+		}
+	} else if clusterutil.IsScalarClusterDataType(t.clusteringKeyField.GetDataType()) && t.plan.GetClusterCandidateSnapshot() != nil {
+		if err := t.prepareScalarClusterMapping(ctx); err != nil {
 			return nil, err
 		}
 	} else {
@@ -406,18 +417,22 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		Type:     t.plan.GetType(),
 		Channel:  t.plan.GetChannel(),
 	}
-	if t.stable != nil {
-		if t.stable.producedDelta != nil {
-			planResult.ProducedClusterDelta = t.stable.producedDelta
-			planResult.ClusterDriftPartialPath = t.stable.producedDelta.GetPath()
-		}
-		if t.stable.snapshotDecided {
-			planResult.PublishedClusterSnapshot = t.stable.publishedSnapshot
-			planResult.ClusterSnapshotDecided = true
-		}
+	if t.stable != nil && t.stable.snapshotDecided {
+		planResult.PublishedClusterSnapshot = t.stable.publishedSnapshot
+		planResult.ClusterSnapshotDecided = true
 	}
 
-	mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()), mlog.Int64("flushTimes", t.flushCount.Load()))
+	if t.stable != nil && t.stable.isShuffle {
+		mlog.Info(ctx, "ClusterShuffleCompaction finished",
+			mlog.Int64("planID", t.GetPlanID()),
+			mlog.Bool("isScalar", t.stable.isScalar),
+			mlog.Int("inputSegments", len(t.plan.GetSegmentBinlogs())),
+			mlog.Int("outputSegments", len(uploadSegments)),
+			mlog.Int64("writtenRows", t.writtenRowNum.Load()),
+			mlog.Duration("elapse", t.tr.ElapseSpan()))
+	} else {
+		mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()), mlog.Int64("flushTimes", t.flushCount.Load()))
+	}
 	// clear the buffer cache
 	t.keyToBufferFunc = nil
 	return planResult, nil
@@ -587,15 +602,9 @@ func (t *clusteringCompactionTask) mappingSegment(
 	}
 	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 
-	var cursor *storage.AssignmentReader
 	readerBudget := t.bufferSize
 	if t.stable != nil {
 		readerBudget = max(int64(1), readerBudget/2)
-		defer func() {
-			if cursor != nil {
-				cursor.Close()
-			}
-		}()
 	}
 
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
@@ -634,31 +643,28 @@ func (t *clusteringCompactionTask) mappingSegment(
 		ttlField = typeutil.GetField(t.plan.Schema, t.ttlFieldID)
 	}
 
-	isL1 := clusterutil.MixLevel(segment.GetLevel()) == datapb.SegmentLevel_L1
+	isVectorStable := t.stable != nil && !t.stable.isScalar
+	isScalarStable := t.stable != nil && t.stable.isScalar
 	isWindowZero := t.stable != nil && len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id == 0
 	isLaterWindow := t.stable != nil && len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id > 0
-	collectDrift := isWindowZero && t.stable.drift != nil
-	collectR0Counts := isWindowZero && t.stable.r0Counts != nil
-	var posVecs []byte
-	var posOffsets []uint32
-	var negVecs []byte
-	var negOffsets []uint32
+	collectR0Counts := isWindowZero && isVectorStable && !t.stable.isShuffle && t.stable.r0Counts != nil
+	collectScalarGroupCounts := isWindowZero && isScalarStable && !t.stable.isShuffle
 	var segR0Counts []int64
+	var segGroupCounts map[int64]int64
 	var pendingBufs []bool
+	var shuffleSegCache *cachedShuffleSeg
+	var shuffleRowCursor int
+	if isVectorStable && isLaterWindow {
+		shuffleSegCache = t.stable.getShuffleCache(segment.GetSegmentID())
+	}
 	if isWindowZero && t.stable.windowTracking && t.stable.totalBuffers > len(t.clusterBuffers) {
 		pendingBufs = make([]bool, t.stable.totalBuffers)
 	}
-	driftBatchCap := 4096
-	if collectDrift {
-		driftBatchCap = max(1, min(4096, (4<<20)/max(t.stable.vecByteWidth, 1)))
-		posVecs = make([]byte, 0, min(1024, driftBatchCap)*t.stable.vecByteWidth)
-		posOffsets = make([]uint32, 0, min(1024, driftBatchCap))
-		if !isL1 {
-			negVecs = make([]byte, 0, min(1024, driftBatchCap)*t.stable.vecByteWidth)
-			negOffsets = make([]uint32, 0, min(1024, driftBatchCap))
-		}
-	} else if collectR0Counts {
+	if collectR0Counts {
 		segR0Counts = make([]int64, t.stable.numClusters)
+	}
+	if collectScalarGroupCounts {
+		segGroupCounts = make(map[int64]int64, len(t.stable.scalarRanges))
 	}
 
 	offset := int64(-1)
@@ -684,14 +690,8 @@ func (t *clusteringCompactionTask) mappingSegment(
 		var groups []int64
 		var newOffsets []uint32
 		var clusterData *storage.ClusterRecordData
-		if t.stable != nil {
-			if cursor == nil {
-				cursor, err = storage.NewAssignmentReader(t.stable.files[segment.GetSegmentID()], readerBudget, t.compactionParams.StorageConfig)
-				if err != nil {
-					return err
-				}
-			}
-			groups, newOffsets, clusterData, err = t.stable.batch(ctx, cursor, r.Len(), t.clusteringKeyField.FieldID)
+		if isVectorStable {
+			groups, newOffsets, clusterData, err = t.stable.assignVectorBatch(ctx, segment.GetSegmentID(), r, t.clusteringKeyField.GetFieldID(), isWindowZero, isLaterWindow, &shuffleRowCursor, &shuffleSegCache)
 			if err != nil {
 				return err
 			}
@@ -712,24 +712,8 @@ func (t *clusteringCompactionTask) mappingSegment(
 			}
 		}
 		var recordsByGroup map[int64]storage.Record
-		if t.stable != nil {
+		if isVectorStable {
 			recordsByGroup = make(map[int64]storage.Record)
-		}
-		var oldCluster *storage.ClusterRecordData
-		var vecCol *array.FixedSizeBinary
-		if collectDrift {
-			col, exists := storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
-			var ok bool
-			vecCol, ok = col.(*array.FixedSizeBinary)
-			if !exists || !ok || vecCol.NullN() != 0 || vecCol.DataType().(*arrow.FixedSizeBinaryType).ByteWidth != t.stable.vecByteWidth {
-				return merr.WrapErrDataIntegrityMsg("invalid dense vector column on segment %d", segment.GetSegmentID())
-			}
-			if !isL1 {
-				oldCluster = storage.GetRecordClusterData(r)
-				if oldCluster == nil || len(oldCluster.Stats.ClusterIDs) != r.Len() {
-					return merr.WrapErrDataIntegrityMsg("missing source L2 cluster rows on segment %d", segment.GetSegmentID())
-				}
-			}
 		}
 		// clusteringScalarValue checks nil columns for PK, TTL, and scalar
 		// clustering keys; their lookup booleans are intentionally ignored.
@@ -744,7 +728,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 		if hasTTLField {
 			ttlColumn, _ = storage.TryRecordColumn(r, t.ttlFieldID)
 		}
-		if t.stable == nil {
+		if t.stable == nil || isScalarStable {
 			clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
 		}
 		for row := 0; row < r.Len(); row++ {
@@ -754,18 +738,10 @@ func (t *clusteringCompactionTask) mappingSegment(
 			default:
 			}
 			offset++
-			if isLaterWindow {
+			if isVectorStable && isLaterWindow {
 				bufID := t.stable.groups[groups[row]].id
 				if bufID < t.clusterBuffers[0].id || bufID > t.clusterBuffers[len(t.clusterBuffers)-1].id {
 					continue
-				}
-			}
-			var oldOff int
-			if collectDrift && !isL1 {
-				var ok bool
-				oldOff, ok = t.stable.snapshot.Offset(oldCluster.Stats.ClusterIDs[row])
-				if !ok {
-					return merr.WrapErrDataIntegrityMsg("unknown historical cluster ID %d on segment %d", oldCluster.Stats.ClusterIDs[row], segment.GetSegmentID())
 				}
 			}
 			pk, err := clusteringScalarValue(pkColumn, t.primaryKeyField, row)
@@ -783,61 +759,16 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 			}
 			if entityFilter.Filtered(pk, uint64(tsColumn.Value(row)), expireTs) {
-				// L2 deleted/expired row: record negative vector delta against its historical bucket.
-				if collectDrift && !isL1 {
-					negVecs = append(negVecs, vecCol.Value(row)...)
-					negOffsets = append(negOffsets, uint32(oldOff))
-					if len(negOffsets) >= driftBatchCap {
-						if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
-							return err
-						}
-						negVecs = negVecs[:0]
-						negOffsets = negOffsets[:0]
-					}
-				}
 				continue
 			}
 
-			if collectDrift {
-				if isL1 {
-					posVecs = append(posVecs, vecCol.Value(row)...)
-					posOffsets = append(posOffsets, newOffsets[row])
-					if len(posOffsets) >= driftBatchCap {
-						if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
-							return err
-						}
-						posVecs = posVecs[:0]
-						posOffsets = posOffsets[:0]
-					}
-				} else if uint32(oldOff) != newOffsets[row] {
-					// Surviving L2 row migrated across buckets: subtract from oldOff and add to newOff.
-					rawVec := vecCol.Value(row)
-					negVecs = append(negVecs, rawVec...)
-					negOffsets = append(negOffsets, uint32(oldOff))
-					if len(negOffsets) >= driftBatchCap {
-						if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
-							return err
-						}
-						negVecs = negVecs[:0]
-						negOffsets = negOffsets[:0]
-					}
-					posVecs = append(posVecs, rawVec...)
-					posOffsets = append(posOffsets, newOffsets[row])
-					if len(posOffsets) >= driftBatchCap {
-						if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
-							return err
-						}
-						posVecs = posVecs[:0]
-						posOffsets = posOffsets[:0]
-					}
-				}
-			} else if collectR0Counts {
+			if collectR0Counts {
 				segR0Counts[newOffsets[row]]++
 			}
 
 			var clusterBuffer *ClusterBuffer
 			record := r
-			if t.stable != nil {
+			if isVectorStable {
 				g := groups[row]
 				clusterBuffer = t.stable.groups[g]
 				if clusterBuffer.id < t.clusterBuffers[0].id || clusterBuffer.id > t.clusterBuffers[len(t.clusterBuffers)-1].id {
@@ -855,6 +786,28 @@ func (t *clusteringCompactionTask) mappingSegment(
 						return err
 					}
 					recordsByGroup[g] = record
+				}
+			} else if isScalarStable {
+				key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
+				if err != nil {
+					return err
+				}
+				_, gid, err := clusterutil.FindScalarGroup(t.clusteringKeyField.GetDataType(), t.stable.scalarRanges, key)
+				if err != nil {
+					return err
+				}
+				if collectScalarGroupCounts {
+					segGroupCounts[gid]++
+				}
+				clusterBuffer = t.stable.groups[gid]
+				if clusterBuffer == nil {
+					return merr.WrapErrDataIntegrityMsg("scalar range routed to unknown group %d", gid)
+				}
+				if clusterBuffer.id < t.clusterBuffers[0].id || clusterBuffer.id > t.clusterBuffers[len(t.clusterBuffers)-1].id {
+					if pendingBufs != nil {
+						pendingBufs[clusterBuffer.id] = true
+					}
+					continue
 				}
 			} else {
 				key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
@@ -883,27 +836,17 @@ func (t *clusteringCompactionTask) mappingSegment(
 		}
 	}
 
-	if cursor != nil {
-		if err := cursor.Finish(ctx); err != nil {
-			return err
-		}
-	}
-	if collectDrift {
-		if len(posOffsets) > 0 {
-			if err := t.stable.drift.Accumulate(ctx, posVecs, posOffsets); err != nil {
-				return err
-			}
-		}
-		if len(negOffsets) > 0 {
-			if err := t.stable.drift.AccumulateNegative(ctx, negVecs, negOffsets); err != nil {
-				return err
-			}
-		}
-	} else if collectR0Counts {
+	if collectR0Counts {
 		t.stable.addR0Counts(segR0Counts)
+	}
+	if collectScalarGroupCounts {
+		t.stable.addGroupLiveRows(segGroupCounts)
 	}
 	if pendingBufs != nil {
 		t.stable.setSegmentPendingBuffers(segment.GetSegmentID(), pendingBufs)
+	}
+	if isWindowZero && shuffleSegCache != nil {
+		t.stable.setShuffleCache(segment.GetSegmentID(), shuffleSegCache)
 	}
 	missing := entityFilter.GetMissingDeleteCount()
 
@@ -1361,7 +1304,7 @@ func (t *clusteringCompactionTask) getWriterOpts() []storage.RwOption {
 		}
 	}
 
-	if t.stable != nil {
+	if t.stable != nil && !t.stable.isScalar {
 		opts = append(opts, storage.WithClusterRows())
 	}
 	return opts

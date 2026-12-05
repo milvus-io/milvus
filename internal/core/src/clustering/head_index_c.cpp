@@ -64,19 +64,21 @@ ParseSnapshot(const uint8_t* bytes, uint64_t size) {
     AssertInfo(bytes && size <= std::numeric_limits<int>::max() &&
                    snapshot.ParseFromArray(bytes, size),
                "invalid cluster head snapshot");
+    AssertInfo(snapshot.has_vector(), "cluster head requires vector snapshot");
+    const auto& vec = snapshot.vector();
     AssertInfo(
-        snapshot.dim() > 0 && snapshot.cluster_ids_size() > 0 &&
-            snapshot.cluster_ids_size() == snapshot.cluster_group_ids_size() &&
-            !snapshot.metric_type().empty() &&
-            snapshot.head_index_version() > 0 &&
+        vec.dim() > 0 && vec.cluster_ids_size() > 0 &&
+            vec.cluster_ids_size() == vec.cluster_group_ids_size() &&
+            !vec.metric_type().empty() &&
+            vec.head_index_version() > 0 &&
             knowhere::Version::VersionSupport(
-                knowhere::Version(snapshot.head_index_version())),
+                knowhere::Version(vec.head_index_version())),
         "invalid cluster head shape, metric or version");
     std::unordered_set<int64_t> ids;
-    for (int i = 0; i < snapshot.cluster_ids_size(); ++i) {
-        AssertInfo(snapshot.cluster_ids(i) > 0 &&
-                       snapshot.cluster_group_ids(i) > 0 &&
-                       ids.insert(snapshot.cluster_ids(i)).second,
+    for (int i = 0; i < vec.cluster_ids_size(); ++i) {
+        AssertInfo(vec.cluster_ids(i) > 0 &&
+                       vec.cluster_group_ids(i) > 0 &&
+                       ids.insert(vec.cluster_ids(i)).second,
                    "invalid cluster head identities");
     }
     return snapshot;
@@ -102,23 +104,24 @@ Create(const Snapshot& snapshot) {
     // Protobuf parsing and this C API can live in different shared libraries.
     // Read parameters by iteration instead of repeating protobuf's Abseil hash
     // lookup across that boundary.
+    const auto& vec = snapshot.vector();
     std::string type;
     knowhere::Json config;
-    for (const auto& [key, value] : snapshot.head_index_params()) {
+    for (const auto& [key, value] : vec.head_index_params()) {
         config[key] = value;
         if (key == "index_type") {
             type = value;
         }
-        AssertInfo(key != "metric_type" || value == snapshot.metric_type(),
+        AssertInfo(key != "metric_type" || value == vec.metric_type(),
                    "head metric conflicts with snapshot");
     }
-    config["dim"] = snapshot.dim();
-    config["metric_type"] = snapshot.metric_type();
+    config["dim"] = vec.dim();
+    config["metric_type"] = vec.metric_type();
     AssertInfo(!type.empty(), "missing cluster head index type");
     auto dtype = static_cast<DataType>(snapshot.data_type());
     return WithHeadType(dtype, [&]<typename T>() {
         auto index = knowhere::IndexFactory::Instance().Create<T>(
-            type, snapshot.head_index_version());
+            type, vec.head_index_version());
         if (!index.has_value()) {
             ThrowInfo(KnowhereStatusToErrorCode(index.error()),
                       "cannot create cluster head: {}",
@@ -127,8 +130,8 @@ Create(const Snapshot& snapshot) {
         return std::make_unique<Head>(Head{std::move(index.value()),
                                            std::move(config),
                                            dtype,
-                                           snapshot.cluster_ids_size(),
-                                           snapshot.dim()});
+                                           vec.cluster_ids_size(),
+                                           vec.dim()});
     });
 }
 }  // namespace
@@ -151,16 +154,14 @@ BuildClusterHead(const uint8_t* snapshot,
         AssertInfo(writer != nullptr, "missing head file writer");
         OpContext ctx(HeadToken(cancellation_source));
         auto head = Create(ParseSnapshot(snapshot, snapshot_size));
-        proto::clustering::ClusteringCentroidsStats stats;
-        AssertInfo(centroids &&
-                       centroids_size <= std::numeric_limits<int>::max() &&
-                       stats.ParseFromArray(centroids, centroids_size),
-                   "invalid head centroids");
-        AssertInfo(stats.centroids_size() == head->rows &&
-                       stats.centroids(0).dim() == head->dim,
+        AssertInfo(centroids && centroids_size > 0, "invalid head centroids");
+        const auto hdr = clustering::ParseCentroidsMCCN(
+            centroids, static_cast<size_t>(centroids_size));
+        AssertInfo(hdr.count == head->rows && hdr.dim == head->dim,
                    "head centroids do not match stable key order");
         auto dataset = WithHeadType(head->dtype, [&]<typename T>() {
-            return clustering::BuildTypedCentroidDataset<T>(stats);
+            return clustering::BuildTypedCentroidDatasetFromMCCN<T>(
+                centroids, static_cast<size_t>(centroids_size));
         });
         auto status = head->index.Build(dataset, head->config, true, {}, &ctx);
         if (status != knowhere::Status::success) {

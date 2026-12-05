@@ -21,12 +21,12 @@ package gc
 import (
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -123,11 +123,11 @@ func TestClusterSegmentFilesGCOrphans(t *testing.T) {
 		Version: 3, Path: metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 3),
 	}
 	g.Cluster = &model.ClusterChangeState{
-		Attempt: 1, CandidateSnapshot: cand, PublishedSnapshot: cand,
-		InputDigest: strings.Repeat("a", 64), AwaitingOutputs: true,
+		Kind:              model.ClusterChangeKindTopologyReplace,
+		PublishedSnapshot: cand,
 	}
 	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
-	require.True(t, m.ClusterOutputReserved(1001))
+	require.NotNil(t, m.GetSegmentChangeGroupBySegmentID(ctx, 1001))
 	expect := make(map[string]bool)
 	old := time.Now().Add(-2 * time.Hour)
 	for _, tc := range []struct {
@@ -162,9 +162,85 @@ func TestClusterSegmentFilesGCOrphans(t *testing.T) {
 	require.NoError(t, m.DataViewManager.GarbageCollect(ctx, 10, 1))
 	require.NotContains(t, m.DataViewManager.ReferencedSegments(), int64(3001))
 	require.NoError(t, m.AbortProducerChange(ctx, g, "test abort"))
-	require.False(t, m.ClusterOutputReserved(1001))
+	require.Nil(t, m.GetSegmentChangeGroupBySegmentID(ctx, 1001))
 	gc.RecycleUnusedBinlogFiles(ctx)
 	for _, id := range []int64{1001, 3001} {
 		require.NoFileExists(t, metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 100, id, 101, 80))
 	}
+}
+
+func TestRecycleClusterArtifactsStatelessMarkAndSweep(t *testing.T) {
+	ctx := t.Context()
+	gc := newClusterFileGC(t)
+	m, cm := gc.Meta, gc.Option.Cli
+	m.AddCollection(&meta.CollectionInfo{
+		ID: 10, Partitions: []int64{100}, VChannelNames: []string{"ch"},
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}}},
+	})
+	m.DataViewManager = dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	_, err := m.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch"}})
+	require.NoError(t, err)
+
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch", FieldId: 101}
+	old := time.Now().Add(-2 * time.Hour)
+
+	// Write live snapshot v2 referencing shared centroids from attempt 501.
+	sharedCentroids := metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "centroids.bin"
+	orphanAttemptObj := metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "unused_old.bin"
+	orphanSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 1)
+	liveSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 2)
+	freshSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 3)
+
+	liveSnap := &clusteringpb.ClusterStatsSnapshot{
+		FormatVersion:   1,
+		Scope:           scope,
+		Version:         2,
+		TopologyVersion: 2,
+		DataType:        schemapb.DataType_FloatVector,
+		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+			Vector: &clusteringpb.VectorClusterSpec{
+				MetricType:        "L2",
+				Dim:               1,
+				ClusterIds:        []int64{1},
+				ClusterGroupIds:   []int64{1},
+				CentroidsFile:     sharedCentroids,
+				CentroidsFileSize: 4,
+				ClusterCountFile:  metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "cluster_counts.bin",
+				HeadIndexFiles:    []string{metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "head"},
+				HeadIndexVersion:  1,
+				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
+			},
+		},
+	}
+	liveBytes, err := proto.Marshal(liveSnap)
+	require.NoError(t, err)
+	for path, payload := range map[string][]byte{
+		sharedCentroids:  []byte("centroids"),
+		orphanAttemptObj: []byte("orphan"),
+		orphanSnapPath:   []byte("old-snap"),
+		liveSnapPath:     liveBytes,
+		freshSnapPath:    []byte("fresh-snap"),
+	} {
+		require.NoError(t, cm.Write(ctx, path, payload))
+	}
+	for _, oldPath := range []string{sharedCentroids, orphanAttemptObj, orphanSnapPath, liveSnapPath} {
+		require.NoError(t, os.Chtimes(oldPath, old, old))
+	}
+
+	// Pin liveSnapPath via a non-terminal SegmentChangeGroup.
+	g := meta.NewTestGroup()
+	g.Source, g.SourceJobID, g.VChannel = model.SegmentChangeSourceClustering, 999, "ch"
+	g.Cluster = &model.ClusterChangeState{
+		Kind:              model.ClusterChangeKindTopologyReplace,
+		PublishedSnapshot: &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 2, Path: liveSnapPath},
+	}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+
+	gc.RecycleClusterArtifacts(ctx, nil)
+
+	require.FileExists(t, liveSnapPath)
+	require.FileExists(t, sharedCentroids)
+	require.FileExists(t, freshSnapPath)
+	require.NoFileExists(t, orphanSnapPath)
+	require.NoFileExists(t, orphanAttemptObj)
 }

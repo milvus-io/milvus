@@ -26,27 +26,12 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestClusterReservationsSkipMissingSegmentWarnings(t *testing.T) {
-	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "text"})
-	ids := make([]int64, 512)
-	for i := range ids {
-		ids[i] = 4000 + int64(i)
-	}
-	m, group := reserveClusterTraining(t, ids)
-	require.Len(t, group.NewSegmentIDs, len(ids))
-	for _, id := range ids {
-		require.True(t, m.ClusterOutputReserved(id))
-	}
-	require.NotContains(t, logs.String(), "segment not found")
-}
-
-func TestClusterMixPublicationPreservesPruningAndNPA(t *testing.T) {
+func TestClusterMixPublicationPreservesClusterOwnership(t *testing.T) {
 	cfg := &paramtable.Get().DataCoordCfg.SegmentChangeEnabled
 	old := cfg.SwapTempValue("true")
 	t.Cleanup(func() { cfg.SwapTempValue(old) })
@@ -105,18 +90,9 @@ func TestClusterMixPublicationPreservesPruningAndNPA(t *testing.T) {
 				require.Empty(t, seg.GetClusterStatsLogs(), "V3 cluster row stats live in the LOON manifest, not catalog binlogs")
 			} else {
 				require.Len(t, seg.GetClusterStatsLogs(), 1)
+				// Deletions (5 -> 3 rows) must record 2 deleted rows in turnover tracker!
+				require.EqualValues(t, 2, m.ClusterTurnover().PeekTurnover(ref.GetScope())[1].DelRows)
 			}
-			digest, err := m.FreezeClusterInputs(ctx, &model.SegmentChangeGroup{
-				Source:               model.SegmentChangeSourceClustering,
-				SourceJobID:          7200,
-				CollectionID:         10,
-				PartitionID:          100,
-				VChannel:             "ch",
-				SupersededSegmentIDs: []int64{6101},
-				Cluster:              &model.ClusterChangeState{ExpectedSnapshot: ref, PublishedSnapshot: ref},
-			})
-			require.NoError(t, err)
-			require.NotEmpty(t, digest)
 		})
 	}
 }

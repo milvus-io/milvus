@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "clustering/CentroidDataset.h"
 #include "clustering/analyze_c.h"
 #include "knowhere/operands.h"
 #include "pb/clustering.pb.h"
@@ -33,22 +34,9 @@ namespace {
 template <typename T>
 void
 CheckOwnership(proto::schema::DataType type, const char* metric) {
-    proto::clustering::ClusteringCentroidsStats stats;
-    for (const auto& center : {std::array<T, 2>{T(1), T(0)},
-                               std::array<T, 2>{T(0), T(1)},
-                               std::array<T, 2>{T(0), T(0)}}) {
-        auto key = stats.add_centroids();
-        key->set_dim(2);
-        if constexpr (std::is_same_v<T, float>) {
-            key->mutable_float_vector()->mutable_data()->Add(center.begin(),
-                                                             center.end());
-        } else if constexpr (std::is_same_v<T, knowhere::fp16>) {
-            key->set_float16_vector(center.data(), sizeof(center));
-        } else {
-            key->set_bfloat16_vector(center.data(), sizeof(center));
-        }
-    }
-    auto bytes = stats.SerializeAsString();
+    const std::array<T, 6> center_data{
+        T(1), T(0), T(0), T(1), T(0), T(0)};
+    auto bytes = EncodeCentroidsMCCN<T>(center_data.data(), 3, 2, metric);
     const auto* keys = reinterpret_cast<const uint8_t*>(bytes.data());
     // The backend stores unit or zero COSINE centers. Normalizing the short
     // first row changes its nearest center, while the last row is an exact tie.

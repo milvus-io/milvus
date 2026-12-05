@@ -19,7 +19,6 @@ package datacoord
 import (
 	"context"
 	"fmt"
-	"path"
 	"strconv"
 	"strings"
 
@@ -38,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1508,38 +1506,4 @@ func (kc *Catalog) ListExportSnapshotTasks(ctx context.Context, jobID int64) ([]
 
 func (kc *Catalog) DropExportSnapshotTasks(ctx context.Context, jobID int64) error {
 	return kc.MetaKv.RemoveWithPrefix(ctx, exportSnapshotTaskPrefix(jobID))
-}
-
-// BindClusterMaterialization records the first complete worker result before
-// its segment writes. Read the durable value even after an ambiguous prior CAS.
-func (kc *Catalog) BindClusterMaterialization(ctx context.Context, collectionID, groupID, attempt int64, digest string) error {
-	key := path.Join(metastore.SegmentGroupType.Root, strconv.FormatInt(collectionID, 10), strconv.FormatInt(groupID, 10))
-	value, err := kc.MetaKv.Load(ctx, key)
-	if err != nil {
-		return err
-	}
-	g, err := model.UnmarshalSegmentChangeGroup([]byte(value))
-	if err != nil {
-		return err
-	}
-	if g.CollectionID != collectionID || g.GroupID != groupID || g.Cluster == nil || g.Cluster.Attempt != attempt ||
-		(g.Cluster.EffectiveKind() != model.ClusterChangeKindDeltaAppend && g.Cluster.CandidateSnapshot == nil) ||
-		g.State != model.SegmentChangeStateStaged || !g.Cluster.AwaitingOutputs || digest == "" {
-		return merr.WrapErrDataIntegrityMsg("group %d is not accepting cluster output intent", groupID)
-	}
-	if g.Cluster.OutputDigest != "" {
-		if g.Cluster.OutputDigest == digest {
-			return nil
-		}
-		return merr.WrapErrDataIntegrityMsg("cluster group %d already registered a different output result", groupID)
-	}
-	g.Cluster.OutputDigest = digest
-	if err := g.Validate(); err != nil {
-		return err
-	}
-	updated, err := model.MarshalSegmentChangeGroup(g)
-	if err != nil {
-		return err
-	}
-	return kc.MetaKv.MultiSaveAndRemove(ctx, map[string]string{key: string(updated)}, nil, predicates.ValueEqual(key, value))
 }

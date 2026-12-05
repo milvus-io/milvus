@@ -29,43 +29,50 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func headFixture(t *testing.T, dtype schemapb.DataType, metric string) (storage.ChunkManager, *clusteringpb.ClusterStatsSnapshot, *clusteringpb.ClusteringCentroidsStats, []byte) {
+func headFixture(t *testing.T, dtype schemapb.DataType, metric string) (storage.ChunkManager, *clusteringpb.ClusterStatsSnapshot, []byte, []byte) {
 	t.Helper()
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	snapshot := &clusteringpb.ClusterStatsSnapshot{
-		FormatVersion: 1, Scope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101}, Version: 7,
-		MetricType: metric, DataType: dtype, Dim: 2,
-		ClusterIds: []int64{1001, 11, 777777}, ClusterGroupIds: []int64{17, 29, 17},
-		CentroidsFile: filepath.Join(root, "keys.pb"), ClusterCountFile: filepath.Join(root, "counts.bin"),
-		HeadIndexVersion: DefaultHeadVersion(), HeadIndexParams: map[string]string{"index_type": "FLAT"},
-	}
 	var queries []byte
-	centroids := &clusteringpb.ClusteringCentroidsStats{}
 	for _, values := range [][]float32{{1, 0}, {0, 1}, {-1, 0}} {
-		v := &schemapb.VectorField{Dim: 2}
 		switch dtype {
 		case schemapb.DataType_FloatVector:
-			v.Data = &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: values}}
 			queries = append(queries, typeutil.Float32ArrayToBytes(values)...)
 		case schemapb.DataType_Float16Vector:
-			v.Data = &schemapb.VectorField_Float16Vector{Float16Vector: typeutil.Float32ArrayToFloat16Bytes(values)}
-			queries = append(queries, v.GetFloat16Vector()...)
+			queries = append(queries, typeutil.Float32ArrayToFloat16Bytes(values)...)
 		case schemapb.DataType_BFloat16Vector:
-			v.Data = &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: typeutil.Float32ArrayToBFloat16Bytes(values)}
-			queries = append(queries, v.GetBfloat16Vector()...)
+			queries = append(queries, typeutil.Float32ArrayToBFloat16Bytes(values)...)
 		}
-		centroids.Centroids = append(centroids.Centroids, v)
 	}
-	keys, err := proto.Marshal(centroids)
+	centroidsMCCN, err := clusterutil.MarshalCentroidsMCCN(3, 2, dtype, metric, queries)
 	require.NoError(t, err)
-	snapshot.CentroidsFileSize = int64(len(keys))
-	require.NoError(t, cm.Write(context.Background(), snapshot.CentroidsFile, keys))
-	return cm, snapshot, centroids, queries
+	snapshot := &clusteringpb.ClusterStatsSnapshot{
+		FormatVersion:   clusterutil.SnapshotFormatVersion,
+		Scope:           &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101},
+		Version:         7,
+		TopologyVersion: 7,
+		DataType:        dtype,
+		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+			Vector: &clusteringpb.VectorClusterSpec{
+				MetricType:        metric,
+				Dim:               2,
+				ClusterIds:        []int64{1001, 11, 777777},
+				ClusterGroupIds:   []int64{17, 29, 17},
+				CentroidsFile:     filepath.Join(root, "centroids.bin"),
+				CentroidsFileSize: int64(len(centroidsMCCN)),
+				ClusterCountFile:  filepath.Join(root, "counts.bin"),
+				HeadIndexVersion:  DefaultHeadVersion(),
+				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
+			},
+		},
+	}
+	require.NoError(t, cm.Write(context.Background(), snapshot.GetVector().CentroidsFile, centroidsMCCN))
+	return cm, snapshot, centroidsMCCN, queries
 }
 
 func TestHeadDirectBinarySetStorageRoundTrip(t *testing.T) {
@@ -82,12 +89,12 @@ func TestHeadDirectBinarySetStorageRoundTrip(t *testing.T) {
 				for _, f := range files {
 					require.True(t, metautil.IsClusterAttemptObject(root, 55, 1, f), f)
 				}
-				require.Empty(t, snapshot.HeadIndexFiles)
-				snapshot.HeadIndexFiles = files
+				require.Empty(t, snapshot.GetVector().HeadIndexFiles)
+				snapshot.GetVector().HeadIndexFiles = files
 				index, err := Load(ctx, cm, snapshot)
 				require.NoError(t, err)
 				defer index.Close()
-				snapshot.ClusterIds[1], snapshot.ClusterGroupIds[1] = 123, 999
+				snapshot.GetVector().ClusterIds[1], snapshot.GetVector().ClusterGroupIds[1] = 123, 999
 				unaligned := append([]byte{0}, queries...)
 				labels, distances, err := index.Search(ctx, unaligned[1:], 3, 1)
 				require.NoError(t, err)
@@ -119,14 +126,14 @@ func TestHeadRejectsInvalidArtifacts(t *testing.T) {
 	cm, snapshot, centroids, queries := headFixture(t, schemapb.DataType_FloatVector, "L2")
 	prefix := cm.RootPath() + "/attempt"
 	for name, mutate := range map[string]func(*clusteringpb.ClusterStatsSnapshot){
-		"duplicate cluster":  func(s *clusteringpb.ClusterStatsSnapshot) { s.ClusterIds[0] = s.ClusterIds[1] },
-		"missing group":      func(s *clusteringpb.ClusterStatsSnapshot) { s.ClusterGroupIds = nil },
+		"duplicate cluster":  func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().ClusterIds[0] = s.GetVector().ClusterIds[1] },
+		"missing group":      func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().ClusterGroupIds = nil },
 		"dtype":              func(s *clusteringpb.ClusterStatsSnapshot) { s.DataType = schemapb.DataType_BFloat16Vector },
-		"dimension":          func(s *clusteringpb.ClusterStatsSnapshot) { s.Dim++ },
-		"engine version":     func(s *clusteringpb.ClusterStatsSnapshot) { s.HeadIndexVersion = math.MaxInt32 },
-		"empty metric":       func(s *clusteringpb.ClusterStatsSnapshot) { s.MetricType = "" },
-		"conflicting metric": func(s *clusteringpb.ClusterStatsSnapshot) { s.HeadIndexParams["metric_type"] = "COSINE" },
-		"size":               func(s *clusteringpb.ClusterStatsSnapshot) { s.CentroidsFileSize++ },
+		"dimension":          func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().Dim++ },
+		"engine version":     func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().HeadIndexVersion = math.MaxInt32 },
+		"empty metric":       func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().MetricType = "" },
+		"conflicting metric": func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().HeadIndexParams["metric_type"] = "COSINE" },
+		"size":               func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().CentroidsFileSize++ },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := proto.Clone(snapshot).(*clusteringpb.ClusterStatsSnapshot)
@@ -144,15 +151,18 @@ func TestHeadRejectsInvalidArtifacts(t *testing.T) {
 
 	files, err := Build(ctx, cm, snapshot, centroids, prefix)
 	require.NoError(t, err)
-	snapshot.HeadIndexFiles = files
+	snapshot.GetVector().HeadIndexFiles = files
 	index, err := Load(ctx, cm, snapshot)
 	require.NoError(t, err)
 	defer index.Close()
 	copy(queries, typeutil.Float32ToBytes(float32(math.NaN())))
 	_, _, err = index.Search(ctx, queries, 3, 1)
 	require.Error(t, err)
-	centroids.Centroids[0].GetFloatVector().Data[0] = float32(math.Inf(1))
-	_, err = Build(ctx, cm, snapshot, centroids, prefix)
+	badPayload := append([]byte(nil), queries...)
+	copy(badPayload, typeutil.Float32ToBytes(float32(math.Inf(1))))
+	badCentroids, err := clusterutil.MarshalCentroidsMCCN(3, 2, schemapb.DataType_FloatVector, "L2", badPayload)
+	require.NoError(t, err)
+	_, err = Build(ctx, cm, snapshot, badCentroids, prefix)
 	require.Error(t, err)
 	for _, blob := range [][]byte{nil, {0xff}} {
 		require.NoError(t, cm.Write(ctx, files[0], blob))

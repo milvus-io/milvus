@@ -63,7 +63,26 @@ func routeFixture(t *testing.T, dtype schemapb.DataType, metric string) (*Bindin
 	plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{FieldId: 101, QueryInfo: &planpb.QueryInfo{Topk: 1, SearchParams: "{}", MetricType: metric}}}})
 	require.NoError(t, err)
 	req := &internalpb.SearchRequest{CollectionID: 1, FieldId: 101, MetricType: metric, Nq: 2, Topk: 1, PlaceholderGroup: ph, SerializedExprPlan: plan}
-	stats := &clusteringpb.ClusterStatsSnapshot{FormatVersion: 1, Scope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101}, Version: 7, MetricType: metric, DataType: dtype, Dim: 1, ClusterIds: []int64{111, 999999}, ClusterGroupIds: []int64{17, 29}, CentroidsFile: "keys.pb", CentroidsFileSize: 10, HeadIndexFiles: []string{"head.pb"}, ClusterCountFile: "counts.bin", HeadIndexVersion: 1, HeadIndexParams: map[string]string{"index_type": "FLAT"}}
+	stats := &clusteringpb.ClusterStatsSnapshot{
+		FormatVersion: 1,
+		Scope:         &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101},
+		Version:       7,
+		DataType:      dtype,
+		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+			Vector: &clusteringpb.VectorClusterSpec{
+				MetricType:        metric,
+				Dim:               1,
+				ClusterIds:        []int64{111, 999999},
+				ClusterGroupIds:   []int64{17, 29},
+				CentroidsFile:     "centroids.bin",
+				CentroidsFileSize: 44,
+				HeadIndexFiles:    []string{"head.bin"},
+				ClusterCountFile:  "counts.bin",
+				HeadIndexVersion:  1,
+				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
+			},
+		},
+	}
 	binding := &Binding{Snapshot: stats, Head: &fakeHead{labels: []int64{0, 1}, distances: []float32{0, 0}}}
 	visible := []Segment{{ID: 11, Partition: 2, Group: 17, Rows: 50}, {ID: 12, Partition: 2, Group: 17, Rows: 60}, {ID: 13, Partition: 2, Group: 29, Rows: 70}, {ID: 14, Partition: 2, Rows: 80}}
 	return binding, req, visible
@@ -154,8 +173,8 @@ func TestRouteUsesRequestTopKPerScope(t *testing.T) {
 	small, req, _ := routeFixture(t, schemapb.DataType_FloatVector, "L2")
 	large, _, _ := routeFixture(t, schemapb.DataType_FloatVector, "L2")
 	large.Snapshot.Scope.PartitionId = 3
-	large.Snapshot.ClusterIds = []int64{31, 32, 33, 34, 35}
-	large.Snapshot.ClusterGroupIds = []int64{17, 17, 29, 29, 29}
+	large.Snapshot.GetVector().ClusterIds = []int64{31, 32, 33, 34, 35}
+	large.Snapshot.GetVector().ClusterGroupIds = []int64{17, 17, 29, 29, 29}
 	head := &fakeHead{labels: []int64{0, 1, 2, 3}, distances: []float32{0, 1, 0, 1}}
 	large.Head = head
 	req.Topk = 2
@@ -173,11 +192,11 @@ func TestRouteUsesRequestTopKPerScope(t *testing.T) {
 
 func TestRouteBoundsHeadResultAllocationBeforeProbe(t *testing.T) {
 	binding, req, visible := routeFixture(t, schemapb.DataType_FloatVector, "L2")
-	binding.Snapshot.ClusterIds = make([]int64, 2050)
-	binding.Snapshot.ClusterGroupIds = make([]int64, 2050)
-	for i := range binding.Snapshot.ClusterIds {
-		binding.Snapshot.ClusterIds[i] = int64(i + 1)
-		binding.Snapshot.ClusterGroupIds[i] = 17
+	binding.Snapshot.GetVector().ClusterIds = make([]int64, 2050)
+	binding.Snapshot.GetVector().ClusterGroupIds = make([]int64, 2050)
+	for i := range binding.Snapshot.GetVector().ClusterIds {
+		binding.Snapshot.GetVector().ClusterIds[i] = int64(i + 1)
+		binding.Snapshot.GetVector().ClusterGroupIds[i] = 17
 	}
 	var ph commonpb.PlaceholderGroup
 	require.NoError(t, proto.Unmarshal(req.PlaceholderGroup, &ph))
@@ -214,7 +233,7 @@ func TestRouteUnsupportedModesDoNotProbe(t *testing.T) {
 			case "field":
 				req.FieldId = 102
 			case "dimension":
-				binding.Snapshot.Dim = 2
+				binding.Snapshot.GetVector().Dim = 2
 			case "dtype":
 				binding.Snapshot.DataType = schemapb.DataType_Float16Vector
 			case "nonpositive topK":
@@ -230,11 +249,11 @@ func TestRouteUnsupportedModesDoNotProbe(t *testing.T) {
 func TestRouteProbeRatioPredicatesEmptySearchParamsAndRowGuard(t *testing.T) {
 	// Empty search_params ("") behaves identically to "{}" and uses probeRatio * K (ceil(0.10 * 100) = 10 > topK=2).
 	binding, req, _ := routeFixture(t, schemapb.DataType_FloatVector, "L2")
-	binding.Snapshot.ClusterIds = make([]int64, 100)
-	binding.Snapshot.ClusterGroupIds = make([]int64, 100)
+	binding.Snapshot.GetVector().ClusterIds = make([]int64, 100)
+	binding.Snapshot.GetVector().ClusterGroupIds = make([]int64, 100)
 	for i := range 100 {
-		binding.Snapshot.ClusterIds[i] = int64(1000 + i)
-		binding.Snapshot.ClusterGroupIds[i] = int64(17 + (i % 2))
+		binding.Snapshot.GetVector().ClusterIds[i] = int64(1000 + i)
+		binding.Snapshot.GetVector().ClusterGroupIds[i] = int64(17 + (i % 2))
 	}
 	head := &fakeHead{
 		labels:    make([]int64, 20),
@@ -280,17 +299,76 @@ func TestRouteProbeRatioPredicatesEmptySearchParamsAndRowGuard(t *testing.T) {
 	}
 	require.Empty(t, Route(context.Background(), []*Binding{binding}, req, skewed))
 
-	// Scalar filter predicates bypass head routing to avoid false pruning on selective filters.
+	// Strategy A: scalar filter predicates are routed via cluster head (relies on MCCC guardrail).
 	plan.GetVectorAnns().Predicates = &planpb.Expr{}
 	req.SerializedExprPlan, _ = proto.Marshal(&plan)
 	callsBefore := head.calls
-	require.Empty(t, Route(context.Background(), []*Binding{binding}, req, visible))
-	require.Equal(t, callsBefore, head.calls)
+	require.Len(t, Route(context.Background(), []*Binding{binding}, req, visible), 2)
+	require.Equal(t, callsBefore+1, head.calls)
 
 	// FLAT index_type in search_params bypasses head routing.
 	plan.GetVectorAnns().Predicates = nil
 	plan.GetVectorAnns().QueryInfo.SearchParams = `{"index_type":"FLAT"}`
 	req.SerializedExprPlan, _ = proto.Marshal(&plan)
+	callsBeforeFlat := head.calls
 	require.Empty(t, Route(context.Background(), []*Binding{binding}, req, visible))
-	require.Equal(t, callsBefore, head.calls)
+	require.Equal(t, callsBeforeFlat, head.calls)
+}
+
+func TestRouteMCCCZeroRowSkipAndDoublingGuardrail(t *testing.T) {
+	binding, req, _ := routeFixture(t, schemapb.DataType_FloatVector, "L2")
+	vec := binding.Snapshot.GetVector()
+	vec.ClusterIds = []int64{10, 20, 30, 40, 50, 60}
+	vec.ClusterGroupIds = []int64{17, 17, 17, 29, 29, 29}
+	// Cluster 0 has 0 live rows; cluster 1 has 2 rows; clusters 2..5 have 10 rows each.
+	binding.ClusterCounts = []int64{0, 2, 10, 10, 10, 10}
+
+	req.Nq = 1
+	req.Topk = 5
+	var ph commonpb.PlaceholderGroup
+	require.NoError(t, proto.Unmarshal(req.PlaceholderGroup, &ph))
+	ph.Placeholders[0].Values = ph.Placeholders[0].Values[:1]
+	req.PlaceholderGroup, _ = proto.Marshal(&ph)
+	var plan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(req.SerializedExprPlan, &plan))
+	plan.GetVectorAnns().QueryInfo.Topk = 5
+	req.SerializedExprPlan, _ = proto.Marshal(&plan)
+
+	// Head returns [0, 1] on probeK<=2 (only 2 live rows < topK=5), triggering doubling to probeK=4 which returns [0, 1, 2, 3].
+	dynamicHead := &dynamicProbeHead{
+		responses: map[int64][]int64{
+			2: {0, 1},
+			4: {0, 1, 2, 3},
+			5: {0, 1, 2, 3, 4},
+			6: {0, 1, 2, 3, 4, 5},
+		},
+	}
+	binding.Head = dynamicHead
+	visible := []Segment{
+		{ID: 11, Partition: 2, Group: 17, Rows: 12},
+		{ID: 12, Partition: 2, Group: 29, Rows: 30},
+	}
+	hints := Route(context.Background(), []*Binding{binding}, req, visible)
+	require.Len(t, hints, 2)
+	// Cluster 0 (MCCC=0) must be omitted from hints even though Head returned it!
+	require.NotContains(t, hints[11].Queries[0].ClusterIds, int64(10))
+	require.Contains(t, hints[11].Queries[0].ClusterIds, int64(20))
+	require.Contains(t, hints[11].Queries[0].ClusterIds, int64(30))
+}
+
+type dynamicProbeHead struct {
+	responses map[int64][]int64
+	calls     int
+}
+
+func (h *dynamicProbeHead) Search(_ context.Context, _ []byte, _ int64, probeK int64) ([]int64, []float32, error) {
+	h.calls++
+	labels, ok := h.responses[probeK]
+	if !ok {
+		labels = make([]int64, probeK)
+		for i := range labels {
+			labels[i] = int64(i)
+		}
+	}
+	return labels, make([]float32, len(labels)), nil
 }

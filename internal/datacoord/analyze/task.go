@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -52,6 +53,7 @@ type analyzeTask struct {
 	schema      *schemapb.CollectionSchema
 	meta        analyzeTaskMeta
 	analyzeMeta *AnalyzeMeta
+	onComplete  func(task *indexpb.AnalyzeTask)
 
 	resource taskresource.Cache
 }
@@ -71,6 +73,10 @@ func NewAnalyzeTask(t *indexpb.AnalyzeTask, mt analyzeTaskMeta, analyzeMeta *Ana
 	}
 
 	return task
+}
+
+func (at *analyzeTask) SetOnComplete(fn func(task *indexpb.AnalyzeTask)) {
+	at.onComplete = fn
 }
 
 func (at *analyzeTask) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {
@@ -146,6 +152,9 @@ func (at *analyzeTask) setJobInfo(result *workerpb.AnalyzeResult) error {
 	}
 	if stored := at.analyzeMeta.GetTask(at.GetTaskID()); stored != nil {
 		at.SetState(stored.GetState(), stored.GetFailReason())
+		if at.onComplete != nil && (stored.GetState() == indexpb.JobState_JobStateFinished || stored.GetState() == indexpb.JobState_JobStateFailed) {
+			at.onComplete(stored)
+		}
 	}
 	return nil
 }
@@ -194,8 +203,12 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		return
 	}
 
-	if task.GetMode() != clusteringpb.AnalyzeMode_TrainAndAssign && task.GetMode() != clusteringpb.AnalyzeMode_AssignOnly {
-		_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "missing Analyze mode; replan with a new task ID")
+	switch task.GetMode() {
+	case clusteringpb.AnalyzeMode_TrainAndAssign,
+		clusteringpb.AnalyzeMode_RefreshStats,
+		clusteringpb.AnalyzeMode_MeasureClusterScore:
+	default:
+		_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "missing or unsupported Analyze mode; replan with a new task ID")
 		return
 	}
 
@@ -211,7 +224,12 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		}
 	}
 
+	isStatsMode := task.GetMode() == clusteringpb.AnalyzeMode_RefreshStats || task.GetMode() == clusteringpb.AnalyzeMode_MeasureClusterScore
 	segmentStats := make(map[int64]*indexpb.SegmentStats, len(task.GetSegmentIDs()))
+	var refreshSegments []*datapb.CompactionSegmentBinlogs
+	if isStatsMode {
+		refreshSegments = make([]*datapb.CompactionSegmentBinlogs, 0, len(task.GetSegmentIDs()))
+	}
 	for _, segID := range task.GetSegmentIDs() {
 		info := at.meta.GetHealthySegment(context.TODO(), segID)
 		if info == nil {
@@ -224,6 +242,27 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 			return
 		}
 		segmentStats[segID] = stats
+		if isStatsMode {
+			refreshSegments = append(refreshSegments, &datapb.CompactionSegmentBinlogs{
+				SegmentID:              info.GetID(),
+				CollectionID:           info.GetCollectionID(),
+				PartitionID:            info.GetPartitionID(),
+				Level:                  info.GetLevel(),
+				ClusterGroupId:         info.GetClusterGroupId(),
+				ClusterFieldId:         info.GetClusterFieldId(),
+				ClusterStatsLogs:       info.GetClusterStatsLogs(),
+				ClusterSnapshotVersion: info.GetClusterSnapshotVersion(),
+				InsertChannel:          info.GetInsertChannel(),
+				FieldBinlogs:           info.GetBinlogs(),
+				Field2StatslogPaths:    info.GetStatslogs(),
+				Deltalogs:              info.GetDeltalogs(),
+				IsSorted:               info.GetIsSorted(),
+				IsSortedByNamespace:    info.GetIsSortedByNamespace(),
+				StorageVersion:         info.GetStorageVersion(),
+				Manifest:               info.GetManifestPath(),
+				CommitTimestamp:        info.GetCommitTimestamp(),
+			})
+		}
 	}
 
 	if err := at.UpdateVersion(nodeID); err != nil {
@@ -233,24 +272,34 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 
 	field := typeutil.GetFieldByID(schema, task.GetFieldID())
 	req := &workerpb.AnalyzeRequest{
-		ClusterID:         Params.CommonCfg.ClusterPrefix.GetValue(),
-		TaskID:            at.GetTaskID(),
-		CollectionID:      task.CollectionID,
-		PartitionID:       task.PartitionID,
-		FieldID:           task.FieldID,
-		FieldName:         task.FieldName,
-		FieldType:         task.FieldType,
-		Field:             field,
-		SegmentStats:      segmentStats,
-		Dim:               task.Dim,
-		Version:           at.GetVersion(),
-		StorageConfig:     meta.CreateStorageConfig(),
-		Mode:              task.GetMode(),
-		ExpectedSnapshot:  task.GetExpectedSnapshot(),
-		NumClusters:       task.GetNumClusters(),
-		MetricType:        task.GetMetricType(),
-		MaxTrainSizeRatio: Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat(),
-		TaskSlot:          Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64(),
+		ClusterID:            Params.CommonCfg.ClusterPrefix.GetValue(),
+		TaskID:               at.GetTaskID(),
+		CollectionID:         task.CollectionID,
+		PartitionID:          task.PartitionID,
+		FieldID:              task.FieldID,
+		FieldName:            task.FieldName,
+		FieldType:            task.FieldType,
+		Field:                field,
+		SegmentStats:         segmentStats,
+		Dim:                  task.Dim,
+		Version:              at.GetVersion(),
+		StorageConfig:        meta.CreateStorageConfig(),
+		Mode:                 task.GetMode(),
+		ExpectedSnapshot:     task.GetExpectedSnapshot(),
+		CandidateSnapshot:    task.GetCandidateSnapshot(),
+		ChangedGroupIds:      task.GetChangedGroupIds(),
+		SampleRatio:          task.GetSampleRatio(),
+		ScoreDriftTolerance:  Params.DataCoordCfg.ClusterIndexScoreDriftTolerance.GetAsFloat(),
+		CollectionTtlSeconds: task.GetCollectionTtlSeconds(),
+		TtlFieldId:           task.GetTtlFieldId(),
+		Schema:               schema,
+		TrainSampleRatio:     Params.DataCoordCfg.ClusterIndexTrainSampleRatio.GetAsFloat(),
+		Channel:              task.GetChannel(),
+		RefreshSegments:      refreshSegments,
+		NumClusters:          task.GetNumClusters(),
+		MetricType:           task.GetMetricType(),
+		MaxTrainSizeRatio:    Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat(),
+		TaskSlot:             Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64(),
 	}
 
 	if field != nil {

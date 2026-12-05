@@ -97,40 +97,40 @@ func goWriteClusterHeadFile(h C.uintptr_t, cName *C.char, data *C.uint8_t, size 
 	return 1
 }
 
-// Build indexes the typed centroids used for snapshot.CentroidsFile in snapshot
+// Build indexes the MCCN binary centroids used for snapshot.Vector.CentroidsFile in snapshot
 // offset order and writes Knowhere BinarySet files directly under <prefix>/head/.
-func Build(ctx context.Context, cm BlobWriter, snapshot *clusteringpb.ClusterStatsSnapshot, centroids *clusteringpb.ClusteringCentroidsStats, prefix string) ([]string, error) {
+func Build(ctx context.Context, cm BlobWriter, snapshot *clusteringpb.ClusterStatsSnapshot, centroidsMCCN []byte, prefix string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if snapshot == nil || cm == nil || prefix == "" || centroids == nil {
+	if snapshot == nil || snapshot.GetVector() == nil || cm == nil || prefix == "" || len(centroidsMCCN) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("missing cluster head build metadata")
 	}
 	headPrefix := strings.TrimSuffix(prefix, "/") + "/head/"
 	candidate := proto.Clone(snapshot).(*clusteringpb.ClusterStatsSnapshot)
-	if len(candidate.HeadIndexFiles) == 0 {
-		candidate.HeadIndexFiles = []string{headPrefix + "placeholder"}
+	vec := candidate.GetVector()
+	if len(vec.HeadIndexFiles) == 0 {
+		vec.HeadIndexFiles = []string{headPrefix + "placeholder"}
 	}
-	if candidate.ClusterCountFile == "" {
-		candidate.ClusterCountFile = strings.TrimSuffix(prefix, "/") + "/cluster_count"
+	if vec.ClusterCountFile == "" {
+		vec.ClusterCountFile = strings.TrimSuffix(prefix, "/") + "/cluster_count"
 	}
 	if err := clusterutil.ValidateSnapshot(candidate); err != nil {
 		return nil, err
 	}
-	if len(centroids.GetCentroids()) != len(snapshot.GetClusterIds()) {
-		return nil, merr.WrapErrDataIntegrityMsg("head centroid/key count mismatch")
+	hdr, _, err := clusterutil.UnmarshalCentroidsMCCN(centroidsMCCN)
+	if err != nil {
+		return nil, err
+	}
+	if hdr.Count != int64(len(vec.GetClusterIds())) || hdr.Dim != vec.GetDim() || hdr.DataType != candidate.GetDataType() {
+		return nil, merr.WrapErrDataIntegrityMsg("head centroid/key geometry mismatch")
+	}
+	if int64(len(centroidsMCCN)) != vec.GetCentroidsFileSize() {
+		return nil, merr.WrapErrDataIntegrityMsg("head centroid file size differs from snapshot")
 	}
 	meta, err := proto.Marshal(candidate)
 	if err != nil {
 		return nil, err
-	}
-	// Strip optional num_in_centroid if caller passed a fresh copy whose size matches snapshot.CentroidsFileSize.
-	keys, err := proto.Marshal(centroids)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(keys)) != snapshot.GetCentroidsFileSize() {
-		return nil, merr.WrapErrDataIntegrityMsg("head centroid file size differs from snapshot")
 	}
 	collector := &headWriteCollector{ctx: ctx, cm: cm, prefix: headPrefix}
 	handle := cgo.NewHandle(collector)
@@ -139,7 +139,7 @@ func Build(ctx context.Context, cm BlobWriter, snapshot *clusteringpb.ClusterSta
 	defer guard.Close()
 	buildErr := consume(C.buildHead(
 		bytesPtr(meta), C.uint64_t(len(meta)),
-		bytesPtr(keys), C.uint64_t(len(keys)), guard.Source(), C.uintptr_t(handle)))
+		bytesPtr(centroidsMCCN), C.uint64_t(len(centroidsMCCN)), guard.Source(), C.uintptr_t(handle)))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -174,7 +174,11 @@ func Load(ctx context.Context, cm storage.ChunkManager, snapshot *clusteringpb.C
 	if err := clusterutil.ValidateSnapshot(snapshot); err != nil {
 		return nil, err
 	}
-	files := snapshot.GetHeadIndexFiles()
+	vec := snapshot.GetVector()
+	if vec == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("cluster head Load requires vector snapshot")
+	}
+	files := vec.GetHeadIndexFiles()
 	if len(files) == 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("missing cluster head files")
 	}
@@ -219,8 +223,8 @@ func Load(ctx context.Context, cm storage.ChunkManager, snapshot *clusteringpb.C
 		return nil, err
 	}
 	index := &Index{
-		rows:     int64(len(snapshot.GetClusterIds())),
-		dim:      snapshot.GetDim(),
+		rows:     int64(len(vec.GetClusterIds())),
+		dim:      vec.GetDim(),
 		dataType: snapshot.GetDataType(),
 		byteSize: totalBytes,
 	}

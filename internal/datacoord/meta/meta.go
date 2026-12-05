@@ -55,7 +55,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -150,13 +149,14 @@ type Meta struct {
 	//   - supersededSegmentToGroup: superseded (parent)      -> groupID
 	//   - segmentChangeSuccessors: predecessor groupID -> number of persisted
 	//     successor groups; a predecessor cannot be deleted while this is nonzero.
-	segmentChangeGroups map[int64]*model.SegmentChangeGroup
-	// Destinations of private Sorts are protected while workers upload before SegmentInfo exists.
-	clusterPendingSortOutputs map[int64]struct{}
-	clusterOutputOwners       map[int64]int64
-	stagedSegmentToGroup      map[int64]int64
-	supersededSegmentToGroup  map[int64]int64
-	segmentChangeSuccessors   map[int64]int
+	segmentChangeGroups      map[int64]*model.SegmentChangeGroup
+	stagedSegmentToGroup     map[int64]int64
+	supersededSegmentToGroup map[int64]int64
+	segmentChangeSuccessors  map[int64]int
+
+	clusterHealthMu sync.RWMutex
+	clusterHealth   map[ClusterScopeKey]*clusteringpb.ClusterGroupHealth
+	clusterTurnover *ScopeTurnoverTracker
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -285,11 +285,8 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 		return nil, loadErr
 	}
 	mt.segmentChangeGroups = scg
-	for _, g := range scg {
-		mt.indexPendingClusterSortsLocked(g)
-		if g.HasCluster() && !g.ClusterDropped() {
-			mt.indexClusterOutputsLocked(g.GroupID, g.ClusterOwnedOutputIDs())
-		}
+	if err := mt.initClusterHealth(ctx); err != nil {
+		return nil, err
 	}
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
@@ -815,6 +812,7 @@ func (m *Meta) UpdateSegment(segmentID int64, operators ...SegmentOperator) erro
 type UpdateSegmentPack struct {
 	clusterState        *model.ClusterChangeState
 	clusterOutputGroups map[int64]struct{}
+	clusterOutputScalar bool
 	Meta                *Meta
 	// locks, if not nil, takes the writer lock of each segment the pack reads.
 	locks    *segmentLockSet
@@ -2087,6 +2085,7 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
+	m.recordDeltalogTurnover(committedUpdates)
 	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
 	return committedUpdates, nil
@@ -2172,6 +2171,7 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 	if updatePack != nil {
 		// update memory status
 		updates = lo.Values(updatePack.Segments)
+		m.recordDeltalogTurnover(updates)
 		m.publishUpdatedSegments(updates)
 	}
 	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
@@ -2772,44 +2772,86 @@ func (m *Meta) clusterCompactionOutputs(t *datapb.CompactionTask, result *datapb
 	return compactToSegInfos, newOutputs, nil
 }
 
-// MaterializeClusterWorkerResult registers every physical output against the
-// reservation as a single worker result, including an entirely deleted input.
-func (m *Meta) MaterializeClusterWorkerResult(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (*model.SegmentChangeGroup, error) {
-	g, err := m.GetCompactionChangeGroup(t)
-	if err != nil {
-		return nil, err
-	}
-	if g == nil || result.GetPlanID() != t.GetPlanID() || result.GetState() != datapb.CompactionTaskState_completed {
-		return nil, merr.WrapErrDataIntegrityMsg("missing or stale cluster worker result for plan %d", t.GetPlanID())
-	}
-	driftPath := result.GetClusterDriftPartialPath()
-	producedDelta := result.GetProducedClusterDelta()
-	if producedDelta != nil {
-		if t.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AssignOnly {
-			return nil, merr.WrapErrDataIntegrityMsg("unexpected produced cluster delta on non-AssignOnly plan %d", t.GetPlanID())
-		}
-		if err := clusterutil.ValidateDeltaRef(producedDelta); err != nil {
-			return nil, err
-		}
-		if _, deltaID, _, ok := metautil.ParseClusterDeltaPath(m.CompactionStorageRoot(), producedDelta.GetPath()); !ok || deltaID != t.GetPlanID() {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid worker cluster delta path %q for plan %d", producedDelta.GetPath(), t.GetPlanID())
-		}
-		driftPath = ""
-	} else if driftPath != "" {
-		planID, _, ok := metautil.ParseClusterDriftPartialPath(m.CompactionStorageRoot(), driftPath)
-		if !ok || planID != t.GetPlanID() || t.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AssignOnly {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid worker cluster drift partial path %q for plan %d", driftPath, t.GetPlanID())
-		}
+// StageClusterCompactionResult creates the post-hoc SegmentChangeGroup once
+// after a ClusterCompaction or ClusterShuffleCompaction worker succeeds.
+func (m *Meta) StageClusterCompactionResult(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (*model.SegmentChangeGroup, error) {
+	if result.GetPlanID() != t.GetPlanID() || result.GetState() != datapb.CompactionTaskState_completed {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster worker result for plan %d", t.GetPlanID())
 	}
 	outputs, _, err := m.clusterCompactionOutputs(t, result)
 	if err != nil {
 		return nil, err
 	}
-	var decidedSnapshot *clusteringpb.ClusterSnapshotRef
-	if result.GetClusterSnapshotDecided() {
-		decidedSnapshot = result.GetPublishedClusterSnapshot()
+	isShuffle := t.GetType() == datapb.CompactionType_ClusterShuffleCompaction
+	source := model.SegmentChangeSourceClustering
+	kind := model.ClusterChangeKindTopologyReplace
+	var topoVer int64
+	var publishedSnap *clusteringpb.ClusterSnapshotRef
+	if isShuffle {
+		source = model.SegmentChangeSourceClusterShuffle
+		kind = model.ClusterChangeKindShuffle
+		topoVer = clusterutil.EffectiveRefTopologyVersion(t.GetExpectedSnapshot())
+	} else {
+		if result.GetClusterSnapshotDecided() {
+			publishedSnap = result.GetPublishedClusterSnapshot()
+		} else {
+			publishedSnap = t.GetCandidateSnapshot()
+		}
+		if publishedSnap != nil {
+			topoVer = clusterutil.EffectiveRefTopologyVersion(publishedSnap)
+		}
 	}
-	return m.MaterializeClusterAttemptWithResult(ctx, g, outputs, driftPath, producedDelta, result.GetClusterSnapshotDecided(), decidedSnapshot)
+	expectedSnap := t.GetExpectedSnapshot()
+	if expectedSnap != nil {
+		expectedSnap = proto.Clone(expectedSnap).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if publishedSnap != nil {
+		publishedSnap = proto.Clone(publishedSnap).(*clusteringpb.ClusterSnapshotRef)
+	}
+	g := &model.SegmentChangeGroup{
+		GroupID:              t.GetPlanID(),
+		SourceJobID:          t.GetPlanID(),
+		Source:               source,
+		CollectionID:         t.GetCollectionID(),
+		PartitionID:          t.GetPartitionID(),
+		VChannel:             t.GetChannel(),
+		SupersededSegmentIDs: append([]int64(nil), t.GetInputSegments()...),
+		Cluster: &model.ClusterChangeState{
+			Kind:            kind,
+			TopologyVersion: topoVer,
+			ClusterScope: &clusteringpb.ClusterScope{
+				CollectionId: t.GetCollectionID(),
+				PartitionId:  t.GetPartitionID(),
+				Channel:      t.GetChannel(),
+				FieldId:      t.GetClusteringKeyField().GetFieldID(),
+			},
+			ExpectedSnapshot:  expectedSnap,
+			PublishedSnapshot: publishedSnap,
+			RepairGroupIDs:    append([]int64(nil), t.GetClusterRepairGroupIds()...),
+			FullRetrain:       !isShuffle && expectedSnap != nil,
+		},
+	}
+	for _, out := range outputs {
+		g.NewSegmentIDs = append(g.NewSegmentIDs, out.GetID())
+		out.IsInvisible = true
+	}
+	if existing := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID); existing != nil {
+		return existing, nil
+	}
+	staged, _, err := m.StageAdmittedChange(ctx, g, true, func(pack *UpdateSegmentPack) bool {
+		for _, out := range outputs {
+			pack.Segments[out.GetID()] = out.Clone()
+			pack.Increments[out.GetID()] = metastore.BinlogsIncrement{Segment: out.SegmentInfo}
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range t.GetInputSegments() {
+		m.Segments.SetIsCompacting(id, true)
+	}
+	return staged, nil
 }
 func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
 	compactToSegInfos, newOutputs, err := m.clusterCompactionOutputs(t, result)
@@ -2961,7 +3003,7 @@ func (m *Meta) completeMixCompactionMutation(
 	if m.canStageCompactionOutputs(t, compactToSegments) {
 		// Persist outputs and their group together. Originals remain live and
 		// reserved until the inspector commits the group's publication.
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments, result.GetProducedClusterDelta()); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments); err != nil {
 			return nil, err
 		}
 		return compactToSegments, nil
@@ -3511,7 +3553,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// enclosing producer registers the final publication group.
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && !oldSegment.GetIsImporting() &&
 		(!oldSegment.GetCreatedByCompaction() || !oldSegment.GetIsInvisible()) {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}, nil); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{segment}, nil
@@ -3807,7 +3849,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		newSegment.DroppedAt = uint64(time.Now().UnixNano())
 	}
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}, nil); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{newSegment}, nil

@@ -50,7 +50,7 @@ type ClusterOwnership struct {
 	handle C.CClusterOwnership
 }
 
-// OpenClusterOwnership loads a serialized ClusteringCentroidsStats. The caller
+// OpenClusterOwnership loads serialized MCCN centroid bytes. The caller
 // can release the serialized bytes once Open returns.
 func OpenClusterOwnership(centroids []byte, fieldType schemapb.DataType, metric, clusterType string) (*ClusterOwnership, error) {
 	if strings.IndexByte(metric, 0) >= 0 || strings.IndexByte(clusterType, 0) >= 0 {

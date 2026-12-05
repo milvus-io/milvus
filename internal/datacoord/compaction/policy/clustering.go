@@ -40,12 +40,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ClusteringCompactionPolicy struct {
 	indexMeta          *index.IndexMeta
-	score              ScoreTracker
 	Meta               *meta.Meta
 	CompactionTaskMeta *ctask.CompactionTaskMeta
 	partitionStatsMeta *partitionstats.PartitionStatsMeta
@@ -78,7 +76,8 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 	collections := policy.Meta.CollectionsForPreparation(ctx)
 
 	events := make(map[CompactionTriggerType][]view.CompactionView, 0)
-	views := make([]view.CompactionView, 0)
+	clusteringViews := make([]view.CompactionView, 0)
+	shuffleViews := make([]view.CompactionView, 0)
 	for _, collection := range collections {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -103,9 +102,18 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 			// not throw this error because no need to fail because of one collection
 			mlog.Warn(ctx, "fail to trigger collection clustering compaction", mlog.FieldCollectionID(collection.ID), mlog.Err(err))
 		}
-		views = append(views, collectionViews...)
+		for _, cv := range collectionViews {
+			if csv, ok := cv.(*ClusteringSegmentsView); ok && csv.ClusterPlan != nil && csv.ClusterPlan.IsShuffle {
+				shuffleViews = append(shuffleViews, cv)
+			} else {
+				clusteringViews = append(clusteringViews, cv)
+			}
+		}
 	}
-	events[TriggerTypeClustering] = views
+	events[TriggerTypeClustering] = clusteringViews
+	if len(shuffleViews) > 0 {
+		events[TriggerTypeClusterShuffle] = shuffleViews
+	}
 	return events, nil
 }
 
@@ -153,8 +161,10 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, nil
 	}
 
+	isClusterIndexManaged := (clusterutil.IsVectorClusterDataType(clusteringKeyField.GetDataType()) && !clusteringKeyField.GetNullable()) ||
+		(clusterutil.IsScalarClusterDataType(clusteringKeyField.GetDataType()) && Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool())
 	compacting, triggerID := policy.CollectionIsClusteringCompacting(collection.ID)
-	if compacting && !typeutil.IsVectorType(clusteringKeyField.GetDataType()) {
+	if compacting && !isClusterIndexManaged {
 		log.Info(ctx, "collection is clustering compacting", mlog.Int64("triggerID", triggerID))
 		return nil, triggerID, nil
 	}
@@ -183,9 +193,9 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		log := mlog.With(mlog.FieldPartitionID(group.PartitionID), mlog.String("channel", group.ChannelName))
 
 		scope := &clusteringpb.ClusterScope{CollectionId: collectionID, PartitionId: group.PartitionID, Channel: group.ChannelName, FieldId: clusteringKeyField.GetFieldID()}
-		batches, globalPlan, managed, err := policy.selectGlobalInputs(ctx, collection, clusteringKeyField, scope, group.Segments, manual)
+		batches, plans, managed, err := policy.selectClusterIndexInputs(ctx, collection, clusteringKeyField, scope, group.Segments, manual)
 		if err != nil {
-			log.Warn(ctx, "failed to select global cluster inputs", mlog.Err(err))
+			log.Warn(ctx, "failed to select cluster index inputs", mlog.Err(err))
 			continue
 		}
 		if (!managed && compacting) || (managed && len(batches) == 0) {
@@ -218,14 +228,18 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			}
 		}
 
-		for _, selected := range batches {
+		for i, selected := range batches {
 			if len(selected) == 0 {
 				continue
+			}
+			var clusterPlan *ClusterIndexPlan
+			if i < len(plans) {
+				clusterPlan = plans[i]
 			}
 			segmentViews := view.GetViewsByInfo(selected...)
 			cv := &ClusteringSegmentsView{
 				Label:              segmentViews[0].Label,
-				GlobalPlan:         globalPlan,
+				ClusterPlan:        clusterPlan,
 				Segments:           segmentViews,
 				ClusteringKeyField: clusteringKeyField,
 				CollectionTTL:      collectionTTL,
@@ -374,7 +388,7 @@ func TriggerClusteringCompactionPolicy(ctx context.Context, partitionStatsMeta *
 var _ view.CompactionView = (*ClusteringSegmentsView)(nil)
 
 type ClusteringSegmentsView struct {
-	GlobalPlan         *GlobalClusterPlan
+	ClusterPlan        *ClusterIndexPlan
 	Label              *view.CompactionGroupLabel
 	Segments           []*view.SegmentView
 	ClusteringKeyField *schemapb.FieldSchema

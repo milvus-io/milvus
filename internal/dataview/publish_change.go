@@ -43,14 +43,10 @@ type ChangeGroupDataViewEvent struct {
 	ClusterPlanID            int64
 	ExpectedClusterSnapshot  *clusteringpb.ClusterSnapshotRef
 	PublishedClusterSnapshot *clusteringpb.ClusterSnapshotRef
-	// Frozen sources exclude private zero-row outputs retired by this write.
-	ClusterSourceIDs           []int64
-	ClusterTopologyVersion     int64
-	ClusterDeltaScope          *clusteringpb.ClusterScope
-	ProducedClusterDelta       *clusteringpb.ClusterDeltaRef
-	ConsumedClusterDeltaIDs    []int64
-	ClusterClearDeltas         bool
-	ClusterDeltaAppendOptional bool
+	// Source segment IDs verified live in scope on commit.
+	ClusterSourceIDs       []int64
+	ClusterTopologyVersion int64
+	ClusterScope           *clusteringpb.ClusterScope
 }
 
 // PublishChange builds the post-batch-publish DataView snapshot while holding

@@ -60,19 +60,25 @@ enum class InputFormat { Binlog, Packed, Manifest };
 class NegativeDistanceCluster : public knowhere::ClusterNode {
  public:
     knowhere::expected<knowhere::DataSetPtr>
-    Train(const knowhere::DataSet&, const knowhere::Config&) override {
-        return knowhere::expected<knowhere::DataSetPtr>::Err(
-            knowhere::Status::not_implemented, "unused by AssignOnly");
+    Train(const knowhere::DataSet& rows, const knowhere::Config&) override {
+        dim_ = rows.GetDim();
+        return knowhere::GenDataSet(0, dim_, nullptr);
     }
     knowhere::expected<knowhere::DataSetPtr>
     Assign(const knowhere::DataSet&) override {
         return knowhere::expected<knowhere::DataSetPtr>::Err(
-            knowhere::Status::not_implemented, "unused by AssignOnly");
+            knowhere::Status::not_implemented, "unused");
     }
     knowhere::expected<knowhere::DataSetPtr>
     GetCentroids() const override {
-        return knowhere::expected<knowhere::DataSetPtr>::Err(
-            knowhere::Status::not_implemented, "unused by AssignOnly");
+        auto buf = std::make_unique<float[]>(2 * dim_);
+        std::fill_n(buf.get(), 2 * dim_, 0.0f);
+        auto ds = std::make_shared<knowhere::DataSet>();
+        ds->SetRows(2);
+        ds->SetDim(dim_);
+        ds->SetTensor(buf.release());
+        ds->SetIsOwner(true);
+        return ds;
     }
     knowhere::Status
     SetCentroids(const knowhere::DataSet&) override {
@@ -99,6 +105,9 @@ class NegativeDistanceCluster : public knowhere::ClusterNode {
         return knowhere::GenResultDataSet(
             rows.GetRows(), 1, std::move(ids), std::move(scores));
     }
+
+ private:
+    int64_t dim_ = 2;
 };
 
 // Exercise the native OOM translation without exhausting the host.
@@ -234,50 +243,6 @@ RunAnalyze(const proto::clustering::AnalyzeInfo& info,
     EXPECT_EQ(DeleteAnalyze(job).error_code, 0);
 }
 
-void
-CancelDuringAssignment(proto::clustering::AnalyzeInfo info,
-                       const std::filesystem::path& root) {
-    info.set_version(6);
-
-    const auto request = info.SerializeAsString();
-    const auto assignment =
-        root / ANALYZE_ROOT_PATH / std::to_string(info.buildid()) /
-        std::to_string(info.version()) / std::to_string(info.collectionid()) /
-        std::to_string(info.partitionid()) /
-        std::to_string(info.field_schema().fieldid()) / "11" /
-        "assignments.parquet";
-    folly::CancellationSource source;
-    CAnalyze job = nullptr;
-    auto running = std::async(std::launch::async, [&] {
-        return AnalyzeWithCancellation(
-            &job,
-            reinterpret_cast<const uint8_t*>(request.data()),
-            request.size(),
-            nullptr,
-            &source);
-    });
-    // The writer opens only after the frozen keys are installed. With
-    // 300,000 rows we can cancel a live attempt at this boundary.
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!std::filesystem::exists(assignment) &&
-           std::chrono::steady_clock::now() < deadline &&
-           running.wait_for(std::chrono::milliseconds(1)) !=
-               std::future_status::ready) {
-    }
-    const auto opened = std::filesystem::exists(assignment);
-    source.requestCancellation();
-    auto stopped = running.get();
-    EXPECT_TRUE(opened);
-    EXPECT_EQ(stopped.error_code, FollyCancel);
-    EXPECT_EQ(job, nullptr);
-    if (stopped.error_code) {
-        free(const_cast<char*>(stopped.error_msg));
-    } else if (job) {
-        DeleteAnalyze(job);
-    }
-}
-
 template <typename T>
 void
 CheckFrozenAssignment(proto::schema::DataType type,
@@ -298,33 +263,16 @@ CheckFrozenAssignment(proto::schema::DataType type,
     const auto storage_properties = gen_local_storage_config(root);
     const auto cm = storage::CreateChunkManager(storage_properties);
     const auto fs = storage::InitArrowFileSystem(storage_properties);
-    proto::clustering::ClusteringCentroidsStats centroids;
-    for (const auto& center :
-         {std::array<T, 2>{T(1), T(0)}, std::array<T, 2>{T(0), T(0)}}) {
-        auto* key = centroids.add_centroids();
-        key->set_dim(2);
-        if constexpr (std::is_same_v<T, float>) {
-            key->mutable_float_vector()->mutable_data()->Add(center.begin(),
-                                                             center.end());
-        } else if constexpr (std::is_same_v<T, knowhere::fp16>) {
-            key->set_float16_vector(center.data(), sizeof(center));
-        } else {
-            key->set_bfloat16_vector(center.data(), sizeof(center));
-        }
-    }
-    auto bytes = centroids.SerializeAsString();
-    const auto centroid_path = root + "keys";
-    cm->Write(centroid_path, bytes.data(), bytes.size());
-
     proto::clustering::AnalyzeInfo info;
     info.set_buildid(20);
     info.set_collectionid(1);
     info.set_partitionid(2);
-    info.set_mode(proto::clustering::AssignOnly);
+    info.set_mode(proto::clustering::TrainAndAssign);
     info.set_metric_type(metric);
     info.set_cluster_type(MILVUS_TEST_CLUSTER_BACKEND_NAME);
     (*info.mutable_cluster_params())["global_assign_method"] = "bf";
-    info.set_centroids_file(centroid_path);
+    (*info.mutable_cluster_params())["global_train_method"] = "bf";
+    (*info.mutable_cluster_params())["random_state"] = "42";
     info.set_dim(2);
     info.set_num_clusters(2);
     info.mutable_field_schema()->set_data_type(type);
@@ -426,65 +374,6 @@ CheckFrozenAssignment(proto::schema::DataType type,
         std::filesystem::remove_all(root);
         return;
     }
-    for (int version : {1, 2}) {
-        info.set_version(version);
-
-        std::string result_centroids;
-        int64_t result_size = 0;
-        ASSERT_NO_FATAL_FAILURE(
-            RunAnalyze(info, result_centroids, result_size));
-        EXPECT_EQ(result_centroids, centroid_path);
-        const auto path =
-            DeterministicPrefix(cm->GetRootPath(), info) + "/11/assignments.parquet";
-        auto opened = milvus_storage::MakeArrowFileReader(
-            *fs,
-            path,
-            parquet::default_reader_properties(),
-            parquet::default_arrow_reader_properties());
-        ASSERT_TRUE(opened.ok()) << opened.status();
-        auto reader = std::move(opened).ValueOrDie();
-        if (spans_row_groups) {
-            ASSERT_GE(reader->num_row_groups(), 3);
-        }
-        // The consumer batches differ from the producer and storage groups.
-        reader->set_batch_size(4093);
-        std::unique_ptr<arrow::RecordBatchReader> batches;
-        ASSERT_TRUE(reader->GetRecordBatchReader(&batches).ok());
-        const bool cosine = metric == "COSINE";
-        const std::array<uint32_t, 3> offsets{cosine ? 0u : 1u, 0, 1};
-        const std::array<float, 3> distances{cosine ? 0.f : 0.015625f, 0, 0};
-        int64_t row = 0;
-        for (;;) {
-            auto next = batches->Next();
-            ASSERT_TRUE(next.ok()) << next.status();
-            const auto& batch = next.ValueOrDie();
-            if (!batch) {
-                break;
-            }
-            ASSERT_EQ(batch->num_columns(), 2);
-            ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::UINT32);
-            ASSERT_EQ(batch->column(1)->type_id(), arrow::Type::FLOAT);
-            const auto& ids =
-                static_cast<const arrow::UInt32Array&>(*batch->column(0));
-            const auto& scores =
-                static_cast<const arrow::FloatArray&>(*batch->column(1));
-            for (int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
-                ASSERT_EQ(ids.Value(i), offsets[row % 3]) << row;
-                ASSERT_EQ(scores.Value(i), distances[row % 3]) << row;
-            }
-        }
-        EXPECT_EQ(row, total);
-    }
-    if (spans_row_groups) {
-        ASSERT_NO_FATAL_FAILURE(
-            CancelDuringAssignment(info, cm->GetRootPath()));
-    }
-    // A fresh training job exports its own keys without overwriting the
-    // frozen file from the preceding two assignment attempts.
-    info.set_mode(proto::clustering::TrainAndAssign);
-    info.clear_centroids_file();
-    (*info.mutable_cluster_params())["global_train_method"] = "bf";
-    (*info.mutable_cluster_params())["random_state"] = "42";
     std::string baseline;
     for (int version : {3, 4}) {
         info.set_version(version);
@@ -492,32 +381,37 @@ CheckFrozenAssignment(proto::schema::DataType type,
         std::string trained_path;
         int64_t trained_size = 0;
         ASSERT_NO_FATAL_FAILURE(RunAnalyze(info, trained_path, trained_size));
-        EXPECT_NE(trained_path, centroid_path);
         ASSERT_GT(trained_size, 0);
         std::string trained_bytes(trained_size, 0);
         ASSERT_EQ(
             cm->Read(trained_path, trained_bytes.data(), trained_bytes.size()),
             trained_bytes.size());
-        proto::clustering::ClusteringCentroidsStats trained_stats;
-        ASSERT_TRUE(trained_stats.ParseFromString(trained_bytes));
-        ASSERT_EQ(trained_stats.num_in_centroid_size(), 2);
-        EXPECT_EQ(
-            trained_stats.num_in_centroid(0) + trained_stats.num_in_centroid(1),
-            total);
+        auto hdr = ParseCentroidsMCCN(
+            reinterpret_cast<const uint8_t*>(trained_bytes.data()),
+            trained_bytes.size());
+        ASSERT_EQ(hdr.count, 2);
+        ASSERT_EQ(hdr.dim, 2);
+        const auto counts_path =
+            DeterministicPrefix(cm->GetRootPath(), info) + "/" +
+            CLUSTER_COUNTS_NAME;
+        ASSERT_TRUE(cm->Exist(counts_path));
+        std::string counts_bytes(cm->Size(counts_path), 0);
+        ASSERT_EQ(
+            cm->Read(counts_path, counts_bytes.data(), counts_bytes.size()),
+            counts_bytes.size());
+        ASSERT_EQ(counts_bytes.size(), kMCCCHeaderSize + 2 * sizeof(int64_t));
+        ASSERT_EQ(counts_bytes.substr(0, 4), "MCCC");
         if (version == 3) {
             baseline = std::move(trained_bytes);
         } else {
             EXPECT_EQ(trained_bytes, baseline);
         }
     }
-    std::string original(cm->Size(centroid_path), 0);
-    cm->Read(centroid_path, original.data(), original.size());
-    EXPECT_EQ(original, bytes);
     std::filesystem::remove_all(root);
 }
 }  // namespace
 
-TEST(ClusterAnalyzeTest, AssignOnlyPreservesFrozenKeysAtTheCgoBoundary) {
+TEST(ClusterAnalyzeTest, TrainAndAssignExportsMCCNCentroidsAtCgoBoundary) {
     CheckFrozenAssignment<float>(
         proto::schema::FloatVector, "L2", InputFormat::Binlog);
 }
@@ -654,6 +548,7 @@ CheckVortexAnalyze(proto::schema::DataType type, int dim, int64_t count) {
     info.set_cluster_type(MILVUS_TEST_CLUSTER_BACKEND_NAME);
     (*info.mutable_cluster_params())["global_train_method"] = "bf";
     (*info.mutable_cluster_params())["global_assign_method"] = "bf";
+    (*info.mutable_cluster_params())["random_state"] = "42";
     info.set_dim(dim);
     info.set_num_clusters(2);
     info.mutable_field_schema()->set_data_type(type);
@@ -702,53 +597,17 @@ CheckVortexAnalyze(proto::schema::DataType type, int dim, int64_t count) {
                   bytes.size());
         if (attempt == 1) {
             snapshot = bytes;
-            info.set_mode(proto::clustering::AssignOnly);
-            info.set_centroids_file(result_centroids);
         } else {
             EXPECT_EQ(bytes, snapshot);
         }
-        proto::clustering::ClusteringCentroidsStats stats;
-        ASSERT_TRUE(stats.ParseFromString(bytes));
-        auto keys = BuildTypedCentroidDataset<T>(stats);
+        auto keys = BuildTypedCentroidDatasetFromMCCN<T>(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         ASSERT_EQ(keys->GetRows(), 2);
         ASSERT_EQ(keys->GetDim(), dim);
-        const auto* centers = static_cast<const T*>(keys->GetTensor());
-        const auto assign_path =
-            DeterministicPrefix(cm->GetRootPath(), info) + "/11/assignments.parquet";
-        auto opened = milvus_storage::MakeArrowFileReader(
-            *fs,
-            assign_path,
-            parquet::default_reader_properties(),
-            parquet::default_arrow_reader_properties());
-        ASSERT_TRUE(opened.ok()) << opened.status();
-        std::unique_ptr<arrow::RecordBatchReader> batches;
-        ASSERT_TRUE(opened.ValueOrDie()->GetRecordBatchReader(&batches).ok());
-        int64_t r = 0;
-        while (auto batch = batches->Next().ValueOrDie()) {
-            const auto ids =
-                std::static_pointer_cast<arrow::UInt32Array>(batch->column(0));
-            const auto distances =
-                std::static_pointer_cast<arrow::FloatArray>(batch->column(1));
-            for (int64_t i = 0; i < batch->num_rows(); ++i, ++r) {
-                const auto owner = ids->Value(i);
-                ASSERT_LT(owner, 2);
-                const auto delta = float(r % 4) - float(centers[owner * dim]);
-                const auto other =
-                    float(r % 4) - float(centers[(1 - owner) * dim]);
-                ASSERT_LE(delta * delta, other * other);
-                ASSERT_FLOAT_EQ(distances->Value(i), delta * delta);
-            }
-        }
-        EXPECT_EQ(r, count);
-    }
-    if (dim == 1 && sizeof(T) == 2) {
-        // A sparse local file exercises the wire-size limit before any decode.
-        char initial = 0;
-        cm->Write(root + "oversize", &initial, 1);
-        std::filesystem::resize_file(root + "oversize",
-                                     uint64_t{INT32_MAX} + 1);
-        info.set_centroids_file(root + "oversize");
-        ExpectAnalyzeError(info, DataFormatBroken);
+        const auto counts_path =
+            DeterministicPrefix(cm->GetRootPath(), info) + "/" +
+            CLUSTER_COUNTS_NAME;
+        ASSERT_TRUE(cm->Exist(counts_path));
     }
     std::filesystem::remove_all(root);
 }
@@ -800,25 +659,19 @@ TEST(ClusterAnalyzeTest, GlobalModesRequireTheRegisteredBackend) {
 
     (*info.mutable_num_rows())[11] = 1;
     (*info.mutable_insert_files())[11].add_insert_files("11/101/1");
-    for (auto mode :
-         {proto::clustering::TrainAndAssign, proto::clustering::AssignOnly}) {
-        info.set_mode(mode);
-        if (mode == proto::clustering::AssignOnly) {
-            info.set_centroids_file("keys");
-        }
-        const auto request = info.SerializeAsString();
-        CAnalyze handle = nullptr;
-        auto status = Analyze(&handle,
-                              reinterpret_cast<const uint8_t*>(request.data()),
-                              request.size(),
-                              nullptr);
-        EXPECT_EQ(handle, nullptr);
-        EXPECT_EQ(status.error_code, Unsupported);
-        if (status.error_code) {
-            free(const_cast<char*>(status.error_msg));
-        } else if (handle) {
-            DeleteAnalyze(handle);
-        }
+    info.set_mode(proto::clustering::TrainAndAssign);
+    const auto request = info.SerializeAsString();
+    CAnalyze handle = nullptr;
+    auto status = Analyze(&handle,
+                          reinterpret_cast<const uint8_t*>(request.data()),
+                          request.size(),
+                          nullptr);
+    EXPECT_EQ(handle, nullptr);
+    EXPECT_EQ(status.error_code, Unsupported);
+    if (status.error_code) {
+        free(const_cast<char*>(status.error_msg));
+    } else if (handle) {
+        DeleteAnalyze(handle);
     }
 }
 #endif

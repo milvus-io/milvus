@@ -55,9 +55,7 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 func TestPreCancelledExplicitAnalyze(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	for _, mode := range []clusteringpb.AnalyzeMode{clusteringpb.AnalyzeMode_TrainAndAssign, clusteringpb.AnalyzeMode_AssignOnly} {
-		handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{Mode: mode}, nil)
-		require.ErrorIs(t, err, context.Canceled)
-		require.Nil(t, handle)
-	}
+	handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{Mode: clusteringpb.AnalyzeMode_TrainAndAssign}, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, handle)
 }

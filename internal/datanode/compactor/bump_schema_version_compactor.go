@@ -735,7 +735,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			storage.WithVersion(segment.GetStorageVersion()),
 			storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		)
-		reader, err = attachCompactionClusterRows(t.ctx, segment, reader, err, []storage.RwOption{storage.WithDownloader(t.chunkManager.MultiRead), storage.WithStorageConfig(t.compactionParams.StorageConfig)})
+		reader, err = attachCompactionClusterRows(t.ctx, segment, t.plan.GetSchema(), reader, err, []storage.RwOption{storage.WithDownloader(t.chunkManager.MultiRead), storage.WithStorageConfig(t.compactionParams.StorageConfig)})
 	} else {
 		reader, _, err = newCompactionSegmentRecordReaderWithFields(t.ctx, segment, t.plan.GetSchema(), t.compactionParams.StorageConfig, existingFields,
 			storage.WithCollectionID(collectionID),
@@ -783,7 +783,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		// tell the writer to write them via the physical binary schema unchanged.
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
-	if clusterutil.HasClusterOwnership(segment) {
+	if hasVectorClusterOwnership(t.plan.GetSchema(), segment) {
 		writerOpts = append(writerOpts, storage.WithClusterRows())
 	}
 	writer, err := storage.NewBinlogRecordWriter(t.ctx,
@@ -902,13 +902,19 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 
 	clusterStats := storage.GetWriterClusterStats(writer)
+	clusterGroupID := clusterStats.GetGroupID()
+	clusterFieldID := clusterStats.GetFieldID()
 	var clusterSnapVer int64
 	if clusterStats != nil {
 		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	} else if clusterutil.HasClusterOwnership(segment) {
+		clusterGroupID = segment.GetClusterGroupId()
+		clusterFieldID = segment.GetClusterFieldId()
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
 	}
 	resultSegment := &datapb.CompactionSegment{
-		ClusterGroupId:         clusterStats.GetGroupID(),
-		ClusterFieldId:         clusterStats.GetFieldID(),
+		ClusterGroupId:         clusterGroupID,
+		ClusterFieldId:         clusterFieldID,
 		ClusterStatsLogs:       clusterStats.GetStatsLogs(),
 		ClusterSnapshotVersion: clusterSnapVer,
 		SegmentID:              newSegmentID,

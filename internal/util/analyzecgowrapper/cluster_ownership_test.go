@@ -23,21 +23,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestClusterOwnershipAcrossBatches(t *testing.T) {
-	centers := &clusteringpb.ClusteringCentroidsStats{}
-	for _, x := range []float32{0, 10} {
-		centers.Centroids = append(centers.Centroids, &schemapb.VectorField{
-			Dim: 1, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{x}}},
-		})
-	}
-	raw, err := proto.Marshal(centers)
+	raw, err := clusterutil.MarshalCentroidsMCCN(2, 1, schemapb.DataType_FloatVector, "L2", typeutil.Float32ArrayToBytes([]float32{0, 10}))
 	require.NoError(t, err)
 	matcher, err := OpenClusterOwnership(raw, schemapb.DataType_FloatVector, "L2", TestClusterBackend())
 	if errors.Is(err, merr.ErrSegcoreUnsupported) {

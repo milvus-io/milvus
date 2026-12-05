@@ -23,7 +23,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -32,14 +31,22 @@ import (
 
 const SnapshotFormatVersion = 1
 
+func IsVectorSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot) bool {
+	return snapshot != nil && snapshot.GetVector() != nil
+}
+
+func IsScalarSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot) bool {
+	return snapshot != nil && snapshot.GetScalar() != nil
+}
+
 // EffectiveCentroidsVersion returns the snapshot version that published
-// centroids_file, defaulting zero to the snapshot's own version.
+// centroids_file for a vector snapshot, defaulting zero to the snapshot's own version.
 func EffectiveCentroidsVersion(snapshot *clusteringpb.ClusterStatsSnapshot) int64 {
 	if snapshot == nil {
 		return 0
 	}
-	if snapshot.GetCentroidsVersion() > 0 {
-		return snapshot.GetCentroidsVersion()
+	if v := snapshot.GetVector(); v != nil && v.GetCentroidsVersion() > 0 {
+		return v.GetCentroidsVersion()
 	}
 	return snapshot.GetVersion()
 }
@@ -68,39 +75,26 @@ func EffectiveRefTopologyVersion(ref *clusteringpb.ClusterSnapshotRef) int64 {
 	return ref.GetVersion()
 }
 
-// ValidateDeltaRef verifies a committed MCDP delta reference.
-func ValidateDeltaRef(ref *clusteringpb.ClusterDeltaRef) error {
-	if ref == nil {
-		return merr.WrapErrServiceInternalMsg("missing cluster delta ref")
+// SnapshotGroupDomain returns the set of valid group IDs declared by a Vector or Scalar snapshot.
+func SnapshotGroupDomain(snapshot *clusteringpb.ClusterStatsSnapshot) map[int64]struct{} {
+	if snapshot == nil {
+		return nil
 	}
-	if err := ValidateScope(ref.GetScope()); err != nil {
-		return err
+	if vec := snapshot.GetVector(); vec != nil {
+		out := make(map[int64]struct{})
+		for _, gid := range vec.GetClusterGroupIds() {
+			out[gid] = struct{}{}
+		}
+		return out
 	}
-	if ref.GetDeltaId() <= 0 || ref.GetTopologyVersion() <= 0 || ref.GetFileSize() <= 0 {
-		return merr.WrapErrDataIntegrityMsg("incomplete cluster delta metadata for delta %d", ref.GetDeltaId())
-	}
-	if ref.GetPositiveRows() == 0 && ref.GetNegativeRows() == 0 {
-		return merr.WrapErrDataIntegrityMsg("empty cluster delta %d has zero positive and negative rows", ref.GetDeltaId())
-	}
-	if !metautil.MatchesClusterDeltaPath(ref) {
-		return merr.WrapErrDataIntegrityMsg("cluster delta %d path %q does not match scope/delta_id", ref.GetDeltaId(), ref.GetPath())
+	if sc := snapshot.GetScalar(); sc != nil {
+		out := make(map[int64]struct{}, len(sc.GetRanges()))
+		for _, r := range sc.GetRanges() {
+			out[r.GetGroupId()] = struct{}{}
+		}
+		return out
 	}
 	return nil
-}
-
-// EffectiveGroupScoreVersion returns the snapshot version at which groupID's
-// score baseline was last refreshed, defaulting to the initial snapshot version
-// (or explicit group_score_versions[groupID]) when cumulative drift stays within tolerance.
-func EffectiveGroupScoreVersion(snapshot *clusteringpb.ClusterStatsSnapshot, groupID int64) int64 {
-	if snapshot == nil {
-		return 0
-	}
-	if m := snapshot.GetGroupScoreVersions(); len(m) > 0 {
-		if v := m[groupID]; v > 0 {
-			return v
-		}
-	}
-	return EffectiveCentroidsVersion(snapshot)
 }
 
 // Contract violations in a coordinator request are internal errors. At an
@@ -132,61 +126,85 @@ func validateSnapshot(snapshot *clusteringpb.ClusterStatsSnapshot, invalid contr
 	if snapshot.GetFormatVersion() != SnapshotFormatVersion || snapshot.GetVersion() <= 0 {
 		return invalid("invalid cluster snapshot format/version")
 	}
-	if snapshot.GetCentroidsVersion() < 0 || snapshot.GetCentroidsVersion() > snapshot.GetVersion() {
-		return invalid("invalid cluster snapshot centroids version %d for version %d", snapshot.GetCentroidsVersion(), snapshot.GetVersion())
-	}
 	if snapshot.GetTopologyVersion() < 0 || snapshot.GetTopologyVersion() > snapshot.GetVersion() {
 		return invalid("invalid cluster snapshot topology version %d for version %d", snapshot.GetTopologyVersion(), snapshot.GetVersion())
 	}
-	if snapshot.GetMetricType() == "" {
-		return invalid("missing cluster metric %q", snapshot.GetMetricType())
-	}
-	switch snapshot.GetDataType() {
-	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+
+	var validGroups map[int64]struct{}
+	switch spec := snapshot.GetSpec().(type) {
+	case *clusteringpb.ClusterStatsSnapshot_Vector:
+		vec := spec.Vector
+		if vec == nil {
+			return invalid("nil vector cluster spec")
+		}
+		if !IsVectorClusterDataType(snapshot.GetDataType()) {
+			return invalid("unsupported cluster vector type %s", snapshot.GetDataType())
+		}
+		if vec.GetCentroidsVersion() < 0 || vec.GetCentroidsVersion() > snapshot.GetVersion() {
+			return invalid("invalid cluster snapshot centroids version %d for version %d", vec.GetCentroidsVersion(), snapshot.GetVersion())
+		}
+		if vec.GetMetricType() == "" {
+			return invalid("missing cluster metric %q", vec.GetMetricType())
+		}
+		if vec.GetDim() <= 0 || vec.GetCentroidsFile() == "" || vec.GetCentroidsFileSize() <= 0 || len(vec.GetHeadIndexFiles()) == 0 || vec.GetClusterCountFile() == "" {
+			return invalid("incomplete vector cluster snapshot artifacts")
+		}
+		seen := map[string]struct{}{vec.GetCentroidsFile(): {}, vec.GetClusterCountFile(): {}}
+		if vec.GetCentroidsFile() == vec.GetClusterCountFile() {
+			return invalid("cluster count file overlaps centroid file")
+		}
+		for _, file := range vec.GetHeadIndexFiles() {
+			if file == "" {
+				return invalid("empty cluster head artifact path")
+			}
+			if _, dup := seen[file]; dup {
+				return invalid("duplicate cluster snapshot artifact %q", file)
+			}
+			seen[file] = struct{}{}
+		}
+		if vec.GetHeadIndexVersion() <= 0 {
+			return invalid("missing cluster head index version")
+		}
+		headType := vec.GetHeadIndexParams()["index_type"]
+		if headType == "" {
+			return invalid("missing cluster head index type %q", headType)
+		}
+		if metric := vec.GetHeadIndexParams()["metric_type"]; metric != "" && metric != vec.GetMetricType() {
+			return invalid("cluster head metric does not match snapshot")
+		}
+		if err := validateIdentities(vec.GetClusterIds(), vec.GetClusterGroupIds(), invalid); err != nil {
+			return err
+		}
+		validGroups = make(map[int64]struct{}, len(vec.GetClusterGroupIds()))
+		for _, gid := range vec.GetClusterGroupIds() {
+			validGroups[gid] = struct{}{}
+		}
+		for gid, drift := range vec.GetGroupCumulativeDrift() {
+			if _, ok := validGroups[gid]; !ok || math.IsNaN(drift) || math.IsInf(drift, 0) || drift < 0 {
+				return invalid("invalid cluster group cumulative drift for group %d", gid)
+			}
+		}
+
+	case *clusteringpb.ClusterStatsSnapshot_Scalar:
+		sc := spec.Scalar
+		if sc == nil {
+			return invalid("nil scalar cluster spec")
+		}
+		if err := ValidateScalarRanges(snapshot.GetDataType(), sc.GetRanges(), invalid); err != nil {
+			return err
+		}
+		validGroups = make(map[int64]struct{}, len(sc.GetRanges()))
+		for _, r := range sc.GetRanges() {
+			validGroups[r.GetGroupId()] = struct{}{}
+		}
+
 	default:
-		return invalid("unsupported cluster vector type %s", snapshot.GetDataType())
+		return invalid("cluster snapshot missing spec (vector or scalar)")
 	}
-	if snapshot.GetDim() <= 0 || snapshot.GetCentroidsFile() == "" || snapshot.GetCentroidsFileSize() <= 0 || len(snapshot.GetHeadIndexFiles()) == 0 || snapshot.GetClusterCountFile() == "" {
-		return invalid("incomplete cluster snapshot artifacts")
-	}
-	seen := map[string]struct{}{snapshot.GetCentroidsFile(): {}, snapshot.GetClusterCountFile(): {}}
-	if snapshot.GetCentroidsFile() == snapshot.GetClusterCountFile() {
-		return invalid("cluster count file overlaps centroid file")
-	}
-	for _, file := range snapshot.GetHeadIndexFiles() {
-		if file == "" {
-			return invalid("empty cluster head artifact path")
-		}
-		if _, dup := seen[file]; dup {
-			return invalid("duplicate cluster snapshot artifact %q", file)
-		}
-		seen[file] = struct{}{}
-	}
-	if snapshot.GetHeadIndexVersion() <= 0 {
-		return invalid("missing cluster head index version")
-	}
-	headType := snapshot.GetHeadIndexParams()["index_type"]
-	if headType == "" {
-		return invalid("missing cluster head index type %q", headType)
-	}
-	if metric := snapshot.GetHeadIndexParams()["metric_type"]; metric != "" && metric != snapshot.GetMetricType() {
-		return invalid("cluster head metric does not match snapshot")
-	}
-	if err := validateIdentities(snapshot.GetClusterIds(), snapshot.GetClusterGroupIds(), invalid); err != nil {
-		return err
-	}
-	validGroups := make(map[int64]struct{}, len(snapshot.GetClusterGroupIds()))
-	for _, gid := range snapshot.GetClusterGroupIds() {
-		validGroups[gid] = struct{}{}
-	}
-	for gid, drift := range snapshot.GetGroupCumulativeDrift() {
-		if _, ok := validGroups[gid]; !ok || math.IsNaN(drift) || math.IsInf(drift, 0) || drift < 0 {
-			return invalid("invalid cluster group cumulative drift for group %d", gid)
-		}
-	}
-	for gid, ver := range snapshot.GetGroupScoreVersions() {
-		if _, ok := validGroups[gid]; !ok || ver <= 0 || ver > snapshot.GetVersion() {
-			return invalid("invalid cluster group score version %d for group %d", ver, gid)
+
+	for gid, rows := range snapshot.GetGroupLiveRows() {
+		if _, ok := validGroups[gid]; !ok || rows < 0 {
+			return invalid("invalid group_live_rows entry group=%d rows=%d", gid, rows)
 		}
 	}
 	return nil
@@ -317,7 +335,9 @@ func ValidateMixOutputCluster(exemplar, output SegmentClusterMetadata, rows int6
 	if !SameClusterGroup(exemplar, output) {
 		return merr.WrapErrDataIntegrityMsg("Mix output lost or changed its cluster ownership")
 	}
-	if HasClusterOwnership(output) && !isV3 {
+	// Scalar clustered segments carry cluster_group_id + cluster_field_id without MCLV cluster_stats_logs.
+	// Validate MCLV logs only when the exemplar carries them (vector cluster index on V1/V2).
+	if HasClusterOwnership(output) && !isV3 && len(exemplar.GetClusterStatsLogs()) > 0 {
 		if err := ValidateClusterStatsLogs(output.GetClusterFieldId(), output.GetClusterStatsLogs(), rows); err != nil {
 			return merr.WrapErrDataIntegrity(err, "invalid Mix output cluster stats logs")
 		}
@@ -390,38 +410,44 @@ func ValidateRowStatsChunks(paths []string, rows []int64, expectedRows int64) er
 }
 
 // ValidatePublicationArtifacts checks complete keys against the actual store's
-// root and durable attempt, allowing partial manifest updates to reuse
+// root and task attempt, allowing partial updates (RefreshStats) to reuse
 // unchanged artifacts from prev.
-func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef, root string, planID, attempt int64) error {
+func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef, root string, ownerID, attempt int64) error {
 	if err := ValidateSnapshotBinding(snapshot, ref); err != nil {
 		return err
 	}
 	if _, _, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath()); !ok {
 		return merr.WrapErrDataIntegrityMsg("cluster snapshot outside its storage root")
 	}
-	reusedCentroids := prev != nil && snapshot.GetCentroidsFile() == prev.GetCentroidsFile() && snapshot.GetCentroidsFileSize() == prev.GetCentroidsFileSize()
-	if !reusedCentroids && !metautil.IsClusterAttemptObject(root, planID, attempt, snapshot.GetCentroidsFile()) {
+	// Scalar snapshots store ranges inline and own no external binary artifacts.
+	if IsScalarSnapshot(snapshot) {
+		return nil
+	}
+	vec := snapshot.GetVector()
+	prevVec := prev.GetVector()
+	reusedCentroids := prevVec != nil && vec.GetCentroidsFile() == prevVec.GetCentroidsFile() && vec.GetCentroidsFileSize() == prevVec.GetCentroidsFileSize()
+	if !reusedCentroids && !metautil.IsClusterAttemptObject(root, ownerID, attempt, vec.GetCentroidsFile()) {
 		return merr.WrapErrDataIntegrityMsg("centroid object outside its registered cluster attempt")
 	}
-	reusedHead := prev != nil && slices.Equal(snapshot.GetHeadIndexFiles(), prev.GetHeadIndexFiles())
+	reusedHead := prevVec != nil && slices.Equal(vec.GetHeadIndexFiles(), prevVec.GetHeadIndexFiles())
 	if !reusedHead {
-		for _, key := range snapshot.GetHeadIndexFiles() {
-			if !metautil.IsClusterAttemptObject(root, planID, attempt, key) {
+		for _, key := range vec.GetHeadIndexFiles() {
+			if !metautil.IsClusterAttemptObject(root, ownerID, attempt, key) {
 				return merr.WrapErrDataIntegrityMsg("head object outside its registered cluster attempt")
 			}
 		}
 	}
-	reusedCount := prev != nil && snapshot.GetClusterCountFile() == prev.GetClusterCountFile()
-	if !reusedCount && !metautil.IsClusterAttemptObject(root, planID, attempt, snapshot.GetClusterCountFile()) {
+	reusedCount := prevVec != nil && vec.GetClusterCountFile() == prevVec.GetClusterCountFile()
+	if !reusedCount && !metautil.IsClusterAttemptObject(root, ownerID, attempt, vec.GetClusterCountFile()) {
 		return merr.WrapErrDataIntegrityMsg("cluster count object outside its registered cluster attempt")
 	}
 	if reusedCentroids || reusedHead || reusedCount {
-		if !slices.Equal(snapshot.GetClusterIds(), prev.GetClusterIds()) || !slices.Equal(snapshot.GetClusterGroupIds(), prev.GetClusterGroupIds()) {
+		if !slices.Equal(vec.GetClusterIds(), prevVec.GetClusterIds()) || !slices.Equal(vec.GetClusterGroupIds(), prevVec.GetClusterGroupIds()) {
 			return merr.WrapErrDataIntegrityMsg("partial cluster snapshot changed offset order while reusing positional artifacts")
 		}
 	}
 	if reusedHead {
-		if !reusedCentroids || snapshot.GetHeadIndexVersion() != prev.GetHeadIndexVersion() || !maps.Equal(snapshot.GetHeadIndexParams(), prev.GetHeadIndexParams()) {
+		if !reusedCentroids || vec.GetHeadIndexVersion() != prevVec.GetHeadIndexVersion() || !maps.Equal(vec.GetHeadIndexParams(), prevVec.GetHeadIndexParams()) {
 			return merr.WrapErrDataIntegrityMsg("reused cluster head index does not match centroids or head params")
 		}
 	}

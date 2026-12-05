@@ -132,10 +132,8 @@ func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
 // schema-behind, the C23 fail-fast must still fire this round instead of
 // waiting out the batch until the first member converges (design C23).
 func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.SegmentChangeGroup) {
-	if g.HasCluster() && !g.Cluster.Finalized {
-		if !i.mt.ClusterScopeLive(g.Cluster.Scope()) {
-			i.abortGroup(ctx, g, "cluster scope dropped before finalization")
-		}
+	if g.HasCluster() && !i.mt.ClusterScopeLive(g.Cluster.Scope()) {
+		i.abortGroup(ctx, g, "cluster scope dropped while staged")
 		return
 	}
 	coll := i.mt.GetCollection(g.CollectionID)
