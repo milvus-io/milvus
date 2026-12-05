@@ -192,7 +192,7 @@ func newLoadConfigQViewsServer(t *testing.T, configure ...func(*loadmgr.LoadConf
 		Address: "localhost",
 	}))
 	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Once()
-	m.HandleNodeUp(context.Background(), 1)
+	require.NoError(t, m.ReconcileNodes(context.Background()))
 
 	broker := meta.NewMockBroker(t)
 	s := &Server{

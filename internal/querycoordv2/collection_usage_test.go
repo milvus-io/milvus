@@ -919,8 +919,10 @@ func TestAutoReleaseMemoryUsageUsesRawWeightedWorkerMemory(t *testing.T) {
 					labels[sessionutil.LabelResourceGroup] = healthyRG
 				}
 				nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id, Labels: labels}))
-				if id != 5 { // Node 5 is suspended outside any resource group.
-					manager.HandleNodeUp(context.Background(), id)
+				if id == 5 {
+					require.NoError(t, manager.SetNodeSuspended(t.Context(), id, true))
+				} else {
+					require.NoError(t, manager.ReconcileNodes(t.Context()))
 				}
 			}
 			nodes.Stopping(3)
@@ -972,8 +974,8 @@ func TestAutoReleaseMemoryUsageQueuedNodeGetsFullTimeout(t *testing.T) {
 	manager := meta.NewMeta(nil, catalog, nodes, metacache.NewMetaStore(nil))
 	for id := int64(1); id <= nodeCount; id++ {
 		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
-		manager.HandleNodeUp(context.Background(), id)
 	}
+	require.NoError(t, manager.ReconcileNodes(t.Context()))
 	cluster := session.NewMockCluster(t)
 	payload, err := metricsinfo.MarshalComponentInfos(metricsinfo.NodeMemory{Memory: 100, MemoryUsage: 90})
 	require.NoError(t, err)
