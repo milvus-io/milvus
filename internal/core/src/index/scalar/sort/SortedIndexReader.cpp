@@ -142,10 +142,10 @@ ParsePacked(const uint8_t* data, size_t size) {
         result.string_table = SortedStringOffsetTable::Scan(
             data + result.string_offsets, result.unique_count);
     }
-    const auto last_string = result.string_table.Unwrap(
-        last_index,
-        ReadUint32(data + result.string_offsets +
-                   last_index * sizeof(uint32_t)));
+    const auto last_string =
+        result.string_table.Unwrap(last_index,
+                                   ReadUint32(data + result.string_offsets +
+                                              last_index * sizeof(uint32_t)));
     RequireBytes(
         result.string_data, last_string, magic_offset, "last value offset");
     const auto last_length_at = result.string_data + last_string;
@@ -163,10 +163,10 @@ ParsePacked(const uint8_t* data, size_t size) {
         result.posting_table = SortedStringOffsetTable::Scan(
             data + result.posting_offsets, result.unique_count);
     }
-    const auto last_posting = result.posting_table.Unwrap(
-        last_index,
-        ReadUint32(data + result.posting_offsets +
-                   last_index * sizeof(uint32_t)));
+    const auto last_posting =
+        result.posting_table.Unwrap(last_index,
+                                    ReadUint32(data + result.posting_offsets +
+                                               last_index * sizeof(uint32_t)));
     RequireBytes(
         result.posting_data, last_posting, magic_offset, "last posting offset");
     const auto last_count_at = result.posting_data + last_posting;
@@ -519,8 +519,7 @@ SortedStringOffsetTable::Scan(const uint8_t* table, size_t count) {
 uint64_t
 SortedStringOffsetTable::Unwrap(size_t index, uint32_t stored) const {
     const auto wraps = static_cast<uint64_t>(
-        std::upper_bound(wraps_.begin(), wraps_.end(), index) -
-        wraps_.begin());
+        std::upper_bound(wraps_.begin(), wraps_.end(), index) - wraps_.begin());
     return static_cast<uint64_t>(stored) + (wraps << 32);
 }
 

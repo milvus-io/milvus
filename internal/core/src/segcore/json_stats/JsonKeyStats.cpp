@@ -1316,10 +1316,9 @@ JsonKeyStats::MaterializeKeyStatsRange(
             arrow::RecordBatch::Make(schema, batch_rows, std::move(arrays));
         auto validate_status = record_batch->Validate();
         if (!validate_status.ok()) {
-            ThrowInfo(
-                milvus::storage::ArrowStatusToErrorCode(validate_status),
-                "invalid materialized json stats record batch: {}",
-                validate_status.ToString());
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(validate_status),
+                      "invalid materialized json stats record batch: {}",
+                      validate_status.ToString());
         }
         record_batches.push_back(std::move(record_batch));
         finished_rows += batch_rows;
@@ -1350,116 +1349,114 @@ JsonKeyStats::MaterializeKeyStatsRange(
         batch_bytes += null_doc.length();
     };
 
-    auto append_row =
-        [&](const FieldDataPtr& data, int64_t local_row, int64_t global_row) {
-            if ((nullable || data->IsNullable()) &&
-                !data->is_valid(local_row)) {
-                append_null_row();
-                return;
-            }
+    auto append_row = [&](const FieldDataPtr& data,
+                          int64_t local_row,
+                          int64_t global_row) {
+        if ((nullable || data->IsNullable()) && !data->is_valid(local_row)) {
+            append_null_row();
+            return;
+        }
 
-            auto json_str =
-                static_cast<const milvus::Json*>(data->RawValue(local_row))
-                    ->data();
-            if (json_str.empty()) {
-                append_null_row();
-                return;
-            }
+        auto json_str =
+            static_cast<const milvus::Json*>(data->RawValue(local_row))->data();
+        if (json_str.empty()) {
+            append_null_row();
+            return;
+        }
 
-            LOG_TRACE(
-                "materialize key stats for row {} with json {} for "
-                "segment {}",
-                global_row,
-                json_str,
-                segment_id_);
-            std::map<JsonKey, std::string> values;
-            if (!ParseJsonForBuildStats(json_str, values)) {
-                append_null_row();
-                return;
-            }
+        LOG_TRACE(
+            "materialize key stats for row {} with json {} for "
+            "segment {}",
+            global_row,
+            json_str,
+            segment_id_);
+        std::map<JsonKey, std::string> values;
+        if (!ParseJsonForBuildStats(json_str, values)) {
+            append_null_row();
+            return;
+        }
 
-            DomNode root;
-            std::set<JsonKey> hit_keys;
-            for (const auto& [key, value] : values) {
-                auto key_type = key_types_.find(key);
-                AssertInfo(key_type != key_types_.end(),
-                           "key {} not found in key types",
-                           key.key_);
-                if (key_type->second == JsonKeyLayoutType::SHARED) {
-                    auto path_vec = ParseJsonPointerPath(key.key_);
-                    BsonBuilder::AppendToDom(root, path_vec, value, key.type_);
-                } else {
-                    auto builder = builders_map.find(key.ToColumnName());
-                    AssertInfo(builder != builders_map.end(),
-                               "builder for key {} not found",
-                               key.ToColumnName());
-
-                    arrow::Status status;
-                    if (key.type_ == JSONType::ARRAY) {
-                        auto bson_bytes =
-                            BuildBsonArrayBytesFromJsonString(value);
-                        const std::string bson_value(
-                            reinterpret_cast<const char*>(bson_bytes.data()),
-                            bson_bytes.size());
-                        status = AppendJsonStatsValueToBuilder(
-                            bson_value, builder->second);
-                        batch_bytes += JsonStatsVariableWidthBytes(
-                            bson_value, *builder->second);
-                    } else {
-                        status = AppendJsonStatsValueToBuilder(value,
-                                                               builder->second);
-                        batch_bytes += JsonStatsVariableWidthBytes(
-                            value, *builder->second);
-                    }
-                    if (!status.ok()) {
-                        ThrowInfo(
-                            milvus::storage::ArrowStatusToErrorCode(status),
-                            "failed to append json stats value for key {}: {}",
-                            key.ToColumnName(),
-                            status.ToString());
-                    }
-                }
-                hit_keys.insert(key);
-            }
-
-            for (const auto& key : column_keys_) {
-                if (hit_keys.find(key) != hit_keys.end()) {
-                    continue;
-                }
+        DomNode root;
+        std::set<JsonKey> hit_keys;
+        for (const auto& [key, value] : values) {
+            auto key_type = key_types_.find(key);
+            AssertInfo(key_type != key_types_.end(),
+                       "key {} not found in key types",
+                       key.key_);
+            if (key_type->second == JsonKeyLayoutType::SHARED) {
+                auto path_vec = ParseJsonPointerPath(key.key_);
+                BsonBuilder::AppendToDom(root, path_vec, value, key.type_);
+            } else {
                 auto builder = builders_map.find(key.ToColumnName());
                 AssertInfo(builder != builders_map.end(),
                            "builder for key {} not found",
                            key.ToColumnName());
-                auto status = builder->second->AppendNull();
+
+                arrow::Status status;
+                if (key.type_ == JSONType::ARRAY) {
+                    auto bson_bytes = BuildBsonArrayBytesFromJsonString(value);
+                    const std::string bson_value(
+                        reinterpret_cast<const char*>(bson_bytes.data()),
+                        bson_bytes.size());
+                    status = AppendJsonStatsValueToBuilder(bson_value,
+                                                           builder->second);
+                    batch_bytes += JsonStatsVariableWidthBytes(
+                        bson_value, *builder->second);
+                } else {
+                    status =
+                        AppendJsonStatsValueToBuilder(value, builder->second);
+                    batch_bytes +=
+                        JsonStatsVariableWidthBytes(value, *builder->second);
+                }
                 if (!status.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                              "failed to append null json stats value for key "
-                              "{}: {}",
-                              key.ToColumnName(),
-                              status.ToString());
+                    ThrowInfo(
+                        milvus::storage::ArrowStatusToErrorCode(status),
+                        "failed to append json stats value for key {}: {}",
+                        key.ToColumnName(),
+                        status.ToString());
                 }
             }
+            hit_keys.insert(key);
+        }
 
-            BsonDocument final_doc;
-            BsonBuilder::ConvertDomToBson(root, final_doc.get());
-            auto key_offsets = BsonBuilder::ExtractBsonKeyOffsets(
-                final_doc.data(), final_doc.length());
-            for (const auto& [key, offset] : key_offsets) {
-                bson_postings[key].push_back(EncodeInvertedIndexValue(
-                    static_cast<uint32_t>(global_row), offset));
+        for (const auto& key : column_keys_) {
+            if (hit_keys.find(key) != hit_keys.end()) {
+                continue;
             }
-
-            auto shared_builder =
-                std::static_pointer_cast<arrow::BinaryBuilder>(builders.back());
-            auto status =
-                shared_builder->Append(final_doc.data(), final_doc.length());
+            auto builder = builders_map.find(key.ToColumnName());
+            AssertInfo(builder != builders_map.end(),
+                       "builder for key {} not found",
+                       key.ToColumnName());
+            auto status = builder->second->AppendNull();
             if (!status.ok()) {
                 ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                          "failed to append shared json stats value: {}",
+                          "failed to append null json stats value for key "
+                          "{}: {}",
+                          key.ToColumnName(),
                           status.ToString());
             }
-            batch_bytes += final_doc.length();
-        };
+        }
+
+        BsonDocument final_doc;
+        BsonBuilder::ConvertDomToBson(root, final_doc.get());
+        auto key_offsets = BsonBuilder::ExtractBsonKeyOffsets(
+            final_doc.data(), final_doc.length());
+        for (const auto& [key, offset] : key_offsets) {
+            bson_postings[key].push_back(EncodeInvertedIndexValue(
+                static_cast<uint32_t>(global_row), offset));
+        }
+
+        auto shared_builder =
+            std::static_pointer_cast<arrow::BinaryBuilder>(builders.back());
+        auto status =
+            shared_builder->Append(final_doc.data(), final_doc.length());
+        if (!status.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                      "failed to append shared json stats value: {}",
+                      status.ToString());
+        }
+        batch_bytes += final_doc.length();
+    };
 
     ForEachJsonStatsRow(
         range,
@@ -1473,8 +1470,8 @@ JsonKeyStats::MaterializeKeyStatsRange(
                 finished_rows + batch_rows < range.row_count) {
                 finish_batch();
                 for (const auto& builder : builders) {
-                    auto status = builder->Reserve(range.row_count -
-                                                   finished_rows);
+                    auto status =
+                        builder->Reserve(range.row_count - finished_rows);
                     if (!status.ok()) {
                         ThrowInfo(
                             milvus::storage::ArrowStatusToErrorCode(status),

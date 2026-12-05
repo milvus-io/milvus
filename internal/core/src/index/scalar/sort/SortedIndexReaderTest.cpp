@@ -366,7 +366,6 @@ TEST(SortedIndexReaderTest, MembershipMatchesScanAfterHeapAndMmapReload) {
         {dictionary[4], dictionary[2], "missing", "", dictionary[2]});
 }
 
-
 std::vector<uint8_t>
 OffsetTable(const std::vector<uint32_t>& offsets) {
     std::vector<uint8_t> bytes(offsets.size() * sizeof(uint32_t));
@@ -465,9 +464,8 @@ WriteSparsePackedStrings(int fd, const std::vector<SparseValue>& values) {
         const auto at = string_data + section;
         write_u32(at, static_cast<uint32_t>(values[i].length));
         write_at(at + sizeof(uint32_t), &values[i].first, 1);
-        write_at(at + sizeof(uint32_t) + values[i].length - 1,
-                 &values[i].last,
-                 1);
+        write_at(
+            at + sizeof(uint32_t) + values[i].length - 1, &values[i].last, 1);
         section += sizeof(uint32_t) + values[i].length;
     }
     const size_t posting_offsets = string_data + section;

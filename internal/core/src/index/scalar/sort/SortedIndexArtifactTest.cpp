@@ -531,7 +531,6 @@ TEST(SortedIndexArtifactTest, StringValueBoundsAreCheckedWhenConsumed) {
                        [&] { static_cast<void>(predicate->In(1, &key)); });
 }
 
-
 std::vector<uint8_t>
 PackedBytes(std::initializer_list<uint32_t> words) {
     std::vector<uint8_t> bytes;

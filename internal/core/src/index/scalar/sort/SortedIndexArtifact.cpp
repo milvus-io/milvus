@@ -194,10 +194,10 @@ PlanSortedStringPayload(const SortedStringLayout& layout) {
     // Section start offsets grow monotonically, so the last entry of each
     // section tells whether any stored offset wrapped.
     constexpr size_t kMaxUnwrapped = std::numeric_limits<uint32_t>::max();
-    plan.version = last_string_start > kMaxUnwrapped ||
-                           last_posting_start > kMaxUnwrapped
-                       ? sort_format::kStringWrappedVersion
-                       : sort_format::kStringVersion;
+    plan.version =
+        last_string_start > kMaxUnwrapped || last_posting_start > kMaxUnwrapped
+            ? sort_format::kStringWrappedVersion
+            : sort_format::kStringVersion;
     return plan;
 }
 

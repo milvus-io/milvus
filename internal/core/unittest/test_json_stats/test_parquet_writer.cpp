@@ -305,4 +305,3 @@ TEST_F(ParquetWriterFactoryTest, ByteLimitClosesBatchesBetweenRows) {
 }
 
 }  // namespace milvus::index
-
