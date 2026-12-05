@@ -124,8 +124,16 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 			log.Error(ctx, "failed to analyze data", mlog.Err(err))
 			return err
 		}
-	case clusteringpb.AnalyzeMode_RefreshStats, clusteringpb.AnalyzeMode_MeasureClusterScore:
-		return merr.WrapErrParameterInvalidMsg("analyze mode %s requires maintenance worker layer", at.req.GetMode())
+	case clusteringpb.AnalyzeMode_RefreshStats:
+		if err := at.executeRefreshStats(ctx); err != nil {
+			log.Error(ctx, "failed to refresh cluster stats", mlog.Err(err))
+			return err
+		}
+	case clusteringpb.AnalyzeMode_MeasureClusterScore:
+		if err := at.executeMeasureClusterScore(ctx); err != nil {
+			log.Error(ctx, "failed to measure cluster score", mlog.Err(err))
+			return err
+		}
 	default:
 		return merr.WrapErrDataIntegrityMsg("unsupported Analyze mode %s", at.req.GetMode())
 	}
