@@ -7458,8 +7458,8 @@ func TestIsClusteringKeyType(t *testing.T) {
 	assert.False(t, IsClusteringKeyType(schemapb.DataType_Geometry))
 	assert.False(t, IsClusteringKeyType(schemapb.DataType_Text))
 	assert.False(t, IsClusteringKeyType(schemapb.DataType_BinaryVector))
-	assert.False(t, IsClusteringKeyType(schemapb.DataType_Float16Vector))
-	assert.False(t, IsClusteringKeyType(schemapb.DataType_BFloat16Vector))
+	assert.True(t, IsClusteringKeyType(schemapb.DataType_Float16Vector))
+	assert.True(t, IsClusteringKeyType(schemapb.DataType_BFloat16Vector))
 }
 
 func TestAppendFieldDataNullableVectorWithSchemaWithoutValidData(t *testing.T) {

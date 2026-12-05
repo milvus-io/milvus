@@ -898,6 +898,22 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
+  clusterIndex:
+    clusterRatio: 0.01 # Initial number of centroids per input row, in (0, 1].
+    trainSampleRatio: 0.10 # Fraction of input rows sampled for initial K-Means training, in (0, 1].
+    shuffleBudgetRatio: 0.25 # Fraction of visible scope rows per shuffle, with a floor of one preferred segment.
+    minShuffleL1Ratio: 0.10 # Minimum fraction of unclustered L1 rows in scope to trigger an incremental shuffle.
+    scoreThreshold: 0.9 # Groups with clusterScore below this value are eligible for repair.
+    scoreDriftTolerance: 0.1 # Maximum cumulative relative centroid drift in a group before re-measuring clusterScore.
+    scoreSampleRatio: 0.01 # Sample this fraction of each nonempty segment's physical rows when measuring clusterScore.
+    maxConcurrentShufflesPerScope: 4 # Maximum concurrent ClusterShuffleCompaction tasks per cluster scope.
+    refreshPatrolInterval: 60 # Interval in seconds for active RefreshStats / MeasureClusterScore patrol checks.
+    refreshMinCooldown: 300 # Minimum seconds between two RefreshStats runs for the same scope.
+    refreshGlobalRatio: 0.05 # Scope-wide row change ratio threshold to trigger RefreshStats.
+    refreshGroupRatio: 0.20 # Single hotspot group row change ratio threshold to trigger RefreshStats.
+    refreshPeriodicInterval: 86400 # Periodic RefreshStats fallback interval in seconds when any change exists.
+    scoreMinCooldown: 600 # Minimum seconds between two MeasureClusterScore runs for the same scope.
+    scorePeriodicInterval: 86400 # Periodic MeasureClusterScore fallback interval in seconds.
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
@@ -1959,6 +1975,14 @@ streaming:
 # Any configuration related to the knowhere vector search engine
 knowhere:
   enable: true # When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.
+  cluster:
+    type: KMEANS # Knowhere clustering implementation name.
+    enableRouting: true # Enable snapshot cluster head routing and leaf query compaction.
+    probeRatio: 0.10 # Default fraction of snapshot centroids probed per query when routing searches.
+    analyze: # Provider parameters; coordinator-owned shape and sampling fields take precedence.
+    compactionPlan: # Provider parameters for initial centroid-to-group compaction planning.
+    index:
+      index_type: FLAT # Snapshot cluster head index; other build/search parameters can be configured here.
   AISAQ:
     build:
       max_degree: 56 # Maximum degree of the Vamana graph

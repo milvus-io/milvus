@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/workerpb";
 
 import "common.proto";
+import "clustering.proto";
 import "schema.proto";
 import "data_coord.proto";
 import "index_coord.proto";
@@ -117,6 +118,10 @@ message CreateJobRequest {
   // Path format version for index files on object storage.
   // See milvus.proto.index.IndexStorePathVersion for value semantics.
   index.IndexStorePathVersion index_store_path_version = 36;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  int64 cluster_field_id = 46;
+  repeated data.FieldBinlog cluster_stats_logs = 47;
 }
 
 message QueryJobsRequest {
@@ -170,6 +175,19 @@ message AnalyzeRequest {
   int64 max_cluster_size = 17;
   int64 task_slot = 18;
   repeated common.KeyValuePair plugin_context = 19;
+  clustering.AnalyzeMode mode = 20;
+  clustering.ClusterSnapshotRef expected_snapshot = 21;
+  string metric_type = 22;
+  clustering.ClusterSnapshotRef candidate_snapshot = 23;
+  repeated int64 changed_group_ids = 24;
+  double sample_ratio = 25;
+  double score_drift_tolerance = 26;
+  int64 collection_ttl_seconds = 27;
+  int64 ttl_field_id = 28;
+  schema.CollectionSchema schema = 29;
+  double train_sample_ratio = 30;
+  string channel = 31;
+  repeated data.CompactionSegmentBinlogs refresh_segments = 32;
 }
 
 message CreateStatsRequest {
@@ -258,6 +276,11 @@ message AnalyzeResult {
   index.JobState state = 2;
   string fail_reason = 3;
   string centroids_file = 4;
+  int64 version = 6;
+  clustering.ClusterSnapshotRef published_snapshot = 7;
+  map<int64, double> group_scores = 8;
+  bool centroids_updated = 9;
+  repeated int64 drifted_group_ids = 10;
 }
 
 message AnalyzeResults {

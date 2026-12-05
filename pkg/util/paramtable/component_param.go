@@ -6945,6 +6945,21 @@ type dataCoordConfig struct {
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
 	// Clustering Compaction
+	ClusterIndexClusterRatio                  ParamItem `refreshable:"true"`
+	ClusterIndexTrainSampleRatio              ParamItem `refreshable:"true"`
+	ClusterIndexShuffleBudgetRatio            ParamItem `refreshable:"true"`
+	ClusterIndexMinShuffleL1Ratio             ParamItem `refreshable:"true"`
+	ClusterIndexScoreThreshold                ParamItem `refreshable:"true"`
+	ClusterIndexScoreDriftTolerance           ParamItem `refreshable:"true"`
+	ClusterIndexScoreSampleRatio              ParamItem `refreshable:"true"`
+	ClusterIndexMaxConcurrentShufflesPerScope ParamItem `refreshable:"true"`
+	ClusterIndexRefreshPatrolInterval         ParamItem `refreshable:"true"`
+	ClusterIndexRefreshMinCooldown            ParamItem `refreshable:"true"`
+	ClusterIndexRefreshGlobalRatio            ParamItem `refreshable:"true"`
+	ClusterIndexRefreshGroupRatio             ParamItem `refreshable:"true"`
+	ClusterIndexRefreshPeriodicInterval       ParamItem `refreshable:"true"`
+	ClusterIndexScoreMinCooldown              ParamItem `refreshable:"true"`
+	ClusterIndexScorePeriodicInterval         ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -7896,6 +7911,96 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 		Export:       false,
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
+
+	p.ClusterIndexClusterRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.clusterRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of input rows used to determine the initial centroid count, in (0, 1].",
+	}
+	p.ClusterIndexClusterRatio.Init(base.mgr)
+
+	p.ClusterIndexTrainSampleRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.trainSampleRatio", Version: "3.1.0", DefaultValue: "0.10", Export: true,
+		Doc: "Fraction of input rows sampled for initial K-Means training, in (0, 1].",
+	}
+	p.ClusterIndexTrainSampleRatio.Init(base.mgr)
+
+	p.ClusterIndexShuffleBudgetRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.shuffleBudgetRatio", Version: "3.1.0", DefaultValue: "0.25", Export: true,
+		Doc: "Fraction of visible scope rows per shuffle, in (0, 1], with a floor of one preferred segment.",
+	}
+	p.ClusterIndexShuffleBudgetRatio.Init(base.mgr)
+
+	p.ClusterIndexMinShuffleL1Ratio = ParamItem{
+		Key: "dataCoord.clusterIndex.minShuffleL1Ratio", Version: "3.1.0", DefaultValue: "0.10", Export: true,
+		Doc: "Minimum fraction of unclustered L1 rows in a managed scope to trigger an incremental shuffle, in [0, 1].",
+	}
+	p.ClusterIndexMinShuffleL1Ratio.Init(base.mgr)
+
+	p.ClusterIndexScoreThreshold = ParamItem{
+		Key: "dataCoord.clusterIndex.scoreThreshold", Version: "3.1.0", DefaultValue: "0.9", Export: true,
+		Doc: "Groups with clusterScore below this threshold may be repaired by a shuffle.",
+	}
+	p.ClusterIndexScoreThreshold.Init(base.mgr)
+
+	p.ClusterIndexScoreDriftTolerance = ParamItem{
+		Key: "dataCoord.clusterIndex.scoreDriftTolerance", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Maximum cumulative relative centroid drift in a group before triggering MeasureClusterScore, in [0, 1].",
+	}
+	p.ClusterIndexScoreDriftTolerance.Init(base.mgr)
+
+	p.ClusterIndexScoreSampleRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.scoreSampleRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of physical rows sampled per segment when measuring clusterScore, in (0, 1].",
+	}
+	p.ClusterIndexScoreSampleRatio.Init(base.mgr)
+
+	p.ClusterIndexMaxConcurrentShufflesPerScope = ParamItem{
+		Key: "dataCoord.clusterIndex.maxConcurrentShufflesPerScope", Version: "3.1.0", DefaultValue: "4", Export: true,
+		Doc: "Maximum concurrent ClusterShuffleCompaction tasks admitted per cluster scope.",
+	}
+	p.ClusterIndexMaxConcurrentShufflesPerScope.Init(base.mgr)
+
+	p.ClusterIndexRefreshPatrolInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.refreshPatrolInterval", Version: "3.1.0", DefaultValue: "60", Export: true,
+		Doc: "Interval in seconds for active RefreshStats and MeasureClusterScore patrol checks.",
+	}
+	p.ClusterIndexRefreshPatrolInterval.Init(base.mgr)
+
+	p.ClusterIndexRefreshMinCooldown = ParamItem{
+		Key: "dataCoord.clusterIndex.refreshMinCooldown", Version: "3.1.0", DefaultValue: "300", Export: true,
+		Doc: "Minimum cooldown in seconds between RefreshStats runs for the same scope.",
+	}
+	p.ClusterIndexRefreshMinCooldown.Init(base.mgr)
+
+	p.ClusterIndexRefreshGlobalRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.refreshGlobalRatio", Version: "3.1.0", DefaultValue: "0.05", Export: true,
+		Doc: "Global group-level row change ratio threshold to trigger RefreshStats.",
+	}
+	p.ClusterIndexRefreshGlobalRatio.Init(base.mgr)
+
+	p.ClusterIndexRefreshGroupRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.refreshGroupRatio", Version: "3.1.0", DefaultValue: "0.20", Export: true,
+		Doc: "Single hotspot group row change ratio threshold to trigger RefreshStats.",
+	}
+	p.ClusterIndexRefreshGroupRatio.Init(base.mgr)
+
+	p.ClusterIndexRefreshPeriodicInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.refreshPeriodicInterval", Version: "3.1.0", DefaultValue: "86400", Export: true,
+		Doc: "Periodic RefreshStats fallback interval in seconds when any effective change exists.",
+	}
+	p.ClusterIndexRefreshPeriodicInterval.Init(base.mgr)
+
+	p.ClusterIndexScoreMinCooldown = ParamItem{
+		Key: "dataCoord.clusterIndex.scoreMinCooldown", Version: "3.1.0", DefaultValue: "600", Export: true,
+		Doc: "Minimum cooldown in seconds between MeasureClusterScore runs for the same scope.",
+	}
+	p.ClusterIndexScoreMinCooldown.Init(base.mgr)
+
+	p.ClusterIndexScorePeriodicInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.scorePeriodicInterval", Version: "3.1.0", DefaultValue: "86400", Export: true,
+		Doc: "Periodic MeasureClusterScore fallback interval in seconds.",
+	}
+	p.ClusterIndexScorePeriodicInterval.Init(base.mgr)
 
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",

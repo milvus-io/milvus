@@ -736,7 +736,7 @@ func NewEmptyArrayOfVectorRow(dim int64, elementType schemapb.DataType) (*schema
 
 // IsClusteringKeyType returns true if the data type is supported as a clustering key.
 // Supported scalar types: Int8, Int16, Int32, Int64, Float, Double, VarChar, String, Timestamptz.
-// Supported vector types: FloatVector.
+// Supports dense FP32, FP16 and BF16 vectors.
 func IsClusteringKeyType(dataType schemapb.DataType) bool {
 	switch dataType {
 	case schemapb.DataType_Int8, schemapb.DataType_Int16,
@@ -746,7 +746,7 @@ func IsClusteringKeyType(dataType schemapb.DataType) bool {
 		schemapb.DataType_Timestamptz:
 		return true
 	default:
-		return dataType == schemapb.DataType_FloatVector
+		return dataType == schemapb.DataType_FloatVector || dataType == schemapb.DataType_Float16Vector || dataType == schemapb.DataType_BFloat16Vector
 	}
 }
 
