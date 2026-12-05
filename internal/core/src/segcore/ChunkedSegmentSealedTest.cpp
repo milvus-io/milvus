@@ -16,8 +16,10 @@
 #include <time.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -2372,6 +2374,58 @@ TEST_P(TestChunkSegment, TestCompareExpr) {
     final = query::ExecuteQueryExpr(
         plan, segment.get(), chunk_num * test_data_count, MAX_TIMESTAMP);
     ASSERT_EQ(chunk_num * test_data_count, final.count());
+}
+
+// Search and Retrieve hold the shared side of the segment mutex for the whole
+// call. Loading a scalar index must not wait for it: with reads that overlap
+// in time the shared side is never free.
+TEST_P(TestChunkSegment, LoadScalarIndexDoesNotWaitForReaders) {
+    auto fid = fields.at("int64");
+    auto file_manager_ctx = storage::FileManagerContext();
+    file_manager_ctx.fieldDataMeta.field_schema.set_data_type(
+        milvus::proto::schema::Int64);
+    file_manager_ctx.fieldDataMeta.field_schema.set_fieldid(fid.get());
+    file_manager_ctx.fieldDataMeta.field_id = fid.get();
+    milvus::storage::IndexMeta index_meta;
+    index_meta.field_id = fid.get();
+    index_meta.build_id = rand();
+    index_meta.index_version = rand();
+    file_manager_ctx.indexMeta = index_meta;
+    index::CreateIndexInfo create_index_info;
+    create_index_info.field_type = DataType::INT64;
+    create_index_info.index_type = index::INVERTED_INDEX_TYPE;
+    auto index = index::IndexFactory::GetInstance().CreateScalarIndex(
+        create_index_info, file_manager_ctx);
+    std::vector<int64_t> data(test_data_count * chunk_num);
+    for (int i = 0; i < chunk_num; i++) {
+        auto pw = segment->chunk_data<int64_t>(nullptr, fid, i);
+        auto d = pw.get();
+        std::copy(d.data(),
+                  d.data() + test_data_count,
+                  data.begin() + i * test_data_count);
+    }
+    index->BuildWithRawDataForUT(data.size(), data.data());
+    segcore::LoadIndexInfo load_index_info;
+    load_index_info.index_params = GenIndexParams(index.get());
+    load_index_info.cache_index =
+        CreateTestCacheIndex("test", std::move(index));
+    load_index_info.field_id = fid.get();
+
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto reader_lock = sealed->TestAcquireSharedLock();
+    auto loaded = std::async(std::launch::async,
+                             [&] { segment->LoadIndex(load_index_info); });
+    auto status = loaded.wait_for(std::chrono::seconds(10));
+    // Release the reader before the assertion, so that a LoadIndex that waits
+    // for the lock can return and the future can be destroyed.
+    reader_lock.unlock();
+    ASSERT_EQ(status, std::future_status::ready)
+        << "LoadIndex waited for a reader of the segment mutex";
+    loaded.get();
+    ASSERT_TRUE(segment->HasIndex(fid));
 }
 
 TEST_P(TestChunkSegment, TestPkRange) {
