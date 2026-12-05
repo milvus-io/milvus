@@ -71,6 +71,17 @@ SegcoreSetEnableInterminSegmentIndex(const bool value) {
 }
 
 extern "C" CStatus
+SegcoreSetGrowingStringIndex(bool enabled, int64_t rebuild_rows) {
+    try {
+        SegcoreConfig::default_config().set_growing_string_index(enabled,
+                                                                 rebuild_rows);
+        return SuccessCStatus();
+    } catch (const std::exception& e) {
+        return FailureCStatus(&e);
+    }
+}
+
+extern "C" CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version) {
     try {
         const int64_t current_version =

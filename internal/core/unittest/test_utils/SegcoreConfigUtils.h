@@ -46,6 +46,9 @@ class ScopedSegcoreConfigRestore {
           nprobe_(config.get_nprobe()),
           enable_interim_segment_index_(
               config.get_enable_interim_segment_index()),
+          growing_string_enabled_(config.get_enable_growing_string_index()),
+          growing_string_rebuild_rows_(
+              config.get_growing_string_index_rebuild_rows()),
           interim_index_target_version_(
               config.get_interim_index_target_version()),
           storage_v3_enabled_(config.get_storage_v3_enabled()),
@@ -65,6 +68,8 @@ class ScopedSegcoreConfigRestore {
     }
 
     ~ScopedSegcoreConfigRestore() {
+        config_.set_growing_string_index(growing_string_enabled_,
+                                         growing_string_rebuild_rows_);
         config_.set_chunk_rows(chunk_rows_);
         config_.set_nlist(nlist_);
         config_.set_nprobe(nprobe_);
@@ -94,6 +99,8 @@ class ScopedSegcoreConfigRestore {
     int64_t nlist_;
     int64_t nprobe_;
     bool enable_interim_segment_index_;
+    bool growing_string_enabled_;
+    int64_t growing_string_rebuild_rows_;
     int32_t interim_index_target_version_;
     bool storage_v3_enabled_;
     bool enable_growing_source_flush_;

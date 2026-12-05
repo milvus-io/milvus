@@ -11,6 +11,8 @@
 
 #include <folly/FBVector.h>
 #include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -28,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "exec/expression/ExprCache.h"
 #include "common/IndexMeta.h"
 #include "common/QueryResult.h"
 #include "common/Schema.h"
@@ -40,6 +43,7 @@
 #include "gtest/gtest.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorIndexReader.h"
@@ -55,6 +59,9 @@
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "query/Plan.h"
+#include "query/PlanProto.h"
+#include "query/ExecPlanNodeVisitor.h"
+#include "test_utils/GenExprProto.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/IndexConfigGenerator.h"
@@ -1505,4 +1512,226 @@ TEST_P(GrowingIndexTest, GetVector) {
             }
         }
     }
+}
+
+// Exercise the same factory and reader path used by Expr, including an old
+// query inside the sorted prefix and a latest query spanning the raw tail.
+namespace {
+FieldId
+AddOptInString(Schema& schema, const char* name, bool nullable) {
+    int64_t next_id = START_USER_FIELDID;
+    for (auto id : schema.get_field_ids())
+        next_id = std::max(next_id, id.get() + 1);
+    const FieldId field_id(next_id);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(next_id);
+    field.set_name(name);
+    field.set_data_type(proto::schema::VarChar);
+    field.set_nullable(nullable);
+    auto* length = field.add_type_params();
+    length->set_key(MAX_LENGTH);
+    length->set_value("65535");
+    auto* option = field.add_type_params();
+    option->set_key(ENABLE_GROWING_INDEX);
+    option->set_value("true");
+    schema.AddField(FieldMeta::ParseFrom(field));
+    return field_id;
+}
+
+bool
+AwaitGrowingString(SegmentGrowingImpl& segment, FieldId field) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        if (segment.PinGrowingIndex(nullptr, field))
+            return true;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+}  // namespace
+
+TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    config.set_chunk_rows(128);
+    // Keep the integration comparison independent of expression result caches.
+    const auto cache_enabled = exec::ExprResCacheManager::IsEnabled();
+    exec::ExprResCacheManager::SetEnabled(false);
+    auto cache_restore = std::shared_ptr<void>(nullptr, [cache_enabled](void*) {
+        exec::ExprResCacheManager::SetEnabled(cache_enabled);
+    });
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto name = AddOptInString(*schema, "name", true);
+    schema->set_primary_field_id(pk);
+    std::vector<proto::plan::Expr> cases;
+    for (auto op : {proto::plan::Equal,
+                    proto::plan::LessThan,
+                    proto::plan::GreaterEqual,
+                    proto::plan::PrefixMatch,
+                    proto::plan::PostfixMatch}) {
+        proto::plan::Expr expression;
+        auto* unary = expression.mutable_unary_range_expr();
+        unary->set_op(op);
+        unary->mutable_value()->set_string_val("1");
+        unary->set_allocated_column_info(
+            test::GenColumnInfo(name.get(),
+                                proto::schema::VarChar,
+                                false,
+                                false,
+                                proto::schema::None,
+                                true));
+        cases.push_back(expression);
+    }
+    proto::plan::Expr terms;
+    auto* term = terms.mutable_term_expr();
+    term->set_allocated_column_info(test::GenColumnInfo(name.get(),
+                                                        proto::schema::VarChar,
+                                                        false,
+                                                        false,
+                                                        proto::schema::None,
+                                                        true));
+    for (const auto* value : {"1", "2", "1", "tail-only"})
+        term->add_values()->set_string_val(value);
+    cases.push_back(terms);
+    proto::plan::Expr nulls;
+    auto* null = nulls.mutable_null_expr();
+    null->set_op(proto::plan::NullExpr::IsNull);
+    null->set_allocated_column_info(test::GenColumnInfo(name.get(),
+                                                        proto::schema::VarChar,
+                                                        false,
+                                                        false,
+                                                        proto::schema::None,
+                                                        true));
+    cases.push_back(nulls);
+    for (auto op : {proto::plan::BinaryExpr::LogicalAnd,
+                    proto::plan::BinaryExpr::LogicalOr}) {
+        proto::plan::Expr expression;
+        auto* binary = expression.mutable_binary_expr();
+        binary->set_op(op);
+        *binary->mutable_left() = cases[1];
+        *binary->mutable_right() = cases[3];
+        cases.push_back(expression);
+    }
+    proto::plan::Expr not_in;
+    not_in.mutable_unary_expr()->set_op(proto::plan::UnaryExpr::Not);
+    *not_in.mutable_unary_expr()->mutable_child() = terms;
+    cases.push_back(not_in);
+
+    for (const int64_t n : {99999, 100000, 100163}) {
+        auto data = DataGen(schema, n, 42);
+        for (int64_t i = 0; i < n; ++i) data.timestamps_[i] = 1000 + i;
+        // n=100163 builds at 100096 and leaves a 67-row raw tail. Give its
+        // final row a unique membership hit and ensure offset 0 is NULL.
+        for (auto& field : *data.raw_->mutable_fields_data()) {
+            if (field.field_id() != name.get())
+                continue;
+            field.clear_valid_data();
+            auto* strings = field.mutable_scalars()->mutable_string_data();
+            strings->clear_data();
+            for (int64_t row = 0; row < n; ++row) {
+                field.add_valid_data(row == n - 1 || row % 7 != 0);
+                strings->add_data(row == n - 1 ? "tail-only"
+                                               : std::to_string(row % 16));
+            }
+        }
+        std::vector<BitsetType> reference;
+        std::vector<std::vector<bool>> reference_validity;
+        for (int mode = 0; mode < 2; ++mode) {
+            SCOPED_TRACE(::testing::Message()
+                         << "rows=" << n << ", mode=" << mode);
+            config.set_growing_string_index(mode != 0, 256);
+            auto segment = CreateGrowingSegment(schema, empty_index_meta);
+            auto* growing = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+            const auto begin = segment->PreInsert(n);
+            segment->Insert(begin,
+                            n,
+                            data.row_ids_.data(),
+                            data.timestamps_.data(),
+                            data.SharedRaw());
+            ASSERT_FALSE(growing->PinGrowingIndex(nullptr, pk));
+            if (mode != 0 && n >= 100000)
+                ASSERT_TRUE(AwaitGrowingString(*growing, name));
+            EXPECT_EQ(bool(growing->PinGrowingIndex(nullptr, name)),
+                      mode != 0 && n >= 100000);
+            size_t result_id = 0;
+            for (const int64_t q : {int64_t{31}, n}) {
+                for (const auto& expression : cases) {
+                    auto plan = std::make_shared<plan::FilterBitsNode>(
+                        DEFAULT_PLANNODE_ID,
+                        query::ProtoParser(schema).ParseExprs(expression));
+                    auto result =
+                        query::ExecuteQueryExpr(plan, growing, q, 1000 + q - 1);
+                    if (mode == 0)
+                        reference.push_back(result.clone());
+                    else {
+                        ASSERT_EQ(result.size(), reference[result_id].size());
+                        for (int64_t row = 0; row < q; ++row)
+                            ASSERT_EQ(result[row], reference[result_id][row])
+                                << row;
+                    }
+                    if (expression.has_term_expr() && q == n)
+                        EXPECT_TRUE(result[n - 1]);
+                    exec::OffsetVector offsets{
+                        0, 1, int32_t(q / 2), int32_t(q - 1)};
+                    auto gathered = test::gen_filter_res(
+                        plan.get(), growing, q, 1000 + q - 1, &offsets);
+                    BitsetTypeView bits(gathered->GetRawData(),
+                                        gathered->size());
+                    BitsetTypeView valid(gathered->GetValidRawData(),
+                                         gathered->size());
+                    ASSERT_EQ(bits.size(), offsets.size());
+                    if (mode == 0)
+                        reference_validity.emplace_back(offsets.size());
+                    for (size_t i = 0; i < offsets.size(); ++i) {
+                        if (mode == 0)
+                            reference_validity.back()[i] = valid[i];
+                        else
+                            EXPECT_EQ(valid[i],
+                                      reference_validity[result_id][i]);
+                        EXPECT_EQ(bits[i] && valid[i], result[offsets[i]]);
+                    }
+                    ++result_id;
+                }
+            }
+            if (mode != 0) {
+                auto expanded = std::make_shared<Schema>(*schema);
+                auto added = AddOptInString(*expanded, "added", true);
+                expanded->set_schema_version(schema->get_schema_version() + 1);
+                growing->Reopen(expanded);
+                if (n >= 100000)
+                    ASSERT_TRUE(AwaitGrowingString(*growing, added));
+                auto pin = growing->PinGrowingIndex(nullptr, added, n);
+                ASSERT_EQ(bool(pin), n >= 100000);
+                if (pin)
+                    EXPECT_EQ(
+                        dynamic_cast<const index::INullReader&>(pin.Reader())
+                            .IsNull()
+                            .count(),
+                        n);
+            }
+        }
+    }
+}
+
+TEST(GrowingScalarIntegration, SortedStringLeavesMmapAndPrimaryKeyOnRawPath) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    config.set_growing_string_index(true);
+    Schema schema;
+    auto pk = schema.AddDebugField("pk", DataType::VARCHAR);
+    auto name = AddOptInString(schema, "name", false);
+    schema.set_primary_field_id(pk);
+    GrowingIndexSet indexes;
+    ConcurrentVector<std::string> heap(16);
+    EXPECT_FALSE(
+        indexes.StageAppender(schema, pk, empty_index_meta, config, 0, &heap));
+    auto manager = storage::MmapManager::GetInstance().GetMmapChunkManager();
+    auto descriptor = manager->Register();
+    ConcurrentVector<std::string> raw(16, descriptor);
+    EXPECT_FALSE(
+        indexes.StageAppender(schema, name, empty_index_meta, config, 0, &raw));
+    EXPECT_THROW(MakeGrowingStringSource(&raw), SegcoreError);
+    manager->UnRegister(descriptor);
 }

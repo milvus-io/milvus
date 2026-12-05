@@ -73,19 +73,28 @@ class SharedValidityBitmap {
 
         TargetBitmap
         ToBitmap() const {
+            return ToBitmap(count_);
+        }
+
+        TargetBitmap
+        ToBitmap(size_t row_end) const {
+            AssertInfo(row_end <= count_, "validity prefix exceeds snapshot");
             // The constructor sets padding bits to 1 as well. Copy complete
             // words only, then restore 1s above count in our private tail word.
-            TargetBitmap result(count_, true);
+            TargetBitmap result(row_end, true);
             if (!words_) {
                 return result;
             }
-            const auto full = FullWords();
+            const auto full = FullWords().first(row_end / kWordBits);
             if (!full.empty()) {
                 std::memcpy(result.data(), full.data(), full.size_bytes());
             }
-            const auto remaining = count_ % kWordBits;
+            const auto remaining = row_end % kWordBits;
             if (remaining != 0) {
-                result.data()[full.size()] = tail_ | (kAllValid << remaining);
+                const auto last = full.size() < count_ / kWordBits
+                                      ? (*words_)[full.size()]
+                                      : tail_;
+                result.data()[full.size()] = last | (kAllValid << remaining);
             }
             return result;
         }
@@ -121,6 +130,14 @@ class SharedValidityBitmap {
     // spare capacity, but neither NULL bits nor the accepted count have changed.
     void
     PrepareAppend(size_t row_end, bool has_null) {
+        PrepareAppend(row_end, has_null, [](size_t) {});
+    }
+
+    // Account a replacement allocation before installing it. If the callback
+    // throws, the old buffer/count remain intact and the new buffer is freed.
+    template <typename OnAllocation>
+    void
+    PrepareAppend(size_t row_end, bool has_null, OnAllocation on_allocation) {
         AssertInfo(row_end >= count_,
                    "validity append must not shrink its prefix");
         const auto required = CheckedWords(row_end);
@@ -143,6 +160,7 @@ class SharedValidityBitmap {
         if (words_) {
             std::copy(words_->begin(), words_->end(), next->begin());
         }
+        on_allocation(next->capacity() * sizeof(uint64_t));
         words_ = std::move(next);
     }
 

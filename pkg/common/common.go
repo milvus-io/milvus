@@ -421,9 +421,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableGrowingIndexKey = `enable_growing_index`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key

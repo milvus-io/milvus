@@ -363,20 +363,10 @@ UpperBound(const SortedStringLayout& layout, std::string_view value) {
 
 std::pair<size_t, size_t>
 PrefixRange(const SortedStringLayout& layout, std::string_view prefix) {
-    if (prefix.empty()) {
-        return {0, layout.UniqueCount()};
-    }
-    const auto start = LowerBound(layout, prefix);
-    std::string next(prefix);
-    for (size_t i = next.size(); i > 0; --i) {
-        const auto byte = static_cast<unsigned char>(next[i - 1]);
-        if (byte != std::numeric_limits<unsigned char>::max()) {
-            next[i - 1] = static_cast<char>(byte + 1);
-            next.resize(i);
-            return {start, LowerBound(layout, next)};
-        }
-    }
-    return {start, layout.UniqueCount()};
+    return detail::SortedStringPrefixRange(
+        layout.UniqueCount(), prefix, [&](std::string_view value) {
+            return LowerBound(layout, value);
+        });
 }
 
 void

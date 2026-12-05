@@ -184,6 +184,9 @@ func hasSystemFields(schema *schemapb.CollectionSchema, systemFields []string) b
 }
 
 func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schemapb.CollectionSchema) error {
+	if err := typeutil.ValidateGrowingIndexes(schema); err != nil {
+		return err
+	}
 	mlog.With(mlog.String("CollectionName", t.Req.CollectionName))
 	if t.Req.GetCollectionName() != schema.GetName() {
 		mlog.Error(ctx, "collection name not matches schema name", mlog.String("SchemaName", schema.Name))

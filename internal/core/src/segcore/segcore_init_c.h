@@ -30,6 +30,9 @@ void
 SegcoreSetEnableInterminSegmentIndex(const bool);
 
 CStatus
+SegcoreSetGrowingStringIndex(bool enabled, int64_t rebuild_rows);
+
+CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
 void

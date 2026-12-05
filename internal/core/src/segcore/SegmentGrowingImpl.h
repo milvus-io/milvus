@@ -276,7 +276,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
  public:
     size_t
     GetMemoryUsageInBytes() const override {
-        return stats_.mem_size.load() + deleted_record_.mem_size();
+        return stats_.mem_size.load() + deleted_record_.mem_size() +
+               growing_indexes_.ResidentBytes();
     }
 
     int64_t
@@ -533,9 +534,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext* op_ctx,
-                    FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(op_ctx, field_id);
+    PinGrowingIndex(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        std::optional<int64_t> query_row_end = std::nullopt) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id, query_row_end);
     }
 
     std::shared_ptr<ColumnInterface>

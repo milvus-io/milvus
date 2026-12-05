@@ -120,6 +120,21 @@ func TestDataNodeConcurrencyAndImportMemoryFallbacks(t *testing.T) {
 	}
 }
 
+func TestQueryNodeGrowingStringIndexSettings(t *testing.T) {
+	t.Setenv("LOCAL_STORAGE_SIZE", "1")
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	assert.False(t, cfg.GrowingStringIndexEnabled.GetAsBool())
+	assert.Equal(t, int64(50000), cfg.GrowingStringIndexRebuildRows.GetAsInt64())
+	require.NoError(t, params.Save(cfg.GrowingStringIndexEnabled.Key, "true"))
+	require.NoError(t, params.Save(cfg.GrowingStringIndexRebuildRows.Key, "75000"))
+	assert.True(t, cfg.GrowingStringIndexEnabled.GetAsBool())
+	assert.Equal(t, int64(75000), cfg.GrowingStringIndexRebuildRows.GetAsInt64())
+}
+
 func TestQueryNodeSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))

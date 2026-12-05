@@ -2464,6 +2464,7 @@ const (
 )
 
 var allowedAlterProps = []string{
+	common.EnableGrowingIndexKey,
 	common.MaxLengthKey,
 	common.MmapEnabledKey,
 	common.MaxCapacityKey,
@@ -2478,6 +2479,7 @@ var allowedAlterProps = []string{
 }
 
 var allowedDropProps = []string{
+	common.EnableGrowingIndexKey,
 	common.MmapEnabledKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
@@ -2605,6 +2607,20 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 		}
 		// Check the value type based on the key
 		switch prop.Key {
+		case common.EnableGrowingIndexKey:
+			for _, field := range collSchema.Fields {
+				if field.GetName() == t.FieldName {
+					effective := proto.Clone(field).(*schemapb.FieldSchema)
+					params := common.KeyValuePairs(effective.TypeParams).ToMap()
+					params[prop.Key] = prop.Value
+					effective.TypeParams = common.NewKeyValuePairs(params)
+					if err := typeutil.ValidateGrowingIndex(effective); err != nil {
+						return err
+					}
+					prop.Value = common.KeyValuePairs(effective.TypeParams).ToMap()[prop.Key]
+					break
+				}
+			}
 		case common.EnableAnalyzerKey, common.AnalyzerParamKey:
 			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
 				return err

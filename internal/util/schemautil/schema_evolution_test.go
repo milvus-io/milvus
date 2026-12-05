@@ -1138,3 +1138,14 @@ func withCollectionWithoutVectorDisabled(t *testing.T, fn func()) {
 	defer paramtable.Get().Reset(key)
 	fn()
 }
+
+func TestValidateSchemaEvolutionGrowingIndex(t *testing.T) {
+	old := evolutionBaseSchema()
+	next := proto.Clone(old).(*schemapb.CollectionSchema)
+	title := evolutionFieldByID(next, 104)
+	title.TypeParams = append(title.TypeParams, &commonpb.KeyValuePair{Key: common.EnableGrowingIndexKey, Value: "true"})
+	require.NoError(t, ValidateSchemaEvolution(old, next))
+	title.TypeParams = append(title.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+	require.Error(t, ValidateSchemaEvolution(old, next))
+	require.NoError(t, ValidateSchemaEvolution(old, old))
+}

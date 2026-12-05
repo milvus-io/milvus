@@ -444,6 +444,11 @@ class FieldMeta {
         return data_->local_format_;
     }
 
+    bool
+    enable_growing_index() const {
+        return data_->enable_growing_index_.value_or(false);
+    }
+
     milvus::proto::schema::FieldSchema
     ToProto() const;
 
@@ -486,6 +491,9 @@ class FieldMeta {
         int64_t dim_;
         std::optional<knowhere::MetricType> metric_type_;
     };
+    static FieldMeta
+    ParseFromImpl(const milvus::proto::schema::FieldSchema& schema_proto);
+
     struct StringInfo {
         int64_t max_length;
         bool enable_match;
@@ -499,6 +507,7 @@ class FieldMeta {
         DataType element_type_ = DataType::NONE;
         bool nullable_;
         bool element_nullable_ = false;
+        std::optional<bool> enable_growing_index_;
         std::optional<DefaultValueType> default_value_;
         std::optional<VectorInfo> vector_info_;
         std::optional<StringInfo> string_info_;
