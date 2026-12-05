@@ -492,7 +492,22 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		return nil, err
 	}
 
-	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount),
+	// executeSubTasks only evaluates coverage after a task fails. Build the
+	// scoped denominator there so successful searches do not allocate the map.
+	evaluator := func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64) {
+		effectiveSealedRowCount := make(map[int64]int64)
+		for _, item := range sealed {
+			for _, seg := range item.Segments {
+				if cnt, ok := sealedRowCount[seg.SegmentID]; ok {
+					effectiveSealedRowCount[seg.SegmentID] = cnt
+				}
+			}
+		}
+		// Keep required offline/unloaded segments in scope. An empty map rejects
+		// partial results, so a growing-only failure still fails the search.
+		return NewRowCountBasedEvaluator(effectiveSealedRowCount)(taskType, successSegments, failureSegments, errors)
+	}
+	results, err := executeSubTasks(ctx, tasks, evaluator,
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
@@ -707,7 +722,8 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 					searchReq.GetReq().MvccTimestamp = tSafe
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
-				results, err := sd.search(ctx, searchReq, sealed, growing, sealedRowCount)
+				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
 				if err != nil {
 					return nil, err
 				}
@@ -1048,14 +1064,19 @@ func organizeSubTask[T any](ctx context.Context,
 		// update request
 		req := modify(req, scope, segmentIDs, workerID)
 
-		// for partial search, tolerate some worker are offline
-		worker, err := sd.workerManager.GetWorker(ctx, workerID)
-		if err != nil {
-			log.Warn(ctx, "failed to get worker for sub task",
-				mlog.Int64("nodeID", workerID),
-				mlog.Int64s("segments", segmentIDs),
-				mlog.Err(err),
-			)
+		// Unavailable-segment placeholders have no worker. Looking up node -1
+		// would unnecessarily query the session registry before failing.
+		var worker cluster.Worker
+		if workerID != -1 {
+			var err error
+			worker, err = sd.workerManager.GetWorker(ctx, workerID)
+			if err != nil {
+				log.Warn(ctx, "failed to get worker for sub task",
+					mlog.Int64("nodeID", workerID),
+					mlog.Int64s("segments", segmentIDs),
+					mlog.Err(err),
+				)
+			}
 		}
 
 		result = append(result, subTask[T]{
@@ -1113,7 +1134,12 @@ func executeSubTasks[T any, R interface {
 				} else {
 					segments = []int64{}
 				}
-				err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				if task.targetID == -1 {
+					// Loading or target sync can make these segments readable again.
+					err = merr.WrapErrServiceUnavailableMsg("segments not ready for query: %v", segments[:min(len(segments), 10)])
+				} else {
+					err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				}
 			} else {
 				result, err = execute(ctx, task.req, task.worker)
 				if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {

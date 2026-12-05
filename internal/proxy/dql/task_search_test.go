@@ -4922,6 +4922,48 @@ func (s *MaterializedViewTestSuite) TestHybridSearchPartitionKeyIsolationWithout
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestHybridSearchPartitionScope() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	s.collectionInfo.Schema = mustNewSchemaInfo(schema)
+	s.collectionInfo.PartitionKeyIsolation = false
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	for _, tc := range []struct {
+		name string
+		dsls []string
+		all  bool
+	}{
+		{"restricted", []string{testVarCharField + ` == "a"`, testVarCharField + ` == "b"`}, false},
+		{"unrestricted last", []string{testVarCharField + ` == "a"`, ""}, true},
+		{"unrestricted first", []string{"", testVarCharField + ` == "a"`}, true},
+		{"all unrestricted", []string{"", ""}, true},
+		{"other field filter", []string{testVarCharField + ` == "a"`, testInt64Field + " > 0"}, true},
+	} {
+		s.Run(tc.name, func() {
+			task := s.getHybridSearchTask("")
+			for i, dsl := range tc.dsls {
+				task.request.SubReqs[i].Dsl = dsl
+			}
+			s.Require().NoError(task.PreExecute(s.ctx))
+			var union []int64
+			for i, sub := range task.SubReqs {
+				if tc.dsls[i] == "" || tc.dsls[i] == testInt64Field+" > 0" {
+					s.Empty(sub.PartitionIDs)
+				} else {
+					s.NotEmpty(sub.PartitionIDs)
+					union = append(union, sub.PartitionIDs...)
+				}
+			}
+			if tc.all {
+				s.Empty(task.PartitionIDs, "an unrestricted sub-search must pin all partitions")
+			} else {
+				s.ElementsMatch(lo.Uniq(union), task.PartitionIDs)
+			}
+		})
+	}
+}
+
 func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolationInvalidOr() {
 	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
 	schemaInfo := mustNewSchemaInfo(schema)
