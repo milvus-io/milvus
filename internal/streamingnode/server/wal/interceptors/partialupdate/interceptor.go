@@ -3,6 +3,7 @@ package partialupdate
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -11,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -134,7 +136,7 @@ func (i *appendInterceptor) appendWrite(
 ) (message.MessageID, error) {
 	markedCAS := message.HasPartialUpdateCAS(msg)
 	if markedCAS && msg.TxnContext() == nil {
-		return nil, status.NewUnrecoverableError("partial update CAS message must be transactional")
+		return i.appendCASAutocommit(ctx, msg, appendOp)
 	}
 
 	var pks primarykey.Keys
@@ -204,6 +206,55 @@ func (i *appendInterceptor) appendWrite(
 	if droppedCollectionID != 0 {
 		i.state.removeDroppedVChannel(msg.VChannel(), droppedCollectionID)
 	}
+	return msgID, nil
+}
+
+// casWrite is owned by one inner append attempt. Redo releases its row locks
+// and extracts a fresh write set before allocating another TimeTick.
+type casWrite struct {
+	pks   primarykey.Keys
+	scope casInsertScope
+	proof *messagespb.PartialUpdateCAS
+}
+
+type casWriteContextKey struct{}
+
+func (i *appendInterceptor) extractCASAutocommit(ctx context.Context, msg message.MutableMessage) (casWrite, error) {
+	if msg.MessageType() != message.MessageTypeUpsert {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS requires a transaction unless carried by Upsert")
+	}
+	pks, scope, encoded, err := extractPKsFromCASInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+	if err != nil {
+		return casWrite{}, err
+	}
+	proof, err := message.DecodePartialUpdateCASMetadata(encoded)
+	if err != nil {
+		return casWrite{}, errors.Join(status.NewUnrecoverableError("partial update CAS proof is malformed"), err)
+	}
+	return casWrite{pks: pks, scope: scope, proof: proof}, nil
+}
+
+func (i *appendInterceptor) appendCASAutocommit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	write, cached := ctx.Value(casWriteContextKey{}).(casWrite)
+	if !cached {
+		// Replicated messages bypass local row-lock admission. The primary has
+		// already decided their effects, but they still publish local versions.
+		var err error
+		write, err = i.extractCASAutocommit(ctx, msg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if msg.ReplicateHeader() == nil {
+		if err := i.state.validateLocalCAS(msg, write.scope.collectionID, write.pks, write.proof); err != nil {
+			return nil, err
+		}
+	}
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	i.state.pkVersions.UpdateAllTyped(msg.VChannel(), write.pks, msg.TimeTick())
 	return msgID, nil
 }
 

@@ -429,7 +429,13 @@ func (i *appendInterceptor) Acquire(ctx context.Context, msg message.MutableMess
 		return ctx, release, err
 	}
 	if message.HasPartialUpdateCAS(msg) {
-		return ctx, nil, status.NewUnrecoverableError("partial update CAS message must be transactional")
+		write, err := i.extractCASAutocommit(ctx, msg)
+		if err != nil {
+			return ctx, nil, err
+		}
+		ctx = context.WithValue(ctx, casWriteContextKey{}, write)
+		release, err := i.state.rowLocks.acquire(ctx, msg.VChannel(), write.pks, true)
+		return ctx, release, err
 	}
 	set, err := i.extractOrdinaryWriteSet(ctx, msg)
 	if err != nil {
