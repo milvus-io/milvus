@@ -82,6 +82,9 @@ func (opt *loadCollectionOption) WithRefresh(isRefresh bool) *loadCollectionOpti
 	return opt
 }
 
+// NewLoadCollectionOption creates an option for [Client.LoadCollection].
+// Chain WithReplica, WithResourceGroup, WithLoadFields,
+// WithSkipLoadDynamicField, or WithRefresh to customize load behavior.
 func NewLoadCollectionOption(collectionName string) *loadCollectionOption {
 	return &loadCollectionOption{
 		collectionName: collectionName,
@@ -153,6 +156,9 @@ func (opt *loadPartitionsOption) WithRefresh(isRefresh bool) *loadPartitionsOpti
 	return opt
 }
 
+// NewLoadPartitionsOption creates an option for [Client.LoadPartitions].
+// Chain WithReplica, WithResourceGroup, WithLoadFields,
+// WithSkipLoadDynamicField, or WithRefresh to customize load behavior.
 func NewLoadPartitionsOption(collectionName string, partitionsNames ...string) *loadPartitionsOption {
 	return &loadPartitionsOption{
 		collectionName: collectionName,
@@ -186,6 +192,7 @@ func (opt *getLoadStateOption) ProgressRequest() *milvuspb.GetLoadingProgressReq
 	}
 }
 
+// NewGetLoadStateOption creates an option for [Client.GetLoadState].
 func NewGetLoadStateOption(collectionName string, partitionNames ...string) *getLoadStateOption {
 	return &getLoadStateOption{
 		collectionName: collectionName,
@@ -214,6 +221,7 @@ func (opt *refreshLoadOption) CheckInterval() time.Duration {
 	return opt.checkInterval
 }
 
+// NewRefreshLoadOption creates an option for [Client.RefreshLoad].
 func NewRefreshLoadOption(collectionName string) *refreshLoadOption {
 	return &refreshLoadOption{
 		collectionName: collectionName,
@@ -237,6 +245,7 @@ func (opt *releaseCollectionOption) Request() *milvuspb.ReleaseCollectionRequest
 	}
 }
 
+// NewReleaseCollectionOption creates an option for [Client.ReleaseCollection].
 func NewReleaseCollectionOption(collectionName string) *releaseCollectionOption {
 	return &releaseCollectionOption{
 		collectionName: collectionName,
@@ -261,6 +270,7 @@ func (opt *releasePartitionsOption) Request() *milvuspb.ReleasePartitionsRequest
 	}
 }
 
+// NewReleasePartitionsOptions creates an option for [Client.ReleasePartitions].
 func NewReleasePartitionsOptions(collectionName string, partitionNames ...string) *releasePartitionsOption {
 	return &releasePartitionsOption{
 		collectionName: collectionName,
@@ -293,6 +303,7 @@ func (opt *flushOption) CheckInterval() time.Duration {
 	return opt.interval
 }
 
+// NewFlushOption creates an option for [Client.Flush].
 func NewFlushOption(collName string) *flushOption {
 	return &flushOption{
 		collectionName: collName,
@@ -314,6 +325,7 @@ func (opt *compactOption) Request() *milvuspb.ManualCompactionRequest {
 	}
 }
 
+// NewCompactOption creates an option for [Client.Compact].
 func NewCompactOption(collectionName string) *compactOption {
 	return &compactOption{
 		collectionName: collectionName,
@@ -334,6 +346,7 @@ func (opt *getCompactionStateOption) Request() *milvuspb.GetCompactionStateReque
 	}
 }
 
+// NewGetCompactionStateOption creates an option for [Client.GetCompactionState].
 func NewGetCompactionStateOption(compactionID int64) *getCompactionStateOption {
 	return &getCompactionStateOption{
 		compactionID: compactionID,

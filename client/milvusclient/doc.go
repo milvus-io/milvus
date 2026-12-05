@@ -14,5 +14,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package milvusclient implements the official Go Milvus client for v3.
+// Package milvusclient implements the official Go client for Milvus v3.
+//
+// Create a client with [New] and release resources with [Client.Close]:
+//
+//	cli, err := milvusclient.New(ctx, &milvusclient.ClientConfig{
+//		Address: "localhost:19530",
+//	})
+//	if err != nil {
+//		return err
+//	}
+//	defer cli.Close(ctx)
+//
+// Most [Client] methods accept an option builder constructed by a New*Option
+// helper (such as [NewCreateCollectionOption], [NewColumnBasedInsertOption],
+// [NewSearchOption], or [NewQueryOption]) followed by optional gRPC call
+// options. Asynchronous operations such as [Client.CreateIndex],
+// [Client.LoadCollection], [Client.LoadPartitions], [Client.RefreshLoad], and
+// [Client.Flush] return a task handle whose Await method blocks until the
+// server finishes processing the operation or the context is canceled.
 package milvusclient

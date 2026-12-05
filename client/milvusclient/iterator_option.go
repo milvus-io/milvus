@@ -156,6 +156,11 @@ func (opt *searchIteratorOption) WithIteratorLimit(limit int64) *searchIteratorO
 	return opt
 }
 
+// NewSearchIteratorOption creates an option for [Client.SearchIterator] with a
+// default batch size of 1000 and [Unlimited] total results.
+// Chain WithBatchSize, WithIteratorLimit, WithANNSField, WithFilter,
+// WithOutputFields, WithPartitions, or WithConsistencyLevel to customize
+// iteration.
 func NewSearchIteratorOption(collectionName string, vector entity.Vector) *searchIteratorOption {
 	return &searchIteratorOption{
 		searchOption: NewSearchOption(collectionName, 1000, []entity.Vector{vector}).
@@ -273,6 +278,10 @@ func (opt *queryIteratorOption) WithIteratorLimit(limit int64) *queryIteratorOpt
 	return opt
 }
 
+// NewQueryIteratorOption creates an option for [Client.QueryIterator] with a
+// default batch size of 1000 and [Unlimited] total results.
+// Chain WithBatchSize, WithIteratorLimit, WithFilter, WithOutputFields,
+// WithPartitions, or WithConsistencyLevel to customize iteration.
 func NewQueryIteratorOption(collectionName string) *queryIteratorOption {
 	return &queryIteratorOption{
 		collectionName:             collectionName,

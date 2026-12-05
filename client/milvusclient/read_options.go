@@ -91,6 +91,8 @@ type AnnRequest struct {
 	functionChains []*functionchain.FunctionChain
 }
 
+// NewAnnRequest creates an ANN sub-search request targeting annField with the
+// specified result limit and query vectors, for use with [NewHybridSearchOption].
 func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnRequest {
 	return &AnnRequest{
 		annField:       annField,
@@ -558,7 +560,12 @@ func (opt *searchOption) WithFunctionScore(fs *entity.FunctionScore) *searchOpti
 
 // NewSearchOption creates a new search option for traditional vector search.
 // Provide the query vectors to search for similar vectors in the collection.
-// For search by primary key IDs, use NewSearchByIDsOption instead.
+// For search by primary key IDs, use [NewSearchByIDsOption] instead.
+//
+// Chain builder methods on the returned option to configure the search, such as
+// WithANNSField, WithFilter, WithOutputFields, WithPartitions,
+// WithConsistencyLevel, WithOffset, WithAnnParam, WithSearchParam,
+// WithGroupByField, WithFunctionScore, or WithFunctionChains.
 func NewSearchOption(collectionName string, limit int, vectors []entity.Vector) *searchOption {
 	return &searchOption{
 		annRequest:                 NewAnnRequest("", limit, vectors...),
@@ -791,6 +798,11 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	return r, nil
 }
 
+// NewHybridSearchOption creates an option for [Client.HybridSearch] combining
+// one or more [AnnRequest] sub-searches on collectionName.
+// Chain WithReranker, WithOutputFields, WithPartitions, WithConsistencyLevel,
+// WithOffset, WithFunctionScore, or WithFunctionChains to configure fusion and
+// filtering.
 func NewHybridSearchOption(collectionName string, limit int, annRequests ...*AnnRequest) *hybridSearchOption {
 	return &hybridSearchOption{
 		collectionName:        collectionName,
@@ -983,6 +995,10 @@ func column2IDs(ids column.Column) (*schemapb.IDs, error) {
 	return result, nil
 }
 
+// NewQueryOption creates an option for [Client.Query] and [Client.Get] on
+// collectionName. Chain WithFilter, WithIDs, WithOutputFields, WithLimit,
+// WithOffset, WithOrderByFields, WithPartitions, WithConsistencyLevel, or
+// WithFunctionChains to configure the query.
 func NewQueryOption(collectionName string) *queryOption {
 	return &queryOption{
 		collectionName:             collectionName,
@@ -1057,6 +1073,10 @@ func (opt *runAnalyzerOption) WithAnalyzerName(names ...string) *runAnalyzerOpti
 	return opt
 }
 
+// NewRunAnalyzerOption creates an option for [Client.RunAnalyzer] on the
+// provided text inputs. Chain WithAnalyzerParams, WithAnalyzerParamsStr,
+// WithField, WithAnalyzerName, WithDetail, or WithHash to customize analyzer
+// execution.
 func NewRunAnalyzerOption(text ...string) *runAnalyzerOption {
 	return &runAnalyzerOption{
 		text: text,
