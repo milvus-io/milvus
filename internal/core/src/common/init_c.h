@@ -62,6 +62,9 @@ void
 SetDefaultDriverPrefetchEnable(bool val);
 
 void
+SetDefaultSearchOperatorTimingEnable(bool val);
+
+void
 SetDefaultJSONKeyStatsEnable(bool val);
 
 void

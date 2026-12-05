@@ -106,6 +106,11 @@ SetDefaultDriverPrefetchEnable(bool val) {
 }
 
 void
+SetDefaultSearchOperatorTimingEnable(bool val) {
+    milvus::SetDefaultSearchOperatorTimingEnable(val);
+}
+
+void
 SetDefaultJSONKeyStatsEnable(bool val) {
     milvus::SetDefaultJSONKeyStatsEnable(val);
 }

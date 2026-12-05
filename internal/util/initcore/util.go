@@ -101,6 +101,10 @@ func UpdateDefaultDriverPrefetchEnable(enable bool) {
 	C.SetDefaultDriverPrefetchEnable(C.bool(enable))
 }
 
+func UpdateDefaultSearchOperatorTimingEnable(enable bool) {
+	C.SetDefaultSearchOperatorTimingEnable(C.bool(enable))
+}
+
 func UpdateDefaultJSONKeyStatsEnable(enable bool) {
 	C.SetDefaultJSONKeyStatsEnable(C.bool(enable))
 }

@@ -39,7 +39,9 @@ const (
 	ProxyPreExecute = "proxy.pre_execute"
 	ProxyExecute    = "proxy.execute"
 	// ProxyQueryPlan runs once per shard attempt before the shard's work nodes
-	// are searched, each in a ProxyShardRPC.
+	// are searched, each in a ProxyShardRPC. Both count every call of a shard,
+	// also of an attempt that failed and was retried; the stages a work node
+	// reports count only for the attempt whose results are kept.
 	ProxyQueryPlan = "proxy.query_plan"
 	ProxyShardRPC  = "proxy.shard_rpc"
 	// QNExecute is a work node's whole search for one request, of which

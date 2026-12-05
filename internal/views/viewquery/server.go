@@ -13,6 +13,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -129,6 +130,8 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 	}
 	if len(chunks) > 0 {
 		searchprofile.Attach(chunks[0].GetStatus(), stages)
+	} else if len(stages) > 0 {
+		mlog.Warn(stream.Context(), "SearchOnViewStream dropped its search stages: the result has no Chunk to carry them")
 	}
 	for _, chunk := range chunks {
 		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
