@@ -262,7 +262,8 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
                            int64_t json_stats_max_shredding_columns,
                            double json_stats_shredding_ratio_threshold,
                            int64_t json_stats_write_batch_size,
-                           uint32_t tantivy_index_version)
+                           uint32_t tantivy_index_version,
+                           size_t json_stats_max_batch_bytes)
     : ScalarIndex<std::string>(JSON_KEY_STATS_INDEX_TYPE),
       file_manager_context_(ctx) {
     schema_ = ctx.fieldDataMeta.field_schema;
@@ -310,7 +311,12 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
             ThrowInfo(ErrorCode::UnexpectedError, "Failed to get filesystem");
         }
         parquet_writer_ = std::make_shared<JsonStatsParquetWriter>(
-            trueFs, conf, DEFAULT_BUFFER_SIZE, write_batch_size_);
+            trueFs,
+            conf,
+            DEFAULT_BUFFER_SIZE,
+            write_batch_size_,
+            parquet::default_writer_properties(),
+            json_stats_max_batch_bytes);
 
         // build bson index for shared key
         auto shared_key_index_path = GetSharedKeyIndexDir();

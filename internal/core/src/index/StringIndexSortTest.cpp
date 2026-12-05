@@ -3,9 +3,14 @@
 #include <stdint.h>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <iosfwd>
+#include <limits>
+#include <unistd.h>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1104,3 +1109,511 @@ TEST(StringIndexSortPatternMatchTest, InnerMatchMmap) {
     ASSERT_TRUE(bitset[1]);   // category
     ASSERT_FALSE(bitset[2]);  // dog
 }
+
+// ============== Offsets over 4 GiB ==============
+
+namespace milvus::index {
+namespace {
+
+using PlanOpType = milvus::proto::plan::OpType;
+
+template <typename Fn>
+void
+ExpectSegcoreErrorCode(ErrorCode expected, Fn&& fn) {
+    try {
+        fn();
+        FAIL() << "expected SegcoreError with code "
+               << static_cast<int>(expected);
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), expected) << e.what();
+    }
+}
+
+std::vector<uint8_t>
+OffsetTable(const std::vector<uint32_t>& offsets) {
+    std::vector<uint8_t> bytes(offsets.size() * sizeof(uint32_t));
+    if (!offsets.empty()) {
+        std::memcpy(bytes.data(), offsets.data(), bytes.size());
+    }
+    return bytes;
+}
+
+std::vector<size_t>
+SetRows(const TargetBitmap& bitmap) {
+    std::vector<size_t> rows;
+    for (size_t i = 0; i < bitmap.size(); ++i) {
+        if (bitmap[i]) {
+            rows.push_back(i);
+        }
+    }
+    return rows;
+}
+
+using Rows = std::vector<size_t>;
+
+}  // namespace
+
+TEST(StringIndexSortOffsetTableTest, TableWithoutWrapKeepsStoredOffsets) {
+    const auto bytes = OffsetTable({0, 5, 100, 0xFFFFFFF0U});
+    const auto table = StringIndexSortOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 0);
+    EXPECT_EQ(table.Unwrap(0, 0), 0);
+    EXPECT_EQ(table.Unwrap(3, 0xFFFFFFF0U), 0xFFFFFFF0ULL);
+    EXPECT_EQ(StringIndexSortOffsetTable::Scan(nullptr, 0).WrapCount(), 0);
+}
+
+TEST(StringIndexSortOffsetTableTest, SingleWrapAddsHighBitsFromWrapIndex) {
+    // True offsets: 0, 0xFFFFFF00, 0x100000010, 0x100000020.
+    const auto bytes = OffsetTable({0, 0xFFFFFF00U, 0x10, 0x20});
+    const auto table = StringIndexSortOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 1);
+    EXPECT_EQ(table.Unwrap(1, 0xFFFFFF00U), 0xFFFFFF00ULL);
+    EXPECT_EQ(table.Unwrap(2, 0x10), 0x100000010ULL);
+    EXPECT_EQ(table.Unwrap(3, 0x20), 0x100000020ULL);
+}
+
+TEST(StringIndexSortOffsetTableTest, MultipleWrapsAccumulate) {
+    // Each step is 0xC0000000 bytes, so offsets wrap at indexes 2, 3 and 4
+    // (true offsets 0x180000000, 0x240000000 and 0x300000000).
+    const auto bytes = OffsetTable(
+        {0, 0xC0000000U, 0x80000000U, 0x40000000U, 0x00000000U, 0xC0000000U});
+    const auto table = StringIndexSortOffsetTable::Scan(bytes.data(), 6);
+    EXPECT_EQ(table.WrapCount(), 3);
+    EXPECT_EQ(table.Unwrap(1, 0xC0000000U), 0xC0000000ULL);
+    EXPECT_EQ(table.Unwrap(2, 0x80000000U), 0x180000000ULL);
+    EXPECT_EQ(table.Unwrap(3, 0x40000000U), 0x240000000ULL);
+    EXPECT_EQ(table.Unwrap(4, 0), 0x300000000ULL);
+    EXPECT_EQ(table.Unwrap(5, 0xC0000000U), 0x3C0000000ULL);
+}
+
+TEST(StringIndexSortOffsetTableTest, WrapLandingOnExactMultipleOf4GiB) {
+    // The third entry starts exactly at 2^32, so its stored offset is 0.
+    const auto bytes = OffsetTable({0, 0xFFFFFFF0U, 0, 8});
+    const auto table = StringIndexSortOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 1);
+    EXPECT_EQ(table.Unwrap(2, 0), 0x100000000ULL);
+    EXPECT_EQ(table.Unwrap(3, 8), 0x100000008ULL);
+}
+
+TEST(StringIndexSortOffsetTableTest, FirstOffsetMustBeZero) {
+    const auto bytes = OffsetTable({4, 8});
+    ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(StringIndexSortOffsetTable::Scan(bytes.data(), 2));
+    });
+}
+
+TEST(StringIndexSortOffsetTableTest, AdjacentOffsetsCloserThanLengthPrefix) {
+    for (const auto& offsets : std::vector<std::vector<uint32_t>>{
+             {0, 3}, {0, 8, 8}, {0, 0xFFFFFFFEU, 1}}) {
+        const auto bytes = OffsetTable(offsets);
+        ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
+            static_cast<void>(StringIndexSortOffsetTable::Scan(bytes.data(),
+                                                               offsets.size()));
+        });
+    }
+}
+
+namespace {
+
+StringIndexSortPayloadPlan
+PlanSizes(const std::vector<size_t>& value_lengths,
+          const std::vector<size_t>& posting_rows) {
+    return PlanStringIndexSortPayload(
+        value_lengths.size(),
+        [&](size_t i) { return value_lengths[i]; },
+        [&](size_t i) { return posting_rows[i]; });
+}
+
+}  // namespace
+
+TEST(StringIndexSortPayloadPlanTest, VersionOneWhenNoOffsetWraps) {
+    constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
+    // The second value starts at 2^32 - 1, the largest unwrapped offset.
+    const auto plan = PlanSizes({kMaxValue, 1}, {1, 1});
+    EXPECT_EQ(plan.version, StringIndexSort::SERIALIZATION_VERSION);
+    EXPECT_EQ(plan.bytes, 4 + 8 + (4 + kMaxValue) + (4 + 1) + 8 + 2 * 8 + 8);
+}
+
+TEST(StringIndexSortPayloadPlanTest, VersionTwoWhenStringOffsetWraps) {
+    constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
+    // The third value starts at 2^32 + 3.
+    const auto plan = PlanSizes({kMaxValue, 0, 1}, {1, 1, 1});
+    EXPECT_EQ(plan.version, StringIndexSort::WRAPPED_OFFSETS_VERSION);
+    EXPECT_EQ(plan.bytes,
+              4 + 12 + (4 + kMaxValue) + 4 + (4 + 1) + 12 + 3 * 8 + 8);
+}
+
+TEST(StringIndexSortPayloadPlanTest, VersionTwoWhenPostingOffsetWraps) {
+    constexpr size_t kMaxRows = (std::numeric_limits<uint32_t>::max() - 4) / 4;
+    // 4 + 4 * kMaxRows is 2^32 - 4, so the second posting starts below 2^32.
+    EXPECT_EQ(PlanSizes({1, 1}, {kMaxRows, 1}).version,
+              StringIndexSort::SERIALIZATION_VERSION);
+    EXPECT_EQ(PlanSizes({1, 1, 1}, {kMaxRows, 1, 1}).version,
+              StringIndexSort::WRAPPED_OFFSETS_VERSION);
+}
+
+TEST(StringIndexSortPayloadPlanTest, FormatLimitsAreUnsupported) {
+    constexpr size_t kTooLong = std::numeric_limits<uint32_t>::max() - 3;
+    ExpectSegcoreErrorCode(ErrorCode::Unsupported, [&] {
+        static_cast<void>(PlanSizes({kTooLong}, {1}));
+    });
+    constexpr size_t kTooMany = (size_t{1} << 30) - 1;
+    ExpectSegcoreErrorCode(ErrorCode::Unsupported, [&] {
+        static_cast<void>(PlanSizes({1}, {kTooMany}));
+    });
+    // Too many unique values is rejected before any entry is visited.
+    ExpectSegcoreErrorCode(ErrorCode::Unsupported, [&] {
+        static_cast<void>(PlanStringIndexSortPayload(
+            static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1,
+            [](size_t) -> size_t { throw std::logic_error("visited"); },
+            [](size_t) -> size_t { throw std::logic_error("visited"); }));
+    });
+}
+
+TEST(StringIndexSortPayloadPlanTest, TooManyRowsIsUnsupported) {
+    auto index = CreateStringIndexSort({});
+    // The row count is checked before any value is read.
+    ExpectSegcoreErrorCode(ErrorCode::Unsupported, [&] {
+        index->Build(
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1,
+            nullptr);
+    });
+}
+
+TEST(StringIndexSortVersionTest, UnwrappedPayloadKeepsVersionOneBytes) {
+    std::vector<std::string> values = {"a", "bb", "a"};
+    auto index = CreateStringIndexSort({});
+    index->Build(values.size(), values.data());
+    auto binary_set = index->Serialize({});
+    milvus::Assemble(binary_set);
+
+    auto append_u32 = [](std::vector<uint8_t>& out, uint32_t value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        out.insert(out.end(), raw, raw + sizeof(value));
+    };
+    // [count][string offsets][(len, bytes)...][posting offsets]
+    // [(count, rows)...][magic]
+    std::vector<uint8_t> expected;
+    for (uint32_t word : {2U, 0U, 5U}) {
+        append_u32(expected, word);
+    }
+    expected.insert(expected.end(), {1, 0, 0, 0, 'a', 2, 0, 0, 0, 'b', 'b'});
+    for (uint32_t word : {0U, 12U, 2U, 0U, 2U, 1U, 1U}) {
+        append_u32(expected, word);
+    }
+    const auto magic = StringIndexSort::MAGIC_CODE;
+    const auto* magic_bytes = reinterpret_cast<const uint8_t*>(&magic);
+    expected.insert(expected.end(), magic_bytes, magic_bytes + sizeof(magic));
+
+    auto index_data = binary_set.GetByName("index_data");
+    ASSERT_NE(index_data, nullptr);
+    ASSERT_EQ(static_cast<size_t>(index_data->size), expected.size());
+    EXPECT_EQ(std::memcmp(
+                  index_data->data.get(), expected.data(), expected.size()),
+              0);
+
+    auto version = binary_set.GetByName("version");
+    ASSERT_NE(version, nullptr);
+    uint32_t stored_version = 0;
+    std::memcpy(&stored_version, version->data.get(), sizeof(uint32_t));
+    EXPECT_EQ(stored_version, StringIndexSort::SERIALIZATION_VERSION);
+}
+
+TEST(StringIndexSortVersionTest, LoadAcceptsVersionOneAndTwoOnly) {
+    std::vector<std::string> values = {"a", "b", "a"};
+    auto index = CreateStringIndexSort({});
+    index->Build(values.size(), values.data());
+    const std::string key = "a";
+
+    for (const uint32_t version : {StringIndexSort::SERIALIZATION_VERSION,
+                                   StringIndexSort::WRAPPED_OFFSETS_VERSION,
+                                   StringIndexSort::WRAPPED_OFFSETS_VERSION +
+                                       1}) {
+        for (const bool mmap : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "version " << version << " mmap " << mmap);
+            auto binary_set = index->Serialize({});
+            milvus::Assemble(binary_set);
+            auto version_data = binary_set.GetByName("version");
+            ASSERT_NE(version_data, nullptr);
+            std::memcpy(version_data->data.get(), &version, sizeof(version));
+
+            Config config;
+            if (mmap) {
+                config[MMAP_FILE_PATH] =
+                    TestLocalPath + "string_index_sort_version_" +
+                    std::to_string(version) + ".idx";
+            }
+            auto loaded = CreateStringIndexSort({});
+            if (version == StringIndexSort::WRAPPED_OFFSETS_VERSION + 1) {
+                ExpectSegcoreErrorCode(ErrorCode::Unsupported, [&] {
+                    loaded->LoadWithoutAssemble(binary_set, config);
+                });
+                continue;
+            }
+            loaded->LoadWithoutAssemble(binary_set, config);
+            EXPECT_EQ(loaded->In(1, &key).count(), 2);
+        }
+    }
+    StringIndexSort::CheckSerializationVersion(
+        StringIndexSort::SERIALIZATION_VERSION);
+    StringIndexSort::CheckSerializationVersion(
+        StringIndexSort::WRAPPED_OFFSETS_VERSION);
+    ExpectSegcoreErrorCode(ErrorCode::Unsupported, [] {
+        StringIndexSort::CheckSerializationVersion(0);
+    });
+}
+
+TEST(StringIndexSortVersionTest, PostingSectionSizeMismatchIsDataFormatBroken) {
+    std::vector<std::string> values = {"a", "b"};
+    auto index = CreateStringIndexSort({});
+    index->Build(values.size(), values.data());
+    auto binary_set = index->Serialize({});
+    milvus::Assemble(binary_set);
+    auto index_data = binary_set.GetByName("index_data");
+    ASSERT_NE(index_data, nullptr);
+    // Layout: [2][0][5][1 'a'][1 'b'][0][8][1 0][1 1][magic]. Claim the last
+    // posting list holds 2 rows, so the section overruns the magic code.
+    const size_t last_posting_count_at = 4 + 8 + 10 + 8 + 8;
+    const uint32_t bad_count = 2;
+    std::memcpy(index_data->data.get() + last_posting_count_at,
+                &bad_count,
+                sizeof(bad_count));
+    auto loaded = CreateStringIndexSort({});
+    ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
+        loaded->LoadWithoutAssemble(binary_set, {});
+    });
+}
+
+namespace {
+
+struct SparseValue {
+    size_t length;
+    char first;
+    char last;
+};
+
+struct SparsePosting {
+    // Number of row ids. Only a count of 1 writes its row id; larger lists
+    // stay as holes (row id 0).
+    size_t count;
+    uint32_t row;
+};
+
+// Writes a StringIndexSort payload to a sparse file. Only the section headers,
+// the first and last byte of each value and the single-row posting lists are
+// written; everything else stays as holes. Returns the payload size.
+size_t
+WriteSparsePayload(int fd,
+                   const std::vector<SparseValue>& values,
+                   const std::vector<SparsePosting>& postings) {
+    auto write_at = [&](size_t offset, const void* data, size_t size) {
+        EXPECT_EQ(::pwrite(fd, data, size, static_cast<off_t>(offset)),
+                  static_cast<ssize_t>(size));
+    };
+    auto write_u32 = [&](size_t offset, uint32_t value) {
+        write_at(offset, &value, sizeof(value));
+    };
+    const auto count = static_cast<uint32_t>(values.size());
+    const size_t string_offsets = sizeof(uint32_t);
+    const size_t string_data = string_offsets + count * sizeof(uint32_t);
+    write_u32(0, count);
+    size_t section = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        // Stored modulo 2^32, as the writer does.
+        write_u32(string_offsets + i * sizeof(uint32_t),
+                  static_cast<uint32_t>(section));
+        const auto at = string_data + section;
+        write_u32(at, static_cast<uint32_t>(values[i].length));
+        write_at(at + sizeof(uint32_t), &values[i].first, 1);
+        write_at(at + sizeof(uint32_t) + values[i].length - 1,
+                 &values[i].last,
+                 1);
+        section += sizeof(uint32_t) + values[i].length;
+    }
+    const size_t posting_offsets = string_data + section;
+    const size_t posting_data = posting_offsets + count * sizeof(uint32_t);
+    section = 0;
+    for (size_t i = 0; i < postings.size(); ++i) {
+        write_u32(posting_offsets + i * sizeof(uint32_t),
+                  static_cast<uint32_t>(section));
+        const auto at = posting_data + section;
+        write_u32(at, static_cast<uint32_t>(postings[i].count));
+        if (postings[i].count == 1) {
+            write_u32(at + sizeof(uint32_t), postings[i].row);
+        }
+        section += sizeof(uint32_t) + postings[i].count * sizeof(uint32_t);
+    }
+    const size_t magic_at = posting_data + section;
+    const auto magic = StringIndexSort::MAGIC_CODE;
+    write_at(magic_at, &magic, sizeof(magic));
+    const size_t size = magic_at + sizeof(magic);
+    // The mmap impl maps the 32-byte aligned size plus one padding byte.
+    const size_t mapped = (size + 31) / 32 * 32 + 1;
+    EXPECT_EQ(::ftruncate(fd, static_cast<off_t>(mapped)), 0);
+    return size;
+}
+
+class StringIndexSortSparseFile {
+ public:
+    explicit StringIndexSortSparseFile(const std::string& name)
+        : path_(TestLocalPath + name) {
+        std::filesystem::create_directories(TestLocalPath);
+        fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    }
+
+    ~StringIndexSortSparseFile() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        ::unlink(path_.c_str());
+    }
+
+    int
+    fd() const {
+        return fd_;
+    }
+
+    const std::string&
+    path() const {
+        return path_;
+    }
+
+ private:
+    std::string path_;
+    int fd_{-1};
+};
+
+}  // namespace
+
+TEST(StringIndexSortOver4GiBTest, MmapStringSectionWithWrappedOffsets) {
+    constexpr size_t kFirstBig = (size_t{1} << 32) - 9;
+    constexpr size_t kBig = size_t{3} << 30;
+    // True string offsets: 0, 5, 2^32, 2^32+5, 7G+9, 10G+13. Entry 2 starts
+    // exactly at 4 GiB (stored 0) and entry 5 crosses 8 GiB, so the stored
+    // offset table wraps twice.
+    const std::vector<SparseValue> values{{1, 'a', 'a'},
+                                          {kFirstBig, 'b', 'y'},
+                                          {1, 'c', 'c'},
+                                          {kBig, 'd', 'z'},
+                                          {kBig, 'e', 'z'},
+                                          {2, 'f', 'g'}};
+    std::vector<SparsePosting> postings;
+    for (uint32_t i = 0; i < values.size(); ++i) {
+        postings.push_back({1, i});
+    }
+    constexpr size_t kRows = 7;  // Row 6 is null.
+
+    StringIndexSortSparseFile file("string_index_sort_over_4gib_strings.idx");
+    ASSERT_GE(file.fd(), 0);
+    const auto size = WriteSparsePayload(file.fd(), values, postings);
+    ASSERT_GT(size, size_t{10} << 30);
+
+    TargetBitmap valid(kRows, true);
+    valid.reset(6);
+    std::vector<int32_t> idx_to_offsets(kRows);
+    StringIndexSortMmapImpl impl;
+    impl.SetMmapFilePath(file.path());
+    impl.LoadFromFile(size, kRows, valid, idx_to_offsets);
+    EXPECT_EQ(idx_to_offsets, (std::vector<int32_t>{0, 1, 2, 3, 4, 5, -1}));
+
+    const std::vector<std::string> in_values{"c", "fg", "zz"};
+    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
+              (Rows{2, 5}));
+    EXPECT_EQ(SetRows(impl.NotIn(1, in_values.data(), kRows, valid)),
+              (Rows{0, 1, 3, 4, 5}));
+    EXPECT_EQ(SetRows(impl.Range("c", milvus::OpType::GreaterEqual, kRows)),
+              (Rows{2, 3, 4, 5}));
+    EXPECT_EQ(SetRows(impl.Range("b", milvus::OpType::LessThan, kRows)),
+              (Rows{0}));
+    EXPECT_EQ(SetRows(impl.Range("c", true, "e", false, kRows)), (Rows{2, 3}));
+    EXPECT_EQ(SetRows(impl.PrefixMatch("f", kRows)), (Rows{5}));
+    EXPECT_EQ(SetRows(impl.PatternMatch("c%", PlanOpType::Match, kRows)),
+              (Rows{2}));
+    EXPECT_EQ(SetRows(impl.PatternMatch("f_", PlanOpType::Match, kRows)),
+              (Rows{5}));
+    EXPECT_EQ(SetRows(impl.PatternMatch("z", PlanOpType::PostfixMatch, kRows)),
+              (Rows{3, 4}));
+    EXPECT_EQ(SetRows(impl.PatternMatch("fg", PlanOpType::PostfixMatch, kRows)),
+              (Rows{5}));
+    for (const auto& [row, expected] :
+         std::vector<std::pair<size_t, std::string>>{
+             {0, "a"}, {2, "c"}, {5, "fg"}}) {
+        EXPECT_EQ(impl.Reverse_Lookup(row,
+                                      kRows,
+                                      valid,
+                                      idx_to_offsets.data(),
+                                      idx_to_offsets.size())
+                      .value_or("<null>"),
+                  expected);
+    }
+    EXPECT_FALSE(impl.Reverse_Lookup(
+                         6, kRows, valid, idx_to_offsets.data(), kRows)
+                     .has_value());
+}
+
+TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
+    constexpr size_t kMaxRows = (std::numeric_limits<uint32_t>::max() - 4) / 4;
+    // True posting offsets: 0, 2^32-4, 2^32+4. The third offset wraps. The
+    // first posting list is a hole of kMaxRows row ids that is never read.
+    const std::vector<SparseValue> values{
+        {1, 'a', 'a'}, {1, 'b', 'b'}, {1, 'c', 'c'}};
+    const std::vector<SparsePosting> postings{
+        {kMaxRows, 0}, {1, 1}, {1, 2}};
+    constexpr size_t kRows = 3;
+
+    StringIndexSortSparseFile file("string_index_sort_over_4gib_postings.idx");
+    ASSERT_GE(file.fd(), 0);
+    const auto size = WriteSparsePayload(file.fd(), values, postings);
+    ASSERT_GT(size, size_t{1} << 32);
+
+    TargetBitmap valid(kRows, true);
+    std::vector<int32_t> idx_to_offsets{0, 1, 2};
+    StringIndexSortMmapImpl impl;
+    impl.SetMmapFilePath(file.path());
+    // Rebuilding idx_to_offsets would read the large posting list.
+    impl.LoadFromFile(size,
+                      kRows,
+                      valid,
+                      idx_to_offsets,
+                      /*skip_idx_to_offsets=*/true);
+
+    const std::vector<std::string> in_values{"b", "c"};
+    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
+              (Rows{1, 2}));
+    EXPECT_EQ(SetRows(impl.Range("a", milvus::OpType::GreaterThan, kRows)),
+              (Rows{1, 2}));
+    EXPECT_EQ(
+        impl.Reverse_Lookup(2, kRows, valid, idx_to_offsets.data(), kRows)
+            .value_or("<null>"),
+        "c");
+}
+
+TEST(StringIndexSortOver4GiBTest, LargePayloadWithBrokenOffsetTable) {
+    constexpr size_t kBig = size_t{3} << 30;
+    // Two big values push the payload over 4 GiB, so the loader scans the
+    // offset tables. Then corrupt the first stored string offset.
+    const std::vector<SparseValue> values{
+        {kBig, 'a', 'a'}, {kBig, 'b', 'b'}, {1, 'c', 'c'}};
+    const std::vector<SparsePosting> postings{{1, 0}, {1, 1}, {1, 2}};
+    StringIndexSortSparseFile file("string_index_sort_over_4gib_broken.idx");
+    ASSERT_GE(file.fd(), 0);
+    const auto size = WriteSparsePayload(file.fd(), values, postings);
+    ASSERT_GT(size, size_t{1} << 32);
+    const uint32_t bad_first_offset = 4;
+    ASSERT_EQ(::pwrite(file.fd(),
+                       &bad_first_offset,
+                       sizeof(bad_first_offset),
+                       sizeof(uint32_t)),
+              static_cast<ssize_t>(sizeof(bad_first_offset)));
+
+    TargetBitmap valid(3, true);
+    std::vector<int32_t> idx_to_offsets(3);
+    StringIndexSortMmapImpl impl;
+    impl.SetMmapFilePath(file.path());
+    ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
+        impl.LoadFromFile(size, 3, valid, idx_to_offsets);
+    });
+}
+
+}  // namespace milvus::index
