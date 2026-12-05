@@ -5,6 +5,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -536,6 +537,125 @@ func TestSessionWriterTermsAndLegacyFallback(t *testing.T) {
 	check(0, 0)
 	sessions[3] = &sessionutil.SessionRaw{Address: "next", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 5}}}
 	check(3, 5)
+}
+
+func TestGetLatestDiscoverBeforeCoordinatorAssignment(t *testing.T) {
+	legacy := &sessionutil.SessionRaw{Address: "legacy"}
+	capable := &sessionutil.SessionRaw{
+		Address: "capable",
+		WAL:     &sessionutil.WALRoutes{WriterTerms: map[string]int64{"q": 9}},
+	}
+	legacyRoute := types.StreamingNodeAssignment{
+		NodeInfo: types.StreamingNodeInfo{ServerID: 1, Address: "legacy"},
+		Channels: map[string]types.PChannelInfo{"p": {Name: "p", Term: 7, AccessMode: types.AccessModeRW}},
+	}
+	capableRoute := types.StreamingNodeAssignment{
+		NodeInfo: types.StreamingNodeInfo{ServerID: 2, Address: "capable"},
+		Channels: map[string]types.PChannelInfo{"q": {Name: "q", Term: 9, AccessMode: types.AccessModeRW}},
+	}
+	capableOnly := map[int64]*sessionutil.SessionRaw{2: capable}
+	mixed := map[int64]*sessionutil.SessionRaw{1: legacy, 2: capable}
+	cancelCause := errors.New("caller stopped waiting")
+	tests := []struct {
+		name       string
+		sessions   map[int64]*sessionutil.SessionRaw
+		afterWait  func(w *watcher, cancel context.CancelCauseFunc)
+		wantRoutes map[int64]types.StreamingNodeAssignment
+		wantErr    error
+	}{
+		{
+			name:     "legacy waits for first coordinator assignment",
+			sessions: mixed,
+			afterWait: func(w *watcher, _ context.CancelCauseFunc) {
+				w.Update(types.VersionedStreamingNodeAssignments{
+					Version:     typeutil.VersionInt64Pair{Global: 1},
+					Assignments: map[int64]types.StreamingNodeAssignment{1: legacyRoute},
+				})
+			},
+			wantRoutes: map[int64]types.StreamingNodeAssignment{1: legacyRoute, 2: capableRoute},
+		},
+		{
+			name:       "capable only returns advertised routes",
+			sessions:   capableOnly,
+			wantRoutes: map[int64]types.StreamingNodeAssignment{2: capableRoute},
+		},
+		{
+			name:       "legacy goes offline leaving capable routes",
+			sessions:   mixed,
+			afterWait:  func(w *watcher, _ context.CancelCauseFunc) { w.updateSessions(capableOnly) },
+			wantRoutes: map[int64]types.StreamingNodeAssignment{2: capableRoute},
+		},
+		{
+			name:       "last legacy node goes offline",
+			sessions:   map[int64]*sessionutil.SessionRaw{1: legacy},
+			afterWait:  func(w *watcher, _ context.CancelCauseFunc) { w.updateSessions(map[int64]*sessionutil.SessionRaw{}) },
+			wantRoutes: map[int64]types.StreamingNodeAssignment{},
+		},
+		{
+			name:      "context canceled while waiting",
+			sessions:  mixed,
+			afterWait: func(_ *watcher, cancel context.CancelCauseFunc) { cancel(cancelCause) },
+			wantErr:   cancelCause,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWatcher()
+				w.updateSessions(tt.sessions)
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+
+				type result struct {
+					snapshot *types.VersionedStreamingNodeAssignments
+					err      error
+				}
+				done := make(chan result, 1)
+				go func() {
+					snapshot, err := w.GetLatestDiscover(ctx)
+					done <- result{snapshot: snapshot, err: err}
+				}()
+				synctest.Wait()
+
+				if tt.afterWait != nil {
+					require.Empty(t, done, "discovery returned before the legacy route was resolved")
+					if tt.sessions[2] != nil {
+						watched := make(chan *types.VersionedStreamingNodeAssignments, 1)
+						go func() {
+							_ = w.AssignmentDiscover(ctx, func(snapshot *types.VersionedStreamingNodeAssignments) error {
+								watched <- snapshot
+								return io.EOF
+							})
+						}()
+						synctest.Wait()
+						select {
+						case snapshot := <-watched:
+							require.Equal(t, capableRoute, snapshot.Assignments[2])
+						default:
+							t.Fatal("streaming watcher did not receive the advertised route")
+						}
+					}
+					tt.afterWait(w, cancel)
+					synctest.Wait()
+				}
+
+				select {
+				case got := <-done:
+					if tt.wantErr != nil {
+						require.ErrorIs(t, got.err, tt.wantErr)
+						require.Nil(t, got.snapshot)
+						return
+					}
+					require.NoError(t, got.err)
+					require.NotNil(t, got.snapshot)
+					require.Equal(t, tt.wantRoutes, got.snapshot.Assignments)
+				default:
+					t.Fatal("GetLatestDiscover did not return")
+				}
+			})
+		})
+	}
 }
 
 type pausedSessionWatch struct {

@@ -28,6 +28,7 @@ func (w *watcher) refreshRoutes() {
 		}
 		w.highestTerm[name], writers[name] = term, id
 	}
+	needsCoordinator := false
 	for id, session := range w.sessions {
 		if session.Stopping || id <= 0 || session.Address == "" {
 			continue
@@ -37,6 +38,7 @@ func (w *watcher) refreshRoutes() {
 			Channels: make(map[string]types.PChannelInfo),
 		}
 		if session.WAL == nil {
+			needsCoordinator = true
 			for name, channel := range w.lastVersionedAssignment.Assignments[id].Channels {
 				observe(name, channel.Term, id)
 			}
@@ -51,5 +53,7 @@ func (w *watcher) refreshRoutes() {
 			result.Assignments[id].Channels[name] = types.PChannelInfo{Name: name, Term: w.highestTerm[name], AccessMode: types.AccessModeRW}
 		}
 	}
+	// Streaming watchers can use the advertised routes while discovery waits for legacy routes.
+	w.waitingForLegacyAssignments = needsCoordinator && !w.hasCoordinatorAssignment()
 	w.routes = &result
 }

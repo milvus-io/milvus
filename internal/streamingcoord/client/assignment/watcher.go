@@ -31,16 +31,23 @@ func newWatcher() *watcher {
 
 // watcher is the watcher for assignment discovery.
 type watcher struct {
-	cond                    *syncutil.ContextCond
-	sessions                map[int64]*sessionutil.SessionRaw
-	routes                  *types.VersionedStreamingNodeAssignments
-	highestTerm             map[string]int64
-	lastVersionedAssignment types.VersionedStreamingNodeAssignments
+	cond                        *syncutil.ContextCond
+	sessions                    map[int64]*sessionutil.SessionRaw
+	routes                      *types.VersionedStreamingNodeAssignments
+	waitingForLegacyAssignments bool
+	highestTerm                 map[string]int64
+	lastVersionedAssignment     types.VersionedStreamingNodeAssignments
+}
+
+// hasCoordinatorAssignment reports whether the coordinator has sent its first snapshot.
+func (w *watcher) hasCoordinatorAssignment() bool {
+	version := w.lastVersionedAssignment.Version
+	return version.Global != -1 || version.Local != -1
 }
 
 func (w *watcher) GetLatestStreamingVersion(ctx context.Context) (*streamingpb.StreamingVersion, error) {
 	w.cond.L.Lock()
-	for w.lastVersionedAssignment.Version.Global == -1 && w.lastVersionedAssignment.Version.Local == -1 {
+	for !w.hasCoordinatorAssignment() {
 		if err := w.cond.Wait(ctx); err != nil {
 			return nil, err
 		}
@@ -52,7 +59,7 @@ func (w *watcher) GetLatestStreamingVersion(ctx context.Context) (*streamingpb.S
 
 func (w *watcher) GetLatestDiscover(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error) {
 	w.cond.L.Lock()
-	for w.routes == nil {
+	for w.routes == nil || w.waitingForLegacyAssignments {
 		if err := w.cond.Wait(ctx); err != nil {
 			return nil, err
 		}
@@ -70,7 +77,7 @@ func (w *watcher) GetLatestDiscover(ctx context.Context) (*types.VersionedStream
 // and surface as DEADLINE_EXCEEDED, indistinguishable from an unhealthy cluster.
 func (w *watcher) GetLatestReplicateConfiguration(ctx context.Context) (*replicateutil.ConfigHelper, error) {
 	w.cond.L.Lock()
-	for w.lastVersionedAssignment.Version.Global == -1 && w.lastVersionedAssignment.Version.Local == -1 {
+	for !w.hasCoordinatorAssignment() {
 		if err := w.cond.Wait(ctx); err != nil {
 			return nil, err
 		}
