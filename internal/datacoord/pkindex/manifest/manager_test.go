@@ -105,6 +105,39 @@ func assigned(t *testing.T, term int64) (*Manager, *FakeMetaStore, *FakeObjectSt
 	return m, p, s
 }
 
+func TestCompactionBusyManifestReturnsUnavailable(t *testing.T) {
+	m, _, s := assigned(t, 1)
+	ctx := context.Background()
+	_, err := m.CommitFlush(ctx, flush(1, 1, 2, 1))
+	require.NoError(t, err)
+	edit := Compaction{Inputs: []int64{2, 1}, Outputs: []*pkindexpb.SSTRef{
+		{Id: 3, SortedRunId: 7, MinKey: []byte("a"), MaxKey: []byte("z")},
+	}}
+	key := PointerKey(1, vch)
+	func() {
+		// A slow flush/GC owns this same lock. Compaction must return while
+		// it is still held, rather than stall the scheduler's polling round.
+		m.locks.Lock(key)
+		defer m.locks.Unlock(key)
+		result := make(chan error, 1)
+		go func() {
+			_, err := m.CommitCompaction(ctx, 1, vch, edit)
+			result <- err
+		}()
+		select {
+		case err := <-result:
+			require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+			require.True(t, errors.Is(pkindex.ToMerr(err), merr.ErrServiceUnavailable))
+			require.Len(t, bodyKeys(t, s), 1, "busy commit writes nothing")
+		case <-time.After(time.Second):
+			t.Fatal("compaction waited for the held manifest lock")
+		}
+	}()
+	got, err := m.CommitCompaction(ctx, 1, vch, edit)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3}, sstIDs(got))
+}
+
 // A flush checks the pchannel meta but does not write it.
 func TestFlushDoesNotWritePChannelMeta(t *testing.T) {
 	m, p, _ := assigned(t, 3)
@@ -285,23 +318,23 @@ func TestFlushRetriesWhenPChannelMetaChangesBeforeWrite(t *testing.T) {
 func TestCommitCompaction(t *testing.T) {
 	m, p, _ := assigned(t, 1)
 	ctx := context.Background()
-	_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{1}, Outputs: []*pkindexpb.SSTRef{{Id: 2}}})
+	_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{1}, Outputs: runOut(5, 2)})
 	assert.True(t, errors.Is(err, ErrNoManifest), "no manifest before the first flush")
 
 	_, err = m.CommitFlush(ctx, flush(1, 10, 3, 2, 1))
 	require.NoError(t, err)
-	got, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: []*pkindexpb.SSTRef{{Id: 10}}})
+	got, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(6, 10)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, got.GetVersion())
 	assert.Equal(t, []int64{3, 10}, sstIDs(got))
 
-	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: []*pkindexpb.SSTRef{{Id: 11}}})
+	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(7, 11)})
 	assert.True(t, errors.Is(err, ErrStaleEdit))
 
 	// a compaction does not read or check the pchannel meta
 	p.AssignPChannel(pch, 9)
 	p.LoadErr, p.LoadErrKey = errors.New("must not be read"), streamingcoord.BuildPChannelInfoPath(pch)
-	got, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{10}, Outputs: []*pkindexpb.SSTRef{{Id: 11}}})
+	got, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{10}, Outputs: runOut(8, 11)})
 	require.NoError(t, err)
 	assert.Equal(t, []int64{3, 11}, sstIDs(got))
 	assert.Equal(t, []string{PointerKey(1, vch)}, slices.Collect(maps.Keys(p.LastSave)))
@@ -324,6 +357,8 @@ func TestUncertainWriteThatApplied(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, p, s := assigned(t, 1)
 			ctx := context.Background()
+			observer := &recordingObserver{}
+			m.SetObserver(observer)
 			for _, req := range tc.before {
 				_, err := m.CommitFlush(ctx, req)
 				require.NoError(t, err)
@@ -338,6 +373,8 @@ func TestUncertainWriteThatApplied(t *testing.T) {
 			assert.Equal(t, tc.version, got.GetVersion())
 			assert.Equal(t, []int64{1}, sstIDs(got))
 			assert.Nil(t, p.LastSave, "the retry does not write")
+			require.NotEmpty(t, observer.versions)
+			require.Equal(t, got.GetVersion(), observer.versions[len(observer.versions)-1], "retry must notify the applied version")
 
 			read, found, err := get(ctx, New(p, s, testRoot), 1, vch)
 			require.NoError(t, err)
@@ -514,8 +551,8 @@ func TestBodyWriteFails(t *testing.T) {
 	assert.False(t, found)
 }
 
-// Edits on one manager from many goroutines apply one at a time: all succeed
-// and none is lost.
+// Edits on one manager apply one at a time. Compactions retry busy locks,
+// as the coordinator task does; every edit eventually succeeds and none is lost.
 func TestConcurrentEdits(t *testing.T) {
 	m, p, s := assigned(t, 1)
 	ctx := context.Background()
@@ -526,14 +563,25 @@ func TestConcurrentEdits(t *testing.T) {
 	}
 	_, err := m.CommitFlush(ctx, flush(1, 10, base...))
 	require.NoError(t, err)
+	// the L0 tables are compacted oldest first into one run each; the
+	// concurrent compactions then replace these runs
+	for i := 1; i <= compacts; i++ {
+		_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{int64(i)}, Outputs: runOut(int64(100+i), int64(500+i))})
+		require.NoError(t, err)
+	}
 
 	var wg sync.WaitGroup
 	for i := 1; i <= compacts; i++ {
 		wg.Add(1)
 		go func(id int64) {
 			defer wg.Done()
-			_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{id}, Outputs: []*pkindexpb.SSTRef{{Id: 1000 + id}}})
-			assert.NoError(t, err)
+			assert.Eventually(t, func() bool {
+				_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{500 + id}, Outputs: runOut(300+id, 1000+id)})
+				if errors.Is(err, pkindex.ErrUnavailable) {
+					return false
+				}
+				return assert.NoError(t, err)
+			}, time.Second, time.Millisecond)
 		}(int64(i))
 	}
 	// flushes need an increasing checkpoint, so one goroutine sends them in order
@@ -551,7 +599,7 @@ func TestConcurrentEdits(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	// the first flush, then every concurrent edit
-	assert.EqualValues(t, 1+compacts+flushes, got.GetVersion())
+	assert.EqualValues(t, 1+2*compacts+flushes, got.GetVersion())
 	assert.EqualValues(t, 10+flushes, got.GetCheckpointTimeTick())
 	want := []int64{}
 	for j := flushes; j >= 1; j-- {
@@ -727,6 +775,17 @@ func applyEditFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest) 
 	return applyFlush(cur, req, "b", 0)
 }
 
+// runOut returns the outputs of one compaction: tables with the given IDs,
+// all in run sortedRunID, with ascending disjoint key ranges.
+func runOut(sortedRunID int64, ids ...int64) []*pkindexpb.SSTRef {
+	out := make([]*pkindexpb.SSTRef, 0, len(ids))
+	for i, id := range ids {
+		k := fmt.Sprintf("k%03d", i)
+		out = append(out, sstRef(id, sortedRunID, k, k))
+	}
+	return out
+}
+
 func ssts(ids ...int64) []*pkindexpb.SSTRef {
 	out := make([]*pkindexpb.SSTRef, 0, len(ids))
 	for _, id := range ids {
@@ -781,7 +840,7 @@ func TestFlush(t *testing.T) {
 func TestFlushRetryAfterCompaction(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(5, 100, 2, 1))
 	require.NoError(t, err)
-	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: ssts(10)})
+	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 10)})
 	require.NoError(t, err)
 
 	again, err := applyEditFlush(c, editFlush(5, 100, 2, 1))
@@ -828,7 +887,7 @@ func TestCompaction(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(1, 10, 4, 3, 2, 1))
 	require.NoError(t, err)
 
-	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: ssts(10)})
+	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 10)})
 	require.NoError(t, err)
 	assert.NotNil(t, c)
 	assert.Equal(t, []int64{4, 3, 10}, sstIDs(c))
@@ -837,12 +896,12 @@ func TestCompaction(t *testing.T) {
 	assert.Equal(t, []int64{4, 3, 2, 1}, sstIDs(m), "input must not change")
 
 	for _, in := range [][]int64{{3, 1}, {1, 2}, {5}, {}} {
-		_, err := applyCompaction(m, Compaction{Inputs: in, Outputs: ssts(10)})
+		_, err := applyCompaction(m, Compaction{Inputs: in, Outputs: runOut(5, 10)})
 		assert.True(t, errors.Is(err, ErrStaleEdit), "%v", in)
 	}
-	_, err = applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: ssts(4)})
+	_, err = applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 4)})
 	assert.True(t, errors.Is(err, ErrDuplicateSST))
-	_, err = applyCompaction(nil, Compaction{Inputs: []int64{1}, Outputs: ssts(10)})
+	_, err = applyCompaction(nil, Compaction{Inputs: []int64{1}, Outputs: runOut(5, 10)})
 	assert.True(t, errors.Is(err, ErrNoManifest))
 }
 
@@ -851,7 +910,7 @@ func TestCompaction(t *testing.T) {
 func TestCompactionRetryOfApplied(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(1, 10, 4, 3, 2, 1))
 	require.NoError(t, err)
-	edit := Compaction{Inputs: []int64{2, 1}, Outputs: ssts(11, 10)}
+	edit := Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 11, 10)}
 	c, err := applyCompaction(m, edit)
 	require.NoError(t, err)
 	require.NotNil(t, c)
@@ -869,11 +928,24 @@ func TestCompactionRetryOfApplied(t *testing.T) {
 }
 
 // Every other mismatch of the inputs and the outputs is a stale edit.
+func TestEmptyCompactionRetryAfterCompetingReplacement(t *testing.T) {
+	base := &pkindexpb.Manifest{Version: 1, Vchannel: vch, Ssts: []*pkindexpb.SSTRef{sstRef(1, 0, "a", "z")}}
+	winner, err := applyCompaction(base, Compaction{Inputs: []int64{1}, Outputs: []*pkindexpb.SSTRef{sstRef(2, 20, "a", "z")}})
+	require.NoError(t, err)
+	before := proto.Clone(winner)
+	// Empty outputs carry no identity proving which edit removed the inputs.
+	// Preserve the current no-op success contract, including the winning SST.
+	next, err := applyCompaction(winner, Compaction{Inputs: []int64{1}})
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.True(t, proto.Equal(before, winner))
+}
+
 func TestCompactionMixedIsStale(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(1, 10, 4, 3, 2, 1))
 	require.NoError(t, err)
 	// list after this compaction: 4 3 11 10
-	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: ssts(11, 10)})
+	c, err := applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 11, 10)})
 	require.NoError(t, err)
 
 	cases := map[string]Compaction{
@@ -893,7 +965,7 @@ func TestCompactionMixedIsStale(t *testing.T) {
 func TestCompactionDuplicateInsideOutputs(t *testing.T) {
 	m, err := applyEditFlush(nil, editFlush(1, 10, 2, 1))
 	require.NoError(t, err)
-	_, err = applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: ssts(10, 10)})
+	_, err = applyCompaction(m, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(5, 10, 10)})
 	assert.True(t, errors.Is(err, ErrDuplicateSST))
 }
 
@@ -910,15 +982,22 @@ func TestFlushAndCompactCommute(t *testing.T) {
 		}
 		start, err := applyEditFlush(nil, editFlush(1, 10, base...))
 		require.NoError(t, err)
+		// the oldest tables are single-table runs, the others are L0 tables
+		l0 := r.Intn(n + 1)
+		start = proto.Clone(start).(*pkindexpb.Manifest)
+		for i := l0; i < n; i++ {
+			start.Ssts[i].SortedRunId = 500 + start.Ssts[i].GetId()
+		}
 
-		nextID := int64(1000)
+		nextID, nextRun := int64(1000), int64(1000)
 		fresh := func(count int) []*pkindexpb.SSTRef {
-			out := make([]*pkindexpb.SSTRef, 0, count)
+			ids := make([]int64, 0, count)
 			for i := 0; i < count; i++ {
-				out = append(out, &pkindexpb.SSTRef{Id: nextID})
+				ids = append(ids, nextID)
 				nextID++
 			}
-			return out
+			nextRun++
+			return runOut(nextRun, ids...)
 		}
 
 		flushes := make([]*pkindexpb.CommitFlushRequest, 1+r.Intn(4))
@@ -927,9 +1006,14 @@ func TestFlushAndCompactCommute(t *testing.T) {
 			flushes[i].AddSsts = fresh(r.Intn(3))
 		}
 
-		// compactions take disjoint contiguous runs of the base list
+		// compactions take disjoint contiguous ranges of the base list: the
+		// range of the L0 tables ends at the last L0 table, the others are
+		// among the runs
 		var compacts []Compaction
-		for pos, want := 0, 1+r.Intn(3); pos < n && len(compacts) < want; {
+		if l0 > 0 && r.Intn(2) == 0 {
+			compacts = append(compacts, Compaction{Inputs: base[r.Intn(l0):l0], Outputs: fresh(1 + r.Intn(2))})
+		}
+		for pos, want := l0, 1+r.Intn(3); pos < n && len(compacts) < want; {
 			from := pos + r.Intn(n-pos)
 			to := from + 1 + r.Intn(n-from)
 			compacts = append(compacts, Compaction{Inputs: base[from:to], Outputs: fresh(1 + r.Intn(2))})
@@ -1131,4 +1215,241 @@ func TestAdvanceAndFlushOnTwoManagers(t *testing.T) {
 	assert.True(t, errors.Is(err, pkindex.ErrUnavailable), "stale cache: %v", err)
 	_, err = other.CommitFlush(ctx, flush(1, 30, 8))
 	assert.True(t, errors.Is(err, ErrSSTReclaimed), "%v", err)
+}
+
+func sstRef(id, sortedRunID int64, minKey, maxKey string) *pkindexpb.SSTRef {
+	return &pkindexpb.SSTRef{Id: id, SortedRunId: sortedRunID, Size: 10, MinKey: []byte(minKey), MaxKey: []byte(maxKey)}
+}
+
+func manifestWith(ssts ...*pkindexpb.SSTRef) *pkindexpb.Manifest {
+	return &pkindexpb.Manifest{CollectionId: 1, Vchannel: vch, Version: 3, Ssts: ssts}
+}
+
+func TestApplyCompactionRunRules(t *testing.T) {
+	// list (newest first): L0 9, L0 8, run 5 {7, 6}, run 4 {3}
+	cur := manifestWith(sstRef(9, 0, "a", "z"), sstRef(8, 0, "a", "z"), sstRef(7, 5, "a", "m"), sstRef(6, 5, "n", "z"), sstRef(3, 4, "a", "z"))
+	out := func(sortedRunID int64) []*pkindexpb.SSTRef {
+		return []*pkindexpb.SSTRef{sstRef(20, sortedRunID, "a", "k"), sstRef(21, sortedRunID, "l", "z")}
+	}
+
+	t.Run("l0 to run keeps the l0 prefix", func(t *testing.T) {
+		next, err := applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: out(6)})
+		require.NoError(t, err)
+		require.Equal(t, []int64{20, 21, 7, 6, 3}, sstIDs(next))
+	})
+	t.Run("inputs are exactly one run", func(t *testing.T) {
+		next, err := applyCompaction(cur, Compaction{Inputs: []int64{7, 6}, Outputs: out(6)})
+		require.NoError(t, err)
+		require.Equal(t, []int64{9, 8, 20, 21, 3}, sstIDs(next))
+	})
+	t.Run("l0 tables plus a whole run", func(t *testing.T) {
+		next, err := applyCompaction(cur, Compaction{Inputs: []int64{8, 7, 6}, Outputs: out(6)})
+		require.NoError(t, err)
+		require.Equal(t, []int64{9, 20, 21, 3}, sstIDs(next))
+	})
+	t.Run("inputs must not split a run at the start edge", func(t *testing.T) {
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{6, 3}, Outputs: out(6)})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+	t.Run("all inputs may vanish", func(t *testing.T) {
+		next, err := applyCompaction(cur, Compaction{Inputs: []int64{7, 6}, Outputs: nil})
+		require.NoError(t, err)
+		require.Equal(t, []int64{9, 8, 3}, sstIDs(next))
+		next, err = applyCompaction(cur, Compaction{Inputs: []int64{3}, Outputs: nil})
+		require.NoError(t, err)
+		require.Equal(t, []int64{9, 8, 7, 6}, sstIDs(next))
+	})
+	t.Run("inputs must not split a run", func(t *testing.T) {
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{8, 7}, Outputs: out(6)})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+	t.Run("outputs need one new run id", func(t *testing.T) {
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: out(0)})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		_, err = applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: out(5)})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		mixed := out(6)
+		mixed[1].SortedRunId = 7
+		_, err = applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: mixed})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+	t.Run("outputs must be ascending and disjoint", func(t *testing.T) {
+		overlap := []*pkindexpb.SSTRef{sstRef(20, 6, "a", "m"), sstRef(21, 6, "m", "z")}
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: overlap})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+	t.Run("an output needs min key not above max key", func(t *testing.T) {
+		inverted := []*pkindexpb.SSTRef{sstRef(20, 6, "k", "a")}
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{9, 8}, Outputs: inverted})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+	t.Run("an l0 table must not end up behind a run", func(t *testing.T) {
+		_, err := applyCompaction(cur, Compaction{Inputs: []int64{9}, Outputs: []*pkindexpb.SSTRef{sstRef(20, 6, "a", "z")}})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		single := manifestWith(sstRef(9, 0, "a", "z"), sstRef(8, 0, "a", "z"), sstRef(7, 0, "a", "z"))
+		_, err = applyCompaction(single, Compaction{Inputs: []int64{8}, Outputs: []*pkindexpb.SSTRef{sstRef(20, 6, "a", "z")}})
+		require.ErrorIs(t, err, ErrStaleEdit)
+	})
+}
+
+func TestApplyFlushClearsRunID(t *testing.T) {
+	req := &pkindexpb.CommitFlushRequest{
+		CollectionId: 1, Vchannel: vch, PchannelTerm: 1, CheckpointTimeTick: 10,
+		AddSsts: []*pkindexpb.SSTRef{sstRef(1, 99, "a", "z")},
+	}
+	next, err := applyFlush(nil, req, "base", 0)
+	require.NoError(t, err)
+	require.Zero(t, next.GetSsts()[0].GetSortedRunId())
+}
+
+type recordingObserver struct {
+	mu       sync.Mutex
+	versions []int64
+}
+
+func (o *recordingObserver) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.versions = append(o.versions, m.GetVersion())
+}
+
+func TestManagerObserverAndCurrent(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := assigned(t, 1)
+	obs := &recordingObserver{}
+	m.SetObserver(obs)
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1))
+	require.NoError(t, err)
+	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
+	require.NoError(t, err)
+	// An applied retry reports the current version without another write.
+	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 2}, obs.versions)
+
+	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, cur.GetVersion())
+	none, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch + "x"}, 0)
+	require.NoError(t, err)
+	require.Nil(t, none)
+}
+
+func TestCurrentRefreshesObservedVersionAndRetriesReadFailure(t *testing.T) {
+	ctx := context.Background()
+	m, meta, store := assigned(t, 1)
+	first, err := m.CommitFlush(ctx, flush(1, 10, 1))
+	require.NoError(t, err)
+	other := New(meta, store, testRoot)
+	newer, err := other.CommitFlush(ctx, flush(1, 20, 2))
+	require.NoError(t, err)
+	target := Target{CollectionID: 1, VChannel: vch}
+	// A matching observed version uses the cache even if storage is down.
+	store.ReadErr = errors.New("temporarily unavailable")
+	cur, err := m.Current(ctx, target, first.GetVersion())
+	require.NoError(t, err)
+	require.Same(t, first, cur)
+	cur, err = m.Current(ctx, target, newer.GetVersion())
+	require.Nil(t, cur)
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	// A failed refresh must not restore the stale cache entry.
+	cur, err = m.Current(ctx, target, newer.GetVersion())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(newer, cur))
+}
+
+// A zero-output compaction that is applied a second time is an applied retry.
+func TestZeroOutputCompactionRetry(t *testing.T) {
+	m, err := applyEditFlush(nil, editFlush(1, 10, 2, 1))
+	require.NoError(t, err)
+	edit := Compaction{Inputs: []int64{2, 1}}
+	c, err := applyCompaction(m, edit)
+	require.NoError(t, err)
+	require.NotNil(t, c)
+	again, err := applyCompaction(c, edit)
+	require.NoError(t, err)
+	require.Nil(t, again)
+}
+
+// A commit whose pointer write fails is not reported.
+func TestObserverNotCalledOnFailedCommit(t *testing.T) {
+	ctx := context.Background()
+	m, p, _ := assigned(t, 1)
+	obs := &recordingObserver{}
+	m.SetObserver(obs)
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1))
+	require.NoError(t, err)
+	p.WriteErr = errors.New("crash")
+	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
+	require.Error(t, err)
+	require.Equal(t, []int64{1}, obs.versions)
+}
+
+// An edit that is rejected as stale drops the cached manifest: the next read
+// sees the version that another coordinator committed.
+func TestStaleEditForgetsCache(t *testing.T) {
+	ctx := context.Background()
+	m, p, s := assigned(t, 1)
+	_, err := m.CommitFlush(ctx, flush(1, 10, 2, 1))
+	require.NoError(t, err)
+
+	// another coordinator on the same stores flushes SST 3
+	other := New(p, s, testRoot)
+	_, err = other.CommitFlush(ctx, flush(1, 20, 3))
+	require.NoError(t, err)
+
+	cached, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, cached.GetVersion())
+
+	// the compaction plans SST 3, which the cached manifest does not hold
+	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{3, 2}, Outputs: runOut(7, 11)})
+	require.True(t, errors.Is(err, ErrStaleEdit))
+
+	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, cur.GetVersion())
+	assert.ElementsMatch(t, []int64{1, 2, 3}, sstIDs(cur))
+}
+
+func TestCompactionPreservesReclaimedSSTID(t *testing.T) {
+	ctx := context.Background()
+	m, meta, _ := assigned(t, 1)
+	_, err := m.CommitFlush(ctx, flush(1, 10, 3))
+	require.NoError(t, err)
+	key := PointerKey(1, vch)
+	pointer, _, err := meta.Load(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 7))
+	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{3}, Outputs: []*pkindexpb.SSTRef{sstRef(9, 11, "a", "z")}})
+	require.NoError(t, err)
+	pointer, _, err = meta.Load(ctx, key)
+	require.NoError(t, err)
+	got, err := decodePointer(key, pointer)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, got.GetMaxReclaimedSstId())
+	_, err = m.CommitFlush(ctx, flush(1, 20, 6))
+	require.ErrorIs(t, err, ErrSSTReclaimed)
+}
+
+func TestCompactionRejectsReclaimedOutputs(t *testing.T) {
+	ctx := context.Background()
+	m, meta, _ := assigned(t, 1)
+	_, err := m.CommitFlush(ctx, flush(1, 10, 3))
+	require.NoError(t, err)
+	key := PointerKey(1, vch)
+	pointer, _, err := meta.Load(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 7))
+	edit := Compaction{Inputs: []int64{3}, Outputs: []*pkindexpb.SSTRef{sstRef(6, 11, "a", "z")}}
+	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	require.ErrorIs(t, err, ErrSSTReclaimed)
+	edit.Outputs[0].Id = 8
+	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	require.NoError(t, err)
+	pointer, _, err = meta.Load(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 9))
+	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	require.NoError(t, err, "an applied retry is safe even below the watermark")
 }

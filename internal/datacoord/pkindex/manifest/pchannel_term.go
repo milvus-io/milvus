@@ -58,7 +58,7 @@ func checkPChannelTerm(ctx context.Context, meta MetaStore, pchannel string, ter
 func loadPChannelTerm(ctx context.Context, meta MetaStore, key string) (string, int64, error) {
 	value, found, err := meta.Load(ctx, key)
 	if err != nil {
-		return "", 0, markUnavailable(err, "load pchannel meta %s", key)
+		return "", 0, pkindex.MarkRemote(err, "load pchannel meta %s", key)
 	}
 	if !found {
 		return "", 0, nil

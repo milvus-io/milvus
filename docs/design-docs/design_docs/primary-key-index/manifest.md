@@ -37,8 +37,8 @@ Out of scope (future work):
 
 - The streaming node side that uploads SSTs and commits flushes (snapshot).
 - The streaming node recovery that reads the manifests and replays the WAL.
-- Compaction of SSTs. The edit rule and the GC input exist, but no task uses
-  them.
+- The compaction task that plans, runs and commits a compaction. See
+  [compaction.md](compaction.md).
 - Cleanup of all primary key index objects after a collection drop.
 - Snapshot protection of SST files.
 
@@ -64,6 +64,7 @@ message SSTRef {
   bytes min_key = 4;
   bytes max_key = 5;
   int64 num_entries = 6;
+  int64 sorted_run_id = 7;        // 0: a flushed table; otherwise the run of a compaction
 }
 
 message ManifestPointer {
@@ -195,49 +196,70 @@ Notes:
 
 ### Compaction
 
-A compaction replaces a run of SSTs (inputs) with merged SSTs (outputs).
+A compaction replaces a contiguous range of SSTs (inputs) with merged SSTs
+(outputs). A **run** is a set of SSTs whose key ranges do not overlap. A
+flushed SST has `sorted_run_id` 0 and is a run of its own. All outputs of one
+compaction share one nonzero `sorted_run_id`. The flushed SSTs are always a prefix of
+the list. See [compaction.md](compaction.md).
 
 | Condition | Result |
 |---|---|
 | No manifest | `ErrNoManifest` |
 | Inputs are not empty, no input is in the list, and all outputs are in the list | No write. Return the current version |
-| Inputs are empty, or are not a contiguous run of the list in the same order | `ErrStaleEdit` |
+| Inputs are empty, or are not a contiguous range of the list in the same order | `ErrStaleEdit` |
 | An output ID is in the manifest, or is twice in the outputs | `ErrDuplicateSST` |
+| The inputs split a run: the SST before the first input or after the last input has the same nonzero `sorted_run_id` as that input | `ErrStaleEdit` |
+| The outputs are not one new run: an output has `sorted_run_id` 0, the outputs have different run ids, or the run id is already in the manifest | `ErrStaleEdit` |
+| An output has a min key above its max key | `ErrStaleEdit` |
+| The key ranges of the outputs overlap or are not in ascending order | `ErrStaleEdit` |
+| After the edit, a flushed SST (`sorted_run_id` 0) is behind a run | `ErrStaleEdit` |
 | Otherwise | New version: outputs take the place of the inputs. Checkpoint and `last_flush_term` do not change |
 
 The second row makes a compaction commit idempotent. If the pointer write of
 a compaction took effect but the caller got an error, the caller sends the same
 edit again. The outputs have new global IDs, and no other edit can add them to
-the list. Thus "no input in the list and all outputs in the list" occurs only
-when this compaction took effect. Every other mismatch, for example some inputs
-in the list or only some outputs in the list, gets `ErrStaleEdit`.
+the list. Thus, for non-empty outputs, "no input in the list and all outputs in
+the list" occurs only when this compaction took effect. For empty outputs, the
+check reduces to "no input in the list", which another compaction of the same
+inputs also satisfies. Every other mismatch, for example some inputs in the
+list or only some outputs in the list, gets `ErrStaleEdit`.
 
-Compaction is in-process only. `Manager.CommitCompaction` exists, but the gRPC
-service has no compaction method yet.
+The duplicate check runs before the run checks. When `applyCompaction` returns
+`ErrStaleEdit`, the manager deletes the cache entry of the vchannel.
+
+Compaction is in-process only. The compaction task in DataCoord calls
+`Manager.CommitCompaction`. The gRPC service has no compaction method.
 
 ### Flush and compaction commute
 
 A flush only adds SSTs at the front of the list. A compaction only replaces a
-run that is already in the list. The two edits give the same result in either
+contiguous range that is already in the list. The two edits give the same result in either
 order. Thus a flush and a compaction do not make each other retry.
 
 This is true only when compaction follows this contract:
 
-1. The inputs are a contiguous run of the current SST list.
+1. The inputs are a contiguous range of the current SST list. The range starts
+   and ends at run boundaries, so it does not split a run.
 2. The outputs take the position of the inputs.
 3. The outputs have new SST IDs.
+4. The flushed SSTs stay a prefix of the list.
 
 ## Commit Steps and Crash Windows
 
 `internal/datacoord/pkindex/manifest` holds the only writer. It keeps
 one lock for each vchannel, so it applies the edits of one vchannel one at a
-time. Different vchannels commit at the same time.
+time. Different vchannels commit at the same time. Compaction tries this lock
+without waiting and returns `ErrUnavailable` when busy; its task retries with
+backoff. Flush keeps the blocking acquisition. This prevents a compaction on
+the shared scheduler's polling path from waiting behind slow flush or GC I/O.
 
 ```
 Manager (holds the vchannel lock)
   1. Load the current version: from the cache, or from the pointer and its body.
   2. Apply the edit, with max_reclaimed_sst_id of the loaded pointer. If
      nothing changes, return the current version.
+     If a compaction gets ErrStaleEdit, forget the cache entry of the
+     vchannel and return the error.
   3. Write the new body to <manifest dir>/<version>-<uuid>.pb.
   4. Write the pointer, with the same max_reclaimed_sst_id, in one meta kv
      transaction:
@@ -248,7 +270,8 @@ Manager (holds the vchannel lock)
        write the pchannel meta key
   5. On an error in step 4: forget the cache entry of the vchannel, and
      return a retryable error.
-  6. Put the new version in the cache and return it.
+  6. Put the new version in the cache, call the observer
+     (ManifestChanged), and return the new version.
 ```
 
 An error in step 4 does not tell whether the write took effect. The manager
@@ -306,6 +329,16 @@ Cache rules:
   not load all pointers at start.
 - The manager forgets the entry after a failed write. The next edit reads it
   again.
+- The manager forgets the entry of a vchannel after a compaction that gets
+  `ErrStaleEdit`. The next edit reads the pointer and the body again.
+- `Current` accepts the highest manifest version observed by its caller. If
+  the cached version is older, it discards that entry and reloads the pointer
+  and body under the vchannel lock. A failed refresh leaves the cache empty
+  for retry. This prevents compaction from planning indefinitely on an old
+  cache after GC reports another coordinator's newer commit. `Current` uses
+  `TryLock` and reports `ErrUnavailable` on contention, letting the serial
+  inspector continue with other vchannels. The inspector supplies a bounded
+  lookup context for pointer and body reads.
 - The manager does not cache the pchannel meta. Each flush reads it, because
   the condition of the write needs its current bytes. A flush occurs once for
   each vchannel handover, so the read is rare.
@@ -486,7 +519,9 @@ write. Bodies do not record their parent, so GC cannot tell the winner from the
 loser in that range.
 
 SST files: the live set is the SSTs of all retained bodies plus the in-flight
-compaction outputs. GC selects an SST that is not in the live set and is older
+compaction output ID range. The range is snapshotted before reading the current
+pointer and checked against each scanned SST ID without enumerating reserved
+IDs. GC selects an SST that is in neither the live set nor the range and is older
 than `grace`. If GC cannot read a retained body, it selects no SST of that
 vchannel in that round. It still deletes the bodies outside the retention.
 
@@ -520,8 +555,11 @@ ID below it gets `ErrSSTReclaimed` even when GC did not delete that SST. This
 can happen when a new owner uses IDs from an old local batch of the ID
 allocator. The caller then sends the tables again under new IDs.
 
-A compaction is not checked. Its outputs are in the in-flight set until their
-commit takes effect, so GC never selects them.
+A compaction also checks new output IDs against `max_reclaimed_sst_id` and
+rejects IDs at or below it with `ErrSSTReclaimed`. An applied retry adds no
+reference and bypasses this check. The in-flight set alone is insufficient:
+GC may have read it before the task registered its output range. On rejection,
+the task dispatches again with a fresh output ID range.
 
 ### Grace window
 
@@ -531,8 +569,13 @@ SST upload to its flush commit. Else the flush gets `ErrSSTReclaimed` and
 uploads its tables again. GC rejects a `grace` below `MinGrace`
 (10 minutes). DataCoord then logs an error and does not start GC. The unit of
 the parameter is seconds. A duration string such as `"1h"` reads as 0, so GC
-does not start. Compaction outputs do not depend on `grace`, because they are in
-the in-flight set until their commit takes effect.
+does not start. `Inspector.InFlightOutputs` of the compaction task is the
+in-flight source. A task registers the output range of its current attempt
+when the dispatch succeeds. GC rounds that observe this range protect it until
+the task ends. A round that read the in-flight set before registration can
+miss the range; `grace` normally covers this window, while the reclaimed SST ID
+check prevents an unsafe commit if the scan outlasts it. The ranges of earlier
+attempts are not protected.
 
 ### Enable and pause
 
@@ -585,12 +628,11 @@ The first version has no pointer to compare with. `ValueEqual` cannot express
 
 ## Known Limits and Follow-ups
 
-- **Streaming node side.** The snapshot side (SST upload, flush commit, handoff)
+- **Streaming node side.** The snapshot side (SST upload, flush commit, handover)
   and recovery (`GetRecoveryManifests`, WAL replay from the checkpoint)
   are not in this work.
-- **Compaction.** No compaction task exists. DataCoord passes no in-flight
-  output source to GC yet. A compaction task must add one before it uploads
-  outputs.
+- **Compaction.** [compaction.md](compaction.md) describes the compaction
+  task. `Inspector.InFlightOutputs` is the in-flight output source of GC.
 - **Collection drop.** Nothing deletes the `pk_index/<collectionID>` prefix after
   a collection drop.
 - **Vchannel without a pointer.** GC finds a vchannel only through its manifest
@@ -622,3 +664,18 @@ The first version has no pointer to compare with. `ValueEqual` cannot express
   term change between that read and the return. The fenced owner does not
   write bad data: its next flush that changes the manifest fails the term
   check or the condition of the write.
+
+### Reclaimed compaction outputs
+
+The reclaimed SST ID also applies to new compaction outputs. The manager first
+checks for an applied retry, then rejects any new output ID at or below the
+pointer's `max_reclaimed_sst_id`. Every pointer update preserves that value,
+including compaction and truncate commits. A compaction commit that wins before
+GC raises the value changes the pointer and makes GC abandon its SST sweep.
+
+The in-flight output list alone is insufficient: a compaction can start after
+GC reads that list and stall beyond the grace window before the SST scan.
+Reclaimed outputs must receive new IDs before they can be committed.
+
+GC obeys `dataCoord.enableGarbageCollection` and collection pauses. It checks
+for a pause before scanning a collection and again before deleting objects.
