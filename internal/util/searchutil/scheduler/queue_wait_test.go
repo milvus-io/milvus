@@ -317,7 +317,7 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
 	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
 	require.NoError(t, addAt(s, deleteTask, now))
-	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
+	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute), s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, next.valid())
 	require.Same(t, deleteTask, next.Task)
 	require.False(t, next.overloaded(now.Add(time.Hour)))
@@ -325,7 +325,7 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	// Exemption does not lift capacity, cancellation, or deadlines.
 	require.ErrorIs(t, func() error {
 		errCh := make(chan error, 1)
-		s.handleAddTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
+		s.handleAddRegularTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
 		return <-errCh
 	}(), merr.ErrServiceTooManyRequests)
 	canceled, cancel := context.WithCancel(t.Context())
