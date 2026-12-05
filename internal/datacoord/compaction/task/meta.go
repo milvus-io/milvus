@@ -63,6 +63,99 @@ type CompactionTaskMeta struct {
 	// currently only clustering compaction task is stored in persist meta
 	CompactionTasks map[int64]map[int64]*datapb.CompactionTask // triggerID -> planID
 	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
+
+	// Separate from the catalog lock: admission never waits for unrelated KV writes.
+	producerMu    sync.Mutex
+	producerPlans map[producerScope]map[int64]struct{} // exclusive TopologyReplace (R0 / FullRetrain)
+	shufflePlans  map[string]map[int64]struct{}        // concurrent ClusterShuffleCompaction per ClusterScope
+}
+
+type producerScope struct {
+	partition int64
+	channel   string
+}
+
+func clusterTaskScopeKey(t *datapb.CompactionTask) string {
+	fieldID := int64(0)
+	if f := t.GetClusteringKeyField(); f != nil {
+		fieldID = f.GetFieldID()
+	} else if exp := t.GetExpectedSnapshot(); exp != nil {
+		fieldID = exp.GetScope().GetFieldId()
+	} else if cand := t.GetCandidateSnapshot(); cand != nil {
+		fieldID = cand.GetScope().GetFieldId()
+	}
+	return fmt.Sprintf("%d/%d/%s/%d", t.GetCollectionID(), t.GetPartitionID(), t.GetChannel(), fieldID)
+}
+
+func (m *CompactionTaskMeta) HasClusterProducer(partition int64, channel string) bool {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	return len(m.producerPlans[producerScope{partition, channel}]) != 0
+}
+
+// AdmitClusterProducer owns this physical scope for exclusive TopologyReplace
+// (TrainAndAssign) from before input claims until cleanup.
+func (m *CompactionTaskMeta) AdmitClusterProducer(t *datapb.CompactionTask, recovered bool) bool {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	scope := producerScope{t.GetPartitionID(), t.GetChannel()}
+	plans := m.producerPlans[scope]
+	if len(plans) != 0 && !recovered {
+		return false
+	}
+	if plans == nil {
+		if m.producerPlans == nil {
+			m.producerPlans = make(map[producerScope]map[int64]struct{})
+		}
+		plans = make(map[int64]struct{})
+		m.producerPlans[scope] = plans
+	}
+	plans[t.GetPlanID()] = struct{}{}
+	return true
+}
+
+func (m *CompactionTaskMeta) ReleaseClusterProducer(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	scope := producerScope{t.GetPartitionID(), t.GetChannel()}
+	plans := m.producerPlans[scope]
+	delete(plans, t.GetPlanID())
+	if len(plans) == 0 {
+		delete(m.producerPlans, scope)
+	}
+}
+
+func (m *CompactionTaskMeta) ActiveClusterShuffleCount(collectionID, partitionID int64, channel string, fieldID int64) int {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, channel, fieldID)
+	return len(m.shufflePlans[key])
+}
+
+func (m *CompactionTaskMeta) TrackClusterShuffle(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.shufflePlans[key]
+	if plans == nil {
+		if m.shufflePlans == nil {
+			m.shufflePlans = make(map[string]map[int64]struct{})
+		}
+		plans = make(map[int64]struct{})
+		m.shufflePlans[key] = plans
+	}
+	plans[t.GetPlanID()] = struct{}{}
+}
+
+func (m *CompactionTaskMeta) ReleaseClusterShuffle(t *datapb.CompactionTask) {
+	m.producerMu.Lock()
+	defer m.producerMu.Unlock()
+	key := clusterTaskScopeKey(t)
+	plans := m.shufflePlans[key]
+	delete(plans, t.GetPlanID())
+	if len(plans) == 0 {
+		delete(m.shufflePlans, key)
+	}
 }
 
 func NewCompactionTaskMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*CompactionTaskMeta, error) {

@@ -221,6 +221,11 @@ func (m *Meta) validateSegmentChangeGroupOwnershipLocked(group *model.SegmentCha
 // this a single txn carrying two conflicting new groups would both pass and
 // break the invariant at the persistence layer. The caller holds groupMu.
 func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.SegmentChangeGroup, staged, superseded map[int64]int64) error {
+	if group.HasCluster() {
+		if !m.ClusterScopeLive(group.Cluster.Scope()) {
+			return ErrSegmentChangeGroupCollectionDropped
+		}
+	}
 	for _, id := range group.NewSegmentIDs {
 		if seg := m.Segments.GetSegment(id); seg != nil && ((!seg.GetIsInvisible() && !seg.GetIsImporting() && !isEmptySegmentChangeOutput(seg)) || seg.GetCollectionID() != group.CollectionID || seg.GetLevel() == datapb.SegmentLevel_L0) {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d cannot stage visible, foreign, or L0 member %d", group.GroupID, id)
@@ -271,6 +276,9 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 		return merr.WrapErrDataIntegrityMsg(
 			"segment change group %d collection mismatch during transition %s -> %s: current=%d supplied=%d",
 			group.GroupID, current.State, group.State, current.CollectionID, group.CollectionID)
+	}
+	if (current.HasCluster() || group.HasCluster()) && !sameClusterAttempt(current, group) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d attempt changed", group.GroupID)
 	}
 	if !current.CanTransitionTo(group.State) {
 		return merr.WrapErrDataIntegrityMsg(
@@ -462,14 +470,24 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 	}))
 }
 
-// stagedSegmentMembers is the async-work set: terminal groups remain excluded
-// from queries, but must not acquire new stats work while awaiting reclamation.
+// StagedSegmentMembers returns active members eligible for asynchronous work.
 func (m *Meta) StagedSegmentMembers(collectionID int64) typeutil.UniqueSet {
+	return m.stagedSegmentMembers(collectionID, false)
+}
+
+// UnsortedStatsMembers identifies staged members eligible to build text/JSON
+// stats before Sort, using each global publication's admitted policy.
+func (m *Meta) UnsortedStatsMembers(collectionID int64) typeutil.UniqueSet {
+	return m.stagedSegmentMembers(collectionID, true)
+}
+
+func (m *Meta) stagedSegmentMembers(collectionID int64, unsortedOnly bool) typeutil.UniqueSet {
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
 	ids := typeutil.NewUniqueSet()
+	enabled := EnableSortCompaction()
 	for id, groupID := range m.stagedSegmentToGroup {
-		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) {
+		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) && (!unsortedOnly || !g.RequiresSort(enabled)) {
 			ids.Insert(id)
 		}
 	}
@@ -587,11 +605,9 @@ func (m *Meta) DeleteSegmentChangeGroup(ctx context.Context, collectionID, group
 	return nil
 }
 
-// DropSegmentChangeGroupsOfCollection removes every group of one collection.
-// GC calls it once RootCoord has dropped the collection and all its segments
-// are recycled. It deletes the collection's subtree in the catalog, not the
-// groups in memory: a write that timed out but landed leaves a group only in
-// the catalog, and a corrupt record must not block the cleanup.
+// DropSegmentChangeGroupsOfCollection removes all SegmentChangeGroups belonging
+// to a dropped collection. Unreferenced cluster snapshot/attempt objects are
+// reclaimed independently by stateless prefix-sweep GC.
 func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collectionID int64) error {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
@@ -602,16 +618,7 @@ func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collecti
 		if group.CollectionID != collectionID {
 			continue
 		}
-		for _, id := range group.NewSegmentIDs {
-			if m.stagedSegmentToGroup[id] == groupID {
-				delete(m.stagedSegmentToGroup, id)
-			}
-		}
-		for _, id := range group.SupersededSegmentIDs {
-			if m.supersededSegmentToGroup[id] == groupID {
-				delete(m.supersededSegmentToGroup, id)
-			}
-		}
+		m.dropGroupReferencesLocked(groupID)
 		delete(m.segmentChangeGroups, groupID)
 	}
 	m.rebuildSegmentChangeSuccessorsLocked()
@@ -786,6 +793,9 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			if err := entry.Validate(); err != nil {
 				return err
 			}
+			if entry.HasCluster() && len(groupActions) != 1 {
+				return merr.WrapErrDataIntegrityMsg("cluster plan %d must publish through one group", entry.SourceJobID)
+			}
 			if _, dup := seenGroupIDs[entry.GroupID]; dup {
 				return merr.WrapErrDataIntegrityMsg(
 					"duplicate segment change group %d in one composite write", entry.GroupID)
@@ -873,6 +883,11 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		if action.Type != metastore.ActionUpdate || entry == nil ||
 			entry.State != model.SegmentChangeStateCommitted {
 			continue
+		}
+		if entry.HasCluster() {
+			if err := m.validateClusterCommitLocked(entry, dataView, updatePack, recovery); err != nil {
+				return err
+			}
 		}
 		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
 			entry.Source == model.SegmentChangeSourceSortCompaction ||
