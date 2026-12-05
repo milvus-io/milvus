@@ -31,6 +31,7 @@
 #include "log/Log.h"
 #include "storage/ThreadPool.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
 #include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
@@ -131,9 +132,33 @@ SetExprResCacheEnable(bool val) {
     milvus::exec::ExprResCacheManager::SetEnabled(val);
 }
 
+bool
+SetExprResCacheSingleFlightConfig(bool enabled,
+                                  int64_t max_wait_ms,
+                                  int64_t max_flights,
+                                  int64_t max_waiters,
+                                  int64_t max_waiters_per_key) {
+    try {
+        milvus::exec::ExprCacheFlightConfig config;
+        config.enabled = enabled;
+        config.max_wait_ms = max_wait_ms;
+        config.max_flights = max_flights > 0 ? max_flights : 0;
+        config.max_waiters = max_waiters > 0 ? max_waiters : 0;
+        config.max_waiters_per_key =
+            max_waiters_per_key > 0 ? max_waiters_per_key : 0;
+        return milvus::exec::ExprResCacheManager::Instance()
+            .Flights()
+            .Configure(config);
+    } catch (...) {
+        // Never unwind across C; the caller reports a failed configuration.
+        return false;
+    }
+}
+
 void
 SetExprResCacheConfig(const char* mode,
                       const char* disk_base_path,
+                      int64_t materialization_max_bytes,
                       int64_t mem_max_bytes,
                       bool compression_enabled,
                       int32_t admission_threshold,
@@ -154,7 +179,8 @@ SetExprResCacheConfig(const char* mode,
         return;
     }
 
-    if ((config.mode == milvus::exec::CacheMode::Memory &&
+    if (materialization_max_bytes <= 0 ||
+        (config.mode == milvus::exec::CacheMode::Memory &&
          mem_max_bytes <= 0) ||
         (config.mode == milvus::exec::CacheMode::Disk &&
          (disk_max_bytes <= 0 || disk_max_file_size <= 0))) {
@@ -165,6 +191,8 @@ SetExprResCacheConfig(const char* mode,
 
     config.disk_base_path =
         disk_base_path == nullptr ? std::string() : std::string(disk_base_path);
+    config.materialization_max_bytes =
+        static_cast<size_t>(materialization_max_bytes);
     config.mem_max_bytes = static_cast<size_t>(mem_max_bytes);
     config.compression_enabled = compression_enabled;
     if (admission_threshold < 1) {

@@ -17,12 +17,14 @@
 #include "exec/expression/CacheCompressor.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <vector>
 
 #include <roaring/roaring.h>
 #include <roaring/roaring.hh>
+#include <roaring/bitset_util.h>
 #include <roaring/containers/bitset.h>
 #include <roaring/containers/containers.h>
 #include <roaring/roaring_array.h>
@@ -36,27 +38,36 @@ namespace exec {
 // [result_bit_count (4B)] [valid_bit_count (4B)] [payload...]
 // valid_bit_count high bit = kValidAllOnesMask means valid is all-ones (not in payload).
 //
-// For LZ4/Raw: payload = LZ4-compressed or raw bytes of result (+ valid if not all-ones).
-// For Roaring/RoaringInv: payload = [result_roaring_size (4B)][result_roaring][valid_roaring]
-//   (valid_roaring is absent if valid is all-ones)
+// Raw: [raw result][raw valid, unless all-ones].
+// Independent: [result codec (1B)][valid codec (1B)][result size (4B)]
+//              [encoded result][encoded valid, unless all-ones].
 
 constexpr size_t kHeaderSize = sizeof(uint32_t) * 2;
+constexpr size_t kEncodingHeaderSize = 2 + sizeof(uint32_t);
 
 // Density thresholds for auto-selection
 constexpr double kRoaringDensityMax = 0.03;     // <= 3%  → Roaring
 constexpr double kRoaringInvDensityMin = 0.97;  // >= 97% → invert + Roaring
-constexpr double kRawDensityMin = 0.30;         // 30%-70% → Raw
-constexpr double kRawDensityMax = 0.70;
 
-// ---- Roaring V2 zero-copy encode ----
+// ---- Portable Roaring encode ----
 
 std::vector<char>
-CacheCompressor::CompressRoaring(const TargetBitmap& bset) {
+CacheCompressor::CompressRoaring(const TargetBitmap& bset, bool inverted) {
     using namespace roaring::internal;
 
     const uint64_t* words = reinterpret_cast<const uint64_t*>(bset.data());
     size_t total_bits = bset.size();
     size_t total_words = bset.size_in_bytes() / 8;
+
+    // Invert while encoding instead of allocating another full bitmap. The
+    // final word may contain padding bits, which must never enter Roaring.
+    auto load_word = [&](size_t w) {
+        uint64_t word = inverted ? ~words[w] : words[w];
+        if (w + 1 == total_words && total_bits % 64 != 0) {
+            word &= (uint64_t{1} << (total_bits % 64)) - 1;
+        }
+        return word;
+    };
 
     size_t num_containers = (total_bits + 65535) / 65536;
     constexpr size_t WORDS_PER_CONTAINER = 1024;
@@ -76,16 +87,20 @@ CacheCompressor::CompressRoaring(const TargetBitmap& bset) {
 
         int32_t popcount = 0;
         for (size_t w = word_start; w < word_end; ++w) {
-            popcount += __builtin_popcountll(words[w]);
+            popcount += __builtin_popcountll(load_word(w));
         }
 
         if (popcount == 0) {
             continue;
         }
 
-        if (popcount >= ARRAY_THRESHOLD) {
+        // Roaring infers array versus bitset from cardinality when reading:
+        // exactly 4096 positions must use an array container.
+        if (popcount > ARRAY_THRESHOLD) {
             bitset_container_t* bc = bitset_container_create();
-            std::memcpy(bc->words, words + word_start, chunk_words * 8);
+            for (size_t w = word_start; w < word_end; ++w) {
+                bc->words[w - word_start] = load_word(w);
+            }
             if (chunk_words < WORDS_PER_CONTAINER) {
                 std::memset(bc->words + chunk_words,
                             0,
@@ -100,7 +115,7 @@ CacheCompressor::CompressRoaring(const TargetBitmap& bset) {
             array_container_t* ac =
                 array_container_create_given_capacity(popcount);
             for (size_t w = word_start; w < word_end; ++w) {
-                uint64_t word = words[w];
+                uint64_t word = load_word(w);
                 while (word != 0) {
                     ac->array[ac->cardinality++] = static_cast<uint16_t>(
                         (w - word_start) * 64 + __builtin_ctzll(word));
@@ -117,42 +132,10 @@ CacheCompressor::CompressRoaring(const TargetBitmap& bset) {
     // runOptimize: convert bitmap/array → run containers where smaller
     roaring_bitmap_run_optimize(r.get());
 
-    size_t ser_size = roaring_bitmap_size_in_bytes(r.get());
+    size_t ser_size = roaring_bitmap_portable_size_in_bytes(r.get());
     std::vector<char> buf(ser_size);
-    roaring_bitmap_serialize(r.get(), buf.data());
+    roaring_bitmap_portable_serialize(r.get(), buf.data());
     return buf;
-}
-
-// ---- Roaring decode ----
-
-bool
-CacheCompressor::DecompressRoaring(const char* data,
-                                   uint32_t data_len,
-                                   uint32_t num_bits,
-                                   TargetBitmap& out) {
-    std::unique_ptr<roaring_bitmap_t, decltype(&roaring_bitmap_free)> r(
-        roaring_bitmap_deserialize_safe(data, data_len), roaring_bitmap_free);
-    if (!r) {
-        LOG_WARN("CacheCompressor::DecompressRoaring: deserialize failed");
-        return false;
-    }
-
-    TargetBitmap result(num_bits, false);
-    uint64_t card = roaring_bitmap_get_cardinality(r.get());
-    if (card > 0) {
-        // Extract all set-bit positions and set them in dense bitset
-        std::vector<uint32_t> positions(card);
-        roaring_bitmap_to_uint32_array(r.get(), positions.data());
-
-        uint64_t* words = reinterpret_cast<uint64_t*>(result.data());
-        for (uint32_t pos : positions) {
-            if (pos < num_bits) {
-                words[pos / 64] |= (uint64_t{1} << (pos % 64));
-            }
-        }
-    }
-    out = std::move(result);
-    return true;
 }
 
 // ---- Public API ----
@@ -164,18 +147,11 @@ CacheCompressor::Compress(const TargetBitmap& result,
     CompressedData out;
     const uint32_t result_bits = static_cast<uint32_t>(result.size());
     const uint32_t valid_bits = static_cast<uint32_t>(valid.size());
-    const uint32_t result_bytes = static_cast<uint32_t>(result.size_in_bytes());
-
-    // Single popcount for result (used for density-based compression selection)
-    size_t result_count =
-        (compression_enabled && result.size() > 0) ? result.count() : 0;
 
     // Detect valid all-ones: skip storing valid bytes if all set.
     // Uses all() which does word-level comparison with short-circuit (~5μs),
     // much faster than count() == size() which does full popcount (~15μs).
     bool valid_all_ones = valid.all();
-    const uint32_t valid_bytes =
-        valid_all_ones ? 0 : static_cast<uint32_t>(valid.size_in_bytes());
     const uint32_t valid_bits_header =
         valid_all_ones ? (valid_bits | kValidAllOnesMask) : valid_bits;
 
@@ -183,74 +159,48 @@ CacheCompressor::Compress(const TargetBitmap& result,
     std::memcpy(out.header, &result_bits, 4);
     std::memcpy(out.header + 4, &valid_bits_header, 4);
 
-    // Auto-select compression based on result density
-    if (compression_enabled && result.size() > 0) {
-        double density = static_cast<double>(result_count) / result.size();
-
-        // --- Roaring path (sparse ≤3%) ---
+    auto select_encoding = [compression_enabled](const TargetBitmap& bitmap) {
+        if (!compression_enabled || bitmap.size() == 0) {
+            return kCompTypeRaw;
+        }
+        const double density =
+            static_cast<double>(bitmap.count()) / bitmap.size();
         if (density <= kRoaringDensityMax) {
-            out.comp_type = kCompTypeRoaring;
-            auto result_roaring = CompressRoaring(result);
-            uint32_t rr_sz = static_cast<uint32_t>(result_roaring.size());
-
-            std::vector<char> valid_roaring;
-            uint32_t vr_sz = 0;
-            if (!valid_all_ones && valid.size() > 0) {
-                valid_roaring = CompressRoaring(valid);
-                vr_sz = static_cast<uint32_t>(valid_roaring.size());
-            }
-            out.payload.resize(4 + rr_sz + vr_sz);
-            std::memcpy(out.payload.data(), &rr_sz, 4);
-            std::memcpy(out.payload.data() + 4, result_roaring.data(), rr_sz);
-            if (vr_sz > 0) {
-                std::memcpy(out.payload.data() + 4 + rr_sz,
-                            valid_roaring.data(),
-                            vr_sz);
-            }
-            return out;
+            return kCompTypeRoaring;
         }
-
-        // --- Inverted Roaring path (dense ≥97%) ---
         if (density >= kRoaringInvDensityMin) {
-            out.comp_type = kCompTypeRoaringInv;
-            TargetBitmap inverted(result.size());
-            inverted.set();
-            inverted -= result;
-            auto result_roaring = CompressRoaring(inverted);
-            uint32_t rr_sz = static_cast<uint32_t>(result_roaring.size());
-
-            std::vector<char> valid_roaring;
-            uint32_t vr_sz = 0;
-            if (!valid_all_ones && valid.size() > 0) {
-                valid_roaring = CompressRoaring(valid);
-                vr_sz = static_cast<uint32_t>(valid_roaring.size());
-            }
-            out.payload.resize(4 + rr_sz + vr_sz);
-            std::memcpy(out.payload.data(), &rr_sz, 4);
-            std::memcpy(out.payload.data() + 4, result_roaring.data(), rr_sz);
-            if (vr_sz > 0) {
-                std::memcpy(out.payload.data() + 4 + rr_sz,
-                            valid_roaring.data(),
-                            vr_sz);
-            }
-            return out;
+            return kCompTypeRoaringInv;
         }
+        return kCompTypeRaw;
+    };
+    out.result_comp_type = select_encoding(result);
+    out.valid_comp_type =
+        valid_all_ones ? kCompTypeRaw : select_encoding(valid);
+    out.comp_type = out.result_comp_type == kCompTypeRaw &&
+                            out.valid_comp_type == kCompTypeRaw
+                        ? kCompTypeRaw
+                        : kCompTypeIndependent;
 
-        // Mid-density (3%-97%): fall through to zero-copy Raw
+    if (out.result_comp_type == kCompTypeRaw) {
+        out.raw_result_ptr = reinterpret_cast<const char*>(result.data());
+        out.raw_result_size = result.size_in_bytes();
+    } else {
+        out.result_payload = CompressRoaring(
+            result, out.result_comp_type == kCompTypeRoaringInv);
     }
-
-    // --- Raw path: zero-copy via pointers ---
-    out.comp_type = kCompTypeRaw;
-    out.raw_result_ptr = reinterpret_cast<const char*>(result.data());
-    out.raw_result_size = result_bytes;
-    if (!valid_all_ones && valid.size() > 0) {
-        out.raw_valid_ptr = reinterpret_cast<const char*>(valid.data());
-        out.raw_valid_size = valid_bytes;
+    if (!valid_all_ones) {
+        if (out.valid_comp_type == kCompTypeRaw) {
+            out.raw_valid_ptr = reinterpret_cast<const char*>(valid.data());
+            out.raw_valid_size = valid.size_in_bytes();
+        } else {
+            out.valid_payload = CompressRoaring(
+                valid, out.valid_comp_type == kCompTypeRoaringInv);
+        }
     }
     return out;
 }
 
-// Backward-compat wrapper: flatten CompressedData into a single buffer
+// Flatten both bitmap representations without copying Raw bytes into scratch.
 std::vector<char>
 CacheCompressor::Compress(const TargetBitmap& result,
                           const TargetBitmap& valid,
@@ -260,19 +210,284 @@ CacheCompressor::Compress(const TargetBitmap& result,
     out_comp_type = cd.comp_type;
     std::vector<char> buf(cd.total_size());
     std::memcpy(buf.data(), cd.header, 8);
-    if (cd.comp_type == kCompTypeRaw) {
-        char* p = buf.data() + 8;
-        if (cd.raw_result_size > 0) {
-            std::memcpy(p, cd.raw_result_ptr, cd.raw_result_size);
-            p += cd.raw_result_size;
-        }
-        if (cd.raw_valid_size > 0) {
-            std::memcpy(p, cd.raw_valid_ptr, cd.raw_valid_size);
-        }
-    } else {
-        std::memcpy(buf.data() + 8, cd.payload.data(), cd.payload.size());
+    char* p = buf.data() + kHeaderSize;
+    if (cd.comp_type == kCompTypeIndependent) {
+        p[0] = static_cast<char>(cd.result_comp_type);
+        p[1] = static_cast<char>(cd.valid_comp_type);
+        const auto result_size = static_cast<uint32_t>(cd.result_size());
+        std::memcpy(p + 2, &result_size, sizeof(result_size));
+        p += kEncodingHeaderSize;
+    }
+    if (cd.result_size() > 0) {
+        std::memcpy(p, cd.result_data(), cd.result_size());
+        p += cd.result_size();
+    }
+    if (cd.valid_size() > 0) {
+        std::memcpy(p, cd.valid_data(), cd.valid_size());
     }
     return buf;
+}
+
+namespace {
+// Portable Roaring is little-endian. memcpy avoids alignment assumptions for
+// containers embedded after the cache's 14-byte header or another container.
+template <typename T>
+T
+ReadLE(const char* bytes) {
+    T value;
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(&value, bytes, sizeof(T));
+    } else {
+        value = 0;
+        for (size_t i = 0; i < sizeof(T); ++i) {
+            value |= T{static_cast<uint8_t>(bytes[i])} << (8 * i);
+        }
+    }
+    return value;
+}
+}  // namespace
+
+bool
+CacheCompressor::ReadView::BitmapView::Init(const char* data,
+                                            size_t size,
+                                            uint8_t codec,
+                                            uint32_t rows) {
+    encoding = codec;
+    if (codec == kCompTypeRaw) {
+        if (size != ((size_t{rows} + 63) / 64) * 8) {
+            return false;
+        }
+        raw = data;
+        return true;
+    }
+    if ((codec != kCompTypeRoaring && codec != kCompTypeRoaringInv) ||
+        size < 4) {
+        return false;
+    }
+    // https://github.com/RoaringBitmap/RoaringFormatSpec
+    constexpr uint32_t no_run_cookie = 12346;
+    constexpr uint16_t run_cookie = 12347;
+    const auto cookie = ReadLE<uint32_t>(data);
+    const bool has_runs = (cookie & 0xffff) == run_cookie;
+    size_t cursor = 4;
+    uint32_t count;
+    const char* run_flags = nullptr;
+    if (has_runs) {
+        count = (cookie >> 16) + 1;
+        const size_t flags_size = (count + 7) / 8;
+        if (flags_size > size - cursor) {
+            return false;
+        }
+        run_flags = data + cursor;
+        cursor += flags_size;
+    } else {
+        if (cookie != no_run_cookie || size < 8) {
+            return false;
+        }
+        count = ReadLE<uint32_t>(data + cursor);
+        cursor += 4;
+    }
+    if (count > 65536 || count > (uint64_t{rows} + 65535) / 65536 ||
+        size_t{count} * 4 > size - cursor) {
+        return false;
+    }
+    const char* descriptors = data + cursor;
+    cursor += size_t{count} * 4;
+    if (!has_runs || count >= 4) {
+        // Like CRoaring's safe reader, derive locations from the container
+        // lengths, not untrusted offsets in the redundant offset table.
+        if (size_t{count} * 4 > size - cursor) {
+            return false;
+        }
+        cursor += size_t{count} * 4;
+    }
+    containers.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto key = ReadLE<uint16_t>(descriptors + 4 * i);
+        const uint32_t cardinality =
+            ReadLE<uint16_t>(descriptors + 4 * i + 2) + 1;
+        const uint64_t base = uint64_t{key} << 16;
+        if (base >= rows ||
+            (!containers.empty() && key <= containers.back().key)) {
+            return false;
+        }
+        const uint32_t bits = std::min<uint64_t>(65536, rows - base);
+        const bool run = has_runs && (static_cast<uint8_t>(run_flags[i / 8]) &
+                                      (1u << (i % 8)));
+        Container container{
+            data + cursor, cardinality, key, ContainerType::Array};
+        if (run) {
+            if (size - cursor < 2) {
+                return false;
+            }
+            const uint32_t runs = ReadLE<uint16_t>(data + cursor);
+            cursor += 2;
+            if (runs == 0 || size_t{runs} * 4 > size - cursor) {
+                return false;
+            }
+            container = {data + cursor, runs, key, ContainerType::Run};
+            uint32_t actual = 0, previous_end = 0;
+            for (uint32_t j = 0; j < runs; ++j) {
+                const uint32_t start = ReadLE<uint16_t>(data + cursor + j * 4);
+                const uint32_t length =
+                    ReadLE<uint16_t>(data + cursor + j * 4 + 2);
+                const uint32_t end = start + length;
+                if (end >= bits || (j != 0 && start <= previous_end)) {
+                    return false;
+                }
+                actual += length + 1;
+                previous_end = end;
+            }
+            if (actual != cardinality) {
+                return false;
+            }
+            cursor += size_t{runs} * 4;
+        } else if (cardinality > 4096) {
+            if (size - cursor < 8192) {
+                return false;
+            }
+            container.type = ContainerType::Bitset;
+            uint32_t actual = 0;
+            for (uint32_t word = 0; word < 1024; ++word) {
+                const auto value = ReadLE<uint64_t>(data + cursor + word * 8);
+                actual += std::popcount(value);
+                if (value != 0 && (word * 64 >= bits ||
+                                   (bits - word * 64 < 64 &&
+                                    (value >> (bits - word * 64)) != 0))) {
+                    return false;
+                }
+            }
+            if (actual != cardinality) {
+                return false;
+            }
+            cursor += 8192;
+        } else {
+            if (size_t{cardinality} * 2 > size - cursor) {
+                return false;
+            }
+            uint32_t previous = 0;
+            for (uint32_t j = 0; j < cardinality; ++j) {
+                const uint32_t value = ReadLE<uint16_t>(data + cursor + j * 2);
+                if (value >= bits || (j != 0 && value <= previous)) {
+                    return false;
+                }
+                previous = value;
+            }
+            cursor += size_t{cardinality} * 2;
+        }
+        containers.push_back(container);
+    }
+    return cursor == size;
+}
+
+TargetBitmap
+CacheCompressor::ReadView::BitmapView::Decode(uint32_t rows) const {
+    TargetBitmap result(rows, false);
+    if (encoding == kCompTypeRaw) {
+        if (rows != 0) {
+            std::memcpy(result.data(), raw, result.size_in_bytes());
+        }
+        return result;
+    }
+    auto* words = reinterpret_cast<uint64_t*>(result.data());
+    for (const auto& container : containers) {
+        const size_t base = size_t{container.key} << 16;
+        if (container.type == ContainerType::Array) {
+            for (uint32_t j = 0; j < container.count; ++j) {
+                result[base + ReadLE<uint16_t>(container.data + j * 2)] = true;
+            }
+        } else if (container.type == ContainerType::Run) {
+            for (uint32_t j = 0; j < container.count; ++j) {
+                roaring::internal::bitset_set_lenrange(
+                    words + base / 64,
+                    ReadLE<uint16_t>(container.data + j * 4),
+                    ReadLE<uint16_t>(container.data + j * 4 + 2));
+            }
+        } else {
+            const size_t count =
+                (std::min<size_t>(65536, rows - base) + 63) / 64;
+            for (size_t j = 0; j < count; ++j) {
+                words[base / 64 + j] = ReadLE<uint64_t>(container.data + j * 8);
+            }
+        }
+    }
+    if (encoding == kCompTypeRoaringInv) {
+        result.flip();
+    }
+    return result;
+}
+
+CacheCompressor::ReadView::ReadView(const char* data,
+                                    size_t size,
+                                    uint8_t encoding,
+                                    int64_t rows) {
+    valid_ = Init(data, size, encoding, rows);
+}
+
+bool
+CacheCompressor::ReadView::Init(const char* data,
+                                size_t size,
+                                uint8_t encoding,
+                                int64_t rows) {
+    if (size < kHeaderSize || rows < 0) {
+        return false;
+    }
+    uint32_t result_bits, valid_header;
+    std::memcpy(&result_bits, data, 4);
+    std::memcpy(&valid_header, data + 4, 4);
+    if (result_bits != rows || (valid_header & ~kValidAllOnesMask) != rows) {
+        return false;
+    }
+    rows_ = result_bits;
+    all_valid_ = valid_header & kValidAllOnesMask;
+    data += kHeaderSize;
+    size -= kHeaderSize;
+    uint8_t result_type = kCompTypeRaw, valid_type = kCompTypeRaw;
+    size_t result_size = ((size_t{rows_} + 63) / 64) * 8;
+    if (encoding == kCompTypeIndependent) {
+        if (size < kEncodingHeaderSize) {
+            return false;
+        }
+        result_type = static_cast<uint8_t>(data[0]);
+        valid_type = static_cast<uint8_t>(data[1]);
+        uint32_t length;
+        std::memcpy(&length, data + 2, 4);
+        result_size = length;
+        data += kEncodingHeaderSize;
+        size -= kEncodingHeaderSize;
+    } else if (encoding != kCompTypeRaw) {
+        return false;
+    }
+    if (result_size > size ||
+        (all_valid_ && (valid_type != kCompTypeRaw || size != result_size))) {
+        return false;
+    }
+    if (!result_.Init(data, result_size, result_type, rows_)) {
+        return false;
+    }
+    return all_valid_ ||
+           validity_.Init(
+               data + result_size, size - result_size, valid_type, rows_);
+}
+
+size_t
+CacheCompressor::ReadView::HeapBytes() const {
+    return (result_.containers.capacity() + validity_.containers.capacity()) *
+           sizeof(Container);
+}
+
+bool
+CacheCompressor::ReadView::Decode(TargetBitmap& result,
+                                  TargetBitmap& valid) const {
+    if (!valid_) {
+        return false;
+    }
+    auto decoded = result_.Decode(rows_);
+    auto decoded_valid =
+        all_valid_ ? TargetBitmap(rows_, true) : validity_.Decode(rows_);
+    result = std::move(decoded);
+    valid = std::move(decoded_valid);
+    return true;
 }
 
 bool
@@ -282,117 +497,12 @@ CacheCompressor::Decompress(const char* data,
                             TargetBitmap& out_result,
                             TargetBitmap& out_valid) {
     if (data_len < kHeaderSize) {
-        LOG_WARN("CacheCompressor::Decompress: data_len ({}) < header size",
-                 data_len);
         return false;
     }
-
-    uint32_t result_bits = 0;
-    uint32_t valid_bits_raw = 0;
-    std::memcpy(&result_bits, data, 4);
-    std::memcpy(&valid_bits_raw, data + 4, 4);
-
-    bool valid_all_ones = (valid_bits_raw & kValidAllOnesMask) != 0;
-    uint32_t valid_bits = valid_bits_raw & ~kValidAllOnesMask;
-
-    if (result_bits == 0 && valid_bits == 0) {
-        out_result = TargetBitmap(0);
-        out_valid = TargetBitmap(0);
-        return true;
-    }
-
-    const char* payload = data + kHeaderSize;
-    const uint32_t payload_len = data_len - kHeaderSize;
-
-    // --- Roaring / RoaringInv path ---
-    if (comp_type == kCompTypeRoaring || comp_type == kCompTypeRoaringInv) {
-        if (payload_len < 4) {
-            LOG_WARN("CacheCompressor::Decompress: roaring payload too short");
-            return false;
-        }
-        uint32_t rr_sz = 0;
-        std::memcpy(&rr_sz, payload, 4);
-        if (rr_sz > payload_len - 4) {
-            LOG_WARN(
-                "CacheCompressor::Decompress: roaring result payload too short "
-                "(rr_sz={}, payload_len={})",
-                rr_sz,
-                payload_len);
-            return false;
-        }
-
-        if (!DecompressRoaring(payload + 4, rr_sz, result_bits, out_result)) {
-            return false;
-        }
-
-        if (comp_type == kCompTypeRoaringInv) {
-            out_result.flip();
-        }
-
-        if (valid_all_ones) {
-            out_valid = TargetBitmap(valid_bits);
-            out_valid.set();
-        } else if (payload_len > 4 + rr_sz) {
-            if (!DecompressRoaring(payload + 4 + rr_sz,
-                                   payload_len - 4 - rr_sz,
-                                   valid_bits,
-                                   out_valid)) {
-                return false;
-            }
-        } else if (valid_bits > 0) {
-            LOG_WARN(
-                "CacheCompressor::Decompress: roaring valid payload missing");
-            return false;
-        } else {
-            out_valid = TargetBitmap(valid_bits, false);
-        }
-        return true;
-    }
-
-    // --- Raw path ---
-    if (comp_type != kCompTypeRaw) {
-        LOG_WARN("CacheCompressor::Decompress: unknown comp_type={}",
-                 comp_type);
-        return false;
-    }
-
-    auto bits_to_bytes = [](uint32_t bits) -> uint32_t {
-        return static_cast<uint32_t>(((bits + 63) / 64) * 8);
-    };
-    const uint32_t result_bytes = bits_to_bytes(result_bits);
-    const uint32_t valid_bytes = valid_all_ones ? 0 : bits_to_bytes(valid_bits);
-    const uint32_t raw_total = result_bytes + valid_bytes;
-
-    if (payload_len < raw_total) {
-        LOG_WARN(
-            "CacheCompressor::Decompress: raw payload too short "
-            "(payload_len={}, expected={})",
-            payload_len,
-            raw_total);
-        return false;
-    }
-    const char* raw = payload;
-
-    out_result = TargetBitmap(result_bits, false);
-    if (result_bytes > 0) {
-        std::memcpy(
-            reinterpret_cast<char*>(out_result.data()), raw, result_bytes);
-    }
-
-    if (valid_all_ones) {
-        // Construct minimal bitmap and set all bits.
-        // Note: TargetBitmap(n, true) does one write pass (init to all-1s),
-        // vs TargetBitmap(n) + set() which does two (zero-init then set).
-        out_valid = TargetBitmap(valid_bits, true);
-    } else {
-        out_valid = TargetBitmap(valid_bits, false);
-        if (valid_bytes > 0) {
-            std::memcpy(reinterpret_cast<char*>(out_valid.data()),
-                        raw + result_bytes,
-                        valid_bytes);
-        }
-    }
-    return true;
+    uint32_t rows;
+    std::memcpy(&rows, data, 4);
+    return ReadView(data, data_len, comp_type, rows)
+        .Decode(out_result, out_valid);
 }
 
 }  // namespace exec
