@@ -17,6 +17,7 @@
 #include "segcore/TextColumnCache.h"
 
 #include <arrow/array.h>
+#include <folly/OperationCancelled.h>
 #include <arrow/status.h>
 #include <gtest/gtest.h>
 #include <atomic>
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "cachinglayer/Utils.h"
 #include "common/EasyAssert.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/lob_column/lob_reference.h"
@@ -271,7 +273,13 @@ class FailingAsyncReader : public InstrumentedLobColumnReader {
                     throw SegcoreError(ErrorCode::StorageTransientError,
                                        "async backend exception");
                 }
-                throw std::bad_alloc();
+                if (mode == 2)
+                    throw std::bad_alloc();
+                if (mode == 3)
+                    return arrow::Status::Invalid("corrupt LOB");
+                if (mode == 4)
+                    return arrow::Status::OutOfMemory("decoder OOM");
+                throw folly::OperationCancelled();
             });
     }
 
@@ -280,7 +288,7 @@ class FailingAsyncReader : public InstrumentedLobColumnReader {
 };
 
 TEST(TextColumnCache, PreservesAsyncErrorsForBothReadAPIs) {
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 6; ++mode) {
         TextColumnCache cache(
             TextColumnCacheConfig{},
             [mode](std::shared_ptr<arrow::fs::FileSystem>,
@@ -291,20 +299,28 @@ TEST(TextColumnCache, PreservesAsyncErrorsForBothReadAPIs) {
             });
         auto raw = MakeLobReference();
         std::vector<EncodedRef> refs{{raw.data(), raw.size()}};
-        for (bool into : {false, true}) {
+        for (int api : {0, 1, 2}) {
             try {
-                if (into) {
+                if (api == 1) {
                     google::protobuf::RepeatedPtrField<std::string> dst;
                     dst.Add();
                     cache.ReadBatchInto("lob", nullptr, nullptr, refs, &dst);
-                } else {
+                } else if (api == 0) {
                     cache.ReadBatch("lob", nullptr, nullptr, refs);
+                } else {
+                    auto future = cache.ReadBatchViewsAsync(
+                        "lob", nullptr, nullptr, refs);
+                    cache.Clear();
+                    cachinglayer::SemiInlineGet(std::move(future));
                 }
                 FAIL() << "expected async failure";
             } catch (const SegcoreError& error) {
                 EXPECT_EQ(error.get_error_code(),
-                          mode == 2 ? ErrorCode::MemAllocateFailed
-                                    : ErrorCode::StorageTransientError);
+                          (mode == 2 || mode == 4)
+                              ? ErrorCode::MemAllocateFailed
+                          : mode == 3 ? ErrorCode::DataFormatBroken
+                          : mode == 5 ? ErrorCode::FollyCancel
+                                      : ErrorCode::StorageTransientError);
             }
         }
     }
@@ -349,6 +365,58 @@ TEST(TextColumnCache, PreservesStorageErrorWhenCreatingReader) {
         EXPECT_NE(std::string(error.what()).find("storage timeout"),
                   std::string::npos);
     }
+}
+
+TEST(TextColumnCache, ReadBatchViewsAsyncFastPathForPureLobAndMixedBatch) {
+    auto tracker = std::make_shared<BlockingCallTracker>();
+    tracker->Release();
+    auto factory_calls = std::make_shared<std::atomic<int>>(0);
+    TextColumnCache cache(TextColumnCacheConfig{},
+                          MakeReaderFactory(tracker, factory_calls));
+    auto properties = std::make_shared<milvus_storage::api::Properties>();
+    const std::string lob_base_path = "/tmp/text-column-cache";
+    auto lob_ref = MakeLobReference();
+    auto inline_ref =
+        milvus_storage::lob_column::EncodeInlineText("inline-val");
+
+    auto as_strings =
+        [](const milvus_storage::lob_column::LobBatchViews& views) {
+            return std::vector<std::string>(views.values.begin(),
+                                            views.values.end());
+        };
+
+    // Pure LOB batch skips extra string buffer and owner allocation.
+    std::vector<EncodedRef> pure_lob_refs{{lob_ref.data(), lob_ref.size()},
+                                          {lob_ref.data(), lob_ref.size()}};
+    auto pure_lob = cachinglayer::SemiInlineGet(cache.ReadBatchViewsAsync(
+        lob_base_path, nullptr, properties, pure_lob_refs));
+    EXPECT_EQ(as_strings(pure_lob),
+              (std::vector<std::string>{"mock-text", "mock-text"}));
+    EXPECT_EQ(pure_lob.owners.size(), 1);
+    EXPECT_EQ(tracker->CallCount(), 1);
+    EXPECT_EQ(factory_calls->load(std::memory_order_relaxed), 1);
+
+    // Mixed batch allocates inline buffer and appends LOB owners.
+    std::vector<EncodedRef> mixed_refs{{nullptr, 0},
+                                       {inline_ref.data(), inline_ref.size()},
+                                       {lob_ref.data(), lob_ref.size()}};
+    auto mixed = cachinglayer::SemiInlineGet(cache.ReadBatchViewsAsync(
+        lob_base_path, nullptr, properties, mixed_refs));
+    EXPECT_EQ(as_strings(mixed),
+              (std::vector<std::string>{"", "inline-val", "mock-text"}));
+    EXPECT_EQ(mixed.owners.size(), 2);
+    EXPECT_EQ(tracker->CallCount(), 2);
+
+    // Pure empty/inline batch never invokes the LOB reader.
+    std::vector<EncodedRef> inline_only_refs{
+        {nullptr, 0}, {inline_ref.data(), inline_ref.size()}};
+    auto inline_only = cachinglayer::SemiInlineGet(cache.ReadBatchViewsAsync(
+        lob_base_path, nullptr, properties, inline_only_refs));
+    EXPECT_EQ(as_strings(inline_only),
+              (std::vector<std::string>{"", "inline-val"}));
+    EXPECT_EQ(inline_only.owners.size(), 1);
+    EXPECT_EQ(tracker->CallCount(), 2);
+    EXPECT_EQ(factory_calls->load(std::memory_order_relaxed), 1);
 }
 
 }  // namespace
