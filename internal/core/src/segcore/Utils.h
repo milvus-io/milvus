@@ -242,14 +242,15 @@ TimestampToPhysicalMs(Timestamp timestamp) {
 }
 
 FieldDataPtr
-bulk_script_field_data(milvus::OpContext* op_ctx,
-                       FieldId fieldId,
-                       DataType dataType,
-                       const int64_t* seg_offsets,
-                       int64_t count,
-                       const segcore::SegmentInternalInterface* segment,
-                       TargetBitmap& valid_view,
-                       bool small_int_raw_type = false);
+bulk_script_field_data(
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    const segcore::SegmentInternalInterface* segment,
+    TargetBitmap& valid_view,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot = nullptr);
 
 /**
  * @brief Check if an operation has been cancelled and throw if so.
