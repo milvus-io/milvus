@@ -155,8 +155,12 @@ list(REMOVE_ITEM MILVUS_TEST_FILES ${INDEX_TEST_FILES})
 # compiled and run independently.
 list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "index_runtime_acceptance_test\\.cpp$")
 
-if ( NOT (INDEX_ENGINE STREQUAL "cardinal") )
-    list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "KmeansClusteringTest\\.cpp$")
+if (MILVUS_TEST_CLUSTER_BACKEND)
+    set_source_files_properties(
+            ${CMAKE_HOME_DIRECTORY}/src/clustering/ClusterAnalyzeTest.cpp
+            ${CMAKE_HOME_DIRECTORY}/src/clustering/ClusterOwnershipTest.cpp
+            PROPERTIES COMPILE_DEFINITIONS
+            "MILVUS_TEST_CLUSTER_BACKEND;MILVUS_TEST_CLUSTER_BACKEND_NAME=\"${MILVUS_TEST_CLUSTER_BACKEND_NAME}\"")
 endif()
 
 # bitset has its own test binary

@@ -48,10 +48,6 @@ message AnalyzeInfo {
   int64 version = 6;
   int64 dim = 7;
   int64 num_clusters = 8;
-  int64 train_size = 9;
-  double min_cluster_ratio = 10;  // min_cluster_size / avg_cluster_size < min_cluster_ratio, is skew
-  double max_cluster_ratio = 11;  // max_cluster_size / avg_cluster_size > max_cluster_ratio, is skew
-  int64 max_cluster_size = 12;
   map<int64, InsertFiles> insert_files = 13;
   map<int64, int64> num_rows = 14;
   schema.FieldSchema field_schema = 15;
@@ -70,15 +66,6 @@ message AnalyzeInfo {
   int64 max_train_bytes = 24;
   // Fraction of input rows sampled for K-Means training (default 0.10).
   double train_sample_ratio = 25;
-}
-
-message ClusteringCentroidsStats {
-  repeated schema.VectorField centroids = 1;
-}
-
-message ClusteringCentroidIdMappingStats {
-  repeated uint32 centroid_id_mapping = 1;
-  repeated int64 num_in_centroid = 2;
 }
 
 enum AnalyzeMode {

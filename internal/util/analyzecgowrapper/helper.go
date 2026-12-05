@@ -45,9 +45,6 @@ func HandleCStatus(status *C.CStatus, extraInfo string) error {
 
 	logMsg := fmt.Sprintf("%s, C Runtime Exception: %s\n", extraInfo, errorMsg)
 	mlog.Warn(context.TODO(), logMsg)
-	if merr.IsSegcoreSignal(int32(errorCode)) {
-		mlog.Info(context.TODO(), "fake finished the task")
-	}
 	// Pass the raw errorMsg (not the polluted logMsg) so the merr reason stays
 	// clean; the extraInfo breadcrumb lives in the log above.
 	return merr.SegcoreError(int32(errorCode), errorMsg)

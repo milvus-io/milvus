@@ -24,7 +24,6 @@ import (
 	"path"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -44,7 +43,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -84,12 +82,11 @@ type clusteringCompactionTask struct {
 	writtenRowNum *atomic.Int64
 
 	// inner field
-	collectionID          int64
-	partitionID           int64
-	currentTime           time.Time // for TTL
-	isVectorClusteringKey bool
-	clusteringKeyField    *schemapb.FieldSchema
-	primaryKeyField       *schemapb.FieldSchema
+	collectionID       int64
+	partitionID        int64
+	currentTime        time.Time // for TTL
+	clusteringKeyField *schemapb.FieldSchema
+	primaryKeyField    *schemapb.FieldSchema
 
 	ttlFieldID int64
 
@@ -99,9 +96,6 @@ type clusteringCompactionTask struct {
 	clusterBuffers []*ClusterBuffer
 	// scalar
 	keyToBufferFunc func(interface{}) *ClusterBuffer
-	// vector
-	segmentIDOffsetMapping map[int64]string
-	offsetToBufferFunc     func(int64, []uint32) *ClusterBuffer
 	// bm25
 	bm25FieldIds []int64
 
@@ -324,7 +318,9 @@ func (t *clusteringCompactionTask) init() error {
 	t.primaryKeyField = pkField
 	t.clusteringKeyField = clusteringKeyField
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
-	t.isVectorClusteringKey = typeutil.IsVectorType(t.clusteringKeyField.DataType)
+	if typeutil.IsVectorType(t.clusteringKeyField.DataType) {
+		return merr.WrapErrIllegalCompactionPlan("vector compaction requires an analyze mode with stable cluster mapping")
+	}
 	t.currentTime = time.Now()
 	t.memoryLimit = t.getMemoryLimit()
 	t.bufferSize = int64(t.compactionParams.BinLogMaxSize) // Use binlog max size as read and write buffer size
@@ -364,16 +360,8 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 	}
 
 	// 2, get analyze result
-	if t.isVectorClusteringKey {
-		if err := t.getVectorAnalyzeResult(ctx); err != nil {
-			mlog.Error(context.TODO(), "failed in analyze vector", mlog.Err(err))
-			return nil, err
-		}
-	} else {
-		if err := t.getScalarAnalyzeResult(ctx); err != nil {
-			mlog.Error(context.TODO(), "failed in analyze scalar", mlog.Err(err))
-			return nil, err
-		}
+	if err := t.getScalarAnalyzeResult(ctx); err != nil {
+		return nil, err
 	}
 
 	// 3, mapping
@@ -457,95 +445,6 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 		return scalarToClusterBufferMap[key]
 	}
 	return nil
-}
-
-func splitCentroids(centroids []int, num int) ([][]int, map[int]int) {
-	if num <= 0 {
-		return nil, nil
-	}
-
-	result := make([][]int, num)
-	resultIndex := make(map[int]int, len(centroids))
-	listLen := len(centroids)
-
-	for i := 0; i < listLen; i++ {
-		group := i % num
-		result[group] = append(result[group], centroids[i])
-		resultIndex[i] = group
-	}
-
-	return result, resultIndex
-}
-
-func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, bufferNum int, centroids []*schemapb.VectorField) error {
-	centroidsOffset := make([]int, len(centroids))
-	for i := 0; i < len(centroids); i++ {
-		centroidsOffset[i] = i
-	}
-	centroidGroups, groupIndex := splitCentroids(centroidsOffset, bufferNum)
-	for id, group := range centroidGroups {
-		fieldStats, err := storage.NewFieldStats(t.clusteringKeyField.FieldID, t.clusteringKeyField.DataType, 0)
-		if err != nil {
-			return err
-		}
-
-		centroidValues := make([]storage.VectorFieldValue, len(group))
-		for i, offset := range group {
-			centroidValues[i] = storage.NewVectorFieldValue(t.clusteringKeyField.DataType, centroids[offset])
-		}
-
-		fieldStats.SetVectorCentroids(centroidValues...)
-
-		writer, err := t.newBucketWriter(ctx)
-		if err != nil {
-			return err
-		}
-
-		buffer := newClusterBuffer(id, writer, fieldStats)
-		t.clusterBuffers = append(t.clusterBuffers, buffer)
-	}
-	t.offsetToBufferFunc = func(offset int64, idMapping []uint32) *ClusterBuffer {
-		centroidGroupOffset := groupIndex[int(idMapping[offset])]
-		return t.clusterBuffers[centroidGroupOffset]
-	}
-	return nil
-}
-
-func (t *clusteringCompactionTask) switchPolicyForVectorPlan(ctx context.Context, centroids *clusteringpb.ClusteringCentroidsStats) error {
-	bufferNum := len(centroids.GetCentroids())
-	bufferNumByMemory := int(t.memoryLimit / expectedBinlogSize)
-	if bufferNumByMemory < bufferNum {
-		bufferNum = bufferNumByMemory
-	}
-	return t.generatedVectorPlan(ctx, bufferNum, centroids.GetCentroids())
-}
-
-func (t *clusteringCompactionTask) getVectorAnalyzeResult(ctx context.Context) error {
-	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("getVectorAnalyzeResult-%d", t.GetPlanID()))
-	defer span.End()
-	analyzeResultPath := t.plan.AnalyzeResultPath
-	centroidFilePath := path.Join(analyzeResultPath, metautil.JoinIDPath(t.collectionID, t.partitionID, t.clusteringKeyField.FieldID), common.Centroids)
-	offsetMappingFiles := make(map[int64]string, 0)
-	for _, segmentID := range t.plan.AnalyzeSegmentIds {
-		path := path.Join(analyzeResultPath, metautil.JoinIDPath(t.collectionID, t.partitionID, t.clusteringKeyField.FieldID, segmentID), common.OffsetMapping)
-		offsetMappingFiles[segmentID] = path
-		mlog.Debug(context.TODO(), "read segment offset mapping file", mlog.Int64("segmentID", segmentID), mlog.String("path", path))
-	}
-	t.segmentIDOffsetMapping = offsetMappingFiles
-	centroidBytes, err := t.binlogIO.Download(ctx, []string{centroidFilePath})
-	if err != nil {
-		return err
-	}
-	centroids := &clusteringpb.ClusteringCentroidsStats{}
-	err = proto.Unmarshal(centroidBytes[0], centroids)
-	if err != nil {
-		return err
-	}
-	mlog.Debug(context.TODO(), "read clustering centroids stats", mlog.String("path", centroidFilePath),
-		mlog.Int("centroidNum", len(centroids.GetCentroids())),
-		mlog.Any("offsetMappingFiles", t.segmentIDOffsetMapping))
-
-	return t.switchPolicyForVectorPlan(ctx, centroids)
 }
 
 // mapping read and split input segments into buffers
@@ -646,19 +545,6 @@ func (t *clusteringCompactionTask) mappingSegment(
 	}
 	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 
-	mappingStats := &clusteringpb.ClusteringCentroidIdMappingStats{}
-	if t.isVectorClusteringKey {
-		offSetPath := t.segmentIDOffsetMapping[segment.SegmentID]
-		offsetBytes, err := t.binlogIO.Download(ctx, []string{offSetPath})
-		if err != nil {
-			return err
-		}
-		err = proto.Unmarshal(offsetBytes[0], mappingStats)
-		if err != nil {
-			return err
-		}
-	}
-
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
 	if err != nil {
 		return err
@@ -692,7 +578,6 @@ func (t *clusteringCompactionTask) mappingSegment(
 		ttlField = typeutil.GetField(t.plan.Schema, t.ttlFieldID)
 	}
 
-	offset := int64(-1)
 	done := ctx.Done()
 	for {
 		select {
@@ -722,16 +607,13 @@ func (t *clusteringCompactionTask) mappingSegment(
 		if hasTTLField {
 			ttlColumn, _ = storage.TryRecordColumn(r, t.ttlFieldID)
 		}
-		if !t.isVectorClusteringKey {
-			clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
-		}
+		clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
 		for row := 0; row < r.Len(); row++ {
 			select {
 			case <-done:
 				return ctx.Err()
 			default:
 			}
-			offset++
 			pk, err := clusteringScalarValue(pkColumn, t.primaryKeyField, row)
 			if err != nil {
 				return err
@@ -750,16 +632,11 @@ func (t *clusteringCompactionTask) mappingSegment(
 				continue
 			}
 
-			var clusterBuffer *ClusterBuffer
-			if t.isVectorClusteringKey {
-				clusterBuffer = t.offsetToBufferFunc(offset, mappingStats.GetCentroidIdMapping())
-			} else {
-				key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
-				if err != nil {
-					return err
-				}
-				clusterBuffer = t.keyToBufferFunc(key)
+			key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
+			if err != nil {
+				return err
 			}
+			clusterBuffer := t.keyToBufferFunc(key)
 			if err := clusterBuffer.WriteRecord(r, row); err != nil {
 				return err
 			}
@@ -926,7 +803,7 @@ func (t *clusteringCompactionTask) uploadPartitionStats(ctx context.Context, col
 	if err != nil {
 		return err
 	}
-	rootPath := strings.Split(t.plan.AnalyzeResultPath, common.AnalyzeStatsPath)[0]
+	rootPath := t.compactionParams.StorageConfig.GetRootPath()
 	newStatsPath := path.Join(rootPath, common.PartitionStatsPath, metautil.JoinIDPath(collectionID, partitionID), t.plan.GetChannel(), strconv.FormatInt(version, 10))
 	kv := map[string][]byte{
 		newStatsPath: partitionStatsBytes,
