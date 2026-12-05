@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <optional>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -33,6 +34,19 @@ constexpr size_t MILVUS_V3_MAGIC_SIZE = 8;
 constexpr size_t MILVUS_V3_FOOTER_SIZE = 32;
 constexpr uint16_t MILVUS_V3_FORMAT_VERSION = 3;
 constexpr char MILVUS_V3_META_ENTRY_NAME[] = "__meta__";
+
+// The V3 footer stores the meta entry size and the directory table size as
+// uint32 fields.
+inline uint32_t
+ToV3FooterSize(size_t size, const char* label) {
+    if (size > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "index entry {} size {} exceeds the uint32 footer field",
+                  label,
+                  size);
+    }
+    return static_cast<uint32_t>(size);
+}
 
 struct DirectoryEntry {
     std::string name;

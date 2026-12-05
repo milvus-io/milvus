@@ -267,4 +267,42 @@ TEST_F(ParquetWriterFactoryTest,
     std::filesystem::remove_all(path_prefix);
 }
 
+TEST_F(ParquetWriterFactoryTest, ByteLimitClosesBatchesBetweenRows) {
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto path_prefix =
+        std::filesystem::path(TestLocalPath) / "json_stats_writer_byte_limit";
+    std::filesystem::remove_all(path_prefix);
+    ASSERT_TRUE(std::filesystem::create_directories(path_prefix));
+
+    const JsonKey key("/str", JSONType::STRING);
+    std::map<JsonKey, JsonKeyLayoutType> column_map = {
+        {key, JsonKeyLayoutType::TYPED},
+        {JsonKey("/shared", JSONType::STRING), JsonKeyLayoutType::SHARED},
+    };
+    milvus_storage::StorageConfig storage_config;
+    JsonStatsParquetWriter writer(fs,
+                                  storage_config,
+                                  16 * 1024 * 1024,
+                                  /*batch_size=*/1024,
+                                  parquet::default_writer_properties(),
+                                  /*max_batch_bytes=*/16);
+    writer.Init(
+        ParquetWriterFactory::CreateContext(column_map, path_prefix.string()));
+
+    // Each row adds 10 string bytes and a null shared value, so the byte
+    // limit closes a batch after every second row.
+    for (size_t row = 0; row < 5; ++row) {
+        writer.AppendValue(key.ToColumnName(), "0123456789");
+        writer.AppendSharedRow(nullptr, 0);
+        EXPECT_EQ(writer.AddCurrentRow(), row + 1);
+    }
+    EXPECT_EQ(writer.WrittenBatchCount(), 2);
+    auto status = writer.Close();
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(writer.WrittenBatchCount(), 3);
+
+    std::filesystem::remove_all(path_prefix);
+}
+
 }  // namespace milvus::index
+

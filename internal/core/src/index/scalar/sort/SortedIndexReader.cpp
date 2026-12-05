@@ -87,11 +87,16 @@ struct PackedDescriptor {
     size_t posting_offsets{0};
     size_t posting_data{0};
     size_t payload_end{0};
+    SortedStringOffsetTable string_table;
+    SortedStringOffsetTable posting_table;
 };
 
-// Locate the packed sections with a constant number of reads. Persisted
-// offsets and payload contents are trusted; accessors check local byte bounds
-// when queries or auxiliary rebuilding actually consume an entry.
+// Locate the packed sections. A payload of at most UINT32_MAX bytes cannot
+// hold a wrapped offset, so it is located with a constant number of reads and
+// its persisted offsets are trusted; accessors check local byte bounds when
+// queries or auxiliary rebuilding actually consume an entry. A larger payload
+// may hold offsets stored modulo 2^32, so both offset tables are scanned once
+// to record where they wrap.
 PackedDescriptor
 ParsePacked(const uint8_t* data, size_t size) {
     constexpr size_t kMinimum = sizeof(uint32_t) + sizeof(uint64_t);
@@ -131,8 +136,16 @@ ParsePacked(const uint8_t* data, size_t size) {
         return result;
     }
 
-    const auto last_string = ReadUint32(data + result.string_offsets +
-                                        offsets_bytes - sizeof(uint32_t));
+    const bool may_wrap = size > std::numeric_limits<uint32_t>::max();
+    const size_t last_index = result.unique_count - 1;
+    if (may_wrap) {
+        result.string_table = SortedStringOffsetTable::Scan(
+            data + result.string_offsets, result.unique_count);
+    }
+    const auto last_string = result.string_table.Unwrap(
+        last_index,
+        ReadUint32(data + result.string_offsets +
+                   last_index * sizeof(uint32_t)));
     RequireBytes(
         result.string_data, last_string, magic_offset, "last value offset");
     const auto last_length_at = result.string_data + last_string;
@@ -146,8 +159,14 @@ ParsePacked(const uint8_t* data, size_t size) {
         result.posting_offsets, offsets_bytes, magic_offset, "posting offsets");
     result.posting_data = result.posting_offsets + offsets_bytes;
 
-    const auto last_posting = ReadUint32(data + result.posting_offsets +
-                                         offsets_bytes - sizeof(uint32_t));
+    if (may_wrap) {
+        result.posting_table = SortedStringOffsetTable::Scan(
+            data + result.posting_offsets, result.unique_count);
+    }
+    const auto last_posting = result.posting_table.Unwrap(
+        last_index,
+        ReadUint32(data + result.posting_offsets +
+                   last_index * sizeof(uint32_t)));
     RequireBytes(
         result.posting_data, last_posting, magic_offset, "last posting offset");
     const auto last_count_at = result.posting_data + last_posting;
@@ -268,8 +287,10 @@ class PackedStringLayout final : public SortedStringLayout {
         AssertInfo(index < descriptor_.unique_count,
                    "sorted string value index {} is out of range",
                    index);
-        const auto relative = ReadUint32(data_ + descriptor_.string_offsets +
-                                         index * sizeof(uint32_t));
+        const auto relative = descriptor_.string_table.Unwrap(
+            index,
+            ReadUint32(data_ + descriptor_.string_offsets +
+                       index * sizeof(uint32_t)));
         RequireBytes(descriptor_.string_data,
                      relative,
                      descriptor_.posting_offsets,
@@ -294,8 +315,10 @@ class PackedStringLayout final : public SortedStringLayout {
         AssertInfo(index < descriptor_.unique_count,
                    "sorted string posting index {} is out of range",
                    index);
-        const auto relative = ReadUint32(data_ + descriptor_.posting_offsets +
-                                         index * sizeof(uint32_t));
+        const auto relative = descriptor_.posting_table.Unwrap(
+            index,
+            ReadUint32(data_ + descriptor_.posting_offsets +
+                       index * sizeof(uint32_t)));
         RequireBytes(descriptor_.posting_data,
                      relative,
                      descriptor_.payload_end,
@@ -452,6 +475,53 @@ SortedMmapOwner::MappedSize() const {
 size_t
 SortedMmapOwner::LogicalSize() const {
     return logical_size_;
+}
+
+SortedStringOffsetTable
+SortedStringOffsetTable::Scan(const uint8_t* table, size_t count) {
+    SortedStringOffsetTable result;
+    if (count == 0) {
+        return result;
+    }
+    AssertInfo(table != nullptr, "sorted string offset table is null");
+    if (count > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(DataFormatBroken,
+                  "sorted string offset table has too many entries: {}",
+                  count);
+    }
+    uint32_t previous = ReadUint32(table);
+    if (previous != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "sorted string offset table starts at {}, expected 0",
+                  previous);
+    }
+    for (size_t i = 1; i < count; ++i) {
+        const auto current = ReadUint32(table + i * sizeof(uint32_t));
+        // Unsigned subtraction recovers the true distance across a wrap.
+        const auto delta = static_cast<uint32_t>(current - previous);
+        if (delta < sizeof(uint32_t)) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted string offset {} at entry {} is {} bytes after "
+                      "the previous entry, expected at least {}",
+                      current,
+                      i,
+                      delta,
+                      sizeof(uint32_t));
+        }
+        if (current < previous) {
+            result.wraps_.push_back(static_cast<uint32_t>(i));
+        }
+        previous = current;
+    }
+    return result;
+}
+
+uint64_t
+SortedStringOffsetTable::Unwrap(size_t index, uint32_t stored) const {
+    const auto wraps = static_cast<uint64_t>(
+        std::upper_bound(wraps_.begin(), wraps_.end(), index) -
+        wraps_.begin());
+    return static_cast<uint64_t>(stored) + (wraps << 32);
 }
 
 uint32_t

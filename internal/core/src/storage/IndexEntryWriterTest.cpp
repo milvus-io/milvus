@@ -2751,3 +2751,15 @@ TEST_F(IndexEntryWriterV3Test, PrecancelledStreamFilePreservesExistingTarget) {
     EXPECT_EQ(actual, original);
     ::unlink(target.c_str());
 }
+
+TEST(IndexEntryFooterSizeTest, RejectsSizesBeyondUint32Field) {
+    constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(ToV3FooterSize(0, "meta"), 0U);
+    EXPECT_EQ(ToV3FooterSize(kMax, "meta"), kMax);
+    try {
+        static_cast<void>(ToV3FooterSize(kMax + 1, "directory"));
+        ADD_FAILURE() << "footer size beyond uint32 was accepted";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::Unsupported);
+    }
+}

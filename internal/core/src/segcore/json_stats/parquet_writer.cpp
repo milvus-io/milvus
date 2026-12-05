@@ -34,11 +34,13 @@ JsonStatsParquetWriter::JsonStatsParquetWriter(
     milvus_storage::StorageConfig& storage_config,
     size_t buffer_size,
     size_t batch_size,
-    std::shared_ptr<parquet::WriterProperties> writer_props)
+    std::shared_ptr<parquet::WriterProperties> writer_props,
+    size_t max_batch_bytes)
     : fs_(fs),
       storage_config_(storage_config),
       buffer_size_(buffer_size),
       batch_size_(batch_size),
+      max_batch_bytes_(max_batch_bytes),
       writer_props_(writer_props),
       unflushed_row_count_(0),
       all_row_count_(0) {
@@ -120,8 +122,10 @@ JsonStatsParquetWriter::WriteCurrentBatch() {
         return status;
     }
 
+    ++written_batch_count_;
     auto res = unflushed_row_count_;
     unflushed_row_count_ = 0;
+    unflushed_bytes_ = 0;
     return res;
 }
 
@@ -154,7 +158,9 @@ size_t
 JsonStatsParquetWriter::AddCurrentRow() {
     unflushed_row_count_++;
     all_row_count_++;
-    if (unflushed_row_count_ >= batch_size_) {
+    // Flush only between rows so every builder holds the same row count.
+    if (unflushed_row_count_ >= batch_size_ ||
+        unflushed_bytes_ >= max_batch_bytes_) {
         auto result = WriteCurrentBatch();
         if (!result.ok()) {
             ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
@@ -183,6 +189,7 @@ JsonStatsParquetWriter::AppendSharedRow(const uint8_t* data, size_t length) {
             ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
                       "failed to append binary data");
         }
+        unflushed_bytes_ += length;
     }
 }
 
@@ -201,6 +208,7 @@ JsonStatsParquetWriter::AppendValue(const std::string& key,
         ThrowInfo(milvus::storage::ArrowStatusToErrorCode(ast),
                   "failed to append data to builder");
     }
+    unflushed_bytes_ += JsonStatsVariableWidthBytes(value, *builder);
 }
 
 void
@@ -220,6 +228,7 @@ JsonStatsParquetWriter::AppendRow(
             ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
                       "failed to append data to builder");
         }
+        unflushed_bytes_ += JsonStatsVariableWidthBytes(value, *builder);
     }
 
     AddCurrentRow();
@@ -281,6 +290,7 @@ JsonStatsParquetWriter::AppendRecordBatch(
         if (!status.ok()) {
             return status;
         }
+        ++written_batch_count_;
         offset += rows_to_write;
     }
 

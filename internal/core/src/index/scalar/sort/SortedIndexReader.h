@@ -83,6 +83,33 @@ struct SortedStringPostingView {
     At(size_t index) const;
 };
 
+// A packed string or posting offset table stores each entry's section offset
+// modulo 2^32. Adjacent entries differ by 4 + payload bytes, and the writer
+// keeps that difference in [4, 2^32), so a stored offset smaller than its
+// predecessor marks exactly one wrap. The table keeps only the wrap positions,
+// about one per 4 GiB of section bytes.
+class SortedStringOffsetTable {
+ public:
+    // Validates a little-endian uint32 offset table and records its wraps.
+    // Throws DataFormatBroken if the first offset is not 0 or if two adjacent
+    // offsets differ by less than 4 bytes.
+    static SortedStringOffsetTable
+    Scan(const uint8_t* table, size_t count);
+
+    // Returns the true section offset of entry `index` from its stored value.
+    uint64_t
+    Unwrap(size_t index, uint32_t stored) const;
+
+    size_t
+    WrapCount() const {
+        return wraps_.size();
+    }
+
+ private:
+    // Sorted indexes i where stored[i] < stored[i - 1].
+    std::vector<uint32_t> wraps_;
+};
+
 // Parsed string dictionary/posting representation shared by the reader and
 // artifact serializer. Implementations may own heap vectors or packed mmap
 // bytes; query signatures never expose that load-time choice.

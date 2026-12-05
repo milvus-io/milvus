@@ -556,7 +556,8 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
                            int64_t json_stats_max_shredding_columns,
                            double json_stats_shredding_ratio_threshold,
                            int64_t json_stats_write_batch_size,
-                           uint32_t tantivy_index_version)
+                           uint32_t tantivy_index_version,
+                           size_t json_stats_max_batch_bytes)
     // JSON layout state is constructed directly, without a scalar-index base.
     : file_manager_context_(ctx) {
     schema_ = ctx.fieldDataMeta.field_schema;
@@ -572,6 +573,7 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
     write_batch_size_ = json_stats_write_batch_size > 0
                             ? json_stats_write_batch_size
                             : kDefaultWriteBatchSize;
+    max_batch_bytes_ = json_stats_max_batch_bytes;
     max_shredding_columns_ = json_stats_max_shredding_columns;
     shredding_ratio_threshold_ = json_stats_shredding_ratio_threshold;
     LOG_INFO(
@@ -608,7 +610,12 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
             ThrowInfo(ErrorCode::UnexpectedError, "Failed to get filesystem");
         }
         parquet_writer_ = std::make_shared<JsonStatsParquetWriter>(
-            trueFs, conf, DEFAULT_BUFFER_SIZE, write_batch_size_);
+            trueFs,
+            conf,
+            DEFAULT_BUFFER_SIZE,
+            write_batch_size_,
+            parquet::default_writer_properties(),
+            max_batch_bytes_);
 
         // build bson index for shared key
         auto shared_key_index_path = GetSharedKeyIndexDir();
@@ -1281,6 +1288,45 @@ JsonKeyStats::MaterializeKeyStatsRange(
     }
 
     std::map<std::string, std::vector<int64_t>> bson_postings;
+    std::vector<std::shared_ptr<arrow::RecordBatch>> record_batches;
+    int64_t batch_rows = 0;
+    int64_t finished_rows = 0;
+    // String and binary value bytes appended since the last finished batch.
+    size_t batch_bytes = 0;
+    auto finish_batch = [&]() {
+        std::vector<std::shared_ptr<arrow::Array>> arrays;
+        arrays.reserve(builders.size());
+        for (const auto& builder : builders) {
+            AssertInfo(builder->length() == batch_rows,
+                       "json stats materialize builder contains {} rows, "
+                       "expected {}",
+                       builder->length(),
+                       batch_rows);
+            std::shared_ptr<arrow::Array> array;
+            auto status = builder->Finish(&array);
+            if (!status.ok()) {
+                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                          "failed to finish json stats materialize builder: "
+                          "{}",
+                          status.ToString());
+            }
+            arrays.push_back(std::move(array));
+        }
+        auto record_batch =
+            arrow::RecordBatch::Make(schema, batch_rows, std::move(arrays));
+        auto validate_status = record_batch->Validate();
+        if (!validate_status.ok()) {
+            ThrowInfo(
+                milvus::storage::ArrowStatusToErrorCode(validate_status),
+                "invalid materialized json stats record batch: {}",
+                validate_status.ToString());
+        }
+        record_batches.push_back(std::move(record_batch));
+        finished_rows += batch_rows;
+        batch_rows = 0;
+        batch_bytes = 0;
+    };
+
     auto append_null_row = [&]() {
         for (size_t i = 0; i + 1 < builders.size(); ++i) {
             auto status = builders[i]->AppendNull();
@@ -1301,10 +1347,10 @@ JsonKeyStats::MaterializeKeyStatsRange(
                       "failed to append empty shared json stats value: {}",
                       status.ToString());
         }
+        batch_bytes += null_doc.length();
     };
 
-    ForEachJsonStatsRow(
-        range,
+    auto append_row =
         [&](const FieldDataPtr& data, int64_t local_row, int64_t global_row) {
             if ((nullable || data->IsNullable()) &&
                 !data->is_valid(local_row)) {
@@ -1352,14 +1398,18 @@ JsonKeyStats::MaterializeKeyStatsRange(
                     if (key.type_ == JSONType::ARRAY) {
                         auto bson_bytes =
                             BuildBsonArrayBytesFromJsonString(value);
+                        const std::string bson_value(
+                            reinterpret_cast<const char*>(bson_bytes.data()),
+                            bson_bytes.size());
                         status = AppendJsonStatsValueToBuilder(
-                            std::string(reinterpret_cast<const char*>(
-                                            bson_bytes.data()),
-                                        bson_bytes.size()),
-                            builder->second);
+                            bson_value, builder->second);
+                        batch_bytes += JsonStatsVariableWidthBytes(
+                            bson_value, *builder->second);
                     } else {
                         status = AppendJsonStatsValueToBuilder(value,
                                                                builder->second);
+                        batch_bytes += JsonStatsVariableWidthBytes(
+                            value, *builder->second);
                     }
                     if (!status.ok()) {
                         ThrowInfo(
@@ -1408,41 +1458,50 @@ JsonKeyStats::MaterializeKeyStatsRange(
                           "failed to append shared json stats value: {}",
                           status.ToString());
             }
+            batch_bytes += final_doc.length();
+        };
+
+    ForEachJsonStatsRow(
+        range,
+        [&](const FieldDataPtr& data, int64_t local_row, int64_t global_row) {
+            append_row(data, local_row, global_row);
+            ++batch_rows;
+            // Close the batch only between rows, so that every builder holds
+            // the same row count, and before string or binary builders
+            // approach their 2 GiB offset limit.
+            if (batch_bytes >= max_batch_bytes_ &&
+                finished_rows + batch_rows < range.row_count) {
+                finish_batch();
+                for (const auto& builder : builders) {
+                    auto status = builder->Reserve(range.row_count -
+                                                   finished_rows);
+                    if (!status.ok()) {
+                        ThrowInfo(
+                            milvus::storage::ArrowStatusToErrorCode(status),
+                            "failed to reserve json stats builder for {} "
+                            "rows: {}",
+                            range.row_count - finished_rows,
+                            status.ToString());
+                    }
+                }
+            }
         });
-
-    std::vector<std::shared_ptr<arrow::Array>> arrays;
-    arrays.reserve(builders.size());
-    for (const auto& builder : builders) {
-        AssertInfo(builder->length() == range.row_count,
-                   "json stats materialize builder contains {} rows, "
-                   "expected {}",
-                   builder->length(),
-                   range.row_count);
-        std::shared_ptr<arrow::Array> array;
-        auto status = builder->Finish(&array);
-        if (!status.ok()) {
-            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                      "failed to finish json stats materialize builder: {}",
-                      status.ToString());
-        }
-        arrays.push_back(std::move(array));
-    }
-
-    auto record_batch =
-        arrow::RecordBatch::Make(schema, range.row_count, std::move(arrays));
-    auto validate_status = record_batch->Validate();
-    if (!validate_status.ok()) {
-        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(validate_status),
-                  "invalid materialized json stats record batch: {}",
-                  validate_status.ToString());
-    }
+    finish_batch();
+    AssertInfo(finished_rows == range.row_count,
+               "json stats materialized {} rows, expected {}",
+               finished_rows,
+               range.row_count);
 
     size_t materialized_bytes = sizeof(MaterializedChunk);
-    for (const auto& array : record_batch->columns()) {
-        materialized_bytes =
-            SaturatingAdd(materialized_bytes, GetArrowArrayMemorySize(array));
+    for (const auto& record_batch : record_batches) {
         materialized_bytes = SaturatingAdd(
-            materialized_bytes, sizeof(std::shared_ptr<arrow::Array>));
+            materialized_bytes, sizeof(std::shared_ptr<arrow::RecordBatch>));
+        for (const auto& array : record_batch->columns()) {
+            materialized_bytes = SaturatingAdd(materialized_bytes,
+                                               GetArrowArrayMemorySize(array));
+            materialized_bytes = SaturatingAdd(
+                materialized_bytes, sizeof(std::shared_ptr<arrow::Array>));
+        }
     }
     for (const auto& [key, postings] : bson_postings) {
         materialized_bytes = SaturatingAdd(
@@ -1455,8 +1514,9 @@ JsonKeyStats::MaterializeKeyStatsRange(
             materialized_bytes,
             SaturatingMultiply(postings.capacity(), sizeof(int64_t)));
     }
-    return MaterializedChunk{
-        std::move(record_batch), std::move(bson_postings), materialized_bytes};
+    return MaterializedChunk{std::move(record_batches),
+                             std::move(bson_postings),
+                             materialized_bytes};
 }
 
 void
@@ -1600,13 +1660,16 @@ JsonKeyStats::BuildKeyStatsParallel(
                            range.global_begin,
                            processed_rows);
 
-                auto status =
-                    parquet_writer_->AppendRecordBatch(result.record_batch);
-                if (!status.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                              "failed to append materialized json stats record "
-                              "batch: {}",
-                              status.ToString());
+                for (const auto& record_batch : result.record_batches) {
+                    auto status =
+                        parquet_writer_->AppendRecordBatch(record_batch);
+                    if (!status.ok()) {
+                        ThrowInfo(
+                            milvus::storage::ArrowStatusToErrorCode(status),
+                            "failed to append materialized json stats record "
+                            "batch: {}",
+                            status.ToString());
+                    }
                 }
                 for (auto& [key, postings] : result.bson_postings) {
                     bson_inverted_index_->AddRecords(key, std::move(postings));

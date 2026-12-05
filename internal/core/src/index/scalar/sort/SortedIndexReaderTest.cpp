@@ -21,12 +21,20 @@
 
 #include <array>
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <optional>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <string_view>
 #include <vector>
 
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/contracts/query/INullReader.h"
@@ -356,6 +364,240 @@ TEST(SortedIndexReaderTest, MembershipMatchesScanAfterHeapAndMmapReload) {
         "SortedVarchar",
         strings,
         {dictionary[4], dictionary[2], "missing", "", dictionary[2]});
+}
+
+
+std::vector<uint8_t>
+OffsetTable(const std::vector<uint32_t>& offsets) {
+    std::vector<uint8_t> bytes(offsets.size() * sizeof(uint32_t));
+    if (!offsets.empty()) {
+        std::memcpy(bytes.data(), offsets.data(), bytes.size());
+    }
+    return bytes;
+}
+
+TEST(SortedStringOffsetTableTest, TableWithoutWrapKeepsStoredOffsets) {
+    const auto bytes = OffsetTable({0, 5, 100, 0xFFFFFFF0U});
+    const auto table = SortedStringOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 0);
+    EXPECT_EQ(table.Unwrap(0, 0), 0);
+    EXPECT_EQ(table.Unwrap(3, 0xFFFFFFF0U), 0xFFFFFFF0ULL);
+    EXPECT_EQ(SortedStringOffsetTable::Scan(nullptr, 0).WrapCount(), 0);
+}
+
+TEST(SortedStringOffsetTableTest, SingleWrapAddsHighBitsFromWrapIndex) {
+    // True offsets: 0, 0xFFFFFF00, 0x100000010, 0x100000020.
+    const auto bytes = OffsetTable({0, 0xFFFFFF00U, 0x10, 0x20});
+    const auto table = SortedStringOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 1);
+    EXPECT_EQ(table.Unwrap(1, 0xFFFFFF00U), 0xFFFFFF00ULL);
+    EXPECT_EQ(table.Unwrap(2, 0x10), 0x100000010ULL);
+    EXPECT_EQ(table.Unwrap(3, 0x20), 0x100000020ULL);
+}
+
+TEST(SortedStringOffsetTableTest, MultipleWrapsAccumulate) {
+    // Each step is 0xC0000000 bytes, so offsets wrap at indexes 2, 3 and 4
+    // (true offsets 0x180000000, 0x240000000 and 0x300000000).
+    const auto bytes = OffsetTable(
+        {0, 0xC0000000U, 0x80000000U, 0x40000000U, 0x00000000U, 0xC0000000U});
+    const auto table = SortedStringOffsetTable::Scan(bytes.data(), 6);
+    EXPECT_EQ(table.WrapCount(), 3);
+    EXPECT_EQ(table.Unwrap(1, 0xC0000000U), 0xC0000000ULL);
+    EXPECT_EQ(table.Unwrap(2, 0x80000000U), 0x180000000ULL);
+    EXPECT_EQ(table.Unwrap(3, 0x40000000U), 0x240000000ULL);
+    EXPECT_EQ(table.Unwrap(4, 0), 0x300000000ULL);
+    EXPECT_EQ(table.Unwrap(5, 0xC0000000U), 0x3C0000000ULL);
+}
+
+TEST(SortedStringOffsetTableTest, WrapLandingOnExactMultipleOf4GiB) {
+    // The third entry starts exactly at 2^32, so its stored offset is 0.
+    const auto bytes = OffsetTable({0, 0xFFFFFFF0U, 0, 8});
+    const auto table = SortedStringOffsetTable::Scan(bytes.data(), 4);
+    EXPECT_EQ(table.WrapCount(), 1);
+    EXPECT_EQ(table.Unwrap(2, 0), 0x100000000ULL);
+    EXPECT_EQ(table.Unwrap(3, 8), 0x100000008ULL);
+}
+
+TEST(SortedStringOffsetTableTest, FirstOffsetMustBeZero) {
+    const auto bytes = OffsetTable({4, 8});
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(SortedStringOffsetTable::Scan(bytes.data(), 2));
+    });
+}
+
+TEST(SortedStringOffsetTableTest, AdjacentOffsetsCloserThanLengthPrefix) {
+    for (const auto& offsets : std::vector<std::vector<uint32_t>>{
+             {0, 3}, {0, 8, 8}, {0, 0xFFFFFFFEU, 1}}) {
+        const auto bytes = OffsetTable(offsets);
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            static_cast<void>(
+                SortedStringOffsetTable::Scan(bytes.data(), offsets.size()));
+        });
+    }
+}
+
+struct SparseValue {
+    size_t length;
+    char first;
+    char last;
+};
+
+// Writes a packed sorted-string payload to a sparse file. Only the section
+// headers, the first and last byte of each value and the posting section are
+// written; value bodies stay as holes. Value i is held by row i.
+size_t
+WriteSparsePackedStrings(int fd, const std::vector<SparseValue>& values) {
+    auto write_at = [&](size_t offset, const void* data, size_t size) {
+        ASSERT_EQ(::pwrite(fd, data, size, static_cast<off_t>(offset)),
+                  static_cast<ssize_t>(size));
+    };
+    auto write_u32 = [&](size_t offset, uint32_t value) {
+        write_at(offset, &value, sizeof(value));
+    };
+    const auto count = static_cast<uint32_t>(values.size());
+    const size_t string_offsets = sizeof(uint32_t);
+    const size_t string_data = string_offsets + count * sizeof(uint32_t);
+    write_u32(0, count);
+    size_t section = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        write_u32(string_offsets + i * sizeof(uint32_t),
+                  static_cast<uint32_t>(section));
+        const auto at = string_data + section;
+        write_u32(at, static_cast<uint32_t>(values[i].length));
+        write_at(at + sizeof(uint32_t), &values[i].first, 1);
+        write_at(at + sizeof(uint32_t) + values[i].length - 1,
+                 &values[i].last,
+                 1);
+        section += sizeof(uint32_t) + values[i].length;
+    }
+    const size_t posting_offsets = string_data + section;
+    const size_t posting_data = posting_offsets + count * sizeof(uint32_t);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto entry = i * 2 * sizeof(uint32_t);
+        write_u32(posting_offsets + i * sizeof(uint32_t), entry);
+        write_u32(posting_data + entry, 1);
+        write_u32(posting_data + entry + sizeof(uint32_t), i);
+    }
+    const size_t magic_at = posting_data + count * 2 * sizeof(uint32_t);
+    write_at(magic_at, &sort_format::kStringMagic, sizeof(uint64_t));
+    return magic_at + sizeof(uint64_t);
+}
+
+TEST(SortedIndexReaderTest, PackedStringSectionOver4GiBReadsWrappedOffsets) {
+    constexpr size_t kBig = size_t{3} << 30;
+    // True string offsets: 0, 5, 3G+9, 6G+13, 6G+18, 9G+22. Entries 3 and 5
+    // cross 4 GiB and 8 GiB, so the stored offset table wraps twice.
+    const std::vector<SparseValue> values{{1, 'a', 'a'},
+                                          {kBig, 'b', 'y'},
+                                          {kBig, 'c', 'y'},
+                                          {1, 'd', 'd'},
+                                          {kBig, 'e', 'z'},
+                                          {2, 'f', 'g'}};
+    constexpr size_t kRows = 7;  // Row 6 is null.
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("sorted-sparse-" + std::to_string(::getpid())))
+                          .string();
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    size_t size = 0;
+    {
+        // Unlink the file even if writing fails; the owner unlinks it after a
+        // successful mapping.
+        bool mapped = false;
+        auto cleanup = [&] {
+            ::close(fd);
+            if (!mapped) {
+                ::unlink(path.c_str());
+            }
+        };
+        size = WriteSparsePackedStrings(fd, values);
+        if (::testing::Test::HasFatalFailure()) {
+            cleanup();
+            return;
+        }
+        ASSERT_GT(size, size_t{9} << 30);
+        void* data = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            cleanup();
+            FAIL() << "mmap failed: " << std::strerror(errno);
+        }
+        mapped = true;
+        cleanup();
+        auto owner = std::make_shared<SortedMmapOwner>(
+            static_cast<char*>(data), size, size, path);
+        auto layout = SortedStringLayout::FromPackedMmap(std::move(owner));
+        ASSERT_EQ(layout->UniqueCount(), values.size());
+        EXPECT_EQ(layout->Value(3), "d");
+        EXPECT_EQ(layout->Value(5), "fg");
+        EXPECT_EQ(layout->Value(4).size(), kBig);
+        EXPECT_EQ(layout->Value(4).front(), 'e');
+        EXPECT_EQ(layout->Value(4).back(), 'z');
+        EXPECT_EQ(layout->Posting(5).size, 1);
+        EXPECT_EQ(layout->Posting(5).At(0), 5);
+
+        auto offsets = std::make_shared<const std::vector<int32_t>>(
+            layout->BuildOffsets(kRows));
+        EXPECT_EQ(*offsets, (std::vector<int32_t>{0, 1, 2, 3, 4, 5, -1}));
+        auto validity = std::make_shared<TargetBitmap>(kRows, true);
+        validity->reset(6);
+        SortedIndexStorage<std::string_view>::OpenArgs args;
+        args.state.valid_bitset = std::move(validity);
+        args.state.idx_to_offsets = offsets->data();
+        args.state.idx_to_offsets_size = offsets->size();
+        args.state.idx_to_offsets_owner = std::move(offsets);
+        args.state.total_num_rows = kRows;
+        args.storage.layout = std::move(layout);
+        auto index =
+            std::make_shared<SortedIndex<std::string_view>>(std::move(args));
+        auto reader = index->CreateReader(nullptr);
+        const auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                reader.get());
+        const auto* pattern =
+            dynamic_cast<const IPatternMatchReader*>(reader.get());
+        const auto* lookup =
+            dynamic_cast<const IScalarValueReader<std::string_view>*>(
+                reader.get());
+        const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+        ASSERT_NE(predicate, nullptr);
+        ASSERT_NE(pattern, nullptr);
+        ASSERT_NE(lookup, nullptr);
+        ASSERT_NE(nulls, nullptr);
+
+        auto rows = [](const TargetBitmap& bitmap) {
+            std::vector<size_t> result;
+            for (size_t i = 0; i < bitmap.size(); ++i) {
+                if (bitmap[i]) {
+                    result.push_back(i);
+                }
+            }
+            return result;
+        };
+        using Rows = std::vector<size_t>;
+        const std::array<std::string_view, 3> in_values{"d", "fg", "zz"};
+        EXPECT_EQ(rows(predicate->In(in_values.size(), in_values.data())),
+                  (Rows{3, 5}));
+        const std::string_view d = "d";
+        EXPECT_EQ(rows(predicate->NotIn(1, &d)), (Rows{0, 1, 2, 4, 5}));
+        EXPECT_EQ(rows(predicate->Range(d, CompareOp::Equal)), (Rows{3}));
+        EXPECT_EQ(rows(predicate->Range("c", CompareOp::GreaterThan)),
+                  (Rows{2, 3, 4, 5}));
+        EXPECT_EQ(rows(predicate->Range("b", true, "d", true)),
+                  (Rows{1, 2, 3}));
+        EXPECT_EQ(rows(pattern->PatternMatch("e", PatternOp::PrefixMatch)),
+                  (Rows{4}));
+        EXPECT_EQ(rows(pattern->PatternMatch("f", PatternOp::PrefixMatch)),
+                  (Rows{5}));
+        EXPECT_EQ(rows(pattern->PatternMatch("z", PatternOp::PostfixMatch)),
+                  (Rows{4}));
+        EXPECT_EQ(rows(pattern->PatternMatch("g", PatternOp::PostfixMatch)),
+                  (Rows{5}));
+        EXPECT_EQ(lookup->Lookup(3), std::optional<std::string>("d"));
+        EXPECT_EQ(lookup->Lookup(5), std::optional<std::string>("fg"));
+        EXPECT_EQ(lookup->Lookup(6), std::nullopt);
+        EXPECT_EQ(rows(nulls->IsNull()), (Rows{6}));
+    }
+    EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 }  // namespace
