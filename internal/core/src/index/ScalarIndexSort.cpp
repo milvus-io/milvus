@@ -217,6 +217,8 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "ScalarIndexSort cannot build null values!");
     }
+    // IndexStructure::idx_ and idx_to_offsets_ hold element ids as int32.
+    CheckNestedIndexElementCount(total_num_rows_, "ScalarIndexSort");
 
     data_.reserve(total_num_rows_);
     // all values are valid for nested index because any given slot in a valid_bitset_ denotes one element in a valid row
