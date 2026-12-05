@@ -548,7 +548,7 @@ step as follows, with no proto change:
 | Single segment compaction (delete ratio, expiry, storage version upgrade) | does not select segments by size; the writer splits the output | the plan carries `max_segment_rows`; the number of pre-allocated output segment IDs is computed from the size as charged above |
 | Schema version bump compaction | writes one output segment for one input segment | unchanged: it does not split, on bytes or on rows |
 | Clustering compaction | the row budget of a bucket = `expectedSize` ÷ measured bytes per row of the inputs; the writer of a bucket cuts on bytes only | the bucket budget is bounded by `maxRows`, and the writer of each bucket, the null bucket included, also cuts at `maxRows` rows, so one key with more rows than the budget does not become one segment above the cap. The cap reaches the DataNode in the compaction parameters, because `max_segment_rows` of a clustering plan is the bucket budget |
-| Import | allocates segments of `expectedSize` bytes per (channel, partition) | the byte target is `min(expectedSize, maxRows × measured bytes per row of this import)`, where the measured value is the total bytes ÷ total rows of the pre-scan |
+| Import | allocates segments of `expectedSize` bytes per (channel, partition) | the byte target is `min(expectedSize, maxRows × measured bytes per row of this import)`, where the measured value is the total bytes ÷ total rows of the pre-scan. Import V3, which packs whole fragments into segments, also caps its fragment target at half of `maxRows ×` the pre-scan bytes per row |
 
 Why the seal row limit does not take the seal proportion: the proportion
 (0.12 by default) keeps a growing segment, which is held in memory, well
@@ -586,21 +586,39 @@ The steps differ in precision:
 |---|---|
 | Growing segment seal | the StreamingNode counts the rows of every insert message and seals after `maxRows × jitter` (3.6–4.0 M rows by default). It is a soft limit: the insert message that crosses it is still written to the segment, so a segment can exceed it by the rows of one message |
 | Compaction output | exact. The writer counts rows itself and splits the record batch that crosses the limit, so an output holds at most `maxRows` rows |
-| Import | `maxRows` plus at most one read batch. The **number** of segments is allocated as `total rows / maxRows`. The DataNode writes each read batch (`dataNode.import.readBufferSizeInMB`, 16 MB by default) into one segment without splitting it, and picks the segment that was assigned the least data so far (#55320), so the segments fill evenly and one exceeds `maxRows` by at most the rows of one batch: 16 MB ÷ bytes per row, about 1.4 M rows for the narrowest rows (12 B) and fewer for wider rows |
+| Import | `maxRows` plus at most one read batch, on both import paths. On the legacy path the **number** of segments is allocated as `total rows / maxRows`, and the DataNode writes each read batch (`dataNode.import.readBufferSizeInMB`, 16 MB by default) into one segment without splitting it, picking the segment that was assigned the least data so far (#55320), so the segments fill evenly. Import V3 (the path a cluster uses once every node supports it, `dataCoord.import.enableImportV3=auto`) packs whole fragments into segments of the row capped byte target and never splits a fragment; its fragment target is therefore capped at half the bytes of `maxRows` rows, and a reshard run cuts a fragment only between read batches. Either way a segment exceeds `maxRows` by at most the rows of one batch: 16 MB ÷ bytes per row, about 1.4 M rows for the narrowest rows (12 B) and fewer for wider rows |
 
 Measured (Appendix B.6, local x86 standalone): 10 M rows inserted in batches
 were sealed directly into three segments of 3.75 M, 3.65 M and 2.60 M rows
 (the last is the remainder at flush), with no merge, and a manual compaction
 left the row counts unchanged.
 
-Import, measured with automatic compaction off (Section 6.3): with the
-default `maxRows`, 12 M and 20 M rows of 12 B gave segments of 4.20 M rows
-and a remainder, 1.05 × `maxRows`. The excess matters only when `maxRows` is
-smaller than one read batch: with `maxRows` 400 k, 6 M rows of 12 B gave
-segments of 1.40 M rows, one batch each, while rows of 268 B gave segments
-of 420 k rows. A segment above `maxRows` is full to the planners and stays
-as it is until a compaction rewrites it for another reason, which cuts it at
-`maxRows`. Splitting a read batch at write time is a follow-up (Section 8).
+Import on the legacy path, measured with automatic compaction off (Section
+6.3): with the default `maxRows`, 12 M and 20 M rows of 12 B gave segments of
+4.20 M rows and a remainder, 1.05 × `maxRows`. The excess matters only when
+`maxRows` is smaller than one read batch: with `maxRows` 400 k, 6 M rows of
+12 B gave segments of 1.40 M rows, one batch each, while rows of 268 B gave
+segments of 420 k rows.
+
+Import V3 sizes its fragments before it reads the data, so the row size it
+caps them with is the pre-scan estimate: for parquet, the uncompressed column
+sizes in the footer. That estimate differs from the decoded bytes the reshard
+run cuts on; it was 0.47, 0.75 and 0.98 of them for rows of 12 B, 28 B and
+268 B (Section 6.3). An estimate below the decoded size only makes fragments
+smaller, and planning packs several into one segment; half the capped bytes
+keeps a fragment below one segment's worth of rows while the estimate is up
+to twice the decoded size. Without the cap one fragment is
+`dataCoord.import.fragmentSizeInMB` (128 MiB) of decoded bytes, millions of
+narrow rows, and becomes one segment: in a control run 2.4 M rows of 28 B
+were one fragment and one segment of 2.4 M rows with `maxRows` 400 k.
+Measured with the cap, automatic compaction off (Section 6.3): 12 M rows of
+12 B give 3.61 M rows at most with the default `maxRows`; with `maxRows`
+400 k, rows of 268 B give 378 k at most, rows of 28 B 600 k and rows of 12 B
+1.40 M, one read batch each.
+
+A segment above `maxRows` is full to the planners and stays as it is until a
+compaction rewrites it for another reason, which cuts it at `maxRows`.
+Splitting a read batch at write time is a follow-up (Section 8).
 
 Import uses the measured bytes per row instead of a count because it has to
 decide, in bytes and before writing any data, how many segments to allocate,
@@ -711,7 +729,7 @@ existing segments; they are cut when a compaction rewrites them.
     outputs stay at or below `maxRows` rows and the IDs of full segments do
     not change over the following automatic trigger cycles; an import of
     12 M narrow rows produces 3 segments, none above `maxRows` by more than
-    one read batch; a low-dimensional vector
+    one read batch, on both import paths; a low-dimensional vector
     collection is capped as well;
   - every role restarted with the switch off and on again (Appendix B.4).
 
@@ -835,11 +853,18 @@ standalone, 2026-11-12, each part on a new instance.
 | `maxRows` 400 k: a vector field added to a collection without one and nothing written | three segments of 400 k stay three, before and after a manual compaction; 1.2 M more narrow rows give six segments of 400 k, unchanged over the next 120 s |
 | `maxRows` 400 k: both conversion directions with dim 8 vectors | 11 of 11 checks pass, numbers in Section 2 |
 | Row cap script, `maxRows` 400 k and default 4 M | all checks pass at the default scale. At 400 k the 1.2 M-row import file is one read batch and becomes one segment of 1.2 M rows; a manual compaction cuts it to 400 k × 3, unchanged over the next 200 s |
-| Import with automatic compaction off, default `maxRows` (4 M), rows of 12 B | 12 M rows: 4.20 M, 4.20 M, 3.61 M. 20 M rows: 4.20 M × 4, 3.21 M. The largest segment is 1.05 × `maxRows` |
+| Import (legacy path) with automatic compaction off, default `maxRows` (4 M), rows of 12 B | 12 M rows: 4.20 M, 4.20 M, 3.61 M. 20 M rows: 4.20 M × 4, 3.21 M. The largest segment is 1.05 × `maxRows` |
 | The same, `maxRows` 400 k, rows of 12 B (one read batch is about 1.4 M rows) | 1.2 M rows: one segment of 1.2 M. 6 M rows: 1.40 M × 4, 0.40 M: one batch per segment, 3.5 × `maxRows` |
 | The same, `maxRows` 400 k, rows of 268 B (one read batch is 60 k rows) | 1.2 M rows: 420 k, 420 k, 360 k. 4 M rows: 420 k × 6, 400 k, 360 k × 3. The largest segment is 1.05 × `maxRows` |
+| Import V3 (`enableImportV3=true`), automatic compaction off, zilliz-dgx, 2026-12-05 (see the note below the table) | default `maxRows`, 12 M rows of 12 B: 3.61 M at most, 4 segments (control without the fragment cap: 6.40 M, 2 segments). `maxRows` 400 k, 2.4 M rows: rows of 268 B, 378 k at most over 7 segments from 13 fragments; rows of 28 B, 600 k × 4, one read batch each; rows of 12 B, 1.40 M and 1.0 M, one read batch each (control without the cap: one segment of 2.4 M for 28 B and for 12 B rows). Pre-scan bytes ÷ decoded bytes: 0.47 (12 B), 0.75 (28 B), 0.98 (268 B) |
 | StorageV3 instance, `maxRows` 400 k: BM25 backfill script (4 cases with controls) | pass |
 | Default configuration: `test_milvus_client_vector_field_conversion.py`, `test_milvus_client_collection_without_vector.py`, and the existing `test_milvus_client_alter.py` and `test_milvus_client_compact.py` | 69 passed, 7 skipped by their own marks |
+
+The Import V3 row was run on master `4c0f2dc7fd` with the fragment cap
+(branch `fix/importv3-row-cap`), aarch64 standalone, each configuration on a
+new instance; the controls are the same build without the cap. Rows of 12 B
+are a collection without a vector field (`int64`, `int32`); rows of 28 B and
+268 B add a float vector of dimension 4 and 64.
 
 **Function fields added to capped segments.** A collection without a vector
 field, 1.2 M rows of short text (11 B per row stored), `maxRows` 400 k,
@@ -979,9 +1004,10 @@ two segment layouts; sparse vectors; a deployment with `maxSize` raised.
   search parameter was not compared between the two segment layouts, sparse
   vectors were not measured, and each layout was run once on one machine
   (Appendix B.7).
-- On import the DataNode writes one read batch into one segment and does
-  not split it, so an imported segment can exceed `maxRows` by the rows of
-  one batch (Section 4.2). With the default configuration this is about 5 %.
+- On import a read batch is not split: the legacy path writes one batch into
+  one segment, and Import V3 cuts a fragment only between batches. So an
+  imported segment can exceed `maxRows` by the rows of one batch (Section
+  4.2). With the default configuration this is about 5 %.
   It is several times `maxRows` only when `maxRows` is set below one batch,
   or when `dataNode.import.readBufferSizeInMB` is raised on narrow rows.
   Splitting a batch on rows at write time would remove it.
