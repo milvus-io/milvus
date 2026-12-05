@@ -1780,8 +1780,8 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 		}))
 	}
 
-	// ignore error returned, since error segment is recorded into error set
-	_ = conc.AwaitAll(futures...)
+	// Wait for every segment to record its result before returning FailedIds.
+	_ = conc.BlockOnAll(futures...)
 
 	// return merr.Success(), nil
 	return &querypb.DeleteBatchResponse{

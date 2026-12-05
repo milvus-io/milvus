@@ -783,7 +783,7 @@ func (s *DelegatorSuite) TestSearch() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Search(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
@@ -808,6 +808,47 @@ func (s *DelegatorSuite) TestSearch() {
 
 		s.Error(err)
 	})
+}
+
+func TestSearchLateWorkerMismatchAfterSegmentMove(t *testing.T) {
+	paramtable.Init()
+	const oldWorker, newWorker int64 = 10, 20
+	const movedSegment, unmovedSegment int64 = 101, 102
+
+	dist := NewDistribution("channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion))
+	dist.AddDistributions(
+		SegmentEntry{NodeID: oldWorker, SegmentID: movedSegment, Version: 1},
+		SegmentEntry{NodeID: oldWorker, SegmentID: unmovedSegment, Version: 1},
+	)
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         1,
+		SealedInTarget:        []int64{movedSegment, unmovedSegment},
+		SealedSegmentRowCount: map[int64]int64{movedSegment: 1, unmovedSegment: 1},
+	}, []int64{0})
+	sealed, growing, rows, version, err := dist.PinReadableSegments(1)
+	require.NoError(t, err)
+	defer dist.Unpin(version)
+
+	worker := cluster.NewMockWorker(t)
+	manager := cluster.NewMockManager(t)
+	manager.EXPECT().GetWorker(mock.Anything, oldWorker).Return(worker, nil).Once()
+	worker.EXPECT().SearchSegments(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, req *querypb.SearchRequest) {
+			assert.Equal(t, oldWorker, req.GetReq().GetBase().GetTargetID())
+			assert.ElementsMatch(t, []int64{movedSegment, unmovedSegment}, req.GetSegmentIDs())
+			// The move finishes while the old worker is serving the pinned request.
+			dist.AddDistributions(SegmentEntry{NodeID: newWorker, SegmentID: movedSegment, Version: 2})
+		}).Return(nil, merr.WrapErrNodeNotMatch(oldWorker, newWorker)).Once()
+
+	sd := &shardDelegator{vchannelName: "channel", distribution: dist, workerManager: manager}
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}}
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows)
+	require.Error(t, err)
+	moved := dist.sealedSegments[movedSegment]
+	assert.Equal(t, newWorker, moved.NodeID)
+	assert.EqualValues(t, 2, moved.Version)
+	assert.False(t, moved.Offline)
+	assert.True(t, dist.sealedSegments[unmovedSegment].Offline)
 }
 
 func (s *DelegatorSuite) TestQuery() {
@@ -977,7 +1018,7 @@ func (s *DelegatorSuite) TestQuery() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.Query(ctx, &querypb.QueryRequest{
 			Req:         &internalpb.RetrieveRequest{QueryLabel: "query", Base: commonpbutil.NewMsgBase()},
@@ -1266,7 +1307,7 @@ func (s *DelegatorSuite) TestQueryStream() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		client := streamrpc.NewLocalQueryClient(ctx)
 		server := client.CreateServer()
@@ -1443,7 +1484,7 @@ func (s *DelegatorSuite) TestGetStats() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		_, err := s.delegator.GetStatistics(ctx, &querypb.GetStatisticsRequest{
 			Req:         &internalpb.GetStatisticsRequest{Base: commonpbutil.NewMsgBase()},
@@ -1578,7 +1619,7 @@ func (s *DelegatorSuite) TestUpdateSchema() {
 
 		sd, ok := s.delegator.(*shardDelegator)
 		s.Require().True(ok)
-		sd.distribution.MarkOfflineSegments(1001)
+		sd.distribution.MarkOfflineSegments(1, []int64{1001})
 
 		err := s.delegator.UpdateSchema(ctx, newFunctionRuntimeTestSchemaWithVersion(s.nextSchemaVersion()), 100)
 		s.Error(err)
