@@ -17,12 +17,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
-#include <string>
-#include <map>
-#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <boost/container/vector.hpp>
@@ -194,16 +197,72 @@ class StringIndexSortImpl {
                  std::vector<int32_t>& idx_to_offsets) = 0;
 
     struct ParsedData {
-        uint32_t unique_count;
-        const uint32_t* string_offsets;
-        const uint8_t* string_data_start;
-        const uint32_t* post_list_offsets;
-        const uint8_t* post_list_data_start;
+        uint32_t unique_count = 0;
+        const uint8_t* string_offsets = nullptr;
+        const uint8_t* string_data_start = nullptr;
+        size_t string_data_size = 0;
+        const uint8_t* post_list_offsets = nullptr;
+        const uint8_t* post_list_data_start = nullptr;
+        size_t post_list_data_size = 0;
     };
+
+    struct PostingListSpan {
+        const uint8_t* data = nullptr;
+        uint32_t length = 0;
+    };
+
+    static uint32_t
+    ReadUint32(const uint8_t* ptr) {
+        uint32_t value = 0;
+        std::memcpy(&value, ptr, sizeof(uint32_t));
+        return value;
+    }
 
     static ParsedData
     ParseBinaryData(const uint8_t* data, size_t data_size);
 
+    static void
+    ValidateSerializationOffset(size_t offset, const char* section_name);
+
+    static void
+    ValidateSerializationLength(size_t length, const char* field_name);
+
+    static std::string_view
+    ReadStringView(const ParsedData& parsed, size_t idx);
+
+    static PostingListSpan
+    ReadPostingList(const ParsedData& parsed, size_t idx);
+
+    template <typename Func>
+    static void
+    ForEachRowIdInSpan(const PostingListSpan& span,
+                       size_t total_num_rows,
+                       Func&& func) {
+        for (uint32_t j = 0; j < span.length; ++j) {
+            const uint32_t row_id =
+                ReadUint32(span.data + static_cast<size_t>(j) * sizeof(uint32_t));
+            if (static_cast<size_t>(row_id) >= total_num_rows) {
+                ThrowInvalidRowId(row_id, total_num_rows);
+            }
+            func(row_id);
+        }
+    }
+
+    template <typename Func>
+    static void
+    ForEachPostingListRowId(const ParsedData& parsed,
+                            size_t idx,
+                            size_t total_num_rows,
+                            Func&& func) {
+        const auto span = ReadPostingList(parsed, idx);
+        ForEachRowIdInSpan(span, total_num_rows, std::forward<Func>(func));
+    }
+
+ protected:
+    [[noreturn]] static void
+    ThrowInvalidRowId(uint32_t row_id, size_t total_num_rows);
+
+ public:
     virtual const TargetBitmap
     In(size_t n, const std::string* values, size_t total_num_rows) = 0;
 
@@ -353,7 +412,7 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
 
     // Check if value matches pattern based on op type
     bool
-    MatchValue(const std::string& value,
+    MatchValue(std::string_view value,
                const std::string& pattern,
                proto::plan::OpType op) const;
 
@@ -372,51 +431,6 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
 class StringIndexSortMmapImpl : public StringIndexSortImpl {
  public:
     ~StringIndexSortMmapImpl();
-
-    // Helper struct to access separated string and posting list data
-    struct MmapEntry {
-        const char* str_data_ptr;            // Pointer to string data
-        const uint32_t* post_list_data_ptr;  // Pointer to posting list data
-        uint32_t str_len;                    // String length
-        uint32_t post_list_len;              // Posting list length
-
-        MmapEntry() = default;
-
-        MmapEntry(const uint8_t* str_ptr, const uint8_t* post_list_ptr) {
-            // Read string length and data pointer
-            str_len = *reinterpret_cast<const uint32_t*>(str_ptr);
-            str_data_ptr =
-                reinterpret_cast<const char*>(str_ptr + sizeof(uint32_t));
-
-            // Read posting list length and data pointer
-            post_list_len = *reinterpret_cast<const uint32_t*>(post_list_ptr);
-            post_list_data_ptr = reinterpret_cast<const uint32_t*>(
-                post_list_ptr + sizeof(uint32_t));
-        }
-
-        std::string_view
-        get_string_view() const {
-            return std::string_view(str_data_ptr, str_len);
-        }
-
-        size_t
-        get_posting_list_len() const {
-            return post_list_len;
-        }
-
-        uint32_t
-        get_row_id(size_t idx) const {
-            return post_list_data_ptr[idx];
-        }
-
-        template <typename Func>
-        void
-        for_each_row_id(Func func) const {
-            for (uint32_t i = 0; i < post_list_len; ++i) {
-                func(post_list_data_ptr[i]);
-            }
-        }
-    };
 
     void
     LoadFromBinary(const BinarySet& binary_set,
@@ -512,7 +526,7 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
 
     // Check if value matches pattern based on op type
     bool
-    MatchValue(const std::string& value,
+    MatchValue(std::string_view value,
                const std::string& pattern,
                proto::plan::OpType op) const;
 
@@ -527,12 +541,16 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     std::pair<size_t, size_t>
     FindPrefixRange(const std::string& prefix) const;
 
-    MmapEntry
-    GetEntry(size_t idx) const {
-        const uint8_t* str_ptr = string_data_start_ + string_offsets_[idx];
-        const uint8_t* post_list_ptr =
-            post_list_data_start_ + post_list_offsets_[idx];
-        return MmapEntry(str_ptr, post_list_ptr);
+    std::string_view
+    GetStringView(size_t idx) const {
+        return ReadStringView(parsed_, idx);
+    }
+
+    template <typename Func>
+    void
+    ForEachRowId(size_t idx, size_t total_num_rows, Func&& func) const {
+        ForEachPostingListRowId(
+            parsed_, idx, total_num_rows, std::forward<Func>(func));
     }
 
  private:
@@ -541,13 +559,7 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
     size_t data_size_ = 0;  // Actual data size without padding
     std::string mmap_filepath_;
     std::vector<uint8_t> owned_data_;
-    size_t unique_count_ = 0;
-
-    // Pointers to different sections in mmap'd data
-    const uint32_t* string_offsets_ = nullptr;
-    const uint8_t* string_data_start_ = nullptr;
-    const uint32_t* post_list_offsets_ = nullptr;
-    const uint8_t* post_list_data_start_ = nullptr;
+    ParsedData parsed_{};
 };
 
 using StringIndexSortPtr = std::unique_ptr<StringIndexSort>;

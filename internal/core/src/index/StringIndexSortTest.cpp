@@ -2,10 +2,15 @@
 #include <arrow/io/memory.h>
 #include <boost/filesystem.hpp>
 #include <cstdint>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -1195,4 +1200,731 @@ TEST(StringIndexSortPatternMatchTest, InnerMatchMmap) {
     ASSERT_TRUE(bitset[0]);   // application
     ASSERT_TRUE(bitset[1]);   // category
     ASSERT_FALSE(bitset[2]);  // dog
+}
+
+namespace {
+
+template <typename Fn>
+void
+ExpectSegcoreErrorCode(Fn&& fn, milvus::ErrorCode expected_code) {
+    try {
+        fn();
+        FAIL() << "Expected SegcoreError with code "
+               << static_cast<int>(expected_code);
+    } catch (const milvus::SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), expected_code) << err.what();
+    }
+}
+
+void
+WriteUint32At(std::vector<uint8_t>& buf, size_t offset, uint32_t value) {
+    std::memcpy(buf.data() + offset, &value, sizeof(uint32_t));
+}
+
+void
+WriteUint64At(std::vector<uint8_t>& buf, size_t offset, uint64_t value) {
+    std::memcpy(buf.data() + offset, &value, sizeof(uint64_t));
+}
+
+std::vector<uint8_t>
+BuildSyntheticBinary(const std::vector<std::string>& unique_strings,
+                     const std::vector<std::vector<uint32_t>>& posting_lists) {
+    const uint32_t unique_count = static_cast<uint32_t>(unique_strings.size());
+    std::vector<uint8_t> buf;
+    buf.resize(sizeof(uint32_t) + unique_count * sizeof(uint32_t));
+    WriteUint32At(buf, 0, unique_count);
+
+    size_t string_data_start = buf.size();
+    for (uint32_t i = 0; i < unique_count; ++i) {
+        uint32_t str_offset =
+            static_cast<uint32_t>(buf.size() - string_data_start);
+        WriteUint32At(buf, sizeof(uint32_t) + i * sizeof(uint32_t), str_offset);
+        uint32_t str_len = static_cast<uint32_t>(unique_strings[i].size());
+        size_t pos = buf.size();
+        buf.resize(pos + sizeof(uint32_t) + str_len);
+        WriteUint32At(buf, pos, str_len);
+        if (str_len > 0) {
+            std::memcpy(buf.data() + pos + sizeof(uint32_t),
+                        unique_strings[i].data(),
+                        str_len);
+        }
+    }
+
+    size_t post_offsets_pos = buf.size();
+    buf.resize(post_offsets_pos + unique_count * sizeof(uint32_t));
+    size_t post_data_start = buf.size();
+    for (uint32_t i = 0; i < unique_count; ++i) {
+        uint32_t post_offset =
+            static_cast<uint32_t>(buf.size() - post_data_start);
+        WriteUint32At(
+            buf, post_offsets_pos + i * sizeof(uint32_t), post_offset);
+        uint32_t post_len = static_cast<uint32_t>(posting_lists[i].size());
+        size_t pos = buf.size();
+        buf.resize(pos + sizeof(uint32_t) + post_len * sizeof(uint32_t));
+        WriteUint32At(buf, pos, post_len);
+        for (uint32_t j = 0; j < post_len; ++j) {
+            WriteUint32At(buf,
+                          pos + sizeof(uint32_t) + j * sizeof(uint32_t),
+                          posting_lists[i][j]);
+        }
+    }
+
+    size_t magic_pos = buf.size();
+    buf.resize(magic_pos + sizeof(uint64_t));
+    WriteUint64At(
+        buf, magic_pos, milvus::index::StringIndexSort::MAGIC_CODE);
+    return buf;
+}
+
+void
+PwriteAll(int fd, const void* data, size_t size, off_t offset) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = ::pwrite(
+            fd, bytes + written, size - written, offset + written);
+        ASSERT_GT(n, 0);
+        written += static_cast<size_t>(n);
+    }
+}
+
+void
+PwriteUint32(int fd, uint32_t value, off_t offset) {
+    PwriteAll(fd, &value, sizeof(uint32_t), offset);
+}
+
+void
+PwriteUint64(int fd, uint64_t value, off_t offset) {
+    PwriteAll(fd, &value, sizeof(uint64_t), offset);
+}
+
+struct ScopedMmapBuffer {
+    uint8_t* data = nullptr;
+    size_t size = 0;
+
+    explicit ScopedMmapBuffer(size_t sz) : size(sz) {
+        void* ptr = ::mmap(nullptr,
+                           size,
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                           -1,
+                           0);
+        if (ptr != MAP_FAILED) {
+            data = static_cast<uint8_t*>(ptr);
+        }
+    }
+
+    ~ScopedMmapBuffer() {
+        if (data != nullptr) {
+            ::munmap(data, size);
+        }
+    }
+};
+
+struct ScopedTempFile {
+    std::string path;
+
+    explicit ScopedTempFile(std::string p) : path(std::move(p)) {
+        std::filesystem::remove(path);
+    }
+
+    ~ScopedTempFile() {
+        std::filesystem::remove(path);
+    }
+};
+
+}  // namespace
+
+TEST(StringIndexSortLargeSectionTest, ParseBinaryDataOver2GiBAnd4GiB) {
+    using Impl = milvus::index::StringIndexSortImpl;
+
+    // Case 1: String section > 2 GiB (unaligned end: total_string_size % 4 == 1)
+    {
+        const uint32_t unique_count = 2;
+        const std::string s0 = "alpha";
+        const std::string s1 = "zeta_tail_payload";  // len = 17
+        const uint32_t s0_off = 0;
+        const uint32_t s1_off = 0x80000000U;  // 2 GiB
+        const size_t total_string_size =
+            static_cast<size_t>(s1_off) + sizeof(uint32_t) + s1.size();
+        const size_t string_data_start_off =
+            sizeof(uint32_t) + unique_count * sizeof(uint32_t);
+        const size_t post_offsets_off =
+            string_data_start_off + total_string_size;
+        const size_t post_data_start_off =
+            post_offsets_off + unique_count * sizeof(uint32_t);
+        const size_t post_data_size = 2 * (sizeof(uint32_t) + sizeof(uint32_t));
+        const size_t total_size =
+            post_data_start_off + post_data_size + sizeof(uint64_t);
+
+        ScopedMmapBuffer mem(total_size);
+        ASSERT_NE(mem.data, nullptr);
+
+        uint32_t val = unique_count;
+        std::memcpy(mem.data, &val, sizeof(uint32_t));
+        std::memcpy(mem.data + sizeof(uint32_t), &s0_off, sizeof(uint32_t));
+        std::memcpy(mem.data + 2 * sizeof(uint32_t), &s1_off, sizeof(uint32_t));
+
+        val = static_cast<uint32_t>(s0.size());
+        std::memcpy(mem.data + string_data_start_off, &val, sizeof(uint32_t));
+        std::memcpy(mem.data + string_data_start_off + sizeof(uint32_t),
+                    s0.data(),
+                    s0.size());
+
+        val = static_cast<uint32_t>(s1.size());
+        std::memcpy(mem.data + string_data_start_off + s1_off,
+                    &val,
+                    sizeof(uint32_t));
+        std::memcpy(mem.data + string_data_start_off + s1_off + sizeof(uint32_t),
+                    s1.data(),
+                    s1.size());
+
+        const uint32_t p0_off = 0;
+        const uint32_t p1_off = 2 * sizeof(uint32_t);
+        std::memcpy(mem.data + post_offsets_off, &p0_off, sizeof(uint32_t));
+        std::memcpy(mem.data + post_offsets_off + sizeof(uint32_t),
+                    &p1_off,
+                    sizeof(uint32_t));
+
+        const uint32_t one = 1;
+        const uint32_t row0 = 0;
+        const uint32_t row1 = 1;
+        std::memcpy(mem.data + post_data_start_off, &one, sizeof(uint32_t));
+        std::memcpy(mem.data + post_data_start_off + sizeof(uint32_t),
+                    &row0,
+                    sizeof(uint32_t));
+        std::memcpy(mem.data + post_data_start_off + p1_off,
+                    &one,
+                    sizeof(uint32_t));
+        std::memcpy(
+            mem.data + post_data_start_off + p1_off + sizeof(uint32_t),
+            &row1,
+            sizeof(uint32_t));
+
+        const uint64_t magic = milvus::index::StringIndexSort::MAGIC_CODE;
+        std::memcpy(mem.data + total_size - sizeof(uint64_t),
+                    &magic,
+                    sizeof(uint64_t));
+
+        auto parsed = Impl::ParseBinaryData(mem.data, total_size);
+        EXPECT_EQ(parsed.unique_count, unique_count);
+        EXPECT_EQ(parsed.string_data_size, total_string_size);
+        EXPECT_EQ(parsed.post_list_offsets, mem.data + post_offsets_off);
+        EXPECT_EQ(parsed.post_list_data_start, mem.data + post_data_start_off);
+        EXPECT_EQ(parsed.post_list_data_size, post_data_size);
+        EXPECT_EQ(Impl::ReadStringView(parsed, 0), s0);
+        EXPECT_EQ(Impl::ReadStringView(parsed, 1), s1);
+
+        std::vector<uint32_t> rows;
+        Impl::ForEachPostingListRowId(
+            parsed, 1, 2, [&](uint32_t row_id) { rows.push_back(row_id); });
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_EQ(rows[0], 1U);
+    }
+
+    // Case 2: Valid u32 start offset near UINT32_MAX whose payload crosses 4 GiB
+    {
+        const uint32_t unique_count = 2;
+        const uint32_t s0_off = 0;
+        const uint32_t s1_off = 0xFFFFFF00U;
+        const uint32_t s1_len = 512;
+        const size_t total_string_size =
+            static_cast<size_t>(s1_off) + sizeof(uint32_t) + s1_len;
+        const size_t string_data_start_off =
+            sizeof(uint32_t) + unique_count * sizeof(uint32_t);
+        const size_t post_offsets_off =
+            string_data_start_off + total_string_size;
+        const size_t post_data_start_off =
+            post_offsets_off + unique_count * sizeof(uint32_t);
+        const size_t post_data_size = 2 * (sizeof(uint32_t) + sizeof(uint32_t));
+        const size_t total_size =
+            post_data_start_off + post_data_size + sizeof(uint64_t);
+
+        ScopedMmapBuffer mem(total_size);
+        ASSERT_NE(mem.data, nullptr);
+
+        uint32_t val = unique_count;
+        std::memcpy(mem.data, &val, sizeof(uint32_t));
+        std::memcpy(mem.data + sizeof(uint32_t), &s0_off, sizeof(uint32_t));
+        std::memcpy(mem.data + 2 * sizeof(uint32_t), &s1_off, sizeof(uint32_t));
+
+        val = 1;
+        std::memcpy(mem.data + string_data_start_off, &val, sizeof(uint32_t));
+        mem.data[string_data_start_off + sizeof(uint32_t)] = 'a';
+
+        std::memcpy(mem.data + string_data_start_off + s1_off,
+                    &s1_len,
+                    sizeof(uint32_t));
+        mem.data[string_data_start_off + s1_off + sizeof(uint32_t)] = 'z';
+
+        const uint32_t p0_off = 0;
+        const uint32_t p1_off = 2 * sizeof(uint32_t);
+        std::memcpy(mem.data + post_offsets_off, &p0_off, sizeof(uint32_t));
+        std::memcpy(mem.data + post_offsets_off + sizeof(uint32_t),
+                    &p1_off,
+                    sizeof(uint32_t));
+
+        const uint32_t one = 1;
+        const uint32_t row0 = 0;
+        const uint32_t row1 = 1;
+        std::memcpy(mem.data + post_data_start_off, &one, sizeof(uint32_t));
+        std::memcpy(mem.data + post_data_start_off + sizeof(uint32_t),
+                    &row0,
+                    sizeof(uint32_t));
+        std::memcpy(mem.data + post_data_start_off + p1_off,
+                    &one,
+                    sizeof(uint32_t));
+        std::memcpy(
+            mem.data + post_data_start_off + p1_off + sizeof(uint32_t),
+            &row1,
+            sizeof(uint32_t));
+
+        const uint64_t magic = milvus::index::StringIndexSort::MAGIC_CODE;
+        std::memcpy(mem.data + total_size - sizeof(uint64_t),
+                    &magic,
+                    sizeof(uint64_t));
+
+        auto parsed = Impl::ParseBinaryData(mem.data, total_size);
+        EXPECT_EQ(parsed.string_data_size, total_string_size);
+        EXPECT_GT(parsed.string_data_size,
+                  static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+        EXPECT_EQ(parsed.post_list_offsets, mem.data + post_offsets_off);
+        EXPECT_EQ(Impl::ReadStringView(parsed, 1).size(), s1_len);
+    }
+}
+
+TEST(StringIndexSortLargeSectionTest, SparseMmapFileOver2GiBEndToEndQueries) {
+    const uint32_t unique_count = 3;
+    const size_t total_num_rows = 3;
+    const std::string s0 = "alpha_0";
+    const std::string s1 = "beta_mid";
+    const std::string s2 = "zeta_tail_unaligned";  // len = 19 (unaligned)
+    const uint32_t s0_off = 0;
+    const uint32_t s1_off = 12;
+    const uint32_t s2_off = 0x80000000U;  // 2 GiB boundary
+
+    const size_t total_string_size =
+        static_cast<size_t>(s2_off) + sizeof(uint32_t) + s2.size();
+    const size_t string_data_start_off =
+        sizeof(uint32_t) + unique_count * sizeof(uint32_t);
+    const size_t post_offsets_off = string_data_start_off + total_string_size;
+    const size_t post_data_start_off =
+        post_offsets_off + unique_count * sizeof(uint32_t);
+    const size_t post_data_size =
+        unique_count * (sizeof(uint32_t) + sizeof(uint32_t));
+    const size_t data_size =
+        post_data_start_off + post_data_size + sizeof(uint64_t);
+    const size_t aligned_size = ((data_size + 31) / 32) * 32;
+    const size_t file_size = aligned_size + 1;
+
+    const std::string filepath =
+        TestLocalPath + "string_index_sort_sparse_2gib.idx";
+    std::filesystem::create_directories(TestLocalPath);
+    ScopedTempFile temp_file(filepath);
+
+    int fd = ::open(filepath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ASSERT_NE(fd, -1);
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(file_size)), 0);
+
+    PwriteUint32(fd, unique_count, 0);
+    PwriteUint32(fd, s0_off, sizeof(uint32_t));
+    PwriteUint32(fd, s1_off, 2 * sizeof(uint32_t));
+    PwriteUint32(fd, s2_off, 3 * sizeof(uint32_t));
+
+    PwriteUint32(
+        fd, static_cast<uint32_t>(s0.size()), string_data_start_off + s0_off);
+    PwriteAll(fd,
+              s0.data(),
+              s0.size(),
+              string_data_start_off + s0_off + sizeof(uint32_t));
+
+    PwriteUint32(
+        fd, static_cast<uint32_t>(s1.size()), string_data_start_off + s1_off);
+    PwriteAll(fd,
+              s1.data(),
+              s1.size(),
+              string_data_start_off + s1_off + sizeof(uint32_t));
+
+    PwriteUint32(
+        fd, static_cast<uint32_t>(s2.size()), string_data_start_off + s2_off);
+    PwriteAll(fd,
+              s2.data(),
+              s2.size(),
+              string_data_start_off + s2_off + sizeof(uint32_t));
+
+    for (uint32_t i = 0; i < unique_count; ++i) {
+        const uint32_t post_off = i * 2 * sizeof(uint32_t);
+        PwriteUint32(fd, post_off, post_offsets_off + i * sizeof(uint32_t));
+        PwriteUint32(fd, 1, post_data_start_off + post_off);
+        PwriteUint32(
+            fd, i, post_data_start_off + post_off + sizeof(uint32_t));
+    }
+    PwriteUint64(
+        fd, milvus::index::StringIndexSort::MAGIC_CODE, data_size - 8);
+    ::close(fd);
+
+    for (bool skip_offsets : {true, false}) {
+        milvus::index::StringIndexSortMmapImpl impl;
+        impl.SetMmapFilePath(filepath);
+        milvus::TargetBitmap valid_bitset(total_num_rows, true);
+        std::vector<int32_t> idx_to_offsets = {0, 1, 2};
+        if (!skip_offsets) {
+            std::fill(idx_to_offsets.begin(), idx_to_offsets.end(), -1);
+        }
+
+        impl.LoadFromFile(data_size,
+                          total_num_rows,
+                          valid_bitset,
+                          idx_to_offsets,
+                          skip_offsets);
+        if (!skip_offsets) {
+            EXPECT_EQ(idx_to_offsets, (std::vector<int32_t>{0, 1, 2}));
+        }
+
+        auto inner = impl.PatternMatch(
+            "tail_unal", milvus::proto::plan::OpType::InnerMatch, total_num_rows);
+        EXPECT_EQ(inner.count(), 1U);
+        EXPECT_TRUE(inner[2]);
+
+        auto postfix = impl.PatternMatch(
+            "unaligned", milvus::proto::plan::OpType::PostfixMatch, total_num_rows);
+        EXPECT_EQ(postfix.count(), 1U);
+        EXPECT_TRUE(postfix[2]);
+
+        auto like_match = impl.PatternMatch(
+            "zeta%", milvus::proto::plan::OpType::Match, total_num_rows);
+        EXPECT_EQ(like_match.count(), 1U);
+        EXPECT_TRUE(like_match[2]);
+
+        auto prefix = impl.PrefixMatch("zeta", total_num_rows);
+        EXPECT_EQ(prefix.count(), 1U);
+        EXPECT_TRUE(prefix[2]);
+
+        std::vector<std::string> targets = {s0, s2};
+        auto in_res = impl.In(targets.size(), targets.data(), total_num_rows);
+        EXPECT_EQ(in_res.count(), 2U);
+        EXPECT_TRUE(in_res[0]);
+        EXPECT_FALSE(in_res[1]);
+        EXPECT_TRUE(in_res[2]);
+
+        auto not_in_res = impl.NotIn(
+            targets.size(), targets.data(), total_num_rows, valid_bitset);
+        EXPECT_EQ(not_in_res.count(), 1U);
+        EXPECT_TRUE(not_in_res[1]);
+
+        auto gt =
+            impl.Range("gamma", milvus::OpType::GreaterThan, total_num_rows);
+        EXPECT_EQ(gt.count(), 1U);
+        EXPECT_TRUE(gt[2]);
+
+        auto between =
+            impl.Range(s1, true, s2, true, total_num_rows);
+        EXPECT_EQ(between.count(), 2U);
+        EXPECT_TRUE(between[1]);
+        EXPECT_TRUE(between[2]);
+
+        EXPECT_EQ(impl.Reverse_Lookup(0,
+                                      total_num_rows,
+                                      valid_bitset,
+                                      idx_to_offsets.data(),
+                                      idx_to_offsets.size()),
+                  s0);
+        EXPECT_EQ(impl.Reverse_Lookup(2,
+                                      total_num_rows,
+                                      valid_bitset,
+                                      idx_to_offsets.data(),
+                                      idx_to_offsets.size()),
+                  s2);
+    }
+}
+
+TEST(StringIndexSortValidationTest, LazyPostingListAndMalformedInputs) {
+    using Impl = milvus::index::StringIndexSortImpl;
+
+    // 1. Lazy posting list read: corrupt entry 0's post_list_len without touching entry 1
+    {
+        auto buf = BuildSyntheticBinary({"alpha", "omega"}, {{0}, {1}});
+        auto parsed = Impl::ParseBinaryData(buf.data(), buf.size());
+        const size_t post0_len_offset =
+            static_cast<size_t>(parsed.post_list_data_start - buf.data());
+        WriteUint32At(buf, post0_len_offset, 0x7FFFFFFFU);
+
+        milvus::index::StringIndexSortMmapImpl impl;
+        milvus::TargetBitmap valid_bitset(2, true);
+        std::vector<int32_t> idx_to_offsets = {0, 1};
+        impl.LoadFromBuffer(
+            std::move(buf), 2, valid_bitset, idx_to_offsets, true);
+
+        // Non-matching entry 0 must NOT have its posting list read
+        auto inner = impl.PatternMatch(
+            "meg", milvus::proto::plan::OpType::InnerMatch, 2);
+        EXPECT_EQ(inner.count(), 1U);
+        EXPECT_TRUE(inner[1]);
+
+        auto postfix = impl.PatternMatch(
+            "omega", milvus::proto::plan::OpType::PostfixMatch, 2);
+        EXPECT_EQ(postfix.count(), 1U);
+        EXPECT_TRUE(postfix[1]);
+
+        auto like_match = impl.PatternMatch(
+            "ome%", milvus::proto::plan::OpType::Match, 2);
+        EXPECT_EQ(like_match.count(), 1U);
+        EXPECT_TRUE(like_match[1]);
+
+        EXPECT_EQ(impl.Reverse_Lookup(0,
+                                      2,
+                                      valid_bitset,
+                                      idx_to_offsets.data(),
+                                      idx_to_offsets.size()),
+                  "alpha");
+
+        // Matching entry 0 triggers posting-list validation and throws DataFormatBroken
+        ExpectSegcoreErrorCode(
+            [&]() {
+                impl.PatternMatch(
+                    "alp", milvus::proto::plan::OpType::InnerMatch, 2);
+            },
+            milvus::DataFormatBroken);
+    }
+
+    // 2. ParseBinaryData boundary and malformed inputs
+    {
+        ExpectSegcoreErrorCode(
+            []() { Impl::ParseBinaryData(nullptr, 16); },
+            milvus::DataFormatBroken);
+        uint8_t tiny[11] = {0};
+        for (size_t sz : {size_t{0}, size_t{4}, size_t{8}, size_t{11}}) {
+            ExpectSegcoreErrorCode(
+                [&]() { Impl::ParseBinaryData(tiny, sz); },
+                milvus::DataFormatBroken);
+        }
+
+        auto valid_empty = BuildSyntheticBinary({}, {});
+        EXPECT_EQ(
+            Impl::ParseBinaryData(valid_empty.data(), valid_empty.size())
+                .unique_count,
+            0U);
+
+        // unique_count == 0 with extra payload bytes
+        std::vector<uint8_t> empty_with_extra(16, 0);
+        WriteUint64At(
+            empty_with_extra, 8, milvus::index::StringIndexSort::MAGIC_CODE);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    empty_with_extra.data(), empty_with_extra.size());
+            },
+            milvus::DataFormatBroken);
+
+        // Wrong magic
+        auto bad_magic = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        bad_magic.back() ^= 0xFF;
+        ExpectSegcoreErrorCode(
+            [&]() { Impl::ParseBinaryData(bad_magic.data(), bad_magic.size()); },
+            milvus::DataFormatBroken);
+
+        // string_offsets table exceeds payload size
+        auto bad_uc = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        WriteUint32At(bad_uc, 0, 100);
+        ExpectSegcoreErrorCode(
+            [&]() { Impl::ParseBinaryData(bad_uc.data(), bad_uc.size()); },
+            milvus::DataFormatBroken);
+
+        // last_str_offset OOB
+        auto bad_last_str_off = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        WriteUint32At(bad_last_str_off, 8, 9999);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    bad_last_str_off.data(), bad_last_str_off.size());
+            },
+            milvus::DataFormatBroken);
+
+        // last_str_len OOB
+        auto bad_last_str_len = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        auto parsed_ref =
+            Impl::ParseBinaryData(bad_last_str_len.data(), bad_last_str_len.size());
+        const size_t str1_len_off =
+            static_cast<size_t>(parsed_ref.string_data_start -
+                                bad_last_str_len.data()) +
+            Impl::ReadUint32(parsed_ref.string_offsets + sizeof(uint32_t));
+        WriteUint32At(bad_last_str_len, str1_len_off, 5000);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    bad_last_str_len.data(), bad_last_str_len.size());
+            },
+            milvus::DataFormatBroken);
+
+        // Non-zero first string offset and non-monotonic string offsets
+        auto bad_first_str_off = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        WriteUint32At(bad_first_str_off, 4, 1);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    bad_first_str_off.data(), bad_first_str_off.size());
+            },
+            milvus::DataFormatBroken);
+
+        auto non_mono_str =
+            BuildSyntheticBinary({"aa", "bb", "cc"}, {{0}, {1}, {2}});
+        WriteUint32At(non_mono_str, 8, 2);  // < prev(0) + 4
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(non_mono_str.data(), non_mono_str.size());
+            },
+            milvus::DataFormatBroken);
+
+        // Non-monotonic posting list offsets
+        auto non_mono_post =
+            BuildSyntheticBinary({"aa", "bb", "cc"}, {{0}, {1}, {2}});
+        auto p_ref =
+            Impl::ParseBinaryData(non_mono_post.data(), non_mono_post.size());
+        const size_t post_off_base =
+            static_cast<size_t>(p_ref.post_list_offsets - non_mono_post.data());
+        WriteUint32At(non_mono_post, post_off_base + sizeof(uint32_t), 2);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    non_mono_post.data(), non_mono_post.size());
+            },
+            milvus::DataFormatBroken);
+
+        // Trailing garbage between post_list_data and magic_code
+        auto trailing_garbage = BuildSyntheticBinary({"a", "b"}, {{0}, {1}});
+        trailing_garbage.insert(
+            trailing_garbage.end() - sizeof(uint64_t), 4, 0xAA);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ParseBinaryData(
+                    trailing_garbage.data(), trailing_garbage.size());
+            },
+            milvus::DataFormatBroken);
+    }
+
+    // 3. Corrupted interior str_len / post_list_len / out-of-range row_id in Memory & Mmap
+    {
+        auto bad_inner_str = BuildSyntheticBinary({"alpha", "beta"}, {{0}, {1}});
+        auto p_ref =
+            Impl::ParseBinaryData(bad_inner_str.data(), bad_inner_str.size());
+        const size_t str0_off =
+            static_cast<size_t>(p_ref.string_data_start - bad_inner_str.data());
+        WriteUint32At(bad_inner_str, str0_off, 100);  // exceeds entry 0 budget
+
+        milvus::index::StringIndexSortMemoryImpl mem_impl;
+        milvus::TargetBitmap vb(2, true);
+        std::vector<int32_t> i2o(2, -1);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mem_impl.LoadFromData(
+                    bad_inner_str.data(), bad_inner_str.size(), 2, vb, i2o);
+            },
+            milvus::DataFormatBroken);
+
+        milvus::index::StringIndexSortMmapImpl mmap_impl;
+        mmap_impl.LoadFromBuffer(
+            std::move(bad_inner_str), 2, vb, i2o, true);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mmap_impl.PatternMatch(
+                    "alp", milvus::proto::plan::OpType::InnerMatch, 2);
+            },
+            milvus::DataFormatBroken);
+
+        // Huge post_list_len must throw DataFormatBroken, never OOM
+        auto huge_post = BuildSyntheticBinary({"alpha", "omega"}, {{0}, {1}});
+        auto p_ref2 =
+            Impl::ParseBinaryData(huge_post.data(), huge_post.size());
+        const size_t post0_off = static_cast<size_t>(
+            p_ref2.post_list_data_start - huge_post.data());
+        WriteUint32At(huge_post, post0_off, 0x7FFFFFFFU);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mem_impl.LoadFromData(
+                    huge_post.data(), huge_post.size(), 2, vb, i2o);
+            },
+            milvus::DataFormatBroken);
+
+        // Out-of-range row_id rejected both at load time and query time (skip=true)
+        auto bad_row = BuildSyntheticBinary({"alpha", "omega"}, {{99}, {1}});
+        milvus::index::StringIndexSortMmapImpl mmap_load_check;
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mmap_load_check.LoadFromBuffer(
+                    std::vector<uint8_t>(bad_row), 2, vb, i2o, false);
+            },
+            milvus::DataFormatBroken);
+
+        milvus::index::StringIndexSortMmapImpl mmap_query_check;
+        mmap_query_check.LoadFromBuffer(std::move(bad_row), 2, vb, i2o, true);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mmap_query_check.PatternMatch(
+                    "alp", milvus::proto::plan::OpType::InnerMatch, 2);
+            },
+            milvus::DataFormatBroken);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                std::string target = "alpha";
+                mmap_query_check.In(1, &target, 2);
+            },
+            milvus::DataFormatBroken);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                mmap_query_check.Range("b", milvus::OpType::LessThan, 2);
+            },
+            milvus::DataFormatBroken);
+    }
+
+    // 4. BinarySet metadata validation in LoadWithoutAssemble
+    {
+        auto index = milvus::index::CreateStringIndexSort({});
+        std::vector<std::string> vals = {"a", "b"};
+        index->Build(vals.size(), vals.data());
+        auto valid_bin = index->Serialize({});
+        milvus::Assemble(valid_bin);
+
+        // Truncated index_num_rows
+        {
+            auto bad_bin = valid_bin;
+            std::shared_ptr<uint8_t[]> tiny(new uint8_t[2]{0, 0});
+            bad_bin.binary_map_.erase("index_num_rows");
+            bad_bin.Append("index_num_rows", tiny, 2);
+            auto loaded = milvus::index::CreateStringIndexSort({});
+            ExpectSegcoreErrorCode(
+                [&]() { loaded->LoadWithoutAssemble(bad_bin, {}); },
+                milvus::DataFormatBroken);
+        }
+
+        // Truncated valid_bitset
+        {
+            auto bad_bin = valid_bin;
+            std::shared_ptr<uint8_t[]> empty_vb(new uint8_t[1]{0});
+            bad_bin.binary_map_.erase("valid_bitset");
+            bad_bin.Append("valid_bitset", empty_vb, 0);
+            auto loaded = milvus::index::CreateStringIndexSort({});
+            ExpectSegcoreErrorCode(
+                [&]() { loaded->LoadWithoutAssemble(bad_bin, {}); },
+                milvus::DataFormatBroken);
+        }
+    }
+
+    // 5. Serialization 4 GiB uint32_t bounds guards
+    {
+        const size_t u32_max = std::numeric_limits<uint32_t>::max();
+        EXPECT_NO_THROW(
+            Impl::ValidateSerializationOffset(u32_max, "string_data"));
+        EXPECT_NO_THROW(
+            Impl::ValidateSerializationLength(u32_max, "string"));
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ValidateSerializationOffset(u32_max + 1, "string_data");
+            },
+            milvus::ErrorCode::Unsupported);
+        ExpectSegcoreErrorCode(
+            [&]() {
+                Impl::ValidateSerializationLength(u32_max + 1, "post_list");
+            },
+            milvus::ErrorCode::Unsupported);
+    }
 }
