@@ -1434,6 +1434,48 @@ func (suite *ServiceSuite) TestLoadBalanceRejectsRODestination() {
 	suite.Equal(0, scheduler.GetSegmentTaskNum())
 }
 
+func (suite *ServiceSuite) TestLoadBalanceRejectsPenalizedDestination() {
+	suite.loadAll()
+	ctx := context.Background()
+	collectionID := suite.collections[0]
+	replica := suite.meta.GetByCollection(ctx, collectionID)[0]
+	nodes := replica.GetRWNodes()
+	suite.Require().GreaterOrEqual(len(nodes), 2)
+	srcNode, dstNode := nodes[0], nodes[1]
+	suite.updateCollectionStatus(ctx, collectionID, querypb.LoadStatus_Loaded)
+	suite.updateSegmentDist(collectionID, srcNode)
+	segmentID := suite.getAllSegments(collectionID)[0]
+	suite.Require().NotNil(suite.targetMgr.GetSealedSegment(ctx, collectionID, segmentID, meta.CurrentTarget))
+
+	suite.nodeMgr.MarkResourceExhaustion(dstNode, time.Minute)
+	policyFactory := assign.NewAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	policyFactoryMock := mockey.Mock(assign.GetGlobalAssignPolicyFactory).Return(policyFactory).Build()
+	defer policyFactoryMock.UnPatch()
+	balancerFactory := balance.NewBalancerFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.targetMgr)
+	balancerFactoryMock := mockey.Mock(balance.GetGlobalBalancerFactory).Return(balancerFactory).Build()
+	defer balancerFactoryMock.UnPatch()
+
+	resp, err := suite.server.LoadBalance(ctx, &querypb.LoadBalanceRequest{
+		CollectionID:     collectionID,
+		SourceNodeIDs:    []int64{srcNode},
+		DstNodeIDs:       []int64{dstNode},
+		SealedSegmentIDs: []int64{segmentID},
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	suite.dist.SegmentDistManager.Update(srcNode)
+	resp, err = suite.server.LoadBalance(ctx, &querypb.LoadBalanceRequest{
+		CollectionID:  collectionID,
+		SourceNodeIDs: []int64{srcNode},
+		DstNodeIDs:    []int64{dstNode},
+	})
+	suite.Require().NoError(err)
+	suite.True(merr.Ok(resp))
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+}
+
 func (suite *ServiceSuite) TestLoadBalanceWithNoDstNode() {
 	suite.loadAll()
 	ctx := context.Background()
