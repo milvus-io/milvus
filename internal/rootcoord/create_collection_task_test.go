@@ -19,7 +19,9 @@ package rootcoord
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -1040,7 +1042,7 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 	}, nil)
 	meta.EXPECT().GetGeneralCount(mock.Anything).Return(0)
 	meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
-	meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
+	lookup := meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
 
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNum.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNum.Key)
@@ -1114,7 +1116,37 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 		assert.Error(t, err)
 		task.Req.ShardsNum = common.DefaultShardsNum
 		err = task.Prepare(context.Background())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+
+		// An identical retry of a pre-upgrade collection keeps its relative TLS path.
+		const analyzers = `{"default":{"tokenizer":{"type":"grpc","endpoint":"https://localhost:443","tls":{"ca_cert":"legacy-ca.pem"}}}}`
+		multi := &commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: `{"analyzers":` + analyzers + `,"by_field":"` + field1 + `"}`}
+		field := &schemapb.FieldSchema{Name: field1, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: "max_length", Value: "100"},
+			{Key: "enable_analyzer", Value: "true"},
+			multi,
+		}}
+		task.body.CollectionSchema.Fields[0].DataType = field.DataType
+		task.body.CollectionSchema.Fields[0].TypeParams = common.CloneKeyValuePairs(field.TypeParams)
+		stored := newCollectionModel(task.header, task.body, 0)
+		lookup.Return(stored, nil)
+		multi.Value = `{ "by_field": "` + field1 + `", "analyzers": ` + analyzers + ` }`
+		task.body = &message.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{
+			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
+		}}
+		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
+		// Enable the named analyzer before checking its previously pinned absolute path.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field1},
+		}}
+		stored.Functions = model.UnmarshalFunctionModels(task.body.CollectionSchema.Functions)
+		stored.Fields[0].TypeParams[2].Value = strings.Replace(multi.Value, "legacy-ca.pem", filepath.Join(Params.TLSAllowedPath.GetValue(), "legacy-ca.pem"), 1)
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
+		// Collection.Equal omits functions; a newly selected input changes admission.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "signature", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field1},
+		}}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
 	})
 }
 
