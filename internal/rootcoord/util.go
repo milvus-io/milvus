@@ -383,6 +383,10 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot bool) error {
 	for _, fieldSchema := range fieldSchemas {
 		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
 			return err
@@ -411,6 +415,15 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
+		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
+			return err
+		}
+		if err := validateLocalFormat(fieldSchema); err != nil {
+			return err
+		}
+		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
+			return err
+		}
 		if fieldSchema.GetDefaultValue() != nil {
 			if fieldSchema.IsPrimaryKey {
 				msg := fmt.Sprintf("primary field not support default_value, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
@@ -426,7 +439,10 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				return checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData())
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), fromSnapshot); err != nil {
+					return err
+				}
+				continue
 			}
 			errTypeMismatch := func(fieldName, fieldType, defaultValueType string) error {
 				msg := fmt.Sprintf("type (%s) of field (%s) is not equal to the type(%s) of default_value", fieldType, fieldName, defaultValueType)
@@ -502,15 +518,6 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			default:
 				panic("default value unsupport data type")
 			}
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
-			return err
-		}
-		if err := validateLocalFormat(fieldSchema); err != nil {
-			return err
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
-			return err
 		}
 	}
 

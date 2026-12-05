@@ -1729,6 +1729,42 @@ TEST_F(StorageUtilTest, CreateArrowScalarFromDefaultValue) {
     }
 }
 
+TEST_F(StorageUtilTest, GeometryDefaultsUseBinaryWkb) {
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    DefaultValueType value;
+    value.set_bytes_data(expected);
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    const auto scalar = CreateArrowScalarFromDefaultValue(field);
+    ASSERT_EQ(scalar->type->id(), arrow::Type::BINARY);
+    EXPECT_EQ(static_cast<const arrow::BinaryScalar&>(*scalar).view(),
+              expected);
+
+    const auto data =
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 2, value);
+    EXPECT_EQ(data->get_null_count(), 0);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(*static_cast<const std::string*>(data->RawValue(i)),
+                  expected);
+    }
+    const auto nulls = CreateFieldDataFromDefaultValue(
+        DataType::GEOMETRY, true, 2, std::nullopt);
+    EXPECT_EQ(nulls->get_null_count(), 2);
+}
+
+TEST_F(StorageUtilTest, RejectsMalformedGeometryDefaultOnBackfill) {
+    DefaultValueType value;
+    value.set_string_data("invalid WKT");
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    EXPECT_THROW(CreateArrowScalarFromDefaultValue(field),
+                 milvus::SegcoreError);
+    EXPECT_THROW(
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 1, value),
+        milvus::SegcoreError);
+}
+
 TEST_F(StorageUtilTest, TestInitArrowFileSystem) {
     // Test local storage configuration
     {

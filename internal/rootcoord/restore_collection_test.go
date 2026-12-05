@@ -127,8 +127,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: structSubFieldOriginTestSchema("restored"),
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID: true,
+			fromSnapshot:    true,
 		}
 		require.NoError(t, task.prepareSchema(context.TODO()))
 		subFields := task.body.CollectionSchema.GetStructArrayFields()[0].GetFields()
@@ -147,8 +147,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID: true,
+			fromSnapshot:    true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -167,8 +167,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID: true,
+			fromSnapshot:    true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -190,8 +190,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID: true,
+			fromSnapshot:    true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -210,8 +210,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID: true,
+			fromSnapshot:    true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -237,7 +237,7 @@ func TestPrepareRestoreCollectionAllowsStructSubFieldOriginMarker(t *testing.T) 
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.NotNil(t, captured)
 	require.True(t, captured.preserveFieldID)
-	require.True(t, captured.allowStructSubFieldOriginMarker)
+	require.True(t, captured.fromSnapshot)
 	require.True(t, captured.restoreAnalyzerDefinitions)
 	_, _, err = core.PrepareRestoreCollection(context.TODO(), &milvuspb.CreateCollectionRequest{
 		DbName: "default", CollectionName: "restored", Schema: schema,
