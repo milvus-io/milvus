@@ -107,6 +107,15 @@ func rerankProviderCases() []rerankProviderCase {
 			},
 		},
 		{
+			name: "assetfeed",
+			body: func(pairs []rerankPair) string {
+				return `{"results":` + renderItems(pairs, "index", "relevance_score") + `}`
+			},
+			newProvider: func(url string) (ModelProvider, error) {
+				return newAssetFeedProvider(namedParams, map[string]string{models.URLParamKey: url}, creds(), extraInfo)
+			},
+		},
+		{
 			name: "vllm",
 			body: func(pairs []rerankPair) string {
 				return `{"results":` + renderItems(pairs, "index", "relevance_score") + `}`

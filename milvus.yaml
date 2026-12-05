@@ -1956,6 +1956,10 @@ function:
     requestTimeout: 30s # Global timeout for external model requests, e.g. 30s. Function param timeout_ms overrides it.
   textEmbedding:
     providers:
+      assetfeed:
+        credential:  # The name in the crendential configuration item
+        enable: true # Whether to enable assetfeed model service
+        url:  # Your assetfeed embedding url, Default is the official embedding url
       azure_openai:
         credential:  # The name in the crendential configuration item
         enable: true # Whether to enable azure openai model service
@@ -2006,6 +2010,10 @@ function:
   rerank:
     model:
       providers:
+        assetfeed:
+          credential:  # The name in the crendential configuration item
+          enable: true # Whether to enable assetfeed model service
+          url:  # Your assetfeed rerank url, Default is the official rerank url
         cohere:
           credential:  # The name in the crendential configuration item
           enable: true # Whether to enable cohere model service

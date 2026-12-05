@@ -222,6 +222,12 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 				return "Your voyageai embedding url, Default is the official embedding url"
 			case "voyageai.enable":
 				return "Whether to enable voyageai model service"
+			case "assetfeed.credential":
+				return "The name in the crendential configuration item"
+			case "assetfeed.url":
+				return "Your assetfeed embedding url, Default is the official embedding url"
+			case "assetfeed.enable":
+				return "Whether to enable assetfeed model service"
 			case "siliconflow.url":
 				return "Your siliconflow embedding url, Default is the official embedding url"
 			case "siliconflow.credential":
@@ -291,6 +297,12 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 				return "Your voyageai rerank url, Default is the official rerank url"
 			case "voyageai.enable":
 				return "Whether to enable voyageai model service"
+			case "assetfeed.credential":
+				return "The name in the crendential configuration item"
+			case "assetfeed.url":
+				return "Your assetfeed rerank url, Default is the official rerank url"
+			case "assetfeed.enable":
+				return "Whether to enable assetfeed model service"
 			case "cohere.credential":
 				return "The name in the crendential configuration item"
 			case "cohere.url":
