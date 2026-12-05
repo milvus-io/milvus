@@ -35,7 +35,9 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
 #include "mmap/ChunkedColumnInterface.h"
+#include "monitor/ClusterQueryMetrics.h"
 #include "query/CachedSearchIterator.h"
+#include "query/ClusterQueryBatch.h"
 #include "query/SearchBruteForce.h"
 #include "query/SearchOnSealed.h"
 #include "query/SubSearchResult.h"
@@ -107,6 +109,43 @@ SearchOnSealedIndex(const FieldMeta& field,
                reader.Metric(),
                search_info.metric_type_);
 
+    std::optional<ClusterQueryBatch> batch;
+    bool has_cluster_layout = false;
+    if (const auto& hints = search_info.cluster_search_hints;
+        hints && query_offsets == nullptr &&
+        IsDenseFloatVectorDataType(field.get_data_type()) &&
+        !field.is_nullable() && !search_info.has_group_by() &&
+        !search_info.iterative_filter_execution &&
+        !search_info.iterator_v2_info_.has_value() &&
+        !search_info.search_params_.contains("radius") &&
+        !search_info.metric_type_.empty() &&
+        reader.KnowhereIndexType() != knowhere::IndexEnum::INDEX_FAISS_IDMAP &&
+        hints->Valid(hints->expected_rows, field_id.get(), num_queries) &&
+        reader.MatchesClusterExpectedRows(hints->expected_rows)) {
+        batch.emplace(query_data,
+                      num_queries,
+                      GetDataTypeSize(field.get_data_type(), dim),
+                      hints);
+        const auto ordinary = std::count_if(
+            hints->queries.begin(), hints->queries.end(), [](const auto& query) {
+                return !query.has_value();
+            });
+        milvus::monitor::ObserveClusterLeaf(
+            batch->NQ() - ordinary, num_queries - batch->NQ(), ordinary);
+        num_queries = batch->NQ();
+        if (num_queries == 0) {
+            search_result.total_nq_ = 0;
+            search_result.unity_topK_ = topK;
+            batch->Scatter(search_result);
+            return;
+        }
+        has_cluster_layout =
+            reader.HasClusterSearchLayout(hints->expected_rows);
+        query_data = batch->Vectors();
+    } else if (hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
+    }
+
     knowhere::DataSetPtr dataset;
     if (query_offsets == nullptr) {
         dataset = knowhere::GenDataSet(num_queries, dim, query_data);
@@ -122,6 +161,9 @@ SearchOnSealedIndex(const FieldMeta& field,
     }
 
     dataset->SetIsSparse(is_sparse);
+    if (batch && has_cluster_layout) {
+        dataset->SetSearchHints(batch->Hints()->queries);
+    }
 
     // Nullable row mapping lives inside the reader's knowhere IdMap (#50524),
     // so the plan's logical bitset and the result offsets both stay in
@@ -158,6 +200,9 @@ SearchOnSealedIndex(const FieldMeta& field,
         use_iterator ? nullptr : search_info.struct_element_offsets_.get());
     search_result.total_nq_ = num_queries;
     search_result.unity_topK_ = topK;
+    if (batch) {
+        batch->Scatter(search_result);
+    }
     register_vector_search_provider();
 }
 
@@ -173,6 +218,9 @@ SearchOnSealedColumn(const FieldMeta& field,
                      const BitsetView& bitview,
                      milvus::OpContext* op_context,
                      SearchResult& result) {
+    if (search_info.cluster_search_hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
+    }
     auto register_vector_search_provider = [&] {
         if (!result.allow_filtered_vector_search_ ||
             !CanUseStrictGroupSearch(search_info, num_queries) ||

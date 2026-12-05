@@ -26,6 +26,16 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func TestNativeFutureCreationFailure(t *testing.T) {
+	future := Async(context.Background(), func() CFuturePtr { return nil }, WithName("search"))
+	future.BlockUntilReady()
+	result, err := future.BlockAndLeakyGet()
+	require.Nil(t, result)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "search")
+	future.Release()
+}
+
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
 	wg := sync.WaitGroup{}
 	for i := 0; i < 20; i++ {

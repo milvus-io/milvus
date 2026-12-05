@@ -25,6 +25,7 @@
 #include "glog/logging.h"
 #include "google/protobuf/message.h"
 #include "log/Log.h"
+#include "monitor/ClusterQueryMetrics.h"
 #include "opentelemetry/trace/span.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
@@ -516,6 +517,44 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         return;
     }
 
+    // Pre-FilterBitsNode zero-I/O short-circuit when cluster routing confirms
+    // every query in this batch has zero candidate clusters on this sealed segment.
+    if (cluster_hints_ && placeholder_group_ && !placeholder_group_->empty()) {
+        const auto& placeholder = placeholder_group_->at(0);
+        const auto& si = node.search_info_;
+        const auto nq = placeholder.num_of_queries_;
+        const auto field_id = si.field_id_;
+        if (segment->type() == SegmentType::Sealed &&
+            !placeholder.element_level_ && !si.has_group_by() &&
+            !si.iterative_filter_execution &&
+            !si.iterator_v2_info_.has_value() &&
+            !si.search_params_.contains("radius") &&
+            !si.metric_type_.empty() && segment->HasIndex(field_id) &&
+            segment->get_row_count() == cluster_hints_->expected_rows &&
+            cluster_hints_->Valid(
+                cluster_hints_->expected_rows, field_id.get(), nq)) {
+            const auto& field_meta =
+                segment->get_schema_snapshot()->operator[](field_id);
+            if (IsDenseFloatVectorDataType(field_meta.get_data_type()) &&
+                !field_meta.is_nullable()) {
+                const bool all_empty = std::all_of(
+                    cluster_hints_->queries.begin(),
+                    cluster_hints_->queries.end(),
+                    [](const auto& q) {
+                        return q.has_value() && q->clusters.empty();
+                    });
+                if (all_empty) {
+                    milvus::monitor::ObserveClusterLeaf(0, nq, 0);
+                    search_result_opt_ =
+                        empty_search_result(nq, placeholder.element_level_);
+                    search_result_opt_->read_snapshot_ =
+                        segment->CaptureReadSnapshot();
+                    return;
+                }
+            }
+        }
+    }
+
     // Construct plan fragment
     auto plan = plan::PlanFragment(node.plannodes_);
 
@@ -538,7 +577,9 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     query_context->set_read_schema(read_schema_);
     query_context->set_read_snapshot(segment->CaptureReadSnapshot());
 
-    query_context->set_search_info(node.search_info_);
+    auto search_info = node.search_info_;
+    search_info.cluster_search_hints = cluster_hints_;
+    query_context->set_search_info(search_info);
     query_context->set_placeholder_group(placeholder_group_);
     if (enable_expr_cache_) {
         query_context->set_enable_expr_cache(true);

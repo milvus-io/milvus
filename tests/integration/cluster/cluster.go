@@ -235,7 +235,7 @@ func (c *MiniClusterV3) initMilvusClient() {
 	}
 
 	// wait for proxy ready.
-	clientConn, err := grpc.DialContext(c.ctx, "localhost:19530", getGrpcDialOpt()...)
+	clientConn, err := grpc.DialContext(c.ctx, c.defaultProxy.PublicProxyAddr(), getGrpcDialOpt()...)
 	if err != nil {
 		panic(err)
 	}
