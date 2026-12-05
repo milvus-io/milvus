@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -302,6 +303,25 @@ func TestGetRateLimitConfigErr(t *testing.T) {
 		}, "b", 100)
 		assert.EqualValues(t, 100, v)
 	})
+}
+
+func TestGetRateLimitConfigNumericBounds(t *testing.T) {
+	const fallback = 17.0
+	for _, tc := range []struct {
+		name, key, value string
+		want             float64
+	}{
+		{"nan", common.CollectionSearchRateMaxKey, "NaN", fallback},
+		{"positive infinity", common.CollectionInsertRateMaxKey, "+Inf", fallback},
+		{"negative infinity", common.CollectionInsertRateMaxKey, "-Inf", fallback},
+		{"conversion overflow", common.CollectionInsertRateMaxKey, "1e307", fallback},
+		{"zero", common.CollectionInsertRateMaxKey, "0", 0},
+		{"unlimited", common.CollectionQueryRateMaxKey, strconv.FormatFloat(math.MaxFloat64, 'g', -1, 64), math.MaxFloat64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, getRateLimitConfig(map[string]string{tc.key: tc.value}, tc.key, fallback))
+		})
+	}
 }
 
 func TestIsSubsetOfProperties(t *testing.T) {

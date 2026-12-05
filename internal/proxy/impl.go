@@ -4504,6 +4504,10 @@ func (node *Proxy) GetProxyMetrics(ctx context.Context, req *milvuspb.GetMetrics
 		}, nil
 	}
 
+	if metricType == "quota_sync" {
+		return &milvuspb.GetMetricsResponse{Status: node.simpleLimiter.QuotaSyncStatus()}, nil
+	}
+
 	req.Base = commonpbutil.NewMsgBase(
 		commonpbutil.WithMsgType(commonpb.MsgType_SystemInfo),
 		commonpbutil.WithSourceID(paramtable.GetNodeID()),
@@ -5722,20 +5726,11 @@ func (node *Proxy) RefreshPolicyInfoCache(ctx context.Context, req *proxypb.Refr
 
 // SetRates limits the rates of requests.
 func (node *Proxy) SetRates(ctx context.Context, request *proxypb.SetRatesRequest) (*commonpb.Status, error) {
-	resp := merr.Success()
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
-		resp = merr.Status(err)
-		return resp, nil
+		return merr.Status(err), nil
 	}
 
-	err := node.simpleLimiter.SetRates(request.GetRootLimiter())
-	// TODO: set multiple rate limiter rates
-	if err != nil {
-		resp = merr.Status(err)
-		return resp, nil
-	}
-
-	return resp, nil
+	return node.simpleLimiter.ApplyQuotaRequest(request), nil
 }
 
 func (node *Proxy) CheckHealth(ctx context.Context, request *milvuspb.CheckHealthRequest) (*milvuspb.CheckHealthResponse, error) {

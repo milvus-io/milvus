@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func resetQuotaDisplayMetrics() {
@@ -36,9 +39,93 @@ func resetQuotaDisplayMetrics() {
 	metrics.DataCoordSegmentBinLogFileCount.Reset()
 	metrics.DataCoordNumStoredRows.Reset()
 	metrics.DataCoordL0DeleteEntriesNum.Reset()
+	metrics.DataCoordL0DeltalogFileNum.Reset()
+	metrics.DataCoordSegmentDeltalogFileCount.Reset()
+	metrics.DataCoordSegmentDeltalogSize.Reset()
+	metrics.DataCoordSegmentDeletedRowsRatio.Reset()
+}
+
+type quotaScanStore struct {
+	metacache.MetaStore
+	afterFirstSnapshot func()
+}
+
+func (s *quotaScanStore) GetAllSegments() map[int64]*datapb.SegmentInfo {
+	segments := s.MetaStore.GetAllSegments()
+	if publish := s.afterFirstSnapshot; publish != nil {
+		s.afterFirstSnapshot = nil
+		publish()
+	}
+	return segments
+}
+
+func newQuotaGaugeFixture(t *testing.T, store metacache.MetaStore) (*Meta, func() float64) {
+	t.Helper()
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "false")
+	previous := metrics.CollectionLevelMetricsMode()
+	metrics.SetCollectionLevelMetricsMode(metrics.CollectionLevelMetricsModeFull)
+	t.Cleanup(func() {
+		metrics.SetCollectionLevelMetricsMode(previous)
+		resetQuotaDisplayMetrics()
+	})
+	m := &Meta{MetaStore: store, Segments: NewSegmentsInfo(store)}
+	store.PutCollection(&CollectionInfo{ID: 1, DatabaseName: "db"})
+	segment := BuildSegment(1, 1, 1, "channel")
+	segment.Stats = &datapb.Statistics{InsertBinlogSize: 100}
+	m.Segments.SetSegment(1, segment)
+	return m, func() float64 {
+		return testutil.ToFloat64(metrics.DataCoordStoredBinlogSize.WithLabelValues("db", "1", segment.GetState().String()))
+	}
+}
+
+func TestQuotaScanPreservesCachedGauges(t *testing.T) {
+	store := &quotaScanStore{MetaStore: metacache.NewMetaStore(nil)}
+	m, storedBytes := newQuotaGaugeFixture(t, store)
+	store.afterFirstSnapshot = func() {
+		m.Segments.ModifyProto(1, func(p *datapb.SegmentInfo) { p.Stats.InsertBinlogSize = 200 })
+		setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+		require.EqualValues(t, 200, m.ReadQuotaSnapshot(true).TotalBytes)
+		require.EqualValues(t, 200, storedBytes())
+	}
+	require.EqualValues(t, 100, m.GetQuotaInfo().TotalBinlogSize)
+	require.EqualValues(t, 200, storedBytes())
+}
+
+func TestQuotaCacheReenabledBeforeReset(t *testing.T) {
+	m, storedBytes := newQuotaGaugeFixture(t, metacache.NewMetaStore(nil))
+	flag := &Params.QuotaConfig.CollectionStatsCacheEnabled
+	var delayedSnapshot *metricsinfo.QuotaSnapshot
+	var getBool func(*paramtable.ParamItem) bool
+	enableAfterRead := func(item *paramtable.ParamItem) bool {
+		enabled := getBool(item)
+		if item == flag && !enabled {
+			setQuotaTestParam(t, flag, "true")
+			delayedSnapshot = m.Segments.ReadQuotaSnapshot(true)
+			m.Segments.ModifyProto(1, func(p *datapb.SegmentInfo) { p.Stats.InsertBinlogSize = 200 })
+			require.EqualValues(t, 200, m.GetQuotaInfo().TotalBinlogSize)
+			require.EqualValues(t, 200, storedBytes())
+		}
+		return enabled
+	}
+	hook := mockey.Mock((*paramtable.ParamItem).GetAsBool).IncludeCurrentGoRoutine().Origin(&getBool).To(enableAfterRead).Build()
+	defer hook.UnPatch()
+
+	m.GetAllCollectionNumRows()
+	require.NotNil(t, delayedSnapshot)
+	m.recordQuotaChanges(delayedSnapshot)
+	require.EqualValues(t, 200, storedBytes())
 }
 
 func TestQuotaInfoAggregatePreservesControlData(t *testing.T) {
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, enabled)
+			testQuotaInfoAggregatePreservesControlData(t)
+		})
+	}
+}
+
+func testQuotaInfoAggregatePreservesControlData(t *testing.T) {
 	previous := metrics.CollectionLevelMetricsMode()
 	t.Cleanup(func() {
 		metrics.SetCollectionLevelMetricsMode(previous)
@@ -163,6 +250,88 @@ func BenchmarkQuotaInfoAggregate(b *testing.B) {
 			for b.Loop() {
 				m.GetQuotaInfo()
 			}
+		})
+	}
+}
+
+func TestQuotaIncrementalDisplayLifecycle(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	previous := metrics.CollectionLevelMetricsMode()
+	t.Cleanup(func() { metrics.SetCollectionLevelMetricsMode(previous); resetQuotaDisplayMetrics() })
+	for _, mode := range []string{metrics.CollectionLevelMetricsModeFull, metrics.CollectionLevelMetricsModeAggregate} {
+		t.Run(mode, func(t *testing.T) {
+			metrics.SetCollectionLevelMetricsMode(mode)
+			resetQuotaDisplayMetrics()
+			store := metacache.NewMetaStore(nil)
+			m := &Meta{MetaStore: store, Segments: NewSegmentsInfo(store)}
+			for _, id := range []int64{1, 2} {
+				m.MetaStore.PutCollection(&CollectionInfo{ID: id, DatabaseName: "old", Schema: &schemapb.CollectionSchema{Name: strconv.FormatInt(id, 10)}})
+				segment := BuildSegment(id, id, id, "channel")
+				segment.Level = datapb.SegmentLevel_L0
+				segment.Stats = &datapb.Statistics{InsertBinlogSize: 100, InsertBinlogCount: 1, DeleteNumRows: 2, DeltaBinlogCount: 1}
+				m.Segments.SetSegment(id, segment)
+				flushed := BuildSegment(id, id, id+10, "channel")
+				flushed.Level = datapb.SegmentLevel_L1
+				flushed.State = commonpb.SegmentState_Flushed
+				flushed.NumOfRows = 10
+				flushed.Stats = &datapb.Statistics{DeltaBinlogCount: 2, DeltaBinlogSize: 8, DeleteNumRows: 3}
+				m.Segments.SetSegment(id+10, flushed)
+			}
+			publish := func() *metricsinfo.QuotaSnapshot {
+				snapshot := m.Segments.ReadQuotaSnapshot(false)
+				m.recordQuotaChanges(snapshot)
+				m.Segments.AcknowledgeQuotaSnapshot(snapshot)
+				return snapshot
+			}
+			initial := publish().Collections[1]
+			require.EqualValues(t, 108, initial.Bytes)
+			require.Equal(t, map[int64]int64{1: 108}, initial.PartitionBytes)
+			require.EqualValues(t, 10, initial.Rows)
+			require.EqualValues(t, 2, initial.L0Rows)
+			require.EqualValues(t, 1, initial.L0DeltalogFiles)
+			if mode == metrics.CollectionLevelMetricsModeFull {
+				require.EqualValues(t, 2, testutil.ToFloat64(metrics.DataCoordSegmentDeltalogFileCount.WithLabelValues("old", "1", "L1", "1.0")))
+				require.EqualValues(t, 8, testutil.ToFloat64(metrics.DataCoordSegmentDeltalogSize.WithLabelValues("old", "1", "L1", "1.0")))
+				require.InDelta(t, 0.3, testutil.ToFloat64(metrics.DataCoordSegmentDeletedRowsRatio.WithLabelValues("old", "1", "L1", "1.0")), 1e-9)
+			} else {
+				require.Empty(t, initial.DeltalogQuantiles)
+				require.EqualValues(t, 2, testutil.ToFloat64(metrics.DataCoordL0DeltalogFileNum.WithLabelValues("old", metrics.AllLabel)))
+				require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentDeltalogFileCount))
+			}
+			m.Segments.DropSegment(11)
+			publish()
+			if mode == metrics.CollectionLevelMetricsModeFull {
+				require.Equal(t, len(deltalogQuantiles), testutil.CollectAndCount(metrics.DataCoordSegmentDeltalogFileCount))
+			}
+			m.Segments.DropSegment(12)
+			m.MetaStore.PutCollection(&CollectionInfo{ID: 1, DatabaseName: "new", Schema: &schemapb.CollectionSchema{Name: "renamed"}})
+			publish()
+			m.MetaStore.RemoveCollection(2)
+			publish()
+			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordStoredBinlogSize))
+			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordNumStoredRows))
+			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordL0DeleteEntriesNum))
+			require.Equal(t, 1, testutil.CollectAndCount(metrics.DataCoordL0DeltalogFileNum))
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentDeltalogFileCount))
+			m.MetaStore.RemoveCollection(1)
+			publish()
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordStoredBinlogSize))
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordNumStoredRows))
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordL0DeleteEntriesNum))
+			require.Zero(t, testutil.CollectAndCount(metrics.DataCoordL0DeltalogFileNum))
+			if mode == metrics.CollectionLevelMetricsModeAggregate {
+				require.EqualValues(t, 0, testutil.ToFloat64(metrics.DataCoordSegmentBinLogFileCount.WithLabelValues(metrics.AllLabel)))
+			} else {
+				require.Zero(t, testutil.CollectAndCount(metrics.DataCoordSegmentBinLogFileCount))
+				partialDeletes := mockey.Mock((*prometheus.MetricVec).DeletePartialMatch).Build()
+				defer partialDeletes.UnPatch()
+				require.EqualValues(t, 200, m.GetQuotaInfo().TotalBinlogSize)
+				require.Zero(t, partialDeletes.Times(), "a full refresh rescanned series for removed collections")
+			}
+			require.EqualValues(t, 200, m.Segments.ReadQuotaSnapshot(false).TotalBytes)
+			setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "false")
+			m.GetQuotaInfo()
+			require.Nil(t, m.quotaDisplay)
 		})
 	}
 }

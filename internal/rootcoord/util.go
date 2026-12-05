@@ -153,6 +153,10 @@ func getCollectionRateLimitConfig(properties map[string]string, configKey string
 	return getRateLimitConfig(properties, configKey, getCollectionRateLimitConfigDefaultValue(configKey))
 }
 
+func validQuotaRate(rate float64) bool {
+	return rate >= 0 && rate <= math.MaxFloat64
+}
+
 func getRateLimitConfig(properties map[string]string, configKey string, configValue float64) float64 {
 	megaBytes2Bytes := func(v float64) float64 {
 		return v * 1024.0 * 1024.0
@@ -198,7 +202,7 @@ func getRateLimitConfig(properties map[string]string, configKey string, configVa
 		}
 
 		rateInBytes := toBytesIfNecessary(rate)
-		if rateInBytes < 0 {
+		if !validQuotaRate(rateInBytes) {
 			return configValue
 		}
 		return rateInBytes
