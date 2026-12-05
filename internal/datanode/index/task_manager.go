@@ -23,9 +23,12 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -256,10 +259,15 @@ func (m *TaskManager) deleteAllIndexTasks() []*IndexTaskInfo {
 }
 
 type AnalyzeTaskInfo struct {
-	Cancel        context.CancelFunc
-	State         indexpb.JobState
-	FailReason    string
-	CentroidsFile string
+	Cancel            context.CancelFunc
+	State             indexpb.JobState
+	FailReason        string
+	CentroidsFile     string
+	Version           int64
+	PublishedSnapshot *clusteringpb.ClusterSnapshotRef
+	GroupScores       map[int64]float64
+	CentroidsUpdated  bool
+	DriftedGroupIDs   []int64
 }
 
 func (m *TaskManager) LoadOrStoreAnalyzeTask(clusterID string, taskID typeutil.UniqueID, info *AnalyzeTaskInfo) *AnalyzeTaskInfo {
@@ -297,18 +305,36 @@ func (m *TaskManager) StoreAnalyzeTaskState(clusterID string, taskID typeutil.Un
 	}
 }
 
-func (m *TaskManager) StoreAnalyzeFilesAndStatistic(
-	ClusterID string,
-	taskID typeutil.UniqueID,
-	expected *AnalyzeTaskInfo,
-	centroidsFile string,
-) {
-	key := Key{ClusterID: ClusterID, TaskID: taskID}
+func (m *TaskManager) StoreAnalyzeFilesAndStatistic(clusterID string, taskID int64, expected *AnalyzeTaskInfo, centroidsFile string) {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-	if info, ok := m.analyzeTasks[key]; ok && info == expected {
+	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
 		info.CentroidsFile = centroidsFile
-		return
+	}
+}
+
+func (m *TaskManager) StoreAnalyzeRefreshResult(clusterID string, taskID int64, expected *AnalyzeTaskInfo, published *clusteringpb.ClusterSnapshotRef, centroidsUpdated bool, driftedGroupIDs []int64) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
+		if published != nil {
+			info.PublishedSnapshot = proto.Clone(published).(*clusteringpb.ClusterSnapshotRef)
+		}
+		info.CentroidsUpdated = centroidsUpdated
+		info.DriftedGroupIDs = append([]int64(nil), driftedGroupIDs...)
+	}
+}
+
+func (m *TaskManager) StoreAnalyzeClusterScoreResult(clusterID string, taskID int64, expected *AnalyzeTaskInfo, groupScores map[int64]float64) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
+		if groupScores != nil {
+			info.GroupScores = make(map[int64]float64, len(groupScores))
+			for k, v := range groupScores {
+				info.GroupScores[k] = v
+			}
+		}
 	}
 }
 
@@ -317,11 +343,27 @@ func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.Uniqu
 	defer m.stateLock.Unlock()
 
 	if info, ok := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		var pub *clusteringpb.ClusterSnapshotRef
+		if info.PublishedSnapshot != nil {
+			pub = proto.Clone(info.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		}
+		var scores map[int64]float64
+		if info.GroupScores != nil {
+			scores = make(map[int64]float64, len(info.GroupScores))
+			for k, v := range info.GroupScores {
+				scores[k] = v
+			}
+		}
 		return &AnalyzeTaskInfo{
-			Cancel:        info.Cancel,
-			State:         info.State,
-			FailReason:    info.FailReason,
-			CentroidsFile: info.CentroidsFile,
+			Cancel:            info.Cancel,
+			State:             info.State,
+			FailReason:        info.FailReason,
+			Version:           info.Version,
+			CentroidsFile:     info.CentroidsFile,
+			PublishedSnapshot: pub,
+			GroupScores:       scores,
+			CentroidsUpdated:  info.CentroidsUpdated,
+			DriftedGroupIDs:   append([]int64(nil), info.DriftedGroupIDs...),
 		}
 	}
 	return nil

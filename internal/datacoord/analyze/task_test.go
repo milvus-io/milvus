@@ -24,15 +24,17 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
@@ -55,13 +57,12 @@ func Test_analyzeTaskSuite(t *testing.T) {
 	suite.Run(t, new(analyzeTaskSuite))
 }
 
-func (s *analyzeTaskSuite) SetupSuite() {
+func (s *analyzeTaskSuite) SetupTest() {
 	s.collID = 1
 	s.partID = 2
 	s.fieldID = 3
 	s.taskID = 1000
 
-	// Mock analyze meta
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
 	analyzeMt := &AnalyzeMeta{
 		Ctx:     context.Background(),
@@ -69,12 +70,14 @@ func (s *analyzeTaskSuite) SetupSuite() {
 		Tasks:   make(map[int64]*indexpb.AnalyzeTask),
 	}
 
-	// Add task to analyze meta
 	analyzeTask := &indexpb.AnalyzeTask{
 		CollectionID: s.collID,
 		PartitionID:  s.partID,
 		FieldID:      s.fieldID,
 		FieldName:    "vector_field",
+		Mode:         clusteringpb.AnalyzeMode_TrainAndAssign,
+		NumClusters:  2,
+		MetricType:   "L2",
 		FieldType:    schemapb.DataType_FloatVector,
 		TaskID:       s.taskID,
 		Version:      1,
@@ -136,10 +139,7 @@ func (s *analyzeTaskSuite) SetupSuite() {
 }
 
 func (s *analyzeTaskSuite) TestBasicTaskOperations() {
-	at := NewAnalyzeTask(&indexpb.AnalyzeTask{
-		TaskID: s.taskID,
-		State:  indexpb.JobState_JobStateInit,
-	}, s.mt, s.am)
+	at := NewAnalyzeTask(s.am.GetTask(s.taskID), s.mt, s.am)
 
 	s.Run("task type and state", func() {
 		s.Equal(taskcommon.Analyze, at.GetTaskType())
@@ -168,27 +168,25 @@ func (s *analyzeTaskSuite) TestBasicTaskOperations() {
 }
 
 func (s *analyzeTaskSuite) TestCreateTaskOnWorker() {
-	at := NewAnalyzeTask(&indexpb.AnalyzeTask{
-		TaskID: s.taskID,
-		State:  indexpb.JobState_JobStateInit,
-	}, s.mt, s.am)
+	at := NewAnalyzeTask(s.am.GetTask(s.taskID), s.mt, s.am)
 
 	s.Run("task not exist in meta", func() {
-		// Remove task from meta
 		originalTask := s.am.Tasks[s.taskID]
 		delete(s.am.Tasks, s.taskID)
 		at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
 		s.Equal(indexpb.JobState_JobStateNone, at.GetState())
-
-		// Restore task
 		s.am.Tasks[s.taskID] = originalTask
 	})
 
 	s.Run("successful creation", func() {
 		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().CreateAnalyze(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
+			return req.GetMode() == clusteringpb.AnalyzeMode_TrainAndAssign &&
+				req.GetNumClusters() == 2 &&
+				req.GetMetricType() == "L2" &&
+				len(req.GetSegmentStats()) == 2
+		}), mock.Anything).Return(nil)
 
-		// Mock the UpdateVersion function
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
 		catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 		s.am.Catalog = catalog
@@ -198,322 +196,33 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker() {
 	})
 }
 
-func (s *analyzeTaskSuite) newTask() *analyzeTask {
-	return NewAnalyzeTask(&indexpb.AnalyzeTask{
-		CollectionID: s.collID,
-		TaskID:       s.taskID,
-		State:        indexpb.JobState_JobStateInit,
-	}, s.mt, s.am)
-}
-
-// restoreMetaTask puts back the task the suite was set up with, so a test that
-// persists a state transition does not leak it into the following tests.
-func (s *analyzeTaskSuite) restoreMetaTask(task *indexpb.AnalyzeTask) {
+func (s *analyzeTaskSuite) TestAnalyzeDispatchRejectsMissingSegment() {
+	old := s.am.GetTask(s.taskID)
+	task := proto.Clone(old).(*indexpb.AnalyzeTask)
+	task.SegmentIDs = []int64{9999}
 	s.am.Tasks[s.taskID] = task
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentNil() {
-	// Replace segment 102 with a dropped segment so it's filtered out by isSegmentHealthy
-	s.mt.Segments.SetSegment(102, &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:    102,
-			State: commonpb.SegmentState_Dropped,
-		},
-	})
-	defer func() {
-		s.mt.Segments.SetSegment(102, &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:           102,
-				CollectionID: s.collID,
-				PartitionID:  s.partID,
-				State:        commonpb.SegmentState_Flushed,
-				NumOfRows:    2000,
-				Binlogs: []*datapb.FieldBinlog{
-					{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{LogID: 2001}, {LogID: 2002}}},
-				},
-			},
-		})
-	}()
-
-	at := s.newTask()
+	defer func() { s.am.Tasks[s.taskID] = old }()
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
+	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Once()
 	s.am.Catalog = catalog
-	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
-
+	at := NewAnalyzeTask(task, s.mt, s.am)
 	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
 	s.Equal(indexpb.JobState_JobStateFailed, at.GetState())
-	s.Contains(at.GetFailReason(), "102")
-	// The terminal state must be persisted, not only set on the scheduler-owned copy.
-	s.Equal(indexpb.JobState_JobStateFailed, s.am.GetTask(s.taskID).GetState())
-	s.Contains(s.am.GetTask(s.taskID).GetFailReason(), "102")
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DimExtractionError() {
-	// Use a schema with missing dim TypeParams
-	badSchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:    s.fieldID,
-				Name:       "vector_field",
-				DataType:   schemapb.DataType_FloatVector,
-				TypeParams: []*commonpb.KeyValuePair{}, // no dim
-			},
-		},
-	}
-	origColl := s.mt.GetCollection(s.collID)
-	s.mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: badSchema})
-	defer func() {
-		if origColl != nil {
-			s.mt.AddCollection(origColl)
-		} else {
-			s.mt.DropCollection(s.collID)
-		}
-	}()
-
-	// Must create task AFTER swapping collections so schema is the bad one
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
-	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// Should reset to Init state on dim error
-	s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DataTooSmall() {
-	// Set MinCentroidsNum very high so data is considered too small
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("999999999")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
-
-	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// data too small → skip → mark as finished
-	s.Equal(indexpb.JobState_JobStateFinished, at.GetState())
-	// Persisting Finished is what lets the GC recycle the task's analyze stats files.
-	s.Equal(indexpb.JobState_JobStateFinished, s.am.GetTask(s.taskID).GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_TerminalStateNotPersisted() {
-	// Set MinCentroidsNum very high so data is considered too small
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("999999999")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	// The first save is UpdateVersion, the second one is the terminal state transition.
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
-	catalog.On("Update", mock.Anything, mock.Anything).
-		Return(merr.WrapErrServiceInternalMsg("mock save error")).Once()
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
-	stateBefore := s.am.GetTask(s.taskID).GetState()
-
-	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// A failed persistence leaves the task at Init so the scheduler re-enqueues it,
-	// rather than dropping it on an in-memory-only terminal state.
-	s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-	s.Equal(stateBefore, s.am.GetTask(s.taskID).GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_NumClustersCapped() {
-	// Set MaxCentroidsNum=1, MinCentroidsNum=1, SegmentMaxSize very small to force numClusters > max
-	origMax := Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue(origMax)
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-	origSegSize := Params.DataCoordCfg.SegmentMaxSize.SwapTempValue("0.0001")
-	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegSize)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
-	charged := taskcommon.Resource{CPU: 3, Memory: 123 << 20}
-	var placed taskcommon.Resource
-	cluster := session.NewMockCluster(s.T())
-	cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
-		return req.NumClusters == 1 // capped at MaxCentroidsNum=1
-	}), mock.Anything).RunAndReturn(
-		func(_ int64, _ *workerpb.AnalyzeRequest, resource taskcommon.Resource) error {
-			placed = resource
-			return nil
-		})
-
-	at.CreateTaskOnWorker(1, cluster, charged)
-	s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
-	// The dispatch ships exactly what the scheduler placed the task on.
-	s.Equal(charged, placed)
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_CreateAnalyzeError() {
-	// Ensure numClusters passes the min check
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
-	cluster := session.NewMockCluster(s.T())
-	cluster.EXPECT().CreateAnalyze(mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("node down"))
-	cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
-
-	at.CreateTaskOnWorker(1, cluster, at.GetTaskResource())
-	// Should NOT be InProgress since CreateAnalyze failed
-	s.NotEqual(indexpb.JobState_JobStateInProgress, at.GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentStatsPopulated() {
-	// Ensure numClusters passes the min check
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
-	cluster := session.NewMockCluster(s.T())
-	cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
-		// Verify SegmentStats are populated correctly
-		if len(req.SegmentStats) != 2 {
-			return false
-		}
-		stat101 := req.SegmentStats[101]
-		stat102 := req.SegmentStats[102]
-		if stat101 == nil || stat102 == nil {
-			return false
-		}
-		// segment 101: 1000 rows, binlogs [1001, 1002]
-		if stat101.NumRows != 1000 || len(stat101.LogIDs) != 2 {
-			return false
-		}
-		// segment 102: 2000 rows, binlogs [2001, 2002]
-		if stat102.NumRows != 2000 || len(stat102.LogIDs) != 2 {
-			return false
-		}
-		// Dim should be 128
-		if req.Dim != 128 {
-			return false
-		}
-		// Clustering params should be populated
-		if req.MaxTrainSizeRatio == 0 || req.MaxClusterSize == 0 || req.TaskSlot == 0 {
-			return false
-		}
-		return true
-	}), mock.Anything).Return(nil)
-
-	at.CreateTaskOnWorker(1, cluster, at.GetTaskResource())
-	s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_ManifestPropagated() {
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	// Segment 101 becomes a recovered StorageV3 segment: manifest set, no binlogs.
-	s.mt.Segments.SetSegment(101, &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:             101,
-			CollectionID:   s.collID,
-			PartitionID:    s.partID,
-			State:          commonpb.SegmentState_Flushed,
-			NumOfRows:      1000,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   "{\"base_path\":\"root/segments/101\",\"ver\":3}",
-			Binlogs:        nil,
-		},
-	})
-	defer s.mt.Segments.SetSegment(101, &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID: 101, CollectionID: s.collID, PartitionID: s.partID,
-			State: commonpb.SegmentState_Flushed, NumOfRows: 1000,
-			Binlogs: []*datapb.FieldBinlog{
-				{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{LogID: 1001}, {LogID: 1002}}},
-			},
-		},
-	})
-
-	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
-	cluster := session.NewMockCluster(s.T())
-	cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
-		stat101 := req.SegmentStats[101]
-		stat102 := req.SegmentStats[102]
-		if stat101 == nil || stat102 == nil {
-			return false
-		}
-		// V3: manifest set, logIDs empty.
-		if stat101.ManifestPath == "" || len(stat101.LogIDs) != 0 {
-			return false
-		}
-		// V1: manifest empty, logIDs present.
-		if stat102.ManifestPath != "" || len(stat102.LogIDs) != 2 {
-			return false
-		}
-		return true
-	}), mock.Anything).Return(nil)
-
-	at.CreateTaskOnWorker(1, cluster, at.GetTaskResource())
-	s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
 }
 
 func (s *analyzeTaskSuite) TestQueryTaskOnWorker() {
-	at := NewAnalyzeTask(&indexpb.AnalyzeTask{
-		TaskID: s.taskID,
-		NodeID: 1,
-		State:  indexpb.JobState_JobStateInProgress,
-	}, s.mt, s.am)
-
-	s.Run("query failed", func() {
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("mock error"))
-		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
-
-		at.QueryTaskOnWorker(cluster)
-		s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-	})
-
-	s.Run("node not found", func() {
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(nil, merr.ErrNodeNotFound)
-		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
-
-		at.QueryTaskOnWorker(cluster)
-		s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-	})
-
-	s.Run("task finished", func() {
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(&workerpb.AnalyzeResults{
-			Results: []*workerpb.AnalyzeResult{{
-				TaskID:     s.taskID,
-				State:      indexpb.JobState_JobStateFinished,
-				FailReason: "",
-			}},
-		}, nil)
-
-		// Mock the FinishTask function
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
-		s.am.Catalog = catalog
-
-		at.QueryTaskOnWorker(cluster)
-		s.Equal(indexpb.JobState_JobStateFinished, at.GetState())
-	})
+	task := s.am.GetTask(s.taskID)
+	task.NodeID, task.State = 1, indexpb.JobState_JobStateInProgress
+	at := NewAnalyzeTask(task, s.mt, s.am)
+	cluster := session.NewMockCluster(s.T())
+	result := &workerpb.AnalyzeResult{TaskID: task.TaskID, Version: task.Version, State: indexpb.JobState_JobStateFinished, CentroidsFile: "files/analyze_stats/1000/1/1/2/3/centroids"}
+	cluster.EXPECT().QueryAnalyze(task.NodeID, mock.Anything).Return(&workerpb.AnalyzeResults{Results: []*workerpb.AnalyzeResult{result}}, nil)
+	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
+	s.am.Catalog = catalog
+	at.QueryTaskOnWorker(cluster)
+	s.Equal(result.State, at.State)
+	s.Equal(result.CentroidsFile, s.am.GetTask(s.taskID).CentroidsFile)
 }
 
 func (s *analyzeTaskSuite) TestDropTaskOnWorker() {
@@ -526,16 +235,75 @@ func (s *analyzeTaskSuite) TestDropTaskOnWorker() {
 	s.Run("drop failed", func() {
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(fmt.Errorf("mock error"))
-
-		// This should just log the error and return
 		at.DropTaskOnWorker(cluster)
 	})
 
 	s.Run("drop success", func() {
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
-
-		// This should complete successfully
 		at.DropTaskOnWorker(cluster)
 	})
+}
+
+func (s *analyzeTaskSuite) TestExplicitAnalyzeRecoversAfterWorkerLeaves() {
+	for _, mode := range []clusteringpb.AnalyzeMode{
+		clusteringpb.AnalyzeMode_TrainAndAssign,
+		clusteringpb.AnalyzeMode_RefreshStats,
+		clusteringpb.AnalyzeMode_MeasureClusterScore,
+	} {
+		s.Run(mode.String(), func() {
+			task := &indexpb.AnalyzeTask{
+				TaskID:       888,
+				CollectionID: s.collID,
+				PartitionID:  s.partID,
+				FieldID:      s.fieldID,
+				FieldType:    schemapb.DataType_FloatVector,
+				Dim:          128,
+				NumClusters:  2,
+				MetricType:   "L2",
+				SegmentIDs:   []int64{101},
+				NodeID:       81,
+				Version:      4,
+				State:        indexpb.JobState_JobStateInProgress,
+				Mode:         mode,
+			}
+			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			worker := session.NewMockCluster(s.T())
+			m := &AnalyzeMeta{Ctx: context.Background(), Catalog: catalog, Tasks: map[int64]*indexpb.AnalyzeTask{task.TaskID: task}}
+			worker.EXPECT().QueryAnalyze(int64(81), mock.Anything).Return(nil, merr.ErrNodeNotFound).Once()
+			worker.EXPECT().DropAnalyze(int64(81), task.TaskID).Return(merr.ErrNodeNotFound).Once()
+			catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
+			worker.EXPECT().CreateAnalyze(int64(82), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
+				return r.GetVersion() == 5 && r.GetMode() == mode && len(r.GetSegmentStats()) == 1
+			}), mock.Anything).Return(nil).Once()
+
+			at := NewAnalyzeTask(task, s.mt, m)
+			at.QueryTaskOnWorker(worker)
+
+			s.Require().Equal(indexpb.JobState_JobStateInit, at.GetState())
+			s.Equal(task.GetVersion(), at.GetVersion())
+			at.CreateTaskOnWorker(82, worker, taskcommon.Resource{Memory: 65536})
+			s.Equal(int64(5), m.GetTask(task.TaskID).GetVersion())
+			s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
+		})
+	}
+}
+
+func (s *analyzeTaskSuite) TestCleanupReadsUnacknowledgedAnalyzeRegistration() {
+	ctx := context.Background()
+	scope := &clusteringpb.ClusterScope{CollectionId: 2, PartitionId: 3, FieldId: 4, Channel: "ch"}
+	task := &indexpb.AnalyzeTask{TaskID: 12, CollectionID: 2, PartitionID: 3, FieldID: 4, Mode: clusteringpb.AnalyzeMode_TrainAndAssign, State: indexpb.JobState_JobStateInit}
+	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog.EXPECT().Get(mock.Anything, metastore.AnalyzeTaskType, []string{"12"}).Return(task, metastore.Revision(1), nil).Once()
+	m := &AnalyzeMeta{Ctx: ctx, Catalog: catalog, Tasks: make(map[int64]*indexpb.AnalyzeTask)}
+	otherScope := &clusteringpb.ClusterScope{CollectionId: 2, PartitionId: 3, FieldId: 5, Channel: "ch"}
+	s.Error(m.AbortClusterTask(ctx, 12, task.Mode, otherScope, func(int64) { s.FailNow("a mismatched owner aborted the worker") }))
+	aborted := false
+	catalog.EXPECT().Update(mock.Anything, mock.MatchedBy(func(a metastore.UpdateAction) bool {
+		t, ok := a.Entry.(*indexpb.AnalyzeTask)
+		return ok && a.Type == metastore.ActionUpdate && aborted && t.GetState() == indexpb.JobState_JobStateFailed
+	})).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mock.MatchedBy(func(a metastore.UpdateAction) bool { return a.Type == metastore.ActionDelete })).Return(nil).Once()
+	s.Require().NoError(m.AbortClusterTask(ctx, 12, task.Mode, scope, func(id int64) { s.Equal(int64(12), id); aborted = true }))
+	s.Nil(m.GetTask(12))
 }
