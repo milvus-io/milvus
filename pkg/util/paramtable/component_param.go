@@ -6270,6 +6270,7 @@ type dataCoordConfig struct {
 	// --- SEGMENTS ---
 	SegmentMaxSize                 ParamItem `refreshable:"false"`
 	DiskSegmentMaxSize             ParamItem `refreshable:"true"`
+	SegmentMaxRows                 ParamItem `refreshable:"true"`
 	SegmentSealProportion          ParamItem `refreshable:"false"`
 	SegmentSealProportionJitter    ParamItem `refreshable:"true"`
 	SegAssignmentExpiration        ParamItem `refreshable:"false"`
@@ -6587,6 +6588,22 @@ func (p *dataCoordConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.DiskSegmentMaxSize.Init(base.mgr)
+
+	p.SegmentMaxRows = ParamItem{
+		Key:          "dataCoord.segment.maxRows",
+		Version:      "3.0.8",
+		DefaultValue: "0",
+		Doc: `The maximum number of rows in a segment, for every collection. 0 (the default) disables the row limit.
+Segments are sized in bytes (maxSize), but a segment of maxSize bytes of narrow rows can hold tens of millions of
+rows, and per-segment work such as building a scalar index or replaying deletes at load grows with the row count.
+When maxRows is set, a segment is sealed, compacted and imported at maxSize bytes or maxRows rows, whichever comes
+first. A collection is affected when maxRows of its rows take less than its byte limit: with maxRows 4000000, rows
+narrower than 268 bytes with the default maxSize of 1024 MB, 537 bytes for a collection that uses
+diskSegmentMaxSize. maxRows is an absolute number of rows and does not follow maxSize, so a deployment that raises
+maxSize should raise maxRows in proportion to keep the same collections unaffected.`,
+		Export: true,
+	}
+	p.SegmentMaxRows.Init(base.mgr)
 
 	p.SegmentSealProportion = ParamItem{
 		Key:          "dataCoord.segment.sealProportion",

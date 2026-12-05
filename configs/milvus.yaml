@@ -825,6 +825,15 @@ dataCoord:
   segment:
     maxSize: 1024 # The maximum size of a segment, unit: MB. datacoord.segment.maxSize and datacoord.segment.sealProportion together determine if a segment can be sealed.
     diskSegmentMaxSize: 2048 # Maximum size of a segment in MB for collection which has Disk index
+    # The maximum number of rows in a segment, for every collection. 0 (the default) disables the row limit.
+    # Segments are sized in bytes (maxSize), but a segment of maxSize bytes of narrow rows can hold tens of millions of
+    # rows, and per-segment work such as building a scalar index or replaying deletes at load grows with the row count.
+    # When maxRows is set, a segment is sealed, compacted and imported at maxSize bytes or maxRows rows, whichever comes
+    # first. A collection is affected when maxRows of its rows take less than its byte limit: with maxRows 4000000, rows
+    # narrower than 268 bytes with the default maxSize of 1024 MB, 537 bytes for a collection that uses
+    # diskSegmentMaxSize. maxRows is an absolute number of rows and does not follow maxSize, so a deployment that raises
+    # maxSize should raise maxRows in proportion to keep the same collections unaffected.
+    maxRows: 0
     sealProportion: 0.12 # The minimum proportion to datacoord.segment.maxSize to seal a segment. datacoord.segment.maxSize and datacoord.segment.sealProportion together determine if a segment can be sealed.
     sealProportionJitter: 0.1 # segment seal proportion jitter ratio, default value 0.1(10%), if seal proportion is 12%, with jitter=0.1, the actuall applied ratio will be 10.8~12%
     assignmentExpiration: 2000 # Expiration time of the segment assignment, unit: ms
