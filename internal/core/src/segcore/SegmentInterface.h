@@ -38,6 +38,7 @@
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
+#include "common/FieldData.h"
 #include "common/FieldMeta.h"
 #include "common/Geometry.h"
 #include "common/Json.h"
@@ -1070,6 +1071,19 @@ BulkSubscriptWithSnapshot(
     const int64_t* seg_offsets,
     int64_t count,
     const std::vector<std::string>* dynamic_field_names = nullptr);
+
+// Scalar projection output uses native widths for BOOL through TEXT. JSON,
+// GEOMETRY and ARRAY are not supported. A null snapshot reads the live state.
+FieldDataPtr
+BulkSubscriptWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    DataType data_type,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view);
 
 }  // namespace milvus::segcore
 
