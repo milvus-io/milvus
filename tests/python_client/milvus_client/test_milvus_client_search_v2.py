@@ -2194,6 +2194,7 @@ class TestSearchV2Independent(TestMilvusClientV2Base):
         index_params.add_index(field_name=ct.default_float_vec_field_name, index_type="FLAT", metric_type="COSINE")
         self.create_index(client, collection_name, index_params=index_params)
         self.load_collection(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, nb)
         search_vectors = cf.gen_vectors(1, dim=dim)
 
         def assert_sealed_rows(expected):
@@ -2231,8 +2232,8 @@ class TestSearchV2Independent(TestMilvusClientV2Base):
         assert_sealed_rows(nb)
 
         self.flush(client, collection_name)
-        # Flush persists data; refresh_load also waits for the serving handoff.
-        self.refresh_load(client, collection_name, timeout=60)
+        # Join both final sealed publication and the serving handoff.
+        self.wait_for_sealed_rows(client, collection_name, len(all_ids))
         assert_sealed_rows(len(all_ids))
         assert_search_ids(all_ids, search_params={})
         assert_search_ids(all_ids, search_params={}, ignore_growing=True)

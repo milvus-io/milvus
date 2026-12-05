@@ -7035,6 +7035,7 @@ type dataCoordConfig struct {
 
 	// segment change staging
 	SegmentChangeEnabled         ParamItem `refreshable:"true"`
+	SegmentChangeCheckInterval   ParamItem `refreshable:"false"`
 	SegmentChangeStagingTimeout  ParamItem `refreshable:"true"`
 	SegmentChangeGroupMaxMembers ParamItem `refreshable:"true"`
 
@@ -8324,11 +8325,26 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.SegmentChangeEnabled = ParamItem{
 		Key:          "dataCoord.segmentChange.enabled",
 		Version:      "3.0.4",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "Experimental opt-in for staged segment membership publication. Do not enable in production until L0 and clustering fairness is implemented: continuous Flush-to-Sort groups can starve L0 delete and clustering compaction. Existing groups finish after disabling this switch. Flush keeps its synchronous version handshake; content-only updates retain their existing protocol.",
 		Export:       true,
 	}
 	p.SegmentChangeEnabled.Init(base.mgr)
+
+	p.SegmentChangeCheckInterval = ParamItem{
+		Key:          "dataCoord.segmentChange.checkInterval",
+		Version:      "3.0.0",
+		DefaultValue: "1",
+		Export:       true,
+		Doc:          "Retry interval in seconds for pending segment change publication. Notifications drive immediate checks; dataCoord.taskCheckInterval controls full reconciliation and cleanup. Requires restart.",
+		Formatter: func(value string) string {
+			if getAsInt64(value) < 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.SegmentChangeCheckInterval.Init(base.mgr)
 
 	p.SegmentChangeStagingTimeout = ParamItem{
 		Key:          "dataCoord.segmentChange.stagingTimeout",

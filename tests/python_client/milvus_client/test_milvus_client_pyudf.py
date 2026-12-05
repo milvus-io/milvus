@@ -1269,6 +1269,7 @@ def create_udf(context):
             # Reload after flush so the first row is served from a sealed segment.
             self.release_collection(client, name)
             self.load_collection(client, name)
+            self.wait_for_sealed_rows(client, name, len(rows))
             segments = client.list_loaded_segments(name)
             assert segments and all(s.state == SegmentState.Sealed for s in segments), segments
             assert sum(s.num_rows for s in segments) == 1, segments

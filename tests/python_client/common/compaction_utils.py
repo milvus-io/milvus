@@ -503,3 +503,64 @@ def wait_for_compaction_eligible_segments(
         + (f"; expected rows: {expected_rows}" if expected_rows is not None else "")
         + (f"; index {request_name or sorted(required_indexes)}: {latest_index}" if required_indexes else "")
     )
+
+
+def wait_for_sealed_rows(handler, collection_name, expected_rows, timeout=180, poll_interval=0.2, context=None):
+    """Wait for a quiescent fixture's published, loaded sealed row frontier.
+
+    Index task completion may precede group publication. Compare persistent and
+    loaded IDs as well as deduplicated row counts, then join a refresh handoff.
+    """
+    if expected_rows <= 0 or timeout <= 0 or poll_interval <= 0:
+        raise ValueError("expected_rows, timeout and poll_interval must be positive")
+    deadline = time.monotonic() + timeout
+    latest = None
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise AssertionError(f"{collection_name} did not publish/load {expected_rows} sealed rows: {latest}")
+        return budget
+
+    while True:
+        try:
+            persistent = list_persistent_segments_once(handler, collection_name, timeout=remaining(), context=context)
+            response = handler._stub.GetQuerySegmentInfo(
+                Prepare.get_query_segment_info_request(collection_name),
+                timeout=remaining(),
+                metadata=_api_level_md(context),
+            )
+            check_status(response.status)
+        except MilvusException as error:
+            # Sort/publication can retire an ID between list and metadata reads.
+            missing_segment = (error.code == 600 or error.compatible_code == common_pb2.SegmentNotFound) and (
+                "segment not found" in error.message.lower()
+            )
+            if not missing_segment:
+                raise
+            time.sleep(min(poll_interval, remaining()))
+            continue
+        loaded = {info.segmentID: info for info in response.infos}
+        durable = {info.segment_id: info for info in persistent}
+        latest = {"persistent": sorted(durable), "loaded": sorted(loaded)}
+        budget = remaining()
+        if (
+            loaded
+            and loaded.keys() == durable.keys()
+            and all(info.state == common_pb2.Sealed and info.nodeIds for info in loaded.values())
+            and sum(info.num_rows for info in loaded.values()) == expected_rows
+            and sum(info.num_rows for info in durable.values()) == expected_rows
+        ):
+            break
+        time.sleep(min(poll_interval, budget))
+    unwrap(GrpcHandler.load_collection)(
+        handler, collection_name, timeout=remaining(), context=context, _refresh=True, _async=True
+    )
+    while True:
+        progress = unwrap(GrpcHandler.get_loading_progress)(
+            handler, collection_name, timeout=remaining(), context=context, is_refresh=True
+        )
+        budget = remaining()
+        if progress >= 100:
+            return list(loaded.values())
+        time.sleep(min(poll_interval, budget))

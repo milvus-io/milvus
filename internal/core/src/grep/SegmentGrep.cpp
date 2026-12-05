@@ -16,12 +16,14 @@
 #include <limits>
 #include <cmath>
 #include <unordered_map>
+#include <utility>
 #include <nlohmann/json.hpp>
 #include "common/CGoCatch.h"
 #include "grep/Grep.h"
 #include "grep/IndexCondition.h"
-#include "log/Log.h"
+#include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
+#include "log/Log.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
@@ -30,6 +32,10 @@
 namespace milvus::grep {
 using namespace milvus::segcore;
 namespace {
+#ifdef MILVUS_GREP_TEST_HOOKS
+thread_local std::function<void()> batch_observer_for_testing;
+#endif
+
 void
 CheckArrow(const arrow::Status& status) {
     if (!status.ok()) {
@@ -529,6 +535,11 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
         return opt.max_scan_rows > 0 && scanned_rows >= opt.max_scan_rows;
     };
     while (begin < size && output.MatchedUnits() < opt.limit) {
+#ifdef MILVUS_GREP_TEST_HOOKS
+        if (batch_observer_for_testing) {
+            batch_observer_for_testing();
+        }
+#endif
         check();
         // Preserve complete input positions. NGRAM-rejected rows and NULLs
         // do not consume the threshold; Probe scans share the same counter.
@@ -714,6 +725,13 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     return result;
 }
 }  // namespace
+
+#ifdef MILVUS_GREP_TEST_HOOKS
+std::function<void()>
+SetSegmentGrepBatchObserverForTesting(std::function<void()> observer) {
+    return std::exchange(batch_observer_for_testing, std::move(observer));
+}
+#endif
 }  // namespace milvus::grep
 
 CStatus

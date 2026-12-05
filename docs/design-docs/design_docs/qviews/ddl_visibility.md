@@ -105,6 +105,14 @@ collection has no serving obligation, and release ends an existing obligation.
 Fresh loads consume the committed DataView. Cancellation and publication errors
 propagate to the DDL callback for retry.
 
+When Truncate retires a pending streaming flush group, sealed membership may
+already be empty. DataCoord persists the retirement intent, allocates a real
+streaming DataVersion even without a membership change, and stores that version
+in the terminal group. SN receives it through flush polling and persists it
+before acknowledging handoff. The callback's Refresh then joins the resulting
+serving version. Receipt replay and source GC retain the same version and the
+source until the acknowledgment and older-view lifetime fences are satisfied.
+
 DropPartition still needs a separate audit of its completion fence; this change
 does not claim to implement typed DDL Transform entries or its handoff wait.
 
@@ -151,15 +159,18 @@ with those fences, and persists `segments_applied` while keeping the job
 InProgress. A crash before that marker may replay the idempotent manifest update.
 After the marker, retries must not reapply Segment results or invalidate indexes.
 
-The worker then publishes the external source/spec through RootCoord, reconciles
-the committed DataView, and uses Coordinator's shared QueryView readiness fence.
+The worker then publishes the external source/spec through RootCoord, waits for
+the segment change group to commit, reconciles the committed DataView, and uses
+Coordinator's shared QueryView readiness fence. Publishing source/spec precedes
+the group wait so required stats and indexes can be built; the serving Refresh
+must follow the group commit so it cannot acknowledge the old empty snapshot.
 Readiness also checks each Segment's required Manifest version; Reopen must
 load refreshed deltalogs before acknowledging that version.
 Only after current serving views cover that publication (and optional index
 waiting completes) may the job report Finished/100%. Transient publication
 failures remain pending; remote waits happen outside the job lock. An unloaded
 collection has no handoff obligation. Legacy jobs without business-channel
-fences retain their original completion path for recovery compatibility.
+fences still join any producer group's publication before reporting completion.
 
 ## References
 

@@ -487,8 +487,13 @@ func TestSearchGroupByUnsupportedIndex(t *testing.T) {
 			mc, ctx, collName := prepareDataForUnsupportedIndexGroupBySearch(t, idx)
 			// groupBy search
 			queryVec := hp.GenSearchVectors(common.DefaultNq, common.DefaultDim, entity.FieldTypeFloatVector)
-			_, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithGroupByField(common.DefaultVarcharFieldName).WithANNSField(common.DefaultFloatVecFieldName))
-			common.CheckErr(t, err, false, "doesn't support")
+			var searchErr error
+			require.Eventually(t, func() bool {
+				_, searchErr = mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).
+					WithGroupByField(common.DefaultVarcharFieldName).WithANNSField(common.DefaultFloatVecFieldName).WithIgnoreGrowing(true))
+				return searchErr != nil
+			}, 30*time.Second, 100*time.Millisecond, "wait for sealed index execution after group publication")
+			common.CheckErr(t, searchErr, false, "doesn't support")
 		})
 	}
 }

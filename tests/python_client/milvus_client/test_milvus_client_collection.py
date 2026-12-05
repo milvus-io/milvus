@@ -6456,6 +6456,7 @@ class TestMilvusClientTruncateCollection(TestMilvusClientV2Base):
         rows = cf.gen_row_data_by_schema(nb=default_nb, schema=schema)
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
         result = self.query(client, collection_name, filter=default_search_exp, output_fields=["count(*)"])
         assert result[0][0].get("count(*)", -1) == default_nb
         seg = self.list_persistent_segments(client, collection_name)
@@ -6524,6 +6525,7 @@ class TestMilvusClientTruncateCollection(TestMilvusClientV2Base):
         rows = cf.gen_row_data_by_schema(nb=default_nb, schema=schema)
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
 
         result = self.query(client, collection_name, filter=default_search_exp, output_fields=["count(*)"])
         assert result[0][0].get("count(*)", -1) == default_nb
@@ -6556,6 +6558,7 @@ class TestMilvusClientTruncateCollection(TestMilvusClientV2Base):
         rows = cf.gen_row_data_by_schema(nb=default_nb, schema=schema)
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
         result = self.query(client, collection_name, filter=default_search_exp, output_fields=["count(*)"])
         assert result[0][0].get("count(*)", -1) == default_nb
         seg = self.list_persistent_segments(client, collection_name)
@@ -6578,6 +6581,7 @@ class TestMilvusClientTruncateCollection(TestMilvusClientV2Base):
         rows = cf.gen_row_data_by_schema(nb=default_nb, schema=schema)
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
+        self.wait_for_sealed_rows(client, collection_name, default_nb)
         result = self.query(client, collection_name, filter=default_search_exp, output_fields=[add_field_name])
         assert result[0][0].get(add_field_name, None) == add_field_default_value
         seg = self.list_persistent_segments(client, collection_name)

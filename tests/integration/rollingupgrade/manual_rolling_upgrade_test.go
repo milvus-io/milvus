@@ -142,6 +142,7 @@ func (s *ManualRollingUpgradeSuite) TestTransfer() {
 	}
 
 	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
+	s.WaitForPublishedSegments(ctx, dbName, collectionName)
 	mlog.Info(context.TODO(), "Create index done")
 
 	// load

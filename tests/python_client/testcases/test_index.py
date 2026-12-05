@@ -2811,6 +2811,8 @@ class TestBitmapIndex(TestcaseBase):
         # load refresh, ensure that loaded indexed segments
         self.collection_wrap.load(_refresh=True)
 
+        self.collection_wrap.wait_for_sealed_rows(nb)
+
         # check segment row number
         counts = [int(n.num_rows) for n in self.utility_wrap.get_query_segment_info(collection_name=collection_name)[0]]
         assert sum(counts) == nb, f"`{collection_name}` Segment row count:{sum(counts)} != insert:{nb}"
