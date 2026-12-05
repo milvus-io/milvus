@@ -12,8 +12,8 @@ func (m *messageImpl) setProperty(key, value string) {
 	m.properties.Set(key, value)
 }
 
-// AddPartialUpdateCAS stores CAS metadata in an insert builder before its body
-// is encrypted and marks the resulting message for transactional production.
+// AddPartialUpdateCAS stores CAS metadata in an Insert or Upsert builder before
+// its body is encrypted and marks the resulting message for CAS admission.
 func (b *mutableMesasgeBuilder[H, B]) AddPartialUpdateCAS(meta *messagespb.PartialUpdateCAS) error {
 	encoded, err := encodePartialUpdateCAS(meta)
 	if err != nil {

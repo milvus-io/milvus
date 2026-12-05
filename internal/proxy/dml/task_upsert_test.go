@@ -7683,6 +7683,7 @@ func TestPartialUpsertPublicErrorsDoNotRecoverCASRetry(t *testing.T) {
 	cas := streamingstatus.NewPartialUpdateRetryable("conflict")
 	require.True(t, isPartialUpdateCASRetry(cas))
 	require.False(t, isPartialUpdateCASRetry(nil))
+	require.False(t, isPartialUpdateCASRetry(streamingstatus.MarkAppendOutcomeUnknown(cas)))
 	for _, projected := range []error{merr.WrapErrCollectionPartialUpdateConflictErr(cas, "relative conflict"), conditionalExecutionError(cas)} {
 		require.False(t, isPartialUpdateCASRetry(projected))
 		require.Equal(t, projected, unwrapStreamingMutationError(streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: projected}}}, nil))
