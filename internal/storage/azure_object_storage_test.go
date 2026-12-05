@@ -332,6 +332,19 @@ func mockAzureCopyStatuses(
 }
 
 func TestAzureObjectStorage(t *testing.T) {
+	t.Run("cancel a delayed streaming read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		reader, err := NewBlobReader(ctx, &blockblob.Client{}, 0)
+		require.NoError(t, err)
+		patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, readCtx context.Context, _ *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
+			require.ErrorIs(t, readCtx.Err(), context.Canceled)
+			return blob.DownloadStreamResponse{}, readCtx.Err()
+		}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+		cancel()
+		_, err = reader.Read(make([]byte, 1))
+		require.ErrorIs(t, err, context.Canceled)
+	})
 	ctx := context.Background()
 	bucketName := Params.MinioCfg.BucketName.GetValue()
 	config := objectstorage.Config{
