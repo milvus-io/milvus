@@ -1117,11 +1117,11 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     ExecFMPatternCandidates(EvalCtx& context);
 
     void
-    PrefetchRawData() override;
+    PrefetchRawData(OpContext* ctx) override;
 
     template <typename T>
     void
-    PrefetchRawData();
+    PrefetchRawData(OpContext* ctx);
 
  private:
     std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr> expr_;

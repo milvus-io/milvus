@@ -70,11 +70,22 @@ class RawExprCacheAdapter final : public Expr {
     GetColumnInfo() const override;
 
     void
-    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
-                      prefetch_pool) override;
+    PrefetchAsync(
+        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
+        const folly::CancellationToken& token = {}) override;
 
     void
     WaitPrefetch() override;
+
+    void
+    CancelPrefetch() override {
+        prefetch_task_.Cancel();
+    }
+
+    void
+    DrainPrefetch() override {
+        prefetch_task_.CancelAndJoin();
+    }
 
     double
     PrefetchWaitMicros() const override;
@@ -109,7 +120,7 @@ class RawExprCacheAdapter final : public Expr {
     };
 
     void
-    EnsureLookup(bool on_prefetch_thread = false);
+    EnsureLookup();
 
     bool
     TryServeCacheHit(EvalCtx& context, VectorPtr& result);
@@ -136,7 +147,7 @@ class RawExprCacheAdapter final : public Expr {
     const bool enable_cache_write_;
     State state_;
     std::once_flag lookup_once_;
-    std::optional<folly::Future<folly::Unit>> prefetch_future_;
+    BestEffortPrefetchTask prefetch_task_;
 };
 
 // Called once after the existing expression optimization pass while the

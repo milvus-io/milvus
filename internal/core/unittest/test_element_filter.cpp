@@ -2840,8 +2840,14 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
         }
 
      private:
+        bool
+        MayBenefitFromPrefetch() const override {
+            // Exercise deferred prefetch even when the fixture is already warm.
+            return true;
+        }
+
         void
-        PrefetchRawData() override {
+        PrefetchRawData(OpContext*) override {
             prefetch_start_row_ = raw_data_prefetch_start_;
             ++prefetch_count_;
         }

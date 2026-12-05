@@ -221,4 +221,33 @@ IndexInventory::CreateIndexReader(milvus::OpContext* op_ctx,
     return reader;
 }
 
+index::IndexPtr
+IndexInventory::PeekIndex(const IndexKey& key) const {
+    const auto field_it = entries_.find(key.field_id);
+    if (field_it == entries_.end()) {
+        return nullptr;
+    }
+    const auto& field_entries = field_it->second;
+    const auto it = field_entries.find(key);
+    if (it == field_entries.end()) {
+        return nullptr;
+    }
+    return it->second->Peek();
+}
+
+bool
+IndexInventory::HasColdIndex(FieldId field_id) const {
+    const auto field_it = entries_.find(field_id);
+    if (field_it == entries_.end()) {
+        return false;
+    }
+    for (const auto& [key, entry] : field_it->second) {
+        auto index = entry->Peek();
+        if (!index || !index->IsCached()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace milvus::segcore

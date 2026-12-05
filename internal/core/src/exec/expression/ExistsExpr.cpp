@@ -72,9 +72,10 @@ EvaluateShreddedArrayExists(const std::string_view* values,
 }  // namespace
 
 void
-PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+PhyExistsFilterExpr::PrefetchJsonStatsPath(OpContext* ctx,
+                                           index::JsonKeyStats& stats,
                                            const std::string& pointer) const {
-    stats.PrefetchExistsColumns(op_ctx_, pointer);
+    stats.PrefetchExistsColumns(ctx, pointer);
 }
 
 void

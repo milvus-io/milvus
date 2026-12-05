@@ -42,6 +42,7 @@
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/OpContext.h"
+#include "mmap/ChunkPrefetch.h"
 #include "common/Span.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ColumnOffsetLookup.h"
@@ -150,6 +151,28 @@ class ChunkedColumnGroup {
                            ", num_chunks: " + std::to_string(num_chunks_));
         }
         return SemiInlineGet(slot->PinCells(op_ctx, chunk_ids));
+    }
+
+    void
+    PrefetchGroupChunks(milvus::OpContext* op_ctx,
+                        const std::vector<int64_t>& chunk_ids) {
+        if (chunk_ids.empty()) {
+            return;
+        }
+        auto slot = EnsureMaterialized(op_ctx);
+        for (auto chunk_id : chunk_ids) {
+            AssertInfo(chunk_id >= 0 && chunk_id < num_chunks_,
+                       "[StorageV2] chunk_id out of range: " +
+                           std::to_string(chunk_id) +
+                           ", num_chunks: " + std::to_string(num_chunks_));
+        }
+        PrefetchColdChunks(*slot, op_ctx, chunk_ids);
+    }
+
+    bool
+    AllCellsCached() const {
+        auto slot = GetSlotIfReady();
+        return slot && AllCacheCellsResident(*slot);
     }
 
     bool
@@ -531,7 +554,12 @@ class ProxyChunkColumn : public RawColumnBase {
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
                    const std::vector<int64_t>& chunk_ids) const override {
-        group_->GetGroupChunks(op_ctx, chunk_ids);
+        group_->PrefetchGroupChunks(op_ctx, chunk_ids);
+    }
+
+    bool
+    AllCellsCached() const override {
+        return group_->AllCellsCached();
     }
 
     bool

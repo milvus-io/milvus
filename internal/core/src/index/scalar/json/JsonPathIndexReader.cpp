@@ -272,6 +272,11 @@ JsonPathIndex::CancelWarmup() const {
     inner_->CancelWarmup();
 }
 
+bool
+JsonPathIndex::IsCached() const {
+    return inner_->IsCached();
+}
+
 JsonPathIndexReader::JsonPathIndexReader(
     std::shared_ptr<const JsonPathIndex> index, milvus::OpContext* op_ctx)
     : index_(std::move(index)),

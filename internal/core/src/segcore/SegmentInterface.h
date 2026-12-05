@@ -431,8 +431,18 @@ class SegmentInternalInterface : public SegmentInterface {
     PrefetchTimestamps(milvus::OpContext* op_ctx) const {
     }
 
-    virtual void
-    prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const {
+    // Query scheduling hint. Implementations must not initialize lazy resources.
+    virtual bool
+    MayBenefitFromPrefetch(FieldId, bool /*vector_search*/) const {
+        return type() != SegmentType::Growing;
+    }
+
+    // The returned work owns the captured resources and can outlive the segment.
+    virtual std::function<void(OpContext*)>
+    MakeVectorPrefetch(
+        FieldId field_id,
+        const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
+        return {};
     }
 
     // Apply field nullability to an already-initialized valid_result bitmap.

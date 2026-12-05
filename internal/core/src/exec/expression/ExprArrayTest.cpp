@@ -486,8 +486,8 @@ class ArrayEqualityCountingIndex final
     std::shared_ptr<size_t> callback_calls;
 
     void
-    Prefetch() const override {
-        reader_->Prefetch();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        reader_->Prefetch(ctx);
     }
 
     index::ReaderCaps

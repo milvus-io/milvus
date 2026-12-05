@@ -69,8 +69,8 @@ RawExprCacheAdapter::RawExprCacheAdapter(std::shared_ptr<SegmentExpr> input,
 }
 
 void
-RawExprCacheAdapter::EnsureLookup(bool on_prefetch_thread) {
-    std::call_once(lookup_once_, [this, on_prefetch_thread]() {
+RawExprCacheAdapter::EnsureLookup() {
+    std::call_once(lookup_once_, [this]() {
         state_.lookup_state = LookupState::Ineligible;
         try {
             if (!ExprResCacheManager::IsEnabled() || !input_->IsCacheable() ||
@@ -84,8 +84,7 @@ RawExprCacheAdapter::EnsureLookup(bool on_prefetch_thread) {
             // Path selection publishes the reader inspected by SupportsRawExprCache().
             if (segment == nullptr ||
                 !manager.CanCacheSegment(segment->type()) ||
-                input_->GetExecPath(on_prefetch_thread) !=
-                    ExprExecPath::RawData ||
+                input_->GetExecPath() != ExprExecPath::RawData ||
                 !input_->SupportsRawExprCache()) {
                 return;
             }
@@ -349,23 +348,23 @@ void
 RawExprCacheAdapter::Eval(EvalCtx& context, VectorPtr& result) {
     const bool has_offset_input = context.get_offset_input() != nullptr;
     SetHasOffsetInput(has_offset_input);
-    if (has_offset_input && !prefetch_future_) {
-        input_->SetHasOffsetInput(true);
-    }
-    WaitPrefetch();
     // A cache hit bypasses input_->Eval(), so mirror the offset mode that the
     // wrapped evaluator would otherwise record for its MoveCursor() guard.
+    JoinPrefetch(prefetch_task_);
     input_->SetHasOffsetInput(has_offset_input);
 
-    EnsureLookup();
+    WaitPrefetch();
     const bool had_hit = state_.lookup_state == LookupState::Hit;
     if (TryServeCacheHit(context, result)) {
         return;
     }
-    if (had_hit) {
+    if (had_hit && op_ctx_ != nullptr) {
         // Serving the private cached pair failed. Prefetch was skipped for
         // the hit, so prepare the real evaluator before falling back.
-        input_->PrefetchOnCurrentThread();
+        TryPrefetch([&] {
+            ScopedPrefetchOpContext prefetch(op_ctx_);
+            input_->PrefetchOnCurrentThread(prefetch);
+        });
     }
 
     if (state_.lookup_state != LookupState::Miss) {
@@ -474,22 +473,40 @@ RawExprCacheAdapter::GetColumnInfo() const {
 
 void
 RawExprCacheAdapter::PrefetchAsync(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
+    const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
+    const folly::CancellationToken& token) {
+    bool cached = false;
+    RunExprCacheBestEffort([&] {
+        if (input_->HasExprCacheIdentity()) {
+            cached = ExprResCacheManager::Instance().HasCachedResult(
+                input_->MakeExprCacheKey(input_->GetSignatureForRawExprCache()),
+                input_->GetActiveCount());
+        }
+    });
+    if (!cached && !input_->MayBenefitFromPrefetch()) {
+        return;
+    }
     auto self =
         std::static_pointer_cast<RawExprCacheAdapter>(shared_from_this());
-    prefetch_future_.emplace(folly::via(prefetch_pool.get(), [self]() {
-        if (self->op_ctx_ != nullptr &&
-            self->op_ctx_->cancellation_token.isCancellationRequested()) {
-            return;
-        }
-        self->EnsureLookup(/*on_prefetch_thread=*/true);
-        if (self->state_.lookup_state != LookupState::Hit) {
+    prefetch_task_.Start(
+        prefetch_pool, token, [self, cached](const auto& cancellation) {
+            if (self->op_ctx_ &&
+                self->op_ctx_->cancellation_token.isCancellationRequested()) {
+                return;
+            }
+            ScopedPrefetchOpContext prefetch(self->op_ctx_, cancellation);
+            self->input_->EnsureExecPathDetermined(prefetch.get());
+            self->EnsureLookup();
+            if (self->state_.lookup_state == LookupState::Hit ||
+                (cached && !self->input_->MayBenefitFromPrefetch())) {
+                return;
+            }
             const bool measure_prefetch =
                 self->state_.lookup_state == LookupState::Miss;
             // Measure where the work executes: WaitPrefetch() observes only
             // whatever wait remains when the Driver eventually joins it.
             const auto prefetch_start = std::chrono::steady_clock::now();
-            self->input_->PrefetchOnCurrentThread();
+            self->input_->PrefetchOnCurrentThread(prefetch);
             if (measure_prefetch) {
                 self->state_.prefetch_duration_us = std::max<int64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -497,17 +514,13 @@ RawExprCacheAdapter::PrefetchAsync(
                         .count(),
                     1);
             }
-        }
-    }));
+        });
 }
 
 void
 RawExprCacheAdapter::WaitPrefetch() {
-    if (prefetch_future_.has_value()) {
-        JoinPrefetch(prefetch_future_);
-    } else {
-        EnsureLookup();
-    }
+    JoinPrefetch(prefetch_task_);
+    EnsureLookup();
 
     if (state_.lookup_state != LookupState::Hit) {
         input_->WaitPrefetch();
