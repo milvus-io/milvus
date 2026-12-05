@@ -51,8 +51,8 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 		completed, wantErr bool
 	}{
 		{"complete", []int64{2, 3}, []int64{10, 20}, true, false},
-		{"missing", nil, []int64{10, 20}, false, false},
-		{"partial", []int64{2}, []int64{10}, false, false},
+		{"missing", nil, []int64{10, 20}, false, true},
+		{"partial", []int64{2}, []int64{10}, false, true},
 		{"negative", []int64{-1, 3}, []int64{10, 20}, false, true},
 		{"duplicate", []int64{2, 3}, []int64{10, 10}, false, true},
 	} {
@@ -265,13 +265,9 @@ func TestTwoStageSearchStreams(t *testing.T) {
 			}
 			service := &fakeViewQueryServiceClient{
 				searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-					if tc.completed {
-						require.Equal(t, []byte("optimized"), req.GetLegacyReq().GetSerializedExprPlan())
-						require.True(t, req.GetExecutionOptions().GetEnableExprCache())
-					} else {
-						require.Equal(t, []byte("original"), req.GetLegacyReq().GetSerializedExprPlan())
-						require.Nil(t, req.GetExecutionOptions())
-					}
+					require.True(t, tc.completed, "invalid filter statistics must not dispatch ANN")
+					require.Equal(t, []byte("optimized"), req.GetLegacyReq().GetSerializedExprPlan())
+					require.True(t, req.GetExecutionOptions().GetEnableExprCache())
 					return &fakeSearchStream{recv: recv}, nil
 				},
 			}
@@ -292,6 +288,10 @@ func TestTwoStageSearchStreams(t *testing.T) {
 			client := newShardViewQueryClient(1, planClient, service)
 			defer client.replicas.Close()
 			streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: request}, 1)
+			if !tc.completed {
+				require.ErrorContains(t, err, "counts for")
+				return
+			}
 			require.NoError(t, err)
 			require.Len(t, streams, 1)
 			defer streams[0].Close()

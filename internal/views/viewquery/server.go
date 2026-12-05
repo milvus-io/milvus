@@ -3,6 +3,7 @@ package viewquery
 import (
 	"context"
 	"io"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
@@ -118,20 +119,38 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 		return nil, err
 	}
 	defer tasks.Release()
+	var result *internalpb.SearchResults
 	if len(tasks.Tasks()) == 0 {
-		return emptySearchResults(searchReq), nil
+		result = emptySearchResults(searchReq)
+	} else {
+		scheduled := tasks
+		if req.GetExecutionOptions() != nil {
+			scheduled = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
+		}
+		executeTimer := workerQueryExecute.Begin()
+		result, err = s.scheduler.Search(ctx, scheduled)
+		executeTimer.End(err)
+		if err != nil {
+			return nil, err
+		}
 	}
-
-	if req.GetExecutionOptions() != nil {
-		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
-	}
-	executeTimer := workerQueryExecute.Begin()
-	result, err := s.scheduler.Search(ctx, tasks)
-	executeTimer.End(err)
-	if err != nil {
-		return nil, err
+	if req.GetExecutionOptions().GetFilterOnly() {
+		fillPrunedFilterCounts(result, tasks)
 	}
 	return result, nil
+}
+
+// FilterOnly reports cardinality for every planned sealed segment. A locally
+// pruned segment needs no physical search. Merged tasks may share result slices.
+func fillPrunedFilterCounts(result *internalpb.SearchResults, tasks SearchSegmentTasks) {
+	local, ok := tasks.(interface{ PrunedSegmentIDs() []int64 })
+	if !ok {
+		return
+	}
+	if ids := local.PrunedSegmentIDs(); len(ids) > 0 {
+		result.SealedSegmentIDsSearched = slices.Concat(result.SealedSegmentIDsSearched, ids)
+		result.FilterValidCounts = append(slices.Clip(result.FilterValidCounts), make([]int64, len(ids))...)
+	}
 }
 
 func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {

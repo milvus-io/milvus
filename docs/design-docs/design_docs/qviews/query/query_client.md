@@ -340,8 +340,9 @@ per-segment valid counts. It can reuse a cached predicate bitmap in the ANN roun
 cache retention is an optimization, never a correctness precondition.
 
 The client checks count/SegmentID correspondence, duplicate IDs, nonnegative
-counts and completeness against the planned sealed count. Missing statistics
-fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
+counts and completeness against the planned sealed count. QNs return a zero count
+for each locally pruned sealed segment, including when all are pruned. Missing
+or invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
 semantics. The hosting process supplies an initialized QueryHook through
 ViewQueryClientConfig.QueryHook. Proxy initializes the hook and owns its configuration watchers; QN propagates
