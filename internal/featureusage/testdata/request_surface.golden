@@ -990,6 +990,12 @@ field	milvus.proto.plan.BinaryRangeExpr.upper_template_variable_name
 field	milvus.proto.plan.BinaryRangeExpr.upper_value
 field	milvus.proto.plan.BloomFilterExpr.column_info
 field	milvus.proto.plan.BloomFilterExpr.filter_blob
+field	milvus.proto.plan.CalcDistanceSpec.distance_output_name
+field	milvus.proto.plan.CalcDistanceSpec.metric_type
+field	milvus.proto.plan.CalcDistanceSpec.ref_vector_type
+field	milvus.proto.plan.CalcDistanceSpec.ref_vectors
+field	milvus.proto.plan.CalcDistanceSpec.return_distance
+field	milvus.proto.plan.CalcDistanceSpec.vector_field_id
 field	milvus.proto.plan.CallExpr.function_name
 field	milvus.proto.plan.CallExpr.function_parameters
 field	milvus.proto.plan.ColumnExpr.info
@@ -1098,6 +1104,7 @@ field	milvus.proto.plan.QueryIteratorCursor.last_element_offset
 field	milvus.proto.plan.QueryIteratorCursor.last_int_pk
 field	milvus.proto.plan.QueryIteratorCursor.last_str_pk
 field	milvus.proto.plan.QueryPlanNode.aggregates
+field	milvus.proto.plan.QueryPlanNode.calc_distance
 field	milvus.proto.plan.QueryPlanNode.group_by_field_ids
 field	milvus.proto.plan.QueryPlanNode.is_count
 field	milvus.proto.plan.QueryPlanNode.limit
