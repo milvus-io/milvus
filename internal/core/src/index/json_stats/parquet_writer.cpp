@@ -30,16 +30,34 @@
 
 namespace milvus::index {
 
+namespace {
+
+// Returns the bytes `value` adds to the value buffer of `builder`: its size
+// for a string or binary builder, otherwise 0. An empty value is appended as
+// null and adds nothing.
+size_t
+VariableWidthBytes(const std::string& value,
+                   const arrow::ArrayBuilder& builder) {
+    const auto type_id = builder.type()->id();
+    return type_id == arrow::Type::STRING || type_id == arrow::Type::BINARY
+               ? value.size()
+               : 0;
+}
+
+}  // namespace
+
 JsonStatsParquetWriter::JsonStatsParquetWriter(
     std::shared_ptr<arrow::fs::FileSystem> fs,
     milvus_storage::StorageConfig& storage_config,
     size_t buffer_size,
     size_t batch_size,
-    std::shared_ptr<parquet::WriterProperties> writer_props)
+    std::shared_ptr<parquet::WriterProperties> writer_props,
+    size_t max_batch_bytes)
     : fs_(fs),
       storage_config_(storage_config),
       buffer_size_(buffer_size),
       batch_size_(batch_size),
+      max_batch_bytes_(max_batch_bytes),
       writer_props_(writer_props),
       unflushed_row_count_(0),
       all_row_count_(0) {
@@ -122,8 +140,10 @@ JsonStatsParquetWriter::WriteCurrentBatch() {
         return status;
     }
 
+    ++written_batch_count_;
     auto res = unflushed_row_count_;
     unflushed_row_count_ = 0;
+    unflushed_bytes_ = 0;
     return res;
 }
 
@@ -154,7 +174,9 @@ size_t
 JsonStatsParquetWriter::AddCurrentRow() {
     unflushed_row_count_++;
     all_row_count_++;
-    if (unflushed_row_count_ >= batch_size_) {
+    // Flush only between rows so every builder holds the same row count.
+    if (unflushed_row_count_ >= batch_size_ ||
+        unflushed_bytes_ >= max_batch_bytes_) {
         auto result = WriteCurrentBatch();
         AssertInfo(result.ok(),
                    "failed to write current json stats parquet batch: {}",
@@ -175,6 +197,7 @@ JsonStatsParquetWriter::AppendSharedRow(const uint8_t* data, size_t length) {
     } else {
         auto status = shared_builder->Append(data, length);
         AssertInfo(status.ok(), "failed to append binary data");
+        unflushed_bytes_ += length;
     }
 }
 
@@ -190,6 +213,7 @@ JsonStatsParquetWriter::AppendValue(const std::string& key,
     auto builder = it->second;
     auto ast = AppendDataToBuilder(value, builder);
     AssertInfo(ast.ok(), "failed to append data to builder");
+    unflushed_bytes_ += VariableWidthBytes(value, *builder);
 }
 
 void
@@ -206,6 +230,7 @@ JsonStatsParquetWriter::AppendRow(
         auto builder = it->second;
         auto status = AppendDataToBuilder(value, builder);
         AssertInfo(status.ok(), "failed to append data to builder");
+        unflushed_bytes_ += VariableWidthBytes(value, *builder);
     }
 
     AddCurrentRow();

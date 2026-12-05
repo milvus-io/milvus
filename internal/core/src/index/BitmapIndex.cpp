@@ -145,7 +145,7 @@ template <typename T>
 void
 BitmapIndex<T>::BuildWithFieldData(
     const std::vector<FieldDataPtr>& field_datas) {
-    int total_num_rows = 0;
+    size_t total_num_rows = 0;
     for (auto& field_data : field_datas) {
         total_num_rows += field_data->get_num_rows();
     }
@@ -209,7 +209,7 @@ BitmapIndex<T>::BuildArrayField(const std::vector<FieldDataPtr>& field_datas) {
 template <typename T>
 size_t
 BitmapIndex<T>::GetIndexDataSize() {
-    auto index_data_size = 0;
+    size_t index_data_size = 0;
     for (auto& pair : data_) {
         index_data_size += pair.second.getSizeInBytes() + sizeof(T);
     }
@@ -219,7 +219,7 @@ BitmapIndex<T>::GetIndexDataSize() {
 template <>
 size_t
 BitmapIndex<std::string>::GetIndexDataSize() {
-    auto index_data_size = 0;
+    size_t index_data_size = 0;
     for (auto& pair : data_) {
         index_data_size +=
             pair.second.getSizeInBytes() + pair.first.size() + sizeof(size_t);
@@ -448,7 +448,7 @@ BitmapIndex<T>::BuildOffsetCache() {
             bitsets_offsets_cache_.resize(total_num_rows_);
             for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
                 const auto& bits = it->second;
-                for (int i = 0; i < bits.size(); i++) {
+                for (size_t i = 0; i < bits.size(); i++) {
                     if (bits[i]) {
                         bitsets_offsets_cache_[i] = it;
                     }
@@ -526,8 +526,8 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
     std::filesystem::create_directories(
         std::filesystem::path(file_name).parent_path());
 
-    auto file_offset = 0;
-    std::map<T, std::pair<int32_t, int32_t>> bitmaps;
+    size_t file_offset = 0;
+    std::map<T, std::pair<size_t, size_t>> bitmaps;
     {
         auto file_writer = storage::FileWriter(
             file_name, storage::io::GetPriorityFromLoadPriority(priority));
@@ -544,7 +544,7 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
             }
 
             // convert roaring vaule to frozen mode
-            int32_t frozen_size = value.getFrozenSizeInBytes();
+            size_t frozen_size = value.getFrozenSizeInBytes();
             auto aligned_size =
                 ((frozen_size + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
             std::vector<uint8_t> buf(aligned_size, 0);
