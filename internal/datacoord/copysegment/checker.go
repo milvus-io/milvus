@@ -110,6 +110,12 @@ type Checker struct {
 
 	closeOnce sync.Once     // Ensures Close is called only once
 	closeChan chan struct{} // Channel for signaling shutdown
+
+	// fallbackCleanupDeadlines holds in-memory GC deadlines for pinned terminal jobs
+	// whose CleanupTs could not be persisted after their snapshot pin became inactive
+	// (e.g. etcd NOSPACE rejects PUTs while still permitting DELETEs). This guarantees
+	// a terminal-state visibility window without blocking DELETE-based GC indefinitely.
+	fallbackCleanupDeadlines map[int64]time.Time
 }
 
 // NewCopySegmentChecker creates a new copy segment job checker.
@@ -893,6 +899,36 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
+	// Retry releasing any lingering snapshot pin if the initial unpin failed
+	// or DataCoord restarted after persisting the terminal state. Already-released
+	// pins fast-path out in memory without writing to catalog.
+	if job.GetPinId() > 0 && c.SnapshotSource != nil {
+		if unpinCollID, unpinName, remaining, err := c.SnapshotSource.UnpinSnapshot(c.Ctx, job.GetPinId()); err != nil {
+			if c.SnapshotSource.IsPinActive(job.GetPinId()) {
+				mlog.Warn(c.Ctx, "failed to unpin active source snapshot pin for terminal job, will retry on next tick",
+					mlog.FieldJobID(job.GetJobId()),
+					mlog.Int64("pinID", job.GetPinId()),
+					mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+					mlog.String("snapshot", job.GetSnapshotName()),
+					mlog.Err(err))
+				return
+			}
+			mlog.Warn(c.Ctx, "failed to unpin expired or missing source snapshot pin for terminal job, continuing GC",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Err(err))
+		} else if unpinName != "" {
+			SetSnapshotActivePinsGauge(unpinCollID, unpinName, remaining)
+			mlog.Info(c.Ctx, "unpinned source snapshot for terminal job on checker retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Int("remainingPins", remaining))
+		}
+	}
 	if job.(*Job).GetCreatesCollection() {
 		for _, mapping := range job.GetIdMappings() {
 			segment := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())
@@ -905,7 +941,35 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		}
 	}
 
-	cleanupTime := tsoutil.PhysicalTime(job.GetCleanupTs())
+	var cleanupTime time.Time
+	if job.GetPinId() > 0 && job.GetCleanupTs() == 0 {
+		// Terminal state is now visible (pin released or expired), so start the
+		// GC retention countdown now instead of deleting the job in the same tick.
+		if c.CopyMeta != nil {
+			if err := c.CopyMeta.UpdateJob(c.Ctx, job.GetJobId(), UpdateCopyJobCleanupTs()); err == nil {
+				delete(c.fallbackCleanupDeadlines, job.GetJobId())
+				return
+			} else {
+				mlog.Warn(c.Ctx, "failed to persist cleanup ts for terminal job, using in-memory retention deadline",
+					mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+			}
+		}
+		if c.fallbackCleanupDeadlines == nil {
+			c.fallbackCleanupDeadlines = make(map[int64]time.Time)
+		}
+		deadline, ok := c.fallbackCleanupDeadlines[job.GetJobId()]
+		if !ok {
+			dur := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+			deadline = time.Now().Add(dur)
+			c.fallbackCleanupDeadlines[job.GetJobId()] = deadline
+			return
+		}
+		cleanupTime = deadline
+	} else {
+		delete(c.fallbackCleanupDeadlines, job.GetJobId())
+		cleanupTime = tsoutil.PhysicalTime(job.GetCleanupTs())
+	}
+
 	if time.Now().After(cleanupTime) {
 		log := mlog.With(mlog.FieldJobID(job.GetJobId()))
 		GCRetention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
@@ -965,6 +1029,7 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			log.Warn(c.Ctx, "failed to remove copy segment job", mlog.Err(err))
 			return
 		}
+		delete(c.fallbackCleanupDeadlines, job.GetJobId())
 		log.Info(c.Ctx, "copy segment job removed")
 	}
 }
