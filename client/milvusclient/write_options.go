@@ -223,6 +223,11 @@ func (opt *columnBasedDataOption) processInsertColumns(colSchema *entity.Schema,
 				return nil, 0, fmt.Errorf("params column %s vector dim %d not match collection definition, which has dim of %s", field.Name, dim, field.TypeParams[entity.TypeParamDim])
 			}
 		}
+		if field.DataType == entity.FieldTypeDecimal {
+			if err := checkDecimalColumn(field, col); err != nil {
+				return nil, 0, err
+			}
+		}
 	}
 
 	// missing field shall be checked in server side
@@ -1005,4 +1010,23 @@ func NewDeleteOption(collectionName string) *deleteOption {
 		collectionName: collectionName,
 		templateParams: make(map[string]any),
 	}
+}
+
+// checkDecimalColumn rejects a Decimal column whose precision/scale differ
+// from the collection schema, before any request is sent. Values were already
+// validated against the column's spec when they were added.
+func checkDecimalColumn(field *entity.Field, col column.Column) error {
+	spec, err := field.GetDecimalSpec()
+	if err != nil {
+		return err
+	}
+	decimalCol, ok := col.(*column.ColumnDecimal)
+	if !ok {
+		return fmt.Errorf("param column %s must be a *column.ColumnDecimal, got %T", col.Name(), col)
+	}
+	if decimalCol.Spec() != spec {
+		return fmt.Errorf("param column %s is Decimal(%d, %d) but collection field definition is Decimal(%d, %d)",
+			col.Name(), decimalCol.Spec().Precision, decimalCol.Spec().Scale, spec.Precision, spec.Scale)
+	}
+	return nil
 }
