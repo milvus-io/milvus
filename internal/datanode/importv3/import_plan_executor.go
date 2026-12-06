@@ -10,9 +10,10 @@ package importv3
 
 import (
 	"context"
-	"io"
+	"fmt"
+	"os"
 	"path"
-	"runtime"
+	"path/filepath"
 	"strconv"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -21,7 +22,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -109,16 +109,7 @@ func executeImportPlan(
 	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
 	fragments := plan.GetFragments()
 	bufferSize := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	fragmentReaders := make([]storage.RecordReader, len(fragments))
-	closeReaders := func() {
-		for _, r := range fragmentReaders {
-			if r != nil {
-				_ = r.Close()
-			}
-		}
-	}
-	defer closeReaders()
-
+	perReaderBudget := bufferSize
 	if len(fragments) > 0 {
 		factor := max(int64(1), paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64())
 		maxReaderBuf := paramtable.Get().DataNodeCfg.SortReadBufferSize.GetAsSize()
@@ -131,101 +122,59 @@ func executeImportPlan(
 		if totalInputBytes > 0 {
 			readBasis = min(totalInputBytes, targetSize)
 		}
-		sharedPerReaderBudget := readBasis / (factor * int64(len(fragments)))
-
-		openGroup, groupCtx := errgroup.WithContext(ctx)
-		openGroup.SetLimit(runtime.GOMAXPROCS(0))
-		for i, ref := range fragments {
-			spec := storage.ImportFragmentReaderSpec{
-				Path:         ref.GetPath(),
-				Rows:         ref.GetRows(),
-				LogicalBytes: ref.GetLogicalBytes(),
-			}
-			readerTarget := sharedPerReaderBudget
-			if ref.GetLogicalBytes() > 0 && ref.GetLogicalBytes() < readerTarget {
-				readerTarget = ref.GetLogicalBytes()
-			}
-			perReaderBudget := max(int64(32<<20), readerTarget)
-			if maxReaderBuf > 0 {
-				perReaderBudget = min(perReaderBudget, maxReaderBuf)
-			}
-			openGroup.Go(func() error {
-				reader, err := storage.NewImportFragmentRecordReader(
-					groupCtx,
-					spec,
-					fragmentSchema,
-					storage.WithStorageConfig(req.GetStorageConfig()),
-					storage.WithPluginContext(pluginContext),
-					storage.WithBufferSize(perReaderBudget),
-				)
-				if err != nil {
-					return err
-				}
-				defer reader.Close()
-				var recs []storage.Record
-				releaseRecs := func() {
-					for _, rec := range recs {
-						if rec != nil {
-							rec.Release()
-						}
-					}
-				}
-				for {
-					rec, err := reader.Next()
-					if err == io.EOF {
-						break
-					}
-					if err != nil {
-						releaseRecs()
-						return err
-					}
-					rec.Retain()
-					recs = append(recs, rec)
-				}
-				fragmentReaders[i] = storage.NewSimpleRecordsReader(recs)
-				return nil
-			})
-		}
-		if err := openGroup.Wait(); err != nil {
-			return nil, err
+		fanIn := max(int64(1), int64(plan.GetFanIn()))
+		effectiveReaders := min(int64(len(fragments)), fanIn)
+		perReaderBudget = max(int64(32<<20), readBasis/(factor*effectiveReaders))
+		if maxReaderBuf > 0 {
+			perReaderBudget = min(perReaderBudget, maxReaderBuf)
 		}
 	}
-
+	sources := make([]Source, 0, len(fragments))
+	for _, ref := range fragments {
+		source, err := SourceFromFragment(
+			ref,
+			fragmentSchema,
+			perReaderBudget,
+			req.GetStorageConfig(),
+			pluginContext,
+		)
+		if err != nil {
+			return nil, err
+		}
+		sources = append(sources, source)
+	}
 	var writer storage.BinlogRecordWriter
-	lazyOut := &lazyBinlogRecordWriter{
-		open: func() (storage.BinlogRecordWriter, error) {
-			w, err := storage.NewBinlogRecordWriter(
-				ctx,
-				plan.GetCollectionId(),
-				plan.GetPartitionId(),
-				segmentID,
-				segmentSchema,
-				logAllocator,
-				uint64(paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsInt64()),
-				plan.GetRows(),
-				writerOptions...,
-			)
-			if err == nil {
-				writer = w
-			}
-			return w, err
+	finalWriter := func(_ context.Context) (storage.RecordWriter, error) {
+		if writer != nil {
+			return writer, nil
+		}
+		writer, err = storage.NewBinlogRecordWriter(
+			ctx,
+			plan.GetCollectionId(),
+			plan.GetPartitionId(),
+			segmentID,
+			segmentSchema,
+			logAllocator,
+			uint64(paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsInt64()),
+			plan.GetRows(),
+			writerOptions...)
+		return writer, err
+	}
+	executor := &MergeExecutor{
+		FanIn: int(plan.GetFanIn()), BatchSize: uint64(bufferSize),
+		Schema: fragmentSchema, SortFields: sortFields,
+		FinalWriter: func(output storage.RecordWriter) storage.RecordWriter {
+			return newImportV3FinalWriter(ctx, output, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
 		},
+		Intermediate: newImportV3IntermediateFactory(req, 0, fragmentSchema),
 	}
-	output := newImportV3FinalWriter(ctx, lazyOut, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
-	mergedRows, err := storage.MergeSort(uint64(bufferSize), fragmentSchema, fragmentReaders, output, nil, sortFields)
-	rows := int64(mergedRows)
+	// The merge intermediates live on local disk; drop them with the task.
+	defer func() {
+		_ = os.RemoveAll(importV3MergeLocalRunDir(req.GetJobId(), req.GetTaskId(), req.GetRunId()))
+	}()
+	rows, err := executor.Execute(ctx, sources, finalWriter)
 	if err != nil {
-		if aborter, ok := writer.(interface{ Abort() }); ok {
-			aborter.Abort()
-		} else if writer != nil {
-			_ = writer.Close()
-		}
 		return nil, err
-	}
-	if writer != nil {
-		if err := writer.Close(); err != nil {
-			return nil, err
-		}
 	}
 	segmentResult := &datapb.ImportTaskV3Result{Rows: rows}
 	if writer != nil {
@@ -367,37 +316,6 @@ func importV3Groups(schema *schemapb.CollectionSchema, specs []*importv3pb.Colum
 	return groups, nil
 }
 
-// lazyBinlogRecordWriter opens the underlying segment writer on the first non-empty write.
-type lazyBinlogRecordWriter struct {
-	open   func() (storage.BinlogRecordWriter, error)
-	writer storage.BinlogRecordWriter
-}
-
-func (w *lazyBinlogRecordWriter) Write(record storage.Record) error {
-	if w.writer == nil {
-		opened, err := w.open()
-		if err != nil {
-			return err
-		}
-		w.writer = opened
-	}
-	return w.writer.Write(record)
-}
-
-func (w *lazyBinlogRecordWriter) GetWrittenUncompressed() uint64 {
-	if w.writer == nil {
-		return 0
-	}
-	return w.writer.GetWrittenUncompressed()
-}
-
-func (w *lazyBinlogRecordWriter) Close() error {
-	if w.writer == nil {
-		return nil
-	}
-	return w.writer.Close()
-}
-
 type importV3FinalWriter struct {
 	ctx          context.Context
 	output       storage.RecordWriter
@@ -476,4 +394,35 @@ func (w *importV3FinalWriter) GetWrittenUncompressed() uint64 {
 
 func (w *importV3FinalWriter) Close() error {
 	return w.output.Close()
+}
+
+func (w *importV3FinalWriter) Abort() {
+	if aborter, ok := w.output.(interface{ Abort() }); ok {
+		aborter.Abort()
+		return
+	}
+	_ = w.output.Close()
+}
+
+func newImportV3IntermediateFactory(req *datapb.ImportTaskV3Request, segmentIndex int, schema *schemapb.CollectionSchema) IntermediateWriterFactory {
+	mergeDir := importV3MergeLocalDir(req.GetJobId(), req.GetTaskId(), req.GetRunId(), segmentIndex)
+	return func(_ context.Context, round, group int) (storage.RecordWriter, func(int64) (Source, error), error) {
+		intermediatePath := filepath.Join(mergeDir, fmt.Sprintf("%d_%d.arrow", round, group))
+		writer, err := newLocalFragmentWriter(intermediatePath, schema)
+		if err != nil {
+			return nil, nil, err
+		}
+		commit := func(rows int64) (Source, error) {
+			if rows <= 0 || writer.GetWrittenRowNum() != rows {
+				return Source{}, merr.WrapErrDataIntegrityMsg("ImportTaskV3 intermediate rows mismatch: writer=%d merge=%d", writer.GetWrittenRowNum(), rows)
+			}
+			return Source{
+				ID: intermediatePath, Rows: rows,
+				Open: func(_ context.Context) (storage.RecordReader, error) {
+					return newLocalFragmentReader(intermediatePath, schema)
+				},
+			}, nil
+		}
+		return writer, commit, nil
+	}
 }

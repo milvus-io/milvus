@@ -986,6 +986,7 @@ func TestExecuteReshardPlanDetachesConcurrentFragmentWrites(t *testing.T) {
 // Hold every fragment write open until the task reads and dispatches all six.
 func TestExecuteReshardPlanPrefetchesReadDuringFlush(t *testing.T) {
 	initReshardPipelineParams(t)
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.Key, "6")
 	unit := paramtable.Get().DataNodeCfg.WorkerSlotUnit.Key
 	paramtable.Get().Save(unit, "1024")
 	t.Cleanup(func() { paramtable.Get().Reset(unit) })

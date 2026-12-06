@@ -123,13 +123,9 @@ func (p *preImportV3Task) GetTaskSlot() int64 {
 	return 1
 }
 
-// GetTaskResource prices the count-only preimport at one base read buffer per
-// file, as the V2 preimport is priced. The worker counts every file of the task
-// at once, and a JSON or CSV file is scanned through a reader with a
-// dataNode.import.readBufferSizeInMB buffer. Parquet, numpy and backup files
-// hold no buffer, so they are over-priced; the price looks only at the task's
-// own file count, without resolving the files. A CSV reader checks its buffer
-// every few rows and can overshoot it; that is not modeled.
+// GetTaskResource prices preimport using bounded input size when file sizes
+// are known, falling back to one base read buffer per file when sizes are not
+// yet measured (Pending state).
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 	var inputBytes int64
 	for _, stat := range p.GetV3FileStats() {
@@ -138,6 +134,10 @@ func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 		} else if size := stat.GetFileSize(); size > 0 {
 			inputBytes += size
 		}
+	}
+	if inputBytes <= 0 {
+		base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+		return taskresource.PreImport(int64(len(p.GetV3FileStats())) * base)
 	}
 	return taskresource.PreImport(taskresource.BoundedSegmentMemory(inputBytes, 0))
 }

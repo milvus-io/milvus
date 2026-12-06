@@ -182,9 +182,9 @@ KmeansClustering::ReadTrainingSamples(
         if (mit != manifest_paths.end() && !mit->second.empty()) {
             const auto data_type = static_cast<DataType>(
                 file_manager_context_.fieldDataMeta.field_schema.data_type());
-            const auto element_type = static_cast<DataType>(
-                file_manager_context_.fieldDataMeta.field_schema
-                    .element_type());
+            const auto element_type =
+                static_cast<DataType>(file_manager_context_.fieldDataMeta
+                                          .field_schema.element_type());
             int64_t copied = 0;
             const int64_t expected = sample.rows * row_bytes;
             uint8_t* target = destination + sample.offset * row_bytes;
@@ -356,9 +356,7 @@ KmeansClustering::StreamingAssignandUpload(
              path,
              data = std::move(encoded)]() mutable {
                 manager->Write(
-                    path,
-                    reinterpret_cast<uint8_t*>(data.data()),
-                    data.size());
+                    path, reinterpret_cast<uint8_t*>(data.data()), data.size());
             }));
         return size;
     };
@@ -393,8 +391,8 @@ KmeansClustering::StreamingAssignandUpload(
         std::copy_n(ids, rows, mapping);
     };
 
-    const int64_t assign_buffer_bytes = std::max<int64_t>(
-        4LL << 20, DEFAULT_FIELD_MAX_MEMORY_LIMIT / 4);
+    const int64_t assign_buffer_bytes =
+        std::max<int64_t>(4LL << 20, DEFAULT_FIELD_MAX_MEMORY_LIMIT / 4);
     const int64_t row_bytes = dim * sizeof(T);
     for (const auto segment_id : segment_ids) {
         const auto rows = num_rows.at(segment_id);
@@ -411,12 +409,12 @@ KmeansClustering::StreamingAssignandUpload(
         if (const auto remaining = rows - prefix_rows; remaining > 0) {
             const auto mit = manifest_paths.find(segment_id);
             if (mit != manifest_paths.end() && !mit->second.empty()) {
-                const auto data_type = static_cast<DataType>(
-                    file_manager_context_.fieldDataMeta.field_schema
-                        .data_type());
-                const auto element_type = static_cast<DataType>(
-                    file_manager_context_.fieldDataMeta.field_schema
-                        .element_type());
+                const auto data_type =
+                    static_cast<DataType>(file_manager_context_.fieldDataMeta
+                                              .field_schema.data_type());
+                const auto element_type =
+                    static_cast<DataType>(file_manager_context_.fieldDataMeta
+                                              .field_schema.element_type());
                 int64_t offset = prefix_rows;
                 int64_t assigned_rows = 0;
                 storage::IterateFieldDataFromManifest(
@@ -457,8 +455,7 @@ KmeansClustering::StreamingAssignandUpload(
                 int64_t assigned_rows = 0;
                 int64_t offset = prefix_rows;
                 for (size_t i = 0; i < files.size(); i += batch_files) {
-                    const size_t end =
-                        std::min(files.size(), i + batch_files);
+                    const size_t end = std::min(files.size(), i + batch_files);
                     Config file_config;
                     file_config[INSERT_FILES_KEY] = std::vector<std::string>(
                         files.begin() + i, files.begin() + end);

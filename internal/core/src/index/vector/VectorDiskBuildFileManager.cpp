@@ -473,20 +473,18 @@ VectorDiskBuildFileManager::VectorDiskBuildFileManager(
 void
 VectorDiskBuildFileManager::SetFileLoader(
     std::function<void(const std::string&)> loader) {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(loader_mutex_);
     file_loader_ = std::move(loader);
 }
 
 bool
 VectorDiskBuildFileManager::LoadFile(const std::string& filename) {
     try {
-        std::function<void(const std::string&)> loader;
         {
-            std::lock_guard lock(mutex_);
-            loader = file_loader_;
-        }
-        if (loader) {
-            loader(filename);
+            std::lock_guard lock(loader_mutex_);
+            if (file_loader_) {
+                file_loader_(filename);
+            }
         }
         std::error_code error;
         const bool exists = std::filesystem::is_regular_file(filename, error);

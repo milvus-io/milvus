@@ -23,17 +23,45 @@ import (
 )
 
 // OutputCommits tracks finalization of independent, already submitted outputs.
-// Producers seal outputs, then Wait joins every close, even on error,
-// and returns results in submission order only when all manifests succeeded.
+// Producers seal outputs (bounded by an optional per-instance concurrency
+// semaphore configured via SetLimit), then Wait joins every close, even on
+// error, and returns results in submission order only when all manifests
+// succeeded.
 type OutputCommits[T any] struct {
 	mu      sync.Mutex
+	sem     chan struct{}
 	commits []*conc.Future[T]
+}
+
+// SetLimit bounds concurrent Seal close callbacks to limit when limit > 0,
+// or disables the internal semaphore when limit <= 0.
+func (o *OutputCommits[T]) SetLimit(limit int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if limit > 0 {
+		o.sem = make(chan struct{}, limit)
+	} else {
+		o.sem = nil
+	}
 }
 
 func (o *OutputCommits[T]) Seal(closeOutput func() (T, error)) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.commits = append(o.commits, conc.Go(closeOutput))
+	sem := o.sem
+	o.mu.Unlock()
+
+	if sem != nil {
+		sem <- struct{}{}
+	}
+	fut := conc.Go(func() (T, error) {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		return closeOutput()
+	})
+	o.mu.Lock()
+	o.commits = append(o.commits, fut)
+	o.mu.Unlock()
 }
 
 func (o *OutputCommits[T]) Wait() ([]T, error) {

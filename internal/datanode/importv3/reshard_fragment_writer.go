@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -46,6 +47,7 @@ type fragmentWriter struct {
 
 	spec  *writeSpec
 	spill *SpillManager
+	sem   chan struct{}
 	// Cut input belongs to its bucket worker until sorting and submission
 	// finish. Storage retains the submitted Arrow buffers until the write completes.
 	inflight atomic.Int64
@@ -53,32 +55,52 @@ type fragmentWriter struct {
 
 func newFragmentWriter(ctx context.Context, spec *writeSpec, spill *SpillManager) *fragmentWriter {
 	writeCtx, cancel := context.WithCancel(ctx)
+	concurrency := max(int64(1), paramtable.Get().DataCoordCfg.ReshardFlushConcurrency.GetAsInt64())
 	return &fragmentWriter{
 		ctx:    writeCtx,
 		cancel: cancel,
 		spec:   spec,
 		spill:  spill,
+		sem:    make(chan struct{}, concurrency),
 	}
 }
 
 // The bucket owner sorts the cut and submits its Arrow data before returning.
 // Only finalization runs detached. Storage owns the submitted input from here.
 func (w *fragmentWriter) dispatch(channel, partition int, input fragmentInput, seq int64) error {
-	defer input.releaseRecords()
-	defer w.spill.Release(input.ranges())
-	defer w.inflight.Add(-input.accounted)
+	releaseInput := func() {
+		input.releaseRecords()
+		w.spill.Release(input.ranges())
+		w.inflight.Add(-input.accounted)
+	}
 	if err := w.Err(); err != nil {
+		releaseInput()
 		return err
 	}
 	if err := w.ctx.Err(); err != nil {
+		releaseInput()
 		return err
+	}
+	select {
+	case w.sem <- struct{}{}:
+	case <-w.ctx.Done():
+		releaseInput()
+		return w.ctx.Err()
 	}
 	start := time.Now()
 	finish, err := prepareFragment(w.spec, w.spill, channel, partition, input, seq)
+	input.releaseRecords()
+	w.spill.Release(input.ranges())
 	if err != nil {
+		<-w.sem
+		w.inflight.Add(-input.accounted)
 		return err
 	}
 	w.commits.Seal(func() (*fragmentOutcome, error) {
+		defer func() {
+			<-w.sem
+			w.inflight.Add(-input.accounted)
+		}()
 		outcome, err := finish()
 		w.mu.Lock()
 		defer w.mu.Unlock()

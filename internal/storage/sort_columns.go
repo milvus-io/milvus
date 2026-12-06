@@ -98,10 +98,10 @@ func gatherSortColumn(records []Record, indices []rowIndex, rb *RecordBuilder, c
 	builder := rb.builders[colIdx]
 	defaults := rb.defaults[colIdx]
 	chunks := make([]arrow.Array, len(records))
-	// The existing value appender resolves schema defaults and validates list
-	// children. Preserve those semantics for columns that require them.
-	canTake := builder.Type().ID() != arrow.LIST
 	var size uint64
+	var targetCol arrow.Array
+	mixedNonNull := false
+	hasNulls := false
 	for i, record := range records {
 		col := record.Column(field.GetFieldID())
 		if col == nil || col.Len() != record.Len() {
@@ -109,10 +109,39 @@ func gatherSortColumn(records []Record, indices []rowIndex, rb *RecordBuilder, c
 		}
 		chunks[i] = col
 		size += calculateActualDataSize(col)
+		if col.NullN() != 0 {
+			hasNulls = true
+		}
+		if col.Len() > 0 && col.NullN() < col.Len() {
+			if !mixedNonNull {
+				if targetCol == nil {
+					targetCol = col
+				} else if !arrow.TypeEqual(col.DataType(), targetCol.DataType()) {
+					targetCol = nil
+					mixedNonNull = true
+				}
+			}
+		}
+	}
+	if targetCol == nil && len(chunks) > 0 {
+		targetCol = chunks[0]
+	}
+	if targetCol != nil {
 		var mixed bool
-		builder, mixed = rb.syncTextBuilder(colIdx, col)
-		if mixed || !arrow.TypeEqual(col.DataType(), builder.Type()) || (defaults.value != nil && col.NullN() != 0) {
-			canTake = false
+		builder, mixed = rb.syncTextBuilder(colIdx, targetCol)
+		if mixed {
+			// Fall back to row-by-row append.
+		}
+	}
+	// The existing value appender resolves schema defaults and validates list
+	// children. Preserve those semantics for columns that require them.
+	canTake := builder.Type().ID() != arrow.LIST && !(defaults.value != nil && hasNulls)
+	if canTake {
+		for _, col := range chunks {
+			if !arrow.TypeEqual(col.DataType(), builder.Type()) {
+				canTake = false
+				break
+			}
 		}
 	}
 	if canTake && size < math.MaxInt32 {
@@ -152,7 +181,12 @@ appendRows:
 	}()
 	var written uint64
 	for _, idx := range indices {
-		n, err := appendValueAt(builder, chunks[idx.ri], int(idx.i), field, defaults)
+		chunk := chunks[idx.ri]
+		if field.GetDataType() == schemapb.DataType_Text && !arrow.TypeEqual(chunk.DataType(), builder.Type()) && chunk.IsNull(int(idx.i)) && defaults.value == nil {
+			builder.AppendNull()
+			continue
+		}
+		n, err := appendValueAt(builder, chunk, int(idx.i), field, defaults)
 		if err != nil {
 			return nil, err
 		}

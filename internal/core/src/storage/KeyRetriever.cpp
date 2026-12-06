@@ -6,10 +6,13 @@
 #include <mutex>
 
 #include "arrow/io/caching.h"
+#include "arrow/status.h"
 #include "common/EasyAssert.h"
 #include "fmt/format.h"
 #include "glog/logging.h"
 #include "log/Log.h"
+#include "milvus-storage/common/extend_status.h"
+#include "parquet/exception.h"
 #include "parquet/properties.h"
 #include "storage/PluginLoader.h"
 #include "storage/plugin/PluginInterface.h"
@@ -71,17 +74,32 @@ KeyRetriever::KeyRetriever(const CPluginContext* context) {
 
 std::string
 KeyRetriever::GetKey(const std::string& key_metadata) {
+    // Parquet C++ catches only ParquetStatusException / ParquetException inside
+    // async reader tasks; throwing SegcoreError there escapes into Folly's
+    // ThreadPoolExecutor and leaves the Arrow future unresolved.
     auto context = DecodeKeyMetadata(key_metadata);
     if (!context) {
-        ThrowInfo(ErrorCode::DataFormatBroken, "invalid encryption metadata");
+        throw ::parquet::ParquetStatusException(
+            ::arrow::Status::Invalid("invalid encryption metadata")
+                .WithDetail(std::make_shared<
+                            milvus_storage::ExtendStatusDetail>(
+                    milvus_storage::ExtendStatusCode::PackedFileCorrupted)));
     }
     auto plugin = PluginLoader::GetInstance().getCipherPlugin();
-    AssertInfo(plugin != nullptr, "cipher plugin not found");
+    if (!plugin) {
+        throw ::parquet::ParquetStatusException(
+            ::arrow::Status::Invalid("cipher plugin not found"));
+    }
     if (has_keyset_ && context->ez_id != bound_ez_id_) {
-        ThrowInfo(ErrorCode::InvalidParameter,
-                  "file encryption zone {} does not match bound keyset zone {}",
-                  context->ez_id,
-                  bound_ez_id_);
+        throw ::parquet::ParquetStatusException(
+            ::arrow::Status::Invalid(
+                fmt::format("file encryption zone {} does not match bound "
+                            "keyset zone {}",
+                            context->ez_id,
+                            bound_ez_id_))
+                .WithDetail(
+                    std::make_shared<milvus_storage::ExtendStatusDetail>(
+                        milvus_storage::ExtendStatusCode::PackedInvalidArgs)));
     }
     auto decryptor =
         has_keyset_ ? plugin->GetDecryptorForKeyset(context->ez_id,
@@ -92,8 +110,8 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
                                            context->collection_id,
                                            std::string(context->key));
     if (!decryptor) {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "cipher plugin returned no decryptor");
+        throw ::parquet::ParquetStatusException(::arrow::Status::NotImplemented(
+            "cipher plugin returned no decryptor"));
     }
     return decryptor->GetKey();
 }

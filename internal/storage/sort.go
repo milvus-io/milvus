@@ -76,7 +76,6 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	})
 }
 
-
 func sortRecords(rr []RecordReader, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
 	write func([]Record, []rowIndex, func()) (time.Duration, error),
 ) (int, *SortTimings, error) {

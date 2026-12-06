@@ -111,10 +111,10 @@ func TestImportTaskResource(t *testing.T) {
 	}})
 	assert.Equal(t, taskresource.Import(base+base/2, 0), smallFiles.GetTaskResource())
 
-	// Pre-import with unknown file sizes falls back to 2 * SegmentMaxSizeBytes().
+	// Pre-import with unknown file sizes falls back to one base buffer per file.
 	pre := &PreImportTask{ImportMeta: importMeta}
 	pre.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 4, FileStats: []*datapb.ImportFileStats{{}, {}}})
-	assert.Equal(t, taskresource.PreImport(2*maxSeg), pre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImport(2*base), pre.GetTaskResource())
 
 	// Job dropped between enqueue and dispatch: the floor, never zero.
 	orphanImport := &Task{ImportMeta: importMeta}
@@ -125,7 +125,7 @@ func TestImportTaskResource(t *testing.T) {
 	// not change its answer.
 	orphanPre := &PreImportTask{ImportMeta: importMeta}
 	orphanPre.Task.Store(&datapb.PreImportTask{JobID: 2, TaskID: 6, FileStats: []*datapb.ImportFileStats{{}}})
-	assert.Equal(t, taskresource.PreImport(2*maxSeg), orphanPre.GetTaskResource())
+	assert.Equal(t, taskresource.PreImport(base), orphanPre.GetTaskResource())
 }
 
 // TestSnapshotImportTaskResource: a snapshot-source reader reserves its row
@@ -262,9 +262,10 @@ func TestPreImportV3TaskResource(t *testing.T) {
 	maxSeg := taskresource.SegmentMaxSizeBytes()
 	const mib = int64(1 << 20)
 
-	// Unknown input sizes fall back to 2 * SegmentMaxSizeBytes().
-	assert.Equal(t, taskresource.PreImport(2*maxSeg), price(filesWithSizes(0, 0)))
-	assert.Equal(t, taskresource.PreImport(2*maxSeg), price(filesWithSizes()))
+	base := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	// Unknown input sizes fall back to one base buffer per file.
+	assert.Equal(t, taskresource.PreImport(2*base), price(filesWithSizes(0, 0)))
+	assert.Equal(t, taskresource.PreImport(0), price(filesWithSizes()))
 	assert.Equal(t, int64(1), filesWithSizes(0, 0).GetTaskSlot())
 
 	// Known input sizes budget 2 * min(inputSize, SegmentMaxSizeBytes()).

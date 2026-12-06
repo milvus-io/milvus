@@ -111,10 +111,14 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 	if err != nil {
 		return nil, err
 	}
-	retryableReader := newRoundRangeReaderAt(ctx, cm, path, common.NewRetryableReader(ctx, path, cmReader), int64(bufferSize))
+	retryableReader := newRoundRangeReaderAt(ctx, cm, path, common.NewRetryableReader(ctx, path, cmReader))
+
+	allFields := typeutil.GetAllFieldSchemas(schema)
+	columnReaderBufferSize := max(int64(1), TotalReadBufferSize/int64(max(1, len(allFields))))
 
 	r, err := file.NewParquetReader(retryableReader, file.WithReadProps(&parquet.ReaderProperties{
-		BufferedStreamEnabled: false,
+		BufferSize:            columnReaderBufferSize,
+		BufferedStreamEnabled: true,
 	}))
 	if err != nil {
 		retryableReader.Close()

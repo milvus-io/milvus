@@ -90,7 +90,7 @@ func (t *BumpSchemaVersionTask) GetTaskResource() taskcommon.Resource {
 		if !ok {
 			return taskresource.Default(), false
 		}
-		return taskresource.MixCompaction(inputSize, t.GetTaskProto().GetMaxSize()), true
+		return taskresource.MixCompaction(inputSize, 0, 0, t.GetTaskProto().GetMaxSize()), true
 	})
 }
 

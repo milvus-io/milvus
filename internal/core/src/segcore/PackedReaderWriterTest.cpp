@@ -270,7 +270,8 @@ ReadImportFFIFile(const std::string& path,
                                                      source,
                                                      0,
                                                      nullptr,
-                                                     nullptr);
+                                                     nullptr,
+                                                     0);
     auto close = folly::makeGuard([&] {
         if (reader) {
             CloseFFIReader(reader);
@@ -498,8 +499,9 @@ TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
             retriever->GetKey(
                 milvus::storage::EncodeKeyMetadata(18, 23, "wrapped"));
             FAIL() << "bound reader accepted a mismatched encryption zone";
-        } catch (const milvus::SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(),
+        } catch (const ::parquet::ParquetStatusException& error) {
+            auto segcore_error = milvus_storage::ToSegcoreError(error.status());
+            EXPECT_EQ(segcore_error.get_error_code(),
                       milvus::ErrorCode::InvalidParameter);
             EXPECT_THAT(error.what(),
                         testing::HasSubstr("file encryption zone 18 does not "
@@ -560,5 +562,5 @@ TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
                          ->key_retriever();
     auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
     EXPECT_THROW(retriever->GetKey(meta), std::runtime_error);
-    EXPECT_THROW(retriever->GetKey(meta), milvus::SegcoreError);
+    EXPECT_THROW(retriever->GetKey(meta), ::parquet::ParquetStatusException);
 }

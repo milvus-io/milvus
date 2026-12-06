@@ -504,8 +504,9 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                             auto live = weak_dataset.lock();
                             const auto* data =
                                 live ? live->GetTensor() : nullptr;
-                            AssertInfo(data != nullptr,
-                                       "raw file requested after tensor transfer");
+                            AssertInfo(
+                                data != nullptr,
+                                "raw file requested after tensor transfer");
                             storage::WriteRawData(path, data, size);
                             size = 0;
                         });

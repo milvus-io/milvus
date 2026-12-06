@@ -31,11 +31,14 @@ import (
 )
 
 // readFromReader reads all records from a deltalog reader and extracts pk/ts pairs.
-func readFromReader(reader storage.RecordReader, pkType schemapb.DataType) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
+func readFromReader(ctx context.Context, reader storage.RecordReader, pkType schemapb.DataType) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
 	var pks []storage.PrimaryKey
 	var tss []typeutil.Timestamp
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		rec, err := reader.Next()
 		if err == io.EOF {
 			break
@@ -97,7 +100,7 @@ func readDeltalogsV1(
 			if err != nil {
 				return nil, nil, err
 			}
-			pks, tss, err := readFromReader(reader, pkType)
+			pks, tss, err := readFromReader(ctx, reader, pkType)
 			reader.Close()
 			if err != nil {
 				return nil, nil, err
@@ -125,7 +128,7 @@ func readDeltalogsV2(
 	}
 	defer reader.Close()
 
-	pks, tss, err := readFromReader(reader, pkType)
+	pks, tss, err := readFromReader(ctx, reader, pkType)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,7 +204,7 @@ func ComposeDeleteDataFromSegments(
 		if err != nil {
 			return nil, err
 		}
-		allPks, allTss, err = readFromReader(reader, pkType)
+		allPks, allTss, err = readFromReader(ctx, reader, pkType)
 		reader.Close()
 		if err != nil {
 			return nil, err

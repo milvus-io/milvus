@@ -72,6 +72,8 @@ type importV3Config struct {
 	importBaseBufferSize         int64
 	workerSlotUnit               int64
 	buildParallel                int64
+	reshardFlushConcurrency      int64
+	reshardResidentBucketCap     int64
 	reshardMemoryExpansionFactor float64
 }
 
@@ -95,6 +97,8 @@ func getImportV3Config() importV3Config {
 		importBaseBufferSize:         Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64(),
 		workerSlotUnit:               Params.DataNodeCfg.WorkerSlotUnit.GetAsInt64(),
 		buildParallel:                Params.DataNodeCfg.BuildParallel.GetAsInt64(),
+		reshardFlushConcurrency:      Params.DataCoordCfg.ReshardFlushConcurrency.GetAsInt64(),
+		reshardResidentBucketCap:     Params.DataCoordCfg.ReshardResidentBucketCap.GetAsInt64(),
 		reshardMemoryExpansionFactor: Params.DataCoordCfg.ReshardMemoryExpansionFactor.GetAsFloat(),
 	}
 }
@@ -199,15 +203,45 @@ func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*imp
 	}, slot, nil
 }
 
-// reshardSlot derives the legacy slot fallback from the unified bounded-segment
-// memory estimate.
+func reshardWorkingSet(job ImportJob, cfg importV3Config) (int64, error) {
+	fragmentSize, err := importFragmentSizeBytes(cfg)
+	if err != nil {
+		return 0, err
+	}
+	model := reshardmem.Model{
+		ReadBuffer:       cfg.importBaseBufferSize,
+		FragmentTarget:   fragmentSize,
+		FlushConcurrency: cfg.reshardFlushConcurrency,
+		ExpansionFactor:  cfg.reshardMemoryExpansionFactor,
+	}
+	return model.WorkingSet(
+		int64(len(job.GetVchannels())*len(job.GetPartitionIDs())),
+		cfg.reshardResidentBucketCap,
+		int64(len(typeutil.GetAllFieldSchemas(importutilv2.FragmentSchema(job.GetSchema(), importutilv2.IsBackup(job.GetOptions()))))),
+	), nil
+}
+
+// reshardSlot derives the legacy slot fallback from the bounded-segment
+// memory estimate floored at reshardmem's fixed overhead.
 func reshardSlot(sourceBytes int64, cfg importV3Config) int64 {
-	return calculateImportV3Slots(taskresource.BoundedSegmentMemory(sourceBytes, 0),
-		reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel))
+	var maxSeg int64
+	if sourceBytes > 0 {
+		maxSeg = max(taskresource.SegmentMaxSizeBytes(), taskresource.DiskSegmentMaxSizeBytes())
+	}
+	mem := max(
+		taskresource.BoundedSegmentMemory(sourceBytes, maxSeg),
+		reshardmem.Model{ReadBuffer: cfg.importBaseBufferSize, ExpansionFactor: cfg.reshardMemoryExpansionFactor}.FixedOverhead(),
+	)
+	return calculateImportV3Slots(mem, reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel))
 }
 
 func importSlot(fragments []*importv3pb.FragmentRef, cfg importV3Config) int64 {
-	return calculateImportV3Slots(taskresource.BoundedSegmentMemory(importV3SourceBytes(fragments), 0),
+	sourceBytes := importV3SourceBytes(fragments)
+	var maxSeg int64
+	if sourceBytes > 0 {
+		maxSeg = max(taskresource.SegmentMaxSizeBytes(), taskresource.DiskSegmentMaxSizeBytes())
+	}
+	return calculateImportV3Slots(taskresource.BoundedSegmentMemory(sourceBytes, maxSeg),
 		reshardmem.MemoryPerSlot(cfg.workerSlotUnit, cfg.buildParallel))
 }
 
