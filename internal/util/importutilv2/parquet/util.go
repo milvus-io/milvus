@@ -383,7 +383,7 @@ func isArrowDataTypeConvertible(src arrow.DataType, dst arrow.DataType, field *s
 		// if nullable==true or has set default_value, can use null type
 		return field.GetNullable() || field.GetDefaultValue() != nil
 	case arrow.STRUCT:
-		if field.GetDataType() == schemapb.DataType_SparseFloatVector {
+		if field.GetDataType() == schemapb.DataType_SparseFloatVector || isSparseVectorArrayField(field) {
 			valid, _ := IsValidSparseVectorSchema(src)
 			return valid
 		}
@@ -476,6 +476,11 @@ func convertElementTypeOfVectorArrayToArrowType(field *schemapb.FieldSchema) (ar
 		elemType = arrow.ListOf(arrow.PrimitiveTypes.Uint8)
 	case schemapb.DataType_Int8Vector:
 		elemType = arrow.ListOf(arrow.PrimitiveTypes.Int8)
+	case schemapb.DataType_SparseFloatVector:
+		// Same as a SparseFloatVector field: a JSON-format string per vector.
+		// A struct of 'indices' and 'values' is also accepted on read, see
+		// isArrowDataTypeConvertible.
+		elemType = &arrow.StringType{}
 	default:
 		return nil, merr.WrapErrParameterInvalidMsg("unsupported element type for ArrayOfVector: %v", field.GetElementType().String())
 	}

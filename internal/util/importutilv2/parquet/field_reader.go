@@ -59,7 +59,8 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	}
 
 	var dim int64 = 1
-	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) &&
+		!isSparseVectorArrayField(field) {
 		dim, err = typeutil.GetDim(field)
 		if err != nil {
 			return nil, err
@@ -2234,12 +2235,18 @@ func readVectorArrayData(pcr *FieldReader, count int64, nullable bool) ([]*schem
 		return nil, nil, err
 	}
 
-	dim, err := typeutil.GetDim(pcr.field)
-	if err != nil {
-		return nil, nil, err
-	}
-	if _, err = vectorArrayBytesPerVector(pcr.field.GetElementType(), dim); err != nil {
-		return nil, nil, err
+	// Sparse vectors have no fixed dimension, so a sparse ArrayOfVector field
+	// carries no dim param and has no fixed byte width per vector.
+	isSparse := isSparseVectorArrayField(pcr.field)
+	var dim int64
+	if !isSparse {
+		dim, err = typeutil.GetDim(pcr.field)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err = vectorArrayBytesPerVector(pcr.field.GetElementType(), dim); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	chunked, err := pcr.columnReader.NextBatch(count)
@@ -2281,13 +2288,17 @@ func readVectorArrayData(pcr *FieldReader, count int64, nullable bool) ([]*schem
 				}
 
 				var rowData *schemapb.VectorField
-				switch values := reader.ListValues().(type) {
-				case *array.List:
-					rowData, err = buildVectorArrayFieldFromList(pcr.field, dim, values, start, end)
-				case *array.FixedSizeBinary:
-					rowData, err = buildVectorArrayFieldFromFixedSizeBinary(pcr.field, dim, values, start, end)
-				default:
-					return nil, nil, WrapTypeErr(pcr.field, reader.ListValues().DataType().Name())
+				if isSparse {
+					rowData, err = buildSparseVectorArrayField(pcr.field, reader.ListValues(), start, end)
+				} else {
+					switch values := reader.ListValues().(type) {
+					case *array.List:
+						rowData, err = buildVectorArrayFieldFromList(pcr.field, dim, values, start, end)
+					case *array.FixedSizeBinary:
+						rowData, err = buildVectorArrayFieldFromFixedSizeBinary(pcr.field, dim, values, start, end)
+					default:
+						return nil, nil, WrapTypeErr(pcr.field, reader.ListValues().DataType().Name())
+					}
 				}
 				if err != nil {
 					return nil, nil, err
@@ -2323,8 +2334,89 @@ func emptyVectorArrayRow(dim int64, elementType schemapb.DataType) *schemapb.Vec
 		vectorField.Data = &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: []byte{}}
 	case schemapb.DataType_Int8Vector:
 		vectorField.Data = &schemapb.VectorField_Int8Vector{Int8Vector: []byte{}}
+	case schemapb.DataType_SparseFloatVector:
+		vectorField.Data = &schemapb.VectorField_SparseFloatVector{
+			SparseFloatVector: &schemapb.SparseFloatArray{Dim: dim, Contents: [][]byte{}},
+		}
 	}
 	return vectorField
+}
+
+// isSparseVectorArrayField reports whether field is an ArrayOfVector whose
+// elements are sparse float vectors.
+func isSparseVectorArrayField(field *schemapb.FieldSchema) bool {
+	return field.GetDataType() == schemapb.DataType_ArrayOfVector &&
+		field.GetElementType() == schemapb.DataType_SparseFloatVector
+}
+
+// buildSparseVectorArrayField builds one ArrayOfVector row from the sparse
+// vectors [start, end) of values. Like buildVectorArrayFieldFromList, the
+// payload holds only the non-null vectors, and an element-nullable field
+// carries element valid_data of the full row length.
+func buildSparseVectorArrayField(field *schemapb.FieldSchema, values arrow.Array, start, end int64) (*schemapb.VectorField, error) {
+	row, validData, err := buildSparseVectorArrayPayload(field, values, start, end)
+	if err != nil {
+		return nil, err
+	}
+	if field.GetElementNullable() {
+		typeutil.SetVectorArrayElementValidData(row, validData)
+	}
+	return row, nil
+}
+
+// buildSparseVectorArrayPayload parses the sparse vectors [start, end) of
+// values. Each sparse vector uses a layout accepted for a SparseFloatVector
+// field: a JSON-format string, or a struct of 'indices' and 'values' lists. A
+// null vector is an error unless the field is element-nullable. The row's Dim
+// is the largest dimension among its sparse vectors.
+func buildSparseVectorArrayPayload(field *schemapb.FieldSchema, values arrow.Array, start, end int64) (*schemapb.VectorField, []bool, error) {
+	var parse func(vectorIndex int) ([]byte, uint32, error)
+	switch vectors := values.(type) {
+	case *array.String:
+		parse = func(vectorIndex int) ([]byte, uint32, error) {
+			return parseSparseFloatRowVector(vectors.Value(vectorIndex))
+		}
+	case *array.Struct:
+		structType := vectors.DataType().(*arrow.StructType)
+		st := make(map[string]arrow.Array, structType.NumFields())
+		for k, structField := range structType.Fields() {
+			st[structField.Name] = vectors.Field(k)
+		}
+		parse = func(vectorIndex int) ([]byte, uint32, error) {
+			return parseSparseFloatVectorStructRow(st, vectorIndex)
+		}
+	default:
+		return nil, nil, WrapTypeErr(field, values.DataType().Name())
+	}
+
+	contents := make([][]byte, 0, int(end-start))
+	validData := make([]bool, 0, int(end-start))
+	maxDim := uint32(0)
+	for vectorIndex := start; vectorIndex < end; vectorIndex++ {
+		if values.IsNull(int(vectorIndex)) {
+			if !field.GetElementNullable() {
+				return nil, nil, WrapNullElementErr(field)
+			}
+			validData = append(validData, false)
+			continue
+		}
+		rowVec, rowMaxDim, err := parse(int(vectorIndex))
+		if err != nil {
+			return nil, nil, err
+		}
+		contents = append(contents, rowVec)
+		validData = append(validData, true)
+		if rowMaxDim > maxDim {
+			maxDim = rowMaxDim
+		}
+	}
+
+	return &schemapb.VectorField{
+		Dim: int64(maxDim),
+		Data: &schemapb.VectorField_SparseFloatVector{
+			SparseFloatVector: &schemapb.SparseFloatArray{Dim: int64(maxDim), Contents: contents},
+		},
+	}, validData, nil
 }
 
 func vectorArrayBytesPerVector(elementType schemapb.DataType, dim int64) (int, error) {
@@ -2338,7 +2430,10 @@ func vectorArrayBytesPerVector(elementType schemapb.DataType, dim int64) (int, e
 	case schemapb.DataType_Int8Vector:
 		return int(dim), nil
 	case schemapb.DataType_SparseFloatVector:
-		return 0, merr.WrapErrImportFailed("ArrayOfVector with SparseFloatVector element type is not implemented yet")
+		// Sparse vectors are variable-length, so they cannot use a fixed-width
+		// layout; they are read by buildSparseVectorArrayField instead.
+		return 0, merr.WrapErrImportFailed("ArrayOfVector with SparseFloatVector element type has no fixed byte size per vector; " +
+			"provide each sparse vector as a JSON-format string or a struct of 'indices' and 'values'")
 	default:
 		return 0, merr.WrapErrImportFailedMsg("unsupported ArrayOfVector element type: %v", elementType)
 	}
@@ -2573,7 +2668,9 @@ func buildVectorArrayPayloadFromList(field *schemapb.FieldSchema, dim int64, vec
 			Data: &schemapb.VectorField_Int8Vector{Int8Vector: int8Data},
 		}, validData, nil
 	case schemapb.DataType_SparseFloatVector:
-		return nil, nil, merr.WrapErrImportFailed("ArrayOfVector with SparseFloatVector element type is not implemented yet")
+		// A sparse vector is a JSON string or an indices/values struct, never a
+		// list of primitives; buildSparseVectorArrayPayload reports the type error.
+		return buildSparseVectorArrayPayload(field, vectors, start, end)
 	default:
 		return nil, nil, merr.WrapErrImportFailedMsg("unsupported ArrayOfVector element type: %v", field.GetElementType())
 	}
