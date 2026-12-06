@@ -45,6 +45,7 @@ type Deps struct {
 	ImportMeta                       bulkimport.ImportMeta
 	IndexMeta                        *index.IndexMeta
 	SnapshotMeta                     *snapshot.SnapshotMeta
+	BatchSnapshotManager             *snapshot.BatchSnapshotManager
 	SnapshotManager                  snapshot.SnapshotManager
 	ExternalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
 	Broker                           broker.Broker
@@ -68,6 +69,7 @@ func (c *Callbacks) RegisterIndexCallbacks() {
 
 func (c *Callbacks) RegisterSnapshotCallbacks() {
 	registry.RegisterCreateSnapshotV2AckCallback(c.CreateSnapshotV2AckCallback)
+	registry.RegisterCreateAllSnapshotsV2AckCallback(c.CreateAllSnapshotsV2AckCallback)
 	registry.RegisterDropSnapshotV2AckCallback(c.DropSnapshotV2AckCallback)
 	registry.RegisterRestoreSnapshotV2AckCallback(c.RestoreSnapshotV2AckCallback)
 	registry.RegisterDropSnapshotsByCollectionV2AckCallback(c.DropSnapshotsByCollectionV2AckCallback)

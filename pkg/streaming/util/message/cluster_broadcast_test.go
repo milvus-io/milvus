@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestWithClusterLevelBroadcast(t *testing.T) {
@@ -33,6 +34,36 @@ func TestWithClusterLevelBroadcast(t *testing.T) {
 	for _, sm := range splitMsgs {
 		assert.True(t, sm.IsPChannelLevel())
 	}
+}
+
+func TestCreateAllSnapshotsMessageV2RoundTrip(t *testing.T) {
+	header := &CreateAllSnapshotsMessageHeader{
+		JobId: 42,
+	}
+	body := &CreateAllSnapshotsMessageBody{}
+	mutable := NewCreateAllSnapshotsMessageBuilderV2().
+		WithVChannel("pchannel1_vcchan").
+		WithHeader(header).
+		WithBody(body).
+		MustBuildMutable()
+	immutable := mutable.IntoImmutableMessage(nil)
+	decoded := MustAsImmutableCreateAllSnapshotsMessageV2(immutable)
+
+	assert.True(t, proto.Equal(header, decoded.Header()))
+	assert.True(t, proto.Equal(body, decoded.MustBody()))
+}
+
+func TestCreateAllSnapshotsClusterBroadcastTargetsControlPChannel(t *testing.T) {
+	msg := NewCreateAllSnapshotsMessageBuilderV2().
+		WithHeader(&CreateAllSnapshotsMessageHeader{JobId: 42}).
+		WithBody(&CreateAllSnapshotsMessageBody{}).
+		WithClusterLevelBroadcast(ClusterChannels{
+			Channels:       []string{"pchannel1", "pchannel2"},
+			ControlChannel: "pchannel1_vcchan",
+		}).MustBuildBroadcast()
+
+	assert.True(t, msg.IsPChannelLevel())
+	assert.ElementsMatch(t, []string{"pchannel1_vcchan", "pchannel2"}, msg.BroadcastHeader().VChannels)
 }
 
 func TestWithClusterLevelBroadcastPanics(t *testing.T) {
@@ -145,4 +176,14 @@ func TestIsPChannelLevel(t *testing.T) {
 		}
 		assert.True(t, msg.IsPChannelLevel())
 	})
+}
+
+func TestCreateAllSnapshotsMessageTypeIsExclusive(t *testing.T) {
+	assert.True(t, MessageTypeCreateAllSnapshots.IsExclusiveRequired())
+}
+
+func TestBatchSnapshotBodyReservesTargetList(t *testing.T) {
+	body := (&CreateAllSnapshotsMessageBody{}).ProtoReflect().Descriptor()
+	assert.True(t, body.ReservedRanges().Has(1))
+	assert.Zero(t, body.Fields().Len())
 }

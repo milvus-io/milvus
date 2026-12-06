@@ -216,9 +216,11 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 		// started. Preserve snapshot protection in that case; the inspector
 		// will retry once workers start. A retired parent proves the write began
 		// and must instead be completed before projecting recovered metadata.
-		if allEmpty && !visible && m.IsCollectionCompactionBlocked(g.CollectionID) &&
-			(g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction ||
-				g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema) {
+		if allEmpty && !visible &&
+			((m.IsCollectionCompactionBlocked(g.CollectionID) &&
+				(g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction ||
+					g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema)) ||
+				(g.Source == model.SegmentChangeSourceExternalRefresh && m.IsCollectionL0CompactionBlocked(g.CollectionID))) {
 			started := false
 			for _, id := range g.SupersededSegmentIDs {
 				if parent := m.GetSegment(ctx, id); parent == nil || parent.GetState() == commonpb.SegmentState_Dropped {

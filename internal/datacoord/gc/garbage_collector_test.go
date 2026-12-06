@@ -3927,10 +3927,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		gc := setupGCTest(t, sm)
 
 		// Mock catalog calls to skip pending/deleting cleanup, reach orphan cleanup
-		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
-		defer mockGetPending.UnPatch()
-		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
-		defer mockGetDeleting.UnPatch()
+		mockGetPendingDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, nil, nil).Build()
+		defer mockGetPendingDeleting.UnPatch()
 
 		// Mock DropSnapshot internals for DropSnapshotsByCollection: the catalog
 		// saves and deletes of snapshot records
@@ -3958,10 +3956,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 
 		gc := setupGCTest(t, sm, &meta.CollectionInfo{ID: 200})
 
-		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
-		defer mockGetPending.UnPatch()
-		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
-		defer mockGetDeleting.UnPatch()
+		mockGetPendingDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, nil, nil).Build()
+		defer mockGetPendingDeleting.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
 
@@ -3989,10 +3985,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 
 		gc := setupGCTest(t, sm, &meta.CollectionInfo{ID: 400})
 
-		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
-		defer mockGetPending.UnPatch()
-		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
-		defer mockGetDeleting.UnPatch()
+		mockGetPendingDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, nil, nil).Build()
+		defer mockGetPendingDeleting.UnPatch()
 		// cleanExpiredPinsForCollection persists the reap via SaveSnapshot.
 		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
 		defer mockSave.UnPatch()
@@ -4022,10 +4016,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 
 		gc := setupGCTest(t, sm, &meta.CollectionInfo{ID: 300, State: etcdpb.CollectionState_CollectionDropping})
 
-		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
-		defer mockGetPending.UnPatch()
-		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
-		defer mockGetDeleting.UnPatch()
+		mockGetPendingDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, nil, nil).Build()
+		defer mockGetPendingDeleting.UnPatch()
 		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
 		defer mockSave.UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
@@ -4050,10 +4042,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 			S3Materialized: true,
 		}
 
-		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
-		defer mockGetPending.UnPatch()
-		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return([]*datapb.SnapshotInfo{deletingSnap}, nil).Build()
-		defer mockGetDeleting.UnPatch()
+		mockGetPendingDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, []*datapb.SnapshotInfo{deletingSnap}, nil).Build()
+		defer mockGetPendingDeleting.UnPatch()
 
 		var cleanupCalled bool
 		defer mockey.Mock((*datacoord.Catalog).LoadSnapshot).Return(deletingSnap, true, nil).Build().UnPatch()
@@ -5264,7 +5254,7 @@ func TestGarbageCollector_DeletingScanSkipsReusedSnapshotID(t *testing.T) {
 	defer gc.Close()
 
 	stale := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: "old", State: datapb.SnapshotState_SnapshotStateDeleting}
-	defer mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return([]*datapb.SnapshotInfo{stale}, nil).Build().UnPatch()
+	defer mockey.Mock((*snapshot.SnapshotMeta).GetPendingAndDeletingSnapshots).Return(nil, []*datapb.SnapshotInfo{stale}, nil).Build().UnPatch()
 	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath} {

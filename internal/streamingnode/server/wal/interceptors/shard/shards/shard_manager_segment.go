@@ -179,7 +179,7 @@ func (m *shardManagerImpl) FlushAllAndFenceSegmentAllocUntil(timetick uint64) ([
 		ids, _ := m.flushAndFenceSegmentAllocUntil(collectionID, timetick)
 		segmentIDs = append(segmentIDs, ids...)
 	}
-	logger.Info(m.ctx, "segments should be flushed when FlushAllAndFenceSegmentAllocUntil", mlog.Int64s("segmentIDs", segmentIDs))
+	logger.Info(m.ctx, "segments should be flushed when FlushAllAndFenceSegmentAllocUntil", mlog.Int("flushedSegmentCount", len(segmentIDs)))
 	return segmentIDs, nil
 }
 

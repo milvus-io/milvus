@@ -24,6 +24,7 @@ func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 		message.MessageTypeDropCollection,
 		message.MessageTypeTruncateCollection,
 		message.MessageTypeFlushAll,
+		message.MessageTypeCreateAllSnapshots,
 		message.MessageTypeAlterWAL:
 		return true
 	case message.MessageTypeUpsert:
@@ -44,5 +45,5 @@ func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 // IsPChannelTransformBarrier identifies query-frontier changes applying to every
 // VChannel, rather than ordinary TimeTick confirmations.
 func IsPChannelTransformBarrier(typ message.MessageType) bool {
-	return typ == message.MessageTypeFlushAll || typ == message.MessageTypeAlterWAL
+	return typ == message.MessageTypeFlushAll || typ == message.MessageTypeCreateAllSnapshots || typ == message.MessageTypeAlterWAL
 }

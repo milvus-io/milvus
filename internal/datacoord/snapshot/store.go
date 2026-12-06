@@ -644,6 +644,7 @@ func (s *hybridSnapshotStore) LoadMetadataBatch(ctx context.Context, infos []*da
 		s.scanned.Store(scanErr == nil)
 	}
 
+	var toLoad []*datapb.SnapshotInfo
 	for _, info := range infos {
 		if info.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
 			key := snapshotKey{info.GetCollectionId(), info.GetId()}
@@ -655,11 +656,36 @@ func (s *hybridSnapshotStore) LoadMetadataBatch(ctx context.Context, infos []*da
 				continue
 			}
 		}
-		readCtx, cancel := context.WithTimeout(ctx, timeout)
-		data, err := s.loadRefMetadata(readCtx, info)
-		cancel()
-		onEach(info.GetId(), data, err)
+		toLoad = append(toLoad, info)
 	}
+	if len(toLoad) == 0 {
+		return
+	}
+	const refIndexLoadConcurrency = 16
+	workers := min(refIndexLoadConcurrency, len(toLoad))
+	sem := make(chan struct{}, workers)
+	var cbMu sync.Mutex
+	var wg sync.WaitGroup
+	for _, info := range toLoad {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(snap *datapb.SnapshotInfo) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			readCtx, cancel := context.WithTimeout(ctx, timeout)
+			data, err := s.loadRefMetadata(readCtx, snap)
+			cancel()
+			cbMu.Lock()
+			onEach(snap.GetId(), data, err)
+			cbMu.Unlock()
+		}(info)
+	}
+	wg.Wait()
 }
 
 func (s *hybridSnapshotStore) loadRefMetadata(ctx context.Context, info *datapb.SnapshotInfo) (*snapshotstorage.SnapshotData, error) {

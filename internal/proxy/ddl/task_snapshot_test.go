@@ -1986,3 +1986,138 @@ func TestCreateSnapshotTask_PreExecute_DescriptionLength(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateAllSnapshotsTask_Validation(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name    string
+		request *milvuspb.CreateAllSnapshotsRequest
+		valid   bool
+	}{
+		{"valid", &milvuspb.CreateAllSnapshotsRequest{Name: "daily"}, true},
+		{"empty", &milvuspb.CreateAllSnapshotsRequest{}, false},
+		{"invalid name", &milvuspb.CreateAllSnapshotsRequest{Name: "bad-name"}, false},
+		{"description limit", &milvuspb.CreateAllSnapshotsRequest{Name: "daily", Description: strings.Repeat("x", paramtable.Get().ProxyCfg.MaxSnapshotDescriptionLength.GetAsInt()+1)}, false},
+		{"negative protection", &milvuspb.CreateAllSnapshotsRequest{Name: "daily", CompactionProtectionSeconds: -1}, false},
+		{"protection limit", &milvuspb.CreateAllSnapshotsRequest{Name: "daily", CompactionProtectionSeconds: paramtable.Get().DataCoordCfg.SnapshotMaxCompactionProtectionSeconds.GetAsInt64() + 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &CreateAllSnapshotsTask{req: tc.request, ctx: t.Context()}
+			require.NoError(t, task.OnEnqueue())
+			require.Equal(t, commonpb.MsgType_CreateAllSnapshots, task.Type())
+			task.SetID(123)
+			task.SetTs(456)
+			require.Equal(t, int64(123), task.ID())
+			require.Equal(t, uint64(456), task.BeginTs())
+			require.Equal(t, task.BeginTs(), task.EndTs())
+			require.Equal(t, CreateAllSnapshotsTaskName, task.Name())
+			require.Equal(t, t.Context(), task.TraceCtx())
+			err := task.PreExecute(t.Context())
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			}
+			require.NoError(t, task.PostExecute(t.Context()))
+		})
+	}
+}
+
+func TestCreateAllSnapshotsTask_Execute(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   *commonpb.Status
+		rpcError error
+		want     error
+	}{
+		{name: "success", status: merr.Success()},
+		{name: "status error", status: merr.Status(merr.ErrServiceNotReady), want: merr.ErrServiceNotReady},
+		{name: "transport error", rpcError: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &CreateAllSnapshotsTask{req: &milvuspb.CreateAllSnapshotsRequest{
+				Base: &commonpb.MsgBase{MsgID: 42}, Name: "daily", Description: "batch", CompactionProtectionSeconds: 60,
+			}, mixCoord: NewMixCoordMock()}
+			require.NoError(t, task.OnEnqueue())
+			require.Equal(t, int64(42), task.ID())
+			defer mockey.Mock((*MixCoordMock).CreateAllSnapshots).To(func(_ *MixCoordMock, _ context.Context, req *datapb.CreateAllSnapshotsRequest, _ ...grpc.CallOption) (*datapb.CreateAllSnapshotsResponse, error) {
+				assert.Equal(t, commonpb.MsgType_CreateAllSnapshots, req.GetBase().GetMsgType())
+				assert.Equal(t, "daily", req.GetName())
+				assert.Equal(t, "batch", req.GetDescription())
+				assert.Equal(t, int64(60), req.GetCompactionProtectionSeconds())
+				return &datapb.CreateAllSnapshotsResponse{Status: tc.status, JobId: 42}, tc.rpcError
+			}).Build().UnPatch()
+			err := task.Execute(t.Context())
+			if tc.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.want)
+			}
+			if tc.want == nil {
+				assert.Same(t, tc.status, task.Result().GetStatus())
+				assert.EqualValues(t, 42, task.Result().GetJobId())
+			}
+		})
+	}
+}
+
+func TestGetCreateAllSnapshotsStateTask(t *testing.T) {
+	ctx := t.Context()
+	task := &GetCreateAllSnapshotsStateTask{ctx: ctx, req: &milvuspb.GetCreateAllSnapshotsStateRequest{}, mixCoord: NewMixCoordMock()}
+	require.NoError(t, task.OnEnqueue())
+	require.ErrorIs(t, task.PreExecute(ctx), merr.ErrParameterInvalid)
+	require.Equal(t, ctx, task.TraceCtx())
+	task.SetID(7)
+	task.SetTs(100)
+	require.EqualValues(t, 7, task.ID())
+	require.EqualValues(t, 100, task.BeginTs())
+	require.Equal(t, task.BeginTs(), task.EndTs())
+	require.Equal(t, commonpb.MsgType_GetCreateAllSnapshotsState, task.Type())
+	require.Equal(t, GetCreateAllSnapshotsStateTaskName, task.Name())
+	require.NoError(t, task.PostExecute(ctx))
+	require.ErrorIs(t, (&GetCreateAllSnapshotsStateTask{}).OnEnqueue(), merr.ErrParameterInvalid)
+	task.req.JobId = 42
+	require.NoError(t, task.PreExecute(ctx))
+	defer mockey.Mock((*MixCoordMock).GetCreateAllSnapshotsState).To(func(_ *MixCoordMock, _ context.Context, req *datapb.GetCreateAllSnapshotsStateRequest, _ ...grpc.CallOption) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+		assert.EqualValues(t, 42, req.JobId)
+		assert.Equal(t, commonpb.MsgType_GetCreateAllSnapshotsState, req.GetBase().GetMsgType())
+		return &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: &datapb.BatchSnapshotJobInfo{
+			JobId:                42,
+			SnapshotName:         "daily",
+			SucceededCollections: 3,
+			SkippedCollections:   1,
+			State:                datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted,
+		}}, nil
+	}).Build().UnPatch()
+	require.NoError(t, task.Execute(ctx))
+	info := task.Result().GetInfo()
+	require.EqualValues(t, 42, info.GetJobId())
+	require.Equal(t, milvuspb.BatchSnapshotJobState_BatchSnapshotJobCompleted, info.GetState())
+	require.EqualValues(t, 3, info.GetSucceededCollections())
+	require.EqualValues(t, 1, info.GetSkippedCollections())
+}
+
+func TestGetCreateAllSnapshotsStateTaskTransportError(t *testing.T) {
+	ctx := t.Context()
+	task := &GetCreateAllSnapshotsStateTask{req: &milvuspb.GetCreateAllSnapshotsStateRequest{JobId: 42}, mixCoord: NewMixCoordMock()}
+	defer mockey.Mock((*MixCoordMock).GetCreateAllSnapshotsState).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+	require.ErrorIs(t, task.Execute(ctx), merr.ErrServiceUnavailable)
+	require.ErrorIs(t, merr.Error(task.Result().GetStatus()), merr.ErrServiceUnavailable)
+}
+
+func TestBatchSnapshotJobStateToPB(t *testing.T) {
+	cases := []struct {
+		in   datapb.BatchSnapshotJobState
+		want milvuspb.BatchSnapshotJobState
+	}{
+		{datapb.BatchSnapshotJobState_BatchSnapshotJobNone, milvuspb.BatchSnapshotJobState_BatchSnapshotJobNone},
+		{datapb.BatchSnapshotJobState_BatchSnapshotJobPending, milvuspb.BatchSnapshotJobState_BatchSnapshotJobPending},
+		{datapb.BatchSnapshotJobState_BatchSnapshotJobExecuting, milvuspb.BatchSnapshotJobState_BatchSnapshotJobExecuting},
+		{datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted, milvuspb.BatchSnapshotJobState_BatchSnapshotJobCompleted},
+		{datapb.BatchSnapshotJobState_BatchSnapshotJobFailed, milvuspb.BatchSnapshotJobState_BatchSnapshotJobFailed},
+		{datapb.BatchSnapshotJobState(99), milvuspb.BatchSnapshotJobState_BatchSnapshotJobNone},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, batchSnapshotJobStateToPB(tc.in))
+	}
+}

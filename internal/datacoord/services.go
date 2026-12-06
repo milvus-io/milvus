@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -984,6 +985,11 @@ func (s *Server) DropVirtualChannel(ctx context.Context, req *datapb.DropVirtual
 		segments = append(segments, seg)
 	}
 
+	// DropCollection can acknowledge a data channel before its catalog tombstone.
+	if err := s.invalidateBatchSnapshotCollection(ctx, funcutil.GetCollectionIDFromVChannel(channel), snapshot.DropCollectionOperation); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
 	err := s.meta.UpdateDropChannelSegmentInfo(ctx, channel, segments)
 	if err != nil {
 		mlog.Error(context.TODO(), "Update Drop Channel segment info failed", mlog.String("channel", channel), mlog.Err(err))
@@ -2223,6 +2229,19 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 	return resp, nil
 }
 
+func (s *Server) invalidateBatchSnapshotCollection(ctx context.Context, collectionID int64, operation string) error {
+	if s.batchSnapshotManager == nil || s.batchSnapshotManager.ActiveCount() == 0 {
+		return nil
+	}
+	var createdAt uint64
+	if s.snapshotMeta != nil && s.snapshotMeta.BatchCollectionCreatedAt != nil {
+		createdAt = s.snapshotMeta.BatchCreatedAt(collectionID)
+	} else {
+		createdAt = batchCollectionCreatedAt(s.meta.GetCollection(collectionID))
+	}
+	return s.batchSnapshotManager.InvalidateCollection(ctx, collectionID, createdAt, operation)
+}
+
 // NotifyDropPartition notifies DataCoord to drop segments of specified partition
 func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64) error {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
@@ -2232,6 +2251,9 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
+	if err := s.invalidateBatchSnapshotCollection(ctx, collectionID, "DropPartition"); err != nil {
+		return err
+	}
 	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
@@ -2250,6 +2272,9 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 	mlog.Info(ctx, "receive DropSegmentsByTime request",
 		mlog.Int64("collectionID", collectionID))
 
+	if err := s.invalidateBatchSnapshotCollection(ctx, collectionID, "TruncateCollection"); err != nil {
+		return err
+	}
 	for channelName, flushTs := range flushTsList {
 		// Truncate's consuming-side Acks already guarantee L1/L0 persistence and
 		// registration. Recovery checkpoint publication is independent of completion.
@@ -2361,6 +2386,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 
+	if s.batchSnapshotManager != nil && s.batchSnapshotManager.NameReserved(req.GetName()) {
+		recordDuration = false
+		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s is reserved by an active batch job", req.GetName())), nil
+	}
 	// Double-check after acquiring lock — another goroutine may have created it.
 	// Same error-handling discipline as the pre-lock check above: only treat
 	// ErrSnapshotNotFound as "good to proceed"; surface every other error.
@@ -2510,6 +2539,9 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if s.batchSnapshotManager != nil && s.batchSnapshotManager.NameReserved(req.GetName()) {
+		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s is reserved by an active batch job", req.GetName())), nil
+	}
 
 	// Double-check after acquiring lock - another goroutine may have dropped it.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
@@ -3474,4 +3506,164 @@ func (s *Server) HandleCommitVchannel(ctx context.Context, req *datapb.HandleCom
 		s.meta.RecomputeDataView(ctx, job.GetCollectionID())
 	}
 	return merr.Success(), nil
+}
+
+func (s *Server) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+	log := mlog.With(
+		mlog.String("snapshotName", req.GetName()),
+		mlog.Int64("compactionProtectionSeconds", req.GetCompactionProtectionSeconds()),
+	)
+	log.Info(ctx, "receive create all snapshots request")
+	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(err)}, nil
+	}
+	if !paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.GetAsBool() {
+		return &datapb.CreateAllSnapshotsResponse{
+			Status: merr.Status(merr.WrapErrOperationNotSupportedMsg("CreateAllSnapshots is disabled; enable dataCoord.snapshot.batchCreateEnabled after upgrading all nodes")),
+		}, nil
+	}
+	if req.GetName() == "" {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name must not be empty"))}, nil
+	}
+	maxProtection := paramtable.Get().DataCoordCfg.SnapshotMaxCompactionProtectionSeconds.GetAsInt64()
+	if req.GetCompactionProtectionSeconds() < 0 || req.GetCompactionProtectionSeconds() > maxProtection {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("compaction_protection_seconds must be between 0 and %d", maxProtection))}, nil
+	}
+	if s.batchSnapshotManager == nil || s.snapshotMeta == nil {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "batch snapshot manager is not initialized"))}, nil
+	}
+	bc, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
+	if err != nil {
+		log.Warn(ctx, "failed to start broadcast for create all snapshots", mlog.Err(err))
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(err)}, nil
+	}
+	defer bc.Close()
+	if _, replicating, repErr := ddl.GetReplicationRole(ctx); repErr != nil {
+		log.Warn(ctx, "failed to determine replication role for create all snapshots", mlog.Err(repErr))
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(repErr)}, nil
+	} else if replicating {
+		return &datapb.CreateAllSnapshotsResponse{
+			Status: merr.Status(merr.WrapErrOperationNotSupportedMsg("CreateAllSnapshots is not supported on a replicating cluster")),
+		}, nil
+	}
+	name := req.GetName()
+	if existing := s.batchSnapshotManager.GetActiveJobByName(name); existing != nil {
+		return &datapb.CreateAllSnapshotsResponse{
+			Status: merr.Status(merr.WrapErrParameterInvalidMsg("batch snapshot job %d for snapshot name %s already exists", existing.GetJobId(), name)),
+			JobId:  existing.GetJobId(),
+		}, nil
+	}
+	if s.snapshotMeta.HasSnapshotName(name) {
+		return &datapb.CreateAllSnapshotsResponse{
+			Status: merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)),
+		}, nil
+	}
+	if s.batchSnapshotManager.ActiveCount() >= max(int64(1), paramtable.Get().DataCoordCfg.SnapshotBatchCreateMaxConcurrentJobs.GetAsInt64()) {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(merr.Wrap(merr.ErrServiceResourceInsufficient, "batch snapshot job limit reached"))}, nil
+	}
+	id, err := s.allocator.AllocID(ctx)
+	if err != nil {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(err)}, nil
+	}
+	if s.meta.MetaStore.CollectionSource().CreatedCollectionCount() == 0 {
+		now := uint64(time.Now().UnixMilli())
+		err = s.batchSnapshotManager.SubmitJob(ctx, &datapb.BatchSnapshotJob{
+			JobId:                       id,
+			SnapshotName:                name,
+			Description:                 req.GetDescription(),
+			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
+			State:                       datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted,
+			Progress:                    100,
+			StartTime:                   now,
+			EndTime:                     now,
+		})
+	} else {
+		barrierTs, tsErr := s.allocator.AllocTimestamp(ctx)
+		if tsErr != nil {
+			return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(tsErr)}, nil
+		}
+		now := time.Now()
+		preLease := min(snapshot.PreBroadcastLeaseTimeout, paramtable.Get().DataCoordCfg.SnapshotBatchCreateJobTimeout.GetAsDuration(time.Second))
+		if preLease <= 0 {
+			preLease = snapshot.PreBroadcastLeaseTimeout
+		}
+		preJob := &datapb.BatchSnapshotJob{
+			JobId:                       id,
+			SnapshotName:                name,
+			Description:                 req.GetDescription(),
+			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
+			State:                       datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+			StartTime:                   uint64(now.UnixMilli()),
+			DeadlineTime:                uint64(now.Add(preLease).UnixMilli()),
+		}
+		// Install a durable pre-broadcast Pending barrier before any PChannel writes
+		// its fence so a fast PChannel cannot compact post-fence data into a pre-fence
+		// segment while a slower PChannel is still acknowledging the broadcast.
+		unlock := s.meta.LockBatchSnapshotHandoff()
+		reserveErr := s.batchSnapshotManager.ReservePreBroadcastJob(ctx, preJob)
+		unlock()
+		if reserveErr != nil {
+			return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(reserveErr)}, nil
+		}
+		// Use BroadcastAckModeNone (FastAck) so ExclusiveCluster is released right
+		// after WAL append and a single poisoned VChannel cannot deadlock cluster
+		// DDL or PChannel BroadcastAck; BatchSnapshotManager waits asynchronously
+		// for each PChannel's durable WALCheckpoint to cross its fence.
+		msg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithBarrierTimeTick(barrierTs).WithHeader(&message.CreateAllSnapshotsMessageHeader{
+			JobId: id,
+		}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(channel.GetClusterChannels(), message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).MustBuildBroadcast()
+		_, err = bc.Broadcast(ctx, msg)
+		if err != nil {
+			if broadcaster.IsBroadcastTaskNotCreated(err) {
+				failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				failErr := s.batchSnapshotManager.FailPreBroadcastJob(failCtx, id, uint64(time.Now().UnixMilli()), "batch snapshot WAL broadcast task not created")
+				cancel()
+				if failErr != nil {
+					log.Warn(ctx, "failed to release pre-broadcast batch snapshot job after non-created broadcast",
+						mlog.FieldJobID(id), mlog.Err(failErr))
+				}
+				return &datapb.CreateAllSnapshotsResponse{
+					Status: merr.Status(merr.Wrapf(err, "broadcast create all snapshots job %d", id)),
+				}, nil
+			}
+			return &datapb.CreateAllSnapshotsResponse{
+				Status: merr.Status(merr.Wrapf(err, "broadcast create all snapshots job %d", id)),
+				JobId:  id,
+			}, nil
+		}
+	}
+	if err != nil {
+		return &datapb.CreateAllSnapshotsResponse{Status: merr.Status(err)}, nil
+	}
+	return &datapb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: id}, nil
+}
+
+func (s *Server) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
+		return &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(err)}, nil
+	}
+	if s.batchSnapshotManager == nil {
+		return &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "batch snapshot manager is not initialized"))}, nil
+	}
+	job := s.batchSnapshotManager.GetJob(req.GetJobId())
+	if job == nil {
+		return &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("batch snapshot job %d not found", req.GetJobId()))}, nil
+	}
+	end := job.EndTime
+	if end == 0 {
+		end = uint64(time.Now().UnixMilli())
+	}
+	return &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: &datapb.BatchSnapshotJobInfo{
+		JobId:                job.JobId,
+		SnapshotName:         job.SnapshotName,
+		State:                job.State,
+		Progress:             job.Progress,
+		Reason:               job.Reason,
+		StartTime:            job.StartTime,
+		TimeCost:             max(end, job.StartTime) - job.StartTime,
+		TotalCollections:     job.TotalCollections,
+		SucceededCollections: job.SucceededCollections,
+		SkippedCollections:   job.SkippedCollections,
+		FailedCollections:    job.FailedCollections,
+	}}, nil
 }

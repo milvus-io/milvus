@@ -121,6 +121,17 @@ func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.R
 		m.mu.Unlock()
 		return nil
 	}
+	// Idle VChannels with no pending deletes and no in-flight L0 task do not need
+	// to enqueue a no-op L0 task or dirty VChannelMeta in etcd for cluster-wide
+	// batch snapshots.
+	if !deleted && msg.MessageType() == message.MessageTypeCreateAllSnapshots && len(m.pending) == 0 && m.task == nil {
+		m.observed = msg.TimeTick()
+		if msg.TimeTick() > m.materialized {
+			m.materialized = msg.TimeTick()
+		}
+		m.mu.Unlock()
+		return nil
+	}
 	var charge uint64
 	if deleted {
 		var err error
@@ -163,7 +174,7 @@ func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.R
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
 func isL0FlushMessage(t message.MessageType) bool {
 	switch t {
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
+	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeCreateAllSnapshots,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
 		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		return true

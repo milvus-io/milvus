@@ -1694,3 +1694,22 @@ func TestExternalCollectionRefreshMeta_AggregateJobStateFromTasks(t *testing.T) 
 		})
 	}
 }
+
+func TestBeginPublicationDefersOnCompactionBlocked(t *testing.T) {
+	m := createMetaTestRefreshMeta(t, []*datapb.ExternalCollectionRefreshJob{{
+		JobId:        42,
+		CollectionId: 100,
+		State:        indexpb.JobState_JobStateInProgress,
+	}}, nil)
+
+	updated, err := m.BeginPublication(42, func(*datapb.ExternalCollectionRefreshJob) error {
+		return merr.WrapErrCompactionBlocked("batch snapshot active")
+	})
+	assert.False(t, updated)
+	assert.ErrorIs(t, err, merr.ErrCompactionBlocked)
+
+	job := m.GetJob(42)
+	assert.NotNil(t, job)
+	assert.Equal(t, indexpb.JobState_JobStateInProgress, job.GetState(), "temporary snapshot barrier must not mark refresh job Failed")
+	assert.Empty(t, job.GetFailReason())
+}

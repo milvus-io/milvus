@@ -37,6 +37,8 @@ service DataCoord {
   rpc Flush(FlushRequest) returns (FlushResponse) {}
   // FlushAll flushes all data in the cluster.
   rpc FlushAll(FlushAllRequest) returns(FlushAllResponse) {}
+  rpc CreateAllSnapshots(CreateAllSnapshotsRequest) returns(CreateAllSnapshotsResponse) {}
+  rpc GetCreateAllSnapshotsState(GetCreateAllSnapshotsStateRequest) returns (GetCreateAllSnapshotsStateResponse) {}
 
   // AllocSegment alloc a new growing segment, add it into segment meta.
   rpc AllocSegment(AllocSegmentRequest) returns (AllocSegmentResponse) {}
@@ -2705,4 +2707,75 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+message CreateAllSnapshotsRequest {
+  common.MsgBase base = 1;
+  string name = 2;
+  string description = 3;
+  int64 compaction_protection_seconds = 4;
+}
+
+enum BatchSnapshotJobState {
+  BatchSnapshotJobNone = 0;
+  BatchSnapshotJobPending = 1;
+  BatchSnapshotJobExecuting = 2;
+  BatchSnapshotJobCompleted = 3;
+  BatchSnapshotJobFailed = 4;
+}
+
+message BatchSnapshotJobInfo {
+  int64 job_id = 1;
+  string snapshot_name = 2;
+  BatchSnapshotJobState state = 3;
+  int32 progress = 4;
+  string reason = 5;
+  uint64 start_time = 6;
+  uint64 time_cost = 7;
+  int64 total_collections = 8;
+  int64 succeeded_collections = 9;
+  int64 skipped_collections = 10;
+  int64 failed_collections = 11;
+}
+
+message GetCreateAllSnapshotsStateRequest {
+  common.MsgBase base = 1;
+  int64 job_id = 2;
+}
+
+message GetCreateAllSnapshotsStateResponse {
+  common.Status status = 1;
+  BatchSnapshotJobInfo info = 2;
+}
+
+message CreateAllSnapshotsResponse {
+  common.Status status = 1;
+  int64 job_id = 2;
+}
+
+message BatchSnapshotPChannelFence {
+  string pchannel = 1;
+  uint64 time_tick = 2;
+  bytes msg_id = 3;
+  common.WALName wal_name = 4;
+}
+
+message BatchSnapshotJob {
+  int64 job_id = 1;
+  string snapshot_name = 2;
+  string description = 3;
+  int64 compaction_protection_seconds = 4;
+  BatchSnapshotJobState state = 5;
+  int32 progress = 6;
+  string reason = 7;
+  uint64 start_time = 8;
+  uint64 end_time = 9;
+  uint64 deadline_time = 10;
+  uint64 cchannel_freeze_ts = 11;
+  repeated BatchSnapshotPChannelFence pchannel_fences = 12;
+  int64 cursor_collection_id = 13;
+  int64 total_collections = 14;
+  int64 succeeded_collections = 15;
+  int64 skipped_collections = 16;
+  int64 failed_collections = 17;
 }

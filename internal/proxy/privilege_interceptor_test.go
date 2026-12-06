@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -1202,5 +1203,55 @@ func TestClusterPrivilegePathsAgree(t *testing.T) {
 			assert.Equal(t, checkErr == nil, enforceErr == nil,
 				"the two cluster-privilege paths disagree on this input")
 		})
+	}
+}
+
+func TestPrivilegeInterceptorCreateAllSnapshots(t *testing.T) {
+	paramtable.Init()
+	key := &paramtable.Get().CommonCfg.AuthorizationEnabled
+	previous := key.SwapTempValue("true")
+	defer key.SwapTempValue(previous)
+	client := &MockMixCoordClientInterface{}
+	client.listPolicy = func(context.Context, *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+		return &internalpb.ListPolicyResponse{
+			Status: merr.Success(),
+			PolicyInfos: []string{
+				funcutil.PolicyForPrivilege("snapshot_admin", commonpb.ObjectType_Global.String(), util.AnyWord, commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots.String(), util.AnyWord),
+				funcutil.PolicyForPrivilege("collection_admin", commonpb.ObjectType_Collection.String(), util.AnyWord, commonpb.ObjectPrivilege_PrivilegeCreateSnapshot.String(), util.AnyWord),
+			},
+			UserRoles: []string{
+				funcutil.EncodeUserRoleCache("batch_user", "snapshot_admin"),
+				funcutil.EncodeUserRoleCache("collection_user", "collection_admin"),
+			},
+		}, nil
+	}
+	cache := mustInitMetaCacheForTest(t.Context(), client)
+	interceptor := PrivilegeInterceptorWithMetaCache(func() Cache { return cache })
+	for _, req := range []proto.Message{&milvuspb.CreateAllSnapshotsRequest{Name: "daily"}, &milvuspb.GetCreateAllSnapshotsStateRequest{JobId: 1}} {
+		ext, err := funcutil.GetPrivilegeExtObj(req)
+		require.NoError(t, err)
+		assert.Equal(t, commonpb.ObjectType_Global, ext.GetObjectType())
+		assert.Equal(t, commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots, ext.GetObjectPrivilege())
+		assert.Equal(t, int32(-1), ext.GetObjectNameIndex())
+		for _, tc := range []struct {
+			user    string
+			allowed bool
+		}{
+			{"batch_user", true}, {"collection_user", false}, {"unprivileged", false},
+		} {
+			t.Run(tc.user, func(t *testing.T) {
+				_, err := interceptor(GetContextWithDB(t.Context(), tc.user+":pwd", "tenant_b"), req)
+				if tc.allowed {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+					assert.Equal(t, codes.PermissionDenied, status.Code(err))
+				}
+			})
+		}
+		response := GetFailedResponse(req, merr.ErrServiceNotReady)
+		failure, ok := response.(interface{ GetStatus() *commonpb.Status })
+		require.True(t, ok)
+		assert.ErrorIs(t, merr.Error(failure.GetStatus()), merr.ErrServiceNotReady)
 	}
 }

@@ -576,6 +576,7 @@ func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt
 		// external location and fail permanently.
 		return nil // Registration succeeded; publication is a later job phase.
 	}
+	operators = append(operators, meta.MarkExternalRefresh(collectionID))
 	if err := mt.UpdateSegmentsInfo(ctx, operators...); err != nil {
 		mlog.Warn(ctx, "failed to update segments atomically", mlog.Err(err))
 		return err

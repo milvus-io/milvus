@@ -1487,6 +1487,14 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *milvuspb.CreateSnapsho
 	return s.proxy.CreateSnapshot(ctx, req)
 }
 
+func (s *Server) CreateAllSnapshots(ctx context.Context, req *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+	return s.proxy.CreateAllSnapshots(ctx, req)
+}
+
+func (s *Server) GetCreateAllSnapshotsState(ctx context.Context, req *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+	return s.proxy.GetCreateAllSnapshotsState(ctx, req)
+}
+
 func (s *Server) DropSnapshot(ctx context.Context, req *milvuspb.DropSnapshotRequest) (*commonpb.Status, error) {
 	return s.proxy.DropSnapshot(ctx, req)
 }

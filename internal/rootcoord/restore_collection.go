@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -97,6 +98,13 @@ func (c *Core) ApplyRestoreCollection(ctx context.Context, result message.Broadc
 }
 
 func (c *Core) CompleteRestoreCollection(ctx context.Context, collectionID int64) error {
+	// Acquire SharedClusterResourceKey so restore completion is strictly ordered
+	// before or after any ExclusiveCluster CreateAllSnapshots broadcast barrier.
+	bc, err := broadcast.StartUnreplicableBroadcastWithResourceKeys(ctx, message.NewSharedClusterResourceKey())
+	if err != nil {
+		return err
+	}
+	defer bc.Close()
 	return c.meta.CompleteRestoreCollection(ctx, collectionID)
 }
 

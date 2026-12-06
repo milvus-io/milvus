@@ -2244,3 +2244,39 @@ func TestHttpAuthenticateFailureIsLogged(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateAllSnapshotsForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &milvuspb.CreateAllSnapshotsRequest{Name: "daily"}
+	dependency := &proxy.Proxy{}
+	server := &Server{proxy: dependency}
+	expected := &milvuspb.CreateAllSnapshotsResponse{Status: &commonpb.Status{Reason: "forwarded"}, JobId: 42}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*proxy.Proxy).CreateAllSnapshots).To(func(actual *proxy.Proxy, actualCtx context.Context, actualReq *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.CreateAllSnapshots(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}
+
+func TestGetCreateAllSnapshotsStateForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &milvuspb.GetCreateAllSnapshotsStateRequest{JobId: 42}
+	dependency := &proxy.Proxy{}
+	server := &Server{proxy: dependency}
+	expected := &milvuspb.GetCreateAllSnapshotsStateResponse{Status: &commonpb.Status{Reason: "forwarded"}}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*proxy.Proxy).GetCreateAllSnapshotsState).To(func(actual *proxy.Proxy, actualCtx context.Context, actualReq *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.GetCreateAllSnapshotsState(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}

@@ -274,6 +274,21 @@ func TestOracleManualFlushWaitsForFinalCommit(t *testing.T) {
 	require.Equal(t, int64(1), r.currentStats[102].NumRow())
 }
 
+func TestOracleCreateAllSnapshotsMarksEarlierSegmentsFlushed(t *testing.T) {
+	r, _ := newTestOracle(t)
+	r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2, 100)})
+	r.growingStore.registerSegment(21, 10, 300)
+	msg := message.NewCreateAllSnapshotsMessageBuilderV2().WithVChannel("p1_vcchan").
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		MustBuildMutable().WithTimeTick(200).WithLastConfirmedUseMessageID().
+		IntoImmutableMessage(rmq.NewRmqID(200))
+	r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: msg})
+	require.True(t, r.growingStore.segments[20].flushed)
+	require.False(t, r.growingStore.segments[21].flushed)
+	r.Close()
+}
+
 func TestOraclePreservesResolvedEmptyPartitionScope(t *testing.T) {
 	base, resource := newTestOracle(t)
 	excluded := resource(20, 2)

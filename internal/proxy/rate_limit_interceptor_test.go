@@ -539,6 +539,7 @@ func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 		request proto.Message
 	}{
 		{"create", &milvuspb.CreateSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
+		{"create all", &milvuspb.CreateAllSnapshotsRequest{Name: "snapshot"}},
 		{"drop", &milvuspb.DropSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"pin", &milvuspb.PinSnapshotDataRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"unpin", &milvuspb.UnpinSnapshotDataRequest{PinId: 1}},

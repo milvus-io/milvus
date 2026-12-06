@@ -1560,7 +1560,7 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 	case *milvuspb.CreateCollectionRequest:
 		dbID, collToPartIDs := getCollectionID(metaCache, req.(reqCollName))
 		return dbID, collToPartIDs, internalpb.RateType_DDLCollection, 1, nil
-	case *milvuspb.CreateSnapshotRequest, *milvuspb.DropSnapshotRequest,
+	case *milvuspb.GetCreateAllSnapshotsStateRequest, *milvuspb.CreateAllSnapshotsRequest, *milvuspb.CreateSnapshotRequest, *milvuspb.DropSnapshotRequest,
 		*milvuspb.PinSnapshotDataRequest, *milvuspb.UnpinSnapshotDataRequest,
 		*milvuspb.ExportSnapshotRequest, *milvuspb.RestoreSnapshotRequest,
 		*milvuspb.RestoreExternalSnapshotRequest:
@@ -1680,6 +1680,10 @@ func GetFailedResponse(req any, err error) any {
 		*milvuspb.CreateSnapshotRequest, *milvuspb.DropSnapshotRequest,
 		*milvuspb.UnpinSnapshotDataRequest:
 		return merr.Status(err)
+	case *milvuspb.CreateAllSnapshotsRequest:
+		return &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(err)}
+	case *milvuspb.GetCreateAllSnapshotsStateRequest:
+		return &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(err)}
 	case *milvuspb.RestoreSnapshotRequest:
 		return &milvuspb.RestoreSnapshotResponse{
 			Status: merr.Status(err),

@@ -19,6 +19,8 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"io"
+	"maps"
 	"net/url"
 	"path"
 	"strconv"
@@ -39,6 +41,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -55,6 +59,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -68,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -92,15 +98,95 @@ type restoreWALAccesserTarget struct {
 
 // --- Test CreateSnapshot ---
 
+func TestSnapshotManager_CreateSnapshot_ConcurrentCollections(t *testing.T) {
+	const firstCollection int64 = 100
+	for _, tc := range []struct {
+		name       string
+		collection int64
+		snapshot   string
+		wantWait   bool
+		wantDup    bool
+	}{
+		{name: "same name across collections", collection: 200, snapshot: "backup"},
+		{name: "different names within collection", collection: firstCollection, snapshot: "other", wantWait: true},
+		{name: "duplicate within collection", collection: firstCollection, snapshot: "backup", wantWait: true, wantDup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nextID atomic.Int64
+			defer mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(context.Context) (int64, error) {
+				return nextID.Add(1), nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*meta.MockHandler).GenSnapshot).To(func(_ context.Context, id int64, _ []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+				return &snapshotstorage.SnapshotData{
+					SnapshotInfo: &datapb.SnapshotInfo{CollectionId: id},
+					Collection:   &datapb.CollectionDescription{},
+				}, nil
+			}).Build().UnPatch()
+
+			committing, release := make(chan struct{}), make(chan struct{})
+			defer mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).To(func(_ context.Context, info *datapb.SnapshotInfo) error {
+				if info.GetId() == 1 && info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+					close(committing)
+					<-release
+				}
+				return nil
+			}).Build().UnPatch()
+
+			sm := NewSnapshotManager(nil, CreateTestSnapshotMetaLoaded(t), nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+			var workers sync.WaitGroup
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer workers.Wait()
+			defer unblock()
+			create := func(collection int64, name string) <-chan error {
+				done := make(chan error, 1)
+				workers.Go(func() {
+					_, err := sm.CreateSnapshot(t.Context(), collection, name, "", 0, nil)
+					done <- err
+				})
+				return done
+			}
+
+			first := create(firstCollection, "backup")
+			select {
+			case <-committing:
+			case err := <-first:
+				t.Fatalf("first snapshot returned before catalog commit: %v", err)
+			}
+			second := create(tc.collection, tc.snapshot)
+			if tc.wantWait {
+				select {
+				case err := <-second:
+					t.Fatalf("same-collection snapshot returned before the first commit: %v", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				require.True(t, sm.snapshotMeta.IsCollectionCompactionBlocked(firstCollection))
+				unblock()
+			}
+			select {
+			case err := <-second:
+				if tc.wantDup {
+					require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("second snapshot did not finish")
+			}
+			unblock()
+			require.NoError(t, <-first)
+		})
+	}
+}
+
 func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup mocks
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
 	// Mock allocator to return snapshot ID
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	// Mock handler to generate snapshot data
 	snapshotData := &snapshotstorage.SnapshotData{
@@ -111,11 +197,11 @@ func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 			{SegmentId: 1, NumOfRows: 100},
 		},
 	}
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(snapshotData, nil).Build().UnPatch()
 
 	// Mock snapshotMeta methods using mockey
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found") // Name doesn't exist
+		return nil, merr.WrapErrSnapshotNotFound(name) // Name doesn't exist
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -262,10 +348,10 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup mocks
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(2001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(2001), nil).Build().UnPatch()
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{
@@ -275,10 +361,10 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 			{SegmentId: 1, NumOfRows: 100},
 		},
 	}
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(snapshotData, nil).Build().UnPatch()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -344,13 +430,13 @@ func TestSnapshotManager_CreateSnapshot_AllocatorError(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup mocks
-	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator := &restoreAllocatorTarget{}
 	expectedErr := errors.New("allocator error")
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(0), expectedErr).Build().UnPatch()
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -378,17 +464,17 @@ func TestSnapshotManager_CreateSnapshot_GenSnapshotError(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup mocks
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	expectedErr := errors.New("gen snapshot error")
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(nil, expectedErr).Build().UnPatch()
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -416,19 +502,19 @@ func TestSnapshotManager_CreateSnapshot_SaveError(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup mocks
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 100},
 	}
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(snapshotData, nil).Build().UnPatch()
 
 	// Mock snapshotMeta methods
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -461,16 +547,16 @@ func TestSnapshotManager_CreateSnapshot_SaveError(t *testing.T) {
 func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnGenSnapshotError(t *testing.T) {
 	ctx := context.Background()
 
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	expectedErr := errors.New("gen snapshot error")
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(nil, expectedErr).Build().UnPatch()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -497,18 +583,18 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnGenSnapshotError(
 func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnSaveError(t *testing.T) {
 	ctx := context.Background()
 
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 100},
 	}
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(snapshotData, nil).Build().UnPatch()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -549,19 +635,19 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnSaveError(t *test
 func TestSnapshotManager_CreateSnapshot_PendingHeldEvenWithoutLongTermProtection(t *testing.T) {
 	ctx := context.Background()
 
-	mockAllocator := allocator.NewMockAllocator(t)
-	mockHandler := meta.NewNMockHandler(t)
+	mockAllocator := &restoreAllocatorTarget{}
+	mockHandler := &meta.MockHandler{}
 
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(1001), nil).Build().UnPatch()
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 100},
 		Segments:     []*datapb.SegmentDescription{{SegmentId: 1}},
 	}
-	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(snapshotData, nil).Build().UnPatch()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -599,12 +685,12 @@ func TestSnapshotManager_CreateSnapshot_PendingHeldEvenWithoutLongTermProtection
 func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnAllocError(t *testing.T) {
 	ctx := context.Background()
 
-	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator := &restoreAllocatorTarget{}
 	expectedErr := errors.New("alloc error")
-	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(0), expectedErr).Build().UnPatch()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -9213,4 +9299,1079 @@ func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *te
 		assert.NotContains(t, surface, secretVal)
 	}
 	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+// idempotentSnapshotCreator keeps this regression runnable before the new API exists.
+type idempotentSnapshotCreator interface {
+	CreateSnapshotIdempotent(context.Context, int64, int64, string, string, int64, []*msgpb.MsgPosition) (int64, error)
+}
+
+func TestSnapshotManager_CreateSnapshotIdempotent_Committed(t *testing.T) {
+	sm := NewSnapshotManager(nil, CreateTestSnapshotMetaLoaded(t), nil, nil, nil, nil, nil, nil)
+	creator, ok := any(sm).(idempotentSnapshotCreator)
+	require.True(t, ok, "snapshot manager must support idempotent callback replay")
+	defer mockey.Mock((*SnapshotMeta).GetSnapshot).Return(&datapb.SnapshotInfo{Id: 101, CollectionId: 100, Name: "batch"}, nil).Build().UnPatch()
+	id, err := creator.CreateSnapshotIdempotent(t.Context(), 0, 100, "batch", "", 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), id)
+}
+
+func TestSnapshotManager_CreateSnapshot_LookupFailure(t *testing.T) {
+	expected := merr.WrapErrServiceUnavailableMsg("snapshot metadata unavailable")
+	defer mockey.Mock((*SnapshotMeta).GetSnapshot).Return(nil, expected).Build().UnPatch()
+	allocated := false
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(context.Context) (int64, error) {
+		allocated = true
+		return 0, merr.WrapErrServiceInternalMsg("unexpected allocation")
+	}).Build().UnPatch()
+	sm := NewSnapshotManager(nil, CreateTestSnapshotMetaLoaded(t), nil, &restoreAllocatorTarget{}, nil, nil, nil, nil)
+	_, err := sm.CreateSnapshot(t.Context(), 100, "batch", "", 0, nil)
+	require.ErrorIs(t, err, expected)
+	require.False(t, allocated)
+}
+
+func TestSnapshotManager_CreateSnapshotIdempotent_PendingRetry(t *testing.T) {
+	paramtable.Init()
+	oldMetaKV := Params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer Params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldMetaKV)
+
+	var nextID int64 = 100
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(context.Context) (int64, error) {
+		nextID++
+		return nextID, nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*meta.MockHandler).GenSnapshot).To(func(_ context.Context, id int64, _ []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: id}, Collection: &datapb.CollectionDescription{}}, nil
+	}).Build().UnPatch()
+
+	cat := newMemSnapshotCatalog()
+	commitAttempts := 0
+	cat.onSaveCAS = func(_ context.Context, _, updated *datapb.SnapshotInfo) error {
+		if updated.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+			commitAttempts++
+			if commitAttempts == 1 {
+				return merr.WrapErrServiceUnavailableMsg("commit unavailable")
+			}
+		}
+		return nil
+	}
+	smMeta := CreateTestSnapshotMetaLoaded(t)
+	smMeta.catalog = cat
+	sm := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+	creator, ok := any(sm).(idempotentSnapshotCreator)
+	require.True(t, ok, "snapshot manager must support idempotent callback replay")
+
+	allocatedID, err := creator.CreateSnapshotIdempotent(t.Context(), 0, 100, "batch", "", 0, nil)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, int64(101), allocatedID, "failed batch save must return allocated snapshot ID for same-job retry")
+	require.False(t, sm.snapshotMeta.IsCollectionCompactionBlocked(100))
+
+	id, err := creator.CreateSnapshotIdempotent(t.Context(), allocatedID, 100, "batch", "", 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), id)
+
+	again, err := creator.CreateSnapshotIdempotent(t.Context(), 0, 100, "batch", "", 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, id, again)
+	require.Equal(t, int64(101), nextID)
+
+	_, err = sm.CreateSnapshot(t.Context(), 100, "batch", "", 0, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+// This catalog lets a test crash after materialization, just before a chunk checkpoint.
+type batchCheckpointCatalog struct {
+	metastore.GenericCatalog
+	record     *datapb.BatchSnapshotJob
+	invalid    map[int64]string
+	failCursor int64
+}
+
+func (c *batchCheckpointCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	for _, action := range actions {
+		switch entry := action.Entry.(type) {
+		case metastore.Subtree:
+			if entry.Type == metastore.BatchSnapshotInvalidationType && len(entry.Coordinate) == 1 {
+				jobID, err := strconv.ParseInt(entry.Coordinate[0], 10, 64)
+				if err != nil {
+					return err
+				}
+				if err := c.DropBatchSnapshotInvalidations(ctx, jobID); err != nil {
+					return err
+				}
+			}
+		case *datapb.BatchSnapshotJob:
+			if action.Type == metastore.ActionDelete {
+				if err := c.DropBatchSnapshotJob(ctx, entry.GetJobId()); err != nil {
+					return err
+				}
+			} else {
+				if err := c.SaveBatchSnapshotJob(ctx, entry); err != nil {
+					return err
+				}
+			}
+		case *metastore.BatchSnapshotInvalidation:
+			if err := c.SaveBatchSnapshotInvalidation(ctx, entry.JobID, entry.CollectionID, entry.Operation); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *batchCheckpointCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	switch t {
+	case metastore.BatchSnapshotJobType:
+		jobs, err := c.ListBatchSnapshotJobs(ctx)
+		if err != nil {
+			return metastore.ListResult{}, err
+		}
+		values := make([]any, 0, len(jobs))
+		for _, job := range jobs {
+			values = append(values, job)
+		}
+		return metastore.ListResult{Values: values}, nil
+	case metastore.BatchSnapshotInvalidationType:
+		var jobID int64
+		if len(coordinate) == 1 {
+			var err error
+			jobID, err = strconv.ParseInt(coordinate[0], 10, 64)
+			if err != nil {
+				return metastore.ListResult{}, err
+			}
+		}
+		invalid, err := c.ListBatchSnapshotInvalidations(ctx, jobID)
+		if err != nil {
+			return metastore.ListResult{}, err
+		}
+		values := make([]any, 0, len(invalid))
+		for collID, op := range invalid {
+			values = append(values, &metastore.BatchSnapshotInvalidation{JobID: jobID, CollectionID: collID, Operation: op})
+		}
+		return metastore.ListResult{Values: values}, nil
+	default:
+		return metastore.ListResult{}, nil
+	}
+}
+
+func (c *batchCheckpointCatalog) SaveBatchSnapshotInvalidation(_ context.Context, _, id int64, op string) error {
+	if c.invalid == nil {
+		c.invalid = make(map[int64]string)
+	}
+	c.invalid[id] = op
+	return nil
+}
+
+func (c *batchCheckpointCatalog) ListBatchSnapshotInvalidations(context.Context, int64) (map[int64]string, error) {
+	return maps.Clone(c.invalid), nil
+}
+
+func (c *batchCheckpointCatalog) DropBatchSnapshotInvalidations(context.Context, int64) error {
+	c.invalid = nil
+	return nil
+}
+
+func (c *batchCheckpointCatalog) SaveBatchSnapshotJob(_ context.Context, job *datapb.BatchSnapshotJob) error {
+	if job.JobId == batchSnapshotWatermarkJobID {
+		return nil
+	}
+	if c.failCursor > 0 && job.CursorCollectionId == c.failCursor {
+		return merr.ErrServiceUnavailable
+	}
+	c.record = proto.Clone(job).(*datapb.BatchSnapshotJob)
+	return nil
+}
+
+func (c *batchCheckpointCatalog) ListBatchSnapshotJobs(context.Context) ([]*datapb.BatchSnapshotJob, error) {
+	if c.record == nil {
+		return nil, nil
+	}
+	return []*datapb.BatchSnapshotJob{proto.Clone(c.record).(*datapb.BatchSnapshotJob)}, nil
+}
+
+func (c *batchCheckpointCatalog) DropBatchSnapshotJob(context.Context, int64) error {
+	c.record = nil
+	return nil
+}
+
+func TestBatchSnapshotCheckpointRecovery(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	chunk := &Params.DataCoordCfg.SnapshotBatchCreateChunkSize
+	old := chunk.SwapTempValue("1")
+	defer chunk.SwapTempValue(old)
+	catalog := &batchCheckpointCatalog{failCursor: 21}
+	jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	colls := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10, CreatedAt: 1, VChannelNames: []string{"p1_10v1", "p0_10v0"}}, &meta.CollectionInfo{ID: 20, CreatedAt: 2}, &meta.CollectionInfo{
+		ID:        30,
+		CreatedAt: 100,
+	})
+	manager := NewBatchSnapshotManager(ctx, jobs, colls, &Manager{})
+	defer manager.Close()
+	job := &datapb.BatchSnapshotJob{
+		JobId:            42,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+		TotalCollections: 3,
+		PchannelFences:   []*datapb.BatchSnapshotPChannelFence{{Pchannel: "p1", TimeTick: 101}, {Pchannel: "p0", TimeTick: 100}},
+	}
+	require.NoError(t, manager.SubmitJob(ctx, job))
+	sm := CreateTestSnapshotMetaLoaded(t)
+	sm.BatchJobs = jobs
+	sm.BatchCollectionCreatedAt = func(id int64) uint64 { return colls.GetCollection(id).CreatedAt }
+	require.True(t, sm.IsCollectionL0CompactionBlocked(10))
+	require.False(t, sm.IsCollectionCompactionBlocked(30))
+	require.True(t, sm.IsSegmentGCBlocked(-1, 77))
+	require.True(t, sm.IsBuildIDGCBlocked(20, 88))
+	_, ok := sm.TryGuardIndexGC(-1)
+	require.False(t, ok)
+	var visited []int64
+	defer mockey.Mock((*Manager).CreateSnapshotIdempotent).To(func(_ *Manager, _ context.Context, _ int64, id int64, _ string, _ string, _ int64, positions []*msgpb.MsgPosition) (int64, error) {
+		visited = append(visited, id)
+		if id == 10 {
+			assert.Len(t, positions, 2)
+			assert.Equal(t, "p0_10v0", positions[0].ChannelName)
+			assert.EqualValues(t, 101, positions[1].Timestamp)
+		}
+		return id, nil
+	}).Build().UnPatch()
+	require.ErrorIs(t, manager.execute(jobs.GetJob(42)), merr.ErrServiceUnavailable)
+	require.EqualValues(t, 11, catalog.record.CursorCollectionId)
+	require.EqualValues(t, 1, catalog.record.SucceededCollections)
+	require.False(t, jobs.IsCollectionProtected(10, 0))
+	require.True(t, jobs.IsCollectionProtected(20, 0))
+	require.NoError(t, manager.SubmitJob(ctx, job))
+	require.EqualValues(t, 11, jobs.GetJob(42).CursorCollectionId)
+	catalog.failCursor = 0
+	reloaded, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	require.True(t, reloaded.IsCollectionProtected(-1, 0))
+	resumed := NewBatchSnapshotManager(ctx, reloaded, colls, &Manager{})
+	resumed.Start()
+	require.Eventually(t, func() bool { return reloaded.GetJob(42).GetState() == batchCompleted }, 3*time.Second, 10*time.Millisecond)
+	resumed.Close()
+	result := reloaded.GetJob(42)
+	require.Equal(t, []int64{10, 20, 20}, visited)
+	assert.EqualValues(t, 2, result.SucceededCollections)
+	assert.EqualValues(t, 1, result.SkippedCollections)
+	assert.EqualValues(t, 100, result.Progress)
+	assert.False(t, reloaded.IsCollectionProtected(-1, 0))
+}
+
+func TestBatchSnapshotFailureAndRetention(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name                string
+		deadline            time.Duration
+		results             []error
+		state               datapb.BatchSnapshotJobState
+		success, skip, fail int64
+	}{
+		{"transient", time.Minute, []error{merr.ErrServiceUnavailable, nil}, batchCompleted, 1, 0, 0},
+		{"concurrent drop", time.Minute, []error{merr.ErrCollectionNotFound}, batchCompleted, 0, 1, 0},
+		{"retries exhausted", time.Minute, []error{merr.ErrServiceUnavailable, merr.ErrServiceUnavailable, merr.ErrServiceUnavailable}, batchFailed, 0, 0, 1},
+		{"expired", -time.Minute, nil, batchFailed, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			job := &datapb.BatchSnapshotJob{
+				JobId:            1,
+				State:            batchPending,
+				DeadlineTime:     uint64(time.Now().Add(tc.deadline).UnixMilli()),
+				TotalCollections: 1,
+				CchannelFreezeTs: 10,
+			}
+			catalog := &batchCheckpointCatalog{record: job}
+			jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+			require.NoError(t, err)
+			manager := NewBatchSnapshotManager(ctx, jobs, meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 1}), &Manager{})
+			attempts := 0
+			var seenSnapshotIDs []int64
+			defer mockey.Mock((*Manager).CreateSnapshotIdempotent).To(func(_ *Manager, _ context.Context, snapshotID int64, _ int64, _ string, _ string, _ int64, _ []*msgpb.MsgPosition) (int64, error) {
+				seenSnapshotIDs = append(seenSnapshotIDs, snapshotID)
+				err := tc.results[attempts]
+				attempts++
+				return 1, err
+			}).Build().UnPatch()
+			require.NoError(t, manager.execute(jobs.GetJob(1)))
+			result := jobs.GetJob(1)
+			require.Equal(t, tc.state, result.State)
+			require.Equal(t, tc.success, result.SucceededCollections)
+			require.Equal(t, tc.skip, result.SkippedCollections)
+			require.Equal(t, tc.fail, result.FailedCollections)
+			require.Equal(t, len(tc.results), attempts)
+			if len(seenSnapshotIDs) > 0 {
+				require.Zero(t, seenSnapshotIDs[0], "first attempt passes snapshotID=0 so SnapshotManager can short-circuit if already committed")
+				for _, sid := range seenSnapshotIDs[1:] {
+					require.EqualValues(t, 1, sid, "same-job retries must reuse the allocated snapshot ID")
+				}
+			}
+			if tc.state == batchFailed {
+				require.NotEmpty(t, result.Reason)
+			}
+			retention := &Params.DataCoordCfg.SnapshotBatchCreateJobRetention
+			old := retention.SwapTempValue("0")
+			defer retention.SwapTempValue(old)
+			manager.Start()
+			defer manager.Close()
+			require.Eventually(t, func() bool { return jobs.GetJob(1) == nil }, 3*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestBatchSnapshotDestructiveDDLInvalidation(t *testing.T) {
+	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	for _, op := range []string{"DropPartition", "TruncateCollection", "DropCollection"} {
+		t.Run(op, func(t *testing.T) {
+			collID := int64(42)
+			job := &datapb.BatchSnapshotJob{
+				JobId:            13,
+				SnapshotName:     "daily",
+				State:            batchExecuting,
+				CchannelFreezeTs: 100,
+				TotalCollections: 1,
+				DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+			}
+			require.NoError(t, jobs.save(ctx, job, true))
+			require.NoError(t, jobs.InvalidateCollection(ctx, collID, 100, op))
+			require.NoError(t, jobs.checkCollection("daily", collID))
+			require.NoError(t, jobs.InvalidateCollection(ctx, collID, 1, op))
+			reloaded, err := NewBatchSnapshotMeta(ctx, catalog)
+			require.NoError(t, err)
+			sm := CreateTestSnapshotMetaLoaded(t)
+			sm.BatchJobs = reloaded
+			snapshots := NewSnapshotManager(nil, sm, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+			defer mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(81), nil).Build().UnPatch()
+			defer mockey.Mock((*meta.MockHandler).GenSnapshot).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: collID}}, nil).Build().UnPatch()
+			manager := NewBatchSnapshotManager(ctx, reloaded, meta.NewMetaWithCollections(&meta.CollectionInfo{ID: collID}), snapshots)
+			defer manager.Close()
+			require.NoError(t, manager.execute(reloaded.GetJob(13)))
+			result := reloaded.GetJob(13)
+			if op == "DropCollection" {
+				assert.Equal(t, batchCompleted, result.State)
+				assert.EqualValues(t, 1, result.SkippedCollections)
+			} else {
+				assert.Equal(t, batchFailed, result.State)
+				assert.EqualValues(t, 1, result.FailedCollections)
+				assert.Contains(t, result.Reason, op)
+			}
+			assert.False(t, sm.HasSnapshotName("daily"))
+			require.NoError(t, reloaded.drop(ctx, 13))
+			jobs, err = NewBatchSnapshotMeta(ctx, catalog)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBatchSnapshotCatalogFailuresPreserveBarrier(t *testing.T) {
+	ctx := t.Context()
+	catalog := &batchCheckpointCatalog{}
+	t.Run("job listing", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).ListBatchSnapshotJobs).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+		_, err := NewBatchSnapshotMeta(ctx, catalog)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	})
+	jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	manager := NewBatchSnapshotManager(ctx, jobs, nil, nil)
+	defer manager.Close()
+	job := &datapb.BatchSnapshotJob{JobId: 3, SnapshotName: "nightly", State: batchPending, CchannelFreezeTs: 100}
+	t.Run("failed admission", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, manager.SubmitJob(ctx, job), merr.ErrServiceUnavailable)
+		require.Zero(t, jobs.ActiveCount())
+		require.Nil(t, jobs.GetJob(3))
+	})
+	require.NoError(t, manager.SubmitJob(ctx, job))
+	require.True(t, jobs.NameReserved("nightly"))
+	require.NoError(t, jobs.InvalidateCollection(ctx, 50, 0, "TruncateCollection"))
+	t.Run("invalidation before destructive DDL", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotInvalidation).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, jobs.InvalidateCollection(ctx, 99, 0, "DropPartition"), merr.ErrServiceUnavailable)
+		require.NoError(t, jobs.checkCollection("nightly", 99))
+		require.NoError(t, jobs.InvalidateCollection(ctx, 50, 0, "TruncateCollection"))
+	})
+	t.Run("invalidation recovery", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).ListBatchSnapshotInvalidations).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+		_, err := NewBatchSnapshotMeta(ctx, catalog)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	})
+	require.NoError(t, jobs.InvalidateCollection(ctx, 50, 0, DropCollectionOperation))
+	require.ErrorIs(t, jobs.checkCollection("nightly", 50), merr.ErrCollectionNotFound)
+	require.NoError(t, jobs.checkCollection("other", 50))
+	job.State = batchFailed
+	require.NoError(t, jobs.save(ctx, job, false))
+	require.False(t, jobs.NameReserved("nightly"))
+	require.NoError(t, jobs.InvalidateCollection(ctx, 42, 0, "DropPartition"))
+	t.Run("retention invalidation delete", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).DropBatchSnapshotInvalidations).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, jobs.drop(ctx, 3), merr.ErrServiceUnavailable)
+		require.Equal(t, batchFailed, jobs.GetJob(3).State)
+	})
+	t.Run("retention delete", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).DropBatchSnapshotJob).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, jobs.drop(ctx, 3), merr.ErrServiceUnavailable)
+		require.Equal(t, batchFailed, jobs.GetJob(3).State)
+	})
+}
+
+func TestBatchSnapshotNameAcrossCollections(t *testing.T) {
+	metadata := CreateTestSnapshotMetaLoaded(t)
+	a := &datapb.SnapshotInfo{Id: 1, CollectionId: 10, Name: "daily"}
+	b := &datapb.SnapshotInfo{Id: 2, CollectionId: 20, Name: "daily"}
+	metadata.addToSecondaryIndexes(a)
+	metadata.addToSecondaryIndexes(b)
+	metadata.addToSecondaryIndexes(b)
+	require.True(t, metadata.HasSnapshotName("daily"))
+	metadata.removeFromSecondaryIndexes(a)
+	require.True(t, metadata.HasSnapshotName("daily"))
+	metadata.removeFromSecondaryIndexes(b)
+	require.False(t, metadata.HasSnapshotName("daily"))
+}
+
+func TestBatchSnapshotWorkerShutdownPreservesCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	job := &datapb.BatchSnapshotJob{JobId: 1, State: batchPending, CchannelFreezeTs: 50, TotalCollections: 1, DeadlineTime: uint64(time.Now().Add(time.Minute).UnixMilli())}
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{record: job})
+	require.NoError(t, err)
+	collections := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 42})
+	manager := NewBatchSnapshotManager(ctx, jobs, collections, &Manager{})
+	defer manager.Close()
+	t.Run("executing write", func(t *testing.T) {
+		defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, manager.execute(jobs.GetJob(1)), merr.ErrServiceUnavailable)
+		require.Equal(t, batchPending, jobs.GetJob(1).State)
+	})
+	defer mockey.Mock((*Manager).CreateSnapshotIdempotent).To(func(context.Context, int64, int64, string, string, int64, []*msgpb.MsgPosition) (int64, error) {
+		manager.cancel()
+		return 0, merr.ErrServiceUnavailable
+	}).Build().UnPatch()
+	require.ErrorIs(t, manager.execute(jobs.GetJob(1)), context.Canceled)
+	saved := jobs.GetJob(1)
+	require.Equal(t, batchExecuting, saved.State)
+	require.Zero(t, saved.FailedCollections)
+	require.Zero(t, saved.CursorCollectionId)
+	require.ErrorIs(t, manager.execute(saved), context.Canceled)
+	require.True(t, jobs.IsCollectionProtected(42, 0))
+}
+
+func TestBatchSnapshotMaterializeValidatesCollectionAndFence(t *testing.T) {
+	ctx := t.Context()
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{})
+	require.NoError(t, err)
+	manager := NewBatchSnapshotManager(ctx, jobs, meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 1, State: etcdpb.CollectionState_CollectionDropping}, &meta.CollectionInfo{ID: 2, VChannelNames: []string{"p_2v0"}}), nil)
+	defer manager.Close()
+	job := &datapb.BatchSnapshotJob{JobId: 1}
+	_, err = manager.materialize(ctx, job, 99, nil)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	_, err = manager.materialize(ctx, job, 1, nil)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	_, err = manager.materialize(ctx, job, 2, nil)
+	require.ErrorContains(t, err, "missing snapshot fence")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = manager.materialize(canceled, job, 1, nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestBatchSnapshotCheckerRetriesFailedWrites(t *testing.T) {
+	ctx := t.Context()
+	catalog := &batchCheckpointCatalog{record: &datapb.BatchSnapshotJob{JobId: 5, State: batchPending, CchannelFreezeTs: 100, DeadlineTime: uint64(time.Now().Add(time.Minute).UnixMilli())}}
+	jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	manager := NewBatchSnapshotManager(ctx, jobs, meta.NewMetaWithCollections(), nil)
+	retention := &Params.DataCoordCfg.SnapshotBatchCreateJobRetention
+	old := retention.SwapTempValue("0")
+	defer retention.SwapTempValue(old)
+	var saves, drops atomic.Int32
+	pause := make(chan struct{})
+	started := make(chan struct{})
+	defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).To(func(_ context.Context, job *datapb.BatchSnapshotJob) error {
+		switch saves.Add(1) {
+		case 1:
+			return merr.ErrServiceUnavailable
+		case 2:
+			close(started)
+			<-pause
+		}
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*batchCheckpointCatalog).DropBatchSnapshotJob).To(func(context.Context, int64) error {
+		if drops.Add(1) == 1 {
+			return merr.ErrServiceUnavailable
+		}
+		return nil
+	}).Build().UnPatch()
+	manager.Start()
+	defer manager.Close()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(pause)
+		t.Fatal("checker did not retry its failed checkpoint")
+	}
+	select {
+	case manager.wake <- struct{}{}:
+	default:
+	}
+	close(pause)
+	require.Eventually(t, func() bool { return jobs.GetJob(5) == nil }, 5*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, drops.Load(), int32(2))
+}
+
+func TestBatchSnapshotMetaLockFreeReadsAndInvalidCleanup(t *testing.T) {
+	ctx := t.Context()
+	catalog := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	job := &datapb.BatchSnapshotJob{JobId: 7, SnapshotName: "daily", State: batchPending, CchannelFreezeTs: 100}
+	require.NoError(t, jobs.save(ctx, job, true))
+	require.NoError(t, jobs.InvalidateCollection(ctx, 10, 50, "TruncateCollection"))
+
+	// Block SaveBatchSnapshotJob in catalog I/O and verify hot barrier readers do not block.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	patch := mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).To(func(_ context.Context, _ *datapb.BatchSnapshotJob) error {
+		close(started)
+		<-release
+		return nil
+	}).Build()
+	done := make(chan error, 1)
+	go func() {
+		next := proto.Clone(job).(*datapb.BatchSnapshotJob)
+		next.State = batchExecuting
+		done <- jobs.save(ctx, next, false)
+	}()
+	<-started
+	require.EqualValues(t, 1, jobs.ActiveCount())
+	require.True(t, jobs.NameReserved("daily"))
+	require.True(t, jobs.IsCollectionProtected(10, 50))
+	close(release)
+	require.NoError(t, <-done)
+	patch.UnPatch()
+
+	// Transitioning to terminal state must drop in-memory invalidations immediately.
+	terminal := proto.Clone(job).(*datapb.BatchSnapshotJob)
+	terminal.State = batchCompleted
+	require.NoError(t, jobs.save(ctx, terminal, false))
+	require.Zero(t, jobs.ActiveCount())
+	jobs.mu.RLock()
+	_, stillPresent := jobs.invalid[7]
+	jobs.mu.RUnlock()
+	require.False(t, stillPresent)
+}
+
+func TestBatchSnapshotFinalChunkDeadlineAndSkippedClamp(t *testing.T) {
+	ctx := t.Context()
+	// Deadline is far enough to enter the chunk, then expires during the final checkpoint save.
+	job := &datapb.BatchSnapshotJob{
+		JobId:            8,
+		SnapshotName:     "final-chunk",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(80 * time.Millisecond).UnixMilli()),
+	}
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{record: job})
+	require.NoError(t, err)
+	colls := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 30, CreatedAt: 10, State: etcdpb.CollectionState_CollectionDropping},
+	)
+	manager := NewBatchSnapshotManager(ctx, jobs, colls, &Manager{})
+	defer manager.Close()
+
+	defer mockey.Mock((*Manager).CreateSnapshotIdempotent).Return(int64(1), nil).Build().UnPatch()
+	var saveCount atomic.Int32
+	defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).To(func(_ context.Context, saved *datapb.BatchSnapshotJob) error {
+		// On the chunk checkpoint save (2nd save after Pending->Executing), sleep past deadline.
+		if saveCount.Add(1) == 2 {
+			time.Sleep(120 * time.Millisecond)
+		}
+		return nil
+	}).Build().UnPatch()
+
+	require.NoError(t, manager.execute(jobs.GetJob(8)))
+	done := jobs.GetJob(8)
+	require.Equal(t, batchCompleted, done.State, "completing the final chunk must not fail when deadline elapses during its checkpoint save")
+	require.EqualValues(t, 100, done.Progress)
+	require.EqualValues(t, 2, done.SucceededCollections)
+	require.EqualValues(t, 0, done.SkippedCollections, "skipped count must clamp at 0 and never go negative")
+	require.EqualValues(t, 2, done.TotalCollections, "total must stay consistent when Succeeded exceeds initial denominator")
+}
+
+func TestBatchSnapshotMidChunkDeadlineSkipsCheckpointAndFailureCount(t *testing.T) {
+	ctx := t.Context()
+	job := &datapb.BatchSnapshotJob{
+		JobId:            9,
+		SnapshotName:     "mid_deadline",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 2,
+		DeadlineTime:     uint64(time.Now().Add(60 * time.Millisecond).UnixMilli()),
+	}
+	cat := &batchCheckpointCatalog{record: job}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	colls := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+	manager := NewBatchSnapshotManager(ctx, jobs, colls, &Manager{})
+	defer manager.Close()
+
+	defer mockey.Mock((*Manager).CreateSnapshotIdempotent).To(func(_ *Manager, callCtx context.Context, _ int64, collID int64, _, _ string, _ int64, _ []*msgpb.MsgPosition) (int64, error) {
+		if collID == 10 {
+			return 1, nil
+		}
+		<-callCtx.Done()
+		return 0, callCtx.Err()
+	}).Build().UnPatch()
+
+	var savedStates []datapb.BatchSnapshotJobState
+	defer mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).To(func(_ context.Context, saved *datapb.BatchSnapshotJob) error {
+		savedStates = append(savedStates, saved.State)
+		return nil
+	}).Build().UnPatch()
+
+	require.NoError(t, manager.execute(jobs.GetJob(9)))
+	done := jobs.GetJob(9)
+	require.Equal(t, batchFailed, done.State)
+	require.Contains(t, done.Reason, context.DeadlineExceeded.Error())
+	require.EqualValues(t, 1, done.SucceededCollections)
+	require.EqualValues(t, 0, done.FailedCollections, "deadline-canceled items must not be counted as FailedCollections")
+	require.EqualValues(t, 0, done.CursorCollectionId, "mid-chunk timeout must not advance cursor past unfinished chunk")
+	require.Equal(t, []datapb.BatchSnapshotJobState{batchExecuting, batchFailed}, savedStates, "must not write a redundant Executing checkpoint on deadline")
+}
+
+func TestDropSnapshotsByCollectionSkipsPostFenceInvalidation(t *testing.T) {
+	ctx := t.Context()
+	cat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	require.NoError(t, jobs.save(ctx, &datapb.BatchSnapshotJob{
+		JobId:            10,
+		SnapshotName:     "fence_filter",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+	}, true))
+	sm := CreateTestSnapshotMetaLoaded(t)
+	sm.BatchJobs = jobs
+	sm.BatchCollectionCreatedAt = func(id int64) uint64 {
+		if id == 20 {
+			return 150 // created after CchannelFreezeTs
+		}
+		return 50 // created before CchannelFreezeTs
+	}
+	mgr := NewSnapshotManager(nil, sm, nil, nil, nil, nil, nil, nil)
+
+	require.NoError(t, mgr.DropSnapshotsByCollection(ctx, 20))
+	require.Empty(t, cat.invalid, "post-fence collection drop must not persist an invalidation marker")
+
+	require.NoError(t, mgr.DropSnapshotsByCollection(ctx, 10))
+	require.Equal(t, map[int64]string{10: DropCollectionOperation}, cat.invalid)
+}
+
+func TestBatchSnapshotMaterializeSkipsAllocIDWhenAlreadyCommitted(t *testing.T) {
+	ctx := t.Context()
+	cat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+
+	sm := CreateTestSnapshotMetaLoaded(t)
+	InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 77, CollectionId: 10, Name: "already_done"}, nil, nil)
+
+	allocCalled := false
+	defer mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(context.Context) (int64, error) {
+		allocCalled = true
+		return 0, merr.WrapErrParameterInvalidMsg("allocator unavailable")
+	}).Build().UnPatch()
+
+	mgr := NewSnapshotManager(nil, sm, nil, &restoreAllocatorTarget{}, nil, nil, nil, nil)
+	colls := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated})
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, colls, mgr)
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:            21,
+		SnapshotName:     "already_done",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	require.NoError(t, batchMgr.execute(jobs.GetJob(21)))
+	done := jobs.GetJob(21)
+	require.Equal(t, batchCompleted, done.State)
+	require.EqualValues(t, 1, done.SucceededCollections)
+	require.Zero(t, done.FailedCollections)
+	require.False(t, allocCalled, "already-committed snapshot must converge idempotently without calling AllocID")
+}
+
+func TestBatchSnapshotExpiredEmptyTargetFails(t *testing.T) {
+	ctx := t.Context()
+	job := &datapb.BatchSnapshotJob{
+		JobId:            22,
+		SnapshotName:     "expired_empty",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(-time.Minute).UnixMilli()),
+	}
+	cat := &batchCheckpointCatalog{record: job}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	// No live collections exist anymore (e.g. all dropped before expired job executed).
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, meta.NewMetaWithCollections(), &Manager{})
+	defer batchMgr.Close()
+
+	require.NoError(t, batchMgr.execute(jobs.GetJob(22)))
+	done := jobs.GetJob(22)
+	require.Equal(t, batchFailed, done.State, "expired job with empty enumerated target set must still fail on deadline")
+	require.Contains(t, done.Reason, context.DeadlineExceeded.Error())
+}
+
+func TestClassifyBatchMaterializeError(t *testing.T) {
+	ctx := t.Context()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(ctx, nil))
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(canceled, merr.ErrServiceUnavailable))
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(ctx, merr.WrapErrCollectionNotFound(1)))
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(ctx, merr.WrapErrParameterInvalidMsg("bad")))
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(ctx, merr.WrapErrDataIntegrityMsg("invalidated")))
+	require.Equal(t, batchErrPermanent, classifyBatchMaterializeError(ctx, merr.WrapErrServiceInternalMsg("bug")))
+
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, merr.ErrServiceUnavailable))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, io.EOF))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, io.ErrUnexpectedEOF))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, status.Error(codes.Unavailable, "transient")))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, status.Error(codes.ResourceExhausted, "throttled")))
+
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, merr.ErrIoFailed))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, context.DeadlineExceeded))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, status.Error(codes.DeadlineExceeded, "rpc timeout")))
+	require.Equal(t, batchErrRetryable, classifyBatchMaterializeError(ctx, status.Error(codes.Unknown, "ambiguous")))
+
+	require.Equal(t, batchErrAmbiguous, classifyBatchMaterializeError(ctx, errors.Mark(merr.ErrIoFailed, errAmbiguousSnapshotCommit)))
+	require.Equal(t, batchErrAmbiguous, classifyBatchMaterializeError(ctx, errors.Mark(context.DeadlineExceeded, errAmbiguousSnapshotCommit)))
+	require.Equal(t, batchErrAmbiguous, classifyBatchMaterializeError(canceled, errors.Mark(context.DeadlineExceeded, errAmbiguousSnapshotCommit)))
+}
+
+func TestBatchSnapshotManager_InterfaceOnlyNoDowncast(t *testing.T) {
+	ctx := t.Context()
+	job := &datapb.BatchSnapshotJob{
+		JobId:            23,
+		SnapshotName:     "iface_only",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+	}
+	cat := &batchCheckpointCatalog{record: job}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+
+	type fakeSnapshotManager struct{ SnapshotManager }
+	fakeSnapshots := &fakeSnapshotManager{}
+	calls := 0
+	m := mockey.Mock((*fakeSnapshotManager).CreateSnapshotIdempotent).To(func(_ *fakeSnapshotManager, _ context.Context, snapshotID, collectionID int64, name, _ string, _ int64, _ []*msgpb.MsgPosition) (int64, error) {
+		calls++
+		require.Zero(t, snapshotID)
+		require.Equal(t, int64(1), collectionID)
+		require.Equal(t, "iface_only", name)
+		if calls == 1 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return 777, nil
+	}).Build()
+	defer m.UnPatch()
+
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 1}), fakeSnapshots)
+	defer batchMgr.Close()
+	require.NoError(t, batchMgr.execute(jobs.GetJob(23)))
+	done := jobs.GetJob(23)
+	require.Equal(t, batchCompleted, done.State)
+	require.EqualValues(t, 1, done.SucceededCollections)
+	require.Equal(t, 2, calls, "transient transport EOF must be retried through SnapshotManager interface")
+}
+
+func TestBatchSnapshotPendingIDScopedPerJobAndAmbiguousRetry(t *testing.T) {
+	ctx := t.Context()
+	cat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+
+	colls := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10, CreatedAt: 1, State: etcdpb.CollectionState_CollectionCreated})
+	type fakeSnapshotManager struct{ SnapshotManager }
+	fakeSnapshots := &fakeSnapshotManager{}
+
+	var seenIDs []int64
+	call := 0
+	m := mockey.Mock((*fakeSnapshotManager).CreateSnapshotIdempotent).To(func(_ *fakeSnapshotManager, _ context.Context, snapshotID, _ int64, _, _ string, _ int64, _ []*msgpb.MsgPosition) (int64, error) {
+		call++
+		seenIDs = append(seenIDs, snapshotID)
+		// Attempt 1 fails with a true store-level ambiguous commit (ErrIoFailed marked
+		// with errAmbiguousSnapshotCommit) returning allocated ID 5001.
+		if call == 1 {
+			return 5001, errors.Mark(merr.ErrIoFailed, errAmbiguousSnapshotCommit)
+		}
+		// Attempt 2 hits a later validation error (e.g. concurrent TruncateCollection);
+		// sticky ambiguity must prevent discarding 5001 or advancing the cursor.
+		if call == 2 {
+			return 5001, merr.WrapErrDataIntegrityMsg("invalidated after ambiguous commit")
+		}
+		// Attempt 3 (checker retry of the same chunk) still receives 5001 and converges.
+		if call == 3 {
+			return 5001, nil
+		}
+		// Job B call (call == 4) must start fresh with snapshotID=0 and never reuse 5001.
+		return 5002, nil
+	}).Build()
+	defer m.UnPatch()
+
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, colls, fakeSnapshots)
+	defer batchMgr.Close()
+
+	jobA := &datapb.BatchSnapshotJob{
+		JobId:            100,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, jobA, true))
+	// Ambiguous failure followed by a permanent validation error must stay ambiguous
+	// and NOT advance cursor or release the job-scoped snapshot ID.
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(100)), merr.ErrDataIntegrity)
+	require.Equal(t, batchExecuting, jobs.GetJob(100).State)
+	require.Zero(t, jobs.GetJob(100).CursorCollectionId, "sticky ambiguous commit must not advance cursor")
+	require.Equal(t, []int64{0, 5001}, seenIDs)
+
+	// Next execute call retries the same chunk with job A's retained snapshotID 5001 and converges.
+	require.NoError(t, batchMgr.execute(jobs.GetJob(100)))
+	require.Equal(t, batchCompleted, jobs.GetJob(100).State)
+	require.EqualValues(t, 1, jobs.GetJob(100).SucceededCollections)
+	require.Equal(t, []int64{0, 5001, 5001}, seenIDs)
+
+	// A subsequent job B with the same name must never inherit job A's pending ID.
+	jobB := &datapb.BatchSnapshotJob{
+		JobId:            200,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 200,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, jobB, true))
+	require.NoError(t, batchMgr.execute(jobs.GetJob(200)))
+	require.Equal(t, []int64{0, 5001, 5001, 0}, seenIDs)
+}
+
+type fakePChannelCheckpoints struct {
+	mu  sync.Mutex
+	cps map[string]*streamingpb.WALCheckpoint
+}
+
+func (f *fakePChannelCheckpoints) GetConsumeCheckpoint(_ context.Context, pchannel string) (*streamingpb.WALCheckpoint, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cps[pchannel], nil
+}
+
+func (f *fakePChannelCheckpoints) set(pchannel string, tt uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cps[pchannel] = &streamingpb.WALCheckpoint{
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+		TimeTick:      tt,
+	}
+}
+
+type testBatchSnapshotService struct {
+	SnapshotManager
+	create func(ctx context.Context, snapshotID, collectionID int64, name string, seekPositions []*msgpb.MsgPosition) (int64, error)
+}
+
+func (f *testBatchSnapshotService) CreateSnapshotIdempotent(ctx context.Context, snapshotID, collectionID int64, name, _ string, _ int64, seekPositions []*msgpb.MsgPosition) (int64, error) {
+	if f.create != nil {
+		return f.create(ctx, snapshotID, collectionID, name, seekPositions)
+	}
+	return 0, nil
+}
+
+func TestBatchSnapshotWaitsForPChannelCheckpointsAndDefersStalledPChannel(t *testing.T) {
+	ctx := t.Context()
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{})
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p0_10v0"}},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_20v0"}},
+	)
+	var materialized []int64
+	var mu sync.Mutex
+	coll20Done := make(chan struct{}, 1)
+	fakeSnaps := &testBatchSnapshotService{
+		create: func(_ context.Context, _ int64, collID int64, _ string, _ []*msgpb.MsgPosition) (int64, error) {
+			mu.Lock()
+			materialized = append(materialized, collID)
+			mu.Unlock()
+			if collID == 20 {
+				select {
+				case coll20Done <- struct{}{}:
+				default:
+				}
+			}
+			return collID + 1000, nil
+		},
+	}
+	cps := &fakePChannelCheckpoints{
+		cps: map[string]*streamingpb.WALCheckpoint{
+			"p0": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 50},
+			"p1": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 200},
+		},
+	}
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, fakeSnaps)
+	batchMgr.Checkpoints = cps
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:            300,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 2,
+		PchannelFences: []*datapb.BatchSnapshotPChannelFence{
+			{Pchannel: "p0", TimeTick: 150},
+			{Pchannel: "p1", TimeTick: 150},
+		},
+		DeadlineTime: uint64(time.Now().Add(10 * time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+
+	go func() {
+		<-coll20Done
+		// Give checkpoint save a brief moment, then confirm cursor stays <= 10
+		// while collection 10 on p0 is deferred, before advancing p0's checkpoint.
+		time.Sleep(100 * time.Millisecond)
+		if cur := jobs.GetJob(300); cur != nil && cur.CursorCollectionId <= 10 {
+			cps.set("p0", 160)
+		}
+	}()
+
+	require.NoError(t, batchMgr.execute(jobs.GetJob(300)))
+	final := jobs.GetJob(300)
+	require.Equal(t, batchCompleted, final.State)
+	require.EqualValues(t, 2, final.SucceededCollections)
+	require.ElementsMatch(t, []int64{10, 20}, materialized)
+}
+
+type fakeReconcilingBatchSnapshots struct {
+	testBatchSnapshotService
+	reconcile func(ctx context.Context, collectionID, snapshotID int64) (bool, error)
+}
+
+func (f *fakeReconcilingBatchSnapshots) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
+	return f.reconcile(ctx, collectionID, snapshotID)
+}
+
+func TestBatchSnapshotTimeoutReconcilesAmbiguousIDsBeforeFailing(t *testing.T) {
+	ctx := t.Context()
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{})
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated})
+
+	reconcileCalls := 0
+	fakeSnaps := &fakeReconcilingBatchSnapshots{
+		reconcile: func(_ context.Context, collID, snapID int64) (bool, error) {
+			require.Equal(t, int64(10), collID)
+			require.Equal(t, int64(7001), snapID)
+			reconcileCalls++
+			if reconcileCalls == 1 {
+				return false, merr.ErrServiceUnavailable
+			}
+			return true, nil
+		},
+	}
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, fakeSnaps)
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:            400,
+		SnapshotName:     "daily",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(400, 10, 7001)
+	batchMgr.setPendingAmbiguous(400, 10)
+
+	// First attempt past deadline fails reconciliation: job must remain active
+	// and keep its snapshot name reservation.
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(400)), merr.ErrServiceUnavailable)
+	require.Equal(t, batchExecuting, jobs.GetJob(400).State)
+	require.True(t, jobs.NameReserved("daily"))
+
+	// Second attempt adopts the committed snapshot, clears ambiguity, and ends cleanly.
+	require.NoError(t, batchMgr.execute(jobs.GetJob(400)))
+	final := jobs.GetJob(400)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 1, final.SucceededCollections)
+	require.False(t, jobs.NameReserved("daily"))
+	require.Empty(t, batchMgr.listJobAmbiguousIDs(400))
+}
+
+func TestSnapshotMeta_IncrementalEvictProtectionPreservesSharedRefs(t *testing.T) {
+	ctx := t.Context()
+	sm, err := NewSnapshotMeta(ctx, newMemSnapshotCatalog(), nil)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	now := uint64(time.Now().Unix())
+	s1 := &datapb.SnapshotInfo{Id: 1, CollectionId: 10, Name: "s1", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 600}
+	s2 := &datapb.SnapshotInfo{Id: 2, CollectionId: 10, Name: "s2", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 300}
+	sm.adoptCommittedSnapshot(s1, []int64{100, 101}, []int64{1000, 1001})
+	sm.adoptCommittedSnapshot(s2, []int64{101, 102}, []int64{1001, 1002})
+
+	require.True(t, sm.IsSegmentGCBlocked(10, 100))
+	require.True(t, sm.IsSegmentGCBlocked(10, 101))
+	require.True(t, sm.IsSegmentGCBlocked(10, 102))
+	require.True(t, sm.IsBuildIDGCBlocked(10, 1000))
+	require.True(t, sm.IsBuildIDGCBlocked(10, 1001))
+	require.True(t, sm.IsSegmentCompactionProtected(101))
+
+	// Evict s1 (higher TTL): segment 100 & build 1000 drop completely;
+	// shared segment 101 stays GC-protected and drops compaction expiry to s2's TTL.
+	sm.evictSnapshotFromMemoryLocked(s1)
+	require.False(t, sm.IsSegmentGCBlocked(10, 100))
+	require.True(t, sm.IsSegmentGCBlocked(10, 101))
+	require.True(t, sm.IsSegmentGCBlocked(10, 102))
+	require.False(t, sm.IsBuildIDGCBlocked(10, 1000))
+	require.True(t, sm.IsBuildIDGCBlocked(10, 1001))
+	require.False(t, sm.IsSegmentCompactionProtected(100))
+	require.True(t, sm.IsSegmentCompactionProtected(101))
+	sm.SegmentProtectionMu.RLock()
+	require.Equal(t, now+300, sm.SegmentProtectionUntil[101])
+	sm.SegmentProtectionMu.RUnlock()
+
+	// Evict s2: all remaining GC and compaction protections clear cleanly.
+	sm.evictSnapshotFromMemoryLocked(s2)
+	require.False(t, sm.IsSegmentGCBlocked(10, 101))
+	require.False(t, sm.IsSegmentGCBlocked(10, 102))
+	require.False(t, sm.IsBuildIDGCBlocked(10, 1001))
+	require.False(t, sm.IsBuildIDGCBlocked(10, 1002))
+	require.False(t, sm.IsSegmentCompactionProtected(101))
+	require.False(t, sm.IsSegmentCompactionProtected(102))
 }

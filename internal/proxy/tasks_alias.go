@@ -74,15 +74,18 @@ type (
 	dropIndexTask                = ddl.DropIndexTask
 	getIndexBuildProgressTask    = ddl.GetIndexBuildProgressTask
 	getIndexStateTask            = ddl.GetIndexStateTask
-	createSnapshotTask           = ddl.CreateSnapshotTask
-	dropSnapshotTask             = ddl.DropSnapshotTask
-	describeSnapshotTask         = ddl.DescribeSnapshotTask
-	listSnapshotsTask            = ddl.ListSnapshotsTask
-	restoreSnapshotTask          = ddl.RestoreSnapshotTask
-	getRestoreSnapshotStateTask  = ddl.GetRestoreSnapshotStateTask
-	listRestoreSnapshotJobsTask  = ddl.ListRestoreSnapshotJobsTask
-	pinSnapshotDataTask          = ddl.PinSnapshotDataTask
-	unpinSnapshotDataTask        = ddl.UnpinSnapshotDataTask
+
+	createSnapshotTask             = ddl.CreateSnapshotTask
+	createAllSnapshotsTask         = ddl.CreateAllSnapshotsTask
+	getCreateAllSnapshotsStateTask = ddl.GetCreateAllSnapshotsStateTask
+	dropSnapshotTask               = ddl.DropSnapshotTask
+	describeSnapshotTask           = ddl.DescribeSnapshotTask
+	listSnapshotsTask              = ddl.ListSnapshotsTask
+	restoreSnapshotTask            = ddl.RestoreSnapshotTask
+	getRestoreSnapshotStateTask    = ddl.GetRestoreSnapshotStateTask
+	listRestoreSnapshotJobsTask    = ddl.ListRestoreSnapshotJobsTask
+	pinSnapshotDataTask            = ddl.PinSnapshotDataTask
+	unpinSnapshotDataTask          = ddl.UnpinSnapshotDataTask
 
 	CreateResourceGroupTask   = ddl.CreateResourceGroupTask
 	UpdateResourceGroupsTask  = ddl.UpdateResourceGroupsTask
@@ -136,7 +139,8 @@ const (
 	WeightsParamsKey       = dql.WeightsParamsKey
 	CollectionID           = dql.CollectionID
 
-	CreateSnapshotTaskName = ddl.CreateSnapshotTaskName
+	CreateSnapshotTaskName     = ddl.CreateSnapshotTaskName
+	CreateAllSnapshotsTaskName = ddl.CreateAllSnapshotsTaskName
 )
 
 var (
@@ -211,13 +215,16 @@ var (
 	NewDropIndexTask                = ddl.NewDropIndexTask
 	NewGetIndexBuildProgressTask    = ddl.NewGetIndexBuildProgressTask
 	NewGetIndexStateTask            = ddl.NewGetIndexStateTask
-	NewCreateSnapshotTask           = ddl.NewCreateSnapshotTask
-	NewDropSnapshotTask             = ddl.NewDropSnapshotTask
-	NewDescribeSnapshotTask         = ddl.NewDescribeSnapshotTask
-	NewListSnapshotsTask            = ddl.NewListSnapshotsTask
-	NewRestoreSnapshotTask          = ddl.NewRestoreSnapshotTask
-	NewGetRestoreSnapshotStateTask  = ddl.NewGetRestoreSnapshotStateTask
-	NewListRestoreSnapshotJobsTask  = ddl.NewListRestoreSnapshotJobsTask
-	NewPinSnapshotDataTask          = ddl.NewPinSnapshotDataTask
-	NewUnpinSnapshotDataTask        = ddl.NewUnpinSnapshotDataTask
+
+	NewCreateSnapshotTask             = ddl.NewCreateSnapshotTask
+	NewCreateAllSnapshotsTask         = ddl.NewCreateAllSnapshotsTask
+	NewGetCreateAllSnapshotsStateTask = ddl.NewGetCreateAllSnapshotsStateTask
+	NewDropSnapshotTask               = ddl.NewDropSnapshotTask
+	NewDescribeSnapshotTask           = ddl.NewDescribeSnapshotTask
+	NewListSnapshotsTask              = ddl.NewListSnapshotsTask
+	NewRestoreSnapshotTask            = ddl.NewRestoreSnapshotTask
+	NewGetRestoreSnapshotStateTask    = ddl.NewGetRestoreSnapshotStateTask
+	NewListRestoreSnapshotJobsTask    = ddl.NewListRestoreSnapshotJobsTask
+	NewPinSnapshotDataTask            = ddl.NewPinSnapshotDataTask
+	NewUnpinSnapshotDataTask          = ddl.NewUnpinSnapshotDataTask
 )

@@ -170,7 +170,9 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 	if err := m.Catalog.Update(ctx, metastore.SaveSegmentChangeGroup(group)); err != nil {
 		return err
 	}
-	m.segmentChangeGroups[group.GroupID] = group.Clone()
+	cloned := group.Clone()
+	m.segmentChangeGroups[group.GroupID] = cloned
+	m.indexGroupCollectionLocked(cloned)
 	if !group.IsTerminal() {
 		m.groupNotifications.add(group.GroupID)
 	}
@@ -491,7 +493,10 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 	defer m.groupMu.RUnlock()
 	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
 	return m.Segments.GetSegmentsBySelector(WithCollection(collectionID), SegmentFilterFunc(func(info *SegmentInfo) bool {
-		return info.GetState() != commonpb.SegmentState_Dropped && !info.GetIsImporting() && !unpublished.Contain(info.GetID())
+		return info.GetState() != commonpb.SegmentState_Dropped &&
+			!info.GetIsImporting() &&
+			(!info.GetIsInvisible() || !info.GetCreatedByCompaction()) &&
+			!unpublished.Contain(info.GetID())
 	}))
 }
 
@@ -515,7 +520,11 @@ func (m *Meta) StagedSegmentMembers(collectionID int64) typeutil.UniqueSet {
 // registration races selection.
 func (m *Meta) segmentChangeExclusionsLocked(collectionID int64, includeParents bool) typeutil.UniqueSet {
 	ids := typeutil.NewUniqueSet()
-	for _, g := range m.segmentChangeGroups {
+	groups := m.segmentChangeGroups
+	if collectionID > 0 && m.collectionToGroups != nil {
+		groups = m.collectionToGroups[collectionID]
+	}
+	for _, g := range groups {
 		if (collectionID > 0 && g.CollectionID != collectionID) || g.State == model.SegmentChangeStateCommitted {
 			continue
 		}
@@ -647,6 +656,7 @@ func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collecti
 		}
 		delete(m.segmentChangeGroups, groupID)
 	}
+	delete(m.collectionToGroups, collectionID)
 	m.rebuildSegmentChangeSuccessorsLocked()
 	return nil
 }
@@ -898,22 +908,42 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			return err
 		}
 	}
-	// Hold the segment writer locks and groupMu through the final catalog write.
-	// A snapshot that already set
-	// its pending marker wins; one that starts after this check waits for the
-	// write and selects the committed SegmentMeta state.
+	// Hold the segment writer locks, groupMu, and snapshotBarrierMu.RLock through
+	// the final catalog write. A snapshot that already set its pending marker wins;
+	// one that installs a barrier after this check waits for the write and selects
+	// the committed SegmentMeta state. Lock order is strictly groupMu -> snapshotBarrierMu.
+	hasCommitAction := false
+	for _, action := range groupActions {
+		entry := action.Entry.(*model.SegmentChangeGroup)
+		if action.Type == metastore.ActionUpdate && entry != nil && entry.State == model.SegmentChangeStateCommitted {
+			hasCommitAction = true
+			break
+		}
+	}
+	if hasCommitAction {
+		m.snapshotBarrierMu.RLock()
+		defer m.snapshotBarrierMu.RUnlock()
+	}
 	for _, action := range groupActions {
 		entry := action.Entry.(*model.SegmentChangeGroup)
 		if action.Type != metastore.ActionUpdate || entry == nil ||
 			entry.State != model.SegmentChangeStateCommitted {
 			continue
 		}
+		if !recovery && (len(entry.SupersededL0SegmentIDs) > 0 ||
+			entry.Source == model.SegmentChangeSourceForceMerge ||
+			entry.Source == model.SegmentChangeSourceStorageVersion ||
+			entry.Source == model.SegmentChangeSourceExternalRefresh) &&
+			m.IsCollectionL0CompactionBlocked(entry.CollectionID) {
+			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for snapshot materialization", entry.GroupID)
+		}
 		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
 			entry.Source == model.SegmentChangeSourceSortCompaction ||
 			entry.Source == model.SegmentChangeSourceClustering ||
-			entry.Source == model.SegmentChangeSourceBumpSchema) &&
-			m.IsCollectionCompactionBlocked(entry.CollectionID) {
-			return merr.WrapErrServiceUnavailableMsg("segment change group %d publish is waiting for collection snapshot protection", entry.GroupID)
+			entry.Source == model.SegmentChangeSourceBumpSchema) {
+			if err := m.checkCompactionPublicationBlocked(entry.CollectionID, entry.SupersededSegmentIDs); err != nil {
+				return merr.WrapErrServiceUnavailableMsg("segment change group %d publish is waiting for snapshot protection: %v", entry.GroupID, err)
+			}
 		}
 	}
 
@@ -1248,7 +1278,10 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 			m.changeGroupPredecessorReferenceLocked(entry.PreviousGroupID, 1)
 		}
 		m.dropGroupReferencesLocked(entry.GroupID)
-		m.segmentChangeGroups[entry.GroupID] = entry.Clone()
+		m.unindexGroupCollectionLocked(previous)
+		cloned := entry.Clone()
+		m.segmentChangeGroups[entry.GroupID] = cloned
+		m.indexGroupCollectionLocked(cloned)
 		if !entry.IsTerminal() {
 			m.groupNotifications.add(entry.GroupID)
 		}
@@ -1275,10 +1308,12 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 			}
 		}
 	case metastore.ActionDelete:
-		if previous := m.segmentChangeGroups[entry.GroupID]; previous != nil {
+		previous := m.segmentChangeGroups[entry.GroupID]
+		if previous != nil {
 			m.changeGroupPredecessorReferenceLocked(previous.PreviousGroupID, -1)
 		}
 		m.dropGroupReferencesLocked(entry.GroupID)
+		m.unindexGroupCollectionLocked(previous)
 		delete(m.segmentChangeGroups, entry.GroupID)
 	}
 }
@@ -1353,6 +1388,9 @@ func (m *Meta) ensureSegmentChangeGroupStoreLocked() {
 	if m.segmentChangeGroups == nil {
 		m.segmentChangeGroups = make(map[int64]*model.SegmentChangeGroup)
 	}
+	if m.collectionToGroups == nil {
+		m.rebuildCollectionToGroupsLocked()
+	}
 	if m.stagedSegmentToGroup == nil {
 		m.stagedSegmentToGroup = make(map[int64]int64)
 	}
@@ -1374,6 +1412,42 @@ func validateSegmentChangePredecessor(group, previous *model.SegmentChangeGroup)
 		return merr.WrapErrDataIntegrityMsg("segment change subgroup %d has missing or invalid predecessor %d", group.GroupID, group.PreviousGroupID)
 	}
 	return nil
+}
+
+func (m *Meta) rebuildCollectionToGroupsLocked() {
+	m.collectionToGroups = make(map[int64]map[int64]*model.SegmentChangeGroup)
+	for _, group := range m.segmentChangeGroups {
+		m.indexGroupCollectionLocked(group)
+	}
+}
+
+func (m *Meta) indexGroupCollectionLocked(group *model.SegmentChangeGroup) {
+	if group == nil {
+		return
+	}
+	if m.collectionToGroups == nil {
+		m.collectionToGroups = make(map[int64]map[int64]*model.SegmentChangeGroup)
+	}
+	byColl := m.collectionToGroups[group.CollectionID]
+	if byColl == nil {
+		byColl = make(map[int64]*model.SegmentChangeGroup)
+		m.collectionToGroups[group.CollectionID] = byColl
+	}
+	byColl[group.GroupID] = group
+}
+
+func (m *Meta) unindexGroupCollectionLocked(group *model.SegmentChangeGroup) {
+	if group == nil || m.collectionToGroups == nil {
+		return
+	}
+	byColl := m.collectionToGroups[group.CollectionID]
+	if byColl == nil {
+		return
+	}
+	delete(byColl, group.GroupID)
+	if len(byColl) == 0 {
+		delete(m.collectionToGroups, group.CollectionID)
+	}
 }
 
 // The predecessor index includes terminal successors: deleting a predecessor

@@ -44,6 +44,7 @@ func newDDLCallbacks(s *Server) *ddl.Callbacks {
 		ImportMeta:                       s.importMeta,
 		IndexMeta:                        s.indexMeta,
 		SnapshotMeta:                     s.snapshotMeta,
+		BatchSnapshotManager:             s.batchSnapshotManager,
 		SnapshotManager:                  s.snapshotManager,
 		ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
 		Broker:                           s.broker,

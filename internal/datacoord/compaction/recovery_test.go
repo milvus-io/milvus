@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -248,4 +249,40 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	restored, err := inspector.queueTasks.Dequeue()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
+}
+
+type blockedRecoveryMeta struct {
+	meta.CompactionMeta
+}
+
+func (blockedRecoveryMeta) GetCompactionChangeGroup(*datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
+	return nil, nil
+}
+
+func (blockedRecoveryMeta) ValidateSegmentStateBeforeCompleteCompactionMutation(*datapb.CompactionTask) error {
+	return merr.WrapErrCompactionBlocked("batch snapshot active")
+}
+
+func (blockedRecoveryMeta) ReserveGroupSort(*datapb.CompactionTask) bool {
+	return false
+}
+
+func (blockedRecoveryMeta) CheckAndSetSegmentsCompacting(context.Context, []int64) (bool, bool) {
+	return true, true
+}
+
+func TestLoadMetaRetainsTaskBlockedBySnapshotBarrier(t *testing.T) {
+	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(nil)
+	plan := &datapb.CompactionTask{
+		PlanID: 11, CollectionID: 100, Type: datapb.CompactionType_MixCompaction,
+		State: datapb.CompactionTaskState_pipelining, InputSegments: []int64{1}, CreateTs: 123, StartTime: 45,
+	}
+	taskMeta.SaveCompactionTaskMemory(plan)
+	inspector := &Inspector{
+		meta: blockedRecoveryMeta{}, compactionTaskMeta: taskMeta, stopCh: make(chan struct{}),
+		queueTasks: NewCompactionQueue(8, func(ctask.CompactionTask) int { return 0 }),
+	}
+	defer inspector.Stop()
+	require.NoError(t, inspector.LoadMeta())
+	require.Equal(t, 1, inspector.queueTasks.Len(), "temporary snapshot barrier during restart must retain durable compaction task")
 }

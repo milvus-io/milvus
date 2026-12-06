@@ -649,17 +649,21 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.segmentChangeL0Exclusions().Contain(t.GetChannel()) {
 		return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change publication is pending")
 	}
-	if err := c.claimCompactionInputs(t); err != nil {
+	if err := c.claimCompactionInputs(t, false); err != nil {
 		return nil, err
 	}
 	return task, nil
 }
 
 // claimCompactionInputs validates input/snapshot state and atomically reserves
-// inputs. Both new tasks and recovered tasks without durable outputs need this.
-func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
+// inputs. New tasks reject when a snapshot barrier is active; restart recovery
+// (allowSnapshotBlocked=true) retains already-persisted tasks so publication
+// defers until the temporary snapshot barrier clears instead of dropping them.
+func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask, allowSnapshotBlocked bool) error {
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
-		return err
+		if !allowSnapshotBlocked || !errors.Is(err, merr.ErrCompactionBlocked) {
+			return err
+		}
 	}
 	if c.meta.ReserveGroupSort(t) {
 		return nil

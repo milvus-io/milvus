@@ -1621,6 +1621,65 @@ func (_c *MockProxy_CreateAlias_Call) RunAndReturn(run func(context.Context, *mi
 	return _c
 }
 
+// CreateAllSnapshots provides a mock function with given fields: _a0, _a1
+func (_m *MockProxy) CreateAllSnapshots(_a0 context.Context, _a1 *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateAllSnapshots")
+	}
+
+	var r0 *milvuspb.CreateAllSnapshotsResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.CreateAllSnapshotsRequest) *milvuspb.CreateAllSnapshotsResponse); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*milvuspb.CreateAllSnapshotsResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.CreateAllSnapshotsRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockProxy_CreateAllSnapshots_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateAllSnapshots'
+type MockProxy_CreateAllSnapshots_Call struct {
+	*mock.Call
+}
+
+// CreateAllSnapshots is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *milvuspb.CreateAllSnapshotsRequest
+func (_e *MockProxy_Expecter) CreateAllSnapshots(_a0 interface{}, _a1 interface{}) *MockProxy_CreateAllSnapshots_Call {
+	return &MockProxy_CreateAllSnapshots_Call{Call: _e.mock.On("CreateAllSnapshots", _a0, _a1)}
+}
+
+func (_c *MockProxy_CreateAllSnapshots_Call) Run(run func(_a0 context.Context, _a1 *milvuspb.CreateAllSnapshotsRequest)) *MockProxy_CreateAllSnapshots_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*milvuspb.CreateAllSnapshotsRequest))
+	})
+	return _c
+}
+
+func (_c *MockProxy_CreateAllSnapshots_Call) Return(_a0 *milvuspb.CreateAllSnapshotsResponse, _a1 error) *MockProxy_CreateAllSnapshots_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockProxy_CreateAllSnapshots_Call) RunAndReturn(run func(context.Context, *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error)) *MockProxy_CreateAllSnapshots_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CreateCollection provides a mock function with given fields: _a0, _a1
 func (_m *MockProxy) CreateCollection(_a0 context.Context, _a1 *milvuspb.CreateCollectionRequest) (*commonpb.Status, error) {
 	ret := _m.Called(_a0, _a1)
@@ -4528,6 +4587,65 @@ func (_c *MockProxy_GetComponentStates_Call) Return(_a0 *milvuspb.ComponentState
 }
 
 func (_c *MockProxy_GetComponentStates_Call) RunAndReturn(run func(context.Context, *milvuspb.GetComponentStatesRequest) (*milvuspb.ComponentStates, error)) *MockProxy_GetComponentStates_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetCreateAllSnapshotsState provides a mock function with given fields: _a0, _a1
+func (_m *MockProxy) GetCreateAllSnapshotsState(_a0 context.Context, _a1 *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetCreateAllSnapshotsState")
+	}
+
+	var r0 *milvuspb.GetCreateAllSnapshotsStateResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.GetCreateAllSnapshotsStateRequest) *milvuspb.GetCreateAllSnapshotsStateResponse); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*milvuspb.GetCreateAllSnapshotsStateResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.GetCreateAllSnapshotsStateRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockProxy_GetCreateAllSnapshotsState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCreateAllSnapshotsState'
+type MockProxy_GetCreateAllSnapshotsState_Call struct {
+	*mock.Call
+}
+
+// GetCreateAllSnapshotsState is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *milvuspb.GetCreateAllSnapshotsStateRequest
+func (_e *MockProxy_Expecter) GetCreateAllSnapshotsState(_a0 interface{}, _a1 interface{}) *MockProxy_GetCreateAllSnapshotsState_Call {
+	return &MockProxy_GetCreateAllSnapshotsState_Call{Call: _e.mock.On("GetCreateAllSnapshotsState", _a0, _a1)}
+}
+
+func (_c *MockProxy_GetCreateAllSnapshotsState_Call) Run(run func(_a0 context.Context, _a1 *milvuspb.GetCreateAllSnapshotsStateRequest)) *MockProxy_GetCreateAllSnapshotsState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*milvuspb.GetCreateAllSnapshotsStateRequest))
+	})
+	return _c
+}
+
+func (_c *MockProxy_GetCreateAllSnapshotsState_Call) Return(_a0 *milvuspb.GetCreateAllSnapshotsStateResponse, _a1 error) *MockProxy_GetCreateAllSnapshotsState_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockProxy_GetCreateAllSnapshotsState_Call) RunAndReturn(run func(context.Context, *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error)) *MockProxy_GetCreateAllSnapshotsState_Call {
 	_c.Call.Return(run)
 	return _c
 }

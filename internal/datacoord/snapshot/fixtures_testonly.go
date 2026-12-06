@@ -187,6 +187,9 @@ func CreateTestSnapshotMetaLoaded(t *testing.T) *SnapshotMeta {
 //   - segmentIDs: segment IDs the snapshot references (passed to RefIndex)
 //   - buildIDs: index build IDs the snapshot references (passed to RefIndex)
 func InsertTestSnapshot(sm *SnapshotMeta, info *datapb.SnapshotInfo, segmentIDs, buildIDs []int64) {
+	sm.SegmentProtectionMu.Lock()
+	sm.protectionRefCountsReady = false
+	sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotID2Info.Insert(info.GetId(), info)
 	sm.SnapshotID2RefIndex.Insert(info.GetId(), NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
 	sm.addToSecondaryIndexes(info)

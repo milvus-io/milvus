@@ -181,7 +181,11 @@ func TestQueryMVCCUncommittedAndGlobalPublication(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 160, body)
 	current, _ := cm.Snapshot("v", 160)
 	require.Equal(t, QueryVChannelMVCC{100, 100}, current)
-	global := createQueryTestMessage(t, 200, "", message.MessageTypeFlushAll, false, true)
+	global := message.NewMutableMessageBeforeAppend(nil, map[string]string{
+		"_t":   strconv.FormatInt(int64(message.MessageTypeCreateAllSnapshots), 10),
+		"_vc":  "p1_vcchan",
+		"_pcl": "",
+	}).WithTimeTick(200)
 	cm.ObserveAppend(global)
 	require.EqualValues(t, 200, cm.Minimum("other", true))
 	publishQueryTestPrefix(t, cm, 200, global)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -205,9 +206,10 @@ type MetaTable struct {
 	fileResourceRefHolds  map[int64]map[int64]int                 // collection id -> file resource id -> pending alter reservation count
 	fileResourceVersion   uint64
 
-	generalCnt                   int // sum of product of partition number and shard number
-	availableCollectionCount     int
-	availableCollectionCountByDB map[int64]int
+	generalCnt                     int // sum of product of partition number and shard number
+	availableCollectionCount       int
+	availableCollectionCountAtomic atomic.Int64
+	availableCollectionCountByDB   map[int64]int
 
 	// collections *collectionDb
 	names   *nameDb
@@ -708,6 +710,15 @@ func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID
 	}
 	clone := coll.Clone()
 	clone.State = pb.CollectionState_CollectionCreated
+	if mt.tsoAllocator != nil {
+		ts, err := mt.tsoAllocator.GenerateTSO(1)
+		if err != nil {
+			return err
+		}
+		if ts > clone.RestoreCompletedTs {
+			clone.RestoreCompletedTs = ts
+		}
+	}
 	ctx = contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx, coll, clone, metastore.MODIFY, clone.UpdateTimestamp, false); err != nil {
 		return err
@@ -1990,6 +2001,7 @@ func normalizeCollectionDBID(dbID int64) int64 {
 
 func (mt *MetaTable) rebuildAvailableCollectionCountLocked() {
 	mt.availableCollectionCount = 0
+	mt.availableCollectionCountAtomic.Store(0)
 	mt.availableCollectionCountByDB = make(map[int64]int, len(mt.dbName2Meta))
 	for _, db := range mt.dbName2Meta {
 		mt.availableCollectionCountByDB[db.ID] = 0
@@ -2009,6 +2021,7 @@ func (mt *MetaTable) increaseAvailableCollectionCountLocked(dbID int64) {
 	dbID = normalizeCollectionDBID(dbID)
 	mt.availableCollectionCountByDB[dbID]++
 	mt.availableCollectionCount++
+	mt.availableCollectionCountAtomic.Store(int64(mt.availableCollectionCount))
 }
 
 func (mt *MetaTable) decreaseAvailableCollectionCountLocked(dbID int64) {
@@ -2017,6 +2030,7 @@ func (mt *MetaTable) decreaseAvailableCollectionCountLocked(dbID int64) {
 		mt.availableCollectionCountByDB[dbID]--
 		if mt.availableCollectionCount > 0 {
 			mt.availableCollectionCount--
+			mt.availableCollectionCountAtomic.Store(int64(mt.availableCollectionCount))
 		}
 	}
 }

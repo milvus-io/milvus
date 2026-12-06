@@ -154,6 +154,9 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 
 		// Save segment meta with empty output segments (marks L0 input segments as dropped)
 		if err = t.SaveSegmentMeta([]*datapb.CompactionSegment{}); err != nil {
+			if errors.Is(err, merr.ErrCompactionBlocked) {
+				return
+			}
 			log.Warn(context.TODO(), "l0CompactionTask fast finish failed to save segment meta", mlog.Err(err))
 			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			if err != nil {
@@ -216,6 +219,9 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+		if errors.Is(err, merr.ErrCompactionBlocked) {
+			return
+		}
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			return
@@ -554,7 +560,7 @@ func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 			}
 		}
 	}
-	var operators []meta.UpdateOperator
+	operators := []meta.UpdateOperator{meta.MarkL0Compaction(t.GetTaskProto().GetCollectionID())}
 	v3Deltalogs := make(map[int64][]*datapb.FieldBinlog)
 	for _, seg := range outputSegs {
 		if len(seg.GetDeltalogs()) > 0 {

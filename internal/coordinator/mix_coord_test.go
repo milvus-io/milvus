@@ -943,3 +943,39 @@ func TestMixCoord_SharedMetaStoreIsInjected(t *testing.T) {
 	_, ok = view.GetSegment(42)
 	assert.False(t, ok, "a removal on the write side must be visible on the read side")
 }
+
+func TestCreateAllSnapshotsForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &datapb.CreateAllSnapshotsRequest{Name: "daily"}
+	dependency := &datacoord.Server{}
+	server := &mixCoordImpl{datacoordServer: dependency}
+	expected := &datapb.CreateAllSnapshotsResponse{Status: &commonpb.Status{Reason: "forwarded"}, JobId: 42}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*datacoord.Server).CreateAllSnapshots).To(func(actual *datacoord.Server, actualCtx context.Context, actualReq *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.CreateAllSnapshots(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}
+
+func TestGetCreateAllSnapshotsStateForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &datapb.GetCreateAllSnapshotsStateRequest{JobId: 42}
+	dependency := &datacoord.Server{}
+	server := &mixCoordImpl{datacoordServer: dependency}
+	expected := &datapb.GetCreateAllSnapshotsStateResponse{Status: &commonpb.Status{Reason: "forwarded"}}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*datacoord.Server).GetCreateAllSnapshotsState).To(func(actual *datacoord.Server, actualCtx context.Context, actualReq *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.GetCreateAllSnapshotsState(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}

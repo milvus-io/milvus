@@ -573,6 +573,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	if err != nil {
 		return nil, err
 	}
+	schemaVersion := collInfo.Schema.GetVersion()
 	partitionIDs := append(slices.Clone(collInfo.Partitions), collInfo.DroppingPartitions...)
 	partitionMapping := maps.Clone(collInfo.PartitionIDsByName)
 
@@ -593,6 +594,26 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 
 	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
 	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
+	// Ensure captured schema and index definitions are mutually consistent: a
+	// concurrent AlterCollectionSchema(DropField) publishes the new schema before
+	// cascading index deletion, which would otherwise produce an unrestorable
+	// snapshot referencing a dropped field.
+	for _, idx := range indexes {
+		if typeutil.GetField(collInfo.Schema, idx.FieldID) == nil {
+			return nil, merr.WrapErrServiceNotReadyMsg(
+				"collection %d index %d references missing field %d during snapshot capture",
+				collectionID, idx.IndexID, idx.FieldID)
+		}
+	}
+	latestColl, err := h.s.meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return nil, err
+	}
+	if latestColl.Schema.GetVersion() != schemaVersion {
+		return nil, merr.WrapErrServiceNotReadyMsg(
+			"collection %d schema version changed from %d to %d during snapshot capture",
+			collectionID, schemaVersion, latestColl.Schema.GetVersion())
+	}
 	physical := h.s.indexMeta.PhysicalIndexFilter(collectionID)
 	indexDefinitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
 	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))

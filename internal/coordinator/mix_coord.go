@@ -1541,6 +1541,14 @@ func (s *mixCoordImpl) CreateSnapshot(ctx context.Context, req *datapb.CreateSna
 	return s.datacoordServer.CreateSnapshot(ctx, req)
 }
 
+func (s *mixCoordImpl) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+	return s.datacoordServer.CreateAllSnapshots(ctx, req)
+}
+
+func (s *mixCoordImpl) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+	return s.datacoordServer.GetCreateAllSnapshotsState(ctx, req)
+}
+
 func (s *mixCoordImpl) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotRequest) (*commonpb.Status, error) {
 	return s.datacoordServer.DropSnapshot(ctx, req)
 }

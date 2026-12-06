@@ -1555,6 +1555,14 @@ func (s *MockMixCoord) CreateSnapshot(ctx context.Context, req *datapb.CreateSna
 	panic("implement me")
 }
 
+func (s *MockMixCoord) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+	panic("implement me")
+}
+
+func (s *MockMixCoord) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+	panic("implement me")
+}
+
 func (s *MockMixCoord) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotRequest) (*commonpb.Status, error) {
 	panic("implement me")
 }

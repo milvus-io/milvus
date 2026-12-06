@@ -19,15 +19,19 @@ package ddl
 import (
 	"context"
 	"sort"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
@@ -173,4 +177,58 @@ func (c *Callbacks) RestoreSnapshotV2AckCallback(ctx context.Context, result mes
 
 	log.Info(ctx, "restore snapshot callback completed, job created for async execution", mlog.FieldJobID(jobID))
 	return nil
+}
+
+// CreateAllSnapshotsV2AckCallback transfers the WAL fences to a durable job.
+func (c *Callbacks) CreateAllSnapshotsV2AckCallback(ctx context.Context, result message.BroadcastResultCreateAllSnapshotsMessageV2) error {
+	h := result.Message.Header()
+	if h.GetJobId() <= 0 {
+		mlog.Error(ctx, "ignoring legacy or malformed CreateAllSnapshots broadcast without job ID",
+			mlog.FieldJobID(h.GetJobId()))
+		return nil
+	}
+	if existing := c.BatchSnapshotManager.GetJob(h.JobId); existing != nil && !snapshot.IsPreBroadcastBatchJob(existing) {
+		return nil
+	}
+	control := result.GetControlChannelResult()
+	if control == nil || control.TimeTick == 0 {
+		return merr.WrapErrDataIntegrityMsg("batch snapshot missing control-channel fence")
+	}
+	for _, ch := range result.Message.BroadcastHeader().VChannels {
+		if result.Results[ch] == nil {
+			return merr.WrapErrDataIntegrityMsg("batch snapshot missing acknowledgement for %s", ch)
+		}
+	}
+	fences := make([]*datapb.BatchSnapshotPChannelFence, 0, len(result.Results))
+	for ch, f := range result.Results {
+		if f == nil || f.LastConfirmedMessageID == nil || f.TimeTick == 0 {
+			return merr.WrapErrDataIntegrityMsg("invalid batch snapshot fence for %s", ch)
+		}
+		fences = append(fences, &datapb.BatchSnapshotPChannelFence{
+			Pchannel: funcutil.ToPhysicalChannel(ch),
+			TimeTick: f.TimeTick,
+			MsgId:    adaptor.MustGetMQWrapperIDFromMessage(f.LastConfirmedMessageID).Serialize(),
+			WalName:  commonpb.WALName(f.LastConfirmedMessageID.WALName()),
+		})
+	}
+	sort.Slice(fences, func(i, j int) bool { return fences[i].Pchannel < fences[j].Pchannel })
+	now := time.Now()
+	// ExclusiveCluster excludes collection DDL until this handoff is durable.
+	// Name, description, and protection duration are already persisted in the
+	// pre-broadcast reservation; the ACK only populates the WAL fences.
+	job := &datapb.BatchSnapshotJob{
+		JobId:            h.JobId,
+		State:            datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+		StartTime:        uint64(now.UnixMilli()),
+		DeadlineTime:     uint64(now.Add(paramtable.Get().DataCoordCfg.SnapshotBatchCreateJobTimeout.GetAsDuration(time.Second)).UnixMilli()),
+		CchannelFreezeTs: control.TimeTick,
+		PchannelFences:   fences,
+		// O(1) progress denominator. Collections completing RestoreSnapshot between
+		// control-channel append and this read have CreatedAt > CchannelFreezeTs and
+		// are excluded during execution (at most slightly inflating SkippedCollections).
+		TotalCollections: int64(c.Meta.MetaStore.CollectionSource().CreatedCollectionCount()),
+	}
+	unlock := c.Meta.LockBatchSnapshotHandoff()
+	defer unlock()
+	return c.BatchSnapshotManager.ActivatePreBroadcastJob(ctx, job)
 }

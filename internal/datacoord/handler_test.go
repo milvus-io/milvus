@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"testing"
 	"time"
@@ -3061,13 +3062,25 @@ func TestServerHandler_GetCollectionWaitsForApply(t *testing.T) {
 	assert.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
+func testSchemaWithExtraFields(fieldIDs ...int64) *schemapb.CollectionSchema {
+	schema := meta.NewTestSchema()
+	for _, id := range fieldIDs {
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID:  id,
+			Name:     fmt.Sprintf("field_%d", id),
+			DataType: schemapb.DataType_Int64,
+		})
+	}
+	return schema
+}
+
 func TestGenSnapshot_MixedIndexesNeedNoManifestRead(t *testing.T) {
 	ctx := t.Context()
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
-	seedCollections(handler.s, &meta.CollectionInfo{ID: 1, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(handler.s, &meta.CollectionInfo{ID: 1, Schema: testSchemaWithExtraFields(100, 101, 103), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 4, FieldID: 100, IndexName: "vector"}))
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "empty"}))
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 103, IndexName: "legacy"}))
@@ -3129,7 +3142,7 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 	collector := gc.NewGarbageCollector(mt, nil, gc.GcOption{Cli: cm, IndexMeta: dm.IndexMeta, SnapshotMeta: sm})
 	t.Cleanup(collector.Close)
 	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
-	seedCollections(handler.s, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(handler.s, &meta.CollectionInfo{ID: collectionID, Schema: testSchemaWithExtraFields(100), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: 4, FieldID: 100, IndexName: "legacy"}))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 		CollectionID: collectionID, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: buildID, IndexVersion: 1,
@@ -3214,7 +3227,7 @@ func newIndexedColumnReplacement(t *testing.T) (*Server, *indexpb.StorageConfig,
 	mt.ChunkManager = cm
 	server := &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}
 	server.UpdateStateCode(commonpb.StateCode_Healthy)
-	seedCollections(server, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(server, &meta.CollectionInfo{ID: collectionID, Schema: testSchemaWithExtraFields(100), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: indexID, FieldID: 100, IndexName: "scalar"}))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 		CollectionID: collectionID, PartitionID: 2, SegmentID: segmentID, IndexID: indexID, BuildID: buildID, IndexVersion: 1,

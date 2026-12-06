@@ -27,6 +27,8 @@ const (
 	DataCoord_GetStreamingNodeQueryViewResources_FullMethodName   = "/milvus.proto.data.DataCoord/GetStreamingNodeQueryViewResources"
 	DataCoord_Flush_FullMethodName                                = "/milvus.proto.data.DataCoord/Flush"
 	DataCoord_FlushAll_FullMethodName                             = "/milvus.proto.data.DataCoord/FlushAll"
+	DataCoord_CreateAllSnapshots_FullMethodName                   = "/milvus.proto.data.DataCoord/CreateAllSnapshots"
+	DataCoord_GetCreateAllSnapshotsState_FullMethodName           = "/milvus.proto.data.DataCoord/GetCreateAllSnapshotsState"
 	DataCoord_AllocSegment_FullMethodName                         = "/milvus.proto.data.DataCoord/AllocSegment"
 	DataCoord_AssignSegmentID_FullMethodName                      = "/milvus.proto.data.DataCoord/AssignSegmentID"
 	DataCoord_GetSegmentInfo_FullMethodName                       = "/milvus.proto.data.DataCoord/GetSegmentInfo"
@@ -102,6 +104,8 @@ type DataCoordClient interface {
 	Flush(ctx context.Context, in *FlushRequest, opts ...grpc.CallOption) (*FlushResponse, error)
 	// FlushAll flushes all data in the cluster.
 	FlushAll(ctx context.Context, in *FlushAllRequest, opts ...grpc.CallOption) (*FlushAllResponse, error)
+	CreateAllSnapshots(ctx context.Context, in *CreateAllSnapshotsRequest, opts ...grpc.CallOption) (*CreateAllSnapshotsResponse, error)
+	GetCreateAllSnapshotsState(ctx context.Context, in *GetCreateAllSnapshotsStateRequest, opts ...grpc.CallOption) (*GetCreateAllSnapshotsStateResponse, error)
 	// AllocSegment alloc a new growing segment, add it into segment meta.
 	AllocSegment(ctx context.Context, in *AllocSegmentRequest, opts ...grpc.CallOption) (*AllocSegmentResponse, error)
 	// Deprecated: Do not use.
@@ -220,6 +224,24 @@ func (c *dataCoordClient) Flush(ctx context.Context, in *FlushRequest, opts ...g
 func (c *dataCoordClient) FlushAll(ctx context.Context, in *FlushAllRequest, opts ...grpc.CallOption) (*FlushAllResponse, error) {
 	out := new(FlushAllResponse)
 	err := c.cc.Invoke(ctx, DataCoord_FlushAll_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dataCoordClient) CreateAllSnapshots(ctx context.Context, in *CreateAllSnapshotsRequest, opts ...grpc.CallOption) (*CreateAllSnapshotsResponse, error) {
+	out := new(CreateAllSnapshotsResponse)
+	err := c.cc.Invoke(ctx, DataCoord_CreateAllSnapshots_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dataCoordClient) GetCreateAllSnapshotsState(ctx context.Context, in *GetCreateAllSnapshotsStateRequest, opts ...grpc.CallOption) (*GetCreateAllSnapshotsStateResponse, error) {
+	out := new(GetCreateAllSnapshotsStateResponse)
+	err := c.cc.Invoke(ctx, DataCoord_GetCreateAllSnapshotsState_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -813,6 +835,8 @@ type DataCoordServer interface {
 	Flush(context.Context, *FlushRequest) (*FlushResponse, error)
 	// FlushAll flushes all data in the cluster.
 	FlushAll(context.Context, *FlushAllRequest) (*FlushAllResponse, error)
+	CreateAllSnapshots(context.Context, *CreateAllSnapshotsRequest) (*CreateAllSnapshotsResponse, error)
+	GetCreateAllSnapshotsState(context.Context, *GetCreateAllSnapshotsStateRequest) (*GetCreateAllSnapshotsStateResponse, error)
 	// AllocSegment alloc a new growing segment, add it into segment meta.
 	AllocSegment(context.Context, *AllocSegmentRequest) (*AllocSegmentResponse, error)
 	// Deprecated: Do not use.
@@ -908,6 +932,12 @@ func (UnimplementedDataCoordServer) Flush(context.Context, *FlushRequest) (*Flus
 }
 func (UnimplementedDataCoordServer) FlushAll(context.Context, *FlushAllRequest) (*FlushAllResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method FlushAll not implemented")
+}
+func (UnimplementedDataCoordServer) CreateAllSnapshots(context.Context, *CreateAllSnapshotsRequest) (*CreateAllSnapshotsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateAllSnapshots not implemented")
+}
+func (UnimplementedDataCoordServer) GetCreateAllSnapshotsState(context.Context, *GetCreateAllSnapshotsStateRequest) (*GetCreateAllSnapshotsStateResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetCreateAllSnapshotsState not implemented")
 }
 func (UnimplementedDataCoordServer) AllocSegment(context.Context, *AllocSegmentRequest) (*AllocSegmentResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AllocSegment not implemented")
@@ -1181,6 +1211,42 @@ func _DataCoord_FlushAll_Handler(srv interface{}, ctx context.Context, dec func(
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(DataCoordServer).FlushAll(ctx, req.(*FlushAllRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DataCoord_CreateAllSnapshots_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateAllSnapshotsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataCoordServer).CreateAllSnapshots(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataCoord_CreateAllSnapshots_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataCoordServer).CreateAllSnapshots(ctx, req.(*CreateAllSnapshotsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DataCoord_GetCreateAllSnapshotsState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCreateAllSnapshotsStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataCoordServer).GetCreateAllSnapshotsState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataCoord_GetCreateAllSnapshotsState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataCoordServer).GetCreateAllSnapshotsState(ctx, req.(*GetCreateAllSnapshotsStateRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2359,6 +2425,14 @@ var DataCoord_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FlushAll",
 			Handler:    _DataCoord_FlushAll_Handler,
+		},
+		{
+			MethodName: "CreateAllSnapshots",
+			Handler:    _DataCoord_CreateAllSnapshots_Handler,
+		},
+		{
+			MethodName: "GetCreateAllSnapshotsState",
+			Handler:    _DataCoord_GetCreateAllSnapshotsState_Handler,
 		},
 		{
 			MethodName: "AllocSegment",

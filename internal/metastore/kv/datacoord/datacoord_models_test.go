@@ -120,6 +120,11 @@ func TestDataCoordModelTypes(t *testing.T) {
 			metastore.DropSnapshot(1, 7), "datacoord-meta/snapshot/1/7", protoBytes(&datapb.SnapshotInfo{CollectionId: 1, Id: 7, Name: "s"}),
 		},
 		{
+			metastore.BatchSnapshotJobType, metastore.SaveBatchSnapshotJob(&datapb.BatchSnapshotJob{JobId: 7, SnapshotName: "s", State: datapb.BatchSnapshotJobState_BatchSnapshotJobPending}),
+			metastore.DropBatchSnapshotJob(7), "datacoord-meta/batch-snapshot-job/7",
+			protoBytes(&datapb.BatchSnapshotJob{JobId: 7, SnapshotName: "s", State: datapb.BatchSnapshotJobState_BatchSnapshotJobPending}),
+		},
+		{
 			metastore.ExportSnapshotJobType, metastore.SaveExportSnapshotJob(&datapb.ExportSnapshotJob{JobId: 7, SnapshotName: "s"}),
 			metastore.DropExportSnapshotJob(7), "datacoord-meta/export-snapshot-job/7",
 			protoBytes(&datapb.ExportSnapshotJob{JobId: 7, SnapshotName: "s"}),
@@ -296,6 +301,46 @@ func TestExportSnapshotTasks(t *testing.T) {
 	jobs, err := metastore.ListValues[*datapb.ExportSnapshotJob](ctx, catalog, metastore.ExportSnapshotJobType, nil)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1, "tasks are removed before their owning job")
+}
+
+// TestBatchSnapshotInvalidations pins the batch-snapshot invalidation key
+// prefix and raw-string encoding, verifies malformed keys fail List, and
+// confirms dropping one job's invalidations leaves other jobs and its own job
+// record intact until explicitly dropped.
+func TestBatchSnapshotInvalidations(t *testing.T) {
+	ctx := context.Background()
+	metakv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(metakv, "")
+
+	require.NoError(t, catalog.Update(ctx, metastore.SaveBatchSnapshotJob(&datapb.BatchSnapshotJob{JobId: 1, SnapshotName: "daily"})))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveBatchSnapshotInvalidation(1, 42, "TruncateCollection")))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveBatchSnapshotInvalidation(10, 42, "DropPartition")))
+
+	stored, err := metakv.Load(ctx, "datacoord-meta/batch-snapshot-invalidation/1/42")
+	require.NoError(t, err)
+	require.Equal(t, "TruncateCollection", stored, "invalidation value must stay raw operation string")
+
+	markers, err := metastore.ListBatchSnapshotInvalidations(ctx, catalog, 1)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]string{42: "TruncateCollection"}, markers)
+
+	require.NoError(t, metakv.Save(ctx, "datacoord-meta/batch-snapshot-invalidation/1/not-an-id", "DropCollection"))
+	_, err = metastore.ListBatchSnapshotInvalidations(ctx, catalog, 1)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.NoError(t, metakv.Remove(ctx, "datacoord-meta/batch-snapshot-invalidation/1/not-an-id"))
+
+	require.NoError(t, catalog.Update(ctx, metastore.DropBatchSnapshotInvalidations(1)))
+	markers, err = metastore.ListBatchSnapshotInvalidations(ctx, catalog, 1)
+	require.NoError(t, err)
+	require.Empty(t, markers)
+
+	other, err := metastore.ListBatchSnapshotInvalidations(ctx, catalog, 10)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]string{42: "DropPartition"}, other, "job 1 cleanup must not remove job 10")
+
+	jobs, err := metastore.ListValues[*datapb.BatchSnapshotJob](ctx, catalog, metastore.BatchSnapshotJobType, nil)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1, "invalidations are removed before their owning job")
 }
 
 // catalogCompactionTargetMemoryKV is an in-memory MetaKv for catalog tests.

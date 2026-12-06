@@ -3237,3 +3237,55 @@ func Test_ListRefreshExternalCollectionJobs(t *testing.T) {
 	_, err = client.ListRefreshExternalCollectionJobs(ctx, req)
 	assert.NotNil(t, err)
 }
+
+func TestCreateAllSnapshotsClient(t *testing.T) {
+	paramtable.Init()
+	grpcClient := grpcclient.NewClientBase[MixCoordClient](&Params.RootCoordGrpcClientCfg, "milvus.proto.rootcoord.RootCoord")
+	client := &Client{grpcClient: grpcClient}
+	defer mockey.Mock(mockey.GetMethod(grpcClient, "GetNodeID")).Return(int64(99)).Build().UnPatch()
+	transport := datapb.NewDataCoordClient(nil)
+	req := &datapb.CreateAllSnapshotsRequest{Base: &commonpb.MsgBase{SourceID: 7}, Name: "daily", Description: "batch", CompactionProtectionSeconds: 60}
+	expected := &datapb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: 42}
+	defer mockey.Mock(mockey.GetMethod(transport, "CreateAllSnapshots")).To(func(_ context.Context, actual *datapb.CreateAllSnapshotsRequest, _ ...grpc.CallOption) (*datapb.CreateAllSnapshotsResponse, error) {
+		assert.NotSame(t, req, actual)
+		assert.Equal(t, "daily", actual.GetName())
+		assert.Equal(t, "batch", actual.GetDescription())
+		assert.Equal(t, int64(60), actual.GetCompactionProtectionSeconds())
+		assert.Equal(t, int64(99), actual.GetBase().GetTargetID())
+		assert.Equal(t, int64(7), actual.GetBase().GetSourceID(), "preserve an existing caller source ID")
+		return expected, nil
+	}).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(grpcClient, "ReCall")).To(func(_ context.Context, f func(MixCoordClient) (any, error)) (any, error) {
+		return f(MixCoordClient{DataCoordClient: transport})
+	}).Build().UnPatch()
+	response, err := client.CreateAllSnapshots(t.Context(), req)
+	assert.NoError(t, err)
+	assert.Same(t, expected, response)
+	assert.Equal(t, int64(7), req.GetBase().GetSourceID())
+	assert.Zero(t, req.GetBase().GetTargetID())
+}
+
+func TestGetCreateAllSnapshotsStateClient(t *testing.T) {
+	paramtable.Init()
+	grpcClient := grpcclient.NewClientBase[MixCoordClient](&Params.RootCoordGrpcClientCfg, "milvus.proto.rootcoord.RootCoord")
+	client := &Client{grpcClient: grpcClient}
+	defer mockey.Mock(mockey.GetMethod(grpcClient, "GetNodeID")).Return(int64(99)).Build().UnPatch()
+	transport := datapb.NewDataCoordClient(nil)
+	req := &datapb.GetCreateAllSnapshotsStateRequest{Base: &commonpb.MsgBase{SourceID: 7}, JobId: 42}
+	expected := &datapb.GetCreateAllSnapshotsStateResponse{Status: merr.Success()}
+	defer mockey.Mock(mockey.GetMethod(transport, "GetCreateAllSnapshotsState")).To(func(_ context.Context, actual *datapb.GetCreateAllSnapshotsStateRequest, _ ...grpc.CallOption) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+		assert.NotSame(t, req, actual)
+		assert.EqualValues(t, 42, actual.GetJobId())
+		assert.Equal(t, int64(99), actual.GetBase().GetTargetID())
+		assert.Equal(t, int64(7), actual.GetBase().GetSourceID(), "preserve an existing caller source ID")
+		return expected, nil
+	}).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(grpcClient, "ReCall")).To(func(_ context.Context, f func(MixCoordClient) (any, error)) (any, error) {
+		return f(MixCoordClient{DataCoordClient: transport})
+	}).Build().UnPatch()
+	response, err := client.GetCreateAllSnapshotsState(t.Context(), req)
+	assert.NoError(t, err)
+	assert.Same(t, expected, response)
+	assert.Equal(t, int64(7), req.GetBase().GetSourceID())
+	assert.Zero(t, req.GetBase().GetTargetID())
+}

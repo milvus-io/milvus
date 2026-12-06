@@ -203,8 +203,11 @@ type SnapshotMeta struct {
 	// collectionIndexMu protects read-modify-write operations on collectionID2Snapshots
 	// and totalSnapshots since UniqueSet (map) is not thread-safe for concurrent modifications.
 	// Uses RWMutex to allow concurrent reads (ListSnapshots) while blocking writes.
-	collectionIndexMu sync.RWMutex
-	totalSnapshots    int
+	collectionIndexMu        sync.RWMutex
+	snapshotNameCounts       map[string]int
+	BatchJobs                *BatchSnapshotMeta
+	BatchCollectionCreatedAt func(int64) uint64
+	totalSnapshots           int
 
 	// Protection state, maintained by rebuildAllSegmentProtection under segmentProtectionMu.
 	//
@@ -245,14 +248,20 @@ type SnapshotMeta struct {
 	// Precise-grained GC protection: once we know a snapshot's referenced segments, we can
 	// point-query this set instead of scanning all snapshots per candidate.
 	segmentReferencedByGC typeutil.UniqueSet
+	// Ref-count backing maps for O(1) incremental eviction without full-table rebuilds.
+	protectionRefCountsReady   bool
+	segmentGCRefCount          map[int64]int
+	buildIDGCRefCount          map[int64]int
+	gcBlockedCollCount         map[int64]int
+	compactionBlockedCollCount map[int64]int
 	// buildIDReferencedByGC: set of index buildIDs referenced by at least one loaded snapshot.
 	buildIDReferencedByGC typeutil.UniqueSet
 
 	// snapshotPendingCollections: collections currently in the process of creating a snapshot.
 	// Blocks compaction commit and index reclamation from before GenSnapshot
 	// (segment list capture) until SaveSnapshot (protection setup) completes.
-	// This is independent of the rebuild pattern above — it is a short-lived flag set by
-	// CreateSnapshot and cleared by its defer.
+	// Per-collection creates are serialized by Manager.createSnapshotLocks; batch
+	// protection is tracked independently in BatchJobs.
 	SnapshotPendingCollections typeutil.UniqueSet
 
 	// pinMu protects the snapshotID2Info pointer swap and pinID2SnapshotID index.
@@ -325,6 +334,7 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	if current == nil {
 		return
 	}
+	refIndex, _ := sm.SnapshotID2RefIndex.Get(current.GetId())
 	sm.pinMu.Lock()
 	sm.SnapshotID2Info.Remove(current.GetId())
 	delete(sm.pinSyncRequired, current.GetId())
@@ -334,10 +344,26 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	sm.pinMu.Unlock()
 	sm.SnapshotID2RefIndex.Remove(current.GetId())
 	sm.removeFromSecondaryIndexes(current)
+
+	// Capture remaining snapshot IDs for this collection BEFORE acquiring
+	// SegmentProtectionMu so lock ordering stays strictly disjoint.
+	var remainingCollSnapIDs []int64
+	sm.collectionIndexMu.RLock()
+	if ids, ok := sm.CollectionID2Snapshots.Get(current.GetCollectionId()); ok {
+		remainingCollSnapIDs = ids.Collect()
+	}
+	sm.collectionIndexMu.RUnlock()
+
 	sm.SegmentProtectionMu.Lock()
+	_, hadPending := sm.pendingProtections[current.GetId()]
 	delete(sm.pendingProtections, current.GetId())
+	if !sm.protectionRefCountsReady || hadPending {
+		sm.SegmentProtectionMu.Unlock()
+		sm.RebuildAllSegmentProtection()
+		return
+	}
+	sm.evictSnapshotProtectionLocked(current, refIndex, remainingCollSnapIDs)
 	sm.SegmentProtectionMu.Unlock()
-	sm.RebuildAllSegmentProtection()
 }
 
 // evictSnapshotLocked removes a snapshot from all in-memory indexes and releases
@@ -641,7 +667,9 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		info, ok := sm.SnapshotID2Info.Get(key.snapshotID)
 		return ok && info.GetCollectionId() == key.collectionID && info.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV
 	}
+	const progressiveRebuildBatch = 256
 	changed := false
+	loadedSinceRebuild := 0
 	store.LoadMetadataBatch(sm.loaderCtx, infos, isLive, func(id int64, snapshotData *snapshotstorage.SnapshotData, err error) {
 		refIndex, ok := refIndexes[id]
 		if !ok {
@@ -658,8 +686,13 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 				mlog.Int64("id", id))
 		}
 		changed = true
+		loadedSinceRebuild++
+		if loadedSinceRebuild >= progressiveRebuildBatch {
+			sm.RebuildAllSegmentProtection()
+			loadedSinceRebuild = 0
+		}
 	})
-	return changed
+	return changed && loadedSinceRebuild > 0
 }
 
 // Close stops the background RefIndex loader goroutine.
@@ -690,6 +723,60 @@ func inlineV3SnapshotMetadataEnabled() bool {
 // Ambiguous errors or CAS conflicts reconcile against the durable catalog on
 // the same snapshotID so retries with a pre-allocated ID adopt an already
 // committed snapshot with its persisted SegmentIDs/BuildIDs and exact budget.
+// errAmbiguousSnapshotCommit marks an error returned by SnapshotMeta.SaveSnapshot
+// when hybridSnapshotStore.Save left the catalog commit outcome unknown (e.g.
+// MetaKV timeout or uncertain Phase 2 CAS) and registered pendingProtections.
+var errAmbiguousSnapshotCommit = errors.New("ambiguous snapshot commit")
+
+// HasPendingProtection reports whether snapshotID has an unresolved ambiguous
+// save whose GC/compaction protection is held pending retry reconciliation.
+func (sm *SnapshotMeta) HasPendingProtection(snapshotID int64) bool {
+	if sm == nil || snapshotID <= 0 {
+		return false
+	}
+	sm.SegmentProtectionMu.RLock()
+	defer sm.SegmentProtectionMu.RUnlock()
+	_, ok := sm.pendingProtections[snapshotID]
+	return ok
+}
+
+// ReconcileCommittedSnapshot checks the catalog for an already-committed
+// snapshotID and adopts it into the in-memory cache and reference index.
+// When catalog readback succeeds and confirms snapshotID is not committed,
+// tentative pending protection and MetaKV budget reservations are released.
+func (sm *SnapshotMeta) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
+	if sm == nil || snapshotID <= 0 {
+		return false, nil
+	}
+	store := sm.getStore()
+	store.opLocks.Lock(snapshotID)
+	defer store.opLocks.Unlock(snapshotID)
+
+	data := &snapshotstorage.SnapshotData{}
+	persisted, _, adopted, err := store.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
+	if err != nil {
+		return false, err
+	}
+	if !adopted {
+		store.release(snapshotID)
+		sm.clearPendingProtection(snapshotID)
+		return false, nil
+	}
+	sm.adoptCommittedSnapshot(persisted, data.SegmentIDs, data.BuildIDs)
+	sm.clearPendingProtection(snapshotID)
+	return true, nil
+}
+
+// SaveSnapshot saves a snapshot to storage and updates in-memory metadata.
+//
+// Process:
+//  1. Extract segment IDs and build IDs from snapshotData for reference tracking
+//  2. Persist snapshot via hybridSnapshotStore (MetaKV atomic MultiSave or 2PC S3)
+//  3. Update in-memory maps (SnapshotID2Info, SnapshotID2RefIndex, secondary indexes)
+//
+// Note: Caller must ensure snapshot name uniqueness before calling this method.
+// If catalog save fails with an ambiguous outcome, pending protection is kept
+// until a retry on the same snapshotID reconciles the catalog state.
 func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
 	if snapshot == nil || snapshot.SnapshotInfo == nil {
 		return merr.WrapErrServiceInternalMsg("snapshot data has no identity")
@@ -712,6 +799,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	if err != nil {
 		if ambiguous {
 			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.SegmentIDs, snapshot.BuildIDs)
+			return errors.Mark(err, errAmbiguousSnapshotCommit)
 		}
 		return err
 	}
@@ -1207,6 +1295,33 @@ func (sm *SnapshotMeta) getSnapshotByName(ctx context.Context, collectionID int6
 	return info, nil
 }
 
+// GetPendingAndDeletingSnapshots lists timed-out PENDING snapshots and all
+// DELETING snapshots in a single catalog scan for GC.
+func (sm *SnapshotMeta) GetPendingAndDeletingSnapshots(
+	ctx context.Context,
+	pendingTimeout time.Duration,
+) ([]*datapb.SnapshotInfo, []*datapb.SnapshotInfo, error) {
+	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
+	if err != nil {
+		return nil, nil, merr.Wrap(err, "failed to list snapshots from catalog")
+	}
+
+	now := time.Now().UnixMilli()
+	pendingSnapshots := make([]*datapb.SnapshotInfo, 0)
+	deletingSnapshots := make([]*datapb.SnapshotInfo, 0)
+	for _, snapshot := range snapshots {
+		switch snapshot.GetState() {
+		case datapb.SnapshotState_SnapshotStatePending:
+			if now-snapshot.GetPendingStartTime() >= pendingTimeout.Milliseconds() {
+				pendingSnapshots = append(pendingSnapshots, snapshot)
+			}
+		case datapb.SnapshotState_SnapshotStateDeleting:
+			deletingSnapshots = append(deletingSnapshots, snapshot)
+		}
+	}
+	return pendingSnapshots, deletingSnapshots, nil
+}
+
 // GetPendingSnapshots returns all snapshots that are in PENDING state.
 // This is used by GC to find orphaned snapshots that need cleanup.
 // Only returns snapshots that have exceeded the pending timeout.
@@ -1398,6 +1513,10 @@ func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo)
 	}
 	if !snapshotIDs.Contain(snapshotInfo.GetId()) {
 		snapshotIDs.Insert(snapshotInfo.GetId())
+		if sm.snapshotNameCounts == nil {
+			sm.snapshotNameCounts = make(map[string]int)
+		}
+		sm.snapshotNameCounts[snapshotInfo.GetName()]++
 		sm.totalSnapshots++
 	}
 	sm.CollectionID2Snapshots.Insert(collectionID, snapshotIDs)
@@ -1424,6 +1543,12 @@ func (sm *SnapshotMeta) removeFromSecondaryIndexes(snapshotInfo *datapb.Snapshot
 		return
 	}
 	if snapshotIDs.Contain(snapshotInfo.GetId()) {
+		name := snapshotInfo.GetName()
+		if sm.snapshotNameCounts[name] <= 1 {
+			delete(sm.snapshotNameCounts, name)
+		} else {
+			sm.snapshotNameCounts[name]--
+		}
 		snapshotIDs.Remove(snapshotInfo.GetId())
 		if sm.totalSnapshots > 0 {
 			sm.totalSnapshots--
@@ -1450,6 +1575,32 @@ func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, coll
 	metrics.DataCoordSnapshotCount.WithLabelValues(strconv.FormatInt(collectionID, 10)).Set(float64(collectionCount))
 }
 
+func (sm *SnapshotMeta) HasSnapshotName(name string) bool {
+	sm.collectionIndexMu.RLock()
+	defer sm.collectionIndexMu.RUnlock()
+	return sm.snapshotNameCounts[name] > 0
+}
+
+func (sm *SnapshotMeta) BatchCreatedAt(id int64) uint64 {
+	if sm == nil || id < 0 || sm.BatchCollectionCreatedAt == nil {
+		return 0
+	}
+	return sm.BatchCollectionCreatedAt(id)
+}
+
+func (sm *SnapshotMeta) batchProtected(id int64) bool {
+	if sm.BatchJobs == nil || sm.BatchJobs.ActiveCount() == 0 {
+		return false
+	}
+	return sm.BatchJobs.IsCollectionProtected(id, sm.BatchCreatedAt(id))
+}
+
+func (sm *SnapshotMeta) IsCollectionL0CompactionBlocked(id int64) bool {
+	sm.SegmentProtectionMu.RLock()
+	defer sm.SegmentProtectionMu.RUnlock()
+	return sm.batchProtected(id) || sm.SnapshotPendingCollections.Contain(id)
+}
+
 // IsCollectionCompactionBlocked checks if compaction is blocked for a collection.
 // Returns true if:
 //   - A protected snapshot's RefIndex hasn't been loaded yet (fail-closed), OR
@@ -1457,7 +1608,7 @@ func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, coll
 func (sm *SnapshotMeta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	return sm.CompactionBlockedCollections.Contain(collectionID) ||
+	return sm.batchProtected(collectionID) || sm.CompactionBlockedCollections.Contain(collectionID) ||
 		sm.SnapshotPendingCollections.Contain(collectionID)
 }
 
@@ -1515,6 +1666,9 @@ const unknownIndexGCCollectionID = -1
 func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok bool) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
+	if sm.batchProtected(collectionID) {
+		return nil, false
+	}
 	if collectionID < 0 {
 		if sm.SnapshotPendingCollections.Len() != 0 {
 			return nil, false
@@ -1551,6 +1705,9 @@ func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok 
 func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) (collectionGC, orphanGC <-chan struct{}) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
+	if sm.SnapshotPendingCollections == nil {
+		sm.SnapshotPendingCollections = typeutil.NewUniqueSet()
+	}
 	sm.SnapshotPendingCollections.Insert(collectionID)
 	mlog.Info(context.TODO(), "collection marked as snapshot pending, compaction blocked",
 		mlog.Int64("collectionID", collectionID))
@@ -1569,8 +1726,8 @@ func (sm *SnapshotMeta) indexGCDrainLocked(collectionID int64) <-chan struct{} {
 	return group.drained
 }
 
-// ClearSnapshotPending removes the pending snapshot mark for a collection.
-// Called when snapshot creation ends, including on failure or cancellation.
+// ClearSnapshotPending removes the pending snapshot mark for a collection,
+// unblocking compaction and index reclamation.
 func (sm *SnapshotMeta) ClearSnapshotPending(collectionID int64) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
@@ -1629,6 +1786,9 @@ func (sm *SnapshotMeta) IsSegmentCompactionProtected(segmentID int64) bool {
 func (sm *SnapshotMeta) IsSegmentGCBlocked(collectionID, segmentID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
+	if sm.batchProtected(collectionID) {
+		return true
+	}
 	if collectionID < 0 {
 		if sm.gcBlockedCollections.Len() > 0 {
 			return true
@@ -1654,6 +1814,9 @@ func (sm *SnapshotMeta) IsSegmentGCBlocked(collectionID, segmentID int64) bool {
 func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
+	if sm.batchProtected(collectionID) {
+		return true
+	}
 	if collectionID < 0 {
 		if sm.gcBlockedCollections.Len() > 0 {
 			return true
@@ -1670,9 +1833,13 @@ func (sm *SnapshotMeta) adoptCommittedSnapshot(committed *datapb.SnapshotInfo, s
 	}
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
+	_, alreadyPresent := sm.SnapshotID2Info.Get(committed.GetId())
 	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
 	sm.SnapshotID2RefIndex.Insert(committed.GetId(), NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
 	sm.addToSecondaryIndexes(committed)
+	if alreadyPresent {
+		return
+	}
 	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
 	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
 	// with CompactionExpireTime==0, because GC protection has no TTL.
@@ -1724,7 +1891,31 @@ func (sm *SnapshotMeta) recordPendingProtection(id int64, expiry uint64, segment
 		buildIDs:             unionInt64Slice(old.buildIDs, buildIDs),
 	}
 	sm.pendingProtections[id] = merged
-	sm.registerReferencesLocked(merged.compactionExpireTime, merged.segmentIDs, merged.buildIDs)
+	newSegs := diffInt64Slice(merged.segmentIDs, old.segmentIDs)
+	newBuilds := diffInt64Slice(merged.buildIDs, old.buildIDs)
+	sm.registerReferencesLocked(merged.compactionExpireTime, newSegs, newBuilds)
+	if isProtectionActive(merged.compactionExpireTime, uint64(time.Now().Unix())) {
+		for _, segID := range old.segmentIDs {
+			sm.upsertMaxProtection(segID, merged.compactionExpireTime)
+		}
+	}
+}
+
+func diffInt64Slice(all, existing []int64) []int64 {
+	if len(existing) == 0 {
+		return all
+	}
+	seen := make(map[int64]struct{}, len(existing))
+	for _, v := range existing {
+		seen[v] = struct{}{}
+	}
+	var added []int64
+	for _, v := range all {
+		if _, ok := seen[v]; !ok {
+			added = append(added, v)
+		}
+	}
+	return added
 }
 
 // Drop speculative references only after the committed RefIndex is visible
@@ -1763,11 +1954,19 @@ func (sm *SnapshotMeta) RegisterSnapshotProtection(
 }
 
 func (sm *SnapshotMeta) registerReferencesLocked(protectionUntil uint64, segmentIDs, buildIDs []int64) {
+	if sm.segmentGCRefCount == nil {
+		sm.segmentGCRefCount = make(map[int64]int)
+	}
+	if sm.buildIDGCRefCount == nil {
+		sm.buildIDGCRefCount = make(map[int64]int)
+	}
 	// GC protection (unconditional) — runs for every snapshot, TTL=0 included.
 	for _, segID := range segmentIDs {
+		sm.segmentGCRefCount[segID]++
 		sm.segmentReferencedByGC.Insert(segID)
 	}
 	for _, buildID := range buildIDs {
+		sm.buildIDGCRefCount[buildID]++
 		sm.buildIDReferencedByGC.Insert(buildID)
 	}
 
@@ -1775,6 +1974,111 @@ func (sm *SnapshotMeta) registerReferencesLocked(protectionUntil uint64, segment
 	if isProtectionActive(protectionUntil, uint64(time.Now().Unix())) {
 		for _, segID := range segmentIDs {
 			sm.upsertMaxProtection(segID, protectionUntil)
+		}
+	}
+}
+
+// evictSnapshotProtectionLocked incrementally removes a dropped snapshot's
+// contribution from GC and compaction protection state under SegmentProtectionMu,
+// avoiding O(N_cluster_snapshots) full rebuilds on every DropSnapshot.
+func (sm *SnapshotMeta) evictSnapshotProtectionLocked(
+	current *datapb.SnapshotInfo,
+	refIndex *SnapshotRefIndex,
+	remainingCollSnapIDs []int64,
+) {
+	collID := current.GetCollectionId()
+	expireTime := current.GetCompactionExpireTime()
+	now := uint64(time.Now().Unix())
+
+	if refIndex == nil || !refIndex.IsLoaded() {
+		if sm.gcBlockedCollCount[collID] <= 1 {
+			delete(sm.gcBlockedCollCount, collID)
+			sm.gcBlockedCollections.Remove(collID)
+		} else {
+			sm.gcBlockedCollCount[collID]--
+		}
+		if isProtectionActive(expireTime, now) {
+			if sm.compactionBlockedCollCount[collID] <= 1 {
+				delete(sm.compactionBlockedCollCount, collID)
+				sm.CompactionBlockedCollections.Remove(collID)
+			} else {
+				sm.compactionBlockedCollCount[collID]--
+			}
+		}
+		return
+	}
+
+	segIDs := refIndex.GetSegmentIDs()
+	buildIDs := refIndex.GetBuildIDs()
+	for _, segID := range segIDs {
+		if sm.segmentGCRefCount[segID] <= 1 {
+			delete(sm.segmentGCRefCount, segID)
+			sm.segmentReferencedByGC.Remove(segID)
+		} else {
+			sm.segmentGCRefCount[segID]--
+		}
+	}
+	for _, bid := range buildIDs {
+		if sm.buildIDGCRefCount[bid] <= 1 {
+			delete(sm.buildIDGCRefCount, bid)
+			sm.buildIDReferencedByGC.Remove(bid)
+		} else {
+			sm.buildIDGCRefCount[bid]--
+		}
+	}
+
+	if !isProtectionActive(expireTime, now) || len(segIDs) == 0 {
+		return
+	}
+	var needRecompute []int64
+	for _, segID := range segIDs {
+		if cur, ok := sm.SegmentProtectionUntil[segID]; ok && cur <= expireTime {
+			needRecompute = append(needRecompute, segID)
+		}
+	}
+	if len(needRecompute) == 0 {
+		return
+	}
+	targets := make(map[int64]uint64, len(needRecompute))
+	for _, segID := range needRecompute {
+		targets[segID] = 0
+	}
+	// Segments belong to a single collection, so only remaining snapshots of
+	// collID (plus any pendingProtections) can contribute to targets.
+	for _, otherID := range remainingCollSnapIDs {
+		otherInfo, ok := sm.SnapshotID2Info.Get(otherID)
+		if !ok {
+			continue
+		}
+		otherExpire := otherInfo.GetCompactionExpireTime()
+		if !isProtectionActive(otherExpire, now) {
+			continue
+		}
+		otherRef, exists := sm.SnapshotID2RefIndex.Get(otherID)
+		if !exists || !otherRef.IsLoaded() {
+			continue
+		}
+		for _, segID := range otherRef.GetSegmentIDs() {
+			if cur, tracked := targets[segID]; tracked && otherExpire > cur {
+				targets[segID] = otherExpire
+			}
+		}
+	}
+	for _, entry := range sm.pendingProtections {
+		if !isProtectionActive(entry.compactionExpireTime, now) {
+			continue
+		}
+		for _, segID := range entry.segmentIDs {
+			if cur, tracked := targets[segID]; tracked && entry.compactionExpireTime > cur {
+				targets[segID] = entry.compactionExpireTime
+			}
+		}
+	}
+	for segID, maxExpire := range targets {
+		if maxExpire == 0 {
+			delete(sm.SegmentProtectionUntil, segID)
+		} else {
+			sm.SegmentProtectionUntil[segID] = maxExpire
 		}
 	}
 }
@@ -1831,6 +2135,10 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	gcBlocked := typeutil.NewUniqueSet()
 	segRefGC := typeutil.NewUniqueSet()
 	buildRefGC := typeutil.NewUniqueSet()
+	segRefCount := make(map[int64]int)
+	buildRefCount := make(map[int64]int)
+	gcBlockedCount := make(map[int64]int)
+	compactionBlockedCount := make(map[int64]int)
 
 	now := uint64(time.Now().Unix())
 	sm.SnapshotID2Info.Range(func(id UniqueID, info *datapb.SnapshotInfo) bool {
@@ -1842,13 +2150,16 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 			// Fail-closed: we don't know which segments/buildIDs this snapshot references.
 			// Coarse-block the entire collection for GC until the RefIndex loads.
 			gcBlocked.Insert(info.GetCollectionId())
+			gcBlockedCount[info.GetCollectionId()]++
 		} else {
 			// Precise: record every referenced segment/buildID for O(1) lookups.
 			for _, segID := range refIndex.GetSegmentIDs() {
 				segRefGC.Insert(segID)
+				segRefCount[segID]++
 			}
 			for _, buildID := range refIndex.GetBuildIDs() {
 				buildRefGC.Insert(buildID)
+				buildRefCount[buildID]++
 			}
 		}
 
@@ -1862,6 +2173,7 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 		if !loaded {
 			// Fail-closed: active TTL but RefIndex not loaded.
 			compactionBlocked.Insert(info.GetCollectionId())
+			compactionBlockedCount[info.GetCollectionId()]++
 			mlog.Info(context.TODO(), "blocking compaction for collection due to unloaded protected snapshot RefIndex",
 				mlog.Int64("snapshotID", id),
 				mlog.Int64("collectionID", info.GetCollectionId()),
@@ -1879,6 +2191,11 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	sm.gcBlockedCollections = gcBlocked
 	sm.segmentReferencedByGC = segRefGC
 	sm.buildIDReferencedByGC = buildRefGC
+	sm.segmentGCRefCount = segRefCount
+	sm.buildIDGCRefCount = buildRefCount
+	sm.gcBlockedCollCount = gcBlockedCount
+	sm.compactionBlockedCollCount = compactionBlockedCount
+	sm.protectionRefCountsReady = true
 	for _, entry := range sm.pendingProtections {
 		sm.registerReferencesLocked(entry.compactionExpireTime, entry.segmentIDs, entry.buildIDs)
 	}

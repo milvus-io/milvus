@@ -74,3 +74,14 @@ func TestPrivilegeImportBinlogRegistration(t *testing.T) {
 	assert.NotContains(t, CollectionReadWritePrivileges, MetaStore2API(name),
 		"must not ride along with collection-level roles")
 }
+
+func TestPrivilegeCreateAllSnapshotsRegistration(t *testing.T) {
+	name := commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots.String()
+	apiName := MetaStore2API(name)
+	assert.Contains(t, ObjectPrivileges[commonpb.ObjectType_Global.String()], apiName)
+	assert.Contains(t, AdminPrivilegeGroup, name)
+	assert.Contains(t, ClusterAdminPrivileges, apiName)
+	assert.Equal(t, milvuspb.PrivilegeLevel_Cluster.String(), GetPrivilegeLevel(apiName))
+	assert.NotContains(t, CollectionReadWritePrivileges, apiName)
+	assert.NotContains(t, ClusterReadWritePrivileges, apiName)
+}

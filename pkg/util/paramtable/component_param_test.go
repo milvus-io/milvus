@@ -3093,6 +3093,20 @@ func TestWALReplicaReadAheadBuffer(t *testing.T) {
 	}
 }
 
+func TestSnapshotBatchCreateConcurrencyConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	concurrency := &params.DataCoordCfg.SnapshotBatchCreateConcurrency
+
+	assert.Equal(t, "dataCoord.snapshot.batchCreateConcurrency", concurrency.Key)
+	assert.Equal(t, "16", concurrency.DefaultValue)
+	assert.Equal(t, int64(16), concurrency.GetAsInt64())
+	params.Save(concurrency.Key, "8")
+	assert.Equal(t, int64(8), concurrency.GetAsInt64())
+	params.Save(concurrency.Key, "0")
+	assert.Equal(t, int64(16), concurrency.GetAsInt64())
+}
+
 func TestSnapshotInlineV3MetadataConfig(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
@@ -3112,7 +3126,7 @@ func TestSmallSnapshotConfigRegistrationAndRefresh(t *testing.T) {
 	}{
 		{&params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize, "dataCoord.snapshot.enableSmallSnapshotOptimize", "false", "true"},
 		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes, "dataCoord.snapshot.smallSnapshotMaxBytes", "524288", "1048576"},
-		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "0", "8388608"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "268435456", "8388608"},
 		{&params.DataCoordCfg.SnapshotMaterializeOnDescribe, "dataCoord.snapshot.materializeOnDescribe", "false", "true"},
 	}
 	for _, test := range cases {
@@ -3130,7 +3144,7 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	maxBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes
 	maxTotalBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes
 	require.Equal(t, int64(524288), maxBytes.GetAsInt64())
-	require.Zero(t, maxTotalBytes.GetAsInt64())
+	require.Equal(t, int64(268435456), maxTotalBytes.GetAsInt64())
 
 	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
 		require.NoError(t, params.Save(maxBytes.Key, invalid))
@@ -3138,10 +3152,47 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	}
 	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
 		require.NoError(t, params.Save(maxTotalBytes.Key, invalid))
-		assert.Zero(t, maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must remain unlimited", invalid)
+		assert.Equal(t, int64(268435456), maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must fall back to default", invalid)
 	}
 	require.NoError(t, params.Save(maxBytes.Key, "0"))
 	assert.Zero(t, maxBytes.GetAsInt64(), "zero payload limit disables inline eligibility")
+	require.NoError(t, params.Save(maxTotalBytes.Key, "0"))
+	assert.Zero(t, maxTotalBytes.GetAsInt64(), "explicit zero logical byte budget means unlimited")
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
+}
+
+func TestBatchCreateSnapshotParamsRejectInvalidDynamicValues(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	require.False(t, params.DataCoordCfg.SnapshotBatchCreateEnabled.GetAsBool())
+	require.NoError(t, params.Save(params.DataCoordCfg.SnapshotBatchCreateEnabled.Key, "true"))
+	assert.True(t, params.DataCoordCfg.SnapshotBatchCreateEnabled.GetAsBool())
+
+	positiveCases := []struct {
+		item *ParamItem
+		def  int64
+	}{
+		{&params.DataCoordCfg.SnapshotBatchCreateChunkSize, 256},
+		{&params.DataCoordCfg.SnapshotBatchCreateJobTimeout, 3600},
+		{&params.DataCoordCfg.SnapshotBatchCreateMaxConcurrentJobs, 1},
+		{&params.DataCoordCfg.SnapshotBatchCreateConcurrency, 16},
+	}
+	for _, tc := range positiveCases {
+		for _, bad := range []string{"invalid", "-1", "0"} {
+			require.NoError(t, params.Save(tc.item.Key, bad))
+			assert.Equal(t, tc.def, tc.item.GetAsInt64(), "%s invalid value %q must fall back to default", tc.item.Key, bad)
+		}
+		require.NoError(t, params.Save(tc.item.Key, "32"))
+		assert.Equal(t, int64(32), tc.item.GetAsInt64())
+	}
+
+	retention := &params.DataCoordCfg.SnapshotBatchCreateJobRetention
+	for _, bad := range []string{"invalid", "-1"} {
+		require.NoError(t, params.Save(retention.Key, bad))
+		assert.Equal(t, int64(86400), retention.GetAsInt64(), "invalid retention %q must fall back to default", bad)
+	}
+	require.NoError(t, params.Save(retention.Key, "0"))
+	assert.Zero(t, retention.GetAsInt64(), "zero retention is valid for immediate cleanup")
 }

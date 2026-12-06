@@ -57,6 +57,7 @@ func (impl *shardInterceptor) initOpTable() {
 		message.MessageTypeFlush:              impl.handleFlushSegment,
 		message.MessageTypeFlushAll:           impl.handleFlushAllMessage,
 		message.MessageTypeAlterWAL:           impl.handleFlushAllMessage,
+		message.MessageTypeCreateAllSnapshots: impl.handleFlushAllMessage,
 		message.MessageTypeTruncateCollection: impl.handleTruncateCollectionMessage,
 	}
 }

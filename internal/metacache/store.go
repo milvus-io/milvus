@@ -81,6 +81,10 @@ type CollectionInfo struct {
 	DatabaseID     int64
 	StartPositions []*commonpb.KeyDataPair
 	CreatedAt      uint64
+	// RestoreCompletedTs is the TSO when a restored collection became Created.
+	// Zero for normal collections; CreateAllSnapshots uses max(CreatedAt, RestoreCompletedTs)
+	// so ShowCollections.CreatedTimestamps stays untouched.
+	RestoreCompletedTs uint64
 	// UpdateTimestamp is the time of the collection's last metadata change.
 	UpdateTimestamp  uint64
 	ShardsNum        int32
