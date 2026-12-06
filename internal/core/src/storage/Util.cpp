@@ -2093,6 +2093,8 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
             auto columns = std::make_shared<std::vector<std::string>>(
                 std::vector<std::string>{column});
             auto reader_properties = MakeInternalProperties(properties);
+            (*reader_properties)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
+                std::string("bytes");
             auto reader = milvus_storage::api::Reader::create(
                 column_groups, nullptr, columns, reader_properties);
             if (PluginLoader::GetInstance().getCipherPlugin()) {
@@ -2116,15 +2118,16 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
             // Stream in bounded chunk rounds so decoded Arrow batches for only
             // one window coexist with the target tensor (~1x peak RSS).
             constexpr size_t kReadRounds = 4;
-            const size_t window_chunks =
-                std::max<size_t>(1, (total_chunks + kReadRounds - 1) / kReadRounds);
+            const size_t window_chunks = std::max<size_t>(
+                1, (total_chunks + kReadRounds - 1) / kReadRounds);
             size_t rows = 0;
             for (size_t chunk_begin = 0; chunk_begin < total_chunks;
                  chunk_begin += window_chunks) {
                 const size_t chunk_end =
                     std::min(total_chunks, chunk_begin + window_chunks);
                 std::vector<int64_t> win_indices(chunk_end - chunk_begin);
-                std::iota(win_indices.begin(), win_indices.end(),
+                std::iota(win_indices.begin(),
+                          win_indices.end(),
                           static_cast<int64_t>(chunk_begin));
                 ARROW_ASSIGN_OR_RAISE(
                     auto batches,
@@ -2387,8 +2390,11 @@ VisitFieldDataFromManifestPaged(
     auto needed_cols_ptr =
         std::make_shared<std::vector<std::string>>(needed_columns);
     auto scan_properties = MakeInternalProperties(loon_ffi_properties);
-    auto reader = milvus_storage::api::Reader::create(
-        column_groups, reader_schema, needed_cols_ptr, std::move(scan_properties));
+    auto reader =
+        milvus_storage::api::Reader::create(column_groups,
+                                            reader_schema,
+                                            needed_cols_ptr,
+                                            std::move(scan_properties));
 
     if (!(reader != nullptr)) {
         ThrowInfo(ErrorCode::FileReadFailed, "Failed to create reader");
@@ -2783,15 +2789,15 @@ VisitFieldDataFromManifestPaged(
 
                 auto raw_column = batch->GetColumnByName(column_name);
                 if (is_external) {
-                    raw_column = NormalizeExternalArrowByType(
-                        raw_column,
-                        data_type_v,
-                        dim,
-                        nullable,
-                        element_type_v,
-                        *normalize_field_meta,
-                        false,
-                        column_name);
+                    raw_column =
+                        NormalizeExternalArrowByType(raw_column,
+                                                     data_type_v,
+                                                     dim,
+                                                     nullable,
+                                                     element_type_v,
+                                                     *normalize_field_meta,
+                                                     false,
+                                                     column_name);
                 }
                 auto chunked_array =
                     std::make_shared<arrow::ChunkedArray>(raw_column);

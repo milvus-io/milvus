@@ -117,7 +117,7 @@ func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator 
 	if len(rwOption) == 0 {
 		rwOpts = make([]storage.RwOption, 0)
 	}
-	return &MultiSegmentWriter{
+	w := &MultiSegmentWriter{
 		ctx:            ctx,
 		binlogIO:       binlogIO,
 		allocator:      allocator,
@@ -133,7 +133,9 @@ func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator 
 		storageVersion: params.StorageVersion,
 		params:         params,
 		rwOption:       rwOpts,
-	}, nil
+	}
+	w.commits.SetLimit(4)
+	return w, nil
 }
 
 // SetSegmentMaxRows makes the writer start a new segment once the current one
@@ -142,48 +144,62 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+func finalizeCompactionWriter(
+	ctx context.Context,
+	writer *storage.BinlogValueWriter,
+	segmentID typeutil.UniqueID,
+	channel string,
+	segmentSize int64,
+	storageVersion int64,
+) (*datapb.CompactionSegment, error) {
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+
+	fieldBinlogs, statsLog, bm25Logs, manifest, expirQuantiles := writer.GetLogs()
+	rowNum := writer.GetRowNum()
+	writtenUncompressed := writer.GetWrittenUncompressed()
+
+	sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
+	statslogsForStats := []*datapb.FieldBinlog{statsLog}
+	bm25LogsForStats := lo.Values(bm25Logs)
+	result := &datapb.CompactionSegment{
+		SegmentID:           segmentID,
+		InsertLogs:          sortedInsertLogs,
+		Field2StatslogPaths: statslogsForStats,
+		NumOfRows:           rowNum,
+		Channel:             channel,
+		Bm25Logs:            bm25LogsForStats,
+		StorageVersion:      storageVersion,
+		Manifest:            manifest,
+		ExpirQuantiles:      expirQuantiles,
+		// Stats is the aggregate footprint of this output segment.
+		// The receiver copies it verbatim onto SegmentInfo.Stats and
+		// does not recompute. statsBlobSize is sourced from the
+		// writer's tracked counter (works for V2 array-emitting
+		// writers and V3 manifest-embedded-stats writers alike).
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
+	}
+
+	mlog.Info(ctx, "created new segment",
+		mlog.FieldSegmentID(segmentID),
+		mlog.String("channel", channel),
+		mlog.Int64("totalRows", rowNum),
+		mlog.Uint64("totalSize", writtenUncompressed),
+		mlog.Int64("expected segment size", segmentSize),
+		mlog.Int64("storageVersion", storageVersion))
+	return result, nil
+}
+
 func (w *MultiSegmentWriter) closeWriter() error {
 	if w.writer != nil {
 		writer := w.writer
 		w.writer = nil
-		if err := writer.Close(); err != nil {
+		result, err := finalizeCompactionWriter(w.ctx, writer, w.currentSegmentID, w.channel, w.segmentSize, w.storageVersion)
+		if err != nil {
 			return err
 		}
-
-		fieldBinlogs, statsLog, bm25Logs, manifest, expirQuantiles := writer.GetLogs()
-		rowNum := writer.GetRowNum()
-		writtenUncompressed := writer.GetWrittenUncompressed()
-
-		sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
-		statslogsForStats := []*datapb.FieldBinlog{statsLog}
-		bm25LogsForStats := lo.Values(bm25Logs)
-		result := &datapb.CompactionSegment{
-			SegmentID:           w.currentSegmentID,
-			InsertLogs:          sortedInsertLogs,
-			Field2StatslogPaths: statslogsForStats,
-			NumOfRows:           rowNum,
-			Channel:             w.channel,
-			Bm25Logs:            bm25LogsForStats,
-			StorageVersion:      w.storageVersion,
-			Manifest:            manifest,
-			ExpirQuantiles:      expirQuantiles,
-			// Stats is the aggregate footprint of this output segment.
-			// The receiver copies it verbatim onto SegmentInfo.Stats and
-			// does not recompute. statsBlobSize is sourced from the
-			// writer's tracked counter (works for V2 array-emitting
-			// writers and V3 manifest-embedded-stats writers alike).
-			Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
-		}
-
 		w.res = append(w.res, result)
-
-		mlog.Info(w.ctx, "created new segment",
-			mlog.FieldSegmentID(w.currentSegmentID),
-			mlog.String("channel", w.channel),
-			mlog.Int64("totalRows", rowNum),
-			mlog.Uint64("totalSize", writtenUncompressed),
-			mlog.Int64("expected segment size", w.segmentSize),
-			mlog.Int64("storageVersion", w.storageVersion))
 	}
 	return nil
 }
@@ -358,18 +374,18 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	if w.writer == nil {
 		return nil
 	}
-	sealed := *w
-	sealed.commits = storage.OutputCommits[*datapb.CompactionSegment]{}
-	sealed.res = nil
+	ctx := w.ctx
+	writer := w.writer
+	segmentID := w.currentSegmentID
+	channel := w.channel
+	segmentSize := w.segmentSize
+	storageVersion := w.storageVersion
 	w.writer = nil
 	w.commits.Seal(func() (*datapb.CompactionSegment, error) {
-		if aborter, ok := sealed.writer.BinlogRecordWriter.(interface{ Abort() }); ok {
+		if aborter, ok := writer.BinlogRecordWriter.(interface{ Abort() }); ok {
 			defer aborter.Abort()
 		}
-		if err := sealed.closeWriter(); err != nil {
-			return nil, err
-		}
-		return sealed.res[0], nil
+		return finalizeCompactionWriter(ctx, writer, segmentID, channel, segmentSize, storageVersion)
 	})
 	return nil
 }

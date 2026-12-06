@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -61,9 +62,9 @@ func TestCompactionTaskResource_Mix(t *testing.T) {
 	})
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{10, 11}, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	// Streamed input: 2 * min(input, outputSegmentSize).
-	assert.Equal(t, taskresource.MixCompaction(200*mib, 0), task.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 400 * mib}, task.GetTaskResource())
+	// Streamed input: the sum of both segments, well under one output segment.
+	assert.Equal(t, taskresource.MixCompaction(200*mib, 0, 0, 0), task.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 200 * mib}, task.GetTaskResource())
 	assert.Equal(t, 2, calls) // cached after the first walk
 }
 
@@ -77,11 +78,11 @@ func TestCompactionTaskResource_MixBoundedByOutput(t *testing.T) {
 	})
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{10, 11, 12}, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	// 2700MiB of input is capped at 2 * segmentSize (2 * 1024MiB).
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 2 * 1024 * mib}, task.GetTaskResource())
+	// 2700MiB of input streams through one 1024MiB output segment at a time.
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 1024 * mib}, task.GetTaskResource())
 }
 
-func TestCompactionTaskResource_MergeSortBounded(t *testing.T) {
+func TestCompactionTaskResource_MergeSortResidentReaders(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	params.Save(params.DataNodeCfg.UseMergeSort.Key, "true")
@@ -96,11 +97,17 @@ func TestCompactionTaskResource_MergeSortBounded(t *testing.T) {
 		mt.EXPECT().GetHealthySegment(mock.Anything, ids[i]).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: ids[i], IsSorted: true,
 			Stats: &datapb.Statistics{InsertBinlogSize: 64 * mib},
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{
+				{MemorySize: 64 * mib, LogSize: 32 * mib},
+			}}},
 		}}).Once()
 	}
 	task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: taskresource.FixtureSchema()},
 		nil, mt, nil, index.NewTestVersionManager())
-	want := taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 2 * params.DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib}
+	// Every V1 reader retains a 32MiB binlog while decoding its 64MiB input.
+	// The sum alone exceeds segment.maxSize; the writer needs its own budget.
+	output := params.DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib
+	want := taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 30*96*mib + output}
 	assert.Equal(t, want, task.GetTaskResource())
 	assert.Equal(t, want, task.GetTaskResource()) // cached
 }
@@ -243,8 +250,8 @@ func TestCompactionTaskResource_ClusteringAndBump(t *testing.T) {
 	bumpMeta.EXPECT().GetHealthySegment(mock.Anything, int64(10)).RunAndReturn(segmentOf(300 * mib)).Once()
 	bump := NewBumpSchemaVersionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_BumpSchemaVersionCompaction, InputSegments: []int64{10}, Schema: taskresource.FixtureSchema()},
 		nil, bumpMeta, nil, index.NewTestVersionManager())
-	assert.Equal(t, taskresource.MixCompaction(300*mib, 0), bump.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 600 * mib}, bump.GetTaskResource())
+	assert.Equal(t, taskresource.MixCompaction(300*mib, 0, 0, 0), bump.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: taskresource.MixCompactionCPU(), Memory: 300 * mib}, bump.GetTaskResource())
 
 	bumpMissing := NewDefaultMockCompactionMeta(t)
 	bumpMissing.EXPECT().GetHealthySegment(mock.Anything, int64(10)).Return(nil).Twice()
@@ -363,7 +370,7 @@ func TestCompactionTaskResourcePackedMergeReaders(t *testing.T) {
 			mt.EXPECT().GetHealthySegment(mock.Anything, ids[i]).Return(segment).Once()
 		}
 		task := NewMixCompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: ids, Schema: taskresource.FixtureSchema(), MaxSize: 2 * gib}, nil, mt, nil, index.NewTestVersionManager())
-		want := taskresource.MixCompaction(10*512*mib, 2*gib)
+		want := taskresource.MixCompaction(10*512*mib, 10*2*int64(packed.DefaultReadBufferSize), 0, 2*gib)
 		assert.Equal(t, want, task.GetTaskResource())
 	}
 }

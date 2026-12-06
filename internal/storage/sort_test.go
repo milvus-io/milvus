@@ -1127,8 +1127,6 @@ func TestImportMergeFromSeparateFragments(t *testing.T) {
 	}}
 	a := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 3}}, map[FieldID][]string{102: {"aa", "ccc"}})
 	b := mergeSortTestRec(t, map[FieldID][]int64{101: {2, 4}}, map[FieldID][]string{102: {"", "d"}})
-	defer a.Release()
-	defer b.Release()
 	var values []string
 	var keys []int64
 	w := &MockRecordWriter{writefn: func(r Record) error {

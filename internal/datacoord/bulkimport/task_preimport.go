@@ -102,6 +102,9 @@ func (p *PreImportTask) GetTaskResource() taskcommon.Resource {
 		}
 	}
 	inputBytes := taskresource.ImportFileStatsBytes(p.GetFileStats())
+	if inputBytes <= 0 {
+		return taskresource.PreImport(taskresource.ImportBufferedBytes(p.GetFileStats(), base))
+	}
 	return taskresource.PreImport(taskresource.BoundedSegmentMemory(inputBytes, 0))
 }
 

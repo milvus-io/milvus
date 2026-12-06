@@ -370,7 +370,6 @@ type commonConfig struct {
 	CGOFutureReadyNotifierEnabled       ParamItem `refreshable:"true"`
 	ArrowIOThreadPoolCoefficient        ParamItem `refreshable:"false"`
 	ArrowIOThreadPoolMaxCapacity        ParamItem `refreshable:"false"`
-	ReadBatchCount                      ParamItem `refreshable:"false"`
 	ArrowReaderHoleSizeLimitBytes       ParamItem `refreshable:"true"`
 	ArrowReaderRangeSizeLimitBytes      ParamItem `refreshable:"true"`
 	StorageReaderThreadPoolSize         ParamItem `refreshable:"true"`
@@ -392,6 +391,7 @@ type commonConfig struct {
 	ParquetStatsSkipIndex ParamItem `refreshable:"false"`
 
 	StorageType                   ParamItem `refreshable:"false"`
+	ReadBatchCount                ParamItem `refreshable:"false"`
 	ManifestTransactionRetryLimit ParamItem `refreshable:"true"`
 	ManifestFFIConcurrency        ParamItem `refreshable:"false"`
 	SimdType                      ParamItem `refreshable:"false"`
@@ -8912,7 +8912,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ReshardFlushConcurrency = ParamItem{
 		Key:          "dataCoord.import.reshardFlushConcurrency",
 		Version:      "3.0.0",
-		Doc:          "Number of concurrent fragment writes assumed when sizing an ImportTaskV3 reshard task's memory and slots.",
+		Doc:          "Number of fragment writes one ImportTaskV3 reshard task keeps detached and in flight. A full bucket's sort/encode/upload runs on its own goroutine so it overlaps reading and hashing the next batches instead of stalling them. Every detached write holds its fragment input plus one sort copy, so the reshard slot estimate charges this many of them: raising it trades node task concurrency for per-task latency.",
 		DefaultValue: "2",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -9310,7 +9310,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.importMemoryFactor",
 		Version:      "3.0.1",
 		DefaultValue: "2",
-		Doc:          "memory of an import task = files * per-file read buffer * this factor; the factor covers the batch that is being serialized and uploaded while the next one is read",
+		Doc:          "memory multiplier applied to the import task's row/input basis; the factor covers the batch being serialized and uploaded while the next one is read",
 		Export:       false,
 	}
 	p.TaskResourceImportMemoryFactor.Init(base.mgr)

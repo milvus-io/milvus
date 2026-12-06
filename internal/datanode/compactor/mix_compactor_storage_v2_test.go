@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -239,11 +240,14 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	const rowsPerSegment, deletedPerSegment = 100, 90
 	segments := []int64{1001, 1002, 1003}
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil
@@ -365,11 +369,14 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	s.task.plan.MaxSize = 1
 	s.task.plan.SegmentBinlogs = nil
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil

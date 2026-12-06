@@ -94,7 +94,14 @@ func (t *importTaskV3) GetTaskResource() taskcommon.Resource {
 	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job == nil {
 		return taskresource.Default()
 	}
-	return taskresource.ImportV3(importV3SourceBytes(t.task.Load().GetFragments()), 0)
+	sourceBytes := importV3SourceBytes(t.task.Load().GetFragments())
+	var maxSegmentSize int64
+	if sourceBytes > 0 {
+		// Allow up to DiskSegmentMaxSize when fragments carry decoded sizes for
+		// all-DiskANN collections (2 GiB target) without inflating unknown-size fallback.
+		maxSegmentSize = max(taskresource.SegmentMaxSizeBytes(), taskresource.DiskSegmentMaxSizeBytes())
+	}
+	return taskresource.ImportV3(sourceBytes, maxSegmentSize)
 }
 
 func (t *importTaskV3) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }

@@ -702,7 +702,7 @@ func (mr *ManifestReader) init() error {
 		mr.reader = reader
 		return nil
 	}
-	reader, err := packed.NewFFIPackedReaderWithExtfs(mr.manifest, mr.arrowSchema, mr.neededColumns,
+	reader, err := packed.NewFFIPackedReader(mr.manifest, mr.arrowSchema, mr.neededColumns,
 		mr.bufferSize,
 		mr.storageConfig,
 		mr.storagePluginContext,

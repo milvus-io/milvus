@@ -121,10 +121,10 @@ func TestTaskResource_Formulas(t *testing.T) {
 	// Mix compaction and Import/Reshard V3 uniformly budget 2 * min(input, outputSegmentSize),
 	// falling back to SegmentMaxSizeBytes() when outputSegmentSize <= 0 and 2 * bound when input is unknown.
 	maxSegment := SegmentMaxSizeBytes()
-	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * 300 * testMiB}, MixCompaction(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(5*testGiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(0, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * 2 * testGiB}, MixCompaction(5*testGiB, 2*testGiB))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 300*testMiB + 96*testMiB + 10*testMiB}, MixCompaction(300*testMiB, 96*testMiB, 10*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: maxSegment}, MixCompaction(5*testGiB, 0, 0, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: maxSegment}, MixCompaction(0, 0, 0, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * testGiB}, MixCompaction(5*testGiB, 0, 0, 2*testGiB))
 	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
 	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
 	assert.Equal(t, taskcommon.Resource{CPU: importCPU, Memory: 2 * maxSegment}, ImportV3(0, 0))

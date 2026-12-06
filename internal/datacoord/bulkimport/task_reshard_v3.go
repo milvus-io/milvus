@@ -117,10 +117,15 @@ func (t *reshardTask) GetTaskSlot() int64 {
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
 func (t *reshardTask) GetTaskResource() taskcommon.Resource {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job == nil {
+	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil {
 		return taskresource.Default()
 	}
-	return taskresource.ImportV3(reshardSourceBytes(t.importMeta, t.task.Load()), 0)
+	workingSet, err := reshardWorkingSet(job, getImportV3Config())
+	if err != nil {
+		return taskresource.Default()
+	}
+	return taskresource.ReshardV3(workingSet)
 }
 
 func reshardSourceBytes(importMeta ImportMeta, p *datapb.ReshardTask) int64 {

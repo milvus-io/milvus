@@ -50,25 +50,24 @@ type roundRangeReaderAt struct {
 	path string
 	base storage.FileReader
 
-	roundBudget int64
+	effectiveBudget int64
 
 	mu          sync.Mutex
 	pos         int64
 	ranges      []rgByteRange
 	roundBounds []rgRoundBounds
 	rgRound     []int
-	curRound    int
-	bufs        map[int][]byte // rgIdx -> contiguous bytes [start, end)
+	roundOrder  []int                  // up to 2 active rounds (oldest to newest)
+	roundBufs   map[int]map[int][]byte // roundIdx -> rgIdx -> contiguous bytes [start, end)
 }
 
-func newRoundRangeReaderAt(ctx context.Context, cm storage.ChunkManager, path string, base storage.FileReader, roundBudget int64) *roundRangeReaderAt {
+func newRoundRangeReaderAt(ctx context.Context, cm storage.ChunkManager, path string, base storage.FileReader) *roundRangeReaderAt {
 	return &roundRangeReaderAt{
-		ctx:         ctx,
-		cm:          cm,
-		path:        path,
-		base:        base,
-		roundBudget: roundBudget,
-		curRound:    -1,
+		ctx:       ctx,
+		cm:        cm,
+		path:      path,
+		base:      base,
+		roundBufs: make(map[int]map[int][]byte, 2),
 	}
 }
 
@@ -88,11 +87,11 @@ func (r *roundRangeReaderAt) setParquetReader(pr *file.Reader) {
 	rounds := max(int64(1), paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64())
 	targetSize := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() << 20
 	budget := max(int64(4<<20), targetSize/rounds)
-	if r.roundBudget > budget {
-		budget = r.roundBudget
-	}
-	roundBounds, rgRound := partitionRowGroupsByBudget(ranges, budget)
+	// Up to 2 rounds can coexist at round boundaries; size each round to half the total budget.
+	perRoundBudget := max(int64(4<<20), budget/2)
+	roundBounds, rgRound := partitionRowGroupsByBudget(ranges, perRoundBudget)
 	r.mu.Lock()
+	r.effectiveBudget = budget
 	r.ranges = ranges
 	r.roundBounds = roundBounds
 	r.rgRound = rgRound
@@ -141,11 +140,12 @@ func (r *roundRangeReaderAt) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		next = r.pos + offset
 	case io.SeekEnd:
-		size, err := r.Size()
+		next, err := r.base.Seek(offset, io.SeekEnd)
 		if err != nil {
 			return 0, err
 		}
-		next = size + offset
+		r.pos = next
+		return next, nil
 	default:
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -161,22 +161,29 @@ func (r *roundRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if rgIdx < 0 {
 		return r.base.ReadAt(p, off)
 	}
+	r.mu.Lock()
+	rg := r.ranges[rgIdx]
+	oversized := r.effectiveBudget > 0 && rg.end-rg.start > r.effectiveBudget
+	r.mu.Unlock()
+	if oversized {
+		return r.base.ReadAt(p, off)
+	}
 	if err := r.ensureRound(rgIdx); err != nil {
 		return 0, err
 	}
 	r.mu.Lock()
-	for k := range r.bufs {
-		if k < rgIdx {
-			delete(r.bufs, k)
-		}
-	}
-	buf := r.bufs[rgIdx]
-	rg := r.ranges[rgIdx]
+	rnd := r.rgRound[rgIdx]
+	buf := r.roundBufs[rnd][rgIdx]
+	rg = r.ranges[rgIdx]
 	r.mu.Unlock()
-	if buf == nil || off < rg.start || off >= rg.end {
+	rel := off - rg.start
+	if buf == nil || rel < 0 || rel >= int64(len(buf)) {
 		return r.base.ReadAt(p, off)
 	}
-	n := copy(p, buf[off-rg.start:])
+	n := copy(p, buf[rel:])
+	if n == 0 {
+		return r.base.ReadAt(p, off)
+	}
 	if n < len(p) {
 		// Span across row group boundary if requested.
 		more, err := r.ReadAt(p[n:], off+int64(n))
@@ -207,23 +214,38 @@ func (r *roundRangeReaderAt) findRowGroup(off int64) int {
 	return -1
 }
 
+func (r *roundRangeReaderAt) touchRoundLocked(rnd int) {
+	for i, existing := range r.roundOrder {
+		if existing == rnd {
+			if i != len(r.roundOrder)-1 {
+				copy(r.roundOrder[i:], r.roundOrder[i+1:])
+				r.roundOrder[len(r.roundOrder)-1] = rnd
+			}
+			return
+		}
+	}
+	r.roundOrder = append(r.roundOrder, rnd)
+}
+
 func (r *roundRangeReaderAt) ensureRound(rgIdx int) error {
 	r.mu.Lock()
 	rnd := r.rgRound[rgIdx]
-	if r.curRound == rnd && r.bufs != nil {
+	if r.roundBufs[rnd] != nil {
+		r.touchRoundLocked(rnd)
 		r.mu.Unlock()
 		return nil
 	}
 	bounds := r.roundBounds[rnd]
 	startRG, endRG := bounds.start, bounds.end
 	ranges := r.ranges[startRG:endRG]
-	// Release previous round's buffers and reclaim dead round memory before allocating the next round.
-	hadPrev := r.bufs != nil
-	r.bufs = nil
-	r.mu.Unlock()
-	if hadPrev {
-		runtime.GC()
+	// Evict only the oldest round when 2 rounds are already cached so crossing
+	// a round boundary keeps the previous round available for trailing columns.
+	for len(r.roundOrder) >= 2 {
+		oldest := r.roundOrder[0]
+		r.roundOrder = r.roundOrder[1:]
+		delete(r.roundBufs, oldest)
 	}
+	r.mu.Unlock()
 
 	loaded := make([][]byte, endRG-startRG)
 	g, gctx := errgroup.WithContext(r.ctx)
@@ -238,10 +260,14 @@ func (r *roundRangeReaderAt) ensureRound(rgIdx int) error {
 			}
 			defer fr.Close()
 			rr := common.NewRetryableReader(gctx, r.path, fr)
-			buf := make([]byte, rgRange.end-rgRange.start)
+			expected := rgRange.end - rgRange.start
+			buf := make([]byte, expected)
 			n, err := rr.ReadAt(buf, rgRange.start)
 			if err != nil && err != io.EOF {
 				return err
+			}
+			if int64(n) < expected {
+				return io.ErrUnexpectedEOF
 			}
 			loaded[slot] = buf[:n]
 			return nil
@@ -256,15 +282,24 @@ func (r *roundRangeReaderAt) ensureRound(rgIdx int) error {
 		bufMap[startRG+i] = buf
 	}
 	r.mu.Lock()
-	r.curRound = rnd
-	r.bufs = bufMap
+	for len(r.roundOrder) >= 2 {
+		oldest := r.roundOrder[0]
+		r.roundOrder = r.roundOrder[1:]
+		delete(r.roundBufs, oldest)
+	}
+	if r.roundBufs == nil {
+		r.roundBufs = make(map[int]map[int][]byte, 2)
+	}
+	r.roundBufs[rnd] = bufMap
+	r.touchRoundLocked(rnd)
 	r.mu.Unlock()
 	return nil
 }
 
 func (r *roundRangeReaderAt) Close() error {
 	r.mu.Lock()
-	r.bufs = nil
+	r.roundBufs = nil
+	r.roundOrder = nil
 	r.mu.Unlock()
 	return r.base.Close()
 }

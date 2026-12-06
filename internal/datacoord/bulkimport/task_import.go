@@ -156,15 +156,13 @@ func (t *Task) setStatsSegmentIDs(segmentIDs []UniqueID) {
 	t.Task.Load().SortedSegmentIDs = segmentIDs
 }
 
-// GetTaskResource prices an import by one read buffer per file, mirroring
-// what the worker allocates (taskresource.Import). A snapshot-source task is
-// priced on what its readers reserve, delete budgets included
-// (snapshotImportBufferBytes), from the same formula as its slot; the memory
-// factor applies to its row buffers only. It is not cached, and does not need
-// to be: the inputs are the task's file stats and three cheap job fields, so
-// re-reading them every round costs nothing a cache would save, and a job
-// amended between enqueue and dispatch is priced on what it will actually run
-// with.
+// GetTaskResource prices a snapshot-source task on what its readers reserve,
+// delete budgets included (snapshotImportBufferBytes), and regular imports on
+// bounded input size (falling back to ImportBufferedBytes when sizes are still
+// unknown). It is not cached, and does not need to be: the inputs are the
+// task's file stats and three cheap job fields, so re-reading them every round
+// costs nothing a cache would save, and a job amended between enqueue and
+// dispatch is priced on what it will actually run with.
 func (t *Task) GetTaskResource() taskcommon.Resource {
 	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil {
@@ -174,8 +172,11 @@ func (t *Task) GetTaskResource() taskcommon.Resource {
 	if rowBytes, deleteBytes, ok := snapshotImportBufferBytes(t, job, perFile); ok {
 		return taskresource.Import(rowBytes, deleteBytes)
 	}
-	basis := taskresource.BoundedSegmentBasis(taskresource.ImportFileStatsBytes(t.GetFileStats()), 0)
-	return taskresource.Import(basis, 0)
+	inputBytes := taskresource.ImportFileStatsBytes(t.GetFileStats())
+	if inputBytes <= 0 {
+		return taskresource.Import(taskresource.ImportBufferedBytes(t.GetFileStats(), perFile), 0)
+	}
+	return taskresource.Import(taskresource.BoundedSegmentBasis(inputBytes, 0), 0)
 }
 
 // NodeMemoryShare implements task.NodeMemoryBounded. Every reader of a
