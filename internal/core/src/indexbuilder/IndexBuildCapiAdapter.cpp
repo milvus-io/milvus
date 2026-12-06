@@ -396,7 +396,8 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     BuildOutputSpec output;
     output.generation =
         !vector_field && (info.current_scalar_index_version() >= 3 ||
-                          adapted.family == index::families::kFmIndex)
+                          adapted.family == index::families::kFmIndex ||
+                          adapted.family == index::families::kBsi)
             ? storage::Generation::V3
             : storage::Generation::V1V2;
     output.storage_namespace = adapted.family == index::families::kText

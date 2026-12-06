@@ -1,18 +1,87 @@
-# Bit-sliced index (BSI) kernel
+# Bit-sliced index (BSI)
 
 `BitSlicedIndex<T>` is an in-memory bit-sliced index. It evaluates equality,
 membership and range predicates on signed integer values exactly, using only
-bitmap operations. Only `BitSlicedIndex<int32_t>` (alias `BitSlicedIndexInt32`)
-is instantiated and tested. For the design, its costs and the benchmark
-results, see
-[the design doc](../../../../../../docs/design-docs/design_docs/20261013-int32-bit-sliced-index-kernel.md).
+bitmap operations. It is instantiated and tested for `int8_t`, `int16_t`,
+`int32_t` and `int64_t`. For the design, its costs and the benchmark results,
+measured on `int32_t`, see
+[the kernel design doc](../../../../../../docs/design-docs/design_docs/20261013-int32-bit-sliced-index-kernel.md).
 
-This is a standalone kernel. It is not registered as an index type, and it has
-no registry loader or growing-segment support, so no user query reaches it
-yet. It can be persisted to and reloaded from the packed V3 index file; see
-[Persistence](#persistence).
+The kernel is the engine of the `bsi` index family. Segcore builds, saves,
+loads and queries it for the scalar index type `BSI` on INT8, INT16, INT32
+and INT64 fields of sealed segments; see
+[The `BSI` index type in segcore](#the-bsi-index-type-in-segcore). It is
+persisted to and reloaded from the packed V3 index file; see
+[Persistence](#persistence). The integration is described in
+[its design doc](../../../../../../docs/design-docs/design_docs/20261205-bit-sliced-index-signed-integer-indexing.md).
 
-## Usage
+**The index type is not exposed to users yet.** The Go side does not register
+`BSI`, so Proxy and DataCoord reject a `CreateIndex` request that names it
+with `ParameterInvalid`. Exposing it through Go/DDL, and the rolling-upgrade
+handling that needs, are tracked in #56737.
+
+## The `BSI` index type in segcore
+
+Segcore routes the index type `BSI` to the family for build, save, load and
+query. It takes no parameters. Until #56737 exposes the type, only the unit
+tests enter this path.
+
+The filter results and the field-type checks below are covered by unit tests
+(see [Tests and benchmark](#tests-and-benchmark)). The statements about
+Proxy and DataCoord rejecting the type, raw data, growing segments, the mmap
+option at load and older components are read from the code and are not
+tested.
+
+Once a sealed segment's index is built and loaded, a filter that is one of
+these expressions on the field is answered by the index instead of a scan of
+the column, with the same result:
+
+```
+age == 30            age != 30            age in [18, 21, 65]
+age < 30             age <= 30            age not in [18, 21, 65]
+age > 30             age >= 30            18 <= age < 65
+age is null          age is not null
+```
+
+What to expect:
+
+- **Fields.** INT8, INT16, INT32 and INT64 scalar fields, nullable or not.
+  For every other field the index type adapter raises `Unsupported`. That
+  includes TIMESTAMPTZ (stored as INT64), BOOL, floating-point and string
+  fields, JSON fields whatever the cast type, and ARRAY fields of integers.
+- **Opt-in.** No default, AUTOINDEX or HYBRID rule selects the family. The
+  adapter chooses it only for the index type `BSI`.
+- **Segments.** Sealed segments only. The family has no growing-segment
+  support, so rows of a growing segment are expected to be filtered by a
+  scan; this is not covered by a test.
+- **Raw data.** The index cannot return a row's value, so the raw column
+  stays loaded and serves output fields and value lookups.
+- **Memory.** The index is always loaded on the heap; the loader does not
+  read the mmap option. Its resident size is the size of its bitmaps,
+  `(k + 1) * ceil(N / 64) * 8` bytes (see [Size and cost](#size-and-cost));
+  the file is that plus its metadata and directory.
+- **Versions.** The artifact is a packed V3 index file for every scalar index
+  engine version. Components older than this change do not know the index
+  type: an older DataNode is expected to build a sort index for a `BSI`
+  request instead of rejecting it, and an older QueryNode is expected to
+  fail to load the file. That is why the type is not exposed yet; see
+  #56737.
+
+How a build or load request reaches the kernel inside segcore:
+
+| Step | Code |
+|------|------|
+| Index type to family | `AdaptIndexType` (`index/IndexTypeAdapter.cpp`): `BSI` selects the `bsi` family (`index/Families.h`) |
+| Build | `BitSlicedIndexBuilder<T>` (`BitSlicedIndexBuilder.h`), registered in `BuilderRegistry<ScalarBuildInput<T>>` |
+| Save | `BitSlicedIndexArtifact<T>`, written as `milvus_packed_bsi_index.v3` |
+| Load | `BitSlicedIndexLoader` (`BitSlicedIndexLoader.h`), registered in `LoaderRegistry`; the kernel is the single cell of a cache slot |
+| Query | The reader from `CreateBitSlicedIndex<T>` (`BitSlicedIndexReader.h`) implements `IScalarPredicateReader<T>` and `INullReader`; an expression selects it through the `predicate` capability |
+
+The loader takes `T` from the field's type in the load parameters, and the
+artifact's `bsi_value_bits` must agree; a file written for a field of another
+width raises `DataFormatBroken`.
+
+## Using the kernel directly
 
 Build the index from a complete `ScalarBuildInput`. The input is borrowed only
 during construction. Then query it through the `IScalarPredicateReader<T>` and
@@ -50,8 +119,8 @@ ignored. A non-empty validity view must cover the batch's values, as the
   a hit.
 - NULL rows never match a predicate, including `!=` and `NotIn`. Use
   `IsNull()` / `IsNotNull()` to select them.
-- Bounds and constants may be any `int32_t`, including `INT32_MIN` and
-  `INT32_MAX`. An empty range, such as `lo > hi`, returns all zeros.
+- Bounds and constants may be any value of the index's type, including its
+  minimum and maximum. An empty range, such as `lo > hi`, returns all zeros.
 - `In` / `NotIn` with `n > 0` and `values == nullptr` raise `UnexpectedError`.
   An unknown `CompareOp` raises `OpTypeInvalid`.
 - The index is immutable after construction, and const methods are safe to
@@ -105,8 +174,9 @@ width, bounds, row and slice counts, then the presence and exact size of every
 entry, all from the directory and the metadata and before any bitmap is
 allocated or any payload is read. Failures are clear:
 
-- An unknown format version, or an artifact written for another value kind
-  or width, raises `Unsupported`.
+- An unknown format version, value kind or width raises `Unsupported`.
+- An artifact of one of the other three widths, which was written for a
+  field of another type, raises `DataFormatBroken`.
 - Missing or malformed metadata, a missing, truncated or inflated entry, a
   `bsi_*` entry the metadata does not declare, inconsistent bounds or slice
   count (including bounds that no row reaches), or slice bits that break the
@@ -115,8 +185,11 @@ allocated or any payload is read. Failures are clear:
 - A stream that ends before an entry is complete raises `FileReadFailed`
   from the packed load framework.
 
-There is no builder or loader registry entry yet; a caller passes the packed
-source directly, as in `BitSlicedIndexArtifactTest.cpp`. `ExistenceWords()`
+`BitSlicedIndexLoader` runs the same load behind a cache slot. Before it
+returns a loader, it runs the checks of the plan step
+(`ValidateBitSlicedIndexSource<T>`), so a file whose metadata or directory is
+inconsistent fails when the loader is created. Payload defects surface when
+the cell is first loaded, at warmup or on the first query. `ExistenceWords()`
 and `SliceWords(i)` expose the index's words read-only, for serialization and
 for tests that compare a reloaded index word by word.
 
@@ -125,9 +198,11 @@ for tests that compare a reloaded index word by word.
 The index stores `k = bit_width(max - min)` slices plus an existence bitmap.
 Each bitmap is rounded up to 64-bit words, for a total of
 `(k + 1) * ceil(N / 64) * 8` bytes; `MemoryUsage()` reports it. A narrow value
-range therefore stores less than the raw column: values in `[0, 1000)` need
-10 slices, about 1/3 of `4N` bytes. A full-range `int32` column needs 32
-slices, about the same as the raw column.
+range therefore stores less than the raw column: `int32` values in
+`[0, 1000)` need 10 slices, about 1/3 of the column's `4N` bytes. A column
+that spans its whole type needs one slice per value bit, which with the
+existence bitmap is slightly more than the raw column (`9N/8` bytes for
+`int8`, `33N/8` for `int32`).
 
 - **Point and one-sided range queries:** about `k` to `3k` bitmap passes.
 - **Two-sided ranges:** about twice that.
@@ -140,13 +215,43 @@ and on selectivity; the benchmark below measures this.
 
 ## Tests and benchmark
 
-The tests are in `BitSlicedIndexInt32Test.cpp` (kernel) and
-`BitSlicedIndexArtifactTest.cpp` (persistence), both part of the
-`index_tests` binary. To run them:
+The tests in this directory are `BitSlicedIndexInt32Test.cpp` (kernel),
+`BitSlicedIndexArtifactTest.cpp` (persistence),
+`BitSlicedIndexWidthsTest.cpp` (what depends on the width, for all four
+types), `BitSlicedIndexFamilyTest.cpp` (index type routing, builder and
+loader) and `BitSlicedIndexReaderTest.cpp` (the reader over a cache slot).
+They are part of the `index_tests` binary, which also runs the shared reader
+contract tests over the `Bsi*` profiles registered in
+`index/test_utils/ScalarReaderBackends.cpp`. To run them:
 
 ```bash
 cmake_build/unittest/index_tests --gtest_filter='BitSlicedIndex*'
+cmake_build/unittest/index_tests --gtest_filter='*Bsi*'
 ```
+
+Two tests outside this directory cover build, save, load through the
+registry and query, inside segcore, for all four types, with the type's
+extrema and NULL rows:
+
+- `indexbuilder/ScalarBuildSessionTest.cpp` (`BsiBuildSessionTest`) builds
+  from a binlog through the build session, publishes the packed file, loads
+  it through the registry and compares every answer with the source rows.
+- `exec/expression/BsiExpressionTest.cpp` installs the index on a sealed
+  segment and checks that each leaf filter selects the index and that every
+  filter returns the rows a scan of the same data returns.
+
+Both are part of the `all_tests` binary:
+
+```bash
+cmake_build/unittest/all_tests --gtest_filter='Bsi*'
+```
+
+`segcore/indexing/SealedIndexLoaderTest.cpp` and `index/LoadResourceTest.cpp`
+(both in `index_tests`) cover the sealed-segment loader and the load
+estimate for the index type.
+
+There are no Go tests: the index type is not registered on the Go side
+(#56737).
 
 The benchmark is in `internal/core/benchmark/BitSlicedIndexBenchmark.cpp`
 and is built as `bit_sliced_index_benchmark` along with the unit tests. For

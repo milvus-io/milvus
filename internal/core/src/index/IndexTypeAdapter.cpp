@@ -61,6 +61,13 @@ IsPrimitiveScalar(DataType type) {
            IsStringType(type);
 }
 
+// The field types a bit-sliced index holds.
+bool
+IsBsiFieldType(DataType type) {
+    return type == DataType::INT8 || type == DataType::INT16 ||
+           type == DataType::INT32 || type == DataType::INT64;
+}
+
 ScalarIndexType
 ScalarArtifactType(const IndexFamily& family) {
     if (family == families::kBitmap) {
@@ -83,6 +90,9 @@ ScalarArtifactType(const IndexFamily& family) {
     }
     if (family == families::kFmIndex) {
         return ScalarIndexType::FMINDEX;
+    }
+    if (family == families::kBsi) {
+        return ScalarIndexType::BSI;
     }
     if (family == families::kInverted || family == families::kText) {
         return ScalarIndexType::INVERTED;
@@ -128,6 +138,10 @@ ScalarFamily(const std::string& index_type,
                       value_type);
         }
         return families::kFmIndex;
+    }
+    if (index_type == BSI_INDEX_TYPE) {
+        // AdaptIndexType has already checked the field type.
+        return families::kBsi;
     }
     if (index_type == MARISA_TRIE || index_type == MARISA_TRIE_UPPER) {
         if (!IsStringType(value_type)) {
@@ -260,6 +274,18 @@ RuntimeJsonCastType(const std::string& index_type,
 AdaptedIndexType
 AdaptIndexType(const IndexTypeAdapterRequest& request) {
     AssertInfo(!request.index_type.empty(), "index type is empty");
+
+    // Checked on the field type, before the branches below choose a family
+    // from the value type: TIMESTAMPTZ has the value type INT64, and a nested
+    // ARRAY falls back to the sort family for an index type it does not name.
+    // Unsupported, so that the Go index scheduler fails the build once.
+    if (request.index_type == BSI_INDEX_TYPE &&
+        !IsBsiFieldType(request.field_type)) {
+        ThrowInfo(Unsupported,
+                  "BSI index requires an INT8, INT16, INT32 or INT64 field, "
+                  "got {}",
+                  request.field_type);
+    }
 
     const auto configured_nested =
         ReadNestedConfigParam(request.params, "index type adapter");
