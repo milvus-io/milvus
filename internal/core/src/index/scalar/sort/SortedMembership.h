@@ -20,12 +20,35 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 
 namespace milvus::index::detail {
+
+// Bytewise prefix bounds shared by sealed and Growing sorted string readers.
+template <typename LowerBound>
+std::pair<size_t, size_t>
+SortedStringPrefixRange(size_t count,
+                        std::string_view prefix,
+                        LowerBound lower_bound) {
+    if (prefix.empty())
+        return {0, count};
+    const auto first = lower_bound(prefix);
+    std::string next(prefix);
+    for (size_t i = next.size(); i > 0; --i) {
+        const auto byte = static_cast<unsigned char>(next[i - 1]);
+        if (byte != std::numeric_limits<unsigned char>::max()) {
+            next[i - 1] = static_cast<char>(byte + 1);
+            next.resize(i);
+            return {first, lower_bound(next)};
+        }
+    }
+    return {first, count};
+}
 
 // Queries must be sorted and distinct, and indexed values must be ordered by
 // the same comparison. Accessors let numeric entries and string dictionaries

@@ -17,6 +17,7 @@
 package typeutil
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -360,4 +361,61 @@ func TestGetArrayLeaf(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGrowingIndexFieldOptIn(t *testing.T) {
+	for _, value := range []string{"true", "TRUE", "1", "false", "FALSE", "0", "bad"} {
+		t.Run(value, func(t *testing.T) {
+			field := &schemapb.FieldSchema{Name: "name", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableGrowingIndexKey, Value: value}}}
+			err := ValidateGrowingIndex(field)
+			if value == "bad" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			enabled, _ := strconv.ParseBool(value)
+			require.Equal(t, strconv.FormatBool(enabled), field.TypeParams[0].Value)
+			field.IsPrimaryKey = true
+			if enabled {
+				require.Error(t, ValidateGrowingIndex(field))
+			} else {
+				require.NoError(t, ValidateGrowingIndex(field))
+			}
+		})
+	}
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_JSON, schemapb.DataType_Array} {
+		field := &schemapb.FieldSchema{DataType: dataType, TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableGrowingIndexKey, Value: "true"}}}
+		require.Error(t, ValidateGrowingIndex(field))
+	}
+	field := &schemapb.FieldSchema{DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+		{Key: common.EnableGrowingIndexKey, Value: "bad"}, {Key: common.EnableGrowingIndexKey, Value: "true"},
+		{Key: common.EnableAnalyzerKey, Value: "true"}}}
+	require.Error(t, ValidateGrowingIndex(field))
+	field.TypeParams = field.TypeParams[1:]
+	require.NoError(t, ValidateGrowingIndex(field))
+	field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+	require.Error(t, ValidateGrowingIndex(field))
+	require.NoError(t, ValidateGrowingIndex(&schemapb.FieldSchema{}))
+}
+
+func TestGrowingIndexRejectsIncompatibleSchemaProperties(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "name", DataType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableGrowingIndexKey, Value: "true"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "tRuE"},
+		}}
+	require.Error(t, ValidateGrowingIndex(field))
+	for _, value := range []string{"true", "bad", "false"} {
+		schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			Name: "items", TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableGrowingIndexKey, Value: value}},
+		}}}
+		err := ValidateGrowingIndexes(schema)
+		if value == "false" {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+	}
 }

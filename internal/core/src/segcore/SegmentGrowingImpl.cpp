@@ -1284,13 +1284,14 @@ SegmentGrowingImpl::FeedGrowingIndexRange(const FieldMeta& field_meta,
 
     for (auto offset = row_begin; offset < row_end; offset += batch_rows) {
         const auto count = std::min<int64_t>(batch_rows, row_end - offset);
-        FixedVector<bool> valid(static_cast<size_t>(count), true);
+        FixedVector<bool> valid;
         const bool* valid_data = nullptr;
         if (field_meta.is_nullable()) {
             auto field_valid = insert_record_.get_valid_data(field_id);
             AssertInfo(field_valid != nullptr,
                        "nullable growing field {} has no validity storage",
                        field_id.get());
+            valid.resize(static_cast<size_t>(count));
             field_valid->bulk_is_valid_range(offset, count, valid.data());
             valid_data = valid.data();
         }
@@ -3751,7 +3752,7 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
     }
 
     auto appender = growing_indexes_.StageAppender(
-        field_meta, index_meta_, segcore_config_, id_);
+        *schema, field_id, index_meta_, segcore_config_, id_);
     AssertInfo(appender.has_value() && appender->caps.text_match,
                "field {} is not configured for growing text match",
                field_id.get());
@@ -3921,7 +3922,8 @@ SegmentGrowingImpl::Reopen(SchemaPtr sch) {
             }
             const auto field_id = field_meta.get_id();
             auto appender = growing_indexes_.StageAppender(
-                field_meta,
+                *sch,
+                field_id,
                 index_meta_,
                 segcore_config_,
                 id_,

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -69,10 +70,14 @@ class GrowingIndexSnapshotPin {
     };
 
     GrowingIndexSnapshotPin(std::shared_ptr<const Snapshot> snapshot,
-                            milvus::OpContext* op_ctx)
+                            milvus::OpContext* op_ctx,
+                            std::optional<int64_t> query_row_end)
         : snapshot_(std::move(snapshot)),
-          reader_(snapshot_ ? snapshot_->index->CreateReader(op_ctx)
-                            : nullptr) {
+          reader_(snapshot_
+                      ? (query_row_end ? snapshot_->index->CreateReaderForRows(
+                                             op_ctx, *query_row_end)
+                                       : snapshot_->index->CreateReader(op_ctx))
+                      : nullptr) {
     }
 
     // Copies of this pin share its request reader; separate pins create their
@@ -101,6 +106,11 @@ class IGrowingIndex {
     // published read record before returning. Load/reopen use this stronger
     // boundary; interval-based query commits continue to use CommitIfNeeded().
     // An owner below its build threshold may remain unbuilt with an empty pin.
+    // An asynchronous sorted-string owner may also remain cold while its first
+    // build is pending or allocation failed: complete raw fallback stays live.
+    // Its existing generation covers accepted rows through a raw tail; Flush
+    // requests a rebuild but never waits for sorting. Only optional build
+    // allocation failures use fallback; other maintenance errors propagate.
     // A vector owner whose first cold Build fails may do the same even at or
     // above the threshold, but only while no engine was ever published and the
     // complete raw source remains available for query fallback and a later
@@ -113,19 +123,32 @@ class IGrowingIndex {
     // Pin a published version and create a request reader without index I/O.
     // op_ctx is borrowed until this pin and all its copies are released.
     GrowingIndexSnapshotPin
-    PinSnapshot(milvus::OpContext* op_ctx = nullptr) const {
+    PinSnapshot(milvus::OpContext* op_ctx = nullptr,
+                std::optional<int64_t> query_row_end = std::nullopt) const {
+        AssertInfo(!query_row_end || *query_row_end >= 0,
+                   "growing query row bound must be nonnegative");
         std::shared_ptr<const GrowingIndexSnapshotPin::Snapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(snapshot_mutex_);
             snapshot = snapshot_;
         }
-        return GrowingIndexSnapshotPin(std::move(snapshot), op_ctx);
+        return GrowingIndexSnapshotPin(
+            std::move(snapshot), op_ctx, query_row_end);
     }
 
     virtual DataType
     ValueType() const = 0;
     virtual std::string
     Family() const = 0;
+
+    // Report tracked index-owned allocation bytes, including storage retained
+    // by older pins. Excludes borrowed raw columns; this is not process RSS.
+    // nullopt means unavailable, not zero. Implementations must support
+    // concurrent append/read and must not load, charge or refund resources here.
+    virtual std::optional<size_t>
+    MemoryUsage() const {
+        return std::nullopt;
+    }
 
  protected:
     // The writer must serialize append/publication work and supply an Index

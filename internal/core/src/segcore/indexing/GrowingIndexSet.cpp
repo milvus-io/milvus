@@ -24,10 +24,12 @@
 #include <string>
 #include <utility>
 
+#include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
+#include "index/growing/SortedArrayGrowingIndex.h"
 #include "index/growing/RTreeGrowingSpatialIndex.h"
 #include "index/growing/TantivyGrowingTextIndex.h"
 #include "knowhere/comp/index_param.h"
@@ -252,7 +254,8 @@ GrowingIndexSet::Initialize(const Schema& schema,
         if (!include_field(field_id)) {
             continue;
         }
-        auto appender = StageAppender(field_meta,
+        auto appender = StageAppender(schema,
+                                      field_id,
                                       index_meta,
                                       segcore_config,
                                       segment_id,
@@ -265,11 +268,13 @@ GrowingIndexSet::Initialize(const Schema& schema,
 }
 
 std::optional<GrowingIndexSet::Appender>
-GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
+GrowingIndexSet::StageAppender(const Schema& schema,
+                               FieldId field_id,
                                const IndexMetaPtr& index_meta,
                                const SegcoreConfig& segcore_config,
                                int64_t segment_id,
                                const VectorBase* field_raw_data) const {
+    const auto& field_meta = schema[field_id];
     if (IsStringDataType(field_meta.get_data_type()) &&
         field_meta.enable_match()) {
         const auto unique_id = UniqueFieldId(segment_id, field_meta.get_id());
@@ -282,6 +287,36 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                             analyzer_params.c_str(),
                             field_meta.get_data_type(),
                             kGrowingTextCommitIntervalMs));
+    }
+
+    // Primary keys already have their own growing PK-to-offset mapping.
+    const auto primary_field = schema.get_primary_field_id();
+    if (field_id.get() >= START_USER_FIELDID &&
+        (!primary_field || primary_field->get() != field_id.get()) &&
+        field_meta.get_data_type() == DataType::VARCHAR &&
+        field_meta.enable_growing_index() &&
+        segcore_config.get_enable_growing_string_index()) {
+        const auto* raw =
+            dynamic_cast<const ConcurrentVector<std::string>*>(field_raw_data);
+        AssertInfo(raw != nullptr,
+                   "sorted string index requires VARCHAR raw storage");
+        // Mmap blocks can be retired before the last index reader pin.
+        if (raw->is_mmap()) {
+            return std::nullopt;
+        }
+        auto owner = index::CreateSortedArrayGrowingIndex(
+            MakeGrowingStringSource(field_raw_data),
+            {static_cast<size_t>(
+                 segcore_config.get_growing_string_index_rebuild_rows()),
+             segment_id,
+             field_id.get()});
+        // Pattern queries are limited to literal PrefixMatch; Expr consults
+        // ShouldUseForOp before invoking IPatternMatchReader.
+        return Appender(
+            field_id,
+            index::ReaderCaps{.predicate = true, .pattern_match = true},
+            std::move(owner),
+            true);
     }
 
     if (field_meta.get_data_type() == DataType::GEOMETRY &&
@@ -437,6 +472,18 @@ bool
 GrowingIndexSet::Has(FieldId field_id) const {
     std::shared_lock lock(mutex_);
     return appenders_.find(field_id) != appenders_.end();
+}
+
+size_t
+GrowingIndexSet::ResidentBytes() const {
+    std::shared_lock lock(mutex_);
+    size_t bytes = 0;
+    for (const auto& [field_id, appender] : appenders_) {
+        if (const auto usage = appender.owner->MemoryUsage()) {
+            bytes += *usage;
+        }
+    }
+    return bytes;
 }
 
 bool

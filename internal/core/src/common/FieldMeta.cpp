@@ -244,6 +244,7 @@ FieldMeta::ToProto() const {
             params = data_->string_info_->params;
         }
         params.erase(LOCAL_FORMAT_KEY);
+        params.erase(ENABLE_GROWING_INDEX);
         params[MAX_LENGTH] = std::to_string(get_max_len());
         params["enable_match"] = enable_match() ? "true" : "false";
         params["enable_analyzer"] = enable_analyzer() ? "true" : "false";
@@ -252,10 +253,15 @@ FieldMeta::ToProto() const {
         }
     } else if (IsArrayDataType(data_->type_)) {
         for (const auto& [key, value] : data_->array_type_params_) {
-            if (key != LOCAL_FORMAT_KEY) {
+            if (key != LOCAL_FORMAT_KEY && key != ENABLE_GROWING_INDEX) {
                 add_type_param(key, value);
             }
         }
+    }
+
+    if (data_->enable_growing_index_.has_value()) {
+        add_type_param(ENABLE_GROWING_INDEX,
+                       enable_growing_index() ? "true" : "false");
     }
 
     if (data_->local_format_ != LOCAL_FORMAT_RAW) {
@@ -267,6 +273,36 @@ FieldMeta::ToProto() const {
 
 FieldMeta
 FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
+    auto field = ParseFromImpl(schema_proto);
+    // Preserve a generic field property without changing unrelated constructors.
+    const auto& params = schema_proto.type_params();
+    const auto it =
+        std::find_if(params.rbegin(), params.rend(), [](const auto& kv) {
+            return kv.key() == ENABLE_GROWING_INDEX;
+        });
+    if (it == params.rend())
+        return field;
+    const auto& value = it->value();
+    const bool enabled = value == "true" || value == "TRUE" ||
+                         value == "True" || value == "t" || value == "T" ||
+                         value == "1";
+    AssertInfo(enabled || value == "false" || value == "FALSE" ||
+                   value == "False" || value == "f" || value == "F" ||
+                   value == "0",
+               "invalid enable_growing_index boolean for field {}",
+               schema_proto.name());
+    AssertInfo(
+        !enabled || (field.get_data_type() == DataType::VARCHAR &&
+                     !schema_proto.is_primary_key() && !field.enable_match()),
+        "enable_growing_index requires non-PK VARCHAR without enable_match");
+    auto data = *field.data_;
+    data.enable_growing_index_ = enabled;
+    return FieldMeta(std::move(data));
+}
+
+FieldMeta
+FieldMeta::ParseFromImpl(
+    const milvus::proto::schema::FieldSchema& schema_proto) {
     auto field_id = FieldId(schema_proto.fieldid());
     auto name = FieldName(schema_proto.name());
     auto nullable = schema_proto.nullable();

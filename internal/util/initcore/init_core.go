@@ -920,8 +920,22 @@ func SetupCoreConfigChangelCallback() {
 }
 
 func InitInterminIndexConfig(params *paramtable.ComponentParam) error {
+	stringEnabled := params.QueryNodeCfg.GrowingStringIndexEnabled.GetAsBool()
+	rebuildValue := params.QueryNodeCfg.GrowingStringIndexRebuildRows.GetValue()
+	rebuildRows, err := strconv.ParseUint(rebuildValue, 10, 32)
+	if err != nil || rebuildRows == 0 {
+		return merr.WrapErrParameterInvalid("integer in [1, 4294967295]", rebuildValue,
+			"queryNode.segcore.growingStringIndex.rebuildRows")
+	}
+	status := C.SegcoreSetGrowingStringIndex(C.bool(stringEnabled), C.int64_t(rebuildRows))
+	if err := HandleCStatus(&status, "SegcoreSetGrowingStringIndex failed"); err != nil {
+		return err
+	}
+	mlog.Info(context.TODO(), "growing sorted string index configuration",
+		mlog.Bool("enabled", stringEnabled), mlog.Uint64("rebuild_rows", rebuildRows))
+
 	targetVersion := C.int64_t(params.QueryNodeCfg.InterimIndexTargetIndexVersion.GetAsInt64())
-	status := C.SegcoreSetInterimIndexTargetVersion(targetVersion)
+	status = C.SegcoreSetInterimIndexTargetVersion(targetVersion)
 	if err := HandleCStatus(&status, "SegcoreSetInterimIndexTargetVersion failed"); err != nil {
 		return err
 	}
