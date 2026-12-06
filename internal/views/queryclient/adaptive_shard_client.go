@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -48,16 +49,20 @@ type adaptiveShardAttempt struct {
 
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
+	profile := searchprofile.FromContext(ctx)
 	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, func(observation *replicaObservation) *adaptiveShardAttempt {
 		var mu sync.Mutex
 		var responses []*viewpb.SearchOnViewResponse
 		var stage twoStageSearch
+		// attempt holds the stages the work nodes of this replica reported; only
+		// the winning replica's commit merges them, as in Search.
+		attempt := profile.Child()
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
 		return &adaptiveShardAttempt{
 			params: &shardExecParams{
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
-				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC,
+				mvcc: req.MVCC, barrierMVCC: req.BarrierMVCC, profile: profile,
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
 					return &viewpb.GetQueryPlanRequest{
 						CollectionId: req.Req.CollectionID, ShardId: shard.IntoProto(), PartitionIds: req.Req.PartitionIDs,
@@ -68,12 +73,15 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					return client.prepareTwoStageSearch(ctx, response, shard, req.TotalChannelNum, &stage)
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
+					rpcStart := time.Now()
 					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
 						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
 						SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
 						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
 					})
+					// Every RPC counts, also one of a replica that loses or fails.
+					profile.ObserveSince(searchprofile.ProxyShardRPC, rpcStart, workNodeID(node))
 					if err != nil {
 						return err
 					}
@@ -88,6 +96,9 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 							return err
 						}
 					}
+					// Taken out of the Status before the reducer, so that the node's
+					// stages do not travel further with its result.
+					attempt.Merge(searchprofile.Take(response.GetLegacyResults().GetStatus()))
 					stage.mergeFeatures(node, response)
 					mu.Lock()
 					responses = append(responses, response)
@@ -102,6 +113,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 						return err
 					}
 				}
+				profile.Merge(attempt.Stages())
 				return nil
 			},
 		}

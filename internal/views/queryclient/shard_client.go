@@ -989,8 +989,10 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 	planReq := params.buildPlanReq(targetShardID)
 	planTimer := clientPlan.Begin()
+	planStart := time.Now()
 	response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 	planTimer.End(err)
+	params.profile.ObserveSince(searchprofile.ProxyQueryPlan, planStart, 0)
 	if err != nil {
 		return nil, false, err
 	}

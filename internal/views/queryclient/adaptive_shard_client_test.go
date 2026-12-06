@@ -34,6 +34,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/searchprofile"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -1395,4 +1396,57 @@ func TestAdaptiveSamplesWhileHedgingDisabled(t *testing.T) {
 		key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
 		require.Equal(t, 500*time.Millisecond, client.selection.hedgeDelay(key, cfg), "live enabling must use latency observed while hedging was off")
 	})
+}
+
+// A hedged search profiles every GetQueryPlan and shard RPC of both replicas,
+// but keeps the work node stages of the winning replica only, taken out of its
+// result before the reducer.
+func TestAdaptiveSearchRecordsWinnerStages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, finished := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		return adaptiveTestPlan(shard), nil
+	}}
+	var winnerResult *internalpb.SearchResults
+	service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		replica := req.GetShardId().GetReplicaId()
+		result := &internalpb.SearchResults{Status: merr.Success()}
+		searchprofile.Attach(result.Status, []searchprofile.Stage{
+			{Name: searchprofile.QNSegmentSearch, SumUs: replica, MaxUs: replica, Count: 1, MaxNodeID: 11, MaxID: replica * 1000},
+		})
+		if replica == 1 { // the primary hangs, so the hedge to replica 2 wins
+			defer close(finished)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			winnerResult = result
+		}
+		return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+	}}
+	client := adaptiveTestClient(planner, service)
+	profile := searchprofile.NewRecorder(1)
+
+	plan, err := client.Search(searchprofile.WithRecorder(ctx, profile), &ShardSearchRequest{
+		VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector(),
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+	require.NotContains(t, winnerResult.GetStatus().GetExtraInfo(), searchprofile.ExtraInfoKey)
+	once.Do(func() { close(release) })
+	<-finished
+
+	require.Eventually(t, func() bool {
+		return stagesByName(profile)[searchprofile.ProxyShardRPC].Count == 2
+	}, time.Second, 5*time.Millisecond, "the losing replica's RPC is timed too")
+	stages := stagesByName(profile)
+	require.EqualValues(t, 2, stages[searchprofile.ProxyQueryPlan].Count)
+	require.Equal(t, searchprofile.Stage{
+		Name: searchprofile.QNSegmentSearch, SumUs: 2, MaxUs: 2, Count: 1, MaxNodeID: 11, MaxID: 2000,
+	}, stages[searchprofile.QNSegmentSearch])
 }
