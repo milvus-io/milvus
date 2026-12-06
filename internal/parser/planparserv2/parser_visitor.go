@@ -1119,23 +1119,9 @@ func (v *ParserVisitor) VisitTextMatchFuzzy(ctx *parser.TextMatchFuzzyContext) i
 		return err
 	}
 
-	// The option name is a soft keyword (a plain identifier) so that a scalar
-	// field literally named "max_edit_distance" is still usable elsewhere in a
-	// filter; only accept the expected option name here.
-	optionName := ctx.Identifier().GetText()
-	if !strings.EqualFold(optionName, "max_edit_distance") {
-		return merr.WrapErrParameterInvalidMsg(
-			"invalid option %q for text_match_fuzzy, expected max_edit_distance", optionName)
-	}
-
-	// tantivy's fuzzy automaton only supports an edit distance of 0, 1 or 2.
-	distanceText := ctx.IntegerConstant().GetText()
-	maxEditDistance, err := strconv.ParseInt(distanceText, 0, 64)
+	extraValues, err := v.buildFuzzyExtraValues(ctx.AllFuzzyOption())
 	if err != nil {
-		return merr.WrapErrParameterInvalidMsg("invalid max_edit_distance value: %s", distanceText)
-	}
-	if maxEditDistance < 0 || maxEditDistance > 2 {
-		return merr.WrapErrParameterInvalidMsg("max_edit_distance should be in [0, 2], got %d", maxEditDistance)
+		return err
 	}
 
 	return &ExprWithType{
@@ -1146,13 +1132,149 @@ func (v *ParserVisitor) VisitTextMatchFuzzy(ctx *parser.TextMatchFuzzyContext) i
 					Op:                   planpb.OpType_TextMatchFuzzy,
 					Value:                value,
 					TemplateVariableName: placeholder,
-					ExtraValues:          []*planpb.GenericValue{NewInt(maxEditDistance)},
+					ExtraValues:          extraValues,
 				},
 			},
 			IsTemplate: isTemplate,
 		},
 		dataType: schemapb.DataType_Bool,
 	}
+}
+
+// buildFuzzyExtraValues converts the parsed fuzzy options into GenericValue
+// entries for UnaryRangeExpr.ExtraValues.
+//
+// Legacy encoding (backward compatible): a single `max_edit_distance=K`
+// (K in 0..2) produces [NewInt(K)].
+//
+// Extended encoding (when any new option is present, or max_edit_distance is
+// "AUTO"): [NewInt(maxEditDistance), NewInt(prefixLength), NewInt(maxExpansions)]
+// where maxEditDistance is -1 for "AUTO", prefixLength defaults to 0, and
+// maxExpansions defaults to 0 (no cap).
+func (v *ParserVisitor) buildFuzzyExtraValues(options []parser.IFuzzyOptionContext) ([]*planpb.GenericValue, error) {
+	seen := make(map[string]bool)
+	var maxEditDistance *int64
+	var prefixLength *int64
+	var maxExpansions *int64
+
+	for _, opt := range options {
+		optionName := ""
+		switch {
+		case opt.MAX_EDIT_DISTANCE() != nil:
+			optionName = "max_edit_distance"
+		case opt.PREFIX_LENGTH() != nil:
+			optionName = "prefix_length"
+		case opt.MAX_EXPANSIONS() != nil:
+			optionName = "max_expansions"
+		default:
+			return nil, merr.WrapErrParameterInvalidMsg("unknown option for text_match_fuzzy")
+		}
+
+		if seen[optionName] {
+			return nil, merr.WrapErrParameterInvalidMsg("duplicate option %q for text_match_fuzzy", optionName)
+		}
+		seen[optionName] = true
+
+		assign := opt.ASSIGN()
+		if assign == nil {
+			return nil, merr.WrapErrParameterInvalidMsg("missing '=' for option %q in text_match_fuzzy", optionName)
+		}
+
+		switch optionName {
+		case "max_edit_distance":
+			val, err := parseFuzzyDistance(opt)
+			if err != nil {
+				return nil, err
+			}
+			maxEditDistance = &val
+		case "prefix_length":
+			val, err := parseNonNegInt(opt.IntegerConstant(), "prefix_length")
+			if err != nil {
+				return nil, err
+			}
+			prefixLength = &val
+		case "max_expansions":
+			val, err := parsePositiveInt(opt.IntegerConstant(), "max_expansions")
+			if err != nil {
+				return nil, err
+			}
+			maxExpansions = &val
+		}
+	}
+
+	// Legacy path: only max_edit_distance as a plain integer 0..2, nothing else.
+	if len(options) == 1 && maxEditDistance != nil && *maxEditDistance >= 0 && prefixLength == nil && maxExpansions == nil {
+		return []*planpb.GenericValue{NewInt(*maxEditDistance)}, nil
+	}
+
+	// Extended path: fill in defaults for unspecified options.
+	maxEditDist := int64(0)
+	if maxEditDistance != nil {
+		maxEditDist = *maxEditDistance
+	}
+	prefixLen := int64(0)
+	if prefixLength != nil {
+		prefixLen = *prefixLength
+	}
+	maxExp := int64(0)
+	if maxExpansions != nil {
+		maxExp = *maxExpansions
+	}
+
+	return []*planpb.GenericValue{
+		NewInt(maxEditDist),
+		NewInt(prefixLen),
+		NewInt(maxExp),
+	}, nil
+}
+
+// parseFuzzyDistance parses the max_edit_distance option value, which can be
+// an integer constant in [0, 2] or the string "AUTO". Returns -1 for "AUTO".
+func parseFuzzyDistance(opt parser.IFuzzyOptionContext) (int64, error) {
+	if opt.StringLiteral() != nil {
+		strVal := opt.StringLiteral().GetText()
+		// Strip surrounding quotes.
+		strVal = strings.Trim(strVal, "\"'")
+		if !strings.EqualFold(strVal, "AUTO") {
+			return 0, merr.WrapErrParameterInvalidMsg("unsupported max_edit_distance value %q, expected integer in [0, 2] or \"AUTO\"", strVal)
+		}
+		return -1, nil
+	}
+
+	distText := opt.IntegerConstant().GetText()
+	dist, err := strconv.ParseInt(distText, 0, 64)
+	if err != nil {
+		return 0, merr.WrapErrParameterInvalidMsg("invalid max_edit_distance value: %s", distText)
+	}
+	if dist < 0 || dist > 2 {
+		return 0, merr.WrapErrParameterInvalidMsg("max_edit_distance should be in [0, 2], got %d", dist)
+	}
+	return dist, nil
+}
+
+func parseNonNegInt(constant antlr.TerminalNode, name string) (int64, error) {
+	if constant == nil {
+		return 0, merr.WrapErrParameterInvalidMsg("missing value for option %q", name)
+	}
+	val, err := strconv.ParseInt(constant.GetText(), 0, 64)
+	if err != nil {
+		return 0, merr.WrapErrParameterInvalidMsg("invalid %s value: %s", name, constant.GetText())
+	}
+	if val < 0 {
+		return 0, merr.WrapErrParameterInvalidMsg("%s should not be negative, got %d", name, val)
+	}
+	return val, nil
+}
+
+func parsePositiveInt(constant antlr.TerminalNode, name string) (int64, error) {
+	val, err := parseNonNegInt(constant, name)
+	if err != nil {
+		return 0, err
+	}
+	if val == 0 {
+		return 0, merr.WrapErrParameterInvalidMsg("%s should be a positive integer, got 0", name)
+	}
+	return val, nil
 }
 
 func (v *ParserVisitor) VisitTextMatchOption(ctx *parser.TextMatchOptionContext) interface{} {
@@ -1199,6 +1321,11 @@ func (v *ParserVisitor) VisitPhraseMatch(ctx *parser.PhraseMatchContext) interfa
 		}
 	}
 
+	extraValues, err := v.buildPhraseExtraValues(slop, ctx.AllPhraseMatchOption())
+	if err != nil {
+		return err
+	}
+
 	return &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_UnaryRangeExpr{
@@ -1207,12 +1334,94 @@ func (v *ParserVisitor) VisitPhraseMatch(ctx *parser.PhraseMatchContext) interfa
 					Op:                   planpb.OpType_PhraseMatch,
 					Value:                value,
 					TemplateVariableName: placeholder,
-					ExtraValues:          []*planpb.GenericValue{NewInt(slop)},
+					ExtraValues:          extraValues,
 				},
 			},
 			IsTemplate: isTemplate,
 		},
 		dataType: schemapb.DataType_Bool,
+	}
+}
+
+// buildPhraseExtraValues converts the parsed phrase options into GenericValue
+// entries for UnaryRangeExpr.ExtraValues.
+//
+// Legacy encoding (backward compatible): no options produces [NewInt(slop)].
+//
+// Extended encoding (when any option is present):
+// [NewInt(slop), NewBool(prefixLast), NewInt(maxExpansions)]
+// where prefixLast defaults to false and maxExpansions defaults to 0 (no cap).
+func (v *ParserVisitor) buildPhraseExtraValues(slop int64, options []parser.IPhraseMatchOptionContext) ([]*planpb.GenericValue, error) {
+	seen := make(map[string]bool)
+	var prefixLast *bool
+	var maxExpansions *int64
+
+	for _, opt := range options {
+		optionName := ""
+		switch {
+		case opt.PREFIX_LAST() != nil:
+			optionName = "prefix_last"
+		case opt.MAX_EXPANSIONS() != nil:
+			optionName = "max_expansions"
+		default:
+			return nil, merr.WrapErrParameterInvalidMsg("unknown option for phrase_match")
+		}
+
+		if seen[optionName] {
+			return nil, merr.WrapErrParameterInvalidMsg("duplicate option %q for phrase_match", optionName)
+		}
+		seen[optionName] = true
+
+		switch optionName {
+		case "prefix_last":
+			val, err := parseBoolConstant(opt.BooleanConstant(), "prefix_last")
+			if err != nil {
+				return nil, err
+			}
+			prefixLast = &val
+		case "max_expansions":
+			val, err := parsePositiveInt(opt.IntegerConstant(), "max_expansions")
+			if err != nil {
+				return nil, err
+			}
+			maxExpansions = &val
+		}
+	}
+
+	// Legacy path: no options, just slop.
+	if len(options) == 0 {
+		return []*planpb.GenericValue{NewInt(slop)}, nil
+	}
+
+	// Extended path.
+	prefixLastVal := false
+	if prefixLast != nil {
+		prefixLastVal = *prefixLast
+	}
+	maxExpVal := int64(0)
+	if maxExpansions != nil {
+		maxExpVal = *maxExpansions
+	}
+
+	return []*planpb.GenericValue{
+		NewInt(slop),
+		NewBool(prefixLastVal),
+		NewInt(maxExpVal),
+	}, nil
+}
+
+func parseBoolConstant(constant antlr.TerminalNode, name string) (bool, error) {
+	if constant == nil {
+		return false, merr.WrapErrParameterInvalidMsg("missing value for option %q", name)
+	}
+	text := strings.ToLower(constant.GetText())
+	switch text {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, merr.WrapErrParameterInvalidMsg("invalid %s value: %s, expected true or false", name, constant.GetText())
 	}
 }
 

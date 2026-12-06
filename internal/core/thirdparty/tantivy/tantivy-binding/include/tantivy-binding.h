@@ -336,6 +336,20 @@ RustResult tantivy_fuzzy_match_query(void *ptr,
                                      uint32_t max_edit_distance,
                                      void *bitset);
 
+RustResult tantivy_phrase_match_query_ext(void *ptr,
+                                          const char *query,
+                                          uint32_t slop,
+                                          bool prefix_last,
+                                          uint32_t max_expansions,
+                                          void *bitset);
+
+RustResult tantivy_fuzzy_match_query_ext(void *ptr,
+                                         const char *query,
+                                         int64_t max_edit_distance,
+                                         uint32_t prefix_length,
+                                         uint32_t max_expansions,
+                                         void *bitset);
+
 RustResult tantivy_register_tokenizer(void *ptr,
                                       const char *tokenizer_name,
                                       const char *analyzer_params,

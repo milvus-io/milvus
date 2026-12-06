@@ -234,3 +234,11 @@ func (v *BasePlanVisitor) VisitTextMatchOption(ctx *TextMatchOptionContext) inte
 func (v *BasePlanVisitor) VisitEntry(ctx *EntryContext) interface{} {
 	return v.VisitChildren(ctx)
 }
+
+func (v *BasePlanVisitor) VisitPhraseMatchOption(ctx *PhraseMatchOptionContext) interface{} {
+	return v.VisitChildren(ctx)
+}
+
+func (v *BasePlanVisitor) VisitFuzzyOption(ctx *FuzzyOptionContext) interface{} {
+	return v.VisitChildren(ctx)
+}
