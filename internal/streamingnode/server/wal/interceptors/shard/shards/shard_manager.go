@@ -111,9 +111,7 @@ func RecoverShardManager(param *ShardManagerRecoverParam) ShardManager {
 	stats := make([]*stats.SegmentStats, 0, len(belongs))
 	for _, belong := range belongs {
 		stat := m.partitionManagers[belong.PartitionUniqueKey()].segments[belong.SegmentID].GetStatFromRecovery()
-		if info := m.collections[belong.CollectionID]; info != nil {
-			stat.RuntimeFlushSize = info.RuntimeFlushSize(stat.Modified)
-		}
+		stat.RuntimeFlushSize = stat.Modified.BinarySize
 		stats = append(stats, stat)
 	}
 	resource.Resource().SegmentStatsManager().RegisterSealOperator(m, belongs, stats)
@@ -260,11 +258,6 @@ func (c *CollectionInfo) SchemaVersion() int32 {
 		return 0
 	}
 	return s.GetVersion()
-}
-
-// RuntimeFlushSize estimates the in-memory footprint used by flush pressure decisions.
-func (c *CollectionInfo) RuntimeFlushSize(modified stats.ModifiedMetrics) uint64 {
-	return modified.BinarySize
 }
 
 func (m *shardManagerImpl) Channel() types.PChannelInfo {

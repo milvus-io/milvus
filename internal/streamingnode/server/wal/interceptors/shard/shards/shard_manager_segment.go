@@ -135,9 +135,7 @@ func (m *shardManagerImpl) AssignSegment(req *AssignSegmentRequest) (*AssignSegm
 		return nil, ErrPartitionNotFound
 	}
 
-	if info := m.collections[req.CollectionID]; info != nil {
-		req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
-	}
+	req.RuntimeFlushSize = req.ModifiedMetrics.BinarySize
 
 	result, err := pm.AssignSegment(req)
 	if err == nil {
