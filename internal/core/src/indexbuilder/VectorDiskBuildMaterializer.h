@@ -96,6 +96,12 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     void
     SetScalarInfo(VectorScalarInfo scalar_info);
 
+    void
+    SetClusterData(std::shared_ptr<const knowhere::ClusterData> data) {
+        AssertState(State::PrimaryFinished, "set cluster data");
+        cluster_data_ = std::move(data);
+    }
+
     const index::BuilderInputSpec&
     InputSpec() const override;
 
@@ -208,6 +214,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     std::string valid_path_;
     std::string offsets_path_;
     std::optional<std::string> scalar_info_path_;
+    std::shared_ptr<const knowhere::ClusterData> cluster_data_;
     index::BuilderInputSpec input_spec_;
     Builder builder_;
     milvus::OpContext* op_context_{nullptr};

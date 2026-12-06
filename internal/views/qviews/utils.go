@@ -143,7 +143,8 @@ func (dv DataVersion) IntoProto() *viewpb.DataVersion {
 // RowNum is physical membership; LogicalSize is computed when the DataView is
 // built and consumed by placement without knowing the cost model.
 type SegmentStats struct {
-	RowNum int64
+	ClusterBinding *viewpb.ClusterSegmentBinding
+	RowNum         int64
 	// Size retains the raw byte footprint for subsequent incremental DataViews.
 	Size        int64
 	LogicalSize int64

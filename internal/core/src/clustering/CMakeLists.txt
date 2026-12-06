@@ -12,3 +12,7 @@
 add_source_at_current_directory_recursively()
 add_library(milvus_clustering OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_clustering PUBLIC milvus_conan_deps)
+if (MILVUS_TEST_CLUSTER_BACKEND)
+    target_compile_definitions(milvus_clustering PRIVATE
+        MILVUS_TEST_CLUSTER_BACKEND_NAME="${MILVUS_TEST_CLUSTER_BACKEND_NAME}")
+endif()

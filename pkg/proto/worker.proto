@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/workerpb";
 
 import "common.proto";
+import "clustering.proto";
 import "schema.proto";
 import "data_coord.proto";
 import "index_coord.proto";
@@ -117,6 +118,10 @@ message CreateJobRequest {
   // Path format version for index files on object storage.
   // See milvus.proto.index.IndexStorePathVersion for value semantics.
   index.IndexStorePathVersion index_store_path_version = 36;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated data.FieldBinlog vector_cluster_logs = 46;
 }
 
 message QueryJobsRequest {
@@ -170,6 +175,57 @@ message AnalyzeRequest {
   int64 max_cluster_size = 17;
   int64 task_slot = 18;
   repeated common.KeyValuePair plugin_context = 19;
+  clustering.AnalyzeMode mode = 20;
+  string metric_type = 21;
+  double train_sample_ratio = 22;
+}
+
+message VectorClusterRefreshRequest {
+  string clusterID = 1;
+  int64 taskID = 2;
+  int64 version = 3;
+  int64 task_slot = 4;
+  index.StorageConfig storage_config = 5;
+  repeated common.KeyValuePair plugin_context = 6;
+  clustering.ClusterSnapshotRef expected_snapshot = 7;
+  clustering.ClusterSnapshotRef candidate_snapshot = 8;
+  repeated int64 changed_group_ids = 9;
+  int64 collection_ttl_seconds = 10;
+  schema.CollectionSchema schema = 11;
+  repeated data.CompactionSegmentBinlogs vector_segments = 12;
+}
+
+message VectorClusterRefreshResult {
+  int64 taskID = 1;
+  int64 version = 2;
+  index.JobState state = 3;
+  string fail_reason = 4;
+  clustering.ClusterSnapshotRef published_snapshot = 5;
+  bool centroids_updated = 6;
+  repeated int64 drifted_group_ids = 7;
+}
+
+message VectorClusterScoreRequest {
+  string clusterID = 1;
+  int64 taskID = 2;
+  int64 version = 3;
+  int64 task_slot = 4;
+  index.StorageConfig storage_config = 5;
+  repeated common.KeyValuePair plugin_context = 6;
+  clustering.ClusterSnapshotRef expected_snapshot = 7;
+  repeated int64 changed_group_ids = 8;
+  double sample_ratio = 9;
+  schema.CollectionSchema schema = 10;
+  map<int64, int64> segment_num_rows = 11;
+  repeated data.CompactionSegmentBinlogs vector_segments = 12;
+}
+
+message VectorClusterScoreResult {
+  int64 taskID = 1;
+  int64 version = 2;
+  index.JobState state = 3;
+  string fail_reason = 4;
+  map<int64, double> group_scores = 5;
 }
 
 message CreateStatsRequest {
@@ -258,6 +314,7 @@ message AnalyzeResult {
   index.JobState state = 2;
   string fail_reason = 3;
   string centroids_file = 4;
+  int64 version = 6;
 }
 
 message AnalyzeResults {

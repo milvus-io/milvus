@@ -218,6 +218,7 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
 			resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 				ExecutionOptions: stage.options,
+				VectorClusterHints:     qviews.WorkNodeSelection(plan, node).GetVectorClusterHints(),
 				LegacyReq:        legacySearchRequestForNode(plan, node),
 				SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
 				SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
@@ -343,7 +344,8 @@ func (s *shardViewQueryClient) SearchStreams(
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
-						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
+						VectorClusterHints: selection.GetVectorClusterHints(),
+						LegacyReq:    workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})
 					if err != nil {

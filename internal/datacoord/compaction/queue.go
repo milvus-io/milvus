@@ -114,9 +114,15 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 }
 
 func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
+	return q.enqueue(t, false)
+}
+
+// Required dependencies (staged cluster sorts) and recovered tasks bypass
+// ordinary queue capacity so in-flight publications can drain cleanly.
+func (q *CompactionQueue) enqueue(t ctask.CompactionTask, required bool) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if q.capacity > 0 && len(q.pq) >= q.capacity {
+	if !required && q.capacity > 0 && len(q.pq) >= q.capacity {
 		return errFull
 	}
 
@@ -204,6 +210,8 @@ var (
 			return 10
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 10
+		case datapb.CompactionType_ClusterShuffleCompaction:
+			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:
@@ -219,6 +227,8 @@ var (
 			return 1
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 1
+		case datapb.CompactionType_ClusterShuffleCompaction:
+			return 50
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:

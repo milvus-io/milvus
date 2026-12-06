@@ -122,8 +122,8 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 		return emptySearchResults(searchReq), nil
 	}
 
-	if req.GetExecutionOptions() != nil {
-		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
+	if req.GetExecutionOptions() != nil || len(req.GetVectorClusterHints()) > 0 {
+		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions(), VectorClusterHints: req.GetVectorClusterHints()}
 	}
 	executeTimer := workerQueryExecute.Begin()
 	result, err := s.scheduler.Search(ctx, tasks)

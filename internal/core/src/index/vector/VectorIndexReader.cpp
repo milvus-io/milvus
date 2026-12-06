@@ -513,6 +513,18 @@ VectorIndexReader::Metric() const {
     return engine.Metric();
 }
 
+bool
+VectorIndexReader::HasClusterSearchLayout(int64_t rows) const {
+    const auto& pin = GetEngine();
+    return pin->native_index.HasClusterSearchLayout() &&
+           pin->native_index.Count() == rows;
+}
+
+bool
+VectorIndexReader::MatchesClusterExpectedRows(int64_t rows) const {
+    return rows > 0 && Count() == rows;
+}
+
 IndexType
 VectorIndexReader::KnowhereIndexType() const {
     if (const auto* cached =

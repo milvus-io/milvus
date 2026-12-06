@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // This file implements the segment change groupInspector: the periodic driver
@@ -136,6 +138,10 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 		i.failGroup(ctx, g, "collection dropped or schema-less while staged")
 		return
 	}
+	if g.PartitionID > 0 && coll.Partitions != nil && !slices.Contains(coll.Partitions, g.PartitionID) {
+		i.abortGroup(ctx, g, "partition dropped while staged")
+		return
+	}
 	readiness := i.mt.PrepareReadiness(coll)
 	if readiness == nil {
 		i.failGroup(ctx, g, "cannot prepare readiness for collection")
@@ -176,6 +182,18 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 			return
 		}
 		if !meta.IsEmptySegmentChangeOutput(seg) && !readiness.Ready(seg) {
+			// General staged-group latency optimization (all SegmentChangeGroup sources, not
+			// cluster-only): once a member's data & sort are ready, proactively poke the
+			// Index and Stats workers via non-blocking signals instead of waiting for their
+			// background polling ticks.
+			if readiness.DataReady(seg) && readiness.SortReady(seg) {
+				if !readiness.IndexReady(seg) {
+					meta.NotifySegmentIndexBuild(seg.GetID())
+				}
+				if !readiness.StatsReady(seg) {
+					meta.NotifySegmentStatsBuild(seg.GetID())
+				}
+			}
 			if !g.AwaitCommitFence && i.stagingTimedOut(g) {
 				i.abortGroup(ctx, g, "staging timeout")
 				return
@@ -218,7 +236,7 @@ func (i *segmentChangeInspector) tryPublish(ctx context.Context, g *model.Segmen
 		i.abortGroup(ctx, g, "collection data views dropped at publish")
 		return
 	}
-	if i.groupUnconvergeable(ctx, g) {
+	if (g.HasCluster() && errors.Is(err, merr.ErrDataIntegrity)) || i.groupUnconvergeable(ctx, g) {
 		i.failGroup(ctx, g, fmt.Sprintf("publish failed: %v", err))
 		return
 	}
@@ -274,6 +292,8 @@ func (i *segmentChangeInspector) regressToStaged(ctx context.Context, g *model.S
 	mlog.Info(ctx, "segment change group regressed to staged for re-evaluation",
 		mlog.Int64("groupID", g.GroupID),
 		mlog.Int64("collectionID", g.CollectionID))
+	meta.NotifySegmentIndexBuild(g.NewSegmentIDs...)
+	meta.NotifySegmentStatsBuild(g.NewSegmentIDs...)
 }
 
 // groupUnconvergeable reports whether the group can no longer be published,

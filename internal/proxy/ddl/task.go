@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -237,6 +238,10 @@ func (t *CreateCollectionTask) validateClusteringKey(ctx context.Context) error 
 			if typeutil.IsVectorType(field.GetDataType()) &&
 				!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
 				return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(t.CollectionName)
+			}
+			if typeutil.IsVectorType(field.GetDataType()) && field.GetNullable() {
+				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
+					fmt.Sprintf("nullable vector field %s cannot be clustering key", field.Name))
 			}
 			if idx != -1 {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
@@ -925,6 +930,12 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 		return merr.WrapErrParameterInvalidMsg("not support to add partition key field, field name  = %s", newFieldSchema.GetName())
 	}
 	if newFieldSchema.GetIsClusteringKey() {
+		if typeutil.IsVectorType(newFieldSchema.GetDataType()) && !paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
+			return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(schema.GetName())
+		}
+		if typeutil.IsVectorType(newFieldSchema.GetDataType()) && newFieldSchema.GetNullable() {
+			return merr.WrapErrParameterInvalidMsg("nullable vector field %s cannot be clustering key", newFieldSchema.GetName())
+		}
 		if !typeutil.IsClusteringKeyType(newFieldSchema.GetDataType()) {
 			return merr.WrapErrParameterInvalidMsg(
 				fmt.Sprintf("clustering key field %s has unsupported data type %s",
@@ -934,6 +945,9 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 			if f.GetIsClusteringKey() {
 				return merr.WrapErrParameterInvalidMsg("already has another clustering key field, field name: %s", newFieldSchema.GetName())
 			}
+		}
+		if existingCK := clustering.GetClusteringKeyField(schema); existingCK != nil {
+			return merr.WrapErrParameterInvalidMsg("already has another clustering key field, field name: %s", newFieldSchema.GetName())
 		}
 	}
 	if typeutil.IsVectorType(newFieldSchema.DataType) {
@@ -1322,8 +1336,11 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 		return merr.WrapErrParameterInvalidMsg("cannot drop partition key field: %s", fieldName)
 	}
 
-	// Check: cannot drop clustering key field
+	// Check: cannot drop clustering key field (explicit or implicit)
 	if targetField.GetIsClusteringKey() {
+		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
+	}
+	if ck := clustering.GetClusteringKeyField(schema); ck != nil && ck.GetName() == fieldName {
 		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
 	}
 

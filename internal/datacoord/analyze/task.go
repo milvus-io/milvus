@@ -18,12 +18,11 @@ package analyze
 
 import (
 	"context"
-	"fmt"
-	"math"
+	"errors"
+	"slices"
 	"time"
 
-	"github.com/samber/lo"
-	"golang.org/x/exp/slices"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -31,17 +30,20 @@ import (
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type analyzeTaskMeta interface {
 	GetHealthySegment(context.Context, UniqueID) *meta.SegmentInfo
 	GetCollection(UniqueID) *meta.CollectionInfo
-	SelectSegments(context.Context, ...meta.SegmentFilter) []*meta.SegmentInfo
 }
 
 type analyzeTask struct {
@@ -52,6 +54,7 @@ type analyzeTask struct {
 	schema      *schemapb.CollectionSchema
 	meta        analyzeTaskMeta
 	analyzeMeta *AnalyzeMeta
+	onComplete  func(task *indexpb.AnalyzeTask)
 
 	resource taskresource.Cache
 }
@@ -60,7 +63,7 @@ var _ globalTask.Task = (*analyzeTask)(nil)
 
 func NewAnalyzeTask(t *indexpb.AnalyzeTask, mt analyzeTaskMeta, analyzeMeta *AnalyzeMeta) *analyzeTask {
 	task := &analyzeTask{
-		AnalyzeTask: t,
+		AnalyzeTask: proto.Clone(t).(*indexpb.AnalyzeTask),
 		times:       taskcommon.NewTimes(),
 		meta:        mt,
 		analyzeMeta: analyzeMeta,
@@ -71,6 +74,10 @@ func NewAnalyzeTask(t *indexpb.AnalyzeTask, mt analyzeTaskMeta, analyzeMeta *Ana
 	}
 
 	return task
+}
+
+func (at *analyzeTask) SetOnComplete(fn func(task *indexpb.AnalyzeTask)) {
+	at.onComplete = fn
 }
 
 func (at *analyzeTask) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {
@@ -93,25 +100,8 @@ func (at *analyzeTask) GetTaskState() taskcommon.State {
 	return at.State
 }
 
-// GetTaskResource prices the analyze by the vectors it trains on: the size of
-// the clustering-key field in every input segment, by the one field-size rule
-// every family uses (taskresource.EstimateFieldSize -- meta's binlog size
-// first, the schema bound as the fallback, capped at the segment).
-//
-// Going through that rule rather than rows x dim x element width is what gives
-// every vector type an answer. A sparse or array-of-vector clustering key has no
-// dim to multiply, and the closed form answered 0 for it; that answer was never
-// cached, so every scheduling round re-walked all of the task's input segments
-// for as long as it was pending.
 func (at *analyzeTask) GetTaskResource() taskcommon.Resource {
 	return at.resource.Get(func() (taskcommon.Resource, bool) {
-		// NewAnalyzeTask snapshots the schema, and the snapshot is empty when
-		// the collection was not cached yet. Resolve it again here, or a task
-		// built before the cache was warmed would be priced without its field
-		// for its whole life.
-		//
-		// The result is deliberately not written back to at.schema: other code
-		// reads that field without synchronization.
 		schema := at.schema
 		if schema == nil {
 			if coll := at.meta.GetCollection(at.GetCollectionID()); coll != nil {
@@ -122,16 +112,10 @@ func (at *analyzeTask) GetTaskResource() taskcommon.Resource {
 		for _, segID := range at.GetSegmentIDs() {
 			segment := at.meta.GetHealthySegment(context.TODO(), segID)
 			if segment == nil {
-				// The input is gone for good. CreateTaskOnWorker retires the
-				// task, so its price only has to let it get there.
 				return taskresource.Default(), false
 			}
 			fieldSize += taskresource.EstimateFieldSize(segment, schema, at.GetFieldID())
 		}
-		// Without the field in the schema the rule has answered with meta's
-		// binlog size or the whole segment -- an upper bound, safe to place on.
-		// It is not cached: the schema may not be warmed yet, and once it is the
-		// field's own size replaces the bound.
 		cacheable := typeutil.GetFieldByID(schema, at.GetFieldID()) != nil
 		return taskresource.Analyze(fieldSize), cacheable
 	})
@@ -163,30 +147,56 @@ func (at *analyzeTask) UpdateVersion(nodeID int64) error {
 	return nil
 }
 
-func (at *analyzeTask) setJobInfo(result *workerpb.AnalyzeResult) error {
-	if err := at.analyzeMeta.FinishTask(at.GetTaskID(), result); err != nil {
+func (at *analyzeTask) completeWith(finish func() error) error {
+	if err := finish(); err != nil {
 		return err
 	}
-	at.SetState(result.GetState(), result.GetFailReason())
+	if stored := at.analyzeMeta.GetTask(at.GetTaskID()); stored != nil {
+		at.SetState(stored.GetState(), stored.GetFailReason())
+		if at.onComplete != nil && (stored.GetState() == indexpb.JobState_JobStateFinished || stored.GetState() == indexpb.JobState_JobStateFailed) {
+			at.onComplete(stored)
+		}
+	}
 	return nil
 }
 
-func (at *analyzeTask) resetTask(reason string) {
+func (at *analyzeTask) dropAndResetTaskOnWorker(cluster session.Cluster, reason string) {
+	if err := at.tryDropTaskOnWorker(cluster); err != nil && !errors.Is(err, merr.ErrNodeNotFound) {
+		return
+	}
 	at.UpdateStateWithMeta(indexpb.JobState_JobStateInit, reason)
 }
 
-func (at *analyzeTask) dropAndResetTaskOnWorker(cluster session.Cluster, reason string) {
-	if err := at.tryDropTaskOnWorker(cluster); err != nil {
-		return
+func buildAnalyzeSegmentStats(segment *meta.SegmentInfo, fieldID int64) (*indexpb.SegmentStats, error) {
+	stats := &indexpb.SegmentStats{ID: segment.GetID(), NumRows: segment.GetNumOfRows(), ManifestPath: segment.GetManifestPath()}
+	if stats.ManifestPath != "" {
+		return stats, nil
 	}
-	at.resetTask(reason)
+	if segment.GetStorageVersion() == storage.StorageV3 {
+		return nil, merr.WrapErrDataIntegrityMsg("missing manifest for Analyze segment %d", stats.ID)
+	}
+	if segment.GetStorageVersion() != storage.StorageV2 {
+		stats.LogIDs = meta.GetBinLogIDs(segment, fieldID)
+		return stats, nil
+	}
+	for _, group := range segment.GetBinlogs() {
+		if !slices.Contains(group.GetChildFields(), fieldID) && (len(group.GetChildFields()) != 0 || group.GetFieldID() != fieldID) {
+			continue
+		}
+		if stats.PackedLog != nil {
+			return nil, merr.WrapErrDataIntegrityMsg("ambiguous Analyze column group in segment %d", stats.ID)
+		}
+		stats.PackedLog = &indexpb.AnalyzeColumnGroup{GroupId: group.GetFieldID()}
+		for _, log := range group.GetBinlogs() {
+			stats.PackedLog.LogIds = append(stats.PackedLog.LogIds, log.GetLogID())
+		}
+	}
+	return stats, nil
 }
 
 func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
-	ctx := context.TODO()
 	log := mlog.With(mlog.FieldTaskID(at.GetTaskID()))
 
-	// Check if task still exists in meta
 	task := at.analyzeMeta.GetTask(at.GetTaskID())
 	if task == nil {
 		log.Info(context.TODO(), "analyze task has not exist in meta table, remove task")
@@ -194,102 +204,83 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		return
 	}
 
-	// Update task version
-	if err := at.UpdateVersion(nodeID); err != nil {
-		log.Warn(context.TODO(), "failed to update task version", mlog.Err(err))
+	switch task.GetMode() {
+	case clusteringpb.AnalyzeMode_VectorClusterTrain,
+		clusteringpb.AnalyzeMode_VectorClusterRefresh,
+		clusteringpb.AnalyzeMode_VectorClusterScore:
+	default:
+		_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "missing or unsupported Analyze mode; replan with a new task ID")
 		return
 	}
-	req := &workerpb.AnalyzeRequest{
-		ClusterID:     Params.CommonCfg.ClusterPrefix.GetValue(),
-		TaskID:        at.GetTaskID(),
-		CollectionID:  task.CollectionID,
-		PartitionID:   task.PartitionID,
-		FieldID:       task.FieldID,
-		FieldName:     task.FieldName,
-		FieldType:     task.FieldType,
-		Dim:           task.Dim,
-		SegmentStats:  make(map[int64]*indexpb.SegmentStats),
-		Version:       task.Version + 1,
-		StorageConfig: meta.CreateStorageConfig(),
+
+	if task.GetState() != indexpb.JobState_JobStateInit {
+		at.SetState(task.GetState(), task.GetFailReason())
+		return
 	}
 
-	// Populate SegmentStats with binlog IDs and row counts from segment metadata.
-	segments := at.meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return meta.IsSegmentHealthy(info) && slices.Contains(task.SegmentIDs, info.ID)
-	}))
-	segmentsMap := lo.SliceToMap(segments, func(t *meta.SegmentInfo) (int64, *meta.SegmentInfo) {
-		return t.ID, t
-	})
+	coll := at.meta.GetCollection(task.GetCollectionID())
+	schema := at.schema
+	if schema == nil && coll != nil {
+		schema = coll.Schema
+	}
 
-	totalSegmentsRows := int64(0)
-	for _, segID := range task.SegmentIDs {
-		info := segmentsMap[segID]
+	// VectorClusterRefresh and VectorClusterScore need full segment binlogs, deltalogs,
+	// TTL commit timestamps, and MCLV VectorClusterLogs, whereas VectorClusterTrain only
+	// reads raw vector columns.
+	isStatsMode := task.GetMode() == clusteringpb.AnalyzeMode_VectorClusterRefresh || task.GetMode() == clusteringpb.AnalyzeMode_VectorClusterScore
+	var (
+		segmentStats    map[int64]*indexpb.SegmentStats
+		segmentNumRows  map[int64]int64
+		refreshSegments []*datapb.CompactionSegmentBinlogs
+	)
+	if !isStatsMode {
+		segmentStats = make(map[int64]*indexpb.SegmentStats, len(task.GetSegmentIDs()))
+	} else {
+		refreshSegments = make([]*datapb.CompactionSegmentBinlogs, 0, len(task.GetSegmentIDs()))
+		if task.GetMode() == clusteringpb.AnalyzeMode_VectorClusterScore {
+			segmentNumRows = make(map[int64]int64, len(task.GetSegmentIDs()))
+		}
+	}
+	for _, segID := range task.GetSegmentIDs() {
+		info := at.meta.GetHealthySegment(context.TODO(), segID)
 		if info == nil {
-			log.Warn(context.TODO(), "analyze task is processing, but segment is nil, fail the task",
-				mlog.FieldSegmentID(segID))
-			if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed,
-				fmt.Sprintf("segmentInfo with ID: %d is nil", segID)); err != nil {
-				// State is left untouched, so the scheduler re-enqueues the task and retries.
-				log.Warn(context.TODO(), "failed to persist the failed state of the analyze task", mlog.Err(err))
-			}
+			_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "Analyze input segment is no longer healthy")
 			return
 		}
-		totalSegmentsRows += info.GetNumOfRows()
-		stats := &indexpb.SegmentStats{
-			ID:      segID,
-			NumRows: info.GetNumOfRows(),
-		}
-		// StorageV3 segments are read via manifest; V1 via logIDs. Exactly one.
-		if manifest := info.GetManifestPath(); manifest != "" {
-			stats.ManifestPath = manifest
-		} else {
-			stats.LogIDs = meta.GetBinLogIDs(info, task.FieldID)
-		}
-		req.SegmentStats[segID] = stats
-	}
-
-	// Extract dim from schema field TypeParams for vector clustering key.
-	if at.schema != nil {
-		for _, f := range at.schema.Fields {
-			if f.FieldID == task.FieldID {
-				dim, err := storage.GetDimFromParams(f.TypeParams)
-				if err != nil {
-					at.SetState(indexpb.JobState_JobStateInit, err.Error())
-					return
-				}
-				req.Dim = int64(dim)
-
-				// Calculate the number of clusters based on total data size.
-				totalSegmentsRawDataSize := float64(totalSegmentsRows) * float64(dim) * typeutil.VectorTypeSize(task.FieldType)
-				numClusters := int64(math.Ceil(totalSegmentsRawDataSize / (Params.DataCoordCfg.SegmentMaxSize.GetAsFloat() * 1024 * 1024 * Params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.GetAsFloat())))
-				if numClusters < Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64() {
-					log.Info(context.TODO(), "data size is too small, skip analyze task",
-						mlog.Float64("raw data size", totalSegmentsRawDataSize),
-						mlog.Int64("num clusters", numClusters),
-						mlog.Int64("minimum num clusters required", Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64()))
-					if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFinished, ""); err != nil {
-						// State is left untouched, so the scheduler re-enqueues the task and retries.
-						log.Warn(context.TODO(), "failed to persist the finished state of the analyze task", mlog.Err(err))
-					}
-					return
-				}
-				if numClusters > Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64() {
-					numClusters = Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64()
-				}
-				req.NumClusters = numClusters
-				break
+		if !isStatsMode {
+			stats, err := buildAnalyzeSegmentStats(info, task.GetFieldID())
+			if err != nil {
+				_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, err.Error())
+				return
 			}
+			segmentStats[segID] = stats
+			continue
 		}
+		if segmentNumRows != nil {
+			segmentNumRows[segID] = info.GetNumOfRows()
+		}
+		refreshSegments = append(refreshSegments, &datapb.CompactionSegmentBinlogs{
+			SegmentID:              info.GetID(),
+			CollectionID:           info.GetCollectionID(),
+			PartitionID:            info.GetPartitionID(),
+			Level:                  info.GetLevel(),
+			ClusterGroupId:         info.GetClusterGroupId(),
+			VectorClusterLogs:      info.GetVectorClusterLogs(),
+			ClusterSnapshotVersion: info.GetClusterSnapshotVersion(),
+			InsertChannel:          info.GetInsertChannel(),
+			FieldBinlogs:           info.GetBinlogs(),
+			Field2StatslogPaths:    info.GetStatslogs(),
+			Deltalogs:              info.GetDeltalogs(),
+			IsSorted:               info.GetIsSorted(),
+			IsSortedByNamespace:    info.GetIsSortedByNamespace(),
+			StorageVersion:         info.GetStorageVersion(),
+			Manifest:               info.GetManifestPath(),
+			CommitTimestamp:        info.GetCommitTimestamp(),
+		})
 	}
 
-	req.MaxTrainSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat()
-	req.MinClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMinClusterSizeRatio.GetAsFloat()
-	req.MaxClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxClusterSizeRatio.GetAsFloat()
-	req.MaxClusterSize = Params.DataCoordCfg.ClusteringCompactionMaxClusterSize.GetAsSize()
-	req.TaskSlot = Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64()
-
-	if err := meta.WrapPluginContext(task.CollectionID, at.schema.GetProperties(), req); err != nil {
-		log.Warn(context.TODO(), "failed to prepare analyze task plugin context", mlog.Err(err))
+	if err := at.UpdateVersion(nodeID); err != nil {
+		log.Warn(context.TODO(), "failed to update task version", mlog.Err(err))
 		return
 	}
 
@@ -300,7 +291,91 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 			at.tryDropTaskOnWorker(cluster)
 		}
 	}()
-	err = cluster.CreateAnalyze(nodeID, req, resource)
+
+	clusterID := Params.CommonCfg.ClusterPrefix.GetValue()
+	storageConfig := meta.CreateStorageConfig()
+	taskSlot := Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64()
+
+	switch task.GetMode() {
+	case clusteringpb.AnalyzeMode_VectorClusterTrain:
+		field := typeutil.GetFieldByID(schema, task.GetFieldID())
+		req := &workerpb.AnalyzeRequest{
+			ClusterID:         clusterID,
+			TaskID:            at.GetTaskID(),
+			CollectionID:      task.CollectionID,
+			PartitionID:       task.PartitionID,
+			FieldID:           task.FieldID,
+			FieldName:         task.FieldName,
+			FieldType:         task.FieldType,
+			Field:             field,
+			SegmentStats:      segmentStats,
+			Dim:               task.Dim,
+			Version:           at.GetVersion(),
+			StorageConfig:     storageConfig,
+			Mode:              task.GetMode(),
+			TrainSampleRatio:  Params.DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat(),
+			NumClusters:       task.GetNumClusters(),
+			MetricType:        task.GetMetricType(),
+			MaxTrainSizeRatio: Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat(),
+			TaskSlot:          taskSlot,
+		}
+		if field != nil {
+			if dim, dimErr := storage.GetDimFromParams(field.TypeParams); dimErr == nil {
+				req.Dim = int64(dim)
+			}
+		}
+		if wrapErr := meta.WrapPluginContext(task.CollectionID, schema.GetProperties(), req); wrapErr != nil {
+			log.Warn(context.TODO(), "failed to prepare analyze task plugin context", mlog.Err(wrapErr))
+			return
+		}
+		err = cluster.CreateAnalyze(nodeID, req, resource)
+
+	case clusteringpb.AnalyzeMode_VectorClusterRefresh:
+		var ttlSeconds int64
+		if coll != nil {
+			if ttlDur, ttlErr := common.GetCollectionTTL(coll.Properties); ttlErr == nil && ttlDur > 0 {
+				ttlSeconds = int64(ttlDur / time.Second)
+			}
+		}
+		req := &workerpb.VectorClusterRefreshRequest{
+			ClusterID:            clusterID,
+			TaskID:               at.GetTaskID(),
+			Version:              at.GetVersion(),
+			TaskSlot:             taskSlot,
+			StorageConfig:        storageConfig,
+			ExpectedSnapshot:     task.GetExpectedSnapshot(),
+			CandidateSnapshot:    task.GetCandidateSnapshot(),
+			ChangedGroupIds:      task.GetChangedGroupIds(),
+			CollectionTtlSeconds: ttlSeconds,
+			Schema:               schema,
+			VectorSegments:       refreshSegments,
+		}
+		if wrapErr := meta.WrapPluginContext(task.CollectionID, schema.GetProperties(), req); wrapErr != nil {
+			log.Warn(context.TODO(), "failed to prepare vector cluster refresh plugin context", mlog.Err(wrapErr))
+			return
+		}
+		err = cluster.CreateVectorClusterRefresh(nodeID, req, task.CollectionID, resource)
+
+	case clusteringpb.AnalyzeMode_VectorClusterScore:
+		req := &workerpb.VectorClusterScoreRequest{
+			ClusterID:        clusterID,
+			TaskID:           at.GetTaskID(),
+			Version:          at.GetVersion(),
+			TaskSlot:         taskSlot,
+			StorageConfig:    storageConfig,
+			ExpectedSnapshot: task.GetExpectedSnapshot(),
+			ChangedGroupIds:  task.GetChangedGroupIds(),
+			SampleRatio:      task.GetSampleRatio(),
+			Schema:           schema,
+			SegmentNumRows:   segmentNumRows,
+			VectorSegments:   refreshSegments,
+		}
+		if wrapErr := meta.WrapPluginContext(task.CollectionID, schema.GetProperties(), req); wrapErr != nil {
+			log.Warn(context.TODO(), "failed to prepare vector cluster score plugin context", mlog.Err(wrapErr))
+			return
+		}
+		err = cluster.CreateVectorClusterScore(nodeID, req, task.CollectionID, resource)
+	}
 	if err != nil {
 		log.Warn(context.TODO(), "assign analyze task to worker failed", mlog.Err(err))
 		return
@@ -319,42 +394,85 @@ func (at *analyzeTask) QueryTaskOnWorker(cluster session.Cluster) {
 		mlog.FieldNodeID(at.NodeID),
 	)
 
-	resp, err := cluster.QueryAnalyze(at.NodeID, &workerpb.QueryJobsRequest{
-		ClusterID: Params.CommonCfg.ClusterPrefix.GetValue(),
-		TaskIDs:   []int64{at.GetTaskID()},
-	})
-	if err != nil {
-		log.Warn(context.TODO(), "query analyze task result from worker failed", mlog.Err(err))
-		at.dropAndResetTaskOnWorker(cluster, err.Error())
+	current := at.analyzeMeta.GetTask(at.TaskID)
+	if current == nil || current.GetVersion() != at.GetVersion() || current.GetNodeID() != at.GetNodeID() {
+		at.SetState(indexpb.JobState_JobStateNone, "analyze task superseded or removed")
 		return
 	}
 
-	// Process query results
-	for _, result := range resp.GetResults() {
-		if result.GetTaskID() != at.GetTaskID() {
-			continue
-		}
+	var (
+		state      indexpb.JobState
+		version    int64
+		failReason string
+		finishFn   func() error
+	)
 
-		state := result.GetState()
-		// Handle different task states
-		switch state {
-		case indexpb.JobState_JobStateFinished, indexpb.JobState_JobStateFailed:
-			log.Info(context.TODO(), "query analyze task result success",
-				mlog.String("state", state.String()),
-				mlog.String("failReason", result.GetFailReason()))
-			at.setJobInfo(result)
-		case indexpb.JobState_JobStateRetry, indexpb.JobState_JobStateNone:
-			log.Info(context.TODO(), "query analyze task result success",
-				mlog.String("state", state.String()),
-				mlog.String("failReason", result.GetFailReason()))
-			at.dropAndResetTaskOnWorker(cluster, result.GetFailReason())
+	switch at.GetMode() {
+	case clusteringpb.AnalyzeMode_VectorClusterRefresh:
+		result, err := cluster.QueryVectorClusterRefresh(at.NodeID, at.GetTaskID())
+		if err != nil {
+			log.Warn(context.TODO(), "query vector cluster refresh task result from worker failed", mlog.Err(err))
+			at.dropAndResetTaskOnWorker(cluster, err.Error())
+			return
 		}
-		// Otherwise (inProgress or unissued/init), keep current state
+		state, version, failReason = result.GetState(), result.GetVersion(), result.GetFailReason()
+		finishFn = func() error { return at.analyzeMeta.FinishVectorClusterRefreshTask(at.GetTaskID(), result) }
+
+	case clusteringpb.AnalyzeMode_VectorClusterScore:
+		result, err := cluster.QueryVectorClusterScore(at.NodeID, at.GetTaskID())
+		if err != nil {
+			log.Warn(context.TODO(), "query vector cluster score task result from worker failed", mlog.Err(err))
+			at.dropAndResetTaskOnWorker(cluster, err.Error())
+			return
+		}
+		state, version, failReason = result.GetState(), result.GetVersion(), result.GetFailReason()
+		finishFn = func() error { return at.analyzeMeta.FinishVectorClusterScoreTask(at.GetTaskID(), result) }
+
+	default:
+		resp, err := cluster.QueryAnalyze(at.NodeID, &workerpb.QueryJobsRequest{
+			ClusterID: Params.CommonCfg.ClusterPrefix.GetValue(),
+			TaskIDs:   []int64{at.GetTaskID()},
+		})
+		if err != nil {
+			log.Warn(context.TODO(), "query analyze task result from worker failed", mlog.Err(err))
+			at.dropAndResetTaskOnWorker(cluster, err.Error())
+			return
+		}
+		var matched *workerpb.AnalyzeResult
+		for _, r := range resp.GetResults() {
+			if r.GetTaskID() == at.GetTaskID() {
+				matched = r
+				break
+			}
+		}
+		if matched == nil {
+			log.Warn(context.TODO(), "query analyze task info failed, worker does not have task info")
+			at.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "analyze result is not in info response")
+			return
+		}
+		state, version, failReason = matched.GetState(), matched.GetVersion(), matched.GetFailReason()
+		finishFn = func() error { return at.analyzeMeta.FinishTask(at.GetTaskID(), matched) }
+	}
+
+	if version != 0 && version != at.GetVersion() {
+		at.dropAndResetTaskOnWorker(cluster, "stale Analyze worker attempt")
 		return
 	}
 
-	log.Warn(context.TODO(), "query analyze task info failed, worker does not have task info")
-	at.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "analyze result is not in info response")
+	switch state {
+	case indexpb.JobState_JobStateFinished, indexpb.JobState_JobStateFailed:
+		log.Info(context.TODO(), "query analyze task result success",
+			mlog.String("state", state.String()),
+			mlog.String("failReason", failReason))
+		if err := at.completeWith(finishFn); err != nil {
+			log.Warn(context.TODO(), "failed to persist Analyze result", mlog.Err(err))
+		}
+	case indexpb.JobState_JobStateRetry, indexpb.JobState_JobStateNone:
+		log.Info(context.TODO(), "query analyze task result success",
+			mlog.String("state", state.String()),
+			mlog.String("failReason", failReason))
+		at.dropAndResetTaskOnWorker(cluster, failReason)
+	}
 }
 
 func (at *analyzeTask) tryDropTaskOnWorker(cluster session.Cluster) error {
@@ -363,7 +481,16 @@ func (at *analyzeTask) tryDropTaskOnWorker(cluster session.Cluster) error {
 		mlog.FieldNodeID(at.NodeID),
 	)
 
-	if err := cluster.DropAnalyze(at.NodeID, at.GetTaskID()); err != nil {
+	var err error
+	switch at.GetMode() {
+	case clusteringpb.AnalyzeMode_VectorClusterRefresh:
+		err = cluster.DropVectorClusterRefresh(at.NodeID, at.GetTaskID())
+	case clusteringpb.AnalyzeMode_VectorClusterScore:
+		err = cluster.DropVectorClusterScore(at.NodeID, at.GetTaskID())
+	default:
+		err = cluster.DropAnalyze(at.NodeID, at.GetTaskID())
+	}
+	if err != nil {
 		log.Warn(context.TODO(), "failed to drop analyze task on worker", mlog.Err(err))
 		return err
 	}

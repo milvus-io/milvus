@@ -4,7 +4,9 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
@@ -34,6 +36,24 @@ func (e *DirectSegmentTaskExecutor) Search(ctx context.Context, tasks []qnview.Q
 		return nil, err
 	}
 	req := buildQNSearchRequest(tasks[0].Request, handles)
+	if !tasks[0].Options.GetFilterOnly() {
+		for _, task := range tasks {
+			h := task.Hint
+			if task.Binding == nil || h == nil || h.GetFieldId() != req.Req.GetFieldId() ||
+				h.GetSnapshotVersion() != task.SnapshotVersion || h.GetNumRows() != task.Binding.GetNumRows() ||
+				h.GetClusterGroupId() != task.Binding.GetClusterGroupId() {
+				continue
+			}
+			if req.VectorClusterHints == nil {
+				if !clusterquery.SupportsRequest(req.Req) {
+					break
+				}
+
+				req.VectorClusterHints = make(map[int64]*clusteringpb.VectorSegmentSearchHints)
+			}
+			req.VectorClusterHints[task.Handle.ID()] = h
+		}
+	}
 	req.FilterOnly = tasks[0].Options.GetFilterOnly()
 	req.EnableExprCache = tasks[0].Options.GetEnableExprCache()
 	return e.searchRunner.Search(ctx, collection, selected, req, e.serverID)

@@ -6,8 +6,10 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestBuildAnalyzeInfo_ManifestShim(t *testing.T) {
@@ -40,4 +42,21 @@ func TestBuildAnalyzeInfo_ManifestShim(t *testing.T) {
 	assert.False(t, hasV1Manifest)
 
 	assert.Equal(t, int64(10), info.GetNumRows()[101])
+}
+
+func TestExplicitAnalyzeUsesPhysicalColumnGroup(t *testing.T) {
+	params := paramtable.Get()
+	assert.NoError(t, params.Save("knowhere.cluster.analyze.max_iter", "15"))
+	t.Cleanup(func() { _ = params.Remove("knowhere.cluster.analyze.max_iter") })
+	req := &workerpb.AnalyzeRequest{
+		CollectionID: 1, PartitionID: 2, FieldID: 100, Mode: clusteringpb.AnalyzeMode_VectorClusterTrain,
+		StorageConfig: &indexpb.StorageConfig{RootPath: "files"},
+		SegmentStats:  map[int64]*indexpb.SegmentStats{3: {ID: 3, NumRows: 2, PackedLog: &indexpb.AnalyzeColumnGroup{GroupId: 7, LogIds: []int64{17, 23}}}},
+	}
+	info := buildAnalyzeInfo(req)
+	assert.Equal(t, req.Mode, info.GetMode())
+	assert.Equal(t, params.KnowhereConfig.ClusterType.GetValue(), info.GetClusterType())
+	assert.Equal(t, "15", info.GetClusterParams()["max_iter"])
+	assert.Equal(t, []string{"files/insert_log/1/2/3/7/17", "files/insert_log/1/2/3/7/23"}, info.GetPackedInsertFiles()[3].GetInsertFiles())
+	assert.Empty(t, info.GetInsertFiles())
 }

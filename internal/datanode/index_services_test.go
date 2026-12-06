@@ -232,6 +232,21 @@ func TestQuerySlotCountsTaskWaitingForBuildAdmission(t *testing.T) {
 	require.Eventually(t, func() bool { return query() == 128 }, 5*time.Second, time.Millisecond)
 }
 
+func prepareAnalyzeServiceRequest(req *workerpb.AnalyzeRequest, segment, rows, logID int64) {
+	req.Mode = clusteringpb.AnalyzeMode_VectorClusterTrain
+	req.MetricType = "L2"
+	req.NumClusters = 1
+	req.Field = &schemapb.FieldSchema{
+		FieldID:    req.FieldID,
+		Name:       req.FieldName,
+		DataType:   req.FieldType,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: strconv.FormatInt(req.Dim, 10)}},
+	}
+	req.SegmentStats = map[int64]*indexpb.SegmentStats{
+		segment: {ID: segment, NumRows: rows, LogIDs: []int64{logID}},
+	}
+}
+
 func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 	paramtable.Init()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -263,7 +278,7 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		}).Build()
 	defer analyzeMock.UnPatch()
 
-	status, err := node.createAnalyzeTask(ctx, &workerpb.AnalyzeRequest{
+	req := &workerpb.AnalyzeRequest{
 		ClusterID:     "cluster",
 		TaskID:        100,
 		CollectionID:  expected.GetCollectionId(),
@@ -274,7 +289,9 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		Dim:           8,
 		PluginContext: requestContext,
 		StorageConfig: &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"},
-	}, taskcommon.Resource{})
+	}
+	prepareAnalyzeServiceRequest(req, 3, 10, 42)
+	status, err := node.createAnalyzeTask(ctx, req, taskcommon.Resource{})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -836,22 +853,9 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 			FieldID:      s.fieldID,
 			FieldName:    "floatVector",
 			FieldType:    schemapb.DataType_FloatVector,
-			SegmentStats: map[int64]*indexpb.SegmentStats{
-				s.segID: {
-					ID:      s.segID,
-					NumRows: s.numRows,
-					LogIDs:  []int64{s.logID + 13},
-				},
-			},
-			Version:             1,
-			StorageConfig:       s.storageConfig,
-			Dim:                 8,
-			MaxTrainSizeRatio:   0.8,
-			NumClusters:         1,
-			MinClusterSizeRatio: 0.01,
-			MaxClusterSizeRatio: 10,
-			MaxClusterSize:      5 * 1024 * 1024 * 1024,
+			Version:      1, StorageConfig: s.storageConfig, Dim: 8,
 		}
+		prepareAnalyzeServiceRequest(req, s.segID, s.numRows, s.logID+13)
 
 		status, err := s.node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
 			ClusterID: "cluster1",
@@ -882,7 +886,7 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 				s.Contains(centroidsFile, "/"+common.Centroids)
 				break
 			}
-			s.Equal(indexpb.JobState_JobStateInProgress, result.GetState())
+			s.Require().Equal(indexpb.JobState_JobStateInProgress, result.GetState(), result.GetFailReason())
 			time.Sleep(time.Second)
 		}
 

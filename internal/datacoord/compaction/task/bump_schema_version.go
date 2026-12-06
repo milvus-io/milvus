@@ -142,20 +142,23 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:              segID,
+			CollectionID:           segInfo.GetCollectionID(),
+			PartitionID:            segInfo.GetPartitionID(),
+			Level:                  segInfo.GetLevel(),
+			InsertChannel:          segInfo.GetInsertChannel(),
+			FieldBinlogs:           segInfo.GetBinlogs(),
+			ClusterGroupId:         segInfo.GetClusterGroupId(),
+			VectorClusterLogs:      segInfo.GetVectorClusterLogs(),
+			ClusterSnapshotVersion: segInfo.GetClusterSnapshotVersion(),
+			Field2StatslogPaths:    segInfo.GetStatslogs(),
+			Deltalogs:              segInfo.GetDeltalogs(),
+			IsSorted:               segInfo.GetIsSorted(),
+			IsSortedByNamespace:    segInfo.GetIsSortedByNamespace(),
+			StorageVersion:         segInfo.GetStorageVersion(),
+			Manifest:               segInfo.GetManifestPath(),
+			FieldLogicalSizes:      meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
+			CommitTimestamp:        segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
 	}

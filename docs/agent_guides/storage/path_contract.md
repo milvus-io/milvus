@@ -48,6 +48,33 @@ Explore is a separate layout: local temporary manifests live under
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
 
+## Cluster index artifacts
+
+For V1/V2 vector segments, row-stats chunks (`MCLV`) use
+`<root>/cluster_stats/<collection>/<partition>/<segment>/<field>/<logID>`.
+For V3, append `_stats/cluster.<field>.<logID>` to the existing manifest base.
+Scalar cluster index segments store ranges inline in the snapshot and require no `MCLV` files.
+Store complete object keys and the physical row count of each row-stats chunk
+in the segment's top-level clustering fields. Row-stats chunks include a payload CRC32C.
+
+Each immutable snapshot version owns a version directory
+`<root>/cluster_snapshot/<collection>/<partition>/<escaped-channel>/<field>/<version>/`:
+- `snapshot`: the `ClusterStatsSnapshot` descriptor.
+- For vector scopes, newly written centroid (`centroids.bin`, MCCN), scope-level counts
+  (`cluster_counts.bin`, MCCC), and head index (`head/*`) objects live in this same version
+  directory (unchanged centroids and head files may be reused by full key from an earlier
+  version directory during counts-only `RefreshStats`).
+The shared builders and snapshot parser in `pkg/util/metautil/cluster_stats.go` preserve the root's
+literal spelling and encode a channel as one path component.
+DataViews and QueryViews reference the snapshot by scope, version, topology version, and complete key.
+
+DataCoord validates the root, snapshot version directory, snapshot identity, centroid size, count-file integrity,
+and existence of nonempty head files before publication. Garbage collection runs single-pass stateless
+mark-and-sweep (`RecycleClusterArtifacts`) over `<root>/cluster_snapshot/`: in-flight task candidate
+version directories and live snapshot dependencies (including cross-version reused centroids/head) are
+protected, and unreferenced objects past `MissingTolerance` (not referenced by any live DataView,
+QueryView, active `SegmentChangeGroup`, or in-flight task) are reclaimed per file.
+
 ## Ordinary import source overrides
 
 Ordinary imports with `storage.*` options use an independent S3-compatible

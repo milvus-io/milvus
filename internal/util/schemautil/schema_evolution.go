@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -52,13 +53,13 @@ func ValidateSchemaEvolution(oldSchema, newSchema *schemapb.CollectionSchema) er
 	if err := validateAddedEvolutionFields(oldFields, newFields, newSchema); err != nil {
 		return err
 	}
-	if err := validateDroppedEvolutionFields(oldFields, newFields, newSchema); err != nil {
+	if err := validateDroppedEvolutionFields(oldSchema, oldFields, newFields, newSchema); err != nil {
 		return err
 	}
 	// Function-graph validation (single producer, output binding, alter-immutability,
 	// cascade) is owned by internal/util/function/validator (see #51360); this gate
 	// intentionally only enforces the non-function structural invariants below.
-	if err := validateEvolutionClusteringKey(newSchema); err != nil {
+	if err := validateEvolutionClusteringKey(oldSchema, newSchema); err != nil {
 		return err
 	}
 	if err := validateEvolutionDynamicGraph(newSchema); err != nil {
@@ -381,7 +382,8 @@ func validateAddedEvolutionField(field *schemapb.FieldSchema, newSchema *schemap
 	return nil
 }
 
-func validateDroppedEvolutionFields(oldFields, newFields *evolutionFieldMaps, newSchema *schemapb.CollectionSchema) error {
+func validateDroppedEvolutionFields(oldSchema *schemapb.CollectionSchema, oldFields, newFields *evolutionFieldMaps, newSchema *schemapb.CollectionSchema) error {
+	oldCK := clustering.GetClusteringKeyField(oldSchema)
 	for id, field := range oldFields.fields {
 		if _, kept := newFields.allIDs[id]; kept {
 			continue
@@ -397,6 +399,9 @@ func validateDroppedEvolutionFields(oldFields, newFields *evolutionFieldMaps, ne
 					return err
 				}
 			}
+		}
+		if oldCK != nil && oldCK.GetFieldID() == field.GetFieldID() {
+			return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field %q", field.GetName())
 		}
 		if err := validateDroppedEvolutionField(field, newSchema); err != nil {
 			return err
@@ -433,13 +438,17 @@ func validateDroppedEvolutionField(field *schemapb.FieldSchema, newSchema *schem
 
 // validateEvolutionClusteringKey allows a clustering-key field to be added
 // online, but enforces that a collection is clustered on at most one field.
-func validateEvolutionClusteringKey(schema *schemapb.CollectionSchema) error {
+func validateEvolutionClusteringKey(oldSchema, newSchema *schemapb.CollectionSchema) error {
+	oldCK := clustering.GetClusteringKeyField(oldSchema)
 	clusteringKey := ""
-	for _, field := range schema.GetFields() {
+	if oldCK != nil && !oldCK.GetIsClusteringKey() {
+		clusteringKey = oldCK.GetName()
+	}
+	for _, field := range newSchema.GetFields() {
 		if !field.GetIsClusteringKey() {
 			continue
 		}
-		if clusteringKey != "" {
+		if clusteringKey != "" && clusteringKey != field.GetName() {
 			return merr.WrapErrParameterInvalidMsg("collection can only have one clustering key, but got both %q and %q", clusteringKey, field.GetName())
 		}
 		clusteringKey = field.GetName()

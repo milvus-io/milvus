@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
@@ -46,7 +47,7 @@ func RetrySegmentChangeRecovery(ctx context.Context, reconcile func() error) err
 // DataView without the terminal group record, which lands in a later Update.
 // Projecting that intermediate state would make a partial batch a new
 // committed snapshot.
-func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator.Allocator, live dataview.CollectionRecoveryValidator) error {
+func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator.Allocator, live dataview.CollectionRecoveryValidator, options ...dataview.Option) error {
 	if m.DataViewManager != nil {
 		return merr.WrapErrServiceInternalMsg("segment change recovery must precede DataView recovery")
 	}
@@ -56,9 +57,9 @@ func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator
 	}
 	sort.Slice(groups, func(i, j int) bool { return groups[i].GroupID < groups[j].GroupID })
 	// One drop removes every group of a collection: skip its other groups.
-	dropped := make(map[int64]struct{})
+	dropped := make(map[int64]bool)
 	for _, g := range groups {
-		if _, ok := dropped[g.CollectionID]; ok {
+		if dropped[g.CollectionID] {
 			continue
 		}
 		keep, err := live(ctx, g.CollectionID)
@@ -66,10 +67,10 @@ func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator
 			return err
 		}
 		if !keep {
+			dropped[g.CollectionID] = true
 			if err := m.DropSegmentChangeGroupsOfCollection(ctx, g.CollectionID); err != nil {
 				return err
 			}
-			dropped[g.CollectionID] = struct{}{}
 			continue
 		}
 		switch g.State {
@@ -80,7 +81,7 @@ func (m *Meta) ReconcileSegmentChangeGroups(ctx context.Context, alloc allocator
 				return err
 			}
 		default:
-			if err := m.reconcileAliveSegmentChangeGroup(ctx, g, alloc); err != nil {
+			if err := m.reconcileAliveSegmentChangeGroup(ctx, g, alloc, options...); err != nil {
 				return err
 			}
 		}
@@ -118,7 +119,10 @@ func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager data
 	return nil
 }
 
-func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator) error {
+func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator, options ...dataview.Option) error {
+	if g.HasCluster() && !m.ClusterScopeLive(g.Cluster.Scope()) {
+		return m.AbortProducerChange(ctx, g, "cluster scope dropped")
+	}
 	visible, incomplete, allEmpty := false, false, true
 	commitTS := g.CommitTS
 	var registrationOps []UpdateOperator
@@ -181,12 +185,31 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 	if visible && g.AwaitCommitFence && g.CommitTS == 0 {
 		return merr.WrapErrDataIntegrityMsg("import group %d became visible before its WAL commit fence", g.GroupID)
 	}
+	started := visible
+	if g.HasCluster() {
+		// Unlike ordinary Mix compaction, a Cluster group may legitimately produce 0 output
+		// segments (all rows deleted/TTL-expired), or crash mid-commit after retiring a parent
+		// before flipping new segments visible. Detecting any compacted-Dropped parent proves
+		// publication had already begun and must be rolled forward rather than aborted.
+		for _, id := range g.SupersededSegmentIDs {
+			p := m.GetSegment(ctx, id)
+			if p != nil && p.GetState() == commonpb.SegmentState_Dropped && p.GetCompacted() {
+				started = true
+			}
+		}
+		if !started && !incomplete {
+			// Publication has not started yet (no visible output, no retired parent). Do NOT
+			// auto-commit here during startup: defer to segmentChangeInspector so it runs the
+			// normal CAS/TopologyVersion validation against the live DataView.
+			return nil
+		}
+	}
 	emptyPublishAllowed := !g.AwaitCommitFence || g.CommitTS != 0
 	if g.PreviousGroupID != 0 {
 		previous := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.PreviousGroupID)
 		emptyPublishAllowed = emptyPublishAllowed && previous != nil && previous.State == model.SegmentChangeStateCommitted
 	}
-	if visible || (allEmpty && g.State == model.SegmentChangeStateReady && emptyPublishAllowed) {
+	if started || (allEmpty && g.State == model.SegmentChangeStateReady && emptyPublishAllowed) {
 		if incomplete || g.State != model.SegmentChangeStateReady {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d has visible members without a recoverable READY publish", g.GroupID)
 		}
@@ -233,7 +256,40 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 		// No readiness re-evaluation here: this is completion of a persisted
 		// READY intent, not a new publication. Incomplete/corrupt batches fail
 		// startup above; they must never be reclaimed as though unpublished.
-		return m.commitSegmentChangeGroupInternal(ctx, g, commitTS, nil, true)
+		// Ordinary Mix compaction passes view=nil (DataView is recomputed from SegmentMeta
+		// afterward), whereas Cluster groups also update DataViewOfPartition.ClusterStats
+		// (for R0/Rebuild) or validate TopologyVersion (for Shuffle). Reconstruct the target
+		// DataView via RecoverClusterChange so crash replay commits segments and ClusterStats
+		// atomically without relying on SegmentMeta alone.
+		var view *viewpb.DataViewOfCollection
+		if g.HasCluster() {
+			views, err := m.clusterRecoveryViews(ctx, g.CollectionID)
+			if err != nil {
+				return err
+			}
+			event := dataview.ChangeGroupDataViewEvent{
+				CollectionID:         g.CollectionID,
+				SupersededSegmentIDs: append([]int64(nil), g.SupersededSegmentIDs...),
+			}
+			populateClusterDataViewEvent(&event, g)
+			for _, id := range g.NewSegmentIDs {
+				seg := m.GetSegment(ctx, id)
+				if isEmptySegmentChangeOutput(seg) {
+					event.SupersededSegmentIDs = append(event.SupersededSegmentIDs, id)
+					continue
+				}
+				loadable, err := loadableSegmentOf(seg)
+				if err != nil {
+					return err
+				}
+				event.NewSegments = append(event.NewSegments, loadable)
+			}
+			view, err = dataview.RecoverClusterChange(ctx, views, event, options...)
+			if err != nil {
+				return err
+			}
+		}
+		return m.commitSegmentChangeGroupInternal(ctx, g, commitTS, view, true)
 	}
 	if incomplete {
 		if groupHasCommittedImportFence(g) {
@@ -346,6 +402,13 @@ func (m *Meta) validateSegmentChangeGroupDeletionLocked(g *model.SegmentChangeGr
 	if g == nil {
 		return nil
 	}
+	if g.HasCluster() {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d retains its object-prefix ownership fence", g.GroupID)
+	}
+	return m.validateSegmentChangeMembersRetiredLocked(g, updates)
+}
+
+func (m *Meta) validateSegmentChangeMembersRetiredLocked(g *model.SegmentChangeGroup, updates map[int64]*SegmentInfo) error {
 	if successors := m.segmentChangeSuccessors[g.GroupID]; successors != 0 {
 		return merr.WrapErrDataIntegrityMsg("segment change group %d cannot be deleted while %d successor groups still reference it", g.GroupID, successors)
 	}
@@ -362,4 +425,14 @@ func (m *Meta) validateSegmentChangeGroupDeletionLocked(g *model.SegmentChangeGr
 		}
 	}
 	return nil
+}
+
+func (m *Meta) clusterRecoveryViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
+	catalog, ok := m.Catalog.(interface {
+		ListClusterRecoveryDataViews(context.Context, int64) ([]*viewpb.DataViewOfCollection, error)
+	})
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("cluster publication recovery requires a DataView catalog")
+	}
+	return catalog.ListClusterRecoveryDataViews(ctx, collectionID)
 }

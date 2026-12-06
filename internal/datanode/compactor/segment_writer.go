@@ -73,12 +73,15 @@ type MultiSegmentWriter struct {
 
 	res []*datapb.CompactionSegment
 
-	storageVersion int64
-	params         compaction.Params
-	rwOption       []storage.RwOption
+	storageVersion         int64
+	clusterGroupID         int64
+	clusterSnapshotVersion int64
+	params                 compaction.Params
+	rwOption               []storage.RwOption
 }
 
 type compactionAlloactor struct {
+	firstSegmentID           int64
 	segmentAlloc             allocator.Interface
 	logIDAlloc               allocator.Interface
 	segmentIDBudgetExhausted bool
@@ -94,6 +97,11 @@ func NewCompactionAllocator(segmentAlloc, logIDAlloc allocator.Interface) *compa
 }
 
 func (alloc *compactionAlloactor) allocSegmentID() (typeutil.UniqueID, error) {
+	if alloc.firstSegmentID != 0 {
+		id := alloc.firstSegmentID
+		alloc.firstSegmentID = 0
+		return id, nil
+	}
 	if alloc.isSegmentIDBudgetExhausted() {
 		return 0, errCompactionSegmentIDsExhausted
 	}
@@ -141,6 +149,15 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+func (w *MultiSegmentWriter) SetClusterSnapshotVersion(version int64) {
+	w.clusterSnapshotVersion = version
+}
+
+func (w *MultiSegmentWriter) SetClusterOwnership(groupID, snapshotVersion int64) {
+	w.clusterGroupID = groupID
+	w.clusterSnapshotVersion = snapshotVersion
+}
+
 func (w *MultiSegmentWriter) closeWriter() error {
 	if w.writer != nil {
 		writer := w.writer
@@ -156,16 +173,28 @@ func (w *MultiSegmentWriter) closeWriter() error {
 		sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
 		statslogsForStats := []*datapb.FieldBinlog{statsLog}
 		bm25LogsForStats := lo.Values(bm25Logs)
+		clusterStats := storage.GetWriterVectorClusterLogs(writer)
+		groupID := clusterStats.GetGroupID()
+		var clusterSnapVer int64
+		if clusterStats != nil {
+			clusterSnapVer = w.clusterSnapshotVersion
+		} else if w.clusterGroupID > 0 {
+			groupID = w.clusterGroupID
+			clusterSnapVer = w.clusterSnapshotVersion
+		}
 		result := &datapb.CompactionSegment{
-			SegmentID:           w.currentSegmentID,
-			InsertLogs:          sortedInsertLogs,
-			Field2StatslogPaths: statslogsForStats,
-			NumOfRows:           rowNum,
-			Channel:             w.channel,
-			Bm25Logs:            bm25LogsForStats,
-			StorageVersion:      w.storageVersion,
-			Manifest:            manifest,
-			ExpirQuantiles:      expirQuantiles,
+			SegmentID:              w.currentSegmentID,
+			ClusterGroupId:         groupID,
+			VectorClusterLogs:      clusterStats.GetStatsLogs(),
+			ClusterSnapshotVersion: clusterSnapVer,
+			InsertLogs:             sortedInsertLogs,
+			Field2StatslogPaths:    statslogsForStats,
+			NumOfRows:              rowNum,
+			Channel:                w.channel,
+			Bm25Logs:               bm25LogsForStats,
+			StorageVersion:         w.storageVersion,
+			Manifest:               manifest,
+			ExpirQuantiles:         expirQuantiles,
 			// Stats is the aggregate footprint of this output segment.
 			// The receiver copies it verbatim onto SegmentInfo.Stats and
 			// does not recompute. statsBlobSize is sourced from the

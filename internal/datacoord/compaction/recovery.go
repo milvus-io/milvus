@@ -24,6 +24,7 @@ import (
 
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -54,25 +55,38 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	// The durable transaction already owns its parents. Reconstruct the
 	// checkpoint instead of claiming them again or rerunning the worker.
 	restored := proto.Clone(t).(*datapb.CompactionTask)
+	restored.ResultSegments = meta.CompactionGroupResultIDs(group, t)
 	switch restored.GetState() {
 	case datapb.CompactionTaskState_failed, datapb.CompactionTaskState_timeout, datapb.CompactionTaskState_completed:
 		// Keep terminal decisions so Clean can abort unpublished output.
 	default:
-		restored.State = datapb.CompactionTaskState_meta_saved
-		if restored.GetType() == datapb.CompactionType_ClusteringCompaction {
+		switch {
+		case isClusterIndexCompaction(t) && group.HasCluster():
+			switch group.State {
+			case model.SegmentChangeStateAborted, model.SegmentChangeStateFailed:
+				restored.State = datapb.CompactionTaskState_failed
+			case model.SegmentChangeStateCommitted:
+				restored.State = datapb.CompactionTaskState_indexing
+			default:
+				restored.State = datapb.CompactionTaskState_indexing
+			}
+			restored.TmpSegments = append([]int64(nil), group.InitialSegmentIDs...)
+		case t.GetType() == datapb.CompactionType_ClusteringCompaction:
 			restored.State = datapb.CompactionTaskState_indexing
+		default:
+			restored.State = datapb.CompactionTaskState_meta_saved
 		}
 	}
-	restored.ResultSegments = meta.CompactionGroupResultIDs(group, t)
 	task.SetTask(restored)
-	c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
+	if len(t.GetInputSegments()) > 0 {
+		c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
+	}
 	return task, nil
 }
 
 func (c *Inspector) LoadMeta() error {
-	triggers := c.compactionTaskMeta.GetCompactionTasks()
 	var failedTasks []*datapb.CompactionTask
-	for _, tasks := range triggers {
+	for _, tasks := range c.compactionTaskMeta.GetCompactionTasks() {
 		for _, task := range tasks {
 			if ctask.IsCompactionTaskCleaned(task) {
 				mlog.Info(context.TODO(), "compactionInspector loadMeta abandon compactionTask",
@@ -102,17 +116,16 @@ func (c *Inspector) LoadMeta() error {
 				failedTasks = append(failedTasks, task)
 				continue
 			}
+			switch {
+			case clusterProducer(task):
+				c.compactionTaskMeta.AdmitClusterProducer(task, true)
+			case isConcurrentClusterShuffle(task):
+				c.compactionTaskMeta.TrackClusterShuffle(task)
+			}
 			if t.NeedReAssignNodeID() {
-				if err = c.submitTask(t); err != nil {
-					mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, defer cleanup",
-						mlog.Int64("planID", task.GetPlanID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", task.GetState().String()),
-						mlog.Err(err),
-					)
-					failedTasks = append(failedTasks, task)
-					continue
-				}
+				// This task already owns its durable admission. A reduced
+				// configured capacity cannot discard its inputs or its group.
+				c.enqueuePending(t, true)
 				mlog.Info(context.TODO(), "compactionInspector loadMeta submitTask",
 					mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 					mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),

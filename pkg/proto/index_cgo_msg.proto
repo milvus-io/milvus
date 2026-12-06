@@ -121,6 +121,7 @@ message BuildIndexInfo {
   // External collection fields (empty for regular collections)
   string external_source = 33;
   string external_spec = 34;
+  repeated string vector_cluster_log_files = 35;
 }
 
 message StoragePluginContext {

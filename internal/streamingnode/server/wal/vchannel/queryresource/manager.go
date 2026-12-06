@@ -30,6 +30,7 @@ type Config struct {
 }
 
 type Manager struct {
+	vectorClusterHeads   vectorClusterHeads
 	chunkManager   storage.ChunkManager
 	partitionStats map[partitionStatsKey]*partitionStatsResource
 	mu             sync.Mutex
@@ -64,6 +65,7 @@ type queryViewRef struct {
 func NewManager(config Config) *Manager {
 	return &Manager{
 		chunkManager:     config.ChunkManager,
+		vectorClusterHeads:     vectorClusterHeads{cm: config.ChunkManager},
 		builders:         defaultQueryRuntimeModuleBuilders(config.Builders),
 		scheduler:        config.Scheduler,
 		dispatcher:       config.Dispatcher,
@@ -252,6 +254,7 @@ func (m *Manager) ReadRuntime(key qviews.QueryViewKey) (*ReadRuntime, bool) {
 	if !ok {
 		return nil, false
 	}
+	runtime.vectorClusterHeads = &m.vectorClusterHeads
 	runtime.partitionStats = ref.statsSnapshots
 	return runtime, true
 }
@@ -283,6 +286,7 @@ func (m *Manager) Close() {
 		_, _ = task.Result()
 	}
 	runtime.Close()
+	m.vectorClusterHeads.close()
 	m.releasing.Wait()
 }
 

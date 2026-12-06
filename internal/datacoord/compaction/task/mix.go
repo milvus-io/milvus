@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -387,7 +388,8 @@ func (t *MixCompactionTask) processCompleted() bool {
 }
 
 func (t *MixCompactionTask) resetSegmentCompacting() {
-	t.Meta.SetSegmentsCompacting(context.TODO(), t.taskProto.Load().(*datapb.CompactionTask).GetInputSegments(), false)
+	plan := t.GetTaskProto()
+	t.Meta.SetSegmentsCompacting(context.TODO(), plan.GetInputSegments(), false)
 }
 
 func (t *MixCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {
@@ -491,11 +493,12 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	if taskProto.GetType() == datapb.CompactionType_SortCompaction && len(taskProto.GetInputSegments()) == 1 {
 		{
 			m := t.Meta
-			if g := m.GetSegmentChangeGroupBySegmentID(m.CompactionContext(), taskProto.GetInputSegments()[0]); g != nil && g.AwaitCommitFence {
+			if g := m.GetSegmentChangeGroupBySegmentID(m.CompactionContext(), taskProto.GetInputSegments()[0]); g != nil && (g.AwaitCommitFence || g.HasCluster()) {
 				// Pending import rows acquire their effective timestamp at the
-				// commit fence. Their provisional file timestamps must not cause
-				// relative collection TTL to remove rows during preparation.
+				// commit fence, and staged cluster mapping outputs already
+				// filtered TTL once when computing exact live cluster_counts.
 				plan.CollectionTtl = 0
+				plan.DisableEntityTtl = true
 			}
 		}
 	}
@@ -523,20 +526,23 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("compaction task schema version %d is older than input segment %d schema version %d", taskSchemaVersion, segInfo.GetID(), segInfo.GetSchemaVersion())
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:              segID,
+			CollectionID:           segInfo.GetCollectionID(),
+			PartitionID:            segInfo.GetPartitionID(),
+			Level:                  segInfo.GetLevel(),
+			ClusterGroupId:         segInfo.GetClusterGroupId(),
+			VectorClusterLogs:      segInfo.GetVectorClusterLogs(),
+			ClusterSnapshotVersion: segInfo.GetClusterSnapshotVersion(),
+			InsertChannel:          segInfo.GetInsertChannel(),
+			FieldBinlogs:           segInfo.GetBinlogs(),
+			Field2StatslogPaths:    segInfo.GetStatslogs(),
+			Deltalogs:              segInfo.GetDeltalogs(),
+			IsSorted:               segInfo.GetIsSorted(),
+			IsSortedByNamespace:    segInfo.GetIsSortedByNamespace(),
+			StorageVersion:         segInfo.GetStorageVersion(),
+			Manifest:               segInfo.GetManifestPath(),
+			FieldLogicalSizes:      meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
+			CommitTimestamp:        segInfo.GetCommitTimestamp(),
 		})
 		segIDMap[segID] = segInfo.GetDeltalogs()
 		segments = append(segments, segInfo)
@@ -544,6 +550,11 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
 		return nil, err
+	}
+	if taskProto.GetType() == datapb.CompactionType_MixCompaction {
+		if _, err := clusterutil.MixOutputLevel(plan.GetSegmentBinlogs()); err != nil {
+			return nil, err
+		}
 	}
 
 	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, taskSchema)

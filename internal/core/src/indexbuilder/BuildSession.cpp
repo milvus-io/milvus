@@ -37,6 +37,7 @@
 #include "index/ParamUtils.h"
 #include "index/Utils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "indexbuilder/ClusterStatsInput.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "milvus-storage/common/extend_status.h"
@@ -624,6 +625,19 @@ BuildSession::NormalizeAndValidateRequest() {
     AssertInfo(!req_.staging_parent.empty(),
                "index-build staging parent is not configured");
 
+    if (!req_.vector_cluster_log_files.empty()) {
+        const auto type = field_spec_.field_type;
+        if (field_spec_.nullable ||
+            (type != DataType::VECTOR_FLOAT &&
+             type != DataType::VECTOR_FLOAT16 &&
+             type != DataType::VECTOR_BFLOAT16) ||
+            (req_.family != index::families::kVectorMem &&
+             req_.family != index::families::kVectorDisk)) {
+            ThrowInfo(DataFormatBroken,
+                      "cluster stats require a non-nullable dense vector field");
+        }
+    }
+
     if (req_.output.generation == storage::Generation::V3) {
         AssertInfo(!req_.output.packed_file_name.empty(),
                    "V3 index-build output requires a packed file name");
@@ -918,6 +932,12 @@ BuildSession::Materialize() {
                     materializer, make_materializer, "disk vector");
             }
             materializer->FinishPrimary();
+            if (!req_.vector_cluster_log_files.empty()) {
+                materializer->SetClusterData(
+                    ReadClusterStats(*file_manager_context_.chunkManagerPtr,
+                                     req_.vector_cluster_log_files,
+                                     req_.expected_rows));
+            }
             if (materializer->RequiresEngineBuild() &&
                 vector_side_input.has_value()) {
                 auto scalar_info =
@@ -950,6 +970,12 @@ BuildSession::Materialize() {
             if (!ReadDenseInput(*materializer)) {
                 materialize_primary(
                     materializer, make_materializer, "resident vector");
+            }
+            if (!req_.vector_cluster_log_files.empty()) {
+                materializer->SetClusterData(
+                    ReadClusterStats(*file_manager_context_.chunkManagerPtr,
+                                     req_.vector_cluster_log_files,
+                                     req_.expected_rows));
             }
             if (vector_side_input.has_value()) {
                 auto scalar_info =

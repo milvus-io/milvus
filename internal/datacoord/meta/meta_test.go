@@ -19,6 +19,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2805,6 +2806,72 @@ func TestCompactionCompletionRecordsSegmentCreateTsFromTaskCreateTs(t *testing.T
 		require.Equal(t, uint64(777), infos[0].GetCreateTs())
 		require.Equal(t, uint64(777), meta.GetSegment(ctx, 1).GetCreateTs())
 	})
+}
+
+// Both the single-segment deletion policy and the storage-version upgrader publish Mix results here.
+func TestMixCompactionPreservesClusteredL2(t *testing.T) {
+	prev := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(prev) })
+	ctx := context.Background()
+	for _, test := range []struct {
+		name   string
+		mutate func(*datapb.SegmentInfo, *datapb.CompactionSegment)
+		reject bool
+	}{
+		{"deletion", func(_ *datapb.SegmentInfo, _ *datapb.CompactionSegment) {}, false},
+		{"storage upgrade", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			out.StorageVersion = 3
+			out.Manifest = "files/insert_log/100/10/3@1"
+			out.VectorClusterLogs = nil
+		}, false},
+		{"mixed levels", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) {
+			s.Level = datapb.SegmentLevel_L1
+			s.ClusterGroupId, s.VectorClusterLogs = 0, nil
+		}, true},
+		{"different group", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.ClusterGroupId++ }, true},
+		{"different channel", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.InsertChannel = "other" }, true},
+		{"missing output stats", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			out.ClusterGroupId, out.VectorClusterLogs = 0, nil
+		}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := metacache.NewMetaStore(nil)
+			store.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
+			m := &Meta{Ctx: ctx, Catalog: datacoord.NewCatalog(NewMetaMemoryKV(), "", ""), MetaStore: store, Segments: NewSegmentsInfo(store)}
+			statsLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 77, EntriesNum: 3}}}}
+			first := &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, NumOfRows: 3, ClusterGroupId: 11, ClusterSnapshotVersion: 2, VectorClusterLogs: statsLogs}
+			second := proto.Clone(first).(*datapb.SegmentInfo)
+			second.ID = 2
+			outLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 88, EntriesNum: 3}}}}
+			out := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 3, ClusterGroupId: 11, ClusterSnapshotVersion: 2, VectorClusterLogs: outLogs}
+			test.mutate(second, out)
+			m.Segments.SetSegment(1, NewSegmentInfo(first))
+			m.Segments.SetSegment(2, NewSegmentInfo(second))
+			task := &datapb.CompactionTask{PlanID: 42, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{1, 2}, Channel: "ch", CollectionID: 100, PartitionID: 10, Schema: &schemapb.CollectionSchema{Version: 1}}
+			if !test.reject { // Both deletion and storage upgrades rewrite one L2.
+				task.InputSegments = []int64{1}
+				if test.name == "deletion" {
+					first.NumOfRows = 6
+					first.VectorClusterLogs[0].Binlogs[0].EntriesNum = 6
+				}
+			}
+			result, err := m.CompleteCompactionMutation(ctx, task, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{out}})
+			if test.reject {
+				require.Error(t, err)
+				require.Nil(t, m.GetSegment(ctx, 3))
+				require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1).GetState())
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			seg := m.GetSegment(ctx, 3)
+			require.Equal(t, datapb.SegmentLevel_L2, seg.GetLevel())
+			require.EqualValues(t, 3, seg.GetNumOfRows())
+			require.True(t, clusterutil.SameClusterGroup(out, seg))
+			require.EqualValues(t, 2, seg.GetClusterSnapshotVersion())
+			require.Equal(t, out.GetStorageVersion(), seg.GetStorageVersion())
+		})
+	}
 }
 
 func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing.T) {

@@ -19,18 +19,18 @@ package analyze
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 type AnalyzeInspector struct {
-	mt          *meta.Meta
-	analyzeMeta *AnalyzeMeta
-
-	scheduler task.GlobalScheduler
+	ctx                context.Context
+	mt                 *meta.Meta
+	analyzeMeta        *AnalyzeMeta
+	scheduler          task.GlobalScheduler
+	onStatsTaskChanged func()
 }
 
 func NewAnalyzeInspector(ctx context.Context,
@@ -39,18 +39,24 @@ func NewAnalyzeInspector(ctx context.Context,
 	scheduler task.GlobalScheduler,
 ) *AnalyzeInspector {
 	return &AnalyzeInspector{
+		ctx:         ctx,
 		mt:          mt,
 		analyzeMeta: analyzeMeta,
 		scheduler:   scheduler,
 	}
 }
 
+// SetOnStatsTaskComplete registers a wakeup callback invoked when a reloaded
+// RefreshStats or MeasureClusterScore task reaches a terminal state.
+func (ai *AnalyzeInspector) SetOnStatsTaskComplete(fn func()) {
+	ai.onStatsTaskChanged = fn
+}
+
 func (ai *AnalyzeInspector) Start() {
 	ai.reloadFromMeta()
 }
 
-func (ai *AnalyzeInspector) Stop() {
-}
+func (ai *AnalyzeInspector) Stop() {}
 
 func (ai *AnalyzeInspector) reloadFromMeta() {
 	analyzeTasks := ai.analyzeMeta.GetAllTasks()
@@ -60,10 +66,13 @@ func (ai *AnalyzeInspector) reloadFromMeta() {
 			t.GetState() != indexpb.JobState_JobStateInProgress {
 			continue
 		}
-		ai.scheduler.Enqueue(NewAnalyzeTask(
-			proto.Clone(t).(*indexpb.AnalyzeTask),
-			ai.mt,
-			ai.analyzeMeta,
-		))
+		at := NewAnalyzeTask(t, ai.mt, ai.analyzeMeta)
+		if t.GetMode() == clusteringpb.AnalyzeMode_VectorClusterRefresh || t.GetMode() == clusteringpb.AnalyzeMode_VectorClusterScore {
+			if ai.onStatsTaskChanged != nil {
+				cb := ai.onStatsTaskChanged
+				at.SetOnComplete(func(_ *indexpb.AnalyzeTask) { cb() })
+			}
+		}
+		ai.scheduler.Enqueue(at)
 	}
 }

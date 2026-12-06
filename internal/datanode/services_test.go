@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -976,12 +977,25 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 	})
 
 	s.Run("create analyze task", func() {
+		analyzeReq := &workerpb.AnalyzeRequest{
+			ClusterID:     "cluster-0",
+			TaskID:        100,
+			CollectionID:  1,
+			PartitionID:   2,
+			FieldID:       101,
+			FieldType:     schemapb.DataType_FloatVector,
+			Dim:           8,
+			Mode:          clusteringpb.AnalyzeMode_VectorClusterTrain,
+			StorageConfig: &indexpb.StorageConfig{RootPath: s.T().TempDir(), StorageType: "local"},
+		}
+		payload, err := proto.Marshal(analyzeReq)
+		s.NoError(err)
 		req := &workerpb.CreateTaskRequest{
 			Properties: map[string]string{
 				taskcommon.ClusterIDKey: "cluster-0",
 				taskcommon.TypeKey:      taskcommon.Analyze,
 			},
-			Payload: []byte{},
+			Payload: payload,
 		}
 		status, err := s.node.CreateTask(s.ctx, req)
 		s.NoError(merr.CheckRPCCall(status, err))

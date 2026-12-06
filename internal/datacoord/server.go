@@ -930,8 +930,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// ShowCollections walk this replaced did.
 	// Resolve interrupted group writes before RecoverManager projects any
 	// SegmentMeta or starts its asynchronous recompute worker.
+	pendingTransforms := dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+		return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
+	})
 	if err := meta.RetrySegmentChangeRecovery(s.ctx, func() error {
-		return recoveredMeta.ReconcileSegmentChangeGroups(s.ctx, s.allocator, s.dataViewCollectionRecoveryValidator)
+		return recoveredMeta.ReconcileSegmentChangeGroups(s.ctx, s.allocator, s.dataViewCollectionRecoveryValidator, pendingTransforms)
 	}); err != nil {
 		return err
 	}
@@ -958,12 +961,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
 			collectionVChannels,
+			dataview.WithClusterScopeValidator(recoveredMeta.ClusterScopeLive),
 			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
 				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
 			}),
-			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
-				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
-			}),
+			pendingTransforms,
 		)
 		if err != nil {
 			return err
@@ -1051,6 +1053,9 @@ func (s *Server) watchCollectionAlters() {
 func (s *Server) initAnalyzeInspector() {
 	if s.analyzeInspector == nil {
 		s.analyzeInspector = analyze.NewAnalyzeInspector(s.ctx, s.meta, s.analyzeMeta, s.globalScheduler)
+		if mgr, ok := s.compactionTriggerManager.(*compaction.CompactionTriggerManager); ok {
+			s.analyzeInspector.SetOnStatsTaskComplete(mgr.SignalClusterMaintenance)
+		}
 	}
 }
 
@@ -1102,8 +1107,13 @@ func (s *Server) initCompaction() error {
 		return err
 	}
 	s.compactionInspector = cph
-	s.compactionTriggerManager = compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
-	s.compactionTriggerManager.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	triggerMgr := compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
+	triggerMgr.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	triggerMgr.SetClusterAnalyze(s.analyzeMeta, s.globalScheduler)
+	if s.analyzeInspector != nil {
+		s.analyzeInspector.SetOnStatsTaskComplete(triggerMgr.SignalClusterMaintenance)
+	}
+	s.compactionTriggerManager = triggerMgr
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
 	return nil
 }

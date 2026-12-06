@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"sort"
 	"strconv"
 	"sync"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
@@ -235,6 +237,69 @@ func newCompactionSegmentRecordReader(ctx context.Context, segment *datapb.Compa
 	return newCompactionSegmentRecordReaderWithFields(ctx, segment, schema, storageConfig, existingFields, opts...)
 }
 
+func resolveSegmentClusterFieldID(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs) int64 {
+	if len(segment.GetVectorClusterLogs()) > 0 && segment.GetVectorClusterLogs()[0].GetFieldID() > 0 {
+		return segment.GetVectorClusterLogs()[0].GetFieldID()
+	}
+	if f := clustering.ResolveExistingClusteringKeyField(schema); f != nil {
+		return f.GetFieldID()
+	}
+	return 0
+}
+
+func hasVectorClusterOwnership(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs) bool {
+	if !clusterutil.HasClusterOwnership(segment) {
+		return false
+	}
+	fieldID := resolveSegmentClusterFieldID(schema, segment)
+	field := typeutil.GetField(schema, fieldID)
+	if field == nil {
+		return len(segment.GetVectorClusterLogs()) > 0
+	}
+	return clusterutil.IsVectorClusterDataType(field.GetDataType())
+}
+
+func attachCompactionClusterRows(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema, reader storage.RecordReader, openErr error, opts []storage.RwOption) (storage.RecordReader, error) {
+	if openErr != nil {
+		return nil, openErr
+	}
+	if !hasVectorClusterOwnership(schema, segment) {
+		return reader, nil
+	}
+	clusterFieldID := resolveSegmentClusterFieldID(schema, segment)
+	if clusterFieldID <= 0 || segment.GetClusterGroupId() <= 0 {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on compaction segment %d", segment.GetSegmentID())
+	}
+	cfg := storage.GetStorageConfig(opts...)
+	root := cfg.GetRootPath()
+	base := ""
+	if manifest := segment.GetManifest(); manifest != "" {
+		var err error
+		base, _, err = packed.UnmarshalManifestPath(manifest)
+		if err != nil {
+			reader.Close()
+			return nil, err
+		}
+	}
+	paths, rows, err := packed.NewStatsResolver(segment.GetManifest(), cfg).
+		WithVectorClusterLogs(segment.GetVectorClusterLogs()).
+		VectorClusterLogs(clusterFieldID, root, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID())
+	if err != nil {
+		reader.Close()
+		return nil, err
+	}
+	if !metautil.MatchesVectorClusterLogPaths(root, base, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), clusterFieldID, paths) {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("foreign row statistics for segment %d", segment.GetSegmentID())
+	}
+	wrapped, err := storage.WithVectorClusterLogReader(ctx, reader, clusterFieldID, segment.GetClusterGroupId(), paths, rows, opts...)
+	if err != nil {
+		reader.Close()
+	}
+	return wrapped, err
+}
+
 func newTextDecodedCompactionSegmentRecordReader(
 	ctx context.Context,
 	segment *datapb.CompactionSegmentBinlogs,
@@ -258,6 +323,7 @@ func newTextDecodedCompactionSegmentRecordReader(
 		textColumnConfigs,
 		append(opts, storage.WithPresentFields(existingFields))...,
 	)
+	reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 	return reader, existingFields, err
 }
 
@@ -343,6 +409,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 		// manifest); hand it over so the reader does not re-open the manifest.
 		reader, err := storage.NewManifestRecordReader(ctx, segment.GetManifest(), readSchema,
 			append(opts, storage.WithPresentFields(existingFields))...)
+		reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 		return reader, existingFields, err
 	}
 
@@ -369,6 +436,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 	// struct sub-fields that were dropped since the segment was written.
 	opts = append(opts, storage.WithPresentFields(existingFields))
 	reader, err := storage.NewBinlogRecordReader(ctx, fieldBinlogs, readSchema, opts...)
+	reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 	return reader, existingFields, err
 }
 

@@ -23,6 +23,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -343,6 +344,16 @@ func (sched *TaskScheduler) releaseResources(task Task) {
 	sched.pendingTasks = slices.DeleteFunc(sched.pendingTasks, func(t pendingTask) bool { return t.task == task })
 }
 
+func stateFromTaskError(t Task, err error) indexpb.JobState {
+	if merr.IsSegcoreAllocationFailure(err) || errors.Is(err, syscall.ENOMEM) ||
+		errors.Is(err, merr.ErrServiceMemoryLimitExceeded) || errors.Is(err, merr.KnowhereError) {
+		if _, ok := t.(*analyzeTask); ok {
+			return indexpb.JobState_JobStateFailed
+		}
+	}
+	return getStateFromError(err)
+}
+
 func getStateFromError(err error) indexpb.JobState {
 	if errors.Is(err, errCancel) {
 		return indexpb.JobState_JobStateRetry
@@ -462,7 +473,7 @@ func (sched *TaskScheduler) finishTask(exec *taskExecution, err error) {
 	}
 	state, reason := indexpb.JobState_JobStateFinished, ""
 	if err != nil {
-		state, reason = getStateFromError(err), err.Error()
+		state, reason = stateFromTaskError(t, err), err.Error()
 		mlog.Warn(t.Ctx(), "process task failed", mlog.String("task", t.Name()), mlog.Err(err))
 	}
 	if exec.indexTask != nil {

@@ -56,7 +56,8 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 		}
 		switch g.Source {
 		case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-			model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
+			model.SegmentChangeSourceClustering, model.SegmentChangeSourceClusterShuffle,
+			model.SegmentChangeSourceForceMerge,
 			model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
 			needsCompactionTasks = true
 		}

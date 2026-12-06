@@ -417,6 +417,7 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 // small batch size will cause write performance degradation. To work around this issue, we accumulate
 // records and write them in batches. This requires additional memory copy.
 type RecordBuilder struct {
+	clusterData *VectorClusterRecordData
 	fields      []*schemapb.FieldSchema
 	arrowFields []arrow.Field
 	builders    []array.Builder
@@ -475,6 +476,9 @@ func (b *RecordBuilder) Append(rec Record, start, end int) error {
 		// Empty ranges still validate defaults, but must not read columns or
 		// change the row count.
 		return b.prepareAppendDefaults()
+	}
+	if err := b.appendClusterRows(rec, start, end); err != nil {
+		return err
 	}
 	if b.columns == nil {
 		b.columns = make([]arrow.Array, len(b.fields))
@@ -540,10 +544,15 @@ func (b *RecordBuilder) GetMemorySize() uint64 {
 	// Count allocated Arrow buffers, including null slots, validity/offset
 	// buffers and spare capacity. Payload bytes alone can severely undercount
 	// wide nullable schemas. This excludes batches already handed to writers.
-	return uint64(b.allocator.size.Load())
+	n := uint64(b.allocator.size.Load())
+	if d := b.clusterData; d != nil {
+		n += uint64(cap(d.Stats.ClusterIDs))*8 + uint64(cap(d.Stats.Distances))*4
+	}
+	return n
 }
 
 func (b *RecordBuilder) Release() {
+	b.clusterData = nil
 	for _, builder := range b.builders {
 		builder.Release()
 	}
@@ -578,6 +587,11 @@ func (b *RecordBuilder) Build() Record {
 		dataType := builder.Type()
 		builder.Release()
 		b.builders[i] = array.NewBuilder(b.allocator, dataType)
+	}
+	if b.clusterData != nil {
+		data := b.clusterData
+		b.clusterData = nil
+		return &clusterRecord{Record: rec, data: data}
 	}
 	return rec
 }

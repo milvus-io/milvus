@@ -1726,6 +1726,192 @@ func (_c *MockCluster_QueryStats_Call) RunAndReturn(run func(int64, *workerpb.Qu
 	return _c
 }
 
+// CreateVectorClusterRefresh provides a mock function with given fields: nodeID, in, collectionID, resource
+func (_m *MockCluster) CreateVectorClusterRefresh(nodeID int64, in *workerpb.VectorClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, collectionID, resource)
+	if len(ret) == 0 {
+		panic("no return value specified for CreateVectorClusterRefresh")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *workerpb.VectorClusterRefreshRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, collectionID, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_CreateVectorClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) CreateVectorClusterRefresh(nodeID interface{}, in interface{}, collectionID interface{}, resource interface{}) *MockCluster_CreateVectorClusterRefresh_Call {
+	return &MockCluster_CreateVectorClusterRefresh_Call{Call: _e.mock.On("CreateVectorClusterRefresh", nodeID, in, collectionID, resource)}
+}
+
+func (_c *MockCluster_CreateVectorClusterRefresh_Call) Return(_a0 error) *MockCluster_CreateVectorClusterRefresh_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+// QueryVectorClusterRefresh provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryVectorClusterRefresh(nodeID int64, taskID int64) (*workerpb.VectorClusterRefreshResult, error) {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for QueryVectorClusterRefresh")
+	}
+	var r0 *workerpb.VectorClusterRefreshResult
+	var r1 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*workerpb.VectorClusterRefreshResult, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *workerpb.VectorClusterRefreshResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*workerpb.VectorClusterRefreshResult)
+	}
+	if rf, ok := ret.Get(1).(func(int64, int64) error); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockCluster_QueryVectorClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) QueryVectorClusterRefresh(nodeID interface{}, taskID interface{}) *MockCluster_QueryVectorClusterRefresh_Call {
+	return &MockCluster_QueryVectorClusterRefresh_Call{Call: _e.mock.On("QueryVectorClusterRefresh", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryVectorClusterRefresh_Call) Return(_a0 *workerpb.VectorClusterRefreshResult, _a1 error) *MockCluster_QueryVectorClusterRefresh_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+// DropVectorClusterRefresh provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropVectorClusterRefresh(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for DropVectorClusterRefresh")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_DropVectorClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) DropVectorClusterRefresh(nodeID interface{}, taskID interface{}) *MockCluster_DropVectorClusterRefresh_Call {
+	return &MockCluster_DropVectorClusterRefresh_Call{Call: _e.mock.On("DropVectorClusterRefresh", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropVectorClusterRefresh_Call) Return(_a0 error) *MockCluster_DropVectorClusterRefresh_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+// CreateVectorClusterScore provides a mock function with given fields: nodeID, in, collectionID, resource
+func (_m *MockCluster) CreateVectorClusterScore(nodeID int64, in *workerpb.VectorClusterScoreRequest, collectionID int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, collectionID, resource)
+	if len(ret) == 0 {
+		panic("no return value specified for CreateVectorClusterScore")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *workerpb.VectorClusterScoreRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, collectionID, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_CreateVectorClusterScore_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) CreateVectorClusterScore(nodeID interface{}, in interface{}, collectionID interface{}, resource interface{}) *MockCluster_CreateVectorClusterScore_Call {
+	return &MockCluster_CreateVectorClusterScore_Call{Call: _e.mock.On("CreateVectorClusterScore", nodeID, in, collectionID, resource)}
+}
+
+func (_c *MockCluster_CreateVectorClusterScore_Call) Return(_a0 error) *MockCluster_CreateVectorClusterScore_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+// QueryVectorClusterScore provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryVectorClusterScore(nodeID int64, taskID int64) (*workerpb.VectorClusterScoreResult, error) {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for QueryVectorClusterScore")
+	}
+	var r0 *workerpb.VectorClusterScoreResult
+	var r1 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*workerpb.VectorClusterScoreResult, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *workerpb.VectorClusterScoreResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*workerpb.VectorClusterScoreResult)
+	}
+	if rf, ok := ret.Get(1).(func(int64, int64) error); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockCluster_QueryVectorClusterScore_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) QueryVectorClusterScore(nodeID interface{}, taskID interface{}) *MockCluster_QueryVectorClusterScore_Call {
+	return &MockCluster_QueryVectorClusterScore_Call{Call: _e.mock.On("QueryVectorClusterScore", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryVectorClusterScore_Call) Return(_a0 *workerpb.VectorClusterScoreResult, _a1 error) *MockCluster_QueryVectorClusterScore_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+// DropVectorClusterScore provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropVectorClusterScore(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for DropVectorClusterScore")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_DropVectorClusterScore_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) DropVectorClusterScore(nodeID interface{}, taskID interface{}) *MockCluster_DropVectorClusterScore_Call {
+	return &MockCluster_DropVectorClusterScore_Call{Call: _e.mock.On("DropVectorClusterScore", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropVectorClusterScore_Call) Return(_a0 error) *MockCluster_DropVectorClusterScore_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
 // NewMockCluster creates a new instance of MockCluster. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockCluster(t interface {

@@ -193,9 +193,10 @@ func (s *cSegmentImpl) Search(ctx context.Context, searchReq *SearchRequest) (*S
 		physicalTimeUs = physicalTimeMs * 1000
 	}
 
+	hints := flattenClusterSearchHints(searchReq.clusterHints[s.id], searchReq.GetNumOfQuery())
 	future := cgo.Async(ctx,
 		func() cgo.CFuturePtr {
-			return (cgo.CFuturePtr)(C.AsyncSearch(
+			return (cgo.CFuturePtr)(C.AsyncSearchWithClusterHints(
 				traceCtx.ctx,
 				s.ptr,
 				searchReq.plan.cSearchPlan,
@@ -206,6 +207,10 @@ func (s *cSegmentImpl) Search(ctx context.Context, searchReq *SearchRequest) (*S
 				C.uint64_t(physicalTimeUs),
 				C.bool(searchReq.filterOnly),
 				C.bool(searchReq.enableExprCache),
+				C.int64_t(hints.rows), C.int64_t(hints.field),
+				(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(hints.presence))), C.int64_t(len(hints.presence)),
+				(*C.int64_t)(unsafe.Pointer(unsafe.SliceData(hints.boundaries))),
+				(*C.int64_t)(unsafe.Pointer(unsafe.SliceData(hints.ids))), C.int64_t(len(hints.ids)),
 			))
 		},
 		cgo.WithName("search"),

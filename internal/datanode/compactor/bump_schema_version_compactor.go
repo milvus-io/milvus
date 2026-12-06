@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	sio "io"
 	"path"
 	"time"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -655,16 +657,19 @@ func (t *bumpSchemaVersionCompactionTask) runSchemaVersionBumpOnly() *datapb.Com
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
-				SegmentID:           segment.GetSegmentID(),
-				NumOfRows:           t.plan.GetTotalRows(),
-				InsertLogs:          segment.GetFieldBinlogs(),
-				Field2StatslogPaths: segment.GetField2StatslogPaths(),
-				Deltalogs:           segment.GetDeltalogs(),
-				Channel:             segment.GetInsertChannel(),
-				StorageVersion:      segment.GetStorageVersion(),
-				Manifest:            segment.GetManifest(),
-				BaseManifest:        segment.GetManifest(),
-				ExpirQuantiles:      segment.GetExpirQuantiles(),
+				SegmentID:              segment.GetSegmentID(),
+				ClusterGroupId:         segment.GetClusterGroupId(),
+				VectorClusterLogs:      segment.GetVectorClusterLogs(),
+				ClusterSnapshotVersion: segment.GetClusterSnapshotVersion(),
+				NumOfRows:              t.plan.GetTotalRows(),
+				InsertLogs:             segment.GetFieldBinlogs(),
+				Field2StatslogPaths:    segment.GetField2StatslogPaths(),
+				Deltalogs:              segment.GetDeltalogs(),
+				Channel:                segment.GetInsertChannel(),
+				StorageVersion:         segment.GetStorageVersion(),
+				Manifest:               segment.GetManifest(),
+				BaseManifest:           segment.GetManifest(),
+				ExpirQuantiles:         segment.GetExpirQuantiles(),
 				// Schema-version-bump-only path doesn't rewrite data —
 				// the receiver Clones oldSegment and only updates
 				// SchemaVersion/Binlogs/StorageVersion/ManifestPath, so
@@ -706,6 +711,13 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err := t.initLOBCompactionContext(t.ctx); err != nil {
 		return nil, err
 	}
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) == nil {
+		cloned := proto.Clone(segment).(*datapb.CompactionSegmentBinlogs)
+		cloned.ClusterGroupId = 0
+		cloned.VectorClusterLogs = nil
+		cloned.ClusterSnapshotVersion = 0
+		segment = cloned
+	}
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
 	if err != nil {
 		return nil, err
@@ -722,6 +734,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			storage.WithVersion(segment.GetStorageVersion()),
 			storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		)
+		reader, err = attachCompactionClusterRows(t.ctx, segment, t.plan.GetSchema(), reader, err, []storage.RwOption{storage.WithDownloader(t.chunkManager.MultiRead), storage.WithStorageConfig(t.compactionParams.StorageConfig)})
 	} else {
 		reader, _, err = newCompactionSegmentRecordReaderWithFields(t.ctx, segment, t.plan.GetSchema(), t.compactionParams.StorageConfig, existingFields,
 			storage.WithCollectionID(collectionID),
@@ -768,6 +781,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		// Existing TEXT columns arrive from the reader as encoded binary LOB refs;
 		// tell the writer to write them via the physical binary schema unchanged.
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
+	}
+	if hasVectorClusterOwnership(t.plan.GetSchema(), segment) {
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
 	}
 	writer, err := storage.NewBinlogRecordWriter(t.ctx,
 		collectionID,
@@ -884,16 +900,28 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		return nil, err
 	}
 
+	clusterStats := storage.GetWriterVectorClusterLogs(writer)
+	clusterGroupID := clusterStats.GetGroupID()
+	var clusterSnapVer int64
+	if clusterStats != nil {
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	} else if clusterutil.HasClusterOwnership(segment) {
+		clusterGroupID = segment.GetClusterGroupId()
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	}
 	resultSegment := &datapb.CompactionSegment{
-		SegmentID:           newSegmentID,
-		NumOfRows:           writtenRows,
-		InsertLogs:          sortedInsertLogs,
-		Channel:             segment.GetInsertChannel(),
-		StorageVersion:      segment.GetStorageVersion(),
-		Manifest:            manifestPath,
-		ExpirQuantiles:      expirQuantiles,
-		IsSorted:            segment.GetIsSorted(),
-		IsSortedByNamespace: segment.GetIsSortedByNamespace(),
+		ClusterGroupId:         clusterGroupID,
+		VectorClusterLogs:      clusterStats.GetStatsLogs(),
+		ClusterSnapshotVersion: clusterSnapVer,
+		SegmentID:              newSegmentID,
+		NumOfRows:              writtenRows,
+		InsertLogs:             sortedInsertLogs,
+		Channel:                segment.GetInsertChannel(),
+		StorageVersion:         segment.GetStorageVersion(),
+		Manifest:               manifestPath,
+		ExpirQuantiles:         expirQuantiles,
+		IsSorted:               segment.GetIsSorted(),
+		IsSortedByNamespace:    segment.GetIsSortedByNamespace(),
 		// Stats: insert aggregates from the freshly emitted insert logs,
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the
@@ -1461,12 +1489,22 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		}
 	}
 
+	var clusterGroupID, clusterSnapVer int64
+	var clusterStatsLogs []*datapb.FieldBinlog
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) != nil {
+		clusterGroupID = segment.GetClusterGroupId()
+		clusterStatsLogs = segment.GetVectorClusterLogs()
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	}
 	ret := &datapb.CompactionPlanResult{
 		PlanID: t.plan.GetPlanID(),
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
 				SegmentID:                 segmentID,
+				ClusterGroupId:            clusterGroupID,
+				VectorClusterLogs:         clusterStatsLogs,
+				ClusterSnapshotVersion:    clusterSnapVer,
 				NumOfRows:                 totalRows,
 				InsertLogs:                newInsertLogs,
 				Channel:                   segment.GetInsertChannel(),

@@ -43,14 +43,17 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -151,6 +154,8 @@ type Meta struct {
 	stagedSegmentToGroup     map[int64]int64
 	supersededSegmentToGroup map[int64]int64
 	segmentChangeSuccessors  map[int64]int
+
+	clusterScores *VectorClusterScoreCache
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -279,6 +284,7 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 		return nil, loadErr
 	}
 	mt.segmentChangeGroups = scg
+	mt.initClusterScores()
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
@@ -801,7 +807,8 @@ func (m *Meta) UpdateSegment(segmentID int64, operators ...SegmentOperator) erro
 }
 
 type UpdateSegmentPack struct {
-	Meta *Meta
+	clusterState *model.ClusterChangeState
+	Meta         *Meta
 	// locks, if not nil, takes the writer lock of each segment the pack reads.
 	locks    *segmentLockSet
 	Segments map[int64]*SegmentInfo
@@ -2659,7 +2666,7 @@ func getCompactionFallbackPositions(compactFromSegInfos []*SegmentInfo) (fallbac
 	return fallbackStart, fallbackDml
 }
 
-func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
+func (m *Meta) clusterCompactionOutputs(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, []*SegmentInfo, error) {
 	compactFromSegIDs := make([]int64, 0)
 	compactFromSegInfos := make([]*SegmentInfo, 0)
 	compactToSegInfos := make([]*SegmentInfo, 0)
@@ -2667,7 +2674,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil {
-			return nil, merr.WrapErrSegmentNotFound(segmentID)
+			return nil, nil, merr.WrapErrSegmentNotFound(segmentID)
 		}
 
 		// Re-validate segment health to prevent race condition with drop collection
@@ -2677,7 +2684,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 				mlog.Int64("planID", t.GetPlanID()),
 				mlog.Int64("segmentID", segmentID),
 				mlog.String("state", segment.GetState().String()))
-			return nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
+			return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
 		}
 
 		cloned := segment.Clone()
@@ -2691,19 +2698,19 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	for _, seg := range result.GetSegments() {
 		// Clustering keeps its inputs live, so a retry can reach this path
 		// after its output (or a later revision of it) was persisted.
-		if existing := m.Segments.GetSegment(seg.GetSegmentID()); existing != nil && existing.GetStorageVersion() == storage.StorageV3 && existing.GetManifestPath() != "" {
+		if existing := m.Segments.GetSegment(seg.GetSegmentID()); t.GetAnalyzeMode() == clusteringpb.AnalyzeMode_AnalyzeModeUnspecified && existing != nil && existing.GetStorageVersion() == storage.StorageV3 && existing.GetManifestPath() != "" {
 			if !segmentIDSetEqual(existing.GetCompactionFrom(), compactFromSegIDs) || existing.GetNumOfRows() != seg.GetNumOfRows() {
-				return nil, merr.WrapErrDataIntegrityMsg("conflicting clustering output for segment %d", seg.GetSegmentID())
+				return nil, nil, merr.WrapErrDataIntegrityMsg("conflicting clustering output for segment %d", seg.GetSegmentID())
 			}
 			cmp, err := packed.CompareManifestPath(seg.GetManifest(), existing.GetManifestPath())
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if cmp > 0 {
-				return nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
+				return nil, nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
 			}
 			if err := checkCompactionFieldSizeReplay(existing.SegmentInfo, seg); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
@@ -2719,6 +2726,14 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
 			Binlogs:                     seg.GetInsertLogs(),
 			Statslogs:                   seg.GetField2StatslogPaths(),
+			ClusterGroupId:              seg.GetClusterGroupId(),
+			VectorClusterLogs:           compactResultClusterStatsLogs(seg),
+			ClusterSnapshotVersion:      seg.GetClusterSnapshotVersion(),
+			IsSorted:                    seg.GetIsSorted(),
+			IsSortedByNamespace:         seg.GetIsSortedByNamespace(),
+			Bm25Statslogs:               seg.GetBm25Logs(),
+			TextStatsLogs:               seg.GetTextStatsLogs(),
+			Deltalogs:                   seg.GetDeltalogs(),
 			CreatedByCompaction:         true,
 			CompactionFrom:              compactFromSegIDs,
 			TransformStartAfterTimetick: MinSegmentTransformStart(compactFromSegInfos),
@@ -2740,11 +2755,99 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 		// are populated correctly there (the compactor sees the stats
 		// blob size); the receiver does not recompute.
 		if err := m.installReportedStats(segmentInfo, seg.GetStats()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		segment := NewSegmentInfo(segmentInfo)
 		newOutputs = append(newOutputs, segment)
 		compactToSegInfos = append(compactToSegInfos, segment)
+	}
+	return compactToSegInfos, newOutputs, nil
+}
+
+// StageClusterCompactionResult creates the post-hoc SegmentChangeGroup once
+// after a ClusterCompaction or ClusterShuffleCompaction worker succeeds.
+func (m *Meta) StageClusterCompactionResult(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (*model.SegmentChangeGroup, error) {
+	if result.GetPlanID() != t.GetPlanID() || result.GetState() != datapb.CompactionTaskState_completed {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster worker result for plan %d", t.GetPlanID())
+	}
+	outputs, _, err := m.clusterCompactionOutputs(t, result)
+	if err != nil {
+		return nil, err
+	}
+	isShuffle := t.GetType() == datapb.CompactionType_ClusterShuffleCompaction
+	source := model.SegmentChangeSourceClustering
+	kind := model.ClusterChangeKindTopologyReplace
+	var topoVer int64
+	var publishedSnap *clusteringpb.ClusterSnapshotRef
+	if isShuffle {
+		source = model.SegmentChangeSourceClusterShuffle
+		kind = model.ClusterChangeKindShuffle
+		topoVer = clusterutil.EffectiveRefTopologyVersion(t.GetExpectedSnapshot())
+	} else {
+		if result.GetClusterSnapshotDecided() {
+			publishedSnap = result.GetPublishedClusterSnapshot()
+		} else {
+			publishedSnap = t.GetCandidateSnapshot()
+		}
+		if publishedSnap != nil {
+			topoVer = clusterutil.EffectiveRefTopologyVersion(publishedSnap)
+		}
+	}
+	expectedSnap := t.GetExpectedSnapshot()
+	if expectedSnap != nil {
+		expectedSnap = proto.Clone(expectedSnap).(*clusteringpb.ClusterSnapshotRef)
+	}
+	if publishedSnap != nil {
+		publishedSnap = proto.Clone(publishedSnap).(*clusteringpb.ClusterSnapshotRef)
+	}
+	g := &model.SegmentChangeGroup{
+		GroupID:              t.GetPlanID(),
+		SourceJobID:          t.GetPlanID(),
+		Source:               source,
+		CollectionID:         t.GetCollectionID(),
+		PartitionID:          t.GetPartitionID(),
+		VChannel:             t.GetChannel(),
+		SupersededSegmentIDs: append([]int64(nil), t.GetInputSegments()...),
+		Cluster: &model.ClusterChangeState{
+			Kind:            kind,
+			TopologyVersion: topoVer,
+			ClusterScope: &clusteringpb.ClusterScope{
+				CollectionId: t.GetCollectionID(),
+				PartitionId:  t.GetPartitionID(),
+				Channel:      t.GetChannel(),
+				FieldId:      t.GetClusteringKeyField().GetFieldID(),
+			},
+			ExpectedSnapshot:  expectedSnap,
+			PublishedSnapshot: publishedSnap,
+			RepairGroupIDs:    append([]int64(nil), t.GetVectorRepairGroupIds()...),
+		},
+	}
+	for _, out := range outputs {
+		g.NewSegmentIDs = append(g.NewSegmentIDs, out.GetID())
+		out.IsInvisible = true
+	}
+	if existing := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID); existing != nil {
+		return existing, nil
+	}
+	staged, _, err := m.StageAdmittedChange(ctx, g, true, func(pack *UpdateSegmentPack) bool {
+		for _, out := range outputs {
+			pack.Segments[out.GetID()] = out.Clone()
+			pack.Increments[out.GetID()] = metastore.BinlogsIncrement{Segment: out.SegmentInfo}
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range t.GetInputSegments() {
+		m.Segments.SetIsCompacting(id, true)
+	}
+	return staged, nil
+}
+func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
+	compactToSegInfos, newOutputs, err := m.clusterCompactionOutputs(t, result)
+	if err != nil {
+		return nil, err
 	}
 	if len(newOutputs) == 0 {
 		return compactToSegInfos, nil
@@ -2811,12 +2914,26 @@ func (m *Meta) completeMixCompactionMutation(
 	if t.GetSchema() == nil {
 		return nil, merr.WrapErrIllegalCompactionPlan("mix compaction task schema is nil")
 	}
+	outputLevel, err := clusterutil.MixOutputLevel(compactFromSegInfos)
+	if err != nil {
+		return nil, err
+	}
+	source := compactFromSegInfos[0]
+	if !clusterutil.HasClusterOwnership(source) {
+		outputLevel = datapb.SegmentLevel_L1
+	}
+	if clusterutil.HasClusterOwnership(source) && (source.GetCollectionID() != t.GetCollectionID() || source.GetPartitionID() != t.GetPartitionID() || source.GetInsertChannel() != t.GetChannel()) {
+		return nil, merr.WrapErrDataIntegrityMsg("Mix task %d does not own the input cluster scope", t.GetPlanID())
+	}
 	outputSchemaVersion := t.GetSchema().GetVersion()
 
 	fallbackStart, fallbackDml := getCompactionFallbackPositions(compactFromSegInfos)
 
 	compactToSegments := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
+		if err := clusterutil.ValidateMixOutputCluster(compactFromSegInfos[0], compactToSegment, compactToSegment.GetNumOfRows(), compactToSegment.GetManifest() != ""); err != nil {
+			return nil, err
+		}
 		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
@@ -2828,6 +2945,9 @@ func (m *Meta) completeMixCompactionMutation(
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
 			Binlogs:                     compactToSegment.GetInsertLogs(),
 			Statslogs:                   compactToSegment.GetField2StatslogPaths(),
+			ClusterGroupId:              compactToSegment.GetClusterGroupId(),
+			VectorClusterLogs:           compactResultClusterStatsLogs(compactToSegment),
+			ClusterSnapshotVersion:      compactToSegment.GetClusterSnapshotVersion(),
 			Deltalogs:                   compactToSegment.GetDeltalogs(),
 			Bm25Statslogs:               compactToSegment.GetBm25Logs(),
 			TextStatsLogs:               compactToSegment.GetTextStatsLogs(),
@@ -2836,7 +2956,7 @@ func (m *Meta) completeMixCompactionMutation(
 			TransformStartAfterTimetick: MinSegmentTransformStart(compactFromSegInfos),
 			LastExpireTime:              tsoutil.ComposeTSByTime(time.Unix(t.GetStartTime(), 0)),
 			CreateTs:                    compactionTaskCreateTS(t),
-			Level:                       datapb.SegmentLevel_L1,
+			Level:                       outputLevel,
 			StorageVersion:              compactToSegment.GetStorageVersion(),
 			StartPosition:               startPos,
 			DmlPosition:                 dmlPos,
@@ -3380,6 +3500,9 @@ func (m *Meta) CompleteSortCompactionMutation(
 		NumOfRows:                   resultSegment.GetNumOfRows(),
 		Binlogs:                     resultSegment.GetInsertLogs(),
 		Statslogs:                   resultSegment.GetField2StatslogPaths(),
+		ClusterGroupId:              resultSegment.GetClusterGroupId(),
+		VectorClusterLogs:           compactResultClusterStatsLogs(resultSegment),
+		ClusterSnapshotVersion:      resultSegment.GetClusterSnapshotVersion(),
 		TextStatsLogs:               resultSegment.GetTextStatsLogs(),
 		Bm25Statslogs:               resultSegment.GetBm25Logs(),
 		Deltalogs:                   resultSegment.GetDeltalogs(),
@@ -3406,7 +3529,10 @@ func (m *Meta) CompleteSortCompactionMutation(
 		segment.DroppedAt = uint64(time.Now().UnixNano())
 		mlog.Info(m.Ctx, "drop segment due to 0 rows", mlog.Int64("segmentID", segment.GetID()))
 	}
-	if handled, err := m.completeGroupSortLocked(t, segment); handled {
+	if err := clusterutil.ValidateMixOutputCluster(oldSegment, resultSegment, resultSegment.GetNumOfRows(), resultSegment.GetManifest() != ""); err != nil {
+		return nil, err
+	}
+	if handled, err := m.completeGroupSortLocked(t, segment, resultSegment); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -3565,6 +3691,14 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 			mlog.Int32("oldSchemaVersion", oldSegment.GetSchemaVersion()),
 			mlog.Int32("newSchemaVersion", newSchemaVersion))
 	}
+	if clusterutil.HasClusterOwnership(cloned) && t.GetSchema() != nil && clustering.ResolveExistingClusteringKeyField(t.GetSchema()) == nil {
+		cloned.ClusterGroupId = 0
+		cloned.VectorClusterLogs = nil
+		cloned.ClusterSnapshotVersion = 0
+		if cloned.GetLevel() == datapb.SegmentLevel_L2 {
+			cloned.Level = datapb.SegmentLevel_L1
+		}
+	}
 
 	cloned.StorageVersion = resultSegment.GetStorageVersion()
 	// Statistics semantics depend on the adoption path: this branch updates an
@@ -3623,6 +3757,13 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	return []*SegmentInfo{cloned}, nil
 }
 
+func compactResultClusterStatsLogs(seg *datapb.CompactionSegment) []*datapb.FieldBinlog {
+	if seg.GetManifest() != "" {
+		return nil
+	}
+	return seg.GetVectorClusterLogs()
+}
+
 func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	t *datapb.CompactionTask,
 	oldSegment *SegmentInfo,
@@ -3632,6 +3773,17 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	idRange := t.GetPreAllocatedSegmentIDs()
 	if idRange == nil || idRange.GetBegin() >= idRange.GetEnd() || resultSegment.GetSegmentID() != idRange.GetBegin() {
 		return nil, merr.WrapErrIllegalCompactionPlanMsg("schema bump replacement result segment ID %d does not match the pre-allocated segment ID range", resultSegment.GetSegmentID())
+	}
+	exemplar := clusterutil.SegmentClusterMetadata(oldSegment)
+	outputLevel := oldSegment.GetLevel()
+	if clusterutil.HasClusterOwnership(oldSegment) && t.GetSchema() != nil && clustering.ResolveExistingClusteringKeyField(t.GetSchema()) == nil {
+		exemplar = &datapb.SegmentInfo{}
+		if outputLevel == datapb.SegmentLevel_L2 {
+			outputLevel = datapb.SegmentLevel_L1
+		}
+	}
+	if err := clusterutil.ValidateMixOutputCluster(exemplar, resultSegment, resultSegment.GetNumOfRows(), resultSegment.GetManifest() != ""); err != nil {
+		return nil, err
 	}
 
 	dropped := oldSegment.Clone()
@@ -3650,7 +3802,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		DmlPosition:                 dmlPos,
 		IsImporting:                 oldSegment.GetIsImporting(),
 		State:                       commonpb.SegmentState_Flushed,
-		Level:                       oldSegment.GetLevel(),
+		Level:                       outputLevel,
 		LastLevel:                   oldSegment.GetLastLevel(),
 		PartitionStatsVersion:       oldSegment.GetPartitionStatsVersion(),
 		LastPartitionStatsVersion:   oldSegment.GetLastPartitionStatsVersion(),
@@ -3660,6 +3812,9 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		NumOfRows:                   resultSegment.GetNumOfRows(),
 		Binlogs:                     resultSegment.GetInsertLogs(),
 		Statslogs:                   resultSegment.GetField2StatslogPaths(),
+		ClusterGroupId:              resultSegment.GetClusterGroupId(),
+		VectorClusterLogs:           compactResultClusterStatsLogs(resultSegment),
+		ClusterSnapshotVersion:      resultSegment.GetClusterSnapshotVersion(),
 		TextStatsLogs:               resultSegment.GetTextStatsLogs(),
 		Bm25Statslogs:               resultSegment.GetBm25Logs(),
 		Deltalogs:                   resultSegment.GetDeltalogs(),

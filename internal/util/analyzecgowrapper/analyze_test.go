@@ -18,6 +18,7 @@ package analyzecgowrapper
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,11 +26,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestAnalyzeAppliesPluginContext(t *testing.T) {
 	info := &clusteringpb.AnalyzeInfo{
-		FieldSchema: &schemapb.FieldSchema{DataType: schemapb.DataType_Int64},
+		Mode: clusteringpb.AnalyzeMode_VectorClusterTrain, FieldSchema: &schemapb.FieldSchema{DataType: schemapb.DataType_Int64},
 		StorageConfig: &clusteringpb.StorageConfig{
 			RootPath:    t.TempDir(),
 			StorageType: "local",
@@ -37,7 +39,10 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 	}
 
 	_, err := Analyze(context.Background(), info, nil)
-	require.ErrorContains(t, err, "invalid data type")
+	require.Error(t, err)
+	if errors.Is(err, merr.ErrSegcoreUnsupported) {
+		t.Skip("no cluster backend in this build")
+	}
 
 	_, err = Analyze(context.Background(), info, &indexcgopb.StoragePluginContext{
 		EncryptionZoneId: 17,
@@ -45,4 +50,12 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 		EncryptionKey:    "unsafe-key",
 	})
 	require.ErrorContains(t, err, "failed to get cipher plugin")
+}
+
+func TestPreCancelledExplicitAnalyze(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{Mode: clusteringpb.AnalyzeMode_VectorClusterTrain}, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, handle)
 }

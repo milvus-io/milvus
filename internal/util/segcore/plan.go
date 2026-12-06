@@ -30,6 +30,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -101,6 +102,7 @@ func (plan *SearchPlan) delete() {
 }
 
 type SearchRequest struct {
+	clusterHints          map[int64]*clusteringpb.VectorSegmentSearchHints
 	plan                  *SearchPlan
 	cPlaceholderGroup     C.CPlaceholderGroup
 	msgID                 int64
@@ -151,6 +153,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
+		clusterHints:          req.GetVectorClusterHints(),
 		plan:                  plan,
 		cPlaceholderGroup:     cPlaceholderGroup,
 		msgID:                 req.GetReq().GetBase().GetMsgID(),

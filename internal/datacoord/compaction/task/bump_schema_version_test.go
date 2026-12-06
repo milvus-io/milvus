@@ -18,6 +18,7 @@ package task
 
 import (
 	"context"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"testing"
 	"time"
 
@@ -169,15 +170,19 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 
 	// Add a segment to meta
 	segmentID := int64(101)
+	statsLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 777, EntriesNum: 1000}}}}
 	err := s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
-			ID:            segmentID,
-			CollectionID:  1,
-			PartitionID:   10,
-			InsertChannel: "ch-1",
-			Level:         datapb.SegmentLevel_L1,
-			State:         commonpb.SegmentState_Flushed,
-			NumOfRows:     1000,
+			ID:                     segmentID,
+			CollectionID:           1,
+			PartitionID:            10,
+			InsertChannel:          "ch-1",
+			Level:                  datapb.SegmentLevel_L2,
+			ClusterGroupId:         2,
+			ClusterSnapshotVersion: 3,
+			VectorClusterLogs:       statsLogs,
+			State:                  commonpb.SegmentState_Flushed,
+			NumOfRows:              1000,
 			Binlogs: []*datapb.FieldBinlog{
 				{
 					FieldID: 101,
@@ -204,6 +209,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 	s.Equal("ch-1", plan.GetChannel())
 	s.Equal(1, len(plan.GetSegmentBinlogs()))
 	s.Equal(segmentID, plan.GetSegmentBinlogs()[0].GetSegmentID())
+	s.True(clusterutil.SameClusterGroup(&datapb.SegmentInfo{ClusterGroupId: 2}, plan.GetSegmentBinlogs()[0]))
+	s.EqualValues(3, plan.GetSegmentBinlogs()[0].GetClusterSnapshotVersion())
 	s.Equal(int64(1), plan.GetSegmentBinlogs()[0].GetCollectionID())
 	s.Equal(int64(10), plan.GetSegmentBinlogs()[0].GetPartitionID())
 	s.Require().NotNil(plan.GetSchema())

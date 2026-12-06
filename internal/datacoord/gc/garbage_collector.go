@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -105,6 +106,9 @@ type GarbageCollector struct {
 	PausedCollection *typeutil.ConcurrentMap[int64, *gcPauseRecords]
 	controlChannels  map[string]chan gcCmd
 
+	clusterDependencyMu sync.Mutex
+	// Immutable dependencies of referenced snapshots without an exclusive writer receipt.
+	clusterDependencies   map[string][]string
 	systemMetricsListener *hardware.SystemMetricsListener
 }
 
@@ -416,6 +420,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 			gc.RecycleUnusedIndexFilesV0(ctx)
 			gc.recycleUnusedIndexFilesV1(ctx)
 			gc.recycleUnusedImportV3Prefixes(ctx)
+			gc.RecycleClusterArtifacts(ctx, signal)
 		})
 	}()
 	go func() {
@@ -755,6 +760,22 @@ func (gc *GarbageCollector) RecycleUnusedBinlogFiles(ctx context.Context) {
 		},
 	}
 
+	// V1/V2 cluster statistics are immutable for the lifetime of the segment.
+	// Its retirement removes the published files. Only abandoned outputs can
+	// have files here without ever acquiring a SegmentInfo.
+	clusterRoot := gc.Option.Cli.RootPath()
+	if clusterRoot != "" && !strings.HasSuffix(clusterRoot, "/") {
+		clusterRoot += "/"
+	}
+	clusterStatsPrefix := clusterRoot + common.SegmentClusterStatsLogPath + "/"
+	scanTasks = append(scanTasks, scanTask{
+		prefix: clusterStatsPrefix, label: common.SegmentClusterStatsLogPath,
+		checker: func(_ *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool { return segment != nil },
+		segmentIDFromPath: func(_, filePath string) (int64, error) {
+			return parseClusterSegmentFileID(clusterStatsPrefix, filePath)
+		},
+	})
+
 	for _, task := range scanTasks {
 		gc.recycleUnusedBinLogWithChecker(ctx, task.prefix, task.label, task.segmentIDFromPath, task.checker)
 	}
@@ -861,6 +882,8 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 	rootPath := gc.Option.Cli.RootPath()
 	insertPrefix := path.Join(rootPath, common.SegmentInsertLogPath) + "/"
 	canReclaimIndex := gc.newIndexFileReclaimChecker(ctx)
+	clusterFiles := label == common.SegmentClusterStatsLogPath
+	var retained map[int64]struct{}
 
 	futures := make([]*conc.Future[struct{}], 0)
 	err := gc.Option.Cli.WalkWithPrefix(ctx, prefix, true, func(chunkInfo *storage.ChunkObjectInfo) bool {
@@ -873,7 +896,8 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			return true
 		}
 
-		var indexCollectionID, indexBuildID int64
+		var indexCollectionID, indexBuildID, candidateSegmentID int64
+		missingSegment := false
 		rel, underInsert := strings.CutPrefix(chunkInfo.FilePath, insertPrefix)
 		parts := strings.SplitN(rel, "/", 5)
 		if underInsert && len(parts) >= 4 && parts[3] == "_index" {
@@ -886,6 +910,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				valid++
 				return true
 			}
+			candidateSegmentID = segmentID
 			indexCollectionID, indexBuildID = collectionID, buildID
 			if !canReclaimIndex(chunkInfo.FilePath, collectionID, segmentID, buildID) {
 				valid++
@@ -925,8 +950,20 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				// fall through to the shared checker/removal path below.
 				segmentID = v3SegID
 			}
-
+			candidateSegmentID = segmentID
 			segment := gc.Meta.GetSegment(ctx, segmentID)
+			missingSegment = segment == nil
+			if clusterFiles && missingSegment && gc.Meta.DataViewManager != nil {
+				// A query can still hold the old view after SegmentMeta retires.
+				// Compute its membership once, only when this scan finds an orphan.
+				if retained == nil {
+					retained = gc.Meta.DataViewManager.ReferencedSegments()
+				}
+				if _, keep := retained[segmentID]; keep {
+					valid++
+					return true
+				}
+			}
 
 			// Skip V3 segments — orphan files managed by loon
 			if segment != nil && segment.GetStorageVersion() == storage.StorageV3 {
@@ -953,10 +990,18 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			}
 		}
 
-		// ignore error since it could be cleaned up next time
+		if gc.Meta.GetSegmentChangeGroupBySegmentID(ctx, candidateSegmentID) != nil {
+			valid++
+			return true
+		}
+		// Recheck the claim at deletion. A formerly missing segment may now
+		// be registered and have already committed and released its staged claim.
 		file := chunkInfo.FilePath
 
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			if gc.Meta.GetSegmentChangeGroupBySegmentID(ctx, candidateSegmentID) != nil || (missingSegment && gc.Meta.GetSegment(ctx, candidateSegmentID) != nil) {
+				return struct{}{}, nil
+			}
 			if indexBuildID != 0 {
 				release, ok := gc.guardIndexGC(indexCollectionID)
 				if !ok {
@@ -1211,10 +1256,20 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 // longer protected. children maps a compaction parent to its outputs. This is
 // O(lineage edges), once per GC sweep.
 func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]int64) map[int64]struct{} {
-	if gc.Meta.DataViewManager == nil {
-		return nil
+	protected := make(map[int64]struct{})
+	if gc.Meta.DataViewManager != nil {
+		protected = gc.Meta.DataViewManager.ReferencedSegments()
 	}
-	protected := gc.Meta.DataViewManager.ReferencedSegments()
+	gc.Meta.ProtectClusterPublicationSegments(protected)
+	if gc.Option.AnalyzeMeta != nil {
+		for _, task := range gc.Option.AnalyzeMeta.GetAllTasks() {
+			if task != nil && !terminalClusterJob(task.GetState()) {
+				for _, segID := range task.GetSegmentIDs() {
+					protected[segID] = struct{}{}
+				}
+			}
+		}
+	}
 	queue := make([]int64, 0, len(protected))
 	for id := range protected {
 		queue = append(queue, id)
@@ -1574,8 +1629,33 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 		return nil
 	}
 
+	clusterLogs := make(map[string]struct{})
+	if len(cloned.GetVectorClusterLogs()) > 0 {
+		for _, flog := range cloned.GetVectorClusterLogs() {
+			fieldID := flog.GetFieldID()
+			if fieldID <= 0 {
+				return merr.WrapErrDataIntegrityMsg("segment %d has cluster stats logs without field ID", cloned.GetID())
+			}
+			for _, b := range flog.GetBinlogs() {
+				key := b.GetLogPath()
+				if key == "" {
+					if b.GetLogID() <= 0 {
+						return merr.WrapErrDataIntegrityMsg("segment %d has invalid cluster stats log ID", cloned.GetID())
+					}
+					key = metautil.BuildVectorClusterLogPath(gc.Option.Cli.RootPath(), cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, b.GetLogID())
+					b.LogPath = key
+				} else if !metautil.MatchesVectorClusterLogPaths(gc.Option.Cli.RootPath(), "", cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, []string{key}) {
+					return merr.WrapErrDataIntegrityMsg("segment %d has invalid cluster stats path %q for field %d", cloned.GetID(), key, fieldID)
+				}
+				clusterLogs[key] = struct{}{}
+			}
+		}
+	}
 	binlog.DecompressBinLogs(cloned.SegmentInfo)
 	logs := getLogs(cloned)
+	for key := range clusterLogs {
+		logs[key] = struct{}{}
+	}
 	for key := range getTextLogs(cloned) {
 		logs[key] = struct{}{}
 	}
@@ -1749,6 +1829,25 @@ func parseV3SegmentID(rootPath, filePath string) (int64, error) {
 	return strconv.ParseInt(parts[3], 10, 64)
 }
 
+// The prefix ends in a slash. Only canonical collection/partition/segment/field/log
+// keys are owned by this scanner, even if another object has the same segment ID.
+func parseClusterSegmentFileID(prefix, key string) (int64, error) {
+	rel, ok := strings.CutPrefix(key, prefix)
+	parts := strings.Split(rel, "/")
+	if !ok || len(parts) != 5 {
+		return 0, merr.WrapErrDataIntegrityMsg("invalid cluster segment file %q", key)
+	}
+	var ids [5]int64
+	for i, part := range parts {
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != part {
+			return 0, merr.WrapErrDataIntegrityMsg("invalid cluster segment file %q", key)
+		}
+		ids[i] = id
+	}
+	return ids[2], nil
+}
+
 func parseSegmentIDFromAuxIndexPath(rootPath, filePath string) (int64, error) {
 	if !strings.HasPrefix(filePath, rootPath) {
 		return 0, merr.WrapErrServiceInternalMsg("path %q does not contain rootPath %q", filePath, rootPath)
@@ -1799,6 +1898,11 @@ func getLogs(sinfo *meta.SegmentInfo) map[string]struct{} {
 		}
 	}
 	for _, flog := range sinfo.GetBm25Statslogs() {
+		for _, l := range flog.GetBinlogs() {
+			logs[l.GetLogPath()] = struct{}{}
+		}
+	}
+	for _, flog := range sinfo.GetVectorClusterLogs() {
 		for _, l := range flog.GetBinlogs() {
 			logs[l.GetLogPath()] = struct{}{}
 		}
@@ -2828,6 +2932,10 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 		}
 		mlog.Info(ctx, "garbageCollector will recycle analyze stats files", mlog.Int64("taskID", taskID))
 		canRecycle, task := gc.Option.AnalyzeMeta.CheckCleanAnalyzeTask(taskID)
+		if task.GetMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
+			// Explicit Analyze owns its immutable input and every version until its parent retires it.
+			continue
+		}
 		if !canRecycle {
 			// Even if the analysis task is marked as deleted, the analysis stats file will not be recycled, wait for the next gc,
 			// and delete all index files about the taskID at one time.
@@ -2838,7 +2946,7 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 			// taskID no longer exists in meta, remove all analysis files
 			mlog.Info(ctx, "garbageCollector recycleUnusedAnalyzeFiles find meta has not exist, remove index files",
 				mlog.Int64("taskID", taskID))
-			err = gc.Option.Cli.RemoveWithPrefix(ctx, key)
+			err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix+strconv.FormatInt(taskID, 10)+"/")
 			if err != nil {
 				mlog.Warn(ctx, "garbageCollector recycleUnusedAnalyzeFiles remove analyze stats files failed",
 					mlog.Int64("taskID", taskID), mlog.String("prefix", key), mlog.Err(err))

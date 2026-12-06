@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -442,4 +443,28 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 		gotSegmentIDs = append(gotSegmentIDs, segment.ID)
 	}
 	s.ElementsMatch([]int64{10, 11}, gotSegmentIDs)
+}
+
+func (s *ForceMergeCompactionPolicySuite) TestSeparateClusterGroupOwnership() {
+	makeSeg := func(id, group int64) *meta.SegmentInfo {
+		d := &datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 2, InsertChannel: "ch"}
+		if group > 0 {
+			d.Level = datapb.SegmentLevel_L2
+			d.ClusterGroupId = group
+		}
+		return meta.NewSegmentInfo(d)
+	}
+	segments := []*meta.SegmentInfo{makeSeg(1, 33), makeSeg(2, 33), makeSeg(3, 34), makeSeg(4, 35), makeSeg(5, 0)}
+	untaggedL2 := makeSeg(6, 0)
+	untaggedL2.Level = datapb.SegmentLevel_L2
+	got := groupByPartitionChannel(append(segments, untaggedL2))
+	s.Require().Len(got, 5)
+	for _, members := range got {
+		for _, member := range members {
+			s.Equal(SegmentMixGroup(members[0]), SegmentMixGroup(member))
+		}
+		if members[0].GetID() == 1 {
+			s.Require().Len(members, 2)
+		}
+	}
 }

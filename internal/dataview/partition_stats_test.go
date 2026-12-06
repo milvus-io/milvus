@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -22,4 +23,19 @@ func TestPartitionStatsSnapshotInheritance(t *testing.T) {
 	latest := proto.Clone(view).(*viewpb.DataViewOfCollection)
 	require.NoError(t, addSegments(view, []LoadableSegment{{SegmentID: 20, VChannel: "p_1v0", PartitionID: 2, PartitionStatsVersion: 9}}))
 	require.False(t, proto.Equal(latest, view))
+}
+
+func TestGlobalClusterPublicationEmptyPartitionRecompute(t *testing.T) {
+	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 4, Path: "files/cluster_snapshot/1/2/ch/100/4/snapshot"}
+	other := proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
+	other.Scope.FieldId = 101
+	other.Path = "files/cluster_snapshot/1/2/ch/101/4/snapshot"
+	view := &viewpb.DataViewOfCollection{CollectionId: 1}
+	require.NoError(t, addSegments(view, []LoadableSegment{{SegmentID: 8, VChannel: "ch", PartitionID: 2}}))
+	view.Shards[0].Partitions[0].ClusterStats = []*clusteringpb.ClusterSnapshotRef{ref, other}
+	require.NoError(t, rebuildSegments(view, nil))
+	require.Len(t, view.Shards[0].Partitions, 1, "physical retirement of the last segment must retain initialized fields")
+	require.Empty(t, view.Shards[0].Partitions[0].SegmentIds)
+	require.Equal(t, []*clusteringpb.ClusterSnapshotRef{ref, other}, view.Shards[0].Partitions[0].ClusterStats)
 }

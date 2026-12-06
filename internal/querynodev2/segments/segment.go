@@ -52,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -218,6 +219,7 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
 		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
+		ClusterGroupId:       loadInfo.GetClusterGroupId(),
 	}
 }
 
@@ -819,7 +821,8 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
-	result, err := native.Search(ctx, searchReq)
+	info := s.LoadInfo()
+	result, err := native.Search(ctx, searchReq.ForClusterScope(s.ID(), info.GetClusterGroupId(), info.GetNumOfRows()))
 	if err != nil {
 		log.Warn(ctx, "Search failed")
 		return nil, err

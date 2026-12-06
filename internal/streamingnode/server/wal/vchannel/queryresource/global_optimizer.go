@@ -29,6 +29,7 @@ type globalOptimizer struct {
 	resources         *viewResources
 	schema            *schemapb.CollectionSchema
 	partitionStats    map[int64]*storage.PartitionStatsSnapshot
+	vectorClusterHeads      *vectorClusterHeads
 	idf               idfOracle
 	functionRunnerKey string
 }

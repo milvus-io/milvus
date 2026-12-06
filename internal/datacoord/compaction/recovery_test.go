@@ -30,6 +30,7 @@ import (
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -140,22 +141,6 @@ func TestRecoverL0DoesNotApplyNewTaskExclusion(t *testing.T) {
 	}
 }
 
-func TestRecoverUnfinishedGroupSortClaimsPrivateInput(t *testing.T) {
-	mt := ctask.NewMockCompactionMeta(t)
-	plan := &datapb.CompactionTask{
-		PlanID: 10, Type: datapb.CompactionType_SortCompaction,
-		State: datapb.CompactionTaskState_pipelining, InputSegments: []int64{1},
-	}
-	mt.EXPECT().GetCompactionChangeGroup(plan).Return(nil, nil).Once()
-	mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(plan).Return(nil).Once()
-	mt.EXPECT().ReserveGroupSort(plan).Return(true).Once()
-	// Generic input reservation would reject a staged, private group member.
-	inspector := &Inspector{meta: mt}
-	recovered, err := inspector.recoverCompactionTask(plan)
-	require.NoError(t, err)
-	require.Equal(t, datapb.CompactionTaskState_pipelining, recovered.GetTaskProto().GetState())
-}
-
 func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 	for _, failure := range []error{merr.WrapErrDataIntegrityMsg("conflicting lineage"), merr.WrapErrServiceUnavailableMsg("retry"), context.DeadlineExceeded} {
 		t.Run(failure.Error(), func(t *testing.T) {
@@ -247,4 +232,285 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	restored, err := inspector.queueTasks.Dequeue()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
+}
+
+func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
+	type taskSpec struct {
+		name string
+		kind datapb.CompactionType
+		mode clusteringpb.AnalyzeMode
+	}
+	// Only TrainAndAssign (TopologyReplace) holds partition-channel exclusivity.
+	parents := []taskSpec{
+		{"GlobalTrain", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_VectorClusterTrain},
+	}
+	others := []taskSpec{
+		{"Sort", datapb.CompactionType_SortCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"Mix", datapb.CompactionType_MixCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"BumpSchema", datapb.CompactionType_BumpSchemaVersionCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"L0", datapb.CompactionType_Level0DeleteCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"RestoreL0", datapb.CompactionType_RestoreLevel0DeleteCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"Clustering", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+		{"ClusterShuffle", datapb.CompactionType_ClusterShuffleCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
+	}
+	for _, parentSpec := range parents {
+		for _, otherSpec := range others {
+			for _, parentFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/parentFirst=%t", parentSpec.name, otherSpec.name, parentFirst), func(t *testing.T) {
+					s := &CompactionPlanHandlerSuite{}
+					s.SetT(t)
+					s.SetupTest()
+					parent := &datapb.CompactionTask{PlanID: 1, Type: parentSpec.kind, Channel: "ch", PartitionID: 10, AnalyzeMode: parentSpec.mode}
+					other := &datapb.CompactionTask{PlanID: 2, Type: otherSpec.kind, Channel: "ch", PartitionID: 10, AnalyzeMode: otherSpec.mode}
+					a, b := parent, other
+					if !parentFirst {
+						a, b = b, a
+					}
+					executing, err := s.handler.newCompactionTask(a)
+					require.NoError(t, err)
+					queued, err := s.handler.newCompactionTask(b)
+					require.NoError(t, err)
+					s.handler.executingTasks[a.PlanID] = executing
+					require.NoError(t, s.handler.queueTasks.Enqueue(queued))
+					require.Empty(t, s.handler.schedule())
+					require.Equal(t, 1, s.handler.queueTasks.Len())
+				})
+			}
+		}
+	}
+}
+
+func TestConcurrentClusterShuffleScheduling(t *testing.T) {
+	t.Run("ClusterShuffle runs concurrently with ClusterShuffle and Mix", func(t *testing.T) {
+		s := &CompactionPlanHandlerSuite{}
+		s.SetT(t)
+		s.SetupTest()
+		s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+		sh1, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, Type: datapb.CompactionType_ClusterShuffleCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		s.handler.executingTasks[1] = sh1
+
+		sh2, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 2, Type: datapb.CompactionType_ClusterShuffleCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		mix, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 3, Type: datapb.CompactionType_MixCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.handler.queueTasks.Enqueue(sh2))
+		require.NoError(t, s.handler.queueTasks.Enqueue(mix))
+
+		selected := s.handler.schedule()
+		require.Len(t, selected, 2)
+		require.Equal(t, 0, s.handler.queueTasks.Len())
+	})
+
+	t.Run("Queued L0 pauses new ClusterShuffle tasks", func(t *testing.T) {
+		s := &CompactionPlanHandlerSuite{}
+		s.SetT(t)
+		s.SetupTest()
+		s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+		executingShuffle, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, Type: datapb.CompactionType_ClusterShuffleCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch",
+		})
+		require.NoError(t, err)
+		s.handler.executingTasks[1] = executingShuffle
+
+		l0, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 2, Type: datapb.CompactionType_Level0DeleteCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch", CreateTs: 100,
+		})
+		require.NoError(t, err)
+		newShuffle, err := s.handler.newCompactionTask(&datapb.CompactionTask{
+			PlanID: 3, Type: datapb.CompactionType_ClusterShuffleCompaction,
+			CollectionID: 1, PartitionID: 10, Channel: "ch", CreateTs: 50,
+		})
+		require.NoError(t, err)
+		require.NoError(t, s.handler.queueTasks.Enqueue(l0))
+		require.NoError(t, s.handler.queueTasks.Enqueue(newShuffle))
+
+		// New ClusterShuffle MUST pause while L0 is queued (no L0 starvation).
+		require.Empty(t, s.handler.schedule())
+		require.Equal(t, 2, s.handler.queueTasks.Len())
+
+		// Once executing shuffle drains, L0 runs before the paused ClusterShuffle.
+		delete(s.handler.executingTasks, 1)
+		selected := s.handler.schedule()
+		require.Len(t, selected, 1)
+		require.Equal(t, int64(2), selected[0].GetTaskID())
+	})
+}
+
+func TestGlobalRecoveryCheckpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group *model.SegmentChangeGroup
+		want  datapb.CompactionTaskState
+	}{
+		{"staged", &model.SegmentChangeGroup{State: model.SegmentChangeStateStaged, Cluster: &model.ClusterChangeState{}}, datapb.CompactionTaskState_indexing},
+		{"ready", &model.SegmentChangeGroup{State: model.SegmentChangeStateReady, Cluster: &model.ClusterChangeState{}}, datapb.CompactionTaskState_indexing},
+		{"committed", &model.SegmentChangeGroup{State: model.SegmentChangeStateCommitted, Cluster: &model.ClusterChangeState{}}, datapb.CompactionTaskState_indexing},
+		{"aborted", &model.SegmentChangeGroup{State: model.SegmentChangeStateAborted, Cluster: &model.ClusterChangeState{}}, datapb.CompactionTaskState_failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := ctask.NewMockCompactionMeta(t)
+			p := &datapb.CompactionTask{PlanID: 42, Type: datapb.CompactionType_ClusterShuffleCompaction, State: datapb.CompactionTaskState_executing, InputSegments: []int64{1}}
+			tc.group.Cluster.PublishedSnapshot = &clusteringpb.ClusterSnapshotRef{Version: 42}
+			tc.group.NewSegmentIDs = []int64{3}
+			tc.group.InitialSegmentIDs = []int64{2}
+			mt.EXPECT().GetCompactionChangeGroup(p).Return(tc.group, nil)
+			mt.EXPECT().SetSegmentsCompacting(mock.Anything, p.InputSegments, true)
+			recovered, err := (&Inspector{meta: mt}).recoverCompactionTask(p)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, recovered.GetTaskProto().GetState())
+		})
+	}
+}
+
+func queuedClusterPlan(id int64, part int64) *datapb.CompactionTask {
+	return &datapb.CompactionTask{PlanID: id, TriggerID: id, InputSegments: []int64{id}, CollectionID: 1,
+		PartitionID: part, Channel: "ch", Type: datapb.CompactionType_ClusteringCompaction,
+		AnalyzeMode: clusteringpb.AnalyzeMode_VectorClusterTrain,
+		State:       datapb.CompactionTaskState_pipelining, CreateTs: uint64(id)}
+}
+
+func clearClusterMode(p *datapb.CompactionTask, kind datapb.CompactionType) {
+	p.Type = kind
+	if kind != datapb.CompactionType_ClusteringCompaction {
+		p.AnalyzeMode = clusteringpb.AnalyzeMode_AnalyzeModeUnspecified
+	}
+}
+
+func TestConcurrentGlobalProducerAdmission(t *testing.T) {
+	s := &CompactionPlanHandlerSuite{}
+	s.SetT(t)
+	s.SetupTest()
+	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
+	s.mockMeta.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, mock.Anything).Return(true, true)
+	start := make(chan struct{})
+	results := make(chan error, 12)
+	for id := int64(1); id <= 12; id++ {
+		go func() {
+			<-start
+			results <- s.handler.EnqueueCompaction(queuedClusterPlan(id, 42))
+		}()
+	}
+	close(start)
+	winners := 0
+	for range 12 {
+		if err := <-results; err == nil {
+			winners++
+		} else {
+			require.ErrorIs(t, err, merr.ErrCompactionPlanConflict)
+		}
+	}
+	require.Equal(t, 1, winners)
+	s.mockMeta.AssertNumberOfCalls(t, "CheckAndSetSegmentsCompacting", 1)
+	require.NoError(t, s.handler.EnqueueCompaction(queuedClusterPlan(13, 43)))
+}
+
+func TestGlobalAdmissionAcrossExecutionCleanupAndQueueFull(t *testing.T) {
+	s := &CompactionPlanHandlerSuite{}
+	s.SetT(t)
+	s.SetupTest()
+	s.handler.queueTasks = NewCompactionQueue(1, DefaultPrioritizer)
+	s.mockCatalog.EXPECT().DropCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
+	s.mockMeta.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, mock.Anything).Return(true, true)
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{3}, false).Once()
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{1}, false).Once()
+	s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Once()
+	first, next := queuedClusterPlan(1, 42), queuedClusterPlan(2, 42)
+	require.NoError(t, s.handler.EnqueueCompaction(first))
+	require.ErrorIs(t, s.handler.EnqueueCompaction(queuedClusterPlan(3, 43)), errFull)
+	require.False(t, s.compactionTaskMeta.HasClusterProducer(43, "ch"))
+	require.Empty(t, s.compactionTaskMeta.GetCompactionTasksByTriggerID(3))
+	running := s.handler.schedule()
+	require.Len(t, running, 1)
+	require.ErrorIs(t, s.handler.EnqueueCompaction(next), merr.ErrCompactionPlanConflict)
+	running[0].SetTask(running[0].ShadowClone(ctask.SetState(datapb.CompactionTaskState_completed)))
+	require.NoError(t, s.handler.checkCompaction())
+	require.Contains(t, s.handler.cleaningTasks, int64(1))
+	require.ErrorIs(t, s.handler.EnqueueCompaction(next), merr.ErrCompactionPlanConflict)
+	s.handler.cleanFailedTasks()
+	require.Empty(t, s.handler.cleaningTasks)
+	require.NoError(t, s.handler.EnqueueCompaction(next))
+}
+
+func TestStagedClusterChildSortBypassesOwnerAndQueueCapacity(t *testing.T) {
+	s := &CompactionPlanHandlerSuite{}
+	s.SetT(t)
+	s.SetupTest()
+	s.handler.queueTasks = NewCompactionQueue(1, DefaultPrioritizer)
+	mt := ctask.NewMockCompactionMeta(t)
+	mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
+	mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Maybe()
+	mt.EXPECT().ReserveGroupSort(mock.Anything).Return(false).Maybe()
+	mt.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, mock.Anything).Return(true, true).Maybe()
+	mt.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(nil).Maybe()
+	s.handler.meta = mt
+	s.handler.scheduler.(*globaltask.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Maybe()
+
+	// Exclusive cluster producer 1 is executing and owns a staged group with segment 77.
+	ownerTask, err := s.handler.newCompactionTask(queuedClusterPlan(1, 42))
+	require.NoError(t, err)
+	s.handler.executingTasks[1] = ownerTask
+
+	stagedGroup := &model.SegmentChangeGroup{
+		GroupID:       1,
+		SourceJobID:   1,
+		State:         model.SegmentChangeStateStaged,
+		NewSegmentIDs: []int64{77},
+		Cluster:       &model.ClusterChangeState{},
+	}
+	mt.EXPECT().GetSegmentChangeGroupBySegmentID(mock.Anything, int64(77)).Return(stagedGroup).Maybe()
+	mt.EXPECT().GetSegmentChangeGroupBySegmentID(mock.Anything, int64(88)).Return(nil).Maybe()
+
+	// Fill queue capacity with an unrelated sort.
+	unrelated := queuedClusterPlan(3, 42)
+	clearClusterMode(unrelated, datapb.CompactionType_SortCompaction)
+	unrelated.InputSegments = []int64{88}
+	require.NoError(t, s.handler.EnqueueCompaction(unrelated))
+
+	// Staged child sort bypasses capacity and runs while exclusive owner 1 is active.
+	child := queuedClusterPlan(4, 42)
+	clearClusterMode(child, datapb.CompactionType_SortCompaction)
+	child.InputSegments = []int64{77}
+	require.NoError(t, s.handler.EnqueueCompaction(child))
+	require.Equal(t, 2, s.handler.queueTasks.Len())
+
+	selected := s.handler.schedule()
+	require.Len(t, selected, 1)
+	require.Equal(t, int64(4), selected[0].GetTaskID())
+	require.Equal(t, 1, s.handler.queueTasks.Len())
+}
+
+func TestGlobalAdmissionSaveFailureReleasesInputsAndSlot(t *testing.T) {
+	s := &CompactionPlanHandlerSuite{}
+	s.SetT(t)
+	s.SetupTest()
+	first := queuedClusterPlan(1, 42)
+	catalog := mocks.NewDataCoordCatalog(t)
+	writeErr := fmt.Errorf("catalog unavailable")
+	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(writeErr).Once()
+	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+	s.handler.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(catalog)
+	s.handler.queueTasks = NewCompactionQueue(1, DefaultPrioritizer)
+	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
+	s.mockMeta.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, mock.Anything).Return(true, true)
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, first.InputSegments, false).Once()
+	require.ErrorIs(t, s.handler.EnqueueCompaction(first), writeErr)
+	require.False(t, s.handler.compactionTaskMeta.HasClusterProducer(42, "ch"))
+	require.Equal(t, 0, s.handler.queueTasks.Len())
+	require.NoError(t, s.handler.EnqueueCompaction(queuedClusterPlan(2, 42)))
+	require.Equal(t, 1, s.handler.queueTasks.Len())
 }
