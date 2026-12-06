@@ -2248,8 +2248,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
         } else if (expr_->extra_values_.size() == 3) {
             slop = GetValueFromProto<int64_t>(expr_->extra_values_[0]);
             prefix_last = GetValueFromProto<bool>(expr_->extra_values_[1]);
-            max_expansions =
-                static_cast<uint32_t>(GetValueFromProto<int64_t>(expr_->extra_values_[2]));
+            max_expansions = static_cast<uint32_t>(
+                GetValueFromProto<int64_t>(expr_->extra_values_[2]));
         } else if (!expr_->extra_values_.empty()) {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
@@ -2281,22 +2281,33 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
         // Legacy encoding: [max_edit_distance] (size 1). Extended encoding:
         // [max_edit_distance, prefix_length, max_expansions] (size 3).
         // max_edit_distance = -1 means "AUTO".
+        // max_edit_distance is required for text_match_fuzzy and rides in the
+        // first extra value; a missing value means a malformed plan.
+        if (expr_->extra_values_.empty()) {
+            throw SegcoreError(
+                ErrorCode::InvalidParameter,
+                "max_edit_distance is required for text_match_fuzzy");
+        }
         if (expr_->extra_values_.size() == 1) {
-            max_edit_distance_raw = GetValueFromProto<int64_t>(expr_->extra_values_[0]);
+            max_edit_distance_raw =
+                GetValueFromProto<int64_t>(expr_->extra_values_[0]);
         } else if (expr_->extra_values_.size() == 3) {
-            max_edit_distance_raw = GetValueFromProto<int64_t>(expr_->extra_values_[0]);
-            prefix_length =
-                static_cast<uint32_t>(GetValueFromProto<int64_t>(expr_->extra_values_[1]));
-            max_expansions =
-                static_cast<uint32_t>(GetValueFromProto<int64_t>(expr_->extra_values_[2]));
-        } else if (!expr_->extra_values_.empty()) {
+            max_edit_distance_raw =
+                GetValueFromProto<int64_t>(expr_->extra_values_[0]);
+            prefix_length = static_cast<uint32_t>(
+                GetValueFromProto<int64_t>(expr_->extra_values_[1]));
+            max_expansions = static_cast<uint32_t>(
+                GetValueFromProto<int64_t>(expr_->extra_values_[2]));
+        } else {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
                 "unexpected extra_values size for text_match_fuzzy query");
         }
         // tantivy's fuzzy automaton only supports an edit distance of 0, 1 or 2.
-        // The parser already enforces this; re-check here in case of a raw proto.
-        if (max_edit_distance_raw < -1 || max_edit_distance_raw > 2) {
+        // AUTO (-1) is only valid in the extended encoding. The parser already
+        // enforces this; re-check here in case of a raw proto.
+        const int64_t min_distance = expr_->extra_values_.size() == 3 ? -1 : 0;
+        if (max_edit_distance_raw < min_distance || max_edit_distance_raw > 2) {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
                 fmt::format("max_edit_distance {} is invalid in fuzzy match "
@@ -2337,17 +2348,25 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
                 } else if (op_type == proto::plan::OpType::PhraseMatch) {
                     if (expr_->extra_values_.size() == 3) {
                         res = text_reader_->PhraseMatchQueryExt(
-                            query, static_cast<uint32_t>(slop), prefix_last, max_expansions);
+                            query,
+                            static_cast<uint32_t>(slop),
+                            prefix_last,
+                            max_expansions);
                     } else {
-                        res = text_reader_->PhraseMatchQuery(query, static_cast<uint32_t>(slop));
+                        res = text_reader_->PhraseMatchQuery(
+                            query, static_cast<uint32_t>(slop));
                     }
                 } else if (op_type == proto::plan::OpType::TextMatchFuzzy) {
                     if (expr_->extra_values_.size() == 3) {
                         res = text_reader_->FuzzyMatchQueryExt(
-                            query, max_edit_distance_raw, prefix_length, max_expansions);
+                            query,
+                            max_edit_distance_raw,
+                            prefix_length,
+                            max_expansions);
                     } else {
                         res = text_reader_->FuzzyMatchQuery(
-                            query, static_cast<uint32_t>(max_edit_distance_raw));
+                            query,
+                            static_cast<uint32_t>(max_edit_distance_raw));
                     }
                 } else {
                     ThrowInfo(UnexpectedError,

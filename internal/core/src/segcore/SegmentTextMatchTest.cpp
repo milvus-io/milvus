@@ -1057,7 +1057,8 @@ TEST(SegmentTextMatchTest, PhraseMatchPrefixLast) {
         ASSERT_TRUE(final[0]);   // Senior Engineer
         ASSERT_FALSE(final[1]);  // Senior Reengineering
         ASSERT_FALSE(final[2]);  // Engineer Senior
-        ASSERT_FALSE(final[3]);  // Senior Software Engineer (slop 0, needs slop 1)
+        ASSERT_FALSE(
+            final[3]);  // Senior Software Engineer (slop 0, needs slop 1)
         ASSERT_FALSE(final[4]);  // Software Engineer (order matters)
     }
 
@@ -1073,15 +1074,15 @@ TEST(SegmentTextMatchTest, PhraseMatchPrefixLast) {
         ASSERT_FALSE(final[4]);  // Software Engineer
     }
 
-    // "eng", prefix on matches "Software Engineer"
+    // "eng", prefix on matches every "eng..." token, but not "Reengineering"
     {
         auto expr = GetPhraseMatchExprExt(schema, "eng", 0, true, 0);
         auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
         ASSERT_EQ(final.size(), N);
-        ASSERT_FALSE(final[0]);  // Senior Engineer (no "eng" prefix match at start)
+        ASSERT_TRUE(final[0]);   // Senior Engineer
         ASSERT_FALSE(final[1]);  // Senior Reengineering
-        ASSERT_FALSE(final[2]);  // Engineer Senior
-        ASSERT_FALSE(final[3]);  // Senior Software Engineer
+        ASSERT_TRUE(final[2]);   // Engineer Senior
+        ASSERT_TRUE(final[3]);   // Senior Software Engineer
         ASSERT_TRUE(final[4]);   // Software Engineer
     }
 
@@ -1090,7 +1091,9 @@ TEST(SegmentTextMatchTest, PhraseMatchPrefixLast) {
         auto expr = GetMatchExpr(schema, "senior eng", OpType::PhraseMatch);
         auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
         ASSERT_EQ(final.size(), N);
-        ASSERT_FALSE(final[0]);  // Senior Engineer (exact phrase "senior eng" != "senior engineer")
+        ASSERT_FALSE(
+            final
+                [0]);  // Senior Engineer (exact phrase "senior eng" != "senior engineer")
         ASSERT_FALSE(final[1]);
         ASSERT_FALSE(final[2]);
         ASSERT_FALSE(final[3]);
@@ -1135,7 +1138,7 @@ TEST(SegmentTextMatchTest, FuzzyMatchAutoPrefix) {
         ASSERT_FALSE(final[1]);  // Angineer (protected prefix differs)
         ASSERT_TRUE(final[2]);   // Engineer (exact match, distance 0)
         ASSERT_TRUE(final[3]);   // engineer (case-insensitive via analyzer)
-        ASSERT_FALSE(final[4]);  // EnginerX (more than 1 edit needed)
+        ASSERT_TRUE(final[4]);  // EnginerX (2 edits; AUTO allows 2 for 8 chars)
     }
 
     // "engineer", AUTO, prefix_length=1 does NOT match "Angineer"
@@ -1177,7 +1180,8 @@ TEST(SegmentTextMatchTest, FuzzyMatchAutoPrefix) {
             str_col_valid_null->at(i) = raw_valid_null[i];
         }
 
-        auto seg_null = CreateSealedWithFieldDataLoaded(schema_null, raw_data_null);
+        auto seg_null =
+            CreateSealedWithFieldDataLoaded(schema_null, raw_data_null);
         seg_null->CreateTextIndex(FieldId(101));
 
         auto expr = GetFuzzyMatchExprExt(schema_null, "engineer", -1, 1, 0);

@@ -367,7 +367,8 @@ GetPhraseMatchExprExt(SchemaPtr schema,
                                            false,
                                            false);
 
-    auto unary_range_expr = test::GenUnaryRangeExpr(proto::plan::OpType::PhraseMatch, query);
+    auto unary_range_expr =
+        test::GenUnaryRangeExpr(proto::plan::OpType::PhraseMatch, query);
     unary_range_expr->set_allocated_column_info(column_info);
 
     auto generic_slop = milvus::test::GenGenericValue(slop);
@@ -387,7 +388,8 @@ GetPhraseMatchExprExt(SchemaPtr schema,
 
     auto parser = query::ProtoParser(schema);
     auto typed_expr = parser.ParseExprs(*expr);
-    return std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, typed_expr);
+    return std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                  typed_expr);
 };
 
 // Extended fuzzy match: [max_edit_distance (-1=AUTO), prefix_length, max_expansions]
@@ -403,18 +405,21 @@ GetFuzzyMatchExprExt(SchemaPtr schema,
                                            false,
                                            false);
 
-    auto unary_range_expr = test::GenUnaryRangeExpr(proto::plan::OpType::TextMatchFuzzy, query);
+    auto unary_range_expr =
+        test::GenUnaryRangeExpr(proto::plan::OpType::TextMatchFuzzy, query);
     unary_range_expr->set_allocated_column_info(column_info);
 
     auto generic_distance = milvus::test::GenGenericValue(max_edit_distance);
     unary_range_expr->add_extra_values()->CopyFrom(*generic_distance);
     delete generic_distance;
 
-    auto generic_prefix_length = milvus::test::GenGenericValue(int64_t(prefix_length));
+    auto generic_prefix_length =
+        milvus::test::GenGenericValue(int64_t(prefix_length));
     unary_range_expr->add_extra_values()->CopyFrom(*generic_prefix_length);
     delete generic_prefix_length;
 
-    auto generic_max_expansions = milvus::test::GenGenericValue(int64_t(max_expansions));
+    auto generic_max_expansions =
+        milvus::test::GenGenericValue(int64_t(max_expansions));
     unary_range_expr->add_extra_values()->CopyFrom(*generic_max_expansions);
     delete generic_max_expansions;
 
@@ -423,7 +428,8 @@ GetFuzzyMatchExprExt(SchemaPtr schema,
 
     auto parser = query::ProtoParser(schema);
     auto typed_expr = parser.ParseExprs(*expr);
-    return std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, typed_expr);
+    return std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                  typed_expr);
 };
 
 }  // namespace milvus::segcore::text_test
