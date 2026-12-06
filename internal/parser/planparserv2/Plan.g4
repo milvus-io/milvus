@@ -22,8 +22,8 @@ expr:
 	| expr REGEXMATCH expr                                                                                  # RegexMatch
 	| expr REGEXNOTMATCH expr                                                                               # RegexNotMatch
 	| TEXTMATCH'('fieldName',' expr (',' textMatchOption)? ')'                                             # TextMatch
-	| TEXTMATCHFUZZY'('fieldName',' expr ',' Identifier ASSIGN IntegerConstant ')'                         # TextMatchFuzzy
-	| PHRASEMATCH'('fieldName',' expr (',' expr)? ')'       			                                    # PhraseMatch
+	| TEXTMATCHFUZZY'('fieldName',' expr ',' fuzzyOption (',' fuzzyOption)* ')'                            # TextMatchFuzzy
+	| PHRASEMATCH'('fieldName',' expr (',' expr)? (',' phraseMatchOption)* ')'   # PhraseMatch
 	| RANDOMSAMPLE'(' expr ')'						     						                            # RandomSample
 	| ElementFilter'('fieldName',' expr')'                                	                                # ElementFilter
 	| op=(MATCH_ALL | MATCH_ANY) '(' fieldName ',' expr ')'                                                 # MatchSimple
@@ -66,6 +66,10 @@ fieldName:
 	| MINIMUM_SHOULD_MATCH
 	| THRESHOLD
 	| TEXTMATCHFUZZY
+	| PREFIX_LAST
+	| PREFIX_LENGTH
+	| MAX_EDIT_DISTANCE
+	| MAX_EXPANSIONS
 	| MATCH_ALL
 	| MATCH_ANY
 	| MATCH_LEAST
@@ -99,6 +103,15 @@ textMatchOption:
 // building a NoViableAltException and splitting the config set on every parse.
 entry: expr EOF;
 
+phraseMatchOption:
+	PREFIX_LAST ASSIGN BooleanConstant
+	| MAX_EXPANSIONS ASSIGN IntegerConstant;
+
+fuzzyOption:
+	MAX_EDIT_DISTANCE ASSIGN (IntegerConstant | StringLiteral)
+	| PREFIX_LENGTH ASSIGN IntegerConstant
+	| MAX_EXPANSIONS ASSIGN IntegerConstant;
+
 LBRACE: '{';
 RBRACE: '}';
 
@@ -114,6 +127,10 @@ EXISTS: 'exists' | 'EXISTS';
 TEXTMATCH: 'text_match'|'TEXT_MATCH';
 TEXTMATCHFUZZY: 'text_match_fuzzy'|'TEXT_MATCH_FUZZY';
 PHRASEMATCH: 'phrase_match'|'PHRASE_MATCH';
+PREFIX_LAST: 'prefix_last' | 'PREFIX_LAST';
+PREFIX_LENGTH: 'prefix_length' | 'PREFIX_LENGTH';
+MAX_EDIT_DISTANCE: 'max_edit_distance' | 'MAX_EDIT_DISTANCE';
+MAX_EXPANSIONS: 'max_expansions' | 'MAX_EXPANSIONS';
 RANDOMSAMPLE: 'random_sample' | 'RANDOM_SAMPLE';
 MATCH_ALL: 'match_all' | 'MATCH_ALL';
 MATCH_ANY: 'match_any' | 'MATCH_ANY';

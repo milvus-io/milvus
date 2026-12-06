@@ -1018,3 +1018,173 @@ TEST(SegmentTextMatchTest, ConcurrentReadWriteWithNull) {
     writer.join();
     reader.join();
 }
+
+// Acceptance examples from issue #55089 — phrase-prefix with prefix_last=true.
+// Controlled whitespace-tokenizing, lowercasing analyzer (no stemming, stop
+// words, or synonyms).
+TEST(SegmentTextMatchTest, PhraseMatchPrefixLast) {
+    auto schema = GenTestSchema({
+        {"enable_match", "true"},
+    });
+    std::vector<std::string> raw_str = {
+        "Senior Engineer",
+        "Senior Reengineering",
+        "Engineer Senior",
+        "Senior Software Engineer",
+        "Software Engineer",
+    };
+
+    int64_t N = 5;
+    uint64_t seed = 19190504;
+    auto raw_data = DataGen(schema, N, seed);
+    auto str_col = raw_data.raw_->mutable_fields_data()
+                       ->at(1)
+                       .mutable_scalars()
+                       ->mutable_string_data()
+                       ->mutable_data();
+    for (int64_t i = 0; i < N; i++) {
+        str_col->at(i) = raw_str[i];
+    }
+
+    auto seg = CreateSealedWithFieldDataLoaded(schema, raw_data);
+    seg->CreateTextIndex(FieldId(101));
+
+    // "senior eng", prefix on, slop 0 matches "Senior Engineer"
+    {
+        auto expr = GetPhraseMatchExprExt(schema, "senior eng", 0, true, 0);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_TRUE(final[0]);   // Senior Engineer
+        ASSERT_FALSE(final[1]);  // Senior Reengineering
+        ASSERT_FALSE(final[2]);  // Engineer Senior
+        ASSERT_FALSE(final[3]);  // Senior Software Engineer (slop 0, needs slop 1)
+        ASSERT_FALSE(final[4]);  // Software Engineer (order matters)
+    }
+
+    // "senior eng", prefix on, slop 1 matches "Senior Software Engineer"
+    {
+        auto expr = GetPhraseMatchExprExt(schema, "senior eng", 1, true, 0);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_TRUE(final[0]);   // Senior Engineer
+        ASSERT_FALSE(final[1]);  // Senior Reengineering
+        ASSERT_FALSE(final[2]);  // Engineer Senior
+        ASSERT_TRUE(final[3]);   // Senior Software Engineer (slop 1)
+        ASSERT_FALSE(final[4]);  // Software Engineer
+    }
+
+    // "eng", prefix on matches "Software Engineer"
+    {
+        auto expr = GetPhraseMatchExprExt(schema, "eng", 0, true, 0);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_FALSE(final[0]);  // Senior Engineer (no "eng" prefix match at start)
+        ASSERT_FALSE(final[1]);  // Senior Reengineering
+        ASSERT_FALSE(final[2]);  // Engineer Senior
+        ASSERT_FALSE(final[3]);  // Senior Software Engineer
+        ASSERT_TRUE(final[4]);   // Software Engineer
+    }
+
+    // Legacy phrase match unchanged: "senior eng" exact, no prefix
+    {
+        auto expr = GetMatchExpr(schema, "senior eng", OpType::PhraseMatch);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_FALSE(final[0]);  // Senior Engineer (exact phrase "senior eng" != "senior engineer")
+        ASSERT_FALSE(final[1]);
+        ASSERT_FALSE(final[2]);
+        ASSERT_FALSE(final[3]);
+        ASSERT_FALSE(final[4]);
+    }
+}
+
+// Acceptance examples from issue #55089 — prefix-protected AUTO fuzzy matching.
+TEST(SegmentTextMatchTest, FuzzyMatchAutoPrefix) {
+    auto schema = GenTestSchema({
+        {"enable_match", "true"},
+    });
+    std::vector<std::string> raw_str = {
+        "Enginer",
+        "Angineer",
+        "Engineer",
+        "engineer",
+        "EnginerX",
+    };
+
+    int64_t N = 5;
+    uint64_t seed = 19190504;
+    auto raw_data = DataGen(schema, N, seed);
+    auto str_col = raw_data.raw_->mutable_fields_data()
+                       ->at(1)
+                       .mutable_scalars()
+                       ->mutable_string_data()
+                       ->mutable_data();
+    for (int64_t i = 0; i < N; i++) {
+        str_col->at(i) = raw_str[i];
+    }
+
+    auto seg = CreateSealedWithFieldDataLoaded(schema, raw_data);
+    seg->CreateTextIndex(FieldId(101));
+
+    // "engineer", AUTO, prefix_length=1 matches "Enginer" (1 edit, protected 'E')
+    {
+        auto expr = GetFuzzyMatchExprExt(schema, "engineer", -1, 1, 0);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_TRUE(final[0]);   // Enginer
+        ASSERT_FALSE(final[1]);  // Angineer (protected prefix differs)
+        ASSERT_TRUE(final[2]);   // Engineer (exact match, distance 0)
+        ASSERT_TRUE(final[3]);   // engineer (case-insensitive via analyzer)
+        ASSERT_FALSE(final[4]);  // EnginerX (more than 1 edit needed)
+    }
+
+    // "engineer", AUTO, prefix_length=1 does NOT match "Angineer"
+    {
+        auto expr = GetFuzzyMatchExprExt(schema, "engineer", -1, 1, 0);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_FALSE(final[1]);  // Angineer
+    }
+
+    // Legacy fuzzy match unchanged: max_edit_distance=1
+    {
+        auto expr = GetFuzzyMatchExpr(schema, "enginer", 1);
+        auto final = ExecuteQueryExpr(expr, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), N);
+        ASSERT_TRUE(final[0]);   // Enginer
+        ASSERT_FALSE(final[1]);  // Angineer
+    }
+
+    // NULL/missing field → no match (row with null text)
+    {
+        auto schema_null = GenTestSchema({{"enable_match", "true"}}, true);
+        std::vector<std::string> raw_str_null = {"engineer", "", ""};
+        std::vector<bool> raw_valid_null = {true, false, false};
+        int64_t Nn = 3;
+        auto raw_data_null = DataGen(schema_null, Nn, seed);
+        auto str_col_null = raw_data_null.raw_->mutable_fields_data()
+                                ->at(1)
+                                .mutable_scalars()
+                                ->mutable_string_data()
+                                ->mutable_data();
+        for (int64_t i = 0; i < Nn; i++) {
+            str_col_null->at(i) = raw_str_null[i];
+        }
+        auto str_col_valid_null = raw_data_null.raw_->mutable_fields_data()
+                                      ->at(1)
+                                      .mutable_scalars()
+                                      ->mutable_valid_data();
+        for (int64_t i = 0; i < Nn; i++) {
+            str_col_valid_null->at(i) = raw_valid_null[i];
+        }
+
+        auto seg_null = CreateSealedWithFieldDataLoaded(schema_null, raw_data_null);
+        seg_null->CreateTextIndex(FieldId(101));
+
+        auto expr = GetFuzzyMatchExprExt(schema_null, "engineer", -1, 1, 0);
+        auto final = ExecuteQueryExpr(expr, seg_null.get(), Nn, MAX_TIMESTAMP);
+        ASSERT_EQ(final.size(), Nn);
+        ASSERT_TRUE(final[0]);   // "engineer" matches
+        ASSERT_FALSE(final[1]);  // NULL → no match
+        ASSERT_FALSE(final[2]);  // NULL → no match
+    }
+}

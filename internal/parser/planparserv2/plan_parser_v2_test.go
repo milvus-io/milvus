@@ -1028,7 +1028,7 @@ func TestExpr_TextMatchFuzzy_SoftKeyword(t *testing.T) {
 		expr := `text_match_fuzzy(VarCharField, "query", fuzziness=1)`
 		_, err = CreateSearchPlan(helper, expr, "FloatVectorField", &planpb.QueryInfo{}, nil, nil)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "expected max_edit_distance")
+		assert.Contains(t, err.Error(), "fuzziness")
 	}
 
 	// The option name is case-insensitive.

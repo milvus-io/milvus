@@ -56,6 +56,42 @@ pub extern "C" fn tantivy_fuzzy_match_query(
 }
 
 #[no_mangle]
+pub extern "C" fn tantivy_phrase_match_query_ext(
+    ptr: *mut c_void,
+    query: *const c_char,
+    slop: u32,
+    prefix_last: bool,
+    max_expansions: u32,
+    bitset: *mut c_void,
+) -> RustResult {
+    let real = ptr as *mut IndexReaderWrapper;
+    let query = cstr_to_str!(query);
+    unsafe {
+        (*real)
+            .phrase_match_query_ext(query, slop, prefix_last, max_expansions, bitset)
+            .into()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tantivy_fuzzy_match_query_ext(
+    ptr: *mut c_void,
+    query: *const c_char,
+    max_edit_distance: i64,
+    prefix_length: u32,
+    max_expansions: u32,
+    bitset: *mut c_void,
+) -> RustResult {
+    let real = ptr as *mut IndexReaderWrapper;
+    let query = cstr_to_str!(query);
+    unsafe {
+        (*real)
+            .fuzzy_match_query_ext(query, max_edit_distance, prefix_length, max_expansions, bitset)
+            .into()
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn tantivy_register_tokenizer(
     ptr: *mut c_void,
     tokenizer_name: *const c_char,

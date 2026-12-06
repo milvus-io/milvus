@@ -196,8 +196,20 @@ class TextIndexReader final : public IIndexReaderBase,
     PhraseMatchQuery(std::string_view query, uint32_t slop) const override;
 
     TargetBitmap
+    PhraseMatchQueryExt(std::string_view query,
+                        uint32_t slop,
+                        bool prefix_last,
+                        uint32_t max_expansions) const override;
+
+    TargetBitmap
     FuzzyMatchQuery(std::string_view query,
                     uint32_t max_edit_distance) const override;
+
+    TargetBitmap
+    FuzzyMatchQueryExt(std::string_view query,
+                       int64_t max_edit_distance,
+                       uint32_t prefix_length,
+                       uint32_t max_expansions) const override;
 
     // ---- INullReader ---------------------------------------------
 

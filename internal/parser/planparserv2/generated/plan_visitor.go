@@ -177,4 +177,10 @@ type PlanVisitor interface {
 
 	// Visit a parse tree produced by PlanParser#entry.
 	VisitEntry(ctx *EntryContext) interface{}
+
+	// Visit a parse tree produced by PlanParser#phraseMatchOption.
+	VisitPhraseMatchOption(ctx *PhraseMatchOptionContext) interface{}
+
+	// Visit a parse tree produced by PlanParser#fuzzyOption.
+	VisitFuzzyOption(ctx *FuzzyOptionContext) interface{}
 }

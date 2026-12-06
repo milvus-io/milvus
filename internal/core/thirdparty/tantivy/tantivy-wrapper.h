@@ -1039,6 +1039,41 @@ struct TantivyIndexWrapper {
     }
 
     void
+    phrase_match_query_ext(const std::string& query,
+                           uint32_t slop,
+                           bool prefix_last,
+                           uint32_t max_expansions,
+                           void* bitset) {
+        auto array = tantivy_phrase_match_query_ext(
+            reader_, query.c_str(), slop, prefix_last, max_expansions, bitset);
+        auto res = RustResultWrapper(array);
+        AssertTantivyOk(
+            res, "TantivyIndexWrapper.phrase_match_query_ext: {}",
+            res.result_->error);
+        AssertInfo(
+            res.result_->value.tag == Value::Tag::None,
+            "TantivyIndexWrapper.phrase_match_query_ext: invalid result type");
+    }
+
+    void
+    fuzzy_match_query_ext(const std::string& query,
+                          int64_t max_edit_distance,
+                          uint32_t prefix_length,
+                          uint32_t max_expansions,
+                          void* bitset) {
+        auto array = tantivy_fuzzy_match_query_ext(
+            reader_, query.c_str(), max_edit_distance, prefix_length,
+            max_expansions, bitset);
+        auto res = RustResultWrapper(array);
+        AssertTantivyOk(
+            res, "TantivyIndexWrapper.fuzzy_match_query_ext: {}",
+            res.result_->error);
+        AssertInfo(
+            res.result_->value.tag == Value::Tag::None,
+            "TantivyIndexWrapper.fuzzy_match_query_ext: invalid result type");
+    }
+
+    void
     ngram_match_query(const std::string& literal,
                       uintptr_t min_gram,
                       uintptr_t max_gram,

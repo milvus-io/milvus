@@ -354,6 +354,28 @@ TextIndexReader::Validity() const {
 }
 
 TargetBitmap
+TextIndexReader::PhraseMatchQueryExt(std::string_view query,
+                                     uint32_t slop,
+                                     bool prefix_last,
+                                     uint32_t max_expansions) const {
+    auto bitset = PrepareBitset();
+    engine_->phrase_match_query_ext(OwnString(query), slop, prefix_last,
+                                    max_expansions, &bitset);
+    return bitset;
+}
+
+TargetBitmap
+TextIndexReader::FuzzyMatchQueryExt(std::string_view query,
+                                    int64_t max_edit_distance,
+                                    uint32_t prefix_length,
+                                    uint32_t max_expansions) const {
+    auto bitset = PrepareBitset();
+    engine_->fuzzy_match_query_ext(OwnString(query), max_edit_distance,
+                                   prefix_length, max_expansions, &bitset);
+    return bitset;
+}
+
+TargetBitmap
 TextIndexReader::IsNull() const {
     auto result = IsNotNull();
     result.flip();
