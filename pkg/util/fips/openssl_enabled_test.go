@@ -20,6 +20,8 @@ package fips
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime/debug"
 	"testing"
 
@@ -43,6 +45,12 @@ func TestRequireGoFIPS(t *testing.T) {
 
 // Runtime images install the provider and its integrity configuration together.
 func TestOpenSSLFIPSWithInstalledConfig(t *testing.T) {
+	const testConfigEnv = "MILVUS_TEST_OPENSSL_POLICY_CONFIG"
+	if configPath := os.Getenv(testConfigEnv); configPath != "" {
+		require.Equal(t, opensslPolicyDisabled, enableOpenSSLFIPS(configPath))
+		return
+	}
+
 	_, err := os.Stat(opensslConfigPath)
 	if os.IsNotExist(err) {
 		t.Skip("Milvus OpenSSL configuration is not installed")
@@ -50,4 +58,17 @@ func TestOpenSSLFIPSWithInstalledConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, MaybeEnableOpenSSLFIPS())
 	require.Contains(t, Status(), "OpenSSL FIPS provider 3.1.2")
+
+	// Each child loads the same installed module into a fresh global OpenSSL context.
+	for _, setting := range []string{"security-checks", "tls1-prf-ems-check", "drbg-no-trunc-md"} {
+		t.Run(setting, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "openssl.cnf")
+			config := ".include " + opensslConfigPath + "\n[fips_sect]\n" + setting + " = 0\n"
+			require.NoError(t, os.WriteFile(configPath, []byte(config), 0o600))
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOpenSSLFIPSWithInstalledConfig$") // #nosec G204 G702 -- Re-exec this test binary with a fixed filter.
+			cmd.Env = append(os.Environ(), testConfigEnv+"="+configPath)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+		})
+	}
 }

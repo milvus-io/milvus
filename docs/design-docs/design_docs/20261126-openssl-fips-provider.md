@@ -41,8 +41,10 @@ covered by [CMVP certificate #5586](https://csrc.nist.gov/projects/cryptographic
 
 Milvus loads `openssl-fips.cnf` before starting service roles.
 Startup requires `fips=yes`, the OpenSSL `fips` provider at version 3.1.2,
-and the `base` provider for encoding and decoding. It rejects other active
-providers and checks both public and private OpenSSL random generation.
+and the `base` provider for encoding and decoding. The running provider must
+report `security-checks=1`, `tls1-prf-ems-check=1`, and `drbg-no-trunc-md=1`.
+Startup rejects other active providers and checks both public and private
+OpenSSL random generation.
 
 Native TLS connections that inherit OpenSSL's default context policy use
 TLS 1.2 or later, OpenSSL security level 2, and the P-256, P-384 and P-521
