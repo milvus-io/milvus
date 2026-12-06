@@ -31,7 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
-func clusterMember(t *testing.T, ctx context.Context, queries ...*clusteringpb.QueryClusterHint) *SearchTask {
+func clusterMember(t *testing.T, ctx context.Context, queries ...*clusteringpb.VectorQueryClusterHint) *SearchTask {
 	task := newGroupMember(ctx, int64(len(queries)))
 	task.req.Req.Nq = int64(len(queries))
 	task.req.Req.FieldId = 100
@@ -41,15 +41,15 @@ func clusterMember(t *testing.T, ctx context.Context, queries ...*clusteringpb.Q
 		values[i] = []byte{0, 0, 0, 0}
 	}
 	task.placeholderGroup, _ = proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: values}}})
-	task.req.ClusterHints = map[int64]*clusteringpb.SegmentSearchHints{1: {SnapshotVersion: 7, ClusterGroupId: 19, FieldId: 100, NumRows: 80, Queries: queries}}
+	task.req.VectorClusterHints = map[int64]*clusteringpb.VectorSegmentSearchHints{1: {SnapshotVersion: 7, ClusterGroupId: 19, FieldId: 100, NumRows: 80, Queries: queries}}
 	return task
 }
 
 func TestClusterHintsSurviveCanceledOwnerRegroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	owner := clusterMember(t, ctx, &clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{17}})
-	empty := clusterMember(t, context.Background(), &clusteringpb.QueryClusterHint{Present: true})
-	normal := clusterMember(t, context.Background(), nil, &clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{99}})
+	owner := clusterMember(t, ctx, &clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{17}})
+	empty := clusterMember(t, context.Background(), &clusteringpb.VectorQueryClusterHint{Present: true})
+	normal := clusterMember(t, context.Background(), nil, &clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{99}})
 	require.True(t, owner.Merge(empty))
 	require.True(t, owner.Merge(normal))
 	require.Len(t, owner.combinedClusterHints()[1].Queries, 4)
@@ -72,12 +72,12 @@ func TestClusterHintsSurviveCanceledOwnerRegroup(t *testing.T) {
 }
 
 func TestClusterHintsRejectDifferentViewAndMalformedMissing(t *testing.T) {
-	a := clusterMember(t, context.Background(), &clusteringpb.QueryClusterHint{Present: true})
-	b := clusterMember(t, context.Background(), &clusteringpb.QueryClusterHint{Present: true})
-	b.req.ClusterHints[1].SnapshotVersion++
+	a := clusterMember(t, context.Background(), &clusteringpb.VectorQueryClusterHint{Present: true})
+	b := clusterMember(t, context.Background(), &clusteringpb.VectorQueryClusterHint{Present: true})
+	b.req.VectorClusterHints[1].SnapshotVersion++
 	require.False(t, a.Merge(b))
-	b.req.ClusterHints[1].SnapshotVersion--
-	b.req.ClusterHints[1].Queries[0] = &clusteringpb.QueryClusterHint{ClusterIds: []int64{7}}
+	b.req.VectorClusterHints[1].SnapshotVersion--
+	b.req.VectorClusterHints[1].Queries[0] = &clusteringpb.VectorQueryClusterHint{ClusterIds: []int64{7}}
 	require.False(t, a.Merge(b))
 }
 
@@ -105,20 +105,19 @@ func TestExecuteClusterMergedOriginalQueriesAndCancellation(t *testing.T) {
 		var plan planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan))
 		req.Req.FieldId = plan.GetVectorAnns().GetFieldId()
-		req.ClusterHints = make(map[int64]*clusteringpb.SegmentSearchHints)
+		req.VectorClusterHints = make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 		for j, segmentID := range ts.segIDs {
 			loadInfo := ts.segs[j].LoadInfo()
-			loadInfo.ClusterFieldId = req.Req.FieldId
 			loadInfo.ClusterGroupId = group
 			require.Equal(t, int64(rows), loadInfo.GetNumOfRows())
-			queries := make([]*clusteringpb.QueryClusterHint, nq)
+			queries := make([]*clusteringpb.VectorQueryClusterHint, nq)
 			for q := range queries {
-				queries[q] = &clusteringpb.QueryClusterHint{Present: true}
+				queries[q] = &clusteringpb.VectorQueryClusterHint{Present: true}
 			}
 			if i == j {
 				queries[0].ClusterIds = []int64{111}
 			}
-			req.ClusterHints[segmentID] = &clusteringpb.SegmentSearchHints{SnapshotVersion: 7, ClusterGroupId: group, FieldId: req.Req.FieldId, NumRows: rows, Queries: queries}
+			req.VectorClusterHints[segmentID] = &clusteringpb.VectorSegmentSearchHints{SnapshotVersion: 7, ClusterGroupId: group, FieldId: req.Req.FieldId, NumRows: rows, Queries: queries}
 		}
 		requests[i] = proto.Clone(req).(*querypb.SearchRequest)
 		standalone := NewSearchTask(context.Background(), ts.collection, ts.manager, req, 1)

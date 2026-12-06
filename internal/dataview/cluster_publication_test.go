@@ -29,9 +29,9 @@ import (
 
 func TestGlobalClusterPublicationScopeCAS(t *testing.T) {
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}
-	target := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, Path: "files/cluster_snapshot/1/2/ch/100/3"}
+	target := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, Path: "files/cluster_snapshot/1/2/ch/100/3/snapshot"}
 	other := proto.Clone(target).(*clusteringpb.ClusterSnapshotRef)
-	other.Scope.FieldId, other.Path = 101, "files/cluster_snapshot/1/2/ch/101/3"
+	other.Scope.FieldId, other.Path = 101, "files/cluster_snapshot/1/2/ch/101/3/snapshot"
 	part := &viewpb.DataViewOfPartition{PartitionId: 2, SegmentIds: []int64{8, 9}, ClusterStats: []*clusteringpb.ClusterSnapshotRef{other}}
 	view := &viewpb.DataViewOfCollection{CollectionId: 1, Shards: []*viewpb.DataViewOfShard{{Vchannel: "ch", Partitions: []*viewpb.DataViewOfPartition{part}}}}
 	require.NoError(t, bindClusterSnapshot(view, 5, nil, target, []int64{8}))
@@ -53,7 +53,7 @@ func TestClusterShuffleRefreshStatsCASAndTopologyReplace(t *testing.T) {
 	flushAndCommit(t, m, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(8, "ch", 2), segment(9, "ch", 2)}})
 
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}
-	r0 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/ch/100/3"}
+	r0 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/ch/100/3/snapshot"}
 
 	// 1. TopologyReplace (R0) binds snapshot v3 (topo=3).
 	publishAndCommit(t, m, ChangeGroupDataViewEvent{
@@ -66,7 +66,7 @@ func TestClusterShuffleRefreshStatsCASAndTopologyReplace(t *testing.T) {
 	})
 
 	// 2. RefreshStats performs a direct CAS update v3 -> v4 (topo stays 3) without touching segments.
-	v4 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 4, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/ch/100/4"}
+	v4 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 4, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/ch/100/4/snapshot"}
 	require.NoError(t, m.UpdateClusterStatsSnapshot(ctx, r0, v4))
 	// Stale expected ref fails CAS.
 	require.ErrorIs(t, m.UpdateClusterStatsSnapshot(ctx, r0, v4), merr.ErrDataIntegrity)
@@ -102,7 +102,7 @@ func TestClusterShuffleRefreshStatsCASAndTopologyReplace(t *testing.T) {
 	latest.Deref()
 
 	// 4. FullRetrain (TopologyReplace) bumps v4 -> v5 (topo=5).
-	v5 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 5, TopologyVersion: 5, Path: "files/cluster_snapshot/1/2/ch/100/5"}
+	v5 := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 5, TopologyVersion: 5, Path: "files/cluster_snapshot/1/2/ch/100/5/snapshot"}
 	publishAndCommit(t, m, ChangeGroupDataViewEvent{
 		CollectionID:             1,
 		NewSegments:              []LoadableSegment{segment(13, "ch", 2)},
@@ -130,7 +130,7 @@ func TestGlobalClusterPublicationPreparedAndRecoveredView(t *testing.T) {
 	defer pinned.Deref()
 	flushAndCommit(t, m, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(9, "ch", 2)}})
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}
-	target := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, Path: "files/cluster_snapshot/1/2/ch/100/3"}
+	target := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 3, Path: "files/cluster_snapshot/1/2/ch/100/3/snapshot"}
 	event := ChangeGroupDataViewEvent{
 		CollectionID:             1,
 		NewSegments:              []LoadableSegment{segment(10, "ch", 2)},

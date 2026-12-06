@@ -93,19 +93,23 @@ func (i *IndexTaskInfo) ToIndexTaskInfo(buildID int64) *workerpb.IndexTaskInfo {
 }
 
 type TaskManager struct {
-	ctx          context.Context
-	stateLock    sync.Mutex
-	indexTasks   map[Key]*IndexTaskInfo
-	analyzeTasks map[Key]*AnalyzeTaskInfo
-	statsTasks   map[Key]*StatsTaskInfo
+	ctx                  context.Context
+	stateLock            sync.Mutex
+	indexTasks           map[Key]*IndexTaskInfo
+	analyzeTasks         map[Key]*AnalyzeTaskInfo
+	clusterRefreshTasks  map[Key]*VectorClusterRefreshTaskInfo
+	clusterScoreTasks    map[Key]*VectorClusterScoreTaskInfo
+	statsTasks           map[Key]*StatsTaskInfo
 }
 
 func NewTaskManager(ctx context.Context) *TaskManager {
 	return &TaskManager{
-		ctx:          ctx,
-		indexTasks:   make(map[Key]*IndexTaskInfo),
-		analyzeTasks: make(map[Key]*AnalyzeTaskInfo),
-		statsTasks:   make(map[Key]*StatsTaskInfo),
+		ctx:                 ctx,
+		indexTasks:          make(map[Key]*IndexTaskInfo),
+		analyzeTasks:        make(map[Key]*AnalyzeTaskInfo),
+		clusterRefreshTasks: make(map[Key]*VectorClusterRefreshTaskInfo),
+		clusterScoreTasks:   make(map[Key]*VectorClusterScoreTaskInfo),
+		statsTasks:          make(map[Key]*StatsTaskInfo),
 	}
 }
 
@@ -259,15 +263,29 @@ func (m *TaskManager) deleteAllIndexTasks() []*IndexTaskInfo {
 }
 
 type AnalyzeTaskInfo struct {
+	Cancel        context.CancelFunc
+	State         indexpb.JobState
+	FailReason    string
+	CentroidsFile string
+	Version       int64
+}
+
+type VectorClusterRefreshTaskInfo struct {
 	Cancel            context.CancelFunc
 	State             indexpb.JobState
 	FailReason        string
-	CentroidsFile     string
 	Version           int64
 	PublishedSnapshot *clusteringpb.ClusterSnapshotRef
-	GroupScores       map[int64]float64
 	CentroidsUpdated  bool
 	DriftedGroupIDs   []int64
+}
+
+type VectorClusterScoreTaskInfo struct {
+	Cancel      context.CancelFunc
+	State       indexpb.JobState
+	FailReason  string
+	Version     int64
+	GroupScores map[int64]float64
 }
 
 func (m *TaskManager) LoadOrStoreAnalyzeTask(clusterID string, taskID typeutil.UniqueID, info *AnalyzeTaskInfo) *AnalyzeTaskInfo {
@@ -313,10 +331,57 @@ func (m *TaskManager) StoreAnalyzeFilesAndStatistic(clusterID string, taskID int
 	}
 }
 
-func (m *TaskManager) StoreAnalyzeRefreshResult(clusterID string, taskID int64, expected *AnalyzeTaskInfo, published *clusteringpb.ClusterSnapshotRef, centroidsUpdated bool, driftedGroupIDs []int64) {
+func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.UniqueID) *AnalyzeTaskInfo {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
+
+	if info, ok := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		return &AnalyzeTaskInfo{
+			Cancel:        info.Cancel,
+			State:         info.State,
+			FailReason:    info.FailReason,
+			Version:       info.Version,
+			CentroidsFile: info.CentroidsFile,
+		}
+	}
+	return nil
+}
+
+func (m *TaskManager) LoadOrStoreVectorClusterRefreshTask(clusterID string, taskID typeutil.UniqueID, info *VectorClusterRefreshTaskInfo) *VectorClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	key := Key{ClusterID: clusterID, TaskID: taskID}
+	if oldInfo, ok := m.clusterRefreshTasks[key]; ok {
+		return oldInfo
+	}
+	m.clusterRefreshTasks[key] = info
+	return nil
+}
+
+func (m *TaskManager) LoadVectorClusterRefreshTaskState(clusterID string, taskID typeutil.UniqueID) indexpb.JobState {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		return task.State
+	}
+	return indexpb.JobState_JobStateNone
+}
+
+func (m *TaskManager) StoreVectorClusterRefreshTaskState(clusterID string, taskID typeutil.UniqueID, expected *VectorClusterRefreshTaskInfo, state indexpb.JobState, failReason string) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok && task == expected {
+		mlog.Info(m.ctx, "store vector cluster refresh task state", mlog.String("clusterID", clusterID), mlog.Int64("TaskID", taskID),
+			mlog.String("state", state.String()), mlog.String("fail reason", failReason))
+		task.State = state
+		task.FailReason = failReason
+	}
+}
+
+func (m *TaskManager) StoreVectorClusterRefreshResult(clusterID string, taskID int64, expected *VectorClusterRefreshTaskInfo, published *clusteringpb.ClusterSnapshotRef, centroidsUpdated bool, driftedGroupIDs []int64) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
 		if published != nil {
 			info.PublishedSnapshot = proto.Clone(published).(*clusteringpb.ClusterSnapshotRef)
 		}
@@ -325,10 +390,97 @@ func (m *TaskManager) StoreAnalyzeRefreshResult(clusterID string, taskID int64, 
 	}
 }
 
-func (m *TaskManager) StoreAnalyzeClusterScoreResult(clusterID string, taskID int64, expected *AnalyzeTaskInfo, groupScores map[int64]float64) {
+func (m *TaskManager) GetVectorClusterRefreshTaskInfo(clusterID string, taskID typeutil.UniqueID) *VectorClusterRefreshTaskInfo {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
+	if info, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		var pub *clusteringpb.ClusterSnapshotRef
+		if info.PublishedSnapshot != nil {
+			pub = proto.Clone(info.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		}
+		return &VectorClusterRefreshTaskInfo{
+			Cancel:            info.Cancel,
+			State:             info.State,
+			FailReason:        info.FailReason,
+			Version:           info.Version,
+			PublishedSnapshot: pub,
+			CentroidsUpdated:  info.CentroidsUpdated,
+			DriftedGroupIDs:   append([]int64(nil), info.DriftedGroupIDs...),
+		}
+	}
+	return nil
+}
+
+func (m *TaskManager) RemoveVectorClusterRefreshTask(key Key, expected *VectorClusterRefreshTaskInfo) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if m.clusterRefreshTasks[key] == expected {
+		delete(m.clusterRefreshTasks, key)
+	}
+}
+
+func (m *TaskManager) DeleteVectorClusterRefreshTaskInfos(ctx context.Context, keys []Key) []*VectorClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	deleted := make([]*VectorClusterRefreshTaskInfo, 0, len(keys))
+	for _, key := range keys {
+		if info, ok := m.clusterRefreshTasks[key]; ok {
+			deleted = append(deleted, info)
+			delete(m.clusterRefreshTasks, key)
+			mlog.Info(ctx, "delete vector cluster refresh task info",
+				mlog.String("clusterID", key.ClusterID), mlog.Int64("TaskID", key.TaskID))
+		}
+	}
+	return deleted
+}
+
+func (m *TaskManager) deleteAllVectorClusterRefreshTasks() []*VectorClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	deletedTasks := m.clusterRefreshTasks
+	m.clusterRefreshTasks = make(map[Key]*VectorClusterRefreshTaskInfo)
+	m.stateLock.Unlock()
+	deleted := make([]*VectorClusterRefreshTaskInfo, 0, len(deletedTasks))
+	for _, info := range deletedTasks {
+		deleted = append(deleted, info)
+	}
+	return deleted
+}
+
+func (m *TaskManager) LoadOrStoreVectorClusterScoreTask(clusterID string, taskID typeutil.UniqueID, info *VectorClusterScoreTaskInfo) *VectorClusterScoreTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	key := Key{ClusterID: clusterID, TaskID: taskID}
+	if oldInfo, ok := m.clusterScoreTasks[key]; ok {
+		return oldInfo
+	}
+	m.clusterScoreTasks[key] = info
+	return nil
+}
+
+func (m *TaskManager) LoadVectorClusterScoreTaskState(clusterID string, taskID typeutil.UniqueID) indexpb.JobState {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterScoreTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		return task.State
+	}
+	return indexpb.JobState_JobStateNone
+}
+
+func (m *TaskManager) StoreVectorClusterScoreTaskState(clusterID string, taskID typeutil.UniqueID, expected *VectorClusterScoreTaskInfo, state indexpb.JobState, failReason string) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterScoreTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok && task == expected {
+		mlog.Info(m.ctx, "store vector cluster score task state", mlog.String("clusterID", clusterID), mlog.Int64("TaskID", taskID),
+			mlog.String("state", state.String()), mlog.String("fail reason", failReason))
+		task.State = state
+		task.FailReason = failReason
+	}
+}
+
+func (m *TaskManager) StoreVectorClusterScoreResult(clusterID string, taskID int64, expected *VectorClusterScoreTaskInfo, groupScores map[int64]float64) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.clusterScoreTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
 		if groupScores != nil {
 			info.GroupScores = make(map[int64]float64, len(groupScores))
 			for k, v := range groupScores {
@@ -338,15 +490,10 @@ func (m *TaskManager) StoreAnalyzeClusterScoreResult(clusterID string, taskID in
 	}
 }
 
-func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.UniqueID) *AnalyzeTaskInfo {
+func (m *TaskManager) GetVectorClusterScoreTaskInfo(clusterID string, taskID typeutil.UniqueID) *VectorClusterScoreTaskInfo {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-
-	if info, ok := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
-		var pub *clusteringpb.ClusterSnapshotRef
-		if info.PublishedSnapshot != nil {
-			pub = proto.Clone(info.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
-		}
+	if info, ok := m.clusterScoreTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
 		var scores map[int64]float64
 		if info.GroupScores != nil {
 			scores = make(map[int64]float64, len(info.GroupScores))
@@ -354,19 +501,50 @@ func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.Uniqu
 				scores[k] = v
 			}
 		}
-		return &AnalyzeTaskInfo{
-			Cancel:            info.Cancel,
-			State:             info.State,
-			FailReason:        info.FailReason,
-			Version:           info.Version,
-			CentroidsFile:     info.CentroidsFile,
-			PublishedSnapshot: pub,
-			GroupScores:       scores,
-			CentroidsUpdated:  info.CentroidsUpdated,
-			DriftedGroupIDs:   append([]int64(nil), info.DriftedGroupIDs...),
+		return &VectorClusterScoreTaskInfo{
+			Cancel:      info.Cancel,
+			State:       info.State,
+			FailReason:  info.FailReason,
+			Version:     info.Version,
+			GroupScores: scores,
 		}
 	}
 	return nil
+}
+
+func (m *TaskManager) RemoveVectorClusterScoreTask(key Key, expected *VectorClusterScoreTaskInfo) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if m.clusterScoreTasks[key] == expected {
+		delete(m.clusterScoreTasks, key)
+	}
+}
+
+func (m *TaskManager) DeleteVectorClusterScoreTaskInfos(ctx context.Context, keys []Key) []*VectorClusterScoreTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	deleted := make([]*VectorClusterScoreTaskInfo, 0, len(keys))
+	for _, key := range keys {
+		if info, ok := m.clusterScoreTasks[key]; ok {
+			deleted = append(deleted, info)
+			delete(m.clusterScoreTasks, key)
+			mlog.Info(ctx, "delete vector cluster score task info",
+				mlog.String("clusterID", key.ClusterID), mlog.Int64("TaskID", key.TaskID))
+		}
+	}
+	return deleted
+}
+
+func (m *TaskManager) deleteAllVectorClusterScoreTasks() []*VectorClusterScoreTaskInfo {
+	m.stateLock.Lock()
+	deletedTasks := m.clusterScoreTasks
+	m.clusterScoreTasks = make(map[Key]*VectorClusterScoreTaskInfo)
+	m.stateLock.Unlock()
+	deleted := make([]*VectorClusterScoreTaskInfo, 0, len(deletedTasks))
+	for _, info := range deletedTasks {
+		deleted = append(deleted, info)
+	}
+	return deleted
 }
 
 // RemoveAnalyzeTask rolls back registration only if this attempt still owns it.
@@ -417,6 +595,16 @@ func (m *TaskManager) HasInProgressTask() bool {
 	}
 
 	for _, info := range m.analyzeTasks {
+		if info.State == indexpb.JobState_JobStateInProgress {
+			return true
+		}
+	}
+	for _, info := range m.clusterRefreshTasks {
+		if info.State == indexpb.JobState_JobStateInProgress {
+			return true
+		}
+	}
+	for _, info := range m.clusterScoreTasks {
 		if info.State == indexpb.JobState_JobStateInProgress {
 			return true
 		}
@@ -741,6 +929,16 @@ func (m *TaskManager) DeleteAllTasks() {
 	}
 	deletedAnalyzeTasks := m.deleteAllAnalyzeTasks()
 	for _, t := range deletedAnalyzeTasks {
+		if t.Cancel != nil {
+			t.Cancel()
+		}
+	}
+	for _, t := range m.deleteAllVectorClusterRefreshTasks() {
+		if t.Cancel != nil {
+			t.Cancel()
+		}
+	}
+	for _, t := range m.deleteAllVectorClusterScoreTasks() {
 		if t.Cancel != nil {
 			t.Cancel()
 		}

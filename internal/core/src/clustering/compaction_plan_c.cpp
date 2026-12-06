@@ -63,6 +63,8 @@ BuildTypedGroups(const uint8_t* mccn_bytes,
                    result.centroid_counts == counts &&
                    result.centroid_groups.size() <= counts.size(),
                "cluster planner changed key counts");
+    // Validate backend grouping contract: every populated cluster (counts[k] > 0) must map to
+    // exactly one contiguous group 0..G-1; empty clusters remain -1 for Go to assign a fallback.
     std::vector<int32_t> groups(counts.size(), -1);
     uint64_t total = 0;
     for (size_t i = 0; i < result.centroid_groups.size(); ++i) {

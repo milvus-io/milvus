@@ -242,7 +242,7 @@ func TestGlobalExclusiveCompactionScheduling(t *testing.T) {
 	}
 	// Only TrainAndAssign (TopologyReplace) holds partition-channel exclusivity.
 	parents := []taskSpec{
-		{"GlobalTrain", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_TrainAndAssign},
+		{"GlobalTrain", datapb.CompactionType_ClusteringCompaction, clusteringpb.AnalyzeMode_VectorClusterTrain},
 	}
 	others := []taskSpec{
 		{"Sort", datapb.CompactionType_SortCompaction, clusteringpb.AnalyzeMode_AnalyzeModeUnspecified},
@@ -379,7 +379,7 @@ func TestGlobalRecoveryCheckpoints(t *testing.T) {
 func queuedClusterPlan(id int64, part int64) *datapb.CompactionTask {
 	return &datapb.CompactionTask{PlanID: id, TriggerID: id, InputSegments: []int64{id}, CollectionID: 1,
 		PartitionID: part, Channel: "ch", Type: datapb.CompactionType_ClusteringCompaction,
-		AnalyzeMode: clusteringpb.AnalyzeMode_TrainAndAssign,
+		AnalyzeMode: clusteringpb.AnalyzeMode_VectorClusterTrain,
 		State:       datapb.CompactionTaskState_pipelining, CreateTs: uint64(id)}
 }
 

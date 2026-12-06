@@ -29,12 +29,12 @@ func TestClusterRecordSortPreservesSelectedRows(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}}}
 	original := mergeSortTestRec(t, map[FieldID][]int64{100: {30, 10, 20, 40}}, nil)
 	defer original.Release()
-	source, err := WithRecordClusterData(original, &ClusterRecordData{FieldID: 101, GroupID: 9, Stats: VectorClusterStats{ClusterIDs: []int64{300, 100, 200, 400}, Distances: []float32{3, 1, 2, 4}}})
+	source, err := WithRecordVectorClusterData(original, &VectorClusterRecordData{FieldID: 101, GroupID: 9, Stats: VectorClusterStats{ClusterIDs: []int64{300, 100, 200, 400}, Distances: []float32{3, 1, 2, 4}}})
 	require.NoError(t, err)
 	var pks, ids []int64
 	var distances []float32
 	writer := &MockRecordWriter{writefn: func(record Record) error {
-		data := GetRecordClusterData(record)
+		data := GetRecordVectorClusterData(record)
 		require.NotNil(t, data)
 		require.Equal(t, int64(9), data.GroupID)
 		pks = append(pks, record.Column(100).(*array.Int64).Int64Values()...)
@@ -62,14 +62,14 @@ func TestClusterRecordMergeSortPreservesIdentity(t *testing.T) {
 		for i, key := range keys {
 			ids[i] = key * 100
 		}
-		record, err := WithRecordClusterData(original, &ClusterRecordData{FieldID: 101, GroupID: 9, Stats: VectorClusterStats{ClusterIDs: ids, Distances: []float32{1, 2, 3}}})
+		record, err := WithRecordVectorClusterData(original, &VectorClusterRecordData{FieldID: 101, GroupID: 9, Stats: VectorClusterStats{ClusterIDs: ids, Distances: []float32{1, 2, 3}}})
 		require.NoError(t, err)
 		readers = append(readers, &oneShotRecordReader{rec: record})
 	}
 	var keys, ids []int64
 	writer := &MockRecordWriter{writefn: func(record Record) error {
 		keys = append(keys, record.Column(100).(*array.Int64).Int64Values()...)
-		ids = append(ids, GetRecordClusterData(record).Stats.ClusterIDs...)
+		ids = append(ids, GetRecordVectorClusterData(record).Stats.ClusterIDs...)
 		return nil
 	}}
 	rows, err := MergeSort(21, schema, readers, writer, func(r Record, _, row int) bool { return r.Column(100).(*array.Int64).Value(row) != 3 }, []int64{100})

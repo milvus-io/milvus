@@ -23,9 +23,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ClusterRecordData travels with physical rows through selection and sorting.
+// VectorClusterRecordData travels with physical rows through selection and sorting.
 // It is never a schema field and must not be emitted into insert data columns.
-type ClusterRecordData struct {
+type VectorClusterRecordData struct {
 	FieldID int64
 	GroupID int64
 	Stats   VectorClusterStats
@@ -35,24 +35,24 @@ type VectorClusterStats = clusterutil.VectorRowStats
 
 type clusterRecord struct {
 	Record
-	data *ClusterRecordData
+	data *VectorClusterRecordData
 }
 
-func (r *clusterRecord) ClusterData() *ClusterRecordData { return r.data }
+func (r *clusterRecord) ClusterData() *VectorClusterRecordData { return r.data }
 func (r *clusterRecord) TryColumn(fieldID FieldID) (arrow.Array, bool) {
 	return TryRecordColumn(r.Record, fieldID)
 }
 
-func GetRecordClusterData(record Record) *ClusterRecordData {
-	if r, ok := record.(interface{ ClusterData() *ClusterRecordData }); ok {
+func GetRecordVectorClusterData(record Record) *VectorClusterRecordData {
+	if r, ok := record.(interface{ ClusterData() *VectorClusterRecordData }); ok {
 		return r.ClusterData()
 	}
 	return nil
 }
 
-// WithRecordClusterData borrows the record's reference, exactly like a Record
+// WithRecordVectorClusterData borrows the record's reference, exactly like a Record
 // returned by a reader. Retain/Release remain delegated to the original record.
-func WithRecordClusterData(record Record, data *ClusterRecordData) (Record, error) {
+func WithRecordVectorClusterData(record Record, data *VectorClusterRecordData) (Record, error) {
 	if data == nil {
 		return record, nil
 	}
@@ -62,12 +62,12 @@ func WithRecordClusterData(record Record, data *ClusterRecordData) (Record, erro
 	return &clusterRecord{Record: record, data: data}, nil
 }
 
-func (d *ClusterRecordData) aligned(rows int) bool {
+func (d *VectorClusterRecordData) aligned(rows int) bool {
 	return len(d.Stats.ClusterIDs) == rows && len(d.Stats.Distances) == rows
 }
 
 // AppendRange copies the same contiguous selection as the associated data columns.
-func (d *ClusterRecordData) AppendRange(src *ClusterRecordData, start, end int) error {
+func (d *VectorClusterRecordData) AppendRange(src *VectorClusterRecordData, start, end int) error {
 	if start < 0 || end < start || end > len(src.Stats.ClusterIDs) || !src.aligned(len(src.Stats.ClusterIDs)) || src.FieldID != d.FieldID || src.GroupID != d.GroupID {
 		return merr.WrapErrDataIntegrityMsg("incompatible cluster row selection")
 	}
@@ -77,7 +77,7 @@ func (d *ClusterRecordData) AppendRange(src *ClusterRecordData, start, end int) 
 }
 
 func (b *RecordBuilder) appendClusterRows(record Record, start, end int) error {
-	src := GetRecordClusterData(record)
+	src := GetRecordVectorClusterData(record)
 	if src == nil {
 		if b.clusterData != nil {
 			return merr.WrapErrDataIntegrityMsg("cannot combine clustered and ordinary rows")
@@ -88,7 +88,7 @@ func (b *RecordBuilder) appendClusterRows(record Record, start, end int) error {
 		if b.nRows != 0 {
 			return merr.WrapErrDataIntegrityMsg("cannot append clustered rows to an ordinary batch")
 		}
-		b.clusterData = &ClusterRecordData{FieldID: src.FieldID, GroupID: src.GroupID}
+		b.clusterData = &VectorClusterRecordData{FieldID: src.FieldID, GroupID: src.GroupID}
 	}
 	if err := b.clusterData.AppendRange(src, start, end); err != nil {
 		return err

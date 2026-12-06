@@ -52,12 +52,12 @@ const (
 type sharedHeadIndex struct {
 	index     *clusteringindex.Index
 	bytes     int64
-	refs      int64 // guarded by clusterHeads.mu
+	refs      int64 // guarded by vectorClusterHeads.mu
 	cacheRefs int64 // number of LRU cache entries referencing this shared index
 }
 
 type cachedHead struct {
-	owner   *clusterHeads
+	owner   *vectorClusterHeads
 	binding clusterquery.Binding
 	shared  *sharedHeadIndex
 	files   string
@@ -90,7 +90,7 @@ func (h *cachedHead) release() {
 // A vchannel keeps a bounded set of immutable versions bounded by both entry
 // count and total native memory bytes. Cold scopes warm asynchronously in the
 // background so the search hot path never stalls on object-storage downloads.
-type clusterHeads struct {
+type vectorClusterHeads struct {
 	mu          sync.Mutex
 	cm          storage.ChunkManager
 	capacity    int
@@ -108,7 +108,7 @@ type clusterHeads struct {
 
 func headFilesKey(files []string) string { return strings.Join(files, "\x00") }
 
-func (s *clusterHeads) effectiveLimitsLocked() (int, int64) {
+func (s *vectorClusterHeads) effectiveLimitsLocked() (int, int64) {
 	capSize := s.capacity
 	maxBytes := s.maxBytes
 	if p := paramtable.GetIfInitialized(); p != nil {
@@ -130,7 +130,7 @@ func (s *clusterHeads) effectiveLimitsLocked() (int, int64) {
 	return capSize, maxBytes
 }
 
-func (s *clusterHeads) initLocked() {
+func (s *vectorClusterHeads) initLocked() {
 	if s.cache != nil {
 		return
 	}
@@ -151,7 +151,7 @@ func (s *clusterHeads) initLocked() {
 	s.loadCtx, s.loadCancel = context.WithCancel(context.Background())
 }
 
-func (s *clusterHeads) releaseHeadLocked(h *cachedHead) {
+func (s *vectorClusterHeads) releaseHeadLocked(h *cachedHead) {
 	if h.refs.Add(-1) != 0 {
 		return
 	}
@@ -167,7 +167,7 @@ func (s *clusterHeads) releaseHeadLocked(h *cachedHead) {
 	}
 }
 
-func (s *clusterHeads) drainToCloseLocked() []*clusteringindex.Index {
+func (s *vectorClusterHeads) drainToCloseLocked() []*clusteringindex.Index {
 	if len(s.toClose) == 0 {
 		return nil
 	}
@@ -184,7 +184,7 @@ func closeHeadIndexes(indexes []*clusteringindex.Index) {
 	}
 }
 
-func (s *clusterHeads) retainLocked(key headKey) (*clusterquery.Binding, func()) {
+func (s *vectorClusterHeads) retainLocked(key headKey) (*clusterquery.Binding, func()) {
 	if head, ok := s.cache.Get(key); ok {
 		head.refs.Add(1)
 		return &head.binding, head.release
@@ -192,7 +192,7 @@ func (s *clusterHeads) retainLocked(key headKey) (*clusterquery.Binding, func())
 	return nil, nil
 }
 
-func (s *clusterHeads) validateRef(ref *clusteringpb.ClusterSnapshotRef) (headKey, bool) {
+func (s *vectorClusterHeads) validateRef(ref *clusteringpb.ClusterSnapshotRef) (headKey, bool) {
 	if s == nil || s.cm == nil || !metautil.MatchesClusterStatsSnapshotPath(ref) {
 		return headKey{}, false
 	}
@@ -203,7 +203,7 @@ func (s *clusterHeads) validateRef(ref *clusteringpb.ClusterSnapshotRef) (headKe
 	return headKey{scope.GetCollectionId(), scope.GetPartitionId(), scope.GetFieldId(), ref.GetVersion(), scope.GetChannel()}, true
 }
 
-func (s *clusterHeads) ensureLoadingLocked(key headKey, ref *clusteringpb.ClusterSnapshotRef) chan struct{} {
+func (s *vectorClusterHeads) ensureLoadingLocked(key headKey, ref *clusteringpb.ClusterSnapshotRef) chan struct{} {
 	if ready, ok := s.pending[key]; ok {
 		return ready
 	}
@@ -249,7 +249,7 @@ func (s *clusterHeads) ensureLoadingLocked(key headKey, ref *clusteringpb.Cluste
 // tryAcquire returns a cached head binding immediately without blocking I/O.
 // On a cache miss it schedules a deduplicated background load and returns nil
 // so the search hot path falls back cleanly with zero tail-latency stall.
-func (s *clusterHeads) tryAcquire(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*clusterquery.Binding, func()) {
+func (s *vectorClusterHeads) tryAcquire(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*clusterquery.Binding, func()) {
 	key, ok := s.validateRef(ref)
 	if !ok || ctx.Err() != nil {
 		return nil, nil
@@ -267,7 +267,7 @@ func (s *clusterHeads) tryAcquire(ctx context.Context, ref *clusteringpb.Cluster
 	return nil, nil
 }
 
-func (s *clusterHeads) acquire(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*clusterquery.Binding, func()) {
+func (s *vectorClusterHeads) acquire(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*clusterquery.Binding, func()) {
 	key, ok := s.validateRef(ref)
 	if !ok {
 		return nil, nil
@@ -298,7 +298,7 @@ func (s *clusterHeads) acquire(ctx context.Context, ref *clusteringpb.ClusterSna
 	}
 }
 
-func (s *clusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) *cachedHead {
+func (s *vectorClusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) *cachedHead {
 	blob, err := s.cm.Read(ctx, ref.GetPath())
 	var snapshot clusteringpb.ClusterStatsSnapshot
 	if err != nil || proto.Unmarshal(blob, &snapshot) != nil || clusterutil.ValidateSnapshotBinding(&snapshot, ref) != nil {
@@ -335,7 +335,7 @@ func (s *clusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapsh
 	var counts []int64
 	if countFile := vec.GetClusterCountFile(); countFile != "" {
 		if rawCounts, err := s.cm.Read(ctx, countFile); err == nil {
-			if decoded, err := clusterutil.UnmarshalClusterCounts(rawCounts, len(vec.GetClusterIds())); err == nil {
+			if decoded, err := clusterutil.UnmarshalVectorClusterCounts(rawCounts, len(vec.GetClusterIds())); err == nil {
 				counts = decoded
 			}
 		}
@@ -350,7 +350,7 @@ func (s *clusterHeads) load(ctx context.Context, ref *clusteringpb.ClusterSnapsh
 	return head
 }
 
-func (s *clusterHeads) close() {
+func (s *vectorClusterHeads) close() {
 	s.mu.Lock()
 	s.closed = true
 	cancel := s.loadCancel
@@ -372,12 +372,12 @@ func (s *clusterHeads) close() {
 }
 
 func (r *ReadRuntime) RouteClusterSearch(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) {
-	if r.clusterHeads != nil {
+	if r.vectorClusterHeads != nil {
 		// Wait at most a tiny bounded window on cold cache misses; background head
-		// loads continue asynchronously under clusterHeads.loadCtx even if routeCtx expires.
+		// loads continue asynchronously under vectorClusterHeads.loadCtx even if routeCtx expires.
 		routeCtx, cancel := context.WithTimeout(ctx, clusterHeadRouteWaitWindow)
 		defer cancel()
-		routed, fallback := clusterquery.RoutePinned(routeCtx, plan, view, r.clusterHeads.acquire)
+		routed, fallback := clusterquery.RoutePinned(routeCtx, plan, view, r.vectorClusterHeads.acquire)
 		if routed > 0 {
 			metrics.StreamingNodeClusterHeadScopes.WithLabelValues(paramtable.GetStringNodeID(), "routed").Add(float64(routed))
 		}

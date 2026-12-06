@@ -133,7 +133,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	}
 	current := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID)
 	if g.HasCluster() || (current != nil && current.HasCluster()) {
-		if !sameClusterAttempt(current, g) {
+		if !sameClusterGroup(current, g) {
 			return merr.WrapErrDataIntegrityMsg("cluster group %d no longer owns this attempt", g.GroupID)
 		}
 		if current.State == model.SegmentChangeStateCommitted {
@@ -145,21 +145,13 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		if m.DataViewManager == nil {
 			return merr.WrapErrServiceNotReadyMsg("cluster publication requires a DataView")
 		}
-		if !m.ClusterScopeLive(current.Cluster.Scope()) {
-			return ErrSegmentChangeGroupCollectionDropped
-		}
 		g = current
-		check, err := m.prepareClusterPublication(ctx, g)
-		if err != nil {
-			return err
-		}
-		extraOperators = append(extraOperators, check)
 		// Two READY retries can both reach preflight before the first commits.
 		// Only the matching durable group can acknowledge the losing retry.
 		defer func() {
 			if publishErr != nil {
 				winner := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID)
-				if winner != nil && winner.State == model.SegmentChangeStateCommitted && sameClusterAttempt(winner, g) {
+				if winner != nil && winner.State == model.SegmentChangeStateCommitted && sameClusterGroup(winner, g) {
 					publishErr = nil
 				}
 			}
@@ -220,7 +212,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	// temporarily vanishing from queries. A failed re-check returns an error
 	// and the caller regresses the group to STAGED for re-evaluation.
 	coll := m.GetCollection(g.CollectionID)
-	readiness := m.PrepareGroupReadiness(coll, g)
+	readiness := m.PrepareReadiness(coll)
 	if readiness == nil {
 		return merr.WrapErrServiceInternalMsg("segment change group %d collection or schema is unavailable at publish", g.GroupID)
 	}
@@ -324,7 +316,9 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	if commitView != nil {
 		commitView()
 	}
-	m.recordPublishedGroupTurnover(ctx, g)
+	if g.Source == model.SegmentChangeSourceClustering && g.HasCluster() && g.Cluster.Scope() != nil {
+		m.ClearClusterGroupScores(g.Cluster.Scope())
+	}
 	mlog.Info(ctx, "segment change group published",
 		mlog.Int64("groupID", g.GroupID),
 		mlog.FieldCollectionID(g.CollectionID),
@@ -366,14 +360,6 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	operators = append(operators, extraOperators...)
 	if g.HasCluster() {
 		operators = append(operators, func(pack *UpdateSegmentPack) bool {
-			// Peek holds writer locks for the untouched L2 group members through
-			// the catalog write. The collection lock already pins view membership.
-			part := dataview.ClusterPartition(view, g.Cluster.Scope())
-			for _, id := range part.GetSegmentIds() {
-				if seg := m.Segments.GetSegment(id); seg != nil && seg.GetLevel() == datapb.SegmentLevel_L2 {
-					pack.Peek(id)
-				}
-			}
 			pack.clusterState = g.Cluster.Clone()
 			return true
 		})
@@ -410,9 +396,9 @@ func loadableSegmentOf(seg *SegmentInfo) (dataview.LoadableSegment, error) {
 		manifestVersion = mv
 	}
 	var binding *viewpb.ClusterSegmentBinding
-	if seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetNumOfRows() > 0 && seg.GetClusterGroupId() > 0 && seg.GetClusterFieldId() > 0 {
+	if seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetNumOfRows() > 0 && seg.GetClusterGroupId() > 0 {
 		binding = proto.CloneOf(&viewpb.ClusterSegmentBinding{
-			NumRows: seg.GetNumOfRows(), ClusterFieldId: seg.GetClusterFieldId(), ClusterGroupId: seg.GetClusterGroupId(),
+			NumRows: seg.GetNumOfRows(), ClusterGroupId: seg.GetClusterGroupId(),
 		})
 	}
 	return dataview.LoadableSegment{

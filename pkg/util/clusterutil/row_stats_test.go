@@ -31,7 +31,7 @@ func TestRowStatsRoundTripAndSelection(t *testing.T) {
 	source := &VectorRowStats{ClusterIDs: []int64{9999, 3, 9999, 8}, Distances: []float32{0.2, 0, 3, 2}}
 	data, err := source.MarshalBinary()
 	require.NoError(t, err)
-	restored, err := UnmarshalRowStats(data, 4)
+	restored, err := UnmarshalVectorRowStats(data, 4)
 	require.NoError(t, err)
 	require.Equal(t, source, restored)
 	// PK-sort and deletion can both change physical positions; cluster identity
@@ -50,18 +50,18 @@ func TestRowStatsCorruption(t *testing.T) {
 	data, err := source.MarshalBinary()
 	require.NoError(t, err)
 	for cut := 0; cut < len(data); cut++ {
-		_, err = UnmarshalRowStats(data[:cut], 1)
+		_, err = UnmarshalVectorRowStats(data[:cut], 1)
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	}
-	_, err = UnmarshalRowStats(data, 2)
+	_, err = UnmarshalVectorRowStats(data, 2)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	damaged := append([]byte(nil), data...)
 	damaged[len(damaged)-1] ^= 1
-	_, err = UnmarshalRowStats(damaged, 1)
+	_, err = UnmarshalVectorRowStats(damaged, 1)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	// Even a correctly checksummed corrupt value cannot enter the row domain.
 	binary.LittleEndian.PutUint32(data[len(data)-4:], math.Float32bits(float32(math.Inf(1))))
 	binary.LittleEndian.PutUint32(data[16:20], crc32.Checksum(data[20:], crc32.MakeTable(crc32.Castagnoli)))
-	_, err = UnmarshalRowStats(data, 1)
+	_, err = UnmarshalVectorRowStats(data, 1)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

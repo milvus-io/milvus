@@ -255,7 +255,7 @@ ClusterAnalyze::Run(const AnalyzeInfo& info) {
     centroids_path_.clear();
     centroids_size_ = 0;
     CheckCanceled();
-    if (info.mode() != proto::clustering::TrainAndAssign) {
+    if (info.mode() != proto::clustering::VectorClusterTrain) {
         ThrowInfo(Unsupported, "unsupported Analyze mode {}", int(info.mode()));
     }
     if (info.dim() <= 0 || info.dim() > INT32_MAX || info.num_clusters() <= 0 ||
@@ -310,12 +310,9 @@ ClusterAnalyze::RunTyped(const AnalyzeInfo& info) {
     knowhere::DataSetPtr keys;
     int64_t rows = 0;
     for (const auto& [id, input] : inputs_) rows += input.rows;
-    const int64_t train_row_bytes =
-        static_cast<int64_t>(sizeof(T) + sizeof(float)) * dim;
     const double sample_ratio =
         info.train_sample_ratio() > 0.0 ? info.train_sample_ratio() : 0.10;
-    const int64_t samples = TrainingSampleRows(
-        rows, count, info.max_train_bytes(), train_row_bytes, sample_ratio);
+    const int64_t samples = TrainingSampleRows(rows, count, sample_ratio);
     if (static_cast<uint64_t>(samples) >
         std::vector<T>().max_size() / dim) {
         ThrowInfo(DataFormatBroken,
@@ -431,6 +428,8 @@ ClusterAnalyze::RunTyped(const AnalyzeInfo& info) {
             ++counts[key];
         }
     }
+    // Scale sample cluster counts to total input rows so BuildCompactionPlan sizes groups
+    // proportionally without a full-dataset assignment pass; R0 compaction writes exact MCCC counts.
     if (samples > 0 && rows > samples) {
         const double scale =
             static_cast<double>(rows) / static_cast<double>(samples);

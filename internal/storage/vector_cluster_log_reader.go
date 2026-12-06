@@ -34,12 +34,12 @@ type clusterStatsReader struct {
 	paths          []string
 	rows           []int64
 	next, offset   int
-	chunk          *ClusterRecordData
+	chunk          *VectorClusterRecordData
 }
 
-// WithClusterStatsReader combines physical insert rows with ordered immutable
+// WithVectorClusterLogReader combines physical insert rows with ordered immutable
 // row-statistics chunks whose boundaries may differ from insert row groups.
-func WithClusterStatsReader(ctx context.Context, reader RecordReader, fieldID, groupID int64, paths []string, rows []int64, opts ...RwOption) (RecordReader, error) {
+func WithVectorClusterLogReader(ctx context.Context, reader RecordReader, fieldID, groupID int64, paths []string, rows []int64, opts ...RwOption) (RecordReader, error) {
 	if fieldID == 0 && groupID == 0 && len(paths) == 0 && len(rows) == 0 {
 		return reader, nil
 	}
@@ -53,7 +53,7 @@ func WithClusterStatsReader(ctx context.Context, reader RecordReader, fieldID, g
 		}
 		total += r
 	}
-	if err := clusterutil.ValidateRowStatsChunks(paths, rows, total); err != nil {
+	if err := clusterutil.ValidateVectorRowStatsChunks(paths, rows, total); err != nil {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid segment cluster statistics: %v", err)
 	}
 	o := DefaultReaderOptions()
@@ -71,11 +71,11 @@ func (r *clusterStatsReader) load() error {
 	if err != nil {
 		return err
 	}
-	stats, err := clusterutil.UnmarshalRowStats(blob, r.rows[r.next])
+	stats, err := clusterutil.UnmarshalVectorRowStats(blob, r.rows[r.next])
 	if err != nil {
 		return err
 	}
-	r.chunk = &ClusterRecordData{FieldID: r.fieldID, GroupID: r.group, Stats: *stats}
+	r.chunk = &VectorClusterRecordData{FieldID: r.fieldID, GroupID: r.group, Stats: *stats}
 	r.offset = 0
 	r.next++
 	return nil
@@ -89,7 +89,7 @@ func (r *clusterStatsReader) Next() (Record, error) {
 		}
 		return nil, err
 	}
-	d := &ClusterRecordData{FieldID: r.fieldID, GroupID: r.group}
+	d := &VectorClusterRecordData{FieldID: r.fieldID, GroupID: r.group}
 	for len(d.Stats.ClusterIDs) < record.Len() {
 		if r.chunk == nil || r.offset == len(r.chunk.Stats.ClusterIDs) {
 			if err := r.load(); err != nil {
@@ -102,5 +102,5 @@ func (r *clusterStatsReader) Next() (Record, error) {
 		}
 		r.offset += n
 	}
-	return WithRecordClusterData(record, d)
+	return WithRecordVectorClusterData(record, d)
 }

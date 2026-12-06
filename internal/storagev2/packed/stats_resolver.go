@@ -105,13 +105,13 @@ func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
 		storageConfig: CreateStorageConfig(),
 		statslogs:     info.GetStatslogs(),
 		bm25Logs:      info.GetBm25Statslogs(),
-		clusterLogs:   info.GetClusterStatsLogs(),
+		clusterLogs:   info.GetVectorClusterLogs(),
 		textStatsLogs: info.GetTextStatsLogs(),
 		jsonKeyStats:  info.GetJsonKeyStats(),
 	}
 }
 
-func (r *StatsResolver) WithClusterStatsLogs(c []*datapb.FieldBinlog) *StatsResolver {
+func (r *StatsResolver) WithVectorClusterLogs(c []*datapb.FieldBinlog) *StatsResolver {
 	r.clusterLogs = c
 	return r
 }
@@ -503,9 +503,9 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 	return result
 }
 
-// ClusterRowStats resolves row-aligned cluster assignment statistics chunks from
+// VectorClusterLogs resolves row-aligned cluster assignment statistics chunks from
 // either a StorageV3 LOON manifest (_stats/cluster.<fieldID>) or V1/V2 FieldBinlogs.
-func (r *StatsResolver) ClusterRowStats(fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, error) {
+func (r *StatsResolver) VectorClusterLogs(fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, error) {
 	if fieldID <= 0 {
 		return nil, nil, nil
 	}
@@ -519,7 +519,7 @@ func (r *StatsResolver) ClusterRowStats(fieldID int64, rootPath string, collecti
 			for _, b := range fb.GetBinlogs() {
 				p := b.GetLogPath()
 				if p == "" && b.GetLogID() > 0 {
-					p = metautil.BuildClusterStatsLogPath(rootPath, collectionID, partitionID, segmentID, fieldID, b.GetLogID())
+					p = metautil.BuildVectorClusterLogPath(rootPath, collectionID, partitionID, segmentID, fieldID, b.GetLogID())
 				}
 				paths = append(paths, p)
 				rows = append(rows, b.GetEntriesNum())
@@ -529,7 +529,7 @@ func (r *StatsResolver) ClusterRowStats(fieldID int64, rootPath string, collecti
 		return nil, nil, nil
 	}
 
-	if err := r.loadManifest(); err != nil {
+	if err := r.loadManifest(context.Background()); err != nil {
 		return nil, nil, err
 	}
 	stat, ok := r.manifestStats[fmt.Sprintf("cluster.%d", fieldID)]

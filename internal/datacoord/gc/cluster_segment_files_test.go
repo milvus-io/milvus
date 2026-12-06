@@ -60,7 +60,7 @@ func TestClusterSegmentFilesGCDropped(t *testing.T) {
 			gc := newClusterFileGC(t)
 			cm := gc.Option.Cli
 			rowKey := func(id, field int64) string {
-				return metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 100, id, field, 90)
+				return metautil.BuildVectorClusterLogPath(cm.RootPath(), 10, 100, id, field, 90)
 			}
 			for _, key := range []string{rowKey(200, 101), rowKey(200, 102), rowKey(201, 101)} {
 				require.NoError(t, cm.Write(ctx, key, []byte("data")))
@@ -68,13 +68,13 @@ func TestClusterSegmentFilesGCDropped(t *testing.T) {
 			entry := &datapb.Binlog{LogID: 90, EntriesNum: 5}
 			seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 				ID: 200, CollectionID: 10, PartitionID: 100, StorageVersion: version,
-				ClusterFieldId: 101, ClusterGroupId: 7,
-				ClusterStatsLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{entry}}},
+				ClusterGroupId: 7,
+				VectorClusterLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{entry}}},
 			})
 			for _, other := range []string{
 				rowKey(201, 101), rowKey(200, 102),
-				metautil.BuildClusterStatsLogPath(cm.RootPath(), 11, 100, 200, 101, 90),
-				metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 101, 200, 101, 90),
+				metautil.BuildVectorClusterLogPath(cm.RootPath(), 11, 100, 200, 101, 90),
+				metautil.BuildVectorClusterLogPath(cm.RootPath(), 10, 101, 200, 101, 90),
 			} {
 				entry.LogPath = other
 				require.Error(t, gc.RemoveDroppedSegmentFiles(ctx, seg, nil))
@@ -140,14 +140,14 @@ func TestClusterSegmentFilesGCOrphans(t *testing.T) {
 		{4002, true, true},   // inside the missing-file tolerance
 		{4003, true, false},  // registered SegmentInfo
 	} {
-		key := metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 100, tc.id, 101, 80)
+		key := metautil.BuildVectorClusterLogPath(cm.RootPath(), 10, 100, tc.id, 101, 80)
 		require.NoError(t, cm.Write(ctx, key, []byte("data")))
 		if !tc.fresh {
 			require.NoError(t, os.Chtimes(key, old, old))
 		}
 		expect[key] = tc.keep
 	}
-	dirty := metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 100, 5001, 101, 81) + ".unrelated"
+	dirty := metautil.BuildVectorClusterLogPath(cm.RootPath(), 10, 100, 5001, 101, 81) + ".unrelated"
 	require.NoError(t, cm.Write(ctx, dirty, []byte("data")))
 	require.NoError(t, os.Chtimes(dirty, old, old))
 	expect[dirty] = true
@@ -165,7 +165,7 @@ func TestClusterSegmentFilesGCOrphans(t *testing.T) {
 	require.Nil(t, m.GetSegmentChangeGroupBySegmentID(ctx, 1001))
 	gc.RecycleUnusedBinlogFiles(ctx)
 	for _, id := range []int64{1001, 3001} {
-		require.NoFileExists(t, metautil.BuildClusterStatsLogPath(cm.RootPath(), 10, 100, id, 101, 80))
+		require.NoFileExists(t, metautil.BuildVectorClusterLogPath(cm.RootPath(), 10, 100, id, 101, 80))
 	}
 }
 
@@ -184,29 +184,39 @@ func TestRecycleClusterArtifactsStatelessMarkAndSweep(t *testing.T) {
 	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch", FieldId: 101}
 	old := time.Now().Add(-2 * time.Hour)
 
-	// Write live snapshot v2 referencing shared centroids from attempt 501.
-	sharedCentroids := metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "centroids.bin"
-	orphanAttemptObj := metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "unused_old.bin"
+	// Write live snapshot v2 referencing centroids/head reused from v1, while v1's
+	// own snapshot descriptor and counts are unreferenced and past MissingTolerance.
+	v1Dir := metautil.BuildClusterStatsSnapshotDir(cm.RootPath(), 10, 100, "ch", 101, 1)
+	v2Dir := metautil.BuildClusterStatsSnapshotDir(cm.RootPath(), 10, 100, "ch", 101, 2)
+	v4Dir := metautil.BuildClusterStatsSnapshotDir(cm.RootPath(), 10, 100, "ch", 101, 4)
+
+	sharedCentroids := v1Dir + "centroids.bin"
+	sharedHead := v1Dir + "head/index"
+	orphanCounts := v1Dir + "cluster_counts.bin"
 	orphanSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 1)
 	liveSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 2)
+	liveCounts := v2Dir + "cluster_counts.bin"
 	freshSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 3)
+	inFlightCentroids := v4Dir + "centroids.bin"
+	inFlightSnapPath := metautil.BuildClusterStatsSnapshotPath(cm.RootPath(), 10, 100, "ch", 101, 4)
 
 	liveSnap := &clusteringpb.ClusterStatsSnapshot{
 		FormatVersion:   1,
 		Scope:           scope,
 		Version:         2,
-		TopologyVersion: 2,
+		TopologyVersion: 1,
 		DataType:        schemapb.DataType_FloatVector,
 		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
 			Vector: &clusteringpb.VectorClusterSpec{
+				CentroidsVersion:  1,
 				MetricType:        "L2",
 				Dim:               1,
 				ClusterIds:        []int64{1},
 				ClusterGroupIds:   []int64{1},
 				CentroidsFile:     sharedCentroids,
 				CentroidsFileSize: 4,
-				ClusterCountFile:  metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "cluster_counts.bin",
-				HeadIndexFiles:    []string{metautil.ClusterAttemptPrefix(cm.RootPath(), 501, 1) + "head"},
+				ClusterCountFile:  liveCounts,
+				HeadIndexFiles:    []string{sharedHead},
 				HeadIndexVersion:  1,
 				HeadIndexParams:   map[string]string{"index_type": "FLAT"},
 			},
@@ -215,15 +225,18 @@ func TestRecycleClusterArtifactsStatelessMarkAndSweep(t *testing.T) {
 	liveBytes, err := proto.Marshal(liveSnap)
 	require.NoError(t, err)
 	for path, payload := range map[string][]byte{
-		sharedCentroids:  []byte("centroids"),
-		orphanAttemptObj: []byte("orphan"),
-		orphanSnapPath:   []byte("old-snap"),
-		liveSnapPath:     liveBytes,
-		freshSnapPath:    []byte("fresh-snap"),
+		sharedCentroids:   []byte("centroids"),
+		sharedHead:        []byte("head"),
+		orphanCounts:      []byte("old-counts"),
+		orphanSnapPath:    []byte("old-snap"),
+		liveSnapPath:      liveBytes,
+		liveCounts:        []byte("v2-counts"),
+		freshSnapPath:     []byte("fresh-snap"),
+		inFlightCentroids: []byte("uploading-centroids"),
 	} {
 		require.NoError(t, cm.Write(ctx, path, payload))
 	}
-	for _, oldPath := range []string{sharedCentroids, orphanAttemptObj, orphanSnapPath, liveSnapPath} {
+	for _, oldPath := range []string{sharedCentroids, sharedHead, orphanCounts, orphanSnapPath, liveSnapPath, liveCounts, inFlightCentroids} {
 		require.NoError(t, os.Chtimes(oldPath, old, old))
 	}
 
@@ -236,11 +249,26 @@ func TestRecycleClusterArtifactsStatelessMarkAndSweep(t *testing.T) {
 	}
 	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
 
+	// Reserve v4 directory via an active CompactionTask whose CandidateSnapshot is still uploading.
+	require.NoError(t, m.Catalog.SaveCompactionTask(ctx, &datapb.CompactionTask{
+		PlanID: 888,
+		Type:   datapb.CompactionType_ClusteringCompaction,
+		State:  datapb.CompactionTaskState_executing,
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope:   scope,
+			Version: 4,
+			Path:    inFlightSnapPath,
+		},
+	}))
+
 	gc.RecycleClusterArtifacts(ctx, nil)
 
 	require.FileExists(t, liveSnapPath)
+	require.FileExists(t, liveCounts)
 	require.FileExists(t, sharedCentroids)
+	require.FileExists(t, sharedHead)
 	require.FileExists(t, freshSnapPath)
+	require.FileExists(t, inFlightCentroids)
 	require.NoFileExists(t, orphanSnapPath)
-	require.NoFileExists(t, orphanAttemptObj)
+	require.NoFileExists(t, orphanCounts)
 }

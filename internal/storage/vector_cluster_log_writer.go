@@ -30,27 +30,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
-type WrittenClusterStats struct {
+type WrittenVectorClusterLogs struct {
 	FieldID   int64
 	GroupID   int64
 	StatsLogs []*datapb.FieldBinlog
 }
 
-func (s *WrittenClusterStats) GetFieldID() int64 {
+func (s *WrittenVectorClusterLogs) GetFieldID() int64 {
 	if s == nil {
 		return 0
 	}
 	return s.FieldID
 }
 
-func (s *WrittenClusterStats) GetGroupID() int64 {
+func (s *WrittenVectorClusterLogs) GetGroupID() int64 {
 	if s == nil {
 		return 0
 	}
 	return s.GroupID
 }
 
-func (s *WrittenClusterStats) GetStatsLogs() []*datapb.FieldBinlog {
+func (s *WrittenVectorClusterLogs) GetStatsLogs() []*datapb.FieldBinlog {
 	if s == nil {
 		return nil
 	}
@@ -75,16 +75,16 @@ type clusterStatsWriter struct {
 	failed                         error
 }
 
-func GetWriterClusterStats(writer BinlogRecordWriter) *WrittenClusterStats {
+func GetWriterVectorClusterLogs(writer BinlogRecordWriter) *WrittenVectorClusterLogs {
 	if w, ok := writer.(*BinlogValueWriter); ok {
-		return GetWriterClusterStats(w.BinlogRecordWriter)
+		return GetWriterVectorClusterLogs(w.BinlogRecordWriter)
 	}
 	if w, ok := writer.(*clusterStatsWriter); ok && w.closed && w.failed == nil && w.fieldID > 0 && w.groupID > 0 && len(w.binlogs) > 0 {
 		var logs []*datapb.FieldBinlog
 		if w.options.version != StorageV3 {
 			logs = []*datapb.FieldBinlog{{FieldID: w.fieldID, Binlogs: w.binlogs}}
 		}
-		return &WrittenClusterStats{FieldID: w.fieldID, GroupID: w.groupID, StatsLogs: logs}
+		return &WrittenVectorClusterLogs{FieldID: w.fieldID, GroupID: w.groupID, StatsLogs: logs}
 	}
 	return nil
 }
@@ -97,9 +97,9 @@ func (w *clusterStatsWriter) allocChunkPath() (int64, string, error) {
 	root := w.options.storageConfig.GetRootPath()
 	if w.options.version == StorageV3 {
 		base := SegmentManifestBasePath(root, w.collection, w.partition, w.segment)
-		return id, metautil.BuildClusterStatsLogPathV3(base, w.fieldID, id), nil
+		return id, metautil.BuildVectorClusterLogPathV3(base, w.fieldID, id), nil
 	}
-	return id, metautil.BuildClusterStatsLogPath(root, w.collection, w.partition, w.segment, w.fieldID, id), nil
+	return id, metautil.BuildVectorClusterLogPath(root, w.collection, w.partition, w.segment, w.fieldID, id), nil
 }
 
 func (w *clusterStatsWriter) Write(r Record) error {
@@ -117,7 +117,7 @@ func (w *clusterStatsWriter) write(r Record) error {
 	if r.Len() == 0 {
 		return nil
 	}
-	d := GetRecordClusterData(r)
+	d := GetRecordVectorClusterData(r)
 	if d == nil || !d.aligned(r.Len()) || d.FieldID <= 0 || d.GroupID <= 0 {
 		return merr.WrapErrDataIntegrityMsg("missing physical row statistics")
 	}
@@ -204,7 +204,7 @@ func (w *clusterStatsWriter) finish() error {
 		}
 	}
 	rows := w.BinlogRecordWriter.GetRowNum()
-	if err := clusterutil.ValidateClusterStatsLogs(w.fieldID, []*datapb.FieldBinlog{{FieldID: w.fieldID, Binlogs: w.binlogs}}, rows); err != nil {
+	if err := clusterutil.ValidateVectorClusterLogs(w.fieldID, []*datapb.FieldBinlog{{FieldID: w.fieldID, Binlogs: w.binlogs}}, rows); err != nil {
 		return err
 	}
 	if w.options.version == StorageV3 {

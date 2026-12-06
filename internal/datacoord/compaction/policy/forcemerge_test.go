@@ -446,17 +446,16 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 }
 
 func (s *ForceMergeCompactionPolicySuite) TestSeparateClusterGroupOwnership() {
-	makeSeg := func(id, field, group int64) *meta.SegmentInfo {
+	makeSeg := func(id, group int64) *meta.SegmentInfo {
 		d := &datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 2, InsertChannel: "ch"}
-		if field > 0 {
+		if group > 0 {
 			d.Level = datapb.SegmentLevel_L2
-			d.ClusterFieldId = field
 			d.ClusterGroupId = group
 		}
 		return meta.NewSegmentInfo(d)
 	}
-	segments := []*meta.SegmentInfo{makeSeg(1, 101, 33), makeSeg(2, 101, 33), makeSeg(3, 101, 34), makeSeg(4, 102, 33), makeSeg(5, 0, 0)}
-	untaggedL2 := makeSeg(6, 0, 0)
+	segments := []*meta.SegmentInfo{makeSeg(1, 33), makeSeg(2, 33), makeSeg(3, 34), makeSeg(4, 35), makeSeg(5, 0)}
+	untaggedL2 := makeSeg(6, 0)
 	untaggedL2.Level = datapb.SegmentLevel_L2
 	got := groupByPartitionChannel(append(segments, untaggedL2))
 	s.Require().Len(got, 5)

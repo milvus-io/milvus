@@ -2822,16 +2822,16 @@ func TestMixCompactionPreservesClusteredL2(t *testing.T) {
 		{"storage upgrade", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
 			out.StorageVersion = 3
 			out.Manifest = "files/insert_log/100/10/3@1"
-			out.ClusterStatsLogs = nil
+			out.VectorClusterLogs = nil
 		}, false},
 		{"mixed levels", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) {
 			s.Level = datapb.SegmentLevel_L1
-			s.ClusterFieldId, s.ClusterGroupId, s.ClusterStatsLogs = 0, 0, nil
+			s.ClusterGroupId, s.VectorClusterLogs = 0, nil
 		}, true},
 		{"different group", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.ClusterGroupId++ }, true},
 		{"different channel", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.InsertChannel = "other" }, true},
 		{"missing output stats", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
-			out.ClusterFieldId, out.ClusterGroupId, out.ClusterStatsLogs = 0, 0, nil
+			out.ClusterGroupId, out.VectorClusterLogs = 0, nil
 		}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2839,11 +2839,11 @@ func TestMixCompactionPreservesClusteredL2(t *testing.T) {
 			store.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
 			m := &Meta{Ctx: ctx, Catalog: datacoord.NewCatalog(NewMetaMemoryKV(), "", ""), MetaStore: store, Segments: NewSegmentsInfo(store)}
 			statsLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 77, EntriesNum: 3}}}}
-			first := &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, NumOfRows: 3, ClusterFieldId: 101, ClusterGroupId: 11, ClusterSnapshotVersion: 2, ClusterStatsLogs: statsLogs}
+			first := &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, NumOfRows: 3, ClusterGroupId: 11, ClusterSnapshotVersion: 2, VectorClusterLogs: statsLogs}
 			second := proto.Clone(first).(*datapb.SegmentInfo)
 			second.ID = 2
 			outLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 88, EntriesNum: 3}}}}
-			out := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 3, ClusterFieldId: 101, ClusterGroupId: 11, ClusterSnapshotVersion: 2, ClusterStatsLogs: outLogs}
+			out := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 3, ClusterGroupId: 11, ClusterSnapshotVersion: 2, VectorClusterLogs: outLogs}
 			test.mutate(second, out)
 			m.Segments.SetSegment(1, NewSegmentInfo(first))
 			m.Segments.SetSegment(2, NewSegmentInfo(second))
@@ -2852,7 +2852,7 @@ func TestMixCompactionPreservesClusteredL2(t *testing.T) {
 				task.InputSegments = []int64{1}
 				if test.name == "deletion" {
 					first.NumOfRows = 6
-					first.ClusterStatsLogs[0].Binlogs[0].EntriesNum = 6
+					first.VectorClusterLogs[0].Binlogs[0].EntriesNum = 6
 				}
 			}
 			result, err := m.CompleteCompactionMutation(ctx, task, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{out}})

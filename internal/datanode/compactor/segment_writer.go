@@ -75,7 +75,6 @@ type MultiSegmentWriter struct {
 
 	storageVersion         int64
 	clusterGroupID         int64
-	clusterFieldID         int64
 	clusterSnapshotVersion int64
 	params                 compaction.Params
 	rwOption               []storage.RwOption
@@ -154,9 +153,8 @@ func (w *MultiSegmentWriter) SetClusterSnapshotVersion(version int64) {
 	w.clusterSnapshotVersion = version
 }
 
-func (w *MultiSegmentWriter) SetClusterOwnership(groupID, fieldID, snapshotVersion int64) {
+func (w *MultiSegmentWriter) SetClusterOwnership(groupID, snapshotVersion int64) {
 	w.clusterGroupID = groupID
-	w.clusterFieldID = fieldID
 	w.clusterSnapshotVersion = snapshotVersion
 }
 
@@ -175,22 +173,19 @@ func (w *MultiSegmentWriter) closeWriter() error {
 		sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
 		statslogsForStats := []*datapb.FieldBinlog{statsLog}
 		bm25LogsForStats := lo.Values(bm25Logs)
-		clusterStats := storage.GetWriterClusterStats(writer)
+		clusterStats := storage.GetWriterVectorClusterLogs(writer)
 		groupID := clusterStats.GetGroupID()
-		fieldID := clusterStats.GetFieldID()
 		var clusterSnapVer int64
 		if clusterStats != nil {
 			clusterSnapVer = w.clusterSnapshotVersion
-		} else if w.clusterGroupID > 0 && w.clusterFieldID > 0 {
+		} else if w.clusterGroupID > 0 {
 			groupID = w.clusterGroupID
-			fieldID = w.clusterFieldID
 			clusterSnapVer = w.clusterSnapshotVersion
 		}
 		result := &datapb.CompactionSegment{
 			SegmentID:              w.currentSegmentID,
 			ClusterGroupId:         groupID,
-			ClusterFieldId:         fieldID,
-			ClusterStatsLogs:       clusterStats.GetStatsLogs(),
+			VectorClusterLogs:      clusterStats.GetStatsLogs(),
 			ClusterSnapshotVersion: clusterSnapVer,
 			InsertLogs:             sortedInsertLogs,
 			Field2StatslogPaths:    statslogsForStats,

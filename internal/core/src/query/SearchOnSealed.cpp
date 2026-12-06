@@ -35,7 +35,6 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
 #include "mmap/ChunkStorage.h"
-#include "mmap/ChunkedColumnInterface.h"
 #include "monitor/ClusterQueryMetrics.h"
 #include "query/CachedSearchIterator.h"
 #include "query/ClusterQueryBatch.h"
@@ -111,6 +110,12 @@ SearchOnSealedIndex(const FieldMeta& field,
                reader.Metric(),
                search_info.metric_type_);
 
+    // Cluster hint fast-path on sealed non-FLAT vector indexes:
+    //   1. Gather only queries that target at least one cluster on this segment (dropping empty-hint
+    //      queries before Knowhere; if all are empty, Scatter empty results with zero index work).
+    //   2. Forward BatchSearchHints only when the loaded index actually built a cluster layout
+    //      (`HasClusterSearchLayout`), otherwise run ordinary ANN search on the gathered subset.
+    //   3. After search, `batch->Scatter` restores original [0, orig_nq) positions for reducers.
     std::optional<ClusterQueryBatch> batch;
     bool has_cluster_layout = false;
     if (const auto& hints = search_info.cluster_search_hints;

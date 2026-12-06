@@ -178,10 +178,9 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 			PartitionID:            10,
 			InsertChannel:          "ch-1",
 			Level:                  datapb.SegmentLevel_L2,
-			ClusterFieldId:         101,
 			ClusterGroupId:         2,
 			ClusterSnapshotVersion: 3,
-			ClusterStatsLogs:       statsLogs,
+			VectorClusterLogs:       statsLogs,
 			State:                  commonpb.SegmentState_Flushed,
 			NumOfRows:              1000,
 			Binlogs: []*datapb.FieldBinlog{
@@ -210,7 +209,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 	s.Equal("ch-1", plan.GetChannel())
 	s.Equal(1, len(plan.GetSegmentBinlogs()))
 	s.Equal(segmentID, plan.GetSegmentBinlogs()[0].GetSegmentID())
-	s.True(clusterutil.SameClusterGroup(&datapb.SegmentInfo{ClusterFieldId: 101, ClusterGroupId: 2}, plan.GetSegmentBinlogs()[0]))
+	s.True(clusterutil.SameClusterGroup(&datapb.SegmentInfo{ClusterGroupId: 2}, plan.GetSegmentBinlogs()[0]))
 	s.EqualValues(3, plan.GetSegmentBinlogs()[0].GetClusterSnapshotVersion())
 	s.Equal(int64(1), plan.GetSegmentBinlogs()[0].GetCollectionID())
 	s.Equal(int64(10), plan.GetSegmentBinlogs()[0].GetPartitionID())

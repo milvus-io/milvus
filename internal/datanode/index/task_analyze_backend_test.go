@@ -70,7 +70,7 @@ func TestAnalyzeWorkerTrainAndAssignWithRegisteredBackend(t *testing.T) {
 		Dim:           1,
 		NumClusters:   2,
 		MetricType:       "L2",
-		Mode:             clusteringpb.AnalyzeMode_TrainAndAssign,
+		Mode:             clusteringpb.AnalyzeMode_VectorClusterTrain,
 		TrainSampleRatio: 1.0,
 		StorageConfig:    &indexpb.StorageConfig{StorageType: "local", RootPath: root},
 		SegmentStats:  map[int64]*indexpb.SegmentStats{11: {ID: 11, NumRows: 3, LogIDs: []int64{3}}},
@@ -95,7 +95,7 @@ func TestAnalyzeWorkerTrainAndAssignWithRegisteredBackend(t *testing.T) {
 	countsPath := path.Join(path.Dir(result.CentroidsFile), "cluster_counts.bin")
 	countsBytes, err := cm.Read(ctx, countsPath)
 	require.NoError(t, err)
-	counts, err := clusterutil.UnmarshalClusterCounts(countsBytes, 2)
+	counts, err := clusterutil.UnmarshalVectorClusterCounts(countsBytes, 2)
 	require.NoError(t, err)
 	require.EqualValues(t, int64(3), counts[0]+counts[1])
 }

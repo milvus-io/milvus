@@ -905,9 +905,9 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 
 	// SearchSegments has no QueryView lease. A retried request from a view
 	// client cannot bind its hints to the worker's current segment selection.
-	if len(req.GetClusterHints()) > 0 {
+	if len(req.GetVectorClusterHints()) > 0 {
 		req = proto.CloneOf(req)
-		req.ClusterHints = nil
+		req.VectorClusterHints = nil
 	}
 	task := tasks.NewSearchTask(searchCtx, collection, node.manager, req, node.serverID)
 

@@ -107,7 +107,7 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 	segmentID int64,
 ) view.CompactionView {
 	log := mlog.WithLazy(mlog.FieldSegmentID(segmentID))
-	if !policy.Meta.SegmentRequiresSort(segmentID, Params.DataCoordCfg.EnableSortCompaction.GetAsBool()) {
+	if !Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
 		log.RatedInfo(ctx, rate.Limit(20), "stats task disabled, skip sort compaction")
 		return nil
 	}

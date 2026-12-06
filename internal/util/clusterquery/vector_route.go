@@ -182,12 +182,12 @@ func (s ProbeShape) probeCount(clusterCount int) int64 {
 
 // Route probes each scoped head in a batch. Failure falls back to ordinary
 // search for that scope/query, never to a false empty candidate set.
-func Route(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment) map[int64]*clusteringpb.SegmentSearchHints {
+func Route(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment) map[int64]*clusteringpb.VectorSegmentSearchHints {
 	budget := maxHintEntries
 	return routeWithBudget(ctx, bindings, req, visible, &budget)
 }
 
-func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment, remainingBudget *int) map[int64]*clusteringpb.SegmentSearchHints {
+func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment, remainingBudget *int) map[int64]*clusteringpb.VectorSegmentSearchHints {
 	if len(bindings) == 0 || len(visible) == 0 || remainingBudget == nil || *remainingBudget <= 0 {
 		return nil
 	}
@@ -209,7 +209,7 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 	}
 	var tensor []byte
 	var queryPositions []int
-	result := make(map[int64]*clusteringpb.SegmentSearchHints)
+	result := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	entries := 0
 	limit := *remainingBudget
 	for _, binding := range bindings {
@@ -234,7 +234,7 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 		if width == 0 || ph.GetType() != kind || vec.GetDim() > math.MaxInt/int64(width) || int64(queryBytes) != vec.GetDim()*int64(width) {
 			continue
 		}
-		candidates := make(map[int64]*clusteringpb.SegmentSearchHints)
+		candidates := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 		byGroup := make(map[int64][]int64)
 		groupRows := make(map[int64]int64)
 		var totalClusteredRows int64
@@ -249,7 +249,7 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 				return nil
 			}
 			entries += int(req.GetNq())
-			candidates[segment.ID] = &clusteringpb.SegmentSearchHints{SnapshotVersion: stats.GetVersion(), ClusterGroupId: segment.Group, FieldId: req.GetFieldId(), NumRows: segment.Rows, Queries: make([]*clusteringpb.QueryClusterHint, req.GetNq())}
+			candidates[segment.ID] = &clusteringpb.VectorSegmentSearchHints{SnapshotVersion: stats.GetVersion(), ClusterGroupId: segment.Group, FieldId: req.GetFieldId(), NumRows: segment.Rows, Queries: make([]*clusteringpb.VectorQueryClusterHint, req.GetNq())}
 			byGroup[segment.Group] = append(byGroup[segment.Group], segment.ID)
 			groupRows[segment.Group] += segment.Rows
 			totalClusteredRows += segment.Rows
@@ -366,7 +366,7 @@ func routeWithBudget(ctx context.Context, bindings []*Binding, req *internalpb.S
 			}
 			hasCandidates = true
 			for _, candidate := range candidates {
-				candidate.Queries[q] = &clusteringpb.QueryClusterHint{Present: true}
+				candidate.Queries[q] = &clusteringpb.VectorQueryClusterHint{Present: true}
 			}
 			for _, offset := range selected {
 				for _, id := range byGroup[clusterGroupIDs[offset]] {

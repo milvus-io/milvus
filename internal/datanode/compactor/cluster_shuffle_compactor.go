@@ -96,7 +96,7 @@ func (t *clusteringCompactionTask) prepareClusterShuffle(ctx context.Context) er
 		if effLevel != datapb.SegmentLevel_L1 && effLevel != datapb.SegmentLevel_L2 {
 			return merr.WrapErrDataIntegrityMsg("invalid cluster shuffle segment level %s", s.GetLevel())
 		}
-		if effLevel == datapb.SegmentLevel_L2 && (s.GetClusterFieldId() != scope.FieldId || s.GetClusterGroupId() <= 0) {
+		if effLevel == datapb.SegmentLevel_L2 && s.GetClusterGroupId() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("missing source L2 ownership for segment %d", id)
 		}
 		if effLevel == datapb.SegmentLevel_L1 && clusterutil.HasClusterOwnership(s) {
@@ -191,7 +191,7 @@ func (t *clusteringCompactionTask) newStableBucketWriter(ctx context.Context, gr
 	}
 	writer.SetSegmentMaxRows(t.compactionParams.SegmentMaxRows)
 	if isScalar {
-		writer.SetClusterOwnership(groupID, fieldID, snapshotVersion)
+		writer.SetClusterOwnership(groupID, snapshotVersion)
 	} else {
 		writer.SetClusterSnapshotVersion(snapshotVersion)
 	}
@@ -209,7 +209,7 @@ func (m *stableMapping) assignVectorBatch(
 	isLaterWindow bool,
 	rowCursor *int,
 	segCache **cachedShuffleSeg,
-) ([]int64, []uint32, *storage.ClusterRecordData, error) {
+) ([]int64, []uint32, *storage.VectorClusterRecordData, error) {
 	rows := r.Len()
 	var offsets []uint32
 	var dists []float32
@@ -258,7 +258,7 @@ func (m *stableMapping) assignVectorBatch(
 		groups[i] = gid
 		clusterIDs[i] = cid
 	}
-	data := &storage.ClusterRecordData{
+	data := &storage.VectorClusterRecordData{
 		FieldID: fieldID,
 		Stats:   storage.VectorClusterStats{ClusterIDs: clusterIDs, Distances: dists},
 	}

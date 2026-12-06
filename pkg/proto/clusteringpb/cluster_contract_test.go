@@ -38,8 +38,8 @@ func TestMinimalClusterProtoSurface(t *testing.T) {
 		"ClusterScope",
 		"ClusterSnapshotRef",
 		"ClusterStatsSnapshot",
-		"QueryClusterHint",
-		"SegmentSearchHints",
+		"VectorQueryClusterHint",
+		"VectorSegmentSearchHints",
 	} {
 		require.NotNil(t, messages.ByName(required), "missing essential message %s", required)
 	}
@@ -65,17 +65,23 @@ func TestMinimalClusterProtoSurface(t *testing.T) {
 
 	bindingFields := (&viewpb.ClusterSegmentBinding{}).ProtoReflect().Descriptor().Fields()
 	require.NotNil(t, bindingFields.ByName("cluster_group_id"))
-	require.NotNil(t, bindingFields.ByName("cluster_field_id"))
+	require.Nil(t, bindingFields.ByName("cluster_field_id"))
 	require.Nil(t, bindingFields.ByName("cluster_row_stats_files"))
 	require.Nil(t, bindingFields.ByName("cluster_bucket_counts_file"))
 
 	loadFields := (&querypb.SegmentLoadInfo{}).ProtoReflect().Descriptor().Fields()
 	require.NotNil(t, loadFields.ByName("cluster_group_id"))
-	require.NotNil(t, loadFields.ByName("cluster_field_id"))
+	require.Nil(t, loadFields.ByName("cluster_field_id"))
 	require.Nil(t, loadFields.ByName("cluster_row_stats_files"))
 	require.Nil(t, loadFields.ByName("cluster_bucket_counts_file"))
 
 	require.Nil(t, (&indexcgopb.BuildIndexInfo{}).ProtoReflect().Descriptor().Fields().ByName("cluster_group_id"))
+	require.Nil(t, (&indexcgopb.BuildIndexInfo{}).ProtoReflect().Descriptor().Fields().ByName("vector_cluster_log_rows"))
+	require.Nil(t, (&clusteringpb.AnalyzeInfo{}).ProtoReflect().Descriptor().Fields().ByName("max_train_bytes"))
+	require.NotNil(t, workerpb.File_worker_proto.Messages().ByName("VectorClusterRefreshRequest"))
+	require.NotNil(t, workerpb.File_worker_proto.Messages().ByName("VectorClusterRefreshResult"))
+	require.NotNil(t, workerpb.File_worker_proto.Messages().ByName("VectorClusterScoreRequest"))
+	require.NotNil(t, workerpb.File_worker_proto.Messages().ByName("VectorClusterScoreResult"))
 	require.Nil(t, (&datapb.VchannelInfo{}).ProtoReflect().Descriptor().Fields().ByName("cluster_stats"))
 	require.Nil(t, (&querypb.SyncAction{}).ProtoReflect().Descriptor().Fields().ByName("cluster_stats"))
 

@@ -341,12 +341,10 @@ message AnalyzeTask {
     clustering.ClusterSnapshotRef candidate_snapshot = 19;
     repeated int64 changed_group_ids = 20;
     double sample_ratio = 21;
-    int64 collection_ttl_seconds = 22;
-    int64 ttl_field_id = 23;
-    clustering.ClusterSnapshotRef published_snapshot = 24;
-    map<int64, double> group_scores = 25;
-    bool centroids_updated = 26;
-    repeated int64 drifted_group_ids = 27;
+    clustering.ClusterSnapshotRef published_snapshot = 22;
+    map<int64, double> group_scores = 23;
+    bool centroids_updated = 24;
+    repeated int64 drifted_group_ids = 25;
 }
 
 // The physical column group ID owns the V2 namespace.
@@ -362,14 +360,6 @@ message SegmentStats {
     repeated int64 logIDs = 3;
     string manifest_path = 4;
     AnalyzeColumnGroup packed_log = 5;
-    int64 cluster_group_id = 6;
-    repeated string cluster_stats_paths = 7;
-    repeated int64 cluster_stats_rows = 8;
-    repeated string delta_log_paths = 9;
-    int64 cluster_snapshot_version = 10;
-    repeated int64 pk_log_ids = 11;
-    repeated int64 ttl_log_ids = 12;
-    int64 storage_version = 13;
 }
 
 message FieldLogPath {

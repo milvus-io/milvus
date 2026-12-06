@@ -73,7 +73,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
 						SegmentSelection: selection.GetSegmentSelection(),
 						SubSelections:    selection.GetSubSelections(),
-						ClusterHints:     selection.GetClusterHints(),
+						VectorClusterHints:     selection.GetVectorClusterHints(),
 						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
 					})
 					if err != nil {

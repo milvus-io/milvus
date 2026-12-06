@@ -231,7 +231,7 @@ func TestQNHandler_LocalOptimizerChangesProbeCount(t *testing.T) {
 		Version: 7, Path: "r7",
 	}}
 	node.Partitions[0].ClusterSegments = map[int64]*viewpb.ClusterSegmentBinding{
-		1000: {NumRows: 30, ClusterFieldId: 101, ClusterGroupId: 29},
+		1000: {NumRows: 30, ClusterGroupId: 29},
 	}
 	view := qviews.NewQueryViewAtQueryNode(meta, node)
 	key := view.QueryViewKey()

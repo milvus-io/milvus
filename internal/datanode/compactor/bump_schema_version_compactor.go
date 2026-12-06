@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -658,8 +659,7 @@ func (t *bumpSchemaVersionCompactionTask) runSchemaVersionBumpOnly() *datapb.Com
 			{
 				SegmentID:              segment.GetSegmentID(),
 				ClusterGroupId:         segment.GetClusterGroupId(),
-				ClusterFieldId:         segment.GetClusterFieldId(),
-				ClusterStatsLogs:       segment.GetClusterStatsLogs(),
+				VectorClusterLogs:      segment.GetVectorClusterLogs(),
 				ClusterSnapshotVersion: segment.GetClusterSnapshotVersion(),
 				NumOfRows:              t.plan.GetTotalRows(),
 				InsertLogs:             segment.GetFieldBinlogs(),
@@ -711,11 +711,10 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err := t.initLOBCompactionContext(t.ctx); err != nil {
 		return nil, err
 	}
-	if segment.GetClusterFieldId() > 0 && typeutil.GetField(t.plan.GetSchema(), segment.GetClusterFieldId()) == nil {
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) == nil {
 		cloned := proto.Clone(segment).(*datapb.CompactionSegmentBinlogs)
 		cloned.ClusterGroupId = 0
-		cloned.ClusterFieldId = 0
-		cloned.ClusterStatsLogs = nil
+		cloned.VectorClusterLogs = nil
 		cloned.ClusterSnapshotVersion = 0
 		segment = cloned
 	}
@@ -784,7 +783,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
 	if hasVectorClusterOwnership(t.plan.GetSchema(), segment) {
-		writerOpts = append(writerOpts, storage.WithClusterRows())
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
 	}
 	writer, err := storage.NewBinlogRecordWriter(t.ctx,
 		collectionID,
@@ -901,21 +900,18 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		return nil, err
 	}
 
-	clusterStats := storage.GetWriterClusterStats(writer)
+	clusterStats := storage.GetWriterVectorClusterLogs(writer)
 	clusterGroupID := clusterStats.GetGroupID()
-	clusterFieldID := clusterStats.GetFieldID()
 	var clusterSnapVer int64
 	if clusterStats != nil {
 		clusterSnapVer = segment.GetClusterSnapshotVersion()
 	} else if clusterutil.HasClusterOwnership(segment) {
 		clusterGroupID = segment.GetClusterGroupId()
-		clusterFieldID = segment.GetClusterFieldId()
 		clusterSnapVer = segment.GetClusterSnapshotVersion()
 	}
 	resultSegment := &datapb.CompactionSegment{
 		ClusterGroupId:         clusterGroupID,
-		ClusterFieldId:         clusterFieldID,
-		ClusterStatsLogs:       clusterStats.GetStatsLogs(),
+		VectorClusterLogs:      clusterStats.GetStatsLogs(),
 		ClusterSnapshotVersion: clusterSnapVer,
 		SegmentID:              newSegmentID,
 		NumOfRows:              writtenRows,
@@ -1493,12 +1489,11 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		}
 	}
 
-	var clusterGroupID, clusterFieldID, clusterSnapVer int64
+	var clusterGroupID, clusterSnapVer int64
 	var clusterStatsLogs []*datapb.FieldBinlog
-	if segment.GetClusterFieldId() > 0 && typeutil.GetField(t.plan.GetSchema(), segment.GetClusterFieldId()) != nil {
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) != nil {
 		clusterGroupID = segment.GetClusterGroupId()
-		clusterFieldID = segment.GetClusterFieldId()
-		clusterStatsLogs = segment.GetClusterStatsLogs()
+		clusterStatsLogs = segment.GetVectorClusterLogs()
 		clusterSnapVer = segment.GetClusterSnapshotVersion()
 	}
 	ret := &datapb.CompactionPlanResult{
@@ -1508,8 +1503,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			{
 				SegmentID:                 segmentID,
 				ClusterGroupId:            clusterGroupID,
-				ClusterFieldId:            clusterFieldID,
-				ClusterStatsLogs:          clusterStatsLogs,
+				VectorClusterLogs:         clusterStatsLogs,
 				ClusterSnapshotVersion:    clusterSnapVer,
 				NumOfRows:                 totalRows,
 				InsertLogs:                newInsertLogs,

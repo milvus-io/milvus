@@ -15,8 +15,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// scalarClusterRefsByPartition extracts the pinned Scalar Cluster Index snapshot refs from
+// the leased QueryViewOfShard (never from latest meta) so Phase-1 range pruning matches the
+// exact segment set visible to this query.
 func (o globalOptimizer) scalarClusterRefsByPartition(view *viewpb.QueryViewOfShard) map[int64]*clusteringpb.ClusterSnapshotRef {
-	if o.clusterHeads == nil || o.schema == nil || view == nil {
+	if o.vectorClusterHeads == nil || o.schema == nil || view == nil {
 		return nil
 	}
 	field := clustering.GetClusteringKeyField(o.schema)
@@ -103,12 +106,11 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 		if len(scalarClusterRefs) > 0 {
 			routeCtx, cancel := context.WithTimeout(ctx, clusterHeadRouteWaitWindow)
 			prunedByPart := make(map[int64]map[int64]bool, len(scalarClusterRefs))
-			fieldIDByPart := make(map[int64]int64, len(scalarClusterRefs))
 			for partID, ref := range scalarClusterRefs {
 				if len(wanted) > 0 && !wanted[partID] {
 					continue
 				}
-				binding, release := o.clusterHeads.acquire(routeCtx, ref)
+				binding, release := o.vectorClusterHeads.acquire(routeCtx, ref)
 				if binding == nil {
 					continue
 				}
@@ -116,7 +118,6 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 				release()
 				if len(pruned) > 0 {
 					prunedByPart[partID] = pruned
-					fieldIDByPart[partID] = ref.GetScope().GetFieldId()
 				}
 			}
 			cancel()
@@ -128,10 +129,9 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 						if len(prunedGroups) == 0 {
 							continue
 						}
-						fieldID := fieldIDByPart[part.GetPartitionId()]
 						for _, segID := range part.GetSegmentIds() {
 							b := part.GetClusterSegments()[segID]
-							if b != nil && b.GetClusterFieldId() == fieldID && prunedGroups[b.GetClusterGroupId()] {
+							if b != nil && prunedGroups[b.GetClusterGroupId()] {
 								excluded[segID] = struct{}{}
 								prunedAny = true
 							}

@@ -183,6 +183,9 @@ func rangeContainsValue(dtype schemapb.DataType, r *clusteringpb.ScalarGroupRang
 	return true
 }
 
+// evalScalarClusterExpr computes a conservative per-range `mayMatch` bitmask (true = must keep).
+// Soundness invariant: any predicate on another field, unrecognized op, NaN, or integer overflow
+// returns allTrueMask(n) so Phase-1 pruning can never introduce false negatives.
 func evalScalarClusterExpr(exprPb *planpb.Expr, fieldID int64, dtype schemapb.DataType, ranges []*clusteringpb.ScalarGroupRange) []bool {
 	n := len(ranges)
 	if exprPb == nil {
@@ -287,6 +290,8 @@ func evalScalarClusterExpr(exprPb *planpb.Expr, fieldID int64, dtype schemapb.Da
 		} else if c > 0 || (c == 0 && !(bre.GetLowerInclusive() && bre.GetUpperInclusive())) {
 			return make([]bool, n) // empty query range
 		}
+		// Range r is disjoint from query [lower, upper] iff query.lower lies strictly past r.ub
+		// (or touches r.ub without both sides inclusive), or symmetrically r.lb lies past query.upper.
 		out := make([]bool, n)
 		for i, r := range ranges {
 			keep := true
@@ -337,6 +342,8 @@ func evalScalarClusterExpr(exprPb *planpb.Expr, fieldID int64, dtype schemapb.Da
 		if ne.GetColumnInfo().GetFieldId() != fieldID {
 			return allTrueMask(n)
 		}
+		// Only `IS NULL` can prune ranges (keeping buckets with contains_null=true); `IS NOT NULL`
+		// must conservatively keep all buckets since a contains_null bucket also holds non-null rows.
 		if ne.GetOp() == planpb.NullExpr_IsNull {
 			out := make([]bool, n)
 			for i, r := range ranges {

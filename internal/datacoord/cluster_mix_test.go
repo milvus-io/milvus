@@ -46,10 +46,9 @@ func TestClusterMixPublicationPreservesClusterOwnership(t *testing.T) {
 			result := &datapb.CompactionSegment{
 				SegmentID:              6101,
 				NumOfRows:              3,
-				ClusterFieldId:         afterDeletes.GetClusterFieldId(),
 				ClusterGroupId:         afterDeletes.GetClusterGroupId(),
 				ClusterSnapshotVersion: afterDeletes.GetClusterSnapshotVersion(),
-				ClusterStatsLogs:       afterDeletes.GetClusterStatsLogs(),
+				VectorClusterLogs:       afterDeletes.GetVectorClusterLogs(),
 				InsertLogs:             afterDeletes.Binlogs,
 				IsSorted:               true,
 			}
@@ -59,7 +58,7 @@ func TestClusterMixPublicationPreservesClusterOwnership(t *testing.T) {
 				result.StorageVersion = storage.StorageV3
 				result.Manifest = packed.MarshalManifestPath(base, 1)
 				result.InsertLogs = nil
-				result.ClusterStatsLogs = nil
+				result.VectorClusterLogs = nil
 			}
 			task.Channel = "foreign"
 			_, err := m.CompleteCompactionMutation(ctx, task, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{result}})
@@ -83,15 +82,13 @@ func TestClusterMixPublicationPreservesClusterOwnership(t *testing.T) {
 			require.Len(t, projection, 1)
 			binding := projection[0].ClusterBinding
 			require.Equal(t, int64(1), binding.GetClusterGroupId())
-			require.Equal(t, result.ClusterFieldId, binding.GetClusterFieldId())
 			seg := m.GetSegment(ctx, 6101)
 			require.Equal(t, ref.GetVersion(), seg.GetClusterSnapshotVersion())
 			if kind == "V3 upgrade" {
-				require.Empty(t, seg.GetClusterStatsLogs(), "V3 cluster row stats live in the LOON manifest, not catalog binlogs")
+				require.Empty(t, seg.GetVectorClusterLogs(), "V3 cluster row stats live in the LOON manifest, not catalog binlogs")
 			} else {
-				require.Len(t, seg.GetClusterStatsLogs(), 1)
-				// Deletions (5 -> 3 rows) must record 2 deleted rows in turnover tracker!
-				require.EqualValues(t, 2, m.ClusterTurnover().PeekTurnover(ref.GetScope())[1].DelRows)
+				require.Len(t, seg.GetVectorClusterLogs(), 1)
+				require.EqualValues(t, 3, seg.GetNumOfRows())
 			}
 		})
 	}

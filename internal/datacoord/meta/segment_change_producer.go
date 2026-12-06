@@ -60,18 +60,12 @@ func (m *Meta) ProducerChangeGroup(source model.SegmentChangeSource, jobID int64
 }
 
 func (m *Meta) producerChangeGroupLocked(source model.SegmentChangeSource, jobID int64, channel string) *model.SegmentChangeGroup {
-	var latest *model.SegmentChangeGroup
 	for _, g := range m.segmentChangeGroups {
 		if g.Source == source && g.SourceJobID == jobID && g.VChannel == channel {
-			if !g.HasCluster() || g.State == model.SegmentChangeStateCommitted {
-				return g
-			}
-			if latest == nil || g.GroupID > latest.GroupID {
-				latest = g
-			}
+			return g
 		}
 	}
-	return latest
+	return nil
 }
 
 func (m *Meta) ProducerChangeGroups(source model.SegmentChangeSource, jobID int64, channel string) []*model.SegmentChangeGroup {

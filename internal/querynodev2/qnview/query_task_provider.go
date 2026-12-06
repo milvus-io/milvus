@@ -86,7 +86,7 @@ func bindSearchTaskHints(tasks []QNSearchSegmentTask, view *viewpb.QueryViewOfQu
 				continue
 			}
 			for id, binding := range part.GetClusterSegments() {
-				if t := byID[id]; t != nil && binding.GetClusterFieldId() == field && binding.GetClusterGroupId() > 0 {
+				if t := byID[id]; t != nil && binding.GetClusterGroupId() > 0 {
 					t.Binding, t.SnapshotVersion = binding, ref.GetVersion()
 				}
 			}

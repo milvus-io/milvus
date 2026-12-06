@@ -65,20 +65,20 @@ func TestDirectSegmentTaskExecutorChecksPinnedHintBinding(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	req := &internalpb.SearchRequest{CollectionID: 10, FieldId: 101, Topk: 1, Nq: 1, MetricType: "L2", SerializedExprPlan: plan}
-	hint := &clusteringpb.SegmentSearchHints{
+	hint := &clusteringpb.VectorSegmentSearchHints{
 		FieldId: 101, ClusterGroupId: 21, SnapshotVersion: 7, NumRows: 110,
-		Queries: []*clusteringpb.QueryClusterHint{{Present: true}},
+		Queries: []*clusteringpb.VectorQueryClusterHint{{Present: true}},
 	}
 	tasks := []qnview.QNSearchSegmentTask{{
 		Handle:  fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}},
 		Request: req, MVCC: &viewpb.QueryPlanMVCC{}, SnapshotVersion: 7, Hint: hint,
-		Binding: &viewpb.ClusterSegmentBinding{NumRows: 110, ClusterFieldId: 101, ClusterGroupId: 21},
+		Binding: &viewpb.ClusterSegmentBinding{NumRows: 110, ClusterGroupId: 21},
 	}}
 	check := func(expected bool) {
 		_, err := executor.Search(t.Context(), tasks)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1}, runner.req.GetSegmentIDs())
-		require.Equal(t, expected, runner.req.GetClusterHints()[1] != nil)
+		require.Equal(t, expected, runner.req.GetVectorClusterHints()[1] != nil)
 	}
 	check(true)
 	tasks[0].SnapshotVersion++
@@ -92,7 +92,7 @@ func TestDirectSegmentTaskExecutorChecksPinnedHintBinding(t *testing.T) {
 	req.IsIterator = false
 	tasks[0].Binding = nil
 	tasks[0].SnapshotVersion = 0
-	tasks[0].Hint = &clusteringpb.SegmentSearchHints{FieldId: 101}
+	tasks[0].Hint = &clusteringpb.VectorSegmentSearchHints{FieldId: 101}
 	check(false)
 }
 

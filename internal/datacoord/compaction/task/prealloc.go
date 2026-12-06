@@ -43,7 +43,7 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 		for _, l := range s.GetBm25Statslogs() {
 			binlogNum += int64(len(l.GetBinlogs()))
 		}
-		for _, l := range s.GetClusterStatsLogs() {
+		for _, l := range s.GetVectorClusterLogs() {
 			binlogNum += int64(len(l.GetBinlogs()))
 		}
 	}

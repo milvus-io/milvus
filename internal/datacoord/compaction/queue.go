@@ -102,7 +102,6 @@ type CompactionQueue struct {
 	prioritizer     Prioritizer
 	prioritizerName *string
 	capacity        int
-	queuedL0        map[string]int
 }
 
 func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue {
@@ -111,18 +110,11 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 		lock:        lock.RWMutex{},
 		prioritizer: prioritizer,
 		capacity:    capacity,
-		queuedL0:    make(map[string]int),
 	}
 }
 
 func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
 	return q.enqueue(t, false)
-}
-
-func (q *CompactionQueue) hasQueuedL0(channel string) bool {
-	q.lock.RLock()
-	defer q.lock.RUnlock()
-	return q.queuedL0[channel] > 0
 }
 
 // Required dependencies (staged cluster sorts) and recovered tasks bypass
@@ -134,9 +126,6 @@ func (q *CompactionQueue) enqueue(t ctask.CompactionTask, required bool) error {
 		return errFull
 	}
 
-	if ctask.IsL0Compaction(t.GetTaskProto().GetType()) {
-		q.queuedL0[t.GetTaskProto().GetChannel()]++
-	}
 	heap.Push(&q.pq, &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)})
 	return nil
 }
@@ -150,18 +139,7 @@ func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
 	}
 
 	item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
-	q.removed(item.value.GetTaskProto())
 	return item.value, nil
-}
-
-func (q *CompactionQueue) removed(p *datapb.CompactionTask) {
-	if ctask.IsL0Compaction(p.GetType()) {
-		channel := p.GetChannel()
-		q.queuedL0[channel]--
-		if q.queuedL0[channel] == 0 {
-			delete(q.queuedL0, channel)
-		}
-	}
 }
 
 // UpdatePrioritizer sets the prioritizer out of band, so the queue no longer
@@ -198,17 +176,9 @@ func (q *CompactionQueue) RemoveAll(predicate func(ctask.CompactionTask) bool) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	f := lo.Filter[*Item[ctask.CompactionTask]](q.pq, func(i1 *Item[ctask.CompactionTask], _ int) bool {
-		remove := predicate(i1.value)
-		if remove {
-			i1.index = -1
-			q.removed(i1.value.GetTaskProto())
-		}
-		return !remove
+		return !predicate(i1.value)
 	})
 	q.pq = f
-	for index, item := range q.pq {
-		item.index = index
-	}
 	heap.Init(&q.pq)
 }
 

@@ -156,8 +156,7 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
         const auto stats_path = directory_->Path() + "/cluster/17";
         auto stats_bytes = EncodeStats(stable_ids, distances);
         manager.Write(stats_path, stats_bytes.data(), stats_bytes.size());
-        prepared.request.cluster_stats_files = {stats_path};
-        prepared.request.cluster_stats_rows = {rows};
+        prepared.request.vector_cluster_log_files = {stats_path};
         const auto stats = Publish(prepared);
         auto owner = Open(prepared, stats);
         auto* reader = dynamic_cast<const index::IVectorReader*>(owner.get());
@@ -329,13 +328,11 @@ TEST_F(ClusterStatsBuildTest,
     auto bytes_b = EncodeStats({901}, {0.0F});
     manager.Write(a, bytes_a.data(), bytes_a.size());
     manager.Write(b, bytes_b.data(), bytes_b.size());
-    auto loaded = ReadClusterStats(manager, {a, b}, {2, 1}, 3);
+    auto loaded = ReadClusterStats(manager, {a, b}, 3);
     EXPECT_EQ(loaded->cluster_ids, (std::vector<int64_t>{901, 33, 901}));
-    EXPECT_ANY_THROW(ReadClusterStats(manager, {a}, {2}, 3));
-    EXPECT_ANY_THROW(ReadClusterStats(manager, {b, b, b}, {1, 1, 1}, 3));
-    EXPECT_ANY_THROW(ReadClusterStats(manager, {a, b}, {1, 2}, 3));
-    prepared.request.cluster_stats_files = {a, b};
-    prepared.request.cluster_stats_rows = {2, 1};
+    EXPECT_ANY_THROW(ReadClusterStats(manager, {a}, 3));
+    EXPECT_ANY_THROW(ReadClusterStats(manager, {b, b, b}, 3));
+    prepared.request.vector_cluster_log_files = {a, b};
     auto vectors = storage::CreateFieldData(
         DataType::VECTOR_FLOAT, DataType::NONE, false, 2);
     const float values[] = {1, 0, 0, 1, 2, 0};

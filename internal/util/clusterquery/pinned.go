@@ -46,7 +46,7 @@ func RoutePinned(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.Query
 	req := plan.GetLegacySearchRequest()
 	for _, worker := range plan.GetWorkNodes() {
 		if worker != nil {
-			worker.ClusterHints = nil
+			worker.VectorClusterHints = nil
 		}
 	}
 	bound := false
@@ -92,7 +92,7 @@ func RoutePinned(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.Query
 			}
 			for _, id := range part.GetSegmentIds() {
 				b := part.GetClusterSegments()[id]
-				if !selected(id) || b.GetClusterFieldId() != req.GetFieldId() || b.GetClusterGroupId() <= 0 || b.GetNumRows() <= 0 {
+				if !selected(id) || b.GetClusterGroupId() <= 0 || b.GetNumRows() <= 0 {
 					continue
 				}
 				if _, duplicate := owners[id]; duplicate {
@@ -118,7 +118,7 @@ func RoutePinned(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.Query
 		if binding == nil {
 			continue
 		}
-		var hints map[int64]*clusteringpb.SegmentSearchHints
+		var hints map[int64]*clusteringpb.VectorSegmentSearchHints
 		if binding.Snapshot.GetVersion() == ref.GetVersion() && proto.Equal(binding.Snapshot.GetScope(), ref.GetScope()) {
 			hints = routeWithBudget(ctx, []*Binding{binding}, req, segments, &remainingBudget)
 		}
@@ -129,10 +129,10 @@ func RoutePinned(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.Query
 			if node == nil {
 				continue
 			}
-			if node.ClusterHints == nil {
-				node.ClusterHints = make(map[int64]*clusteringpb.SegmentSearchHints)
+			if node.VectorClusterHints == nil {
+				node.VectorClusterHints = make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 			}
-			node.ClusterHints[id] = h
+			node.VectorClusterHints[id] = h
 			applied = true
 		}
 		if applied {

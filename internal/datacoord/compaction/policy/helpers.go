@@ -317,7 +317,7 @@ func IsNormalManualCompactionSegment(segment *meta.SegmentInfo) bool {
 		meta.IsFlushed(segment) &&
 		!segment.GetIsImporting() &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		(segment.GetLevel() != datapb.SegmentLevel_L2 || (segment.GetClusterGroupId() > 0 && segment.GetClusterFieldId() > 0))
+		(segment.GetLevel() != datapb.SegmentLevel_L2 || segment.GetClusterGroupId() > 0)
 }
 
 func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {

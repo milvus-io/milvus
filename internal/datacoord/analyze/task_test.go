@@ -75,7 +75,7 @@ func (s *analyzeTaskSuite) SetupTest() {
 		PartitionID:  s.partID,
 		FieldID:      s.fieldID,
 		FieldName:    "vector_field",
-		Mode:         clusteringpb.AnalyzeMode_TrainAndAssign,
+		Mode:         clusteringpb.AnalyzeMode_VectorClusterTrain,
 		NumClusters:  2,
 		MetricType:   "L2",
 		FieldType:    schemapb.DataType_FloatVector,
@@ -181,7 +181,7 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker() {
 	s.Run("successful creation", func() {
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
-			return req.GetMode() == clusteringpb.AnalyzeMode_TrainAndAssign &&
+			return req.GetMode() == clusteringpb.AnalyzeMode_VectorClusterTrain &&
 				req.GetNumClusters() == 2 &&
 				req.GetMetricType() == "L2" &&
 				len(req.GetSegmentStats()) == 2
@@ -247,9 +247,9 @@ func (s *analyzeTaskSuite) TestDropTaskOnWorker() {
 
 func (s *analyzeTaskSuite) TestExplicitAnalyzeRecoversAfterWorkerLeaves() {
 	for _, mode := range []clusteringpb.AnalyzeMode{
-		clusteringpb.AnalyzeMode_TrainAndAssign,
-		clusteringpb.AnalyzeMode_RefreshStats,
-		clusteringpb.AnalyzeMode_MeasureClusterScore,
+		clusteringpb.AnalyzeMode_VectorClusterTrain,
+		clusteringpb.AnalyzeMode_VectorClusterRefresh,
+		clusteringpb.AnalyzeMode_VectorClusterScore,
 	} {
 		s.Run(mode.String(), func() {
 			task := &indexpb.AnalyzeTask{
@@ -270,12 +270,27 @@ func (s *analyzeTaskSuite) TestExplicitAnalyzeRecoversAfterWorkerLeaves() {
 			catalog := catalogmocks.NewDataCoordCatalog(s.T())
 			worker := session.NewMockCluster(s.T())
 			m := &AnalyzeMeta{Ctx: context.Background(), Catalog: catalog, Tasks: map[int64]*indexpb.AnalyzeTask{task.TaskID: task}}
-			worker.EXPECT().QueryAnalyze(int64(81), mock.Anything).Return(nil, merr.ErrNodeNotFound).Once()
-			worker.EXPECT().DropAnalyze(int64(81), task.TaskID).Return(merr.ErrNodeNotFound).Once()
 			catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
-			worker.EXPECT().CreateAnalyze(int64(82), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
-				return r.GetVersion() == 5 && r.GetMode() == mode && len(r.GetSegmentStats()) == 1
-			}), mock.Anything).Return(nil).Once()
+			switch mode {
+			case clusteringpb.AnalyzeMode_VectorClusterTrain:
+				worker.EXPECT().QueryAnalyze(int64(81), mock.Anything).Return(nil, merr.ErrNodeNotFound).Once()
+				worker.EXPECT().DropAnalyze(int64(81), task.TaskID).Return(merr.ErrNodeNotFound).Once()
+				worker.EXPECT().CreateAnalyze(int64(82), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
+					return r.GetVersion() == 5 && r.GetMode() == mode && len(r.GetSegmentStats()) == 1
+				}), mock.Anything).Return(nil).Once()
+			case clusteringpb.AnalyzeMode_VectorClusterRefresh:
+				worker.EXPECT().QueryVectorClusterRefresh(int64(81), task.TaskID).Return(nil, merr.ErrNodeNotFound).Once()
+				worker.EXPECT().DropVectorClusterRefresh(int64(81), task.TaskID).Return(merr.ErrNodeNotFound).Once()
+				worker.EXPECT().CreateVectorClusterRefresh(int64(82), mock.MatchedBy(func(r *workerpb.VectorClusterRefreshRequest) bool {
+					return r.GetVersion() == 5 && len(r.GetVectorSegments()) == 1
+				}), s.collID, mock.Anything).Return(nil).Once()
+			case clusteringpb.AnalyzeMode_VectorClusterScore:
+				worker.EXPECT().QueryVectorClusterScore(int64(81), task.TaskID).Return(nil, merr.ErrNodeNotFound).Once()
+				worker.EXPECT().DropVectorClusterScore(int64(81), task.TaskID).Return(merr.ErrNodeNotFound).Once()
+				worker.EXPECT().CreateVectorClusterScore(int64(82), mock.MatchedBy(func(r *workerpb.VectorClusterScoreRequest) bool {
+					return r.GetVersion() == 5 && len(r.GetVectorSegments()) == 1 && r.GetSegmentNumRows()[101] == 1000
+				}), s.collID, mock.Anything).Return(nil).Once()
+			}
 
 			at := NewAnalyzeTask(task, s.mt, m)
 			at.QueryTaskOnWorker(worker)
@@ -292,7 +307,7 @@ func (s *analyzeTaskSuite) TestExplicitAnalyzeRecoversAfterWorkerLeaves() {
 func (s *analyzeTaskSuite) TestCleanupReadsUnacknowledgedAnalyzeRegistration() {
 	ctx := context.Background()
 	scope := &clusteringpb.ClusterScope{CollectionId: 2, PartitionId: 3, FieldId: 4, Channel: "ch"}
-	task := &indexpb.AnalyzeTask{TaskID: 12, CollectionID: 2, PartitionID: 3, FieldID: 4, Mode: clusteringpb.AnalyzeMode_TrainAndAssign, State: indexpb.JobState_JobStateInit}
+	task := &indexpb.AnalyzeTask{TaskID: 12, CollectionID: 2, PartitionID: 3, FieldID: 4, Mode: clusteringpb.AnalyzeMode_VectorClusterTrain, State: indexpb.JobState_JobStateInit}
 	catalog := catalogmocks.NewDataCoordCatalog(s.T())
 	catalog.EXPECT().Get(mock.Anything, metastore.AnalyzeTaskType, []string{"12"}).Return(task, metastore.Revision(1), nil).Once()
 	m := &AnalyzeMeta{Ctx: ctx, Catalog: catalog, Tasks: make(map[int64]*indexpb.AnalyzeTask)}

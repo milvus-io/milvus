@@ -985,7 +985,7 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 			FieldID:       101,
 			FieldType:     schemapb.DataType_FloatVector,
 			Dim:           8,
-			Mode:          clusteringpb.AnalyzeMode_TrainAndAssign,
+			Mode:          clusteringpb.AnalyzeMode_VectorClusterTrain,
 			StorageConfig: &indexpb.StorageConfig{RootPath: s.T().TempDir(), StorageType: "local"},
 		}
 		payload, err := proto.Marshal(analyzeReq)

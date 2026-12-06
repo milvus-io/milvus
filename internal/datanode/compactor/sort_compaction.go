@@ -239,7 +239,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	}
 
 	if hasVectorClusterOwnership(t.plan.GetSchema(), t.plan.GetSegmentBinlogs()[0]) {
-		writerOpts = append(writerOpts, storage.WithClusterRows())
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
 	}
 	srw, err := storage.NewBinlogRecordWriter(ctx,
 		t.collectionID,
@@ -453,15 +453,13 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 
 	isNamespaceSorted := common.UsesNamespacePartitionKey(t.plan.GetSchema())
 	isSorted := !isNamespaceSorted
-	clusterStats := storage.GetWriterClusterStats(srw)
+	clusterStats := storage.GetWriterVectorClusterLogs(srw)
 	firstSeg := t.plan.GetSegmentBinlogs()[0]
-	clusterFieldID := clusterStats.GetFieldID()
 	clusterGroupID := clusterStats.GetGroupID()
 	var clusterSnapVer int64
 	if clusterStats != nil {
 		clusterSnapVer = firstSeg.GetClusterSnapshotVersion()
 	} else if clusterutil.HasClusterOwnership(firstSeg) {
-		clusterFieldID = firstSeg.GetClusterFieldId()
 		clusterGroupID = firstSeg.GetClusterGroupId()
 		clusterSnapVer = firstSeg.GetClusterSnapshotVersion()
 	}
@@ -469,9 +467,8 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		{
 			PlanID:                 t.GetPlanID(),
 			SegmentID:              targetSegmentID,
-			ClusterFieldId:         clusterFieldID,
 			ClusterGroupId:         clusterGroupID,
-			ClusterStatsLogs:       clusterStats.GetStatsLogs(),
+			VectorClusterLogs:      clusterStats.GetStatsLogs(),
 			ClusterSnapshotVersion: clusterSnapVer,
 			NumOfRows:              int64(numValidRows),
 			InsertLogs:             insertLogs,

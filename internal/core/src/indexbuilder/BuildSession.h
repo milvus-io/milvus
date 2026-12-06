@@ -113,10 +113,9 @@ struct BuildRequest {
     // root; any path aliases already present in params must match it.
     std::string json_path;
 
-    // Ordered final row-stat logs, already resolved from V1 metadata or V3
+    // Ordered final vector row-stat logs (MCLV), already resolved from V1 metadata or V3
     // manifest by the worker. These are never engine JSON parameters.
-    std::vector<std::string> cluster_stats_files;
-    std::vector<int64_t> cluster_stats_rows;
+    std::vector<std::string> vector_cluster_log_files;
 };
 
 // Explicit Artifact-or-SkippedEmpty outcome of a build, not an artifact base

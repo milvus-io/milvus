@@ -264,12 +264,12 @@ func TestAdaptiveSearchHangingWorkerAndWinnerOwnership(t *testing.T) {
 			planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				require.Equal(t, []byte{1, 2}, req.GetLegacySearchRequest().GetSerializedExprPlan())
 				response := adaptiveTestPlan(shard)
-				response.Plan.WorkNodes[0].ClusterHints = map[int64]*clusteringpb.SegmentSearchHints{shard.ReplicaID * 1000: {SnapshotVersion: shard.ReplicaID}}
+				response.Plan.WorkNodes[0].VectorClusterHints = map[int64]*clusteringpb.VectorSegmentSearchHints{shard.ReplicaID * 1000: {SnapshotVersion: shard.ReplicaID}}
 				return response, nil
 			}}
 			service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 				replicaID := req.GetShardId().GetReplicaId()
-				if req.GetClusterHints()[replicaID*1000].GetSnapshotVersion() != replicaID {
+				if req.GetVectorClusterHints()[replicaID*1000].GetSnapshotVersion() != replicaID {
 					return nil, fmt.Errorf("replica %d lost the hints of its pinned plan", replicaID)
 				}
 				if replicaID == 1 {

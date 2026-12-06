@@ -25,10 +25,11 @@ import (
 )
 
 func TestClusterStatsProducerPaths(t *testing.T) {
-	require.Equal(t, "cluster_stats/1/2/3/100/4", BuildClusterStatsLogPath("", 1, 2, 3, 100, 4))
-	require.Equal(t, "/tmp/data/cluster_stats/1/2/3/100/4", BuildClusterStatsLogPath("/tmp/data", 1, 2, 3, 100, 4))
-	require.Equal(t, "files//root/cluster_snapshot/1/2/a%2Fb/100/5", BuildClusterStatsSnapshotPath("files//root", 1, 2, "a/b", 100, 5))
-	require.Equal(t, "/legacy//segment/_stats/cluster.100/9", BuildClusterStatsLogPathV3("/legacy//segment", 100, 9))
+	require.Equal(t, "cluster_stats/1/2/3/100/4", BuildVectorClusterLogPath("", 1, 2, 3, 100, 4))
+	require.Equal(t, "/tmp/data/cluster_stats/1/2/3/100/4", BuildVectorClusterLogPath("/tmp/data", 1, 2, 3, 100, 4))
+	require.Equal(t, "files//root/cluster_snapshot/1/2/a%2Fb/100/5/snapshot", BuildClusterStatsSnapshotPath("files//root", 1, 2, "a/b", 100, 5))
+	require.Equal(t, "files//root/cluster_snapshot/1/2/a%2Fb/100/5/", BuildClusterStatsSnapshotDir("files//root", 1, 2, "a/b", 100, 5))
+	require.Equal(t, "/legacy//segment/_stats/cluster.100/9", BuildVectorClusterLogPathV3("/legacy//segment", 100, 9))
 }
 
 func TestClusterSnapshotKeyRoundTrip(t *testing.T) {
@@ -44,19 +45,36 @@ func TestClusterSnapshotKeyRoundTrip(t *testing.T) {
 			require.Equal(t, int64(100), scope.GetFieldId())
 			require.Equal(t, int64(5), version)
 			require.True(t, MatchesClusterStatsSnapshotPath(&clusteringpb.ClusterSnapshotRef{Scope: scope, Version: version, Path: key}))
+			dir := BuildClusterStatsSnapshotDir(root, 1, 2, channel, 100, 5)
+			require.True(t, IsClusterSnapshotArtifact(root, scope, version, dir+"centroids.bin"))
+			require.True(t, IsClusterSnapshotArtifact(root, scope, version, dir+"head/index"))
+			require.False(t, IsClusterSnapshotArtifact(root, scope, version, key))
+			parsedScope, parsedVer, rel, objOK := ParseClusterSnapshotObject(root, dir+"head/index")
+			require.True(t, objOK)
+			require.Equal(t, channel, parsedScope.GetChannel())
+			require.Equal(t, int64(5), parsedVer)
+			require.Equal(t, "head/index", rel)
+			_, _, ok = ParseClusterStatsSnapshotPath(root, dir+"centroids.bin")
+			require.False(t, ok)
 			_, _, ok = ParseClusterStatsSnapshotPath(root+"another-root", key)
 			require.False(t, ok)
 		}
 	}
-	for _, key := range []string{"other/cluster_snapshot/1/2/ch/3/4", "files/cluster_snapshot/1/2/%zz/3/4", "files/cluster_snapshot/1/2/ch/3/0", "files/cluster_snapshot/1/2/../3/4"} {
+	for _, key := range []string{
+		"other/cluster_snapshot/1/2/ch/3/4/snapshot",
+		"files/cluster_snapshot/1/2/ch/3/4",
+		"files/cluster_snapshot/1/2/%zz/3/4/snapshot",
+		"files/cluster_snapshot/1/2/ch/3/0/snapshot",
+		"files/cluster_snapshot/1/2/../3/4/snapshot",
+	} {
 		_, _, ok := ParseClusterStatsSnapshotPath("files", key)
 		require.False(t, ok, key)
 	}
 }
 
 func TestClusterPublishedSegmentArtifactOwnership(t *testing.T) {
-	require.True(t, MatchesClusterRowStatsPaths("files", "", 1, 2, 3, 4, []string{"files/cluster_stats/1/2/3/4/7"}))
-	require.False(t, MatchesClusterRowStatsPaths("files", "", 1, 2, 3, 4, []string{"files/analyze_stats/1/rows"}))
-	v3Path := BuildClusterStatsLogPathV3("legacy/insert_log/1/2/3", 4, 7)
-	require.True(t, MatchesClusterRowStatsPaths("files", "legacy/insert_log/1/2/3", 1, 2, 3, 4, []string{v3Path}))
+	require.True(t, MatchesVectorClusterLogPaths("files", "", 1, 2, 3, 4, []string{"files/cluster_stats/1/2/3/4/7"}))
+	require.False(t, MatchesVectorClusterLogPaths("files", "", 1, 2, 3, 4, []string{"files/analyze_stats/1/rows"}))
+	v3Path := BuildVectorClusterLogPathV3("legacy/insert_log/1/2/3", 4, 7)
+	require.True(t, MatchesVectorClusterLogPaths("files", "legacy/insert_log/1/2/3", 1, 2, 3, 4, []string{v3Path}))
 }

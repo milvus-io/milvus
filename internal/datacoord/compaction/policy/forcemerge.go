@@ -118,13 +118,11 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 type MixGroupKey struct {
 	view.CompactionGroupLabel
 	Level   datapb.SegmentLevel
-	FieldID int64
 	GroupID int64
 }
 
 func SegmentMixGroup(s *meta.SegmentInfo) MixGroupKey {
 	key := MixGroupKey{Level: clusterutil.MixLevel(s.GetLevel()), CompactionGroupLabel: view.CompactionGroupLabel{CollectionID: s.GetCollectionID(), PartitionID: s.GetPartitionID(), Channel: s.GetInsertChannel()}}
-	key.FieldID = s.GetClusterFieldId()
 	key.GroupID = s.GetClusterGroupId()
 	return key
 }

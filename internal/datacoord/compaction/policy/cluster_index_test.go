@@ -142,3 +142,32 @@ func TestProportionalRows(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestShufflePrioritizesMisassignedRowsAndEscapesBudgetForSoloGroup(t *testing.T) {
+	// Group 10 has slightly higher score (0.75) than group 11 (0.50), but 10x more rows:
+	// misassigned(10) = 1_000_000 * 0.25 = 250_000 > misassigned(11) = 10_000 * 0.50 = 5_000.
+	groups := []shuffleGroup{
+		{ID: 11, Score: 0.50, Segments: []shuffleSegment{{ID: 101, Rows: 10_000, Bytes: 100}}},
+		{ID: 10, Score: 0.75, Segments: []shuffleSegment{{ID: 100, Rows: 1_000_000, Bytes: 1000}}},
+	}
+	// Budget fits only one of them (1_000_000); group 10 must win by estimated misassigned rows.
+	got, err := selectShuffleBatch(nil, groups, 1_000_000, 0.90, 10, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{10}, got.Groups)
+	require.Equal(t, []int64{100}, got.Segments)
+
+	// Solo group budget escape valve: budget is only 500_000, so group 10 (1_000_000 rows)
+	// exceeds budget, yet it still fits within output limit -> admitted solo instead of starving.
+	limit := shuffleOutputLimit{Groups: 2, BytesPerSegment: 1000, RowsPerSegment: 1_000_000, MaxSegments: 16}
+	solo, err := selectShuffleBatch(nil, []shuffleGroup{groups[1]}, 500_000, 0.90, 10, &limit)
+	require.NoError(t, err)
+	require.Equal(t, []int64{10}, solo.Groups)
+	require.Equal(t, []int64{100}, solo.Segments)
+
+	// If even the solo group exceeds output capacity (MaxSegments), it must NOT be admitted.
+	tightLimit := shuffleOutputLimit{Groups: 10, BytesPerSegment: 100, RowsPerSegment: 100_000, MaxSegments: 4}
+	blocked, err := selectShuffleBatch(nil, []shuffleGroup{groups[1]}, 500_000, 0.90, 10, &tightLimit)
+	require.NoError(t, err)
+	require.Empty(t, blocked.Segments)
+	require.Greater(t, blocked.RequiredOutputs, int64(4))
+}

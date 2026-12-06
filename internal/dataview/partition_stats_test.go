@@ -27,10 +27,10 @@ func TestPartitionStatsSnapshotInheritance(t *testing.T) {
 
 func TestGlobalClusterPublicationEmptyPartitionRecompute(t *testing.T) {
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 4, Path: "files/cluster_snapshot/1/2/ch/100/4"}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 4, Path: "files/cluster_snapshot/1/2/ch/100/4/snapshot"}
 	other := proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
 	other.Scope.FieldId = 101
-	other.Path = "files/cluster_snapshot/1/2/ch/101/4"
+	other.Path = "files/cluster_snapshot/1/2/ch/101/4/snapshot"
 	view := &viewpb.DataViewOfCollection{CollectionId: 1}
 	require.NoError(t, addSegments(view, []LoadableSegment{{SegmentID: 8, VChannel: "ch", PartitionID: 2}}))
 	view.Shards[0].Partitions[0].ClusterStats = []*clusteringpb.ClusterSnapshotRef{ref, other}

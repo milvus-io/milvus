@@ -511,9 +511,9 @@ message SegmentInfo {
   string field_logical_sizes_manifest = 44;
   // One physical cluster owner per segment. Group zero denotes an ordinary segment.
   int64 cluster_group_id = 45;
-  int64 cluster_field_id = 46;
-  repeated FieldBinlog cluster_stats_logs = 47;
-  int64 cluster_snapshot_version = 48;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 46;
+  int64 cluster_snapshot_version = 47;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -901,9 +901,9 @@ message CompactionSegmentBinlogs {
   FieldLogicalSizes field_logical_sizes = 15;
   // One physical cluster owner per segment. Group zero denotes an ordinary segment.
   int64 cluster_group_id = 45;
-  int64 cluster_field_id = 46;
-  repeated FieldBinlog cluster_stats_logs = 47;
-  int64 cluster_snapshot_version = 48;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 46;
+  int64 cluster_snapshot_version = 47;
 }
 
 message CompactionPlan {
@@ -941,12 +941,14 @@ message CompactionPlan {
   clustering.AnalyzeMode analyze_mode = 33;
   clustering.ClusterSnapshotRef cluster_expected_snapshot = 36;
   clustering.ClusterSnapshotRef cluster_candidate_snapshot = 37;
-  int64 cluster_num_clusters = 39;
-  string cluster_metric_type = 40;
-  int64 cluster_stable_id_begin = 41;
-  string analyze_centroids_file = 42;
+  // Vector Cluster Index parameters (zero/empty for Scalar Cluster Index).
+  int64 vector_cluster_num_clusters = 39;
+  string vector_cluster_metric_type = 40;
+  int64 vector_cluster_stable_id_begin = 41;
+  string vector_analyze_centroids_file = 42;
   bool disable_entity_ttl = 44;
-  int64 cluster_group_id_begin = 45;
+  // Scalar Cluster Index range group ID base (zero for Vector Cluster Index).
+  int64 scalar_cluster_group_id_begin = 45;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1038,9 +1040,9 @@ message CompactionSegment {
   repeated int64 field_logical_size_update_ids = 18;
   // One physical cluster owner per segment. Group zero denotes an ordinary segment.
   int64 cluster_group_id = 45;
-  int64 cluster_field_id = 46;
-  repeated FieldBinlog cluster_stats_logs = 47;
-  int64 cluster_snapshot_version = 48;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated FieldBinlog vector_cluster_logs = 46;
+  int64 cluster_snapshot_version = 47;
 }
 
 message CompactionPlanResult {
@@ -1966,11 +1968,14 @@ message CompactionTask{
   clustering.ClusterSnapshotRef expected_snapshot = 33;
   clustering.ClusterSnapshotRef candidate_snapshot = 34;
   int64 num_clusters = 37;
-  string cluster_metric_type = 38;
-  int64 cluster_stable_id_begin = 39;
-  string analyze_centroids_file = 40;
-  int64 cluster_group_id_begin = 41;
-  repeated int64 cluster_repair_group_ids = 42;
+  // Vector Cluster Index parameters (zero/empty for Scalar Cluster Index).
+  string vector_cluster_metric_type = 38;
+  int64 vector_cluster_stable_id_begin = 39;
+  string vector_analyze_centroids_file = 40;
+  // Scalar Cluster Index range group ID base (zero for Vector Cluster Index).
+  int64 scalar_cluster_group_id_begin = 41;
+  // Vector-only degraded group IDs targeted for repair by this shuffle task.
+  repeated int64 vector_repair_group_ids = 42;
   clustering.ClusterSnapshotRef published_cluster_snapshot = 43;
   bool cluster_snapshot_decided = 44;
 }

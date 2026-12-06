@@ -44,7 +44,7 @@ const (
 	maxClusterCount            = int64(1_000_000)
 )
 
-// ClusterIndexPlan describes a ClusterCompaction (manual R0 / FullRetrain) or
+// ClusterIndexPlan describes a ClusterCompaction (manual full rebuild / initial R0) or
 // single-stage ClusterShuffleCompaction plan for Vector or Scalar clustering keys.
 type ClusterIndexPlan struct {
 	IsShuffle        bool
@@ -60,9 +60,17 @@ func (p *ClusteringCompactionPolicy) SetClusterIndexCatalogs(indexes *index.Inde
 	p.indexMeta = indexes
 }
 
-// selectClusterIndexInputs plans ClusterCompaction (manual R0 / FullRetrain) or
-// single-stage ClusterShuffleCompaction (auto/manual incremental L1 + degraded L2 repair)
-// for both Vector and Scalar clustering keys.
+// selectClusterIndexInputs plans either:
+//   - manual == true: a full-scope ClusterCompaction rebuild (`planClusterRebuild`) that
+//     creates the initial R0 snapshot or atomically replaces the existing snapshot;
+//   - manual == false: steady-state single-stage ClusterShuffleCompaction (`planClusterShuffle`)
+//     for incremental L1 bucketing and degraded L2 group repair against the published snapshot.
+//
+// Return value `handled`:
+//   - true: Cluster Index owns this field (even when returning nil plans to suppress compaction);
+//     caller must NOT fall back to legacy scalar clustering.
+//   - false: fall back to the legacy scalar clustering path (e.g. namespace-enabled collections
+//     or unsupported scalar types when SegmentChange is disabled).
 func (p *ClusteringCompactionPolicy) selectClusterIndexInputs(
 	ctx context.Context,
 	collection *meta.CollectionInfo,
@@ -131,15 +139,26 @@ func (p *ClusteringCompactionPolicy) selectClusterIndexInputs(
 		}
 	}
 
-	// Case 1: Initial R0 creation (strictly manual only).
-	if ref == nil {
-		if !manual || (isVector && (!hasActiveIndex || !indexSupported)) {
+	// Case 1: Manual trigger ALWAYS runs a full-scope Cluster Index rebuild (initial R0 when
+	// ref == nil, or atomic topology replacement when ref != nil). No metric-change special case:
+	// manual compaction unconditionally rebuilds the entire scope and replaces ClusterStatsSnapshot.
+	// Vector scopes require a supported active vector index (L2/COSINE, non-FLAT) so the trained
+	// metric matches query-time search.
+	if manual {
+		if isVector && (!hasActiveIndex || !indexSupported) {
 			return nil, nil, true, nil
 		}
-		batches, plans, planErr := p.planInitialR0(collection, part, byID, isVector, isScalar, activeMetric)
+		batches, plans, planErr := p.planClusterRebuild(ctx, collection, scope, part, byID, ref, isVector, isScalar, activeMetric)
 		return batches, plans, true, planErr
 	}
 
+	// Case 2: Automatic background trigger ONLY runs steady-state single-stage
+	// ClusterShuffleCompaction against an already-published snapshot (initial R0 is manual-only).
+	if ref == nil {
+		return nil, nil, true, nil
+	}
+	// Pause automatic shuffles if the active vector index is unsupported/FLAT or its metric
+	// diverged from the published snapshot; the user must trigger a manual rebuild.
 	if isVector && hasActiveIndex && !indexSupported {
 		return nil, nil, true, nil
 	}
@@ -149,21 +168,17 @@ func (p *ClusteringCompactionPolicy) selectClusterIndexInputs(
 		return nil, nil, true, err
 	}
 	metadata := snapshot.Metadata()
-
-	// Case 2: Vector metric change FullRetrain (strictly manual only).
 	if isVector && hasActiveIndex && activeMetric != "" && activeMetric != strings.ToUpper(metadata.GetVector().GetMetricType()) {
-		if !manual {
-			return nil, nil, true, nil
-		}
-		batches, plans, planErr := p.planVectorMetricRetrain(ctx, collection, scope, part, byID, ref, activeMetric)
-		return batches, plans, true, planErr
+		return nil, nil, true, nil
 	}
 
-	// Case 3: Steady-state single-stage ClusterShuffleCompaction (Vector & Scalar).
-	batches, plans, planErr := p.planClusterShuffle(ctx, collection, scope, lease, part, byID, ref, metadata, isVector, isScalar, manual)
+	batches, plans, planErr := p.planClusterShuffle(ctx, collection, scope, lease, part, byID, ref, metadata, isVector, isScalar)
 	return batches, plans, true, planErr
 }
 
+// Both in-memory CompactionTaskMeta and durable SegmentChangeGroups are checked:
+// CompactionTaskMeta covers newly admitted tasks before staging, while Meta covers
+// recovered durable groups across coordinator restarts.
 func (p *ClusteringCompactionPolicy) hasExclusiveClusterOwner(scope *clusteringpb.ClusterScope) bool {
 	if p.CompactionTaskMeta != nil && p.CompactionTaskMeta.HasClusterProducer(scope.PartitionId, scope.Channel) {
 		return true
@@ -184,13 +199,23 @@ func (p *ClusteringCompactionPolicy) activeShuffleCount(scope *clusteringpb.Clus
 	return n
 }
 
-func (p *ClusteringCompactionPolicy) planInitialR0(
+// planClusterRebuild plans an atomic full-scope Cluster Index build (initial R0 when ref == nil,
+// or full topology replacement when ref != nil) for both Vector and Scalar clustering keys.
+func (p *ClusteringCompactionPolicy) planClusterRebuild(
+	ctx context.Context,
 	collection *meta.CollectionInfo,
+	scope *clusteringpb.ClusterScope,
 	part *viewpb.DataViewOfPartition,
 	byID map[int64]*meta.SegmentInfo,
+	ref *clusteringpb.ClusterSnapshotRef,
 	isVector, isScalar bool,
 	activeMetric string,
 ) ([][]*meta.SegmentInfo, []*ClusterIndexPlan, error) {
+	// Wait for any in-flight shuffles on this scope to drain before replacing topology atomically.
+	if p.activeShuffleCount(scope) > 0 {
+		return nil, nil, nil
+	}
+
 	cfg := &Params.DataCoordCfg
 	maxMembers := cfg.SegmentChangeGroupMaxMembers.GetAsInt64()
 	expectedBytes := GetExpectedSegmentSize(p.indexMeta, collection.ID, collection.Schema)
@@ -200,106 +225,68 @@ func (p *ClusteringCompactionPolicy) planInitialR0(
 	var selected []*meta.SegmentInfo
 	var rows, totalBytes int64
 	for _, id := range part.GetSegmentIds() {
-		s := byID[id]
-		if s == nil || clusterutil.MixLevel(s.GetLevel()) != datapb.SegmentLevel_L1 || s.GetNumOfRows() <= 0 {
-			continue
-		}
-		segBytes, err := shuffleInputBytes(s)
-		if err != nil {
-			return nil, nil, err
-		}
-		nextBytes := addCappedInt64(totalBytes, segBytes)
-		if maxMembers > 0 && len(selected) > 0 && int64(math.Ceil(float64(nextBytes)/float64(preferSegBytes))) > maxMembers {
-			break
-		}
-		if s.GetNumOfRows() > math.MaxInt64-rows {
-			return nil, nil, merr.WrapErrDataIntegrityMsg("cluster index row count overflow")
-		}
-		selected = append(selected, s)
-		rows += s.GetNumOfRows()
-		totalBytes = nextBytes
-	}
-	if len(selected) == 0 {
-		return nil, nil, nil
-	}
-	plan := &ClusterIndexPlan{IsShuffle: false, IsScalar: isScalar}
-	if isVector {
-		numClusters, err := proportionalRows(rows, cfg.ClusterIndexClusterRatio.GetAsFloat())
-		if err != nil {
-			return nil, nil, err
-		}
-		plan.Mode = clusteringpb.AnalyzeMode_TrainAndAssign
-		plan.MetricType = activeMetric
-		plan.NumClusters = min(numClusters, maxClusterCount)
-	}
-	return [][]*meta.SegmentInfo{selected}, []*ClusterIndexPlan{plan}, nil
-}
-
-func (p *ClusteringCompactionPolicy) planVectorMetricRetrain(
-	ctx context.Context,
-	collection *meta.CollectionInfo,
-	scope *clusteringpb.ClusterScope,
-	part *viewpb.DataViewOfPartition,
-	byID map[int64]*meta.SegmentInfo,
-	ref *clusteringpb.ClusterSnapshotRef,
-	activeMetric string,
-) ([][]*meta.SegmentInfo, []*ClusterIndexPlan, error) {
-	if p.activeShuffleCount(scope) > 0 {
-		return nil, nil, nil
-	}
-	var segs []*meta.SegmentInfo
-	var rows, totalBytes int64
-	for _, id := range part.GetSegmentIds() {
 		seg := byID[id]
 		if seg == nil {
-			if full := p.Meta.GetSegment(ctx, id); full != nil && full.GetNumOfRows() > 0 {
-				return nil, nil, nil
+			// When replacing an existing snapshot, every live non-empty segment in the scope must be
+			// captured atomically so no stale L2 segment survives under the old topology; defer if busy.
+			if ref != nil {
+				if full := p.Meta.GetSegment(ctx, id); full != nil && full.GetNumOfRows() > 0 {
+					return nil, nil, nil
+				}
 			}
 			continue
 		}
 		if seg.GetNumOfRows() <= 0 {
 			continue
 		}
-		if seg.GetLevel() == datapb.SegmentLevel_L2 && (seg.GetClusterFieldId() != scope.FieldId || seg.GetClusterGroupId() <= 0) {
+		if ref == nil {
+			if clusterutil.MixLevel(seg.GetLevel()) != datapb.SegmentLevel_L1 {
+				continue
+			}
+		} else if seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetClusterGroupId() <= 0 {
 			return nil, nil, nil
 		}
-		b, err := shuffleInputBytes(seg)
+		segBytes, err := shuffleInputBytes(seg)
 		if err != nil {
 			return nil, nil, err
 		}
-		if seg.GetNumOfRows() > math.MaxInt64-rows {
-			return nil, nil, merr.WrapErrDataIntegrityMsg("cluster index full-retrain row count overflow")
+		nextBytes := addCappedInt64(totalBytes, segBytes)
+		// For initial R0 (no existing L2 topology to orphan), cap input volume so output segments
+		// fit within one SegmentChangeGroup; remaining L1 segments are absorbed by auto shuffles.
+		if ref == nil && maxMembers > 0 && len(selected) > 0 && int64(math.Ceil(float64(nextBytes)/float64(preferSegBytes))) > maxMembers {
+			break
 		}
+		if seg.GetNumOfRows() > math.MaxInt64-rows {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("cluster index rebuild row count overflow")
+		}
+		selected = append(selected, seg)
 		rows += seg.GetNumOfRows()
-		totalBytes = addCappedInt64(totalBytes, b)
-		segs = append(segs, seg)
+		totalBytes = nextBytes
 	}
-	if len(segs) == 0 {
+	if len(selected) == 0 {
 		return nil, nil, nil
 	}
-	cfg := &Params.DataCoordCfg
-	maxMembers := cfg.SegmentChangeGroupMaxMembers.GetAsInt64()
-	expectedBytes := GetExpectedSegmentSize(p.indexMeta, collection.ID, collection.Schema)
-	prefer := cfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
-	preferSegBytes := max(int64(1), int64(float64(expectedBytes)*min(1.0, prefer)))
-	if maxMembers > 0 && (int64(len(segs)) > maxMembers || int64(math.Ceil(float64(totalBytes)/float64(preferSegBytes))) > maxMembers) {
-		mlog.RatedWarn(ctx, 60, "metric-change full retrain exceeds publication member limit",
-			mlog.Int("segments", len(segs)), mlog.Int64("maxMembers", maxMembers))
+	if ref != nil && maxMembers > 0 && (int64(len(selected)) > maxMembers || int64(math.Ceil(float64(totalBytes)/float64(preferSegBytes))) > maxMembers) {
+		mlog.RatedWarn(ctx, 60, "cluster index full rebuild exceeds publication member limit",
+			mlog.Int("segments", len(selected)), mlog.Int64("maxMembers", maxMembers))
 		return nil, nil, nil
 	}
-	numClusters, err := proportionalRows(rows, cfg.ClusterIndexClusterRatio.GetAsFloat())
-	if err != nil {
-		return nil, nil, err
-	}
+
 	plan := &ClusterIndexPlan{
 		IsShuffle:        false,
-		IsScalar:         false,
-		Mode:             clusteringpb.AnalyzeMode_TrainAndAssign,
+		IsScalar:         isScalar,
 		ExpectedSnapshot: ref,
-		MetricType:       activeMetric,
-		NumClusters:      min(numClusters, maxClusterCount),
 	}
-	return [][]*meta.SegmentInfo{segs}, []*ClusterIndexPlan{plan}, nil
+	if isVector {
+		numClusters, err := proportionalRows(rows, cfg.ClusterIndexVectorClusterRatio.GetAsFloat())
+		if err != nil {
+			return nil, nil, err
+		}
+		plan.Mode = clusteringpb.AnalyzeMode_VectorClusterTrain
+		plan.MetricType = activeMetric
+		plan.NumClusters = min(numClusters, maxClusterCount)
+	}
+	return [][]*meta.SegmentInfo{selected}, []*ClusterIndexPlan{plan}, nil
 }
 
 func (p *ClusteringCompactionPolicy) planClusterShuffle(
@@ -311,7 +298,7 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 	byID map[int64]*meta.SegmentInfo,
 	ref *clusteringpb.ClusterSnapshotRef,
 	metadata *clusteringpb.ClusterStatsSnapshot,
-	isVector, isScalar, manual bool,
+	isVector, isScalar bool,
 ) ([][]*meta.SegmentInfo, []*ClusterIndexPlan, error) {
 	cfg := &Params.DataCoordCfg
 	remainingSlots := max(1, cfg.ClusterIndexMaxConcurrentShufflesPerScope.GetAsInt()) - p.activeShuffleCount(scope)
@@ -320,7 +307,7 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 	}
 
 	var l1 []shuffleSegment
-	var l1Rows, l2Rows int64
+	var l1Rows, l1Bytes, l2Rows int64
 	l2ByGroup := make(map[int64][]*meta.SegmentInfo)
 	for _, id := range part.GetSegmentIds() {
 		seg := byID[id]
@@ -331,27 +318,46 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 			}
 			l1 = append(l1, shuffleSegment{ID: id, Rows: seg.GetNumOfRows(), Bytes: b})
 			l1Rows = addCappedInt64(l1Rows, seg.GetNumOfRows())
+			l1Bytes = addCappedInt64(l1Bytes, b)
 			continue
 		}
+		// Busy L2 segments (absent from `byID`) are still loaded from Meta so `l2Rows` stays
+		// accurate for `minShuffleL1Ratio` and `collectVectorRepairGroups` can mark their group
+		// busy rather than planning a partial-group repair.
 		if seg == nil {
 			seg = p.Meta.GetSegment(ctx, id)
 		}
 		if seg != nil && seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetNumOfRows() > 0 &&
-			seg.GetClusterFieldId() == scope.FieldId && seg.GetClusterGroupId() > 0 {
+			seg.GetClusterGroupId() > 0 {
 			l2ByGroup[seg.GetClusterGroupId()] = append(l2ByGroup[seg.GetClusterGroupId()], seg)
 			l2Rows = addCappedInt64(l2Rows, seg.GetNumOfRows())
 		}
 	}
 
-	// Suppress small L1 tail shuffles until L1 / (L1 + L2) >= minShuffleL1Ratio.
-	if !manual && l1Rows > 0 && l2Rows > 0 &&
-		float64(l1Rows)/(float64(l1Rows)+float64(l2Rows)) < cfg.ClusterIndexMinShuffleL1Ratio.GetAsFloat() {
+	if p.indexMeta == nil {
+		if len(l1) == 0 && len(l2ByGroup) == 0 {
+			return nil, nil, nil
+		}
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("ClusterShuffleCompaction requires index metadata to size output segments")
+	}
+
+	expectedBytes := GetExpectedSegmentSize(p.indexMeta, collection.ID, collection.Schema)
+	prefer := cfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
+	preferSegBytes := max(int64(1), int64(float64(expectedBytes)*min(1.0, prefer)))
+
+	// Suppress tiny L1 tail shuffles until EITHER:
+	//   1. L1 / (L1 + L2) >= minShuffleL1Ratio, OR
+	//   2. Absolute L1 backlog is large (>= 8 segments and >= 2 preferred segment sizes),
+	//      so 10M+ collections never accumulate hundreds of unclustered L1 segments.
+	l1RatioOK := l2Rows == 0 || float64(l1Rows)/(float64(l1Rows)+float64(l2Rows)) >= cfg.ClusterIndexMinShuffleL1Ratio.GetAsFloat()
+	l1BacklogOK := len(l1) >= 8 && l1Bytes >= 2*preferSegBytes
+	if l1Rows > 0 && !l1RatioOK && !l1BacklogOK {
 		l1 = nil
 	}
 
-	// Vector scopes consult persisted ClusterGroupHealth (O(1) memory lookup) for repair candidates;
+	// Vector scopes consult the pure in-memory VectorClusterScoreCache (O(1) lookup) for repair candidates;
 	// Scalar scopes have exact range boundaries and never need score-based repair.
-	scoreThreshold := cfg.ClusterIndexScoreThreshold.GetAsFloat()
+	scoreThreshold := cfg.ClusterIndexVectorScoreThreshold.GetAsFloat()
 	groups, err := p.collectVectorRepairGroups(scope, metadata, l2ByGroup, byID, isVector)
 	if err != nil {
 		return nil, nil, err
@@ -359,13 +365,8 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 	if len(l1) == 0 && len(groups) == 0 {
 		return nil, nil, nil
 	}
-	if p.indexMeta == nil {
-		return nil, nil, merr.WrapErrServiceNotReadyMsg("ClusterShuffleCompaction requires index metadata to size output segments")
-	}
 
 	maxOutputs := cfg.SegmentChangeGroupMaxMembers.GetAsInt()
-	expectedBytes := GetExpectedSegmentSize(p.indexMeta, collection.ID, collection.Schema)
-	prefer := cfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
 	maxRows := GetSegmentMaxRows()
 	if maxRows > 0 {
 		maxRows = max(1, int64(float64(maxRows)*min(1, prefer)))
@@ -374,24 +375,12 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 	if err != nil || budget == 0 {
 		return nil, nil, err
 	}
-	if manual {
-		for _, g := range groups {
-			if g.Score >= scoreThreshold {
-				continue
-			}
-			var gRows int64
-			for _, seg := range g.Segments {
-				gRows += seg.Rows
-			}
-			budget = max(budget, gRows)
-		}
-	}
 
 	limit := shuffleOutputLimit{
 		Groups:          int64(len(clusterutil.SnapshotGroupDomain(metadata))),
 		MaxSegments:     int64(maxOutputs),
 		RowsPerSegment:  maxRows,
-		BytesPerSegment: max(int64(1), int64(float64(expectedBytes)*min(1, prefer))),
+		BytesPerSegment: preferSegBytes,
 	}
 
 	var batches [][]*meta.SegmentInfo
@@ -405,7 +394,7 @@ func (p *ClusteringCompactionPolicy) planClusterShuffle(
 		if len(picked.Segments) == 0 {
 			if len(batches) == 0 {
 				if picked.RequiredOutputs > 0 {
-					mlog.RatedWarn(ctx, 60, "whole ClusterShuffle input exceeds logical output capacity",
+					mlog.RatedWarn(ctx, 60, "ClusterShuffle degraded group exceeds publication member limit; consider manual FullRebuild to rebalance topology",
 						mlog.Int64("minimumOutputs", picked.RequiredOutputs), mlog.Int("maxOutputs", maxOutputs))
 				}
 				if picked.RequiredBudget > 0 {
@@ -463,9 +452,10 @@ func (p *ClusteringCompactionPolicy) collectVectorRepairGroups(
 	if !isVector || len(l2ByGroup) == 0 {
 		return nil, nil
 	}
-	health := p.Meta.GetClusterGroupHealth(scope)
-	if health == nil || len(health.GetGroupScores()) == 0 ||
-		health.GetTopologyVersion() != clusterutil.EffectiveTopologyVersion(metadata) {
+	topoVer := clusterutil.EffectiveTopologyVersion(metadata)
+	centroidsVer := clusterutil.EffectiveCentroidsVersion(metadata)
+	scores := p.Meta.GetClusterGroupScores(scope, topoVer, centroidsVer)
+	if len(scores) == 0 {
 		return nil, nil
 	}
 	activeRepair := p.Meta.ActiveClusterRepairGroups(scope)
@@ -479,7 +469,7 @@ func (p *ClusteringCompactionPolicy) collectVectorRepairGroups(
 
 	var groups []shuffleGroup
 	for _, gid := range groupIDs {
-		score, ok := health.GetGroupScores()[gid]
+		score, ok := scores[gid]
 		if !ok {
 			continue
 		}
@@ -491,7 +481,9 @@ func (p *ClusteringCompactionPolicy) collectVectorRepairGroups(
 			if err != nil {
 				return nil, err
 			}
-			if seg.GetClusterSnapshotVersion() < health.GetCentroidsVersion() {
+			// Only repair a group if at least one member was assigned against an older centroids
+			// version. Segments already at >= CentroidsVersion would re-route identically (no-op).
+			if seg.GetClusterSnapshotVersion() < centroidsVer {
 				hasStale = true
 			}
 			segs = append(segs, shuffleSegment{
@@ -532,6 +524,8 @@ type shuffleBatch struct {
 
 type shuffleOutputLimit struct{ Groups, BytesPerSegment, RowsPerSegment, MaxSegments int64 }
 
+// estimate returns a conservative upper bound on output segments produced by a shuffle:
+// at most min(rows, Groups) initial per-group segments plus additional splits from row/byte caps.
 func (l shuffleOutputLimit) estimate(rows, bytes int64) int64 {
 	if rows <= 0 {
 		return 0
@@ -556,8 +550,20 @@ func proportionalRows(rows int64, ratio float64) (int64, error) {
 	return max(1, int64(math.Ceil(float64(rows)*ratio))), nil
 }
 
+func shuffleGroupMisassignedRows(g shuffleGroup) float64 {
+	var total int64
+	for _, s := range g.Segments {
+		total += s.Rows
+	}
+	return float64(total) * (1.0 - g.Score)
+}
+
 // selectShuffleBatch admits complete L1 segments by age (ID), then complete
-// degraded groups by ascending clusterScore without ever splitting a group.
+// degraded groups prioritized by estimated misassigned rows (`rows * (1 - score)`
+// descending, tie-broken by ascending score then ID) without ever splitting a group.
+// If no batch fits inside `budget` because a single degraded group exceeds `budget`,
+// the highest-impact solo group that still fits within `maxInputs` and `limit` is
+// admitted so an oversized hotspot group is never permanently starved.
 func selectShuffleBatch(l1 []shuffleSegment, groups []shuffleGroup, budget int64, threshold float64, maxInputs int, limit *shuffleOutputLimit) (shuffleBatch, error) {
 	var plan shuffleBatch
 	if budget <= 0 || maxInputs <= 0 || !(threshold >= 0 && threshold <= 1) {
@@ -570,6 +576,9 @@ func selectShuffleBatch(l1 []shuffleSegment, groups []shuffleGroup, budget int64
 	slices.SortFunc(l1, func(a, b shuffleSegment) int { return cmp.Compare(a.ID, b.ID) })
 	groups = slices.Clone(groups)
 	slices.SortFunc(groups, func(a, b shuffleGroup) int {
+		if c := cmp.Compare(shuffleGroupMisassignedRows(b), shuffleGroupMisassignedRows(a)); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(a.Score, b.Score); c != 0 {
 			return c
 		}
@@ -578,25 +587,29 @@ func selectShuffleBatch(l1 []shuffleSegment, groups []shuffleGroup, budget int64
 
 	var bytes int64
 	seen := make(map[int64]bool)
-	admit := func(members []shuffleSegment) (bool, error) {
+	admit := func(members []shuffleSegment, allowBudgetEscape bool) (bool, error) {
 		var total, batchBytes int64
 		var busy bool
 		for _, s := range members {
-			if s.ID <= 0 || s.Rows < 0 || s.Rows > math.MaxInt64-total || s.Bytes < 0 || s.Bytes > math.MaxInt64-batchBytes || seen[s.ID] {
+			if s.ID <= 0 || s.Rows < 0 || s.Rows > math.MaxInt64-total || s.Bytes < 0 || s.Bytes > math.MaxInt64-batchBytes || (!allowBudgetEscape && seen[s.ID]) {
 				return false, merr.WrapErrDataIntegrityMsg("invalid shuffle segment %d", s.ID)
 			}
-			seen[s.ID] = true
+			if !allowBudgetEscape {
+				seen[s.ID] = true
+			}
 			total += s.Rows
 			batchBytes += s.Bytes
 			busy = busy || s.Busy
 		}
+		// If any member segment is busy, reject the entire unit (keeps group repair atomic).
 		if busy || len(members) == 0 {
 			return false, nil
 		}
-		if total > budget && (plan.RequiredBudget == 0 || total < plan.RequiredBudget) {
+		// Record the smallest unit that individually exceeds budget/output limits for diagnostics.
+		if !allowBudgetEscape && total > budget && (plan.RequiredBudget == 0 || total < plan.RequiredBudget) {
 			plan.RequiredBudget = total
 		}
-		if total > budget-plan.Rows || len(members) > maxInputs-len(plan.Segments) {
+		if (!allowBudgetEscape && total > budget-plan.Rows) || len(members) > maxInputs-len(plan.Segments) {
 			return false, nil
 		}
 		if batchBytes > math.MaxInt64-bytes {
@@ -617,7 +630,7 @@ func selectShuffleBatch(l1 []shuffleSegment, groups []shuffleGroup, budget int64
 	}
 
 	for i := range l1 {
-		if _, err := admit(l1[i : i+1]); err != nil {
+		if _, err := admit(l1[i:i+1], false); err != nil {
 			return shuffleBatch{}, err
 		}
 	}
@@ -628,12 +641,30 @@ func selectShuffleBatch(l1 []shuffleSegment, groups []shuffleGroup, budget int64
 		if g.Score >= threshold {
 			continue
 		}
-		ok, err := admit(g.Segments)
+		ok, err := admit(g.Segments, false)
 		if err != nil {
 			return shuffleBatch{}, err
 		}
 		if ok {
 			plan.Groups = append(plan.Groups, g.ID)
+		}
+	}
+	// Single-group budget escape valve: if nothing fit within `budget` (e.g. a skewed hotspot
+	// group alone exceeds shuffleRowBudget), allow the top degraded group solo as long as its
+	// outputs still fit within SegmentChangeGroupMaxMembers.
+	if len(plan.Segments) == 0 {
+		for _, g := range groups {
+			if g.Score >= threshold {
+				continue
+			}
+			ok, err := admit(g.Segments, true)
+			if err != nil {
+				return shuffleBatch{}, err
+			}
+			if ok {
+				plan.Groups = append(plan.Groups, g.ID)
+				break
+			}
 		}
 	}
 	return plan, nil
@@ -759,6 +790,7 @@ func resolveScopeVectorIndex(indexes *index.IndexMeta, collectionID, fieldID int
 	if !hasIndex {
 		return "", false, false, nil
 	}
+	// FLAT performs brute-force scan without cluster layout benefits; KMeans backend supports L2/COSINE only.
 	return metric, true, !strings.EqualFold(indexType, "FLAT") && isSupportedClusterMetric(metric), nil
 }
 

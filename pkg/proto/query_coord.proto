@@ -513,7 +513,6 @@ message SegmentLoadInfo {
     uint64 transform_start_after_timetick = 31;
     // One physical cluster owner per segment. Group zero denotes an ordinary segment.
     int64 cluster_group_id = 45;
-    int64 cluster_field_id = 46;
 }
 
 message FieldIndexInfo {
@@ -597,8 +596,8 @@ message SearchRequest {
     // If true, enable expression filter cache for two-stage search.
     // Stage 1 caches filter bitset, Stage 2 reuses it to skip re-execution.
     bool enable_expr_cache = 8;
-    // Segment ID -> positional hints for query vectors [0, nq).
-    map<int64, clustering.SegmentSearchHints> cluster_hints = 9;
+    // Segment ID -> positional cluster hints for query vectors [0, nq) (Vector Cluster Index only).
+    map<int64, clustering.VectorSegmentSearchHints> vector_cluster_hints = 9;
 }
 
 message QueryRequest {

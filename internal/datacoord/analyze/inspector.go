@@ -18,32 +18,19 @@ package analyze
 
 import (
 	"context"
-	"sync"
-	"time"
 
-	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 )
 
 type AnalyzeInspector struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	mt          *meta.Meta
-	analyzeMeta *AnalyzeMeta
-	allocator   allocator.Allocator
-	scheduler   task.GlobalScheduler
-
-	patrolMu           sync.Mutex
-	lastRefreshAt      map[meta.ClusterScopeKey]time.Time
-	lastScoreAt        map[meta.ClusterScopeKey]time.Time
-	pendingDriftGroups map[meta.ClusterScopeKey]map[int64]struct{}
-	snapshotCache      map[string]*clusterutil.Snapshot
-	wakeCh             chan struct{}
+	ctx                context.Context
+	mt                 *meta.Meta
+	analyzeMeta        *AnalyzeMeta
+	scheduler          task.GlobalScheduler
+	onStatsTaskChanged func()
 }
 
 func NewAnalyzeInspector(ctx context.Context,
@@ -51,46 +38,25 @@ func NewAnalyzeInspector(ctx context.Context,
 	analyzeMeta *AnalyzeMeta,
 	scheduler task.GlobalScheduler,
 ) *AnalyzeInspector {
-	loopCtx, cancel := context.WithCancel(ctx)
 	return &AnalyzeInspector{
-		ctx:                loopCtx,
-		cancel:             cancel,
-		mt:                 mt,
-		analyzeMeta:        analyzeMeta,
-		scheduler:          scheduler,
-		lastRefreshAt:      make(map[meta.ClusterScopeKey]time.Time),
-		lastScoreAt:        make(map[meta.ClusterScopeKey]time.Time),
-		pendingDriftGroups: make(map[meta.ClusterScopeKey]map[int64]struct{}),
-		snapshotCache:      make(map[string]*clusterutil.Snapshot),
-		wakeCh:             make(chan struct{}, 1),
+		ctx:         ctx,
+		mt:          mt,
+		analyzeMeta: analyzeMeta,
+		scheduler:   scheduler,
 	}
 }
 
-func (ai *AnalyzeInspector) SetAllocator(alloc allocator.Allocator) {
-	ai.allocator = alloc
+// SetOnStatsTaskComplete registers a wakeup callback invoked when a reloaded
+// RefreshStats or MeasureClusterScore task reaches a terminal state.
+func (ai *AnalyzeInspector) SetOnStatsTaskComplete(fn func()) {
+	ai.onStatsTaskChanged = fn
 }
 
 func (ai *AnalyzeInspector) Start() {
 	ai.reloadFromMeta()
-	if ai.allocator != nil && ai.mt != nil && ai.mt.DataViewManager != nil {
-		ai.wg.Add(1)
-		go ai.runClusterStatsPatrol()
-	}
 }
 
-func (ai *AnalyzeInspector) Stop() {
-	if ai.cancel != nil {
-		ai.cancel()
-	}
-	ai.wg.Wait()
-}
-
-func (ai *AnalyzeInspector) signalWake() {
-	select {
-	case ai.wakeCh <- struct{}{}:
-	default:
-	}
-}
+func (ai *AnalyzeInspector) Stop() {}
 
 func (ai *AnalyzeInspector) reloadFromMeta() {
 	analyzeTasks := ai.analyzeMeta.GetAllTasks()
@@ -101,8 +67,11 @@ func (ai *AnalyzeInspector) reloadFromMeta() {
 			continue
 		}
 		at := NewAnalyzeTask(t, ai.mt, ai.analyzeMeta)
-		if t.GetMode() == clusteringpb.AnalyzeMode_RefreshStats || t.GetMode() == clusteringpb.AnalyzeMode_MeasureClusterScore {
-			at.SetOnComplete(func(_ *indexpb.AnalyzeTask) { ai.signalWake() })
+		if t.GetMode() == clusteringpb.AnalyzeMode_VectorClusterRefresh || t.GetMode() == clusteringpb.AnalyzeMode_VectorClusterScore {
+			if ai.onStatsTaskChanged != nil {
+				cb := ai.onStatsTaskChanged
+				at.SetOnComplete(func(_ *indexpb.AnalyzeTask) { cb() })
+			}
 		}
 		ai.scheduler.Enqueue(at)
 	}

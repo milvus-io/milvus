@@ -54,7 +54,7 @@ func mergeSortMultipleSegments(ctx context.Context,
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
 	if len(binlogs) > 0 && clusterutil.HasClusterOwnership(binlogs[0]) {
-		writer.SetClusterOwnership(binlogs[0].GetClusterGroupId(), binlogs[0].GetClusterFieldId(), clusterutil.MinClusterSnapshotVersion(binlogs))
+		writer.SetClusterOwnership(binlogs[0].GetClusterGroupId(), clusterutil.MinClusterSnapshotVersion(binlogs))
 	} else {
 		writer.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(binlogs))
 	}

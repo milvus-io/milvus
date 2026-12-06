@@ -177,6 +177,39 @@ func (m *AnalyzeMeta) UpdateState(taskID int64, state indexpb.JobState, failReas
 }
 
 func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) error {
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("nil analyze result for taskID: %d", taskID)
+	}
+	return m.finishTask(taskID, result.GetVersion(), result.GetState(), result.GetFailReason(), result.GetCentroidsFile(), func(cloneT *indexpb.AnalyzeTask) {
+		cloneT.CentroidsFile = result.GetCentroidsFile()
+	})
+}
+
+func (m *AnalyzeMeta) FinishVectorClusterRefreshTask(taskID int64, result *workerpb.VectorClusterRefreshResult) error {
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("nil vector cluster refresh result for taskID: %d", taskID)
+	}
+	return m.finishTask(taskID, result.GetVersion(), result.GetState(), result.GetFailReason(), "", func(cloneT *indexpb.AnalyzeTask) {
+		if result.GetPublishedSnapshot() != nil {
+			cloneT.PublishedSnapshot = proto.Clone(result.GetPublishedSnapshot()).(*clusteringpb.ClusterSnapshotRef)
+		}
+		cloneT.CentroidsUpdated = result.GetCentroidsUpdated()
+		cloneT.DriftedGroupIds = append([]int64(nil), result.GetDriftedGroupIds()...)
+	})
+}
+
+func (m *AnalyzeMeta) FinishVectorClusterScoreTask(taskID int64, result *workerpb.VectorClusterScoreResult) error {
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("nil vector cluster score result for taskID: %d", taskID)
+	}
+	return m.finishTask(taskID, result.GetVersion(), result.GetState(), result.GetFailReason(), "", func(cloneT *indexpb.AnalyzeTask) {
+		if len(result.GetGroupScores()) > 0 {
+			cloneT.GroupScores = maps.Clone(result.GetGroupScores())
+		}
+	})
+}
+
+func (m *AnalyzeMeta) finishTask(taskID, version int64, state indexpb.JobState, failReason, centroidsFile string, apply func(*indexpb.AnalyzeTask)) error {
 	m.Lock()
 	defer m.Unlock()
 
@@ -184,34 +217,23 @@ func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) e
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("there is no task with taskID: %d", taskID)
 	}
-	if result == nil {
-		return merr.WrapErrServiceInternalMsg("nil analyze result for taskID: %d", taskID)
-	}
-	if result.GetVersion() != 0 && t.GetVersion() != 0 && result.GetVersion() != t.GetVersion() {
+	if version != 0 && t.GetVersion() != 0 && version != t.GetVersion() {
 		return merr.WrapErrDataIntegrityMsg("stale Analyze result for task %d", taskID)
 	}
 	if t.GetState() == indexpb.JobState_JobStateFinished || t.GetState() == indexpb.JobState_JobStateFailed {
-		if t.GetState() == result.GetState() && t.GetCentroidsFile() == result.GetCentroidsFile() && t.GetFailReason() == result.GetFailReason() {
+		if t.GetState() == state && t.GetCentroidsFile() == centroidsFile && t.GetFailReason() == failReason {
 			return nil
 		}
 		return merr.WrapErrDataIntegrityMsg("conflicting terminal Analyze result for task %d", taskID)
 	}
 
-	mlog.Info(m.Ctx, "finish task meta...", mlog.FieldTaskID(taskID), mlog.String("state", result.GetState().String()),
-		mlog.String("failReason", result.GetFailReason()))
+	mlog.Info(m.Ctx, "finish task meta...", mlog.FieldTaskID(taskID), mlog.String("state", state.String()),
+		mlog.String("failReason", failReason))
 
 	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
-	cloneT.State = result.GetState()
-	cloneT.FailReason = result.GetFailReason()
-	cloneT.CentroidsFile = result.GetCentroidsFile()
-	if result.GetPublishedSnapshot() != nil {
-		cloneT.PublishedSnapshot = proto.Clone(result.GetPublishedSnapshot()).(*clusteringpb.ClusterSnapshotRef)
-	}
-	if len(result.GetGroupScores()) > 0 {
-		cloneT.GroupScores = maps.Clone(result.GetGroupScores())
-	}
-	cloneT.CentroidsUpdated = result.GetCentroidsUpdated()
-	cloneT.DriftedGroupIds = append([]int64(nil), result.GetDriftedGroupIds()...)
+	cloneT.State = state
+	cloneT.FailReason = failReason
+	apply(cloneT)
 	return m.saveTask(cloneT)
 }
 

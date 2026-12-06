@@ -87,7 +87,7 @@ func TestSnapshotStableIDRoundTrip(t *testing.T) {
 	require.False(t, ok)
 	_, ok = restored.ClusterID(3)
 	require.False(t, ok)
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: testSnapshot().Scope, Version: 3, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/3"}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: testSnapshot().Scope, Version: 3, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/3/snapshot"}
 	require.NoError(t, ValidateSnapshotBinding(restored.Metadata(), ref))
 	ref.Scope.PartitionId++
 	require.ErrorIs(t, ValidateSnapshotBinding(restored.Metadata(), ref), merr.ErrServiceInternal)
@@ -152,54 +152,59 @@ func TestSegmentClusterStatsPhysicalCoverage(t *testing.T) {
 		FieldID: 100,
 		Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: "first", EntriesNum: 1}, {LogID: 2, LogPath: "second", EntriesNum: 2}},
 	}}
-	require.NoError(t, ValidateClusterStatsLogs(100, logs, 3))
-	require.Error(t, ValidateClusterStatsLogs(100, logs, 4))
-	require.NoError(t, ValidateRowStatsChunks([]string{"first", "second"}, []int64{1, 2}, 3))
-	require.Error(t, ValidateRowStatsChunks([]string{"first", "first"}, []int64{1, 2}, 3))
-	require.Error(t, ValidateRowStatsChunks([]string{"first", "second"}, []int64{1, math.MaxInt64}, 3))
+	require.NoError(t, ValidateVectorClusterLogs(100, logs, 3))
+	require.Error(t, ValidateVectorClusterLogs(100, logs, 4))
+	require.NoError(t, ValidateVectorRowStatsChunks([]string{"first", "second"}, []int64{1, 2}, 3))
+	require.Error(t, ValidateVectorRowStatsChunks([]string{"first", "first"}, []int64{1, 2}, 3))
+	require.Error(t, ValidateVectorRowStatsChunks([]string{"first", "second"}, []int64{1, math.MaxInt64}, 3))
 }
 
 func TestClusterCountsRoundTrip(t *testing.T) {
 	counts := []int64{10, 0, 42}
-	wire, err := MarshalClusterCounts(counts)
+	wire, err := MarshalVectorClusterCounts(counts)
 	require.NoError(t, err)
-	got, err := UnmarshalClusterCounts(wire, 3)
+	got, err := UnmarshalVectorClusterCounts(wire, 3)
 	require.NoError(t, err)
 	require.Equal(t, counts, got)
-	_, err = UnmarshalClusterCounts(wire, 2)
+	_, err = UnmarshalVectorClusterCounts(wire, 2)
 	require.Error(t, err)
 }
 
 func TestClusterPublicationArtifactOwnershipAndPartialManifestReuse(t *testing.T) {
 	s := testSnapshot()
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: s.Scope, Version: s.Version, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/3"}
-	s.GetVector().CentroidsFile = "files/cluster_attempt/8/2/centroids.bin"
-	s.GetVector().HeadIndexFiles = []string{"files/cluster_attempt/8/2/head/index"}
-	s.GetVector().ClusterCountFile = "files/cluster_attempt/8/2/cluster_counts.bin"
-	require.NoError(t, ValidatePublicationArtifacts(s, nil, ref, "files", 8, 2))
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: s.Scope, Version: s.Version, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/3/snapshot"}
+	s.GetVector().CentroidsFile = "files/cluster_snapshot/1/2/channel/100/3/centroids.bin"
+	s.GetVector().HeadIndexFiles = []string{"files/cluster_snapshot/1/2/channel/100/3/head/index"}
+	s.GetVector().ClusterCountFile = "files/cluster_snapshot/1/2/channel/100/3/cluster_counts.bin"
+	require.NoError(t, ValidatePublicationArtifacts(s, nil, ref, "files"))
 
-	// Partial manifest update (counts-only RefreshStats): new cluster_counts.bin under attempt 9/1 while reusing centroids & head from 8/2.
+	// Partial manifest update (counts-only RefreshStats): new cluster_counts.bin under v4 while reusing centroids & head from v3.
 	partial := proto.Clone(s).(*clusteringpb.ClusterStatsSnapshot)
 	partial.Version = 4
 	partial.GetVector().CentroidsVersion = EffectiveCentroidsVersion(s)
-	partial.GetVector().ClusterCountFile = "files/cluster_attempt/9/1/cluster_counts.bin"
-	partialRef := &clusteringpb.ClusterSnapshotRef{Scope: s.Scope, Version: 4, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/4"}
-	require.NoError(t, ValidatePublicationArtifacts(partial, s, partialRef, "files", 9, 1))
+	partial.GetVector().ClusterCountFile = "files/cluster_snapshot/1/2/channel/100/4/cluster_counts.bin"
+	partialRef := &clusteringpb.ClusterSnapshotRef{Scope: s.Scope, Version: 4, TopologyVersion: 3, Path: "files/cluster_snapshot/1/2/channel/100/4/snapshot"}
+	require.NoError(t, ValidatePublicationArtifacts(partial, s, partialRef, "files"))
 
 	// Permuting cluster_ids while reusing centroids or head must be rejected.
 	permuted := proto.Clone(partial).(*clusteringpb.ClusterStatsSnapshot)
 	permuted.GetVector().ClusterIds[0], permuted.GetVector().ClusterIds[1] = permuted.GetVector().ClusterIds[1], permuted.GetVector().ClusterIds[0]
-	require.Error(t, ValidatePublicationArtifacts(permuted, s, partialRef, "files", 9, 1))
+	require.Error(t, ValidatePublicationArtifacts(permuted, s, partialRef, "files"))
 
 	// Reusing head while replacing centroids must be rejected.
 	staleHead := proto.Clone(partial).(*clusteringpb.ClusterStatsSnapshot)
-	staleHead.GetVector().CentroidsFile = "files/cluster_attempt/9/1/centroids.bin"
+	staleHead.GetVector().CentroidsFile = "files/cluster_snapshot/1/2/channel/100/4/centroids.bin"
 	staleHead.GetVector().CentroidsVersion = 4
-	require.Error(t, ValidatePublicationArtifacts(staleHead, s, partialRef, "files", 9, 1))
+	require.Error(t, ValidatePublicationArtifacts(staleHead, s, partialRef, "files"))
 
-	for _, key := range []string{"files/analyze_stats/8/head", "files/cluster_attempt/8/1/head", "outside/cluster_attempt/8/2/head"} {
+	for _, key := range []string{
+		"files/analyze_stats/8/head",
+		"files/cluster_snapshot/1/2/channel/100/4/head/index",
+		"files/cluster_snapshot/1/2/channel/100/3/snapshot",
+		"outside/cluster_snapshot/1/2/channel/100/3/head/index",
+	} {
 		bad := proto.Clone(s).(*clusteringpb.ClusterStatsSnapshot)
 		bad.GetVector().HeadIndexFiles = []string{key}
-		require.Error(t, ValidatePublicationArtifacts(bad, nil, ref, "files", 8, 2), key)
+		require.Error(t, ValidatePublicationArtifacts(bad, nil, ref, "files"), key)
 	}
 }

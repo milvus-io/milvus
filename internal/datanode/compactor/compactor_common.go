@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
@@ -236,13 +237,24 @@ func newCompactionSegmentRecordReader(ctx context.Context, segment *datapb.Compa
 	return newCompactionSegmentRecordReaderWithFields(ctx, segment, schema, storageConfig, existingFields, opts...)
 }
 
+func resolveSegmentClusterFieldID(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs) int64 {
+	if len(segment.GetVectorClusterLogs()) > 0 && segment.GetVectorClusterLogs()[0].GetFieldID() > 0 {
+		return segment.GetVectorClusterLogs()[0].GetFieldID()
+	}
+	if f := clustering.ResolveExistingClusteringKeyField(schema); f != nil {
+		return f.GetFieldID()
+	}
+	return 0
+}
+
 func hasVectorClusterOwnership(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs) bool {
 	if !clusterutil.HasClusterOwnership(segment) {
 		return false
 	}
-	field := typeutil.GetField(schema, segment.GetClusterFieldId())
+	fieldID := resolveSegmentClusterFieldID(schema, segment)
+	field := typeutil.GetField(schema, fieldID)
 	if field == nil {
-		return len(segment.GetClusterStatsLogs()) > 0
+		return len(segment.GetVectorClusterLogs()) > 0
 	}
 	return clusterutil.IsVectorClusterDataType(field.GetDataType())
 }
@@ -254,7 +266,8 @@ func attachCompactionClusterRows(ctx context.Context, segment *datapb.Compaction
 	if !hasVectorClusterOwnership(schema, segment) {
 		return reader, nil
 	}
-	if segment.GetClusterFieldId() <= 0 || segment.GetClusterGroupId() <= 0 {
+	clusterFieldID := resolveSegmentClusterFieldID(schema, segment)
+	if clusterFieldID <= 0 || segment.GetClusterGroupId() <= 0 {
 		reader.Close()
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on compaction segment %d", segment.GetSegmentID())
 	}
@@ -270,17 +283,17 @@ func attachCompactionClusterRows(ctx context.Context, segment *datapb.Compaction
 		}
 	}
 	paths, rows, err := packed.NewStatsResolver(segment.GetManifest(), cfg).
-		WithClusterStatsLogs(segment.GetClusterStatsLogs()).
-		ClusterRowStats(segment.GetClusterFieldId(), root, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID())
+		WithVectorClusterLogs(segment.GetVectorClusterLogs()).
+		VectorClusterLogs(clusterFieldID, root, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID())
 	if err != nil {
 		reader.Close()
 		return nil, err
 	}
-	if !metautil.MatchesClusterRowStatsPaths(root, base, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), segment.GetClusterFieldId(), paths) {
+	if !metautil.MatchesVectorClusterLogPaths(root, base, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), clusterFieldID, paths) {
 		reader.Close()
 		return nil, merr.WrapErrDataIntegrityMsg("foreign row statistics for segment %d", segment.GetSegmentID())
 	}
-	wrapped, err := storage.WithClusterStatsReader(ctx, reader, segment.GetClusterFieldId(), segment.GetClusterGroupId(), paths, rows, opts...)
+	wrapped, err := storage.WithVectorClusterLogReader(ctx, reader, clusterFieldID, segment.GetClusterGroupId(), paths, rows, opts...)
 	if err != nil {
 		reader.Close()
 	}

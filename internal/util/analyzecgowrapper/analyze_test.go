@@ -31,7 +31,7 @@ import (
 
 func TestAnalyzeAppliesPluginContext(t *testing.T) {
 	info := &clusteringpb.AnalyzeInfo{
-		Mode: clusteringpb.AnalyzeMode_TrainAndAssign, FieldSchema: &schemapb.FieldSchema{DataType: schemapb.DataType_Int64},
+		Mode: clusteringpb.AnalyzeMode_VectorClusterTrain, FieldSchema: &schemapb.FieldSchema{DataType: schemapb.DataType_Int64},
 		StorageConfig: &clusteringpb.StorageConfig{
 			RootPath:    t.TempDir(),
 			StorageType: "local",
@@ -55,7 +55,7 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 func TestPreCancelledExplicitAnalyze(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{Mode: clusteringpb.AnalyzeMode_TrainAndAssign}, nil)
+	handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{Mode: clusteringpb.AnalyzeMode_VectorClusterTrain}, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, handle)
 }

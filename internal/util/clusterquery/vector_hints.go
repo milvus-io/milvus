@@ -26,7 +26,7 @@ import (
 
 // Count validates the whole optional batch. Invalid data means ordinary search,
 // including present=false with IDs; it must never become an explicit empty.
-func Count(h *clusteringpb.SegmentSearchHints, nq int64) (int, bool) {
+func Count(h *clusteringpb.VectorSegmentSearchHints, nq int64) (int, bool) {
 	if h == nil || h.GetSnapshotVersion() <= 0 || h.GetClusterGroupId() <= 0 || h.GetFieldId() <= 0 || h.GetNumRows() <= 0 || nq <= 0 || nq >= math.MaxInt || int64(len(h.GetQueries())) != nq {
 		return 0, false
 	}
@@ -45,11 +45,11 @@ func Count(h *clusteringpb.SegmentSearchHints, nq int64) (int, bool) {
 	return total, true
 }
 
-func SameBinding(a, b *clusteringpb.SegmentSearchHints) bool {
+func SameBinding(a, b *clusteringpb.VectorSegmentSearchHints) bool {
 	return a.GetSnapshotVersion() == b.GetSnapshotVersion() && a.GetClusterGroupId() == b.GetClusterGroupId() && a.GetFieldId() == b.GetFieldId() && a.GetNumRows() == b.GetNumRows()
 }
 
-func Empty(h *clusteringpb.SegmentSearchHints, nq int64) bool {
+func Empty(h *clusteringpb.VectorSegmentSearchHints, nq int64) bool {
 	if _, ok := Count(h, nq); !ok {
 		return false
 	}
@@ -63,11 +63,11 @@ func Empty(h *clusteringpb.SegmentSearchHints, nq int64) bool {
 
 // Compatible checks without allocating a combined NQ-sized payload. A missing
 // segment hint is ordinary search and can coexist with a valid hinted request.
-func Compatible(batches []map[int64]*clusteringpb.SegmentSearchHints, nqs []int64) bool {
+func Compatible(batches []map[int64]*clusteringpb.VectorSegmentSearchHints, nqs []int64) bool {
 	if len(batches) != len(nqs) {
 		return false
 	}
-	bindings := make(map[int64]*clusteringpb.SegmentSearchHints)
+	bindings := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	for i, batch := range batches {
 		for id, h := range batch {
 			if id <= 0 {
@@ -87,7 +87,7 @@ func Compatible(batches []map[int64]*clusteringpb.SegmentSearchHints, nqs []int6
 
 // Concat preserves original query positions and owns its protobuf payloads.
 // Call only for surviving task members: canceled members have no output slice.
-func Concat(batches []map[int64]*clusteringpb.SegmentSearchHints, nqs []int64) map[int64]*clusteringpb.SegmentSearchHints {
+func Concat(batches []map[int64]*clusteringpb.VectorSegmentSearchHints, nqs []int64) map[int64]*clusteringpb.VectorSegmentSearchHints {
 	if !Compatible(batches, nqs) {
 		return nil
 	}
@@ -98,18 +98,18 @@ func Concat(batches []map[int64]*clusteringpb.SegmentSearchHints, nqs []int64) m
 		}
 		nq += n
 	}
-	out := make(map[int64]*clusteringpb.SegmentSearchHints)
+	out := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	var offset int64
 	for i, batch := range batches {
 		for id, h := range batch {
 			dst := out[id]
 			if dst == nil {
-				dst = &clusteringpb.SegmentSearchHints{SnapshotVersion: h.GetSnapshotVersion(), ClusterGroupId: h.GetClusterGroupId(), FieldId: h.GetFieldId(), NumRows: h.GetNumRows(), Queries: make([]*clusteringpb.QueryClusterHint, nq)}
+				dst = &clusteringpb.VectorSegmentSearchHints{SnapshotVersion: h.GetSnapshotVersion(), ClusterGroupId: h.GetClusterGroupId(), FieldId: h.GetFieldId(), NumRows: h.GetNumRows(), Queries: make([]*clusteringpb.VectorQueryClusterHint, nq)}
 				out[id] = dst
 			}
 			for q, hint := range h.GetQueries() {
 				if hint != nil {
-					dst.Queries[int(offset)+q] = proto.Clone(hint).(*clusteringpb.QueryClusterHint)
+					dst.Queries[int(offset)+q] = proto.Clone(hint).(*clusteringpb.VectorQueryClusterHint)
 				}
 			}
 		}

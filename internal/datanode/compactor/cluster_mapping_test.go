@@ -65,19 +65,20 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 	fixture := &MultiSegmentWriterSuite{}
 	schema := fixture.genSimpleSchema()
 	field := schema.Fields[len(schema.Fields)-1]
+	field.IsClusteringKey = true
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, FieldId: field.FieldID, Channel: "ch"}
 
-	attemptPrefix := metautil.ClusterAttemptPrefix(root, 19, 1)
+	artifactPrefix := metautil.BuildClusterStatsSnapshotDir(root, 1, 2, "ch", field.FieldID, 9)
 	centroidsPayload := typeutil.Float32ArrayToBytes([]float32{
 		0, 0, 0, 0,
 		10, 0, 0, 0,
 	})
 	centroidsBlob, err := clusterutil.MarshalCentroidsMCCN(2, 4, field.DataType, "L2", centroidsPayload)
 	require.NoError(t, err)
-	centroidsPath := attemptPrefix + "centroids.bin"
-	headPath := attemptPrefix + "head/fixture"
-	countsPath := attemptPrefix + "cluster_counts.bin"
-	countsBlob, err := clusterutil.MarshalClusterCounts([]int64{4, 0})
+	centroidsPath := artifactPrefix + "centroids.bin"
+	headPath := artifactPrefix + "head/fixture"
+	countsPath := artifactPrefix + "cluster_counts.bin"
+	countsBlob, err := clusterutil.MarshalVectorClusterCounts([]int64{4, 0})
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, centroidsPath, centroidsBlob))
 	require.NoError(t, cm.Write(ctx, headPath, []byte("head")))
@@ -134,7 +135,7 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 		level := datapb.SegmentLevel_L1
 		if i == 1 {
 			level = datapb.SegmentLevel_L2
-			opts = append(opts, storage.WithClusterRows())
+			opts = append(opts, storage.WithVectorClusterRows())
 		}
 		w, err := storage.NewBinlogRecordWriter(ctx, 1, 2, id, schema, allocator.NewLocalAllocator(100, 1000), 1<<20, 10, opts...)
 		require.NoError(t, err)
@@ -156,14 +157,14 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 		rec, err := storage.ValueSerializer(vals, schema)
 		require.NoError(t, err)
 		if i == 1 {
-			rec, err = storage.WithRecordClusterData(rec, &storage.ClusterRecordData{FieldID: 102, GroupID: 7, Stats: storage.VectorClusterStats{ClusterIDs: []int64{101, 101, 101, 101}, Distances: []float32{0, 0, 0, 0}}})
+			rec, err = storage.WithRecordVectorClusterData(rec, &storage.VectorClusterRecordData{FieldID: 102, GroupID: 7, Stats: storage.VectorClusterStats{ClusterIDs: []int64{101, 101, 101, 101}, Distances: []float32{0, 0, 0, 0}}})
 			require.NoError(t, err)
 		}
 		require.NoError(t, w.Write(rec))
 		rec.Release()
 		require.NoError(t, w.Close())
 		fields, _, _, manifest, _ := w.GetLogs()
-		writtenStats := storage.GetWriterClusterStats(w)
+		writtenStats := storage.GetWriterVectorClusterLogs(w)
 		seg := &datapb.CompactionSegmentBinlogs{
 			CollectionID:     1,
 			PartitionID:      2,
@@ -172,16 +173,15 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 			StorageVersion:   version,
 			FieldBinlogs:     storage.SortFieldBinlogs(fields),
 			Manifest:         manifest,
-			Level:            level,
-			ClusterFieldId:   writtenStats.GetFieldID(),
-			ClusterGroupId:   writtenStats.GetGroupID(),
-			ClusterStatsLogs: writtenStats.GetStatsLogs(),
+			Level:             level,
+			ClusterGroupId:    writtenStats.GetGroupID(),
+			VectorClusterLogs: writtenStats.GetStatsLogs(),
 		}
 		if i == 1 {
 			seg.ClusterSnapshotVersion = 9
 		}
 		require.NoError(t, binlog.CompressFieldBinlogs(seg.FieldBinlogs))
-		require.NoError(t, binlog.CompressFieldBinlogs(seg.ClusterStatsLogs))
+		require.NoError(t, binlog.CompressFieldBinlogs(seg.VectorClusterLogs))
 		if i == 1 && version == storage.StorageV3 {
 			seg.Deltalogs = writeFixtureDeltalog(t, &fixtureSpec{deletedPKs: map[any]uint64{int64(7): tsoutil.ComposeTSByTime(now.Add(time.Minute))}}, seg, cfg)
 		} else if i == 1 {
@@ -223,9 +223,8 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 			StorageVersion:         version,
 			Manifest:               mapped.Manifest,
 			FieldBinlogs:           mapped.InsertLogs,
-			ClusterFieldId:         mapped.GetClusterFieldId(),
 			ClusterGroupId:         mapped.GetClusterGroupId(),
-			ClusterStatsLogs:       mapped.GetClusterStatsLogs(),
+			VectorClusterLogs:      mapped.GetVectorClusterLogs(),
 			ClusterSnapshotVersion: mapped.GetClusterSnapshotVersion(),
 		}
 		require.NoError(t, binlog.DecompressCompactionBinlogsWithRootPath(root, []*datapb.CompactionSegmentBinlogs{sortSeg}))
@@ -254,9 +253,8 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 			StorageVersion:         version,
 			Manifest:               s.Manifest,
 			FieldBinlogs:           s.InsertLogs,
-			ClusterFieldId:         s.GetClusterFieldId(),
 			ClusterGroupId:         s.GetClusterGroupId(),
-			ClusterStatsLogs:       s.GetClusterStatsLogs(),
+			VectorClusterLogs:      s.GetVectorClusterLogs(),
 			ClusterSnapshotVersion: s.GetClusterSnapshotVersion(),
 			IsSorted:               true,
 			Level:                  datapb.SegmentLevel_L2,
@@ -272,7 +270,7 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 				break
 			}
 			require.NoError(t, err)
-			d := storage.GetRecordClusterData(r)
+			d := storage.GetRecordVectorClusterData(r)
 			for n, pk := range r.Column(100).(*array.Int64).Int64Values() {
 				require.Greater(t, pk, last)
 				last = pk
@@ -311,9 +309,8 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 			StorageVersion:         version,
 			Manifest:               s.Manifest,
 			FieldBinlogs:           s.InsertLogs,
-			ClusterFieldId:         s.GetClusterFieldId(),
 			ClusterGroupId:         s.GetClusterGroupId(),
-			ClusterStatsLogs:       s.GetClusterStatsLogs(),
+			VectorClusterLogs:      s.GetVectorClusterLogs(),
 			ClusterSnapshotVersion: s.GetClusterSnapshotVersion(),
 		}
 		rr, _, err := newCompactionSegmentRecordReader(ctx, seg, schema, cfg, storage.WithStorageConfig(cfg), storage.WithVersion(version), storage.WithDownloader(cm.MultiRead))
@@ -324,7 +321,7 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 				break
 			}
 			require.NoError(t, err)
-			d := storage.GetRecordClusterData(r)
+			d := storage.GetRecordVectorClusterData(r)
 			for i, pk := range r.Column(100).(*array.Int64).Int64Values() {
 				require.Equal(t, wantCluster(pk), d.Stats.ClusterIDs[i])
 				total++
@@ -355,6 +352,7 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 	fixture := &MultiSegmentWriterSuite{}
 	schema := fixture.genSimpleSchema()
 	field := schema.Fields[len(schema.Fields)-1]
+	field.IsClusteringKey = true
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, FieldId: field.FieldID, Channel: "ch"}
 
 	writeL1Seg := func(segID int64, keys []int64, rowTime time.Time) *datapb.CompactionSegmentBinlogs {
@@ -391,7 +389,7 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 	}
 
 	analyzePath := metautil.BuildClusterAnalyzeResultPath(root, 31, 1)
-	centroidsFile := metautil.BuildClusterCentroidsPath(analyzePath, 1, 2, 102)
+	centroidsFile := metautil.BuildVectorCentroidsPath(analyzePath, 1, 2, 102)
 	trainedMCCN, err := clusterutil.MarshalCentroidsMCCN(2, 4, field.DataType, "L2", typeutil.Float32ArrayToBytes([]float32{
 		0, 0, 0, 0,
 		100, 0, 0, 0,
@@ -399,7 +397,7 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, centroidsFile, trainedMCCN))
 	countsFile := path.Join(path.Dir(centroidsFile), "cluster_counts.bin")
-	trainedCounts, err := clusterutil.MarshalClusterCounts([]int64{2, 2})
+	trainedCounts, err := clusterutil.MarshalVectorClusterCounts([]int64{2, 2})
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, countsFile, trainedCounts))
 
@@ -420,12 +418,12 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 		PreAllocatedLogIDs:       &datapb.IDRange{Begin: 1000, End: 2000},
 		AnalyzeResultPath:        analyzePath,
 		AnalyzeSegmentIds:        []int64{10},
-		AnalyzeMode:              clusteringpb.AnalyzeMode_TrainAndAssign,
+		AnalyzeMode:              clusteringpb.AnalyzeMode_VectorClusterTrain,
 		ClusterCandidateSnapshot: candEmpty,
-		ClusterNumClusters:       2,
-		ClusterMetricType:        "L2",
-		ClusterStableIdBegin:     500,
-		AnalyzeCentroidsFile:     centroidsFile,
+		VectorClusterNumClusters:       2,
+		VectorClusterMetricType:        "L2",
+		VectorClusterStableIdBegin:     500,
+		VectorAnalyzeCentroidsFile:     centroidsFile,
 		SegmentBinlogs:           []*datapb.CompactionSegmentBinlogs{expiredSeg},
 	}
 	emptyRes, err := NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), emptyPlan, params).Compact()
@@ -471,7 +469,7 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 		PreAllocatedSegmentIDs:   &datapb.IDRange{Begin: 200, End: 230},
 		PreAllocatedLogIDs:       &datapb.IDRange{Begin: 7000, End: 8000},
 		ClusterCandidateSnapshot: candScalar,
-		ClusterGroupIdBegin:      900,
+		ScalarClusterGroupIdBegin:      900,
 		SegmentBinlogs:           []*datapb.CompactionSegmentBinlogs{scalarSeg},
 	}
 	scalarR0Res, err := NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), scalarR0Plan, params).Compact()
@@ -480,10 +478,9 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 	require.True(t, proto.Equal(candScalar, scalarR0Res.GetPublishedClusterSnapshot()))
 	require.NotEmpty(t, scalarR0Res.GetSegments())
 	for _, s := range scalarR0Res.GetSegments() {
-		require.EqualValues(t, 100, s.GetClusterFieldId())
 		require.GreaterOrEqual(t, s.GetClusterGroupId(), int64(900))
 		require.EqualValues(t, 50, s.GetClusterSnapshotVersion())
-		require.Empty(t, s.GetClusterStatsLogs(), "scalar cluster index must emit zero MCLV files")
+		require.Empty(t, s.GetVectorClusterLogs(), "scalar cluster index must emit zero MCLV files")
 	}
 	scalarSnapRaw, err := cm.Read(ctx, candScalar.GetPath())
 	require.NoError(t, err)
@@ -513,9 +510,8 @@ func TestWorkerMaterializesVectorR0AndScalarR0AndShuffle(t *testing.T) {
 	require.NotEmpty(t, scalarShuffleRes.GetSegments())
 	var shuffleRows int64
 	for _, s := range scalarShuffleRes.GetSegments() {
-		require.EqualValues(t, 100, s.GetClusterFieldId())
 		require.GreaterOrEqual(t, s.GetClusterGroupId(), int64(900))
-		require.Empty(t, s.GetClusterStatsLogs(), "scalar shuffle must emit zero MCLV files")
+		require.Empty(t, s.GetVectorClusterLogs(), "scalar shuffle must emit zero MCLV files")
 		shuffleRows += s.GetNumOfRows()
 	}
 	require.EqualValues(t, 3, shuffleRows)

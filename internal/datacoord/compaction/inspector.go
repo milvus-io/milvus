@@ -217,7 +217,7 @@ func (c *Inspector) checkSchedule() {
 // ClusterShuffleCompaction tasks do not hold partition-channel exclusivity.
 func clusterProducer(t *datapb.CompactionTask) bool {
 	return t.GetType() == datapb.CompactionType_ClusteringCompaction &&
-		(t.GetAnalyzeMode() == clusteringpb.AnalyzeMode_TrainAndAssign || t.GetCandidateSnapshot() != nil)
+		(t.GetAnalyzeMode() == clusteringpb.AnalyzeMode_VectorClusterTrain || t.GetCandidateSnapshot() != nil)
 }
 
 func isConcurrentClusterShuffle(t *datapb.CompactionTask) bool {
@@ -301,6 +301,8 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	stagedL0Excludes := c.segmentChangeL0Exclusions()
 	owners := make(map[string]int64)
 	exclusiveChannels := typeutil.NewSet[string]()
+	// Track the single exclusive ClusterCompaction owner per partition-channel label;
+	// -1 acts as a conflict sentinel if multiple owners ever appear, blocking all non-matching work.
 	own := func(label, channel string, id int64) {
 		if old, ok := owners[label]; ok && old != id {
 			owners[label] = -1
@@ -371,6 +373,10 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		owner := owners[t.GetLabel()]
 		isChildSort := c.isOwnerChildSort(plan, owner)
 		isL0 := ctask.IsL0Compaction(plan.GetType())
+		// Exclusive owner gate:
+		//   1. L0 cannot run while any exclusive topology replacement or shuffle is active on the channel.
+		//   2. Non-owner tasks on an exclusively owned partition-channel are deferred, EXCEPT the
+		//      owner's own child SortCompactions so the staged group can reach READY without deadlocking.
 		if (isL0 && (exclusiveChannels.Contain(plan.GetChannel()) || shuffleChannels.Contain(plan.GetChannel()))) ||
 			(owner != 0 && owner != plan.GetPlanID() && !isChildSort) {
 			if isL0 {
@@ -423,12 +429,12 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			selected = append(selected, t)
 		case datapb.CompactionType_ClusterShuffleCompaction:
 			// Concurrent single-stage shuffle:
-			// - Mutually exclusive with L0 on the channel (and pauses when L0 is queued so L0 is never starved),
-			//   legacy Clustering, and exclusive R0/FullRetrain (via owner check above)
-			// - Allowed concurrently with other ClusterShuffleCompaction and MixCompaction on disjoint segments
+			// - Mutually exclusive with L0 on the channel; because LevelPrioritizer / MixFirstPrioritizer
+			//   always dequeue L0 ahead of Shuffle, checking deferredL0Channels prevents new Shuffles
+			//   from sneaking in behind a temporarily blocked L0 and starving it.
+			// - Allowed concurrently with other ClusterShuffleCompaction and MixCompaction on disjoint segments.
 			if l0ChannelExcludes.Contain(plan.GetChannel()) ||
 				deferredL0Channels.Contain(plan.GetChannel()) ||
-				c.queueTasks.hasQueuedL0(plan.GetChannel()) ||
 				clusterLabelExcludes.Contain(t.GetLabel()) {
 				excluded = append(excluded, t)
 				continue
@@ -798,8 +804,10 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
 		l0.LookupRestoreJob = c.LookupRestoreJob
 		task = l0
-	case datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_ClusterShuffleCompaction:
+	case datapb.CompactionType_ClusteringCompaction:
 		task = ctask.NewClusteringCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.indexMeta, c.analyzeMeta, c.partitionStatsMeta, c.partitionStatsCleaner, c.handler, c.analyzeScheduler, c.ievm)
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		task = ctask.NewClusterShuffleTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.handler, c.ievm)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		task = ctask.NewBumpSchemaVersionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	default:

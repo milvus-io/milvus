@@ -24,29 +24,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 )
 
-func clusterHintBatches(members []*SearchTask) ([]map[int64]*clusteringpb.SegmentSearchHints, []int64, bool) {
-	batches := make([]map[int64]*clusteringpb.SegmentSearchHints, len(members))
+func clusterHintBatches(members []*SearchTask) ([]map[int64]*clusteringpb.VectorSegmentSearchHints, []int64, bool) {
+	batches := make([]map[int64]*clusteringpb.VectorSegmentSearchHints, len(members))
 	nqs := make([]int64, len(members))
 	any := false
 	for i, m := range members {
-		batches[i], nqs[i] = m.req.GetClusterHints(), m.req.GetReq().GetNq()
+		batches[i], nqs[i] = m.req.GetVectorClusterHints(), m.req.GetReq().GetNq()
 		any = any || len(batches[i]) > 0
 	}
 	return batches, nqs, any
 }
 
 func (t *SearchTask) hasClusterHints() bool {
-	if len(t.req.GetClusterHints()) != 0 {
+	if len(t.req.GetVectorClusterHints()) != 0 {
 		return true
 	}
 	for _, member := range t.others {
-		if len(member.req.GetClusterHints()) != 0 {
+		if len(member.req.GetVectorClusterHints()) != 0 {
 			return true
 		}
 	}
 	return false
 }
 
+// compatibleClusterHints guards QueryNode search-task merging when cluster hints are present:
+// merged tasks concatenate their per-query hint slices, so all members must share the same
+// scope, field, metric, TTL/consistency semantics, and single fixed-width placeholder tensor.
 func compatibleClusterHints(left, right *SearchTask) bool {
 	if !left.hasClusterHints() && !right.hasClusterHints() {
 		return true
@@ -100,7 +103,7 @@ func compatibleClusterHints(left, right *SearchTask) bool {
 	return true
 }
 
-func (t *SearchTask) combinedClusterHints() map[int64]*clusteringpb.SegmentSearchHints {
+func (t *SearchTask) combinedClusterHints() map[int64]*clusteringpb.VectorSegmentSearchHints {
 	batches, nqs, any := clusterHintBatches(t.members())
 	if !any {
 		return nil

@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/targets"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -93,6 +95,7 @@ type CompactionTriggerManager struct {
 	upgradeStorageVersionPolicy *policy.StorageVersionUpgradePolicy
 	bumpSchemaVersionPolicy     *policy.BumpSchemaVersionPolicy
 	targetReconciler            *targets.CompactionTargetReconciler
+	clusterMaintenance          *vectorClusterMaintenanceController
 
 	ctxOnce sync.Once
 	ctx     context.Context
@@ -147,6 +150,42 @@ func (m *CompactionTriggerManager) InitForceMergeMemoryQuerier(nodeManager sessi
 	}
 }
 
+// SetClusterAnalyze enables the unified Cluster Index maintenance controller
+// (RefreshStats -> MeasureClusterScore -> ClusterShuffleCompaction) inside this trigger manager.
+func (m *CompactionTriggerManager) SetClusterAnalyze(analyzeMeta *analyze.AnalyzeMeta, analyzeScheduler globalTask.GlobalScheduler) {
+	if analyzeMeta == nil || analyzeScheduler == nil {
+		return
+	}
+	m.clusterMaintenance = newVectorClusterMaintenanceController(
+		m.meta,
+		m.allocator,
+		analyzeMeta,
+		analyzeScheduler,
+		m.triggerClusterShuffleForCollection,
+	)
+}
+
+func (m *CompactionTriggerManager) SignalClusterMaintenance() {
+	if m != nil && m.clusterMaintenance != nil {
+		m.clusterMaintenance.signalWake()
+	}
+}
+
+func (m *CompactionTriggerManager) triggerClusterShuffleForCollection(ctx context.Context, collectionID int64) {
+	if m.clusteringPolicy == nil {
+		return
+	}
+	views, _, err := m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, false)
+	if err != nil {
+		mlog.Warn(ctx, "failed to plan automatic cluster shuffle compaction",
+			mlog.FieldCollectionID(collectionID), mlog.Err(err))
+		return
+	}
+	if len(views) > 0 {
+		m.notify(ctx, policy.TriggerTypeClustering, views, true)
+	}
+}
+
 // OnCollectionUpdate notifies L0Policy about latest collection's L0 segment changes
 // This tells the l0 triggers about which collections are active
 func (m *CompactionTriggerManager) OnCollectionUpdate(collectionID int64) {
@@ -193,8 +232,18 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	defer bumpSchemaVersionTicker.Stop()
 	targetTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer targetTicker.Stop()
+	clusterMaintInterval := Params.DataCoordCfg.ClusterIndexVectorRefreshPatrolInterval.GetAsDuration(time.Second)
+	if clusterMaintInterval <= 0 {
+		clusterMaintInterval = 60 * time.Second
+	}
+	clusterMaintTicker := time.NewTicker(clusterMaintInterval)
+	defer clusterMaintTicker.Stop()
 	log.Info(ctx, "Compaction trigger manager start")
 	for {
+		var maintWakeCh <-chan struct{}
+		if m.clusterMaintenance != nil {
+			maintWakeCh = m.clusterMaintenance.wakeChan()
+		}
 		select {
 		case <-ctx.Done():
 			log.Info(ctx, "Compaction trigger manager checkLoop quit")
@@ -203,6 +252,10 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			m.handleTicker(ctx, L0Ticker)
 		case <-clusteringTicker.C:
 			m.handleTicker(ctx, ClusteringTicker)
+		case <-clusterMaintTicker.C:
+			m.clusterMaintenance.runOnce(ctx)
+		case <-maintWakeCh:
+			m.clusterMaintenance.runOnce(ctx)
 		case <-singleTicker.C:
 			m.handleTicker(ctx, SingleTicker)
 		case <-storageVersionTicker.C:
@@ -293,9 +346,14 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 	}
 }
 
-// Reconcile missing private Sorts even when ordinary automatic compaction is
-// paused. Fill free capacity, with one dependency allowed to escape a full
-// queue so its parent can finish and release the writer.
+// scheduleRequiredGroupSort reconciles missing private SortCompaction tasks for staged
+// SegmentChangeGroup members (any multi-output producer: Mix, Cluster, Import) even when
+// automatic compaction is paused.
+// Unlike the previous 1-at-a-time limit, this dispatches up to SortCompactionTriggerCount
+// concurrent Sorts per tick so multi-segment groups (e.g. Cluster Index producing dozens of
+// group segments) do not serialize behind one Sort per tick. When the compaction queue is
+// full, it still allows 1 Sort (`active+submitted == 0`) to bypass the cap so a blocked
+// group can reach READY and release its producer's claim without deadlocking.
 func (m *CompactionTriggerManager) scheduleRequiredGroupSort(ctx context.Context) {
 	candidates := m.meta.GroupSortCandidates(0)
 	if len(candidates) == 0 {
@@ -688,9 +746,9 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 			task.ExpectedSnapshot = proto.Clone(clusterPlan.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
 		}
 		task.NumClusters = clusterPlan.NumClusters
-		task.ClusterMetricType = clusterPlan.MetricType
+		task.VectorClusterMetricType = clusterPlan.MetricType
 		if clusterPlan.IsShuffle {
-			task.ClusterRepairGroupIds = slices.Clone(clusterPlan.RepairGroupIDs)
+			task.VectorRepairGroupIds = slices.Clone(clusterPlan.RepairGroupIDs)
 		} else {
 			task.AnalyzeMode = clusterPlan.Mode
 			scope := &clusteringpb.ClusterScope{

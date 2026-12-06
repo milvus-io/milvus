@@ -82,12 +82,13 @@ func TestHeadDirectBinarySetStorageRoundTrip(t *testing.T) {
 			t.Run(dtype.String()+"/"+metric, func(t *testing.T) {
 				cm, snapshot, centroids, queries := headFixture(t, dtype, metric)
 				root := cm.RootPath() + "//artifacts"
-				prefix := metautil.ClusterAttemptPrefix(root, 55, 1)
+				scope := snapshot.GetScope()
+				prefix := metautil.BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), snapshot.GetVersion())
 				files, err := Build(ctx, cm, snapshot, centroids, prefix)
 				require.NoError(t, err)
 				require.NotEmpty(t, files)
 				for _, f := range files {
-					require.True(t, metautil.IsClusterAttemptObject(root, 55, 1, f), f)
+					require.True(t, metautil.IsClusterSnapshotArtifact(root, scope, snapshot.GetVersion(), f), f)
 				}
 				require.Empty(t, snapshot.GetVector().HeadIndexFiles)
 				snapshot.GetVector().HeadIndexFiles = files

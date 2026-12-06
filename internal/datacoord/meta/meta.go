@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -154,9 +155,7 @@ type Meta struct {
 	supersededSegmentToGroup map[int64]int64
 	segmentChangeSuccessors  map[int64]int
 
-	clusterHealthMu sync.RWMutex
-	clusterHealth   map[ClusterScopeKey]*clusteringpb.ClusterGroupHealth
-	clusterTurnover *ScopeTurnoverTracker
+	clusterScores *VectorClusterScoreCache
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -285,9 +284,7 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 		return nil, loadErr
 	}
 	mt.segmentChangeGroups = scg
-	if err := mt.initClusterHealth(ctx); err != nil {
-		return nil, err
-	}
+	mt.initClusterScores()
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
@@ -810,10 +807,8 @@ func (m *Meta) UpdateSegment(segmentID int64, operators ...SegmentOperator) erro
 }
 
 type UpdateSegmentPack struct {
-	clusterState        *model.ClusterChangeState
-	clusterOutputGroups map[int64]struct{}
-	clusterOutputScalar bool
-	Meta                *Meta
+	clusterState *model.ClusterChangeState
+	Meta         *Meta
 	// locks, if not nil, takes the writer lock of each segment the pack reads.
 	locks    *segmentLockSet
 	Segments map[int64]*SegmentInfo
@@ -2085,7 +2080,6 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
-	m.recordDeltalogTurnover(committedUpdates)
 	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
 	return committedUpdates, nil
@@ -2171,7 +2165,6 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 	if updatePack != nil {
 		// update memory status
 		updates = lo.Values(updatePack.Segments)
-		m.recordDeltalogTurnover(updates)
 		m.publishUpdatedSegments(updates)
 	}
 	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
@@ -2734,8 +2727,7 @@ func (m *Meta) clusterCompactionOutputs(t *datapb.CompactionTask, result *datapb
 			Binlogs:                     seg.GetInsertLogs(),
 			Statslogs:                   seg.GetField2StatslogPaths(),
 			ClusterGroupId:              seg.GetClusterGroupId(),
-			ClusterFieldId:              seg.GetClusterFieldId(),
-			ClusterStatsLogs:            compactResultClusterStatsLogs(seg),
+			VectorClusterLogs:           compactResultClusterStatsLogs(seg),
 			ClusterSnapshotVersion:      seg.GetClusterSnapshotVersion(),
 			IsSorted:                    seg.GetIsSorted(),
 			IsSortedByNamespace:         seg.GetIsSortedByNamespace(),
@@ -2827,8 +2819,7 @@ func (m *Meta) StageClusterCompactionResult(ctx context.Context, t *datapb.Compa
 			},
 			ExpectedSnapshot:  expectedSnap,
 			PublishedSnapshot: publishedSnap,
-			RepairGroupIDs:    append([]int64(nil), t.GetClusterRepairGroupIds()...),
-			FullRetrain:       !isShuffle && expectedSnap != nil,
+			RepairGroupIDs:    append([]int64(nil), t.GetVectorRepairGroupIds()...),
 		},
 	}
 	for _, out := range outputs {
@@ -2955,8 +2946,7 @@ func (m *Meta) completeMixCompactionMutation(
 			Binlogs:                     compactToSegment.GetInsertLogs(),
 			Statslogs:                   compactToSegment.GetField2StatslogPaths(),
 			ClusterGroupId:              compactToSegment.GetClusterGroupId(),
-			ClusterFieldId:              compactToSegment.GetClusterFieldId(),
-			ClusterStatsLogs:            compactResultClusterStatsLogs(compactToSegment),
+			VectorClusterLogs:           compactResultClusterStatsLogs(compactToSegment),
 			ClusterSnapshotVersion:      compactToSegment.GetClusterSnapshotVersion(),
 			Deltalogs:                   compactToSegment.GetDeltalogs(),
 			Bm25Statslogs:               compactToSegment.GetBm25Logs(),
@@ -3511,8 +3501,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 		Binlogs:                     resultSegment.GetInsertLogs(),
 		Statslogs:                   resultSegment.GetField2StatslogPaths(),
 		ClusterGroupId:              resultSegment.GetClusterGroupId(),
-		ClusterFieldId:              resultSegment.GetClusterFieldId(),
-		ClusterStatsLogs:            compactResultClusterStatsLogs(resultSegment),
+		VectorClusterLogs:           compactResultClusterStatsLogs(resultSegment),
 		ClusterSnapshotVersion:      resultSegment.GetClusterSnapshotVersion(),
 		TextStatsLogs:               resultSegment.GetTextStatsLogs(),
 		Bm25Statslogs:               resultSegment.GetBm25Logs(),
@@ -3702,10 +3691,9 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 			mlog.Int32("oldSchemaVersion", oldSegment.GetSchemaVersion()),
 			mlog.Int32("newSchemaVersion", newSchemaVersion))
 	}
-	if cloned.GetClusterFieldId() > 0 && t.GetSchema() != nil && typeutil.GetField(t.GetSchema(), cloned.GetClusterFieldId()) == nil {
+	if clusterutil.HasClusterOwnership(cloned) && t.GetSchema() != nil && clustering.ResolveExistingClusteringKeyField(t.GetSchema()) == nil {
 		cloned.ClusterGroupId = 0
-		cloned.ClusterFieldId = 0
-		cloned.ClusterStatsLogs = nil
+		cloned.VectorClusterLogs = nil
 		cloned.ClusterSnapshotVersion = 0
 		if cloned.GetLevel() == datapb.SegmentLevel_L2 {
 			cloned.Level = datapb.SegmentLevel_L1
@@ -3773,7 +3761,7 @@ func compactResultClusterStatsLogs(seg *datapb.CompactionSegment) []*datapb.Fiel
 	if seg.GetManifest() != "" {
 		return nil
 	}
-	return seg.GetClusterStatsLogs()
+	return seg.GetVectorClusterLogs()
 }
 
 func (m *Meta) completeBumpSchemaVersionReplacementMutation(
@@ -3788,7 +3776,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	}
 	exemplar := clusterutil.SegmentClusterMetadata(oldSegment)
 	outputLevel := oldSegment.GetLevel()
-	if oldSegment.GetClusterFieldId() > 0 && t.GetSchema() != nil && typeutil.GetField(t.GetSchema(), oldSegment.GetClusterFieldId()) == nil {
+	if clusterutil.HasClusterOwnership(oldSegment) && t.GetSchema() != nil && clustering.ResolveExistingClusteringKeyField(t.GetSchema()) == nil {
 		exemplar = &datapb.SegmentInfo{}
 		if outputLevel == datapb.SegmentLevel_L2 {
 			outputLevel = datapb.SegmentLevel_L1
@@ -3825,8 +3813,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		Binlogs:                     resultSegment.GetInsertLogs(),
 		Statslogs:                   resultSegment.GetField2StatslogPaths(),
 		ClusterGroupId:              resultSegment.GetClusterGroupId(),
-		ClusterFieldId:              resultSegment.GetClusterFieldId(),
-		ClusterStatsLogs:            compactResultClusterStatsLogs(resultSegment),
+		VectorClusterLogs:           compactResultClusterStatsLogs(resultSegment),
 		ClusterSnapshotVersion:      resultSegment.GetClusterSnapshotVersion(),
 		TextStatsLogs:               resultSegment.GetTextStatsLogs(),
 		Bm25Statslogs:               resultSegment.GetBm25Logs(),

@@ -102,7 +102,7 @@ func (plan *SearchPlan) delete() {
 }
 
 type SearchRequest struct {
-	clusterHints          map[int64]*clusteringpb.SegmentSearchHints
+	clusterHints          map[int64]*clusteringpb.VectorSegmentSearchHints
 	plan                  *SearchPlan
 	cPlaceholderGroup     C.CPlaceholderGroup
 	msgID                 int64
@@ -153,7 +153,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
-		clusterHints:          req.GetClusterHints(),
+		clusterHints:          req.GetVectorClusterHints(),
 		plan:                  plan,
 		cPlaceholderGroup:     cPlaceholderGroup,
 		msgID:                 req.GetReq().GetBase().GetMsgID(),

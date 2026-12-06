@@ -40,25 +40,24 @@ func TestLeafBuildPreservesPhysicalClusterRows(t *testing.T) {
 	scalar := &workerpb.CreateJobRequest{
 		CollectionID: 1, PartitionID: 2, SegmentID: 3, StorageConfig: cfg,
 		Field: &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_Int64}, NumRows: 3,
-		ClusterFieldId: 101, ClusterGroupId: 31, ClusterStatsLogs: logs,
+		ClusterGroupId: 31, VectorClusterLogs: logs,
 	}
 	ordinary := &indexcgopb.BuildIndexInfo{}
 	require.NoError(t, attachIndexClusterStats(scalar, ordinary))
-	require.Empty(t, ordinary.ClusterStatsFiles)
+	require.Empty(t, ordinary.VectorClusterLogFiles)
 	for _, dtype := range []schemapb.DataType{schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector} {
 		req := &workerpb.CreateJobRequest{
 			CollectionID: 1, PartitionID: 2, SegmentID: 3, StorageConfig: cfg,
 			Field: &schemapb.FieldSchema{FieldID: 101, DataType: dtype}, NumRows: 3,
-			ClusterFieldId: 101, ClusterGroupId: 31, ClusterStatsLogs: logs,
+			ClusterGroupId: 31, VectorClusterLogs: logs,
 		}
 		info := &indexcgopb.BuildIndexInfo{}
 		require.NoError(t, attachIndexClusterStats(req, info))
-		require.Equal(t, []string{"files/cluster_stats/1/2/3/101/20", "files/cluster_stats/1/2/3/101/1"}, info.ClusterStatsFiles)
-		require.Equal(t, []int64{2, 1}, info.ClusterStatsRows)
+		require.Equal(t, []string{"files/cluster_stats/1/2/3/101/20", "files/cluster_stats/1/2/3/101/1"}, info.VectorClusterLogFiles)
 		req.Field.FieldID = 102
 		info = &indexcgopb.BuildIndexInfo{}
 		require.NoError(t, attachIndexClusterStats(req, info))
-		require.Empty(t, info.ClusterStatsFiles)
+		require.Empty(t, info.VectorClusterLogFiles)
 		req.Field.FieldID = 101
 		req.NumRows = 4
 		require.Error(t, attachIndexClusterStats(req, &indexcgopb.BuildIndexInfo{}))

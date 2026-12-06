@@ -22,9 +22,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ScoreSampleCount returns the deterministic sample count for a segment of rows
+// VectorScoreSampleCount returns the deterministic sample count for a segment of rows
 // at the configured sample ratio in (0, 1].
-func ScoreSampleCount(rows int64, ratio float64) (int64, error) {
+func VectorScoreSampleCount(rows int64, ratio float64) (int64, error) {
 	if rows < 0 || !(ratio > 0 && ratio <= 1) {
 		return 0, merr.WrapErrParameterInvalidMsg("invalid score sample ratio %g or row count %d", ratio, rows)
 	}

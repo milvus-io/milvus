@@ -379,7 +379,7 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 			return nil, err
 		}
 	} else if t.plan.GetAnalyzeMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
-		if err := t.prepareStableMapping(ctx); err != nil {
+		if err := t.prepareVectorClusterMapping(ctx); err != nil {
 			return nil, err
 		}
 	} else if clusterutil.IsScalarClusterDataType(t.clusteringKeyField.GetDataType()) && t.plan.GetClusterCandidateSnapshot() != nil {
@@ -645,6 +645,8 @@ func (t *clusteringCompactionTask) mappingSegment(
 
 	isVectorStable := t.stable != nil && !t.stable.isScalar
 	isScalarStable := t.stable != nil && t.stable.isScalar
+	// Window 0 scans every surviving row across all groups, so R0 live-row counts are collected
+	// exclusively in Window 0 to avoid double-counting on multi-window passes.
 	isWindowZero := t.stable != nil && len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id == 0
 	isLaterWindow := t.stable != nil && len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id > 0
 	collectR0Counts := isWindowZero && isVectorStable && !t.stable.isShuffle && t.stable.r0Counts != nil
@@ -689,12 +691,14 @@ func (t *clusteringCompactionTask) mappingSegment(
 
 		var groups []int64
 		var newOffsets []uint32
-		var clusterData *storage.ClusterRecordData
+		var clusterData *storage.VectorClusterRecordData
 		if isVectorStable {
 			groups, newOffsets, clusterData, err = t.stable.assignVectorBatch(ctx, segment.GetSegmentID(), r, t.clusteringKeyField.GetFieldID(), isWindowZero, isLaterWindow, &shuffleRowCursor, &shuffleSegCache)
 			if err != nil {
 				return err
 			}
+			// Later windows replay cached Window-0 assignments; skip the whole batch (and PK/TTL
+			// filtering) when no row maps into the current buffer window [loID, hiID].
 			if isLaterWindow {
 				loID, hiID := t.clusterBuffers[0].id, t.clusterBuffers[len(t.clusterBuffers)-1].id
 				hasInWindow := false
@@ -781,7 +785,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 				if record == nil {
 					d := *clusterData
 					d.GroupID = g
-					record, err = storage.WithRecordClusterData(r, &d)
+					record, err = storage.WithRecordVectorClusterData(r, &d)
 					if err != nil {
 						return err
 					}
@@ -1305,7 +1309,7 @@ func (t *clusteringCompactionTask) getWriterOpts() []storage.RwOption {
 	}
 
 	if t.stable != nil && !t.stable.isScalar {
-		opts = append(opts, storage.WithClusterRows())
+		opts = append(opts, storage.WithVectorClusterRows())
 	}
 	return opts
 }

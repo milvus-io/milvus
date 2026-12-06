@@ -1008,6 +1008,24 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 			return merr.Status(err), nil
 		}
 		return node.createAnalyzeTask(ctx, req, resource)
+	case taskcommon.VectorClusterRefresh:
+		req := &workerpb.VectorClusterRefreshRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return invalidTaskPayload("VectorClusterRefresh", err), nil
+		}
+		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+			return merr.Status(err), nil
+		}
+		return node.createVectorClusterRefreshTask(ctx, req, resource)
+	case taskcommon.VectorClusterScore:
+		req := &workerpb.VectorClusterScoreRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return invalidTaskPayload("VectorClusterScore", err), nil
+		}
+		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+			return merr.Status(err), nil
+		}
+		return node.createVectorClusterScoreTask(ctx, req, resource)
 	case taskcommon.RefreshExternalCollection:
 		req := &datapb.RefreshExternalCollectionTaskRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
@@ -1191,6 +1209,10 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 			resProperties.AppendReason(results[0].GetFailReason())
 		}
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.VectorClusterRefresh:
+		return node.queryVectorClusterRefreshTask(ctx, clusterID, taskID)
+	case taskcommon.VectorClusterScore:
+		return node.queryVectorClusterScoreTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Query task state from external collection manager
 		info := node.externalCollectionManager.Get(clusterID, taskID)
@@ -1303,6 +1325,18 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			TaskIDs:   []int64{taskID},
 			JobType:   jobType,
 		})
+	case taskcommon.VectorClusterRefresh:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.dropVectorClusterRefreshTask(ctx, clusterID, taskID)
+	case taskcommon.VectorClusterScore:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.dropVectorClusterScoreTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Drop external collection task from external collection manager
 		clusterID, err := properties.GetClusterID()

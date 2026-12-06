@@ -29,8 +29,8 @@ const (
 	clusterCountsHeaderSize = 20
 )
 
-// MarshalClusterCounts encodes dense K int64 counts aligned with ClusterStatsSnapshot.cluster_ids.
-func MarshalClusterCounts(counts []int64) ([]byte, error) {
+// MarshalVectorClusterCounts encodes dense K int64 counts aligned with ClusterStatsSnapshot.cluster_ids.
+func MarshalVectorClusterCounts(counts []int64) ([]byte, error) {
 	if len(counts) == 0 {
 		return nil, merr.WrapErrServiceInternalMsg("empty cluster count array")
 	}
@@ -54,7 +54,7 @@ func MarshalClusterCounts(counts []int64) ([]byte, error) {
 	return data, nil
 }
 
-func UnmarshalClusterCounts(data []byte, expectedK int) ([]int64, error) {
+func UnmarshalVectorClusterCounts(data []byte, expectedK int) ([]int64, error) {
 	if expectedK <= 0 || len(data) < clusterCountsHeaderSize || string(data[:4]) != clusterCountsTag || binary.LittleEndian.Uint32(data[4:8]) != 1 {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster count file header")
 	}

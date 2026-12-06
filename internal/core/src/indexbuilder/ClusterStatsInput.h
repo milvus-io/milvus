@@ -83,9 +83,8 @@ AppendClusterStats(std::span<const uint8_t> bytes,
 inline std::shared_ptr<const knowhere::ClusterData>
 ReadClusterStats(storage::ChunkManager& manager,
                  const std::vector<std::string>& paths,
-                 const std::vector<int64_t>& chunk_rows,
                  int64_t expected_rows) {
-    if (chunk_rows.size() != paths.size() || expected_rows < 0 ||
+    if (paths.empty() || expected_rows < 0 ||
         static_cast<uint64_t>(expected_rows) >
             (std::numeric_limits<size_t>::max() - 20) / 12) {
         ThrowInfo(DataFormatBroken, "cluster stats row count is out of range");
@@ -102,9 +101,8 @@ ReadClusterStats(storage::ChunkManager& manager,
         }
         const auto remaining = expected_rows - result->cluster_ids.size();
         const auto size = manager.Size(path);
-        if (chunk_rows[i] <= 0 ||
-            static_cast<uint64_t>(chunk_rows[i]) > remaining ||
-            size != 20 + static_cast<uint64_t>(chunk_rows[i]) * 12) {
+        if (size < 20 || (size - 20) % 12 != 0 ||
+            (size - 20) / 12 == 0 || (size - 20) / 12 > remaining) {
             ThrowInfo(DataFormatBroken,
                       "cluster stats file size is out of range");
         }

@@ -112,6 +112,20 @@ type Cluster interface {
 	// DropAnalyze drops an analysis task
 	DropAnalyze(nodeID int64, taskID int64) error
 
+	// CreateVectorClusterRefresh creates a vector cluster centroid/count refresh task
+	CreateVectorClusterRefresh(nodeID int64, in *workerpb.VectorClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error
+	// QueryVectorClusterRefresh queries the status of a vector cluster refresh task
+	QueryVectorClusterRefresh(nodeID int64, taskID int64) (*workerpb.VectorClusterRefreshResult, error)
+	// DropVectorClusterRefresh drops a vector cluster refresh task
+	DropVectorClusterRefresh(nodeID int64, taskID int64) error
+
+	// CreateVectorClusterScore creates a vector cluster score measurement task
+	CreateVectorClusterScore(nodeID int64, in *workerpb.VectorClusterScoreRequest, collectionID int64, resource taskcommon.Resource) error
+	// QueryVectorClusterScore queries the status of a vector cluster score measurement task
+	QueryVectorClusterScore(nodeID int64, taskID int64) (*workerpb.VectorClusterScoreResult, error)
+	// DropVectorClusterScore drops a vector cluster score measurement task
+	DropVectorClusterScore(nodeID int64, taskID int64) error
+
 	// CreateRefreshExternalCollectionTask dispatches a refresh-external-collection task to the worker
 	CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest, resource taskcommon.Resource) error
 	// QueryRefreshExternalCollectionTask queries the status of a refresh-external-collection task
@@ -906,6 +920,110 @@ func (c *cluster) DropAnalyze(nodeID int64, taskID int64) error {
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(taskID)
 	properties.AppendType(taskcommon.Analyze)
+	return c.dropTask(nodeID, properties)
+}
+
+func (c *cluster) CreateVectorClusterRefresh(nodeID int64, in *workerpb.VectorClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskID())
+	properties.AppendType(taskcommon.VectorClusterRefresh)
+	properties.AppendTaskSlot(in.GetTaskSlot())
+	properties.AppendTaskResource(resource)
+	c.appendCollection(properties, collectionID)
+	return c.createTask(nodeID, in, properties)
+}
+
+func (c *cluster) QueryVectorClusterRefresh(nodeID int64, taskID int64) (*workerpb.VectorClusterRefreshResult, error) {
+	reqProperties := taskcommon.NewProperties(nil)
+	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	reqProperties.AppendTaskID(taskID)
+	reqProperties.AppendType(taskcommon.VectorClusterRefresh)
+	resp, err := c.queryTask(nodeID, reqProperties)
+	if err != nil {
+		return nil, err
+	}
+
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return nil, err
+	}
+	reason := resProperties.GetTaskReason()
+	if len(resp.GetPayload()) > 0 {
+		result := &workerpb.VectorClusterRefreshResult{}
+		if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+	if state == taskcommon.Finished || state == taskcommon.Failed {
+		return nil, merr.WrapErrServiceInternalMsg("vector cluster refresh task %d finished without result payload", taskID)
+	}
+	return &workerpb.VectorClusterRefreshResult{
+		TaskID:     taskID,
+		State:      state,
+		FailReason: reason,
+	}, nil
+}
+
+func (c *cluster) DropVectorClusterRefresh(nodeID int64, taskID int64) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(taskID)
+	properties.AppendType(taskcommon.VectorClusterRefresh)
+	return c.dropTask(nodeID, properties)
+}
+
+func (c *cluster) CreateVectorClusterScore(nodeID int64, in *workerpb.VectorClusterScoreRequest, collectionID int64, resource taskcommon.Resource) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskID())
+	properties.AppendType(taskcommon.VectorClusterScore)
+	properties.AppendTaskSlot(in.GetTaskSlot())
+	properties.AppendTaskResource(resource)
+	c.appendCollection(properties, collectionID)
+	return c.createTask(nodeID, in, properties)
+}
+
+func (c *cluster) QueryVectorClusterScore(nodeID int64, taskID int64) (*workerpb.VectorClusterScoreResult, error) {
+	reqProperties := taskcommon.NewProperties(nil)
+	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	reqProperties.AppendTaskID(taskID)
+	reqProperties.AppendType(taskcommon.VectorClusterScore)
+	resp, err := c.queryTask(nodeID, reqProperties)
+	if err != nil {
+		return nil, err
+	}
+
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return nil, err
+	}
+	reason := resProperties.GetTaskReason()
+	if len(resp.GetPayload()) > 0 {
+		result := &workerpb.VectorClusterScoreResult{}
+		if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+	if state == taskcommon.Finished || state == taskcommon.Failed {
+		return nil, merr.WrapErrServiceInternalMsg("vector cluster score task %d finished without result payload", taskID)
+	}
+	return &workerpb.VectorClusterScoreResult{
+		TaskID:     taskID,
+		State:      state,
+		FailReason: reason,
+	}, nil
+}
+
+func (c *cluster) DropVectorClusterScore(nodeID int64, taskID int64) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(taskID)
+	properties.AppendType(taskcommon.VectorClusterScore)
 	return c.dropTask(nodeID, properties)
 }
 

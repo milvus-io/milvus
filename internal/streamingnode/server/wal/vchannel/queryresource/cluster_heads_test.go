@@ -45,7 +45,7 @@ func testCentroidsMCCN(t *testing.T) []byte {
 func testVectorSnapshot(t *testing.T, cm storage.ChunkManager, scope *clusteringpb.ClusterScope, ver int64, centroidsMCCN []byte) *clusteringpb.ClusterStatsSnapshot {
 	t.Helper()
 	countsPath := cm.RootPath() + "/counts.bin"
-	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{10, 20})
+	countsRaw, err := clusterutil.MarshalVectorClusterCounts([]int64{10, 20})
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(t.Context(), countsPath, countsRaw))
 	centroidsPath := cm.RootPath() + "/centroids.bin"
@@ -97,7 +97,7 @@ func TestClusterHeadsRetainPinnedVersion(t *testing.T) {
 	}
 	healthy, slow := ref(2), ref(3)
 	store := &blockedSnapshotRead{ChunkManager: cm, key: slow.Path, started: make(chan struct{})}
-	heads := clusterHeads{cm: store}
+	heads := vectorClusterHeads{cm: store}
 	t.Cleanup(heads.close)
 	centroids := testCentroidsMCCN(t)
 	snapshot := testVectorSnapshot(t, cm, healthy.Scope, 7, centroids)
@@ -178,7 +178,7 @@ func TestClusterHeadsSharedIndexSurvivesEvictionAndReacquire(t *testing.T) {
 	v8 := writeSnap(2, 8, sharedFiles) // count-only partial update sharing head_index_files
 	other := writeSnap(3, 7, otherFiles)
 
-	heads := clusterHeads{cm: cm, capacity: 1}
+	heads := vectorClusterHeads{cm: cm, capacity: 1}
 	t.Cleanup(heads.close)
 
 	// Acquire v7 and keep it pinned as an active query, then evict v7 from the 1-entry LRU with other.
@@ -218,7 +218,7 @@ func TestClusterHeadsAsyncWarmupAndMemoryBudgetEviction(t *testing.T) {
 
 	s1, s2 := writeScope(1), writeScope(2)
 	// Budget 1 byte so at most 1 entry stays cached despite entry capacity=16.
-	heads := clusterHeads{cm: cm, capacity: 16, maxBytes: 1}
+	heads := vectorClusterHeads{cm: cm, capacity: 16, maxBytes: 1}
 	t.Cleanup(heads.close)
 
 	// Cold tryAcquire returns nil immediately and warms asynchronously in the background.

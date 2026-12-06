@@ -57,23 +57,19 @@ message AnalyzeInfo {
   map<int64, string> manifest_paths = 17;
   AnalyzeMode mode = 18;
   string metric_type = 19;
-  reserved 20; // formerly centroids_file for AssignOnly
-  string cluster_type = 21;
-  map<string, string> cluster_params = 22;
+  string cluster_type = 20;
+  map<string, string> cluster_params = 21;
   // StorageV2 column group keys, in physical row order.
-  map<int64, InsertFiles> packed_insert_files = 23;
-  // Upper bound in bytes on the training sample buffer allocated on DataNode; 0 means unbounded.
-  int64 max_train_bytes = 24;
+  map<int64, InsertFiles> packed_insert_files = 22;
   // Fraction of input rows sampled for K-Means training (default 0.10).
-  double train_sample_ratio = 25;
+  double train_sample_ratio = 23;
 }
 
 enum AnalyzeMode {
   AnalyzeModeUnspecified = 0;
-  TrainAndAssign = 1;
-  reserved 2; // formerly AssignOnly; incremental shuffle now runs via ClusterShuffleCompaction
-  RefreshStats = 3;
-  MeasureClusterScore = 4;
+  VectorClusterTrain = 1;
+  VectorClusterRefresh = 2;
+  VectorClusterScore = 3;
 }
 
 message ClusterScope {
@@ -141,25 +137,17 @@ message ClusterSnapshotRef {
   int64 topology_version = 4;
 }
 
-// Lightweight coordinator-only cluster health record stored in etcd (1 per scope, never in DataView).
-message ClusterGroupHealth {
-  ClusterScope scope = 1;
-  int64 topology_version = 2;
-  int64 centroids_version = 3;
-  map<int64, double> group_scores = 4;
-  int64 last_score_ts = 5;
-}
-
-// present=false uses ordinary search; present=true with zero IDs selects no candidates.
-message QueryClusterHint {
+// Vector-only query routing hint: present=false uses ordinary search;
+// present=true with zero cluster_ids selects no candidates on this segment.
+message VectorQueryClusterHint {
   bool present = 1;
   repeated int64 cluster_ids = 2;
 }
 
-message SegmentSearchHints {
+message VectorSegmentSearchHints {
   int64 snapshot_version = 1;
   int64 cluster_group_id = 2;
   int64 field_id = 3;
   int64 num_rows = 4;
-  repeated QueryClusterHint queries = 5;
+  repeated VectorQueryClusterHint queries = 5;
 }

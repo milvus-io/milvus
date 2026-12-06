@@ -90,7 +90,7 @@ func (s *VectorRowStats) MarshalBinary() ([]byte, error) {
 	return data, nil
 }
 
-func UnmarshalRowStats(data []byte, expectedRows int64) (*VectorRowStats, error) {
+func UnmarshalVectorRowStats(data []byte, expectedRows int64) (*VectorRowStats, error) {
 	if len(data) < rowStatsHeaderSize || string(data[:4]) != rowStatsTag || binary.LittleEndian.Uint32(data[4:8]) != 1 {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster row stats header")
 	}

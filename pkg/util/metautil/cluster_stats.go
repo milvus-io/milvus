@@ -35,12 +35,12 @@ func appendClusterStoragePath(root, suffix string) string {
 	return root + "/" + suffix
 }
 
-func BuildClusterStatsLogPath(root string, collectionID, partitionID, segmentID, fieldID, logID int64) string {
+func BuildVectorClusterLogPath(root string, collectionID, partitionID, segmentID, fieldID, logID int64) string {
 	return appendClusterStoragePath(root, common.SegmentClusterStatsLogPath+"/"+JoinIDPath(collectionID, partitionID, segmentID, fieldID, logID))
 }
 
 // V3 writes append to the actual manifest base, including a legacy local root.
-func BuildClusterStatsLogPathV3(manifestBase string, fieldID, logID int64) string {
+func BuildVectorClusterLogPathV3(manifestBase string, fieldID, logID int64) string {
 	return appendClusterStoragePath(manifestBase, "_stats/cluster."+JoinIDPath(fieldID, logID))
 }
 
@@ -48,7 +48,7 @@ func BuildClusterAnalyzeResultPath(root string, analyzeTaskID, analyzeVersion in
 	return appendClusterStoragePath(root, common.AnalyzeStatsPath+"/"+JoinIDPath(analyzeTaskID, analyzeVersion))
 }
 
-func BuildClusterCentroidsPath(analyzeResultPath string, collectionID, partitionID, fieldID int64) string {
+func BuildVectorCentroidsPath(analyzeResultPath string, collectionID, partitionID, fieldID int64) string {
 	return appendClusterStoragePath(analyzeResultPath, JoinIDPath(collectionID, partitionID, fieldID)+"/"+common.Centroids)
 }
 
@@ -62,8 +62,19 @@ func escapeClusterChannel(channel string) string {
 	return ch
 }
 
+// ClusterSnapshotFile is the descriptor file name inside each snapshot version directory:
+// <root>/cluster_snapshot/<collection>/<partition>/<escaped-channel>/<field>/<version>/snapshot
+const ClusterSnapshotFile = "snapshot"
+
+// BuildClusterStatsSnapshotDir returns the version directory prefix (with trailing slash)
+// that owns both the snapshot descriptor and any newly written vector artifacts
+// (centroids.bin, cluster_counts.bin, head/*) for a single snapshot version.
+func BuildClusterStatsSnapshotDir(root string, collectionID, partitionID int64, channel string, fieldID, version int64) string {
+	return appendClusterStoragePath(root, common.ClusterStatsSnapshotPath+"/"+JoinIDPath(collectionID, partitionID)+"/"+escapeClusterChannel(channel)+"/"+JoinIDPath(fieldID, version)+"/")
+}
+
 func BuildClusterStatsSnapshotPath(root string, collectionID, partitionID int64, channel string, fieldID, version int64) string {
-	return appendClusterStoragePath(root, common.ClusterStatsSnapshotPath+"/"+JoinIDPath(collectionID, partitionID)+"/"+escapeClusterChannel(channel)+"/"+JoinIDPath(fieldID, version))
+	return BuildClusterStatsSnapshotDir(root, collectionID, partitionID, channel, fieldID, version) + ClusterSnapshotFile
 }
 
 // MatchesClusterStatsSnapshotPath checks the identity encoded in a complete
@@ -79,50 +90,65 @@ func MatchesClusterStatsSnapshotPath(ref *clusteringpb.ClusterSnapshotRef) bool 
 	return key == suffix || strings.HasSuffix(key, "/"+suffix)
 }
 
-// ParseClusterStatsSnapshotPath verifies the exact owning root and canonical
-// scope encoding. A near-matching key must never identify a snapshot for GC.
-func ParseClusterStatsSnapshotPath(root, key string) (*clusteringpb.ClusterScope, int64, bool) {
-	suffix, ok := strings.CutPrefix(key, appendClusterStoragePath(root, common.ClusterStatsSnapshotPath+"/"))
+// ParseClusterSnapshotObject verifies the exact owning root and canonical
+// scope/version directory encoding for any object under <root>/cluster_snapshot/,
+// returning its scope, version, and relative object path within that version directory.
+func ParseClusterSnapshotObject(root, key string) (*clusteringpb.ClusterScope, int64, string, bool) {
+	suffix, ok := strings.CutPrefix(key, ClusterSnapshotsPrefix(root))
+	if !ok {
+		return nil, 0, "", false
+	}
 	parts := strings.SplitN(suffix, "/", 6)
-	if !ok || len(parts) != 5 {
-		return nil, 0, false
+	if len(parts) != 6 {
+		return nil, 0, "", false
 	}
 	ids := [4]int64{}
 	for i, part := range []string{parts[0], parts[1], parts[3], parts[4]} {
 		v, err := strconv.ParseInt(part, 10, 64)
 		if err != nil || v <= 0 {
-			return nil, 0, false
+			return nil, 0, "", false
 		}
 		ids[i] = v
 	}
 	channel, err := url.PathUnescape(parts[2])
-	if err != nil || channel == "" || BuildClusterStatsSnapshotPath(root, ids[0], ids[1], channel, ids[2], ids[3]) != key {
+	rel := parts[5]
+	if err != nil || channel == "" || rel == "" || rel == "." || strings.Contains(rel, `\`) || !fs.ValidPath(rel) {
+		return nil, 0, "", false
+	}
+	if BuildClusterStatsSnapshotDir(root, ids[0], ids[1], channel, ids[2], ids[3])+rel != key {
+		return nil, 0, "", false
+	}
+	return &clusteringpb.ClusterScope{CollectionId: ids[0], PartitionId: ids[1], Channel: channel, FieldId: ids[2]}, ids[3], rel, true
+}
+
+// ParseClusterStatsSnapshotPath verifies the exact owning root and canonical
+// descriptor key (.../<version>/snapshot). A near-matching key or sibling
+// artifact object must never identify a snapshot descriptor.
+func ParseClusterStatsSnapshotPath(root, key string) (*clusteringpb.ClusterScope, int64, bool) {
+	scope, version, rel, ok := ParseClusterSnapshotObject(root, key)
+	if !ok || rel != ClusterSnapshotFile {
 		return nil, 0, false
 	}
-	return &clusteringpb.ClusterScope{CollectionId: ids[0], PartitionId: ids[1], Channel: channel, FieldId: ids[2]}, ids[3], true
+	return scope, version, true
 }
 
 func ClusterSnapshotsPrefix(root string) string {
 	return appendClusterStoragePath(root, common.ClusterStatsSnapshotPath+"/")
 }
 
-func ClusterAttemptsPrefix(root string) string {
-	return appendClusterStoragePath(root, common.ClusterAttemptPath+"/")
+// IsClusterSnapshotArtifact verifies that key is a non-descriptor artifact object
+// (e.g. centroids.bin, cluster_counts.bin, head/*) inside the snapshot version directory.
+func IsClusterSnapshotArtifact(root string, scope *clusteringpb.ClusterScope, version int64, key string) bool {
+	if scope == nil || scope.GetCollectionId() <= 0 || scope.GetPartitionId() <= 0 || scope.GetChannel() == "" || scope.GetFieldId() <= 0 || version <= 0 {
+		return false
+	}
+	dir := BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), version)
+	name, ok := strings.CutPrefix(key, dir)
+	return ok && name != "" && name != "." && name != ClusterSnapshotFile && !strings.Contains(name, `\`) && fs.ValidPath(name)
 }
 
-// ClusterAttemptPrefix owns the centroid, head, and cluster_count objects for one upload.
-// The trailing slash is part of the prefix, so attempts 1 and 10 are disjoint.
-func ClusterAttemptPrefix(root string, planID, attempt int64) string {
-	return ClusterAttemptsPrefix(root) + JoinIDPath(planID, attempt) + "/"
-}
-
-func IsClusterAttemptObject(root string, planID, attempt int64, key string) bool {
-	name, ok := strings.CutPrefix(key, ClusterAttemptPrefix(root, planID, attempt))
-	return ok && planID > 0 && attempt > 0 && name != "." && !strings.Contains(name, `\`) && fs.ValidPath(name)
-}
-
-// MatchesClusterRowStatsPaths verifies the concrete owning segment and column.
-func MatchesClusterRowStatsPaths(root, manifestBase string, collection, partition, segment, field int64, paths []string) bool {
+// MatchesVectorClusterLogPaths verifies the concrete owning segment and column.
+func MatchesVectorClusterLogPaths(root, manifestBase string, collection, partition, segment, field int64, paths []string) bool {
 	if field <= 0 {
 		return false
 	}
@@ -136,10 +162,10 @@ func MatchesClusterRowStatsPaths(root, manifestBase string, collection, partitio
 			return false
 		}
 		if manifestBase != "" {
-			if key != BuildClusterStatsLogPathV3(manifestBase, field, id) {
+			if key != BuildVectorClusterLogPathV3(manifestBase, field, id) {
 				return false
 			}
-		} else if key != BuildClusterStatsLogPath(root, collection, partition, segment, field, id) {
+		} else if key != BuildVectorClusterLogPath(root, collection, partition, segment, field, id) {
 			return false
 		}
 	}

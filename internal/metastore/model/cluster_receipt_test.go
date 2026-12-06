@@ -27,11 +27,11 @@ import (
 )
 
 func TestSegmentChangeClusterPublicationRoundTrip(t *testing.T) {
-	ref := &clusteringpb.ClusterSnapshotRef{Scope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}, Version: 5, Path: "files/cluster_snapshot/1/2/ch/100/5"}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 100}, Version: 5, Path: "files/cluster_snapshot/1/2/ch/100/5/snapshot"}
 	g := &SegmentChangeGroup{
 		GroupID: 10, CollectionID: 1, PartitionID: 2, VChannel: "ch",
 		Source: SegmentChangeSourceClustering, SourceJobID: 33, SupersededSegmentIDs: []int64{7},
-		Cluster: &ClusterChangeState{PublishedSnapshot: ref},
+		Cluster: &ClusterChangeState{Kind: ClusterChangeKindTopologyReplace, PublishedSnapshot: ref},
 	}
 	require.NoError(t, g.Validate())
 	data, err := MarshalSegmentChangeGroup(g)
@@ -53,7 +53,7 @@ func TestSegmentChangeClusterPublicationRoundTrip(t *testing.T) {
 		},
 		func(g *SegmentChangeGroup) {
 			g.Cluster.ExpectedSnapshot = proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
-			g.Cluster.ExpectedSnapshot.Path = "other-root/cluster_snapshot/1/2/ch/100/5"
+			g.Cluster.ExpectedSnapshot.Path = "other-root/cluster_snapshot/1/2/ch/100/5/snapshot"
 		},
 		func(g *SegmentChangeGroup) { g.Source = SegmentChangeSourceMixCompaction },
 	} {
@@ -65,7 +65,7 @@ func TestSegmentChangeClusterPublicationRoundTrip(t *testing.T) {
 	g.Cluster.ExpectedSnapshot = proto.Clone(ref).(*clusteringpb.ClusterSnapshotRef)
 	require.NoError(t, g.Validate())
 	g.Cluster.PublishedSnapshot.Version++
-	g.Cluster.PublishedSnapshot.Path = "files/cluster_snapshot/1/2/ch/100/6"
+	g.Cluster.PublishedSnapshot.Path = "files/cluster_snapshot/1/2/ch/100/6/snapshot"
 	require.NoError(t, g.Validate())
 }
 
@@ -75,8 +75,9 @@ func TestPublicationRejectsMisdirectedSnapshotKey(t *testing.T) {
 		GroupID: 10, CollectionID: 1, PartitionID: 2, VChannel: "ch",
 		Source: SegmentChangeSourceClustering, SourceJobID: 33,
 		Cluster: &ClusterChangeState{
-			ExpectedSnapshot:  &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 5, Path: "files/cluster_snapshot/1/2/ch/100/5"},
-			PublishedSnapshot: &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 6, Path: "files/cluster_snapshot/1/2/ch/100/6"},
+			Kind:              ClusterChangeKindTopologyReplace,
+			ExpectedSnapshot:  &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 5, Path: "files/cluster_snapshot/1/2/ch/100/5/snapshot"},
+			PublishedSnapshot: &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 6, Path: "files/cluster_snapshot/1/2/ch/100/6/snapshot"},
 		},
 	}
 	require.NoError(t, g.Validate())
@@ -85,10 +86,10 @@ func TestPublicationRejectsMisdirectedSnapshotKey(t *testing.T) {
 		ref  func(*ClusterChangeState) *clusteringpb.ClusterSnapshotRef
 		path string
 	}{
-		{"expected points to other field", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.ExpectedSnapshot }, "files/cluster_snapshot/1/2/ch/101/5"},
-		{"expected points to other version", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.ExpectedSnapshot }, "files/cluster_snapshot/1/2/ch/100/4"},
-		{"published points to other field", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.PublishedSnapshot }, "files/cluster_snapshot/1/2/ch/101/6"},
-		{"published points to other version", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.PublishedSnapshot }, "files/cluster_snapshot/1/2/ch/100/7"},
+		{"expected points to other field", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.ExpectedSnapshot }, "files/cluster_snapshot/1/2/ch/101/5/snapshot"},
+		{"expected points to other version", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.ExpectedSnapshot }, "files/cluster_snapshot/1/2/ch/100/4/snapshot"},
+		{"published points to other field", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.PublishedSnapshot }, "files/cluster_snapshot/1/2/ch/101/6/snapshot"},
+		{"published points to other version", func(c *ClusterChangeState) *clusteringpb.ClusterSnapshotRef { return c.PublishedSnapshot }, "files/cluster_snapshot/1/2/ch/100/7/snapshot"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			other := g.Clone()

@@ -41,17 +41,17 @@ func (e *DirectSegmentTaskExecutor) Search(ctx context.Context, tasks []qnview.Q
 			h := task.Hint
 			if task.Binding == nil || h == nil || h.GetFieldId() != req.Req.GetFieldId() ||
 				h.GetSnapshotVersion() != task.SnapshotVersion || h.GetNumRows() != task.Binding.GetNumRows() ||
-				h.GetFieldId() != task.Binding.GetClusterFieldId() || h.GetClusterGroupId() != task.Binding.GetClusterGroupId() {
+				h.GetClusterGroupId() != task.Binding.GetClusterGroupId() {
 				continue
 			}
-			if req.ClusterHints == nil {
+			if req.VectorClusterHints == nil {
 				if !clusterquery.SupportsRequest(req.Req) {
 					break
 				}
 
-				req.ClusterHints = make(map[int64]*clusteringpb.SegmentSearchHints)
+				req.VectorClusterHints = make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 			}
-			req.ClusterHints[task.Handle.ID()] = h
+			req.VectorClusterHints[task.Handle.ID()] = h
 		}
 	}
 	req.FilterOnly = tasks[0].Options.GetFilterOnly()

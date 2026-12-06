@@ -120,8 +120,8 @@ message CreateJobRequest {
   index.IndexStorePathVersion index_store_path_version = 36;
   // One physical cluster owner per segment. Group zero denotes an ordinary segment.
   int64 cluster_group_id = 45;
-  int64 cluster_field_id = 46;
-  repeated data.FieldBinlog cluster_stats_logs = 47;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated data.FieldBinlog vector_cluster_logs = 46;
 }
 
 message QueryJobsRequest {
@@ -176,18 +176,56 @@ message AnalyzeRequest {
   int64 task_slot = 18;
   repeated common.KeyValuePair plugin_context = 19;
   clustering.AnalyzeMode mode = 20;
-  clustering.ClusterSnapshotRef expected_snapshot = 21;
-  string metric_type = 22;
-  clustering.ClusterSnapshotRef candidate_snapshot = 23;
-  repeated int64 changed_group_ids = 24;
-  double sample_ratio = 25;
-  double score_drift_tolerance = 26;
-  int64 collection_ttl_seconds = 27;
-  int64 ttl_field_id = 28;
-  schema.CollectionSchema schema = 29;
-  double train_sample_ratio = 30;
-  string channel = 31;
-  repeated data.CompactionSegmentBinlogs refresh_segments = 32;
+  string metric_type = 21;
+  double train_sample_ratio = 22;
+}
+
+message VectorClusterRefreshRequest {
+  string clusterID = 1;
+  int64 taskID = 2;
+  int64 version = 3;
+  int64 task_slot = 4;
+  index.StorageConfig storage_config = 5;
+  repeated common.KeyValuePair plugin_context = 6;
+  clustering.ClusterSnapshotRef expected_snapshot = 7;
+  clustering.ClusterSnapshotRef candidate_snapshot = 8;
+  repeated int64 changed_group_ids = 9;
+  int64 collection_ttl_seconds = 10;
+  schema.CollectionSchema schema = 11;
+  repeated data.CompactionSegmentBinlogs vector_segments = 12;
+}
+
+message VectorClusterRefreshResult {
+  int64 taskID = 1;
+  int64 version = 2;
+  index.JobState state = 3;
+  string fail_reason = 4;
+  clustering.ClusterSnapshotRef published_snapshot = 5;
+  bool centroids_updated = 6;
+  repeated int64 drifted_group_ids = 7;
+}
+
+message VectorClusterScoreRequest {
+  string clusterID = 1;
+  int64 taskID = 2;
+  int64 version = 3;
+  int64 task_slot = 4;
+  index.StorageConfig storage_config = 5;
+  repeated common.KeyValuePair plugin_context = 6;
+  clustering.ClusterSnapshotRef expected_snapshot = 7;
+  repeated int64 changed_group_ids = 8;
+  double sample_ratio = 9;
+  schema.CollectionSchema schema = 10;
+  map<int64, int64> segment_num_rows = 11;
+  repeated data.CompactionSegmentBinlogs vector_segments = 12;
+}
+
+message VectorClusterScoreResult {
+  int64 taskID = 1;
+  int64 version = 2;
+  index.JobState state = 3;
+  string fail_reason = 4;
+  map<int64, double> group_scores = 5;
 }
 
 message CreateStatsRequest {
@@ -277,10 +315,6 @@ message AnalyzeResult {
   string fail_reason = 3;
   string centroids_file = 4;
   int64 version = 6;
-  clustering.ClusterSnapshotRef published_snapshot = 7;
-  map<int64, double> group_scores = 8;
-  bool centroids_updated = 9;
-  repeated int64 drifted_group_ids = 10;
 }
 
 message AnalyzeResults {

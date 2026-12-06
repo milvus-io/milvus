@@ -39,7 +39,7 @@ func TestPinnedViewOwnsClusterBindingAcrossPlacementChange(t *testing.T) {
 	id := ShardID{ReplicaID: 9, VChannel: "ch"}
 	scope := &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, FieldId: 101, Channel: "ch"}
 	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 7, Path: "R7"}
-	binding := &viewpb.ClusterSegmentBinding{NumRows: 900, ClusterFieldId: 101, ClusterGroupId: 37}
+	binding := &viewpb.ClusterSegmentBinding{NumRows: 900, ClusterGroupId: 37}
 	metadata := QueryViewBuilderMetadata{
 		CollectionID:    1,
 		ClusterRefs:     map[int64][]*clusteringpb.ClusterSnapshotRef{2: {ref}},
@@ -74,7 +74,6 @@ func TestPinnedViewOwnsClusterBindingAcrossPlacementChange(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(wire, &restored))
 	stats := restored.GetClusterSegments()[20]
 	require.EqualValues(t, 900, stats.GetNumRows())
-	require.EqualValues(t, 101, stats.GetClusterFieldId())
 	require.EqualValues(t, 37, stats.GetClusterGroupId())
 }
 

@@ -6968,21 +6968,21 @@ type dataCoordConfig struct {
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
 	// Cluster Index
-	ClusterIndexClusterRatio                  ParamItem `refreshable:"true"`
-	ClusterIndexTrainSampleRatio              ParamItem `refreshable:"true"`
 	ClusterIndexShuffleBudgetRatio            ParamItem `refreshable:"true"`
 	ClusterIndexMinShuffleL1Ratio             ParamItem `refreshable:"true"`
-	ClusterIndexScoreThreshold                ParamItem `refreshable:"true"`
-	ClusterIndexScoreDriftTolerance           ParamItem `refreshable:"true"`
-	ClusterIndexScoreSampleRatio              ParamItem `refreshable:"true"`
 	ClusterIndexMaxConcurrentShufflesPerScope ParamItem `refreshable:"true"`
-	ClusterIndexRefreshPatrolInterval         ParamItem `refreshable:"true"`
-	ClusterIndexRefreshMinCooldown            ParamItem `refreshable:"true"`
-	ClusterIndexRefreshGlobalRatio            ParamItem `refreshable:"true"`
-	ClusterIndexRefreshGroupRatio             ParamItem `refreshable:"true"`
-	ClusterIndexRefreshPeriodicInterval       ParamItem `refreshable:"true"`
-	ClusterIndexScoreMinCooldown              ParamItem `refreshable:"true"`
-	ClusterIndexScorePeriodicInterval         ParamItem `refreshable:"true"`
+	ClusterIndexVectorClusterRatio            ParamItem `refreshable:"true"`
+	ClusterIndexVectorTrainSampleRatio        ParamItem `refreshable:"true"`
+	ClusterIndexVectorScoreThreshold          ParamItem `refreshable:"true"`
+	ClusterIndexVectorScoreDriftTolerance     ParamItem `refreshable:"true"`
+	ClusterIndexVectorScoreSampleRatio        ParamItem `refreshable:"true"`
+	ClusterIndexVectorRefreshPatrolInterval   ParamItem `refreshable:"true"`
+	ClusterIndexVectorRefreshMinCooldown      ParamItem `refreshable:"true"`
+	ClusterIndexVectorRefreshGlobalRatio      ParamItem `refreshable:"true"`
+	ClusterIndexVectorRefreshGroupRatio       ParamItem `refreshable:"true"`
+	ClusterIndexVectorRefreshPeriodicInterval ParamItem `refreshable:"true"`
+	ClusterIndexVectorScoreMinCooldown        ParamItem `refreshable:"true"`
+	ClusterIndexVectorScorePeriodicInterval   ParamItem `refreshable:"true"`
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -7895,18 +7895,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.HybridIndexHighCardinalityIndexType.Init(base.mgr)
 
-	p.ClusterIndexClusterRatio = ParamItem{
-		Key: "dataCoord.clusterIndex.clusterRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
-		Doc: "Fraction of input rows used to determine the initial centroid count, in (0, 1].",
-	}
-	p.ClusterIndexClusterRatio.Init(base.mgr)
-
-	p.ClusterIndexTrainSampleRatio = ParamItem{
-		Key: "dataCoord.clusterIndex.trainSampleRatio", Version: "3.1.0", DefaultValue: "0.10", Export: true,
-		Doc: "Fraction of input rows sampled for initial K-Means training, in (0, 1].",
-	}
-	p.ClusterIndexTrainSampleRatio.Init(base.mgr)
-
 	p.ClusterIndexShuffleBudgetRatio = ParamItem{
 		Key: "dataCoord.clusterIndex.shuffleBudgetRatio", Version: "3.1.0", DefaultValue: "0.25", Export: true,
 		Doc: "Fraction of visible scope rows per shuffle, in (0, 1], with a floor of one preferred segment.",
@@ -7919,71 +7907,95 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.ClusterIndexMinShuffleL1Ratio.Init(base.mgr)
 
-	p.ClusterIndexScoreThreshold = ParamItem{
-		Key: "dataCoord.clusterIndex.scoreThreshold", Version: "3.1.0", DefaultValue: "0.9", Export: true,
-		Doc: "Groups with clusterScore below this threshold may be repaired by a shuffle.",
-	}
-	p.ClusterIndexScoreThreshold.Init(base.mgr)
-
-	p.ClusterIndexScoreDriftTolerance = ParamItem{
-		Key: "dataCoord.clusterIndex.scoreDriftTolerance", Version: "3.1.0", DefaultValue: "0.1", Export: true,
-		Doc: "Maximum cumulative relative centroid drift in a group before triggering MeasureClusterScore, in [0, 1].",
-	}
-	p.ClusterIndexScoreDriftTolerance.Init(base.mgr)
-
-	p.ClusterIndexScoreSampleRatio = ParamItem{
-		Key: "dataCoord.clusterIndex.scoreSampleRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
-		Doc: "Fraction of physical rows sampled per segment when measuring clusterScore, in (0, 1].",
-	}
-	p.ClusterIndexScoreSampleRatio.Init(base.mgr)
-
 	p.ClusterIndexMaxConcurrentShufflesPerScope = ParamItem{
 		Key: "dataCoord.clusterIndex.maxConcurrentShufflesPerScope", Version: "3.1.0", DefaultValue: "4", Export: true,
 		Doc: "Maximum concurrent ClusterShuffleCompaction tasks admitted per cluster scope.",
 	}
 	p.ClusterIndexMaxConcurrentShufflesPerScope.Init(base.mgr)
 
-	p.ClusterIndexRefreshPatrolInterval = ParamItem{
-		Key: "dataCoord.clusterIndex.refreshPatrolInterval", Version: "3.1.0", DefaultValue: "60", Export: true,
-		Doc: "Interval in seconds for active RefreshStats and MeasureClusterScore patrol checks.",
+	p.ClusterIndexVectorClusterRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.clusterRatio", FallbackKeys: []string{"dataCoord.clusterIndex.clusterRatio"},
+		Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of input rows used to determine the initial vector centroid count, in (0, 1].",
 	}
-	p.ClusterIndexRefreshPatrolInterval.Init(base.mgr)
+	p.ClusterIndexVectorClusterRatio.Init(base.mgr)
 
-	p.ClusterIndexRefreshMinCooldown = ParamItem{
-		Key: "dataCoord.clusterIndex.refreshMinCooldown", Version: "3.1.0", DefaultValue: "300", Export: true,
-		Doc: "Minimum cooldown in seconds between RefreshStats runs for the same scope.",
+	p.ClusterIndexVectorTrainSampleRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.trainSampleRatio", FallbackKeys: []string{"dataCoord.clusterIndex.trainSampleRatio"},
+		Version: "3.1.0", DefaultValue: "0.10", Export: true,
+		Doc: "Fraction of input rows sampled for initial vector K-Means training, in (0, 1].",
 	}
-	p.ClusterIndexRefreshMinCooldown.Init(base.mgr)
+	p.ClusterIndexVectorTrainSampleRatio.Init(base.mgr)
 
-	p.ClusterIndexRefreshGlobalRatio = ParamItem{
-		Key: "dataCoord.clusterIndex.refreshGlobalRatio", Version: "3.1.0", DefaultValue: "0.05", Export: true,
-		Doc: "Global group-level row change ratio threshold to trigger RefreshStats.",
+	p.ClusterIndexVectorScoreThreshold = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.scoreThreshold", FallbackKeys: []string{"dataCoord.clusterIndex.scoreThreshold"},
+		Version: "3.1.0", DefaultValue: "0.9", Export: true,
+		Doc: "Vector groups with clusterScore below this threshold may be repaired by a shuffle.",
 	}
-	p.ClusterIndexRefreshGlobalRatio.Init(base.mgr)
+	p.ClusterIndexVectorScoreThreshold.Init(base.mgr)
 
-	p.ClusterIndexRefreshGroupRatio = ParamItem{
-		Key: "dataCoord.clusterIndex.refreshGroupRatio", Version: "3.1.0", DefaultValue: "0.20", Export: true,
-		Doc: "Single hotspot group row change ratio threshold to trigger RefreshStats.",
+	p.ClusterIndexVectorScoreDriftTolerance = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.scoreDriftTolerance", FallbackKeys: []string{"dataCoord.clusterIndex.scoreDriftTolerance"},
+		Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Maximum cumulative relative centroid drift in a vector group before triggering VectorClusterScore, in [0, 1].",
 	}
-	p.ClusterIndexRefreshGroupRatio.Init(base.mgr)
+	p.ClusterIndexVectorScoreDriftTolerance.Init(base.mgr)
 
-	p.ClusterIndexRefreshPeriodicInterval = ParamItem{
-		Key: "dataCoord.clusterIndex.refreshPeriodicInterval", Version: "3.1.0", DefaultValue: "86400", Export: true,
-		Doc: "Periodic RefreshStats fallback interval in seconds when any effective change exists.",
+	p.ClusterIndexVectorScoreSampleRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.scoreSampleRatio", FallbackKeys: []string{"dataCoord.clusterIndex.scoreSampleRatio"},
+		Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of physical rows sampled per vector segment when measuring clusterScore, in (0, 1].",
 	}
-	p.ClusterIndexRefreshPeriodicInterval.Init(base.mgr)
+	p.ClusterIndexVectorScoreSampleRatio.Init(base.mgr)
 
-	p.ClusterIndexScoreMinCooldown = ParamItem{
-		Key: "dataCoord.clusterIndex.scoreMinCooldown", Version: "3.1.0", DefaultValue: "600", Export: true,
-		Doc: "Minimum cooldown in seconds between MeasureClusterScore runs for the same scope.",
+	p.ClusterIndexVectorRefreshPatrolInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.refreshPatrolInterval", FallbackKeys: []string{"dataCoord.clusterIndex.refreshPatrolInterval"},
+		Version: "3.1.0", DefaultValue: "60", Export: true,
+		Doc: "Interval in seconds for VectorClusterRefresh and VectorClusterScore patrol checks.",
 	}
-	p.ClusterIndexScoreMinCooldown.Init(base.mgr)
+	p.ClusterIndexVectorRefreshPatrolInterval.Init(base.mgr)
 
-	p.ClusterIndexScorePeriodicInterval = ParamItem{
-		Key: "dataCoord.clusterIndex.scorePeriodicInterval", Version: "3.1.0", DefaultValue: "86400", Export: true,
-		Doc: "Periodic MeasureClusterScore fallback interval in seconds.",
+	p.ClusterIndexVectorRefreshMinCooldown = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.refreshMinCooldown", FallbackKeys: []string{"dataCoord.clusterIndex.refreshMinCooldown"},
+		Version: "3.1.0", DefaultValue: "300", Export: true,
+		Doc: "Minimum cooldown in seconds between VectorClusterRefresh runs for the same scope.",
 	}
-	p.ClusterIndexScorePeriodicInterval.Init(base.mgr)
+	p.ClusterIndexVectorRefreshMinCooldown.Init(base.mgr)
+
+	p.ClusterIndexVectorRefreshGlobalRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.refreshGlobalRatio", FallbackKeys: []string{"dataCoord.clusterIndex.refreshGlobalRatio"},
+		Version: "3.1.0", DefaultValue: "0.05", Export: true,
+		Doc: "Global group-level row change ratio threshold to trigger VectorClusterRefresh.",
+	}
+	p.ClusterIndexVectorRefreshGlobalRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorRefreshGroupRatio = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.refreshGroupRatio", FallbackKeys: []string{"dataCoord.clusterIndex.refreshGroupRatio"},
+		Version: "3.1.0", DefaultValue: "0.20", Export: true,
+		Doc: "Single hotspot group row change ratio threshold to trigger VectorClusterRefresh.",
+	}
+	p.ClusterIndexVectorRefreshGroupRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorRefreshPeriodicInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.refreshPeriodicInterval", FallbackKeys: []string{"dataCoord.clusterIndex.refreshPeriodicInterval"},
+		Version: "3.1.0", DefaultValue: "86400", Export: true,
+		Doc: "Periodic VectorClusterRefresh fallback interval in seconds when any effective change exists.",
+	}
+	p.ClusterIndexVectorRefreshPeriodicInterval.Init(base.mgr)
+
+	p.ClusterIndexVectorScoreMinCooldown = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.scoreMinCooldown", FallbackKeys: []string{"dataCoord.clusterIndex.scoreMinCooldown"},
+		Version: "3.1.0", DefaultValue: "600", Export: true,
+		Doc: "Minimum cooldown in seconds between VectorClusterScore runs for the same scope.",
+	}
+	p.ClusterIndexVectorScoreMinCooldown.Init(base.mgr)
+
+	p.ClusterIndexVectorScorePeriodicInterval = ParamItem{
+		Key: "dataCoord.clusterIndex.vector.scorePeriodicInterval", FallbackKeys: []string{"dataCoord.clusterIndex.scorePeriodicInterval"},
+		Version: "3.1.0", DefaultValue: "86400", Export: true,
+		Doc: "Periodic VectorClusterScore fallback interval in seconds.",
+	}
+	p.ClusterIndexVectorScorePeriodicInterval.Init(base.mgr)
 
 	p.ClusteringCompactionEnable = ParamItem{
 		Key:          "dataCoord.compaction.clustering.enable",

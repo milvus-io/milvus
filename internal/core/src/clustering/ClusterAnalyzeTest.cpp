@@ -267,7 +267,7 @@ CheckFrozenAssignment(proto::schema::DataType type,
     info.set_buildid(20);
     info.set_collectionid(1);
     info.set_partitionid(2);
-    info.set_mode(proto::clustering::TrainAndAssign);
+    info.set_mode(proto::clustering::VectorClusterTrain);
     info.set_metric_type(metric);
     info.set_cluster_type(MILVUS_TEST_CLUSTER_BACKEND_NAME);
     (*info.mutable_cluster_params())["global_assign_method"] = "bf";
@@ -543,7 +543,7 @@ CheckVortexAnalyze(proto::schema::DataType type, int dim, int64_t count) {
     info.set_buildid(21);
     info.set_collectionid(1);
     info.set_partitionid(2);
-    info.set_mode(proto::clustering::TrainAndAssign);
+    info.set_mode(proto::clustering::VectorClusterTrain);
     info.set_metric_type("L2");
     info.set_cluster_type(MILVUS_TEST_CLUSTER_BACKEND_NAME);
     (*info.mutable_cluster_params())["global_train_method"] = "bf";
@@ -625,7 +625,7 @@ TEST(ClusterAnalyzeTest, VortexLargeChunkTrainAndAssign) {
 
 TEST(ClusterAnalyzeTest, PreCanceledGlobalAnalyzeReturnsNoHandle) {
     proto::clustering::AnalyzeInfo info;
-    info.set_mode(proto::clustering::TrainAndAssign);
+    info.set_mode(proto::clustering::VectorClusterTrain);
     const auto request = info.SerializeAsString();
     folly::CancellationSource source;
     source.requestCancellation();
@@ -659,7 +659,7 @@ TEST(ClusterAnalyzeTest, GlobalModesRequireTheRegisteredBackend) {
 
     (*info.mutable_num_rows())[11] = 1;
     (*info.mutable_insert_files())[11].add_insert_files("11/101/1");
-    info.set_mode(proto::clustering::TrainAndAssign);
+    info.set_mode(proto::clustering::VectorClusterTrain);
     const auto request = info.SerializeAsString();
     CAnalyze handle = nullptr;
     auto status = Analyze(&handle,

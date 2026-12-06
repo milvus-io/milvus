@@ -904,8 +904,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	req := &workerpb.CreateJobRequest{
 		ClusterGroupId:            segment.GetClusterGroupId(),
-		ClusterFieldId:            segment.GetClusterFieldId(),
-		ClusterStatsLogs:          segment.GetClusterStatsLogs(),
+		VectorClusterLogs:         segment.GetVectorClusterLogs(),
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
 		BuildID:                   it.BuildID,

@@ -17,7 +17,6 @@
 package meta
 
 import (
-	"context"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -52,7 +51,7 @@ func (m *Meta) ClusterScopeLive(scope *clusteringpb.ClusterScope) bool {
 	return false
 }
 
-func sameClusterAttempt(current, supplied *model.SegmentChangeGroup) bool {
+func sameClusterGroup(current, supplied *model.SegmentChangeGroup) bool {
 	if current == nil || supplied == nil || !current.HasCluster() || !supplied.HasCluster() {
 		return false
 	}
@@ -72,25 +71,11 @@ func matchesProducerClusterGroup(current, supplied *model.SegmentChangeGroup) bo
 	if !current.HasCluster() {
 		return true
 	}
-	return sameClusterAttempt(current, supplied) &&
+	return sameClusterGroup(current, supplied) &&
 		current.Cluster.EffectiveKind() == supplied.Cluster.EffectiveKind() &&
 		proto.Equal(current.Cluster.ExpectedSnapshot, supplied.Cluster.ExpectedSnapshot) &&
 		proto.Equal(current.Cluster.PublishedSnapshot, supplied.Cluster.PublishedSnapshot) &&
 		segmentIDSetEqual(current.SupersededSegmentIDs, supplied.SupersededSegmentIDs)
-}
-
-// prepareClusterPublication decodes the target descriptor once outside segment writer locks.
-func (m *Meta) prepareClusterPublication(ctx context.Context, g *model.SegmentChangeGroup) (UpdateOperator, error) {
-	hasRows := slices.ContainsFunc(g.NewSegmentIDs, func(id int64) bool { return !isEmptySegmentChangeOutput(m.GetSegment(ctx, id)) })
-	groups, isScalar, err := loadClusterPublicationGroups(ctx, g, m.ChunkManager, hasRows)
-	if err != nil {
-		return nil, err
-	}
-	return func(pack *UpdateSegmentPack) bool {
-		pack.clusterOutputGroups = groups
-		pack.clusterOutputScalar = isScalar
-		return true
-	}, nil
 }
 
 func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *viewpb.DataViewOfCollection, pack *UpdateSegmentPack, recovery bool) error {
@@ -108,6 +93,11 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		return merr.WrapErrDataIntegrityMsg("cluster group %d target partition is absent from commit marker", g.GroupID)
 	}
 
+	// Commit-time snapshot binding check:
+	//   - Shuffle: only requires TopologyVersion to match, so concurrent RefreshStats updates
+	//     (which bump Version without changing TopologyVersion) never abort an in-flight shuffle.
+	//   - TopologyReplace (R0 / FullRetrain): requires exact ExpectedSnapshot -> PublishedSnapshot
+	//     equality, allowing target==nil only when R0 yields zero surviving rows.
 	if kind == model.ClusterChangeKindShuffle {
 		var currentSnap *clusteringpb.ClusterSnapshotRef
 		for _, ref := range part.GetClusterStats() {
@@ -133,9 +123,15 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		}
 	}
 
-	outputs := typeutil.NewUniqueSet(g.NewSegmentIDs...)
-	var nonempty bool
 	fieldID := scope.GetFieldId()
+	isVector := false
+	if coll := m.GetCollection(g.CollectionID); coll != nil {
+		if field := typeutil.GetFieldByID(coll.Schema, fieldID); field != nil {
+			isVector = clusterutil.IsVectorClusterDataType(field.GetDataType())
+		}
+	}
+
+	var nonempty bool
 	for _, id := range g.NewSegmentIDs {
 		seg := pack.Segments[id]
 		if seg == nil || seg.GetCollectionID() != g.CollectionID || seg.GetPartitionID() != g.PartitionID || seg.GetInsertChannel() != g.VChannel {
@@ -144,19 +140,8 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		if isEmptySegmentChangeOutput(seg) {
 			continue
 		}
-		if seg.GetClusterGroupId() <= 0 || seg.GetClusterFieldId() != fieldID {
-			return merr.WrapErrDataIntegrityMsg("cluster output %d must carry cluster group/field metadata for field %d", id, fieldID)
-		}
-		if seg.GetLevel() != datapb.SegmentLevel_L2 || seg.GetClusterSnapshotVersion() <= 0 {
-			return merr.WrapErrDataIntegrityMsg("cluster output %d lacks complete L2 cluster metadata", id)
-		}
-		if len(pack.clusterOutputGroups) > 0 {
-			if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
-				return merr.WrapErrDataIntegrityMsg("cluster output %d uses group %d outside its snapshot", id, seg.GetClusterGroupId())
-			}
-		}
-		if m.ChunkManager == nil {
-			return merr.WrapErrServiceNotReadyMsg("cluster output validation requires a storage root")
+		if seg.GetClusterGroupId() <= 0 || seg.GetLevel() != datapb.SegmentLevel_L2 || seg.GetClusterSnapshotVersion() <= 0 {
+			return merr.WrapErrDataIntegrityMsg("cluster output %d lacks complete L2 cluster metadata for field %d", id, fieldID)
 		}
 		if seg.GetStorageVersion() == storage.StorageV3 && seg.GetManifestPath() == "" {
 			return merr.WrapErrDataIntegrityMsg("cluster output %d lacks its V3 manifest", id)
@@ -166,18 +151,18 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 			if err != nil || !SegmentBaseMatches(base, g.CollectionID, g.PartitionID, id) {
 				return merr.WrapErrDataIntegrityMsg("invalid cluster output manifest for segment %d", id)
 			}
-			if len(seg.GetClusterStatsLogs()) > 0 {
+			if len(seg.GetVectorClusterLogs()) > 0 {
 				return merr.WrapErrDataIntegrityMsg("V3 cluster output %d must not carry catalog cluster_stats_logs", id)
 			}
-		} else if !pack.clusterOutputScalar {
-			// Vector Cluster Index on V1/V2 requires per-segment MCLV cluster_stats_logs;
-			// Scalar Cluster Index (Group = Range) requires zero MCLV files.
-			if err := clusterutil.ValidateClusterStatsLogs(fieldID, seg.GetClusterStatsLogs(), seg.GetNumOfRows()); err != nil {
+		} else if isVector {
+			if err := clusterutil.ValidateVectorClusterLogs(fieldID, seg.GetVectorClusterLogs(), seg.GetNumOfRows()); err != nil {
 				return merr.WrapErrDataIntegrity(err, "cluster output %d lacks complete L2 row stats", id)
 			}
-			for _, b := range seg.GetClusterStatsLogs()[0].GetBinlogs() {
-				if b.GetLogPath() != "" && !metautil.MatchesClusterRowStatsPaths(m.ChunkManager.RootPath(), "", g.CollectionID, g.PartitionID, id, fieldID, []string{b.GetLogPath()}) {
-					return merr.WrapErrDataIntegrityMsg("cluster output %d references foreign statistics", id)
+			if m.ChunkManager != nil {
+				for _, b := range seg.GetVectorClusterLogs()[0].GetBinlogs() {
+					if b.GetLogPath() != "" && !metautil.MatchesVectorClusterLogPaths(m.ChunkManager.RootPath(), "", g.CollectionID, g.PartitionID, id, fieldID, []string{b.GetLogPath()}) {
+						return merr.WrapErrDataIntegrityMsg("cluster output %d references foreign statistics", id)
+					}
 				}
 			}
 		}
@@ -190,15 +175,6 @@ func (m *Meta) validateClusterCommitLocked(g *model.SegmentChangeGroup, view *vi
 		}
 		if len(g.SupersededSegmentIDs) > 0 && !nonempty && !proto.Equal(c.ExpectedSnapshot, target) {
 			return merr.WrapErrDataIntegrityMsg("empty cluster group %d changed its immutable snapshot", g.GroupID)
-		}
-		for _, id := range part.GetSegmentIds() {
-			if !outputs.Contain(id) {
-				if seg := pack.Segments[id]; seg != nil && seg.GetLevel() == datapb.SegmentLevel_L2 && seg.GetClusterFieldId() == fieldID && len(pack.clusterOutputGroups) > 0 {
-					if _, ok := pack.clusterOutputGroups[seg.GetClusterGroupId()]; !ok {
-						return merr.WrapErrDataIntegrityMsg("cluster group %d left segment %d with group %d outside target snapshot", g.GroupID, id, seg.GetClusterGroupId())
-					}
-				}
-			}
 		}
 	}
 	return nil
@@ -227,20 +203,6 @@ func (m *Meta) ProtectClusterPublicationSegments(protected map[int64]struct{}) {
 			protected[id] = struct{}{}
 		}
 	}
-}
-
-func scopesOverlapRepairGroups(a, b []int64) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	for _, x := range a {
-		for _, y := range b {
-			if x == y {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func clusterPartitionLive(coll *CollectionInfo, scope *clusteringpb.ClusterScope) bool {

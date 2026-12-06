@@ -32,7 +32,7 @@ func (s *Scheduler) Search(ctx context.Context, tasks sharedviewquery.SearchSegm
 	for i := range qnTasks {
 		qnTasks[i].Options = sharedviewquery.SearchOptions(tasks)
 		if configured, ok := tasks.(*sharedviewquery.SearchTasksWithOptions); ok {
-			qnTasks[i].Hint = configured.ClusterHints[qnTasks[i].Handle.ID()]
+			qnTasks[i].Hint = configured.VectorClusterHints[qnTasks[i].Handle.ID()]
 		}
 	}
 	return s.executor.Search(ctx, qnTasks)

@@ -1053,7 +1053,9 @@ func (s *Server) watchCollectionAlters() {
 func (s *Server) initAnalyzeInspector() {
 	if s.analyzeInspector == nil {
 		s.analyzeInspector = analyze.NewAnalyzeInspector(s.ctx, s.meta, s.analyzeMeta, s.globalScheduler)
-		s.analyzeInspector.SetAllocator(s.allocator)
+		if mgr, ok := s.compactionTriggerManager.(*compaction.CompactionTriggerManager); ok {
+			s.analyzeInspector.SetOnStatsTaskComplete(mgr.SignalClusterMaintenance)
+		}
 	}
 }
 
@@ -1105,8 +1107,13 @@ func (s *Server) initCompaction() error {
 		return err
 	}
 	s.compactionInspector = cph
-	s.compactionTriggerManager = compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
-	s.compactionTriggerManager.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	triggerMgr := compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
+	triggerMgr.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	triggerMgr.SetClusterAnalyze(s.analyzeMeta, s.globalScheduler)
+	if s.analyzeInspector != nil {
+		s.analyzeInspector.SetOnStatsTaskComplete(triggerMgr.SignalClusterMaintenance)
+	}
+	s.compactionTriggerManager = triggerMgr
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
 	return nil
 }

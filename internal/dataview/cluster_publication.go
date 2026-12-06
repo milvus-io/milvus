@@ -143,7 +143,7 @@ func verifyClusterShuffleTopology(view *viewpb.DataViewOfCollection, event Chang
 }
 
 // UpdateClusterStatsSnapshot performs a direct single-field CAS update on DataView.cluster_stats
-// for AnalyzeMode_RefreshStats, bypassing SegmentChangeGroup completely because zero segments change.
+// for AnalyzeMode_VectorClusterRefresh, bypassing SegmentChangeGroup completely because zero segments change.
 func (m *dataViewManager) UpdateClusterStatsSnapshot(ctx context.Context, expected, nextRef *clusteringpb.ClusterSnapshotRef) error {
 	if expected == nil || nextRef == nil || !metautil.MatchesClusterStatsSnapshotPath(nextRef) {
 		return merr.WrapErrParameterInvalidMsg("invalid cluster snapshot CAS refs")

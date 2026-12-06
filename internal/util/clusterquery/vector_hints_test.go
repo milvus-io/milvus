@@ -25,21 +25,21 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 )
 
-func hints(queries ...*clusteringpb.QueryClusterHint) *clusteringpb.SegmentSearchHints {
-	return &clusteringpb.SegmentSearchHints{SnapshotVersion: 7, ClusterGroupId: 19, FieldId: 101, NumRows: 80, Queries: queries}
+func hints(queries ...*clusteringpb.VectorQueryClusterHint) *clusteringpb.VectorSegmentSearchHints {
+	return &clusteringpb.VectorSegmentSearchHints{SnapshotVersion: 7, ClusterGroupId: 19, FieldId: 101, NumRows: 80, Queries: queries}
 }
 
 func TestThreeStatesAndMalformedHints(t *testing.T) {
-	h := hints(nil, &clusteringpb.QueryClusterHint{Present: true}, &clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{19, 123456789}})
+	h := hints(nil, &clusteringpb.VectorQueryClusterHint{Present: true}, &clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{19, 123456789}})
 	n, ok := Count(h, 3)
 	require.True(t, ok)
 	require.Equal(t, 2, n)
 	require.False(t, Empty(h, 3))
-	require.True(t, Empty(hints(&clusteringpb.QueryClusterHint{Present: true}), 1))
+	require.True(t, Empty(hints(&clusteringpb.VectorQueryClusterHint{Present: true}), 1))
 	require.False(t, Empty(hints(nil), 1))
-	for _, bad := range []*clusteringpb.SegmentSearchHints{
-		nil, hints(&clusteringpb.QueryClusterHint{ClusterIds: []int64{19}}),
-		hints(&clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{0}}),
+	for _, bad := range []*clusteringpb.VectorSegmentSearchHints{
+		nil, hints(&clusteringpb.VectorQueryClusterHint{ClusterIds: []int64{19}}),
+		hints(&clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{0}}),
 	} {
 		_, ok := Count(bad, 1)
 		require.False(t, ok)
@@ -50,9 +50,9 @@ func TestThreeStatesAndMalformedHints(t *testing.T) {
 }
 
 func TestConcatPreservesMixedMissingAndEmpty(t *testing.T) {
-	first := hints(&clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{17}}, &clusteringpb.QueryClusterHint{Present: true})
-	last := hints(&clusteringpb.QueryClusterHint{Present: true, ClusterIds: []int64{29}})
-	batches := []map[int64]*clusteringpb.SegmentSearchHints{{11: first}, nil, {11: last}}
+	first := hints(&clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{17}}, &clusteringpb.VectorQueryClusterHint{Present: true})
+	last := hints(&clusteringpb.VectorQueryClusterHint{Present: true, ClusterIds: []int64{29}})
+	batches := []map[int64]*clusteringpb.VectorSegmentSearchHints{{11: first}, nil, {11: last}}
 	merged := Concat(batches, []int64{2, 3, 1})[11]
 	require.Len(t, merged.Queries, 6)
 	require.Equal(t, []int64{17}, merged.Queries[0].ClusterIds)
@@ -64,22 +64,22 @@ func TestConcatPreservesMixedMissingAndEmpty(t *testing.T) {
 	require.Equal(t, int64(17), first.Queries[0].ClusterIds[0])
 
 	// Equivalent to dropping the middle canceled task before execution.
-	surviving := Concat([]map[int64]*clusteringpb.SegmentSearchHints{batches[0], batches[2]}, []int64{2, 1})[11]
+	surviving := Concat([]map[int64]*clusteringpb.VectorSegmentSearchHints{batches[0], batches[2]}, []int64{2, 1})[11]
 	require.Len(t, surviving.Queries, 3)
 	require.Equal(t, []int64{29}, surviving.Queries[2].ClusterIds)
 }
 
 func TestBindingMismatchRejectsMerge(t *testing.T) {
-	original := hints(&clusteringpb.QueryClusterHint{Present: true})
-	for _, mutate := range []func(*clusteringpb.SegmentSearchHints){
-		func(h *clusteringpb.SegmentSearchHints) { h.SnapshotVersion++ },
-		func(h *clusteringpb.SegmentSearchHints) { h.ClusterGroupId++ },
-		func(h *clusteringpb.SegmentSearchHints) { h.FieldId++ },
-		func(h *clusteringpb.SegmentSearchHints) { h.NumRows++ },
+	original := hints(&clusteringpb.VectorQueryClusterHint{Present: true})
+	for _, mutate := range []func(*clusteringpb.VectorSegmentSearchHints){
+		func(h *clusteringpb.VectorSegmentSearchHints) { h.SnapshotVersion++ },
+		func(h *clusteringpb.VectorSegmentSearchHints) { h.ClusterGroupId++ },
+		func(h *clusteringpb.VectorSegmentSearchHints) { h.FieldId++ },
+		func(h *clusteringpb.VectorSegmentSearchHints) { h.NumRows++ },
 	} {
-		changed := proto.Clone(original).(*clusteringpb.SegmentSearchHints)
+		changed := proto.Clone(original).(*clusteringpb.VectorSegmentSearchHints)
 		mutate(changed)
-		batches := []map[int64]*clusteringpb.SegmentSearchHints{{11: original}, {11: changed}}
+		batches := []map[int64]*clusteringpb.VectorSegmentSearchHints{{11: original}, {11: changed}}
 		require.False(t, Compatible(batches, []int64{1, 1}))
 		require.Nil(t, Concat(batches, []int64{1, 1}))
 	}

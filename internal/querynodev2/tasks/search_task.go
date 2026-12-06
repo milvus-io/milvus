@@ -201,7 +201,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	req := t.req
 	if len(t.others) > 0 && t.hasClusterHints() {
 		req = proto.Clone(t.req).(*querypb.SearchRequest)
-		req.ClusterHints = t.combinedClusterHints()
+		req.VectorClusterHints = t.combinedClusterHints()
 	}
 	prepareTimer := taskSearchPrepare.Begin()
 	defer func() { prepareTimer.End(retErr) }()

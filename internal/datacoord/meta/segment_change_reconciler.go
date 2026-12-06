@@ -21,7 +21,6 @@ import (
 	"sort"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -188,21 +187,20 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 	}
 	started := visible
 	if g.HasCluster() {
+		// Unlike ordinary Mix compaction, a Cluster group may legitimately produce 0 output
+		// segments (all rows deleted/TTL-expired), or crash mid-commit after retiring a parent
+		// before flipping new segments visible. Detecting any compacted-Dropped parent proves
+		// publication had already begun and must be rolled forward rather than aborted.
 		for _, id := range g.SupersededSegmentIDs {
 			p := m.GetSegment(ctx, id)
 			if p != nil && p.GetState() == commonpb.SegmentState_Dropped && p.GetCompacted() {
 				started = true
 			}
 		}
-		if !m.ClusterScopeLive(g.Cluster.Scope()) {
-			if started {
-				return m.abortInterruptedClusterChange(ctx, g)
-			}
-			return m.AbortProducerChange(ctx, g, "cluster scope dropped")
-		}
 		if !started && !incomplete {
-			// An empty READY group with no retired parent can still be aborted.
-			// Let the ordinary inspector validate it against the current scope.
+			// Publication has not started yet (no visible output, no retired parent). Do NOT
+			// auto-commit here during startup: defer to segmentChangeInspector so it runs the
+			// normal CAS/TopologyVersion validation against the live DataView.
 			return nil
 		}
 	}
@@ -258,14 +256,13 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 		// No readiness re-evaluation here: this is completion of a persisted
 		// READY intent, not a new publication. Incomplete/corrupt batches fail
 		// startup above; they must never be reclaimed as though unpublished.
+		// Ordinary Mix compaction passes view=nil (DataView is recomputed from SegmentMeta
+		// afterward), whereas Cluster groups also update DataViewOfPartition.ClusterStats
+		// (for R0/Rebuild) or validate TopologyVersion (for Shuffle). Reconstruct the target
+		// DataView via RecoverClusterChange so crash replay commits segments and ClusterStats
+		// atomically without relying on SegmentMeta alone.
 		var view *viewpb.DataViewOfCollection
-		var checks []UpdateOperator
 		if g.HasCluster() {
-			check, err := m.prepareClusterPublication(ctx, g)
-			if err != nil {
-				return err
-			}
-			checks = append(checks, check)
 			views, err := m.clusterRecoveryViews(ctx, g.CollectionID)
 			if err != nil {
 				return err
@@ -292,7 +289,7 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 				return err
 			}
 		}
-		return m.commitSegmentChangeGroupInternal(ctx, g, commitTS, view, true, checks...)
+		return m.commitSegmentChangeGroupInternal(ctx, g, commitTS, view, true)
 	}
 	if incomplete {
 		if groupHasCommittedImportFence(g) {
@@ -438,69 +435,4 @@ func (m *Meta) clusterRecoveryViews(ctx context.Context, collectionID int64) ([]
 		return nil, merr.WrapErrServiceInternalMsg("cluster publication recovery requires a DataView catalog")
 	}
 	return catalog.ListClusterRecoveryDataViews(ctx, collectionID)
-}
-
-// A transaction interrupted before its final marker did not commit. Retire
-// private outputs after DDL. For a surviving partition, restore only the
-// original sealed parents that the last durable view still admits, whose
-// physical revision and exclusive claim match the abandoned attempt.
-func (m *Meta) abortInterruptedClusterChange(ctx context.Context, g *model.SegmentChangeGroup) error {
-	scope := g.Cluster.Scope()
-	livePartition := clusterPartitionLive(m.GetCollection(g.CollectionID), scope)
-	if livePartition {
-		views, err := m.clusterRecoveryViews(ctx, g.CollectionID)
-		if err != nil {
-			return err
-		}
-		base, err := dataview.ClusterRecoveryBase(views, g.CollectionID)
-		if err != nil {
-			return err
-		}
-		part := dataview.ClusterPartition(base, scope)
-		if part == nil {
-			return merr.WrapErrDataIntegrityMsg("missing cluster rollback source partition")
-		}
-		for _, binding := range part.GetClusterStats() {
-			if binding.GetScope().GetFieldId() == scope.GetFieldId() && !proto.Equal(binding, g.Cluster.ExpectedSnapshot) {
-				return merr.WrapErrDataIntegrityMsg("cluster rollback snapshot changed for group %d", g.GroupID)
-			}
-		}
-	}
-	var ops []UpdateOperator
-	for _, id := range append(append([]int64(nil), g.NewSegmentIDs...), g.SupersededSegmentIDs...) {
-		seg := m.Segments.GetSegment(id)
-		if seg == nil || seg.GetCollectionID() != g.CollectionID || seg.GetPartitionID() != g.PartitionID || seg.GetInsertChannel() != g.VChannel {
-			return merr.WrapErrDataIntegrityMsg("missing or foreign segment %d in cluster recovery", id)
-		}
-	}
-	for _, id := range g.SupersededSegmentIDs {
-		if !livePartition {
-			ops = append(ops, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-			continue
-		}
-		ops = append(ops, func(pack *UpdateSegmentPack) bool {
-			p := pack.Get(id)
-			if p.GetState() != commonpb.SegmentState_Dropped {
-				return true
-			}
-			if !p.GetCompacted() || m.supersededSegmentToGroup[id] != g.GroupID {
-				return pack.Fail(merr.WrapErrDataIntegrityMsg("cannot undo external retirement of segment %d", id))
-			}
-			p.State, p.Compacted, p.DroppedAt = commonpb.SegmentState_Flushed, false, 0
-			return true
-		})
-	}
-	// Restore the previously published source set first. If recovery crashes
-	// here, its next pass sees the same READY group and repeats the repair.
-	if err := m.UpdateSegmentsInfo(ctx, ops...); err != nil {
-		return err
-	}
-	ops = nil
-	for _, id := range g.NewSegmentIDs {
-		ops = append(ops, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-	}
-	if err := m.UpdateSegmentsInfo(ctx, ops...); err != nil {
-		return err
-	}
-	return m.AbortProducerChange(ctx, g, "cluster scope dropped before publication marker")
 }

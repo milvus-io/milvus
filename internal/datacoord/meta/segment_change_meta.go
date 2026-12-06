@@ -221,11 +221,6 @@ func (m *Meta) validateSegmentChangeGroupOwnershipLocked(group *model.SegmentCha
 // this a single txn carrying two conflicting new groups would both pass and
 // break the invariant at the persistence layer. The caller holds groupMu.
 func (m *Meta) validateSegmentChangeGroupOwnershipAgainstLocked(group *model.SegmentChangeGroup, staged, superseded map[int64]int64) error {
-	if group.HasCluster() {
-		if !m.ClusterScopeLive(group.Cluster.Scope()) {
-			return ErrSegmentChangeGroupCollectionDropped
-		}
-	}
 	for _, id := range group.NewSegmentIDs {
 		if seg := m.Segments.GetSegment(id); seg != nil && ((!seg.GetIsInvisible() && !seg.GetIsImporting() && !isEmptySegmentChangeOutput(seg)) || seg.GetCollectionID() != group.CollectionID || seg.GetLevel() == datapb.SegmentLevel_L0) {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d cannot stage visible, foreign, or L0 member %d", group.GroupID, id)
@@ -277,7 +272,7 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 			"segment change group %d collection mismatch during transition %s -> %s: current=%d supplied=%d",
 			group.GroupID, current.State, group.State, current.CollectionID, group.CollectionID)
 	}
-	if (current.HasCluster() || group.HasCluster()) && !sameClusterAttempt(current, group) {
+	if (current.HasCluster() || group.HasCluster()) && !sameClusterGroup(current, group) {
 		return merr.WrapErrDataIntegrityMsg("cluster group %d attempt changed", group.GroupID)
 	}
 	if !current.CanTransitionTo(group.State) {
@@ -472,22 +467,11 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 
 // StagedSegmentMembers returns active members eligible for asynchronous work.
 func (m *Meta) StagedSegmentMembers(collectionID int64) typeutil.UniqueSet {
-	return m.stagedSegmentMembers(collectionID, false)
-}
-
-// UnsortedStatsMembers identifies staged members eligible to build text/JSON
-// stats before Sort, using each global publication's admitted policy.
-func (m *Meta) UnsortedStatsMembers(collectionID int64) typeutil.UniqueSet {
-	return m.stagedSegmentMembers(collectionID, true)
-}
-
-func (m *Meta) stagedSegmentMembers(collectionID int64, unsortedOnly bool) typeutil.UniqueSet {
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
 	ids := typeutil.NewUniqueSet()
-	enabled := EnableSortCompaction()
 	for id, groupID := range m.stagedSegmentToGroup {
-		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) && (!unsortedOnly || !g.RequiresSort(enabled)) {
+		if g := m.segmentChangeGroups[groupID]; g != nil && (collectionID <= 0 || g.CollectionID == collectionID) {
 			ids.Insert(id)
 		}
 	}

@@ -48,42 +48,32 @@ Explore is a separate layout: local temporary manifests live under
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
 
-## Global vector clustering artifacts
+## Cluster index artifacts
 
-For V1/V2 segments, row-stats chunks (`MCLV`) use
+For V1/V2 vector segments, row-stats chunks (`MCLV`) use
 `<root>/cluster_stats/<collection>/<partition>/<segment>/<field>/<logID>`.
 For V3, append `_stats/cluster.<field>.<logID>` to the existing manifest base.
+Scalar cluster index segments store ranges inline in the snapshot and require no `MCLV` files.
 Store complete object keys and the physical row count of each row-stats chunk
 in the segment's top-level clustering fields. Row-stats chunks include a payload CRC32C.
 
-The immutable snapshot object uses
-`<root>/cluster_snapshot/<collection>/<partition>/<escaped-channel>/<field>/<version>`.
-Its centroid, head, and scope-level `cluster_count_file` (`MCCC`) references are complete keys.
+Each immutable snapshot version owns a version directory
+`<root>/cluster_snapshot/<collection>/<partition>/<escaped-channel>/<field>/<version>/`:
+- `snapshot`: the `ClusterStatsSnapshot` descriptor.
+- For vector scopes, newly written centroid (`centroids.bin`, MCCN), scope-level counts
+  (`cluster_counts.bin`, MCCC), and head index (`head/*`) objects live in this same version
+  directory (unchanged centroids and head files may be reused by full key from an earlier
+  version directory during counts-only `RefreshStats`).
 The shared builders and snapshot parser in `pkg/util/metautil/cluster_stats.go` preserve the root's
 literal spelling and encode a channel as one path component.
-Catalog receipts and partition views reference the snapshot by scope, version,
-and complete key.
+DataViews and QueryViews reference the snapshot by scope, version, topology version, and complete key.
 
-The durable attempt reserves its candidate snapshot version and preallocated
-output segment IDs before the worker uploads objects. Centroid, head, and `cluster_count` files
-for a new snapshot must be descendants of
-`<root>/cluster_attempt/<planID>/<attempt>/` (unchanged centroids or head files may be
-reused from the predecessor snapshot during partial count calibration or L2-only repair).
-Shuffle compaction workers write surviving L1 partial sums and L2 count deltas to
-`<root>/cluster_attempt/<planID>/<dispatch>/drift_partial` (`MCDP`). DataCoord validates the root,
-attempt, snapshot identity, centroid size, count-file integrity, and existence of nonempty head files
-before publication.
-Before writing private segment metadata, materialization records a digest of the
-complete worker result. Retries must match this digest across catalog chunks and
-restarts. After all private segments are durable, the group permits child Sort. Each
-Sort reserves its destination before dispatch. The producer finalizes the snapshot
-choice against the observed final member IDs after all Sorts finish. An all-filtered
-result keeps the previous snapshot. Prior attempts keep ownership of every output
-ID they reserved, including unused allocations and cancelled Sort destinations. GC reclaims a failed or aborted attempt's directory, and a committed attempt's
-unused candidate directory when it chose its predecessor. On collection removal,
-a compact terminal group records prefix ownership across restarts. GC can retry
-a failed deletion or reclaim a later upload. A published head's directory,
-unknown directories, and snapshot descriptors require separate retirement proof.
+DataCoord validates the root, snapshot version directory, snapshot identity, centroid size, count-file integrity,
+and existence of nonempty head files before publication. Garbage collection runs single-pass stateless
+mark-and-sweep (`RecycleClusterArtifacts`) over `<root>/cluster_snapshot/`: in-flight task candidate
+version directories and live snapshot dependencies (including cross-version reused centroids/head) are
+protected, and unreferenced objects past `MissingTolerance` (not referenced by any live DataView,
+QueryView, active `SegmentChangeGroup`, or in-flight task) are reclaimed per file.
 
 ## Ordinary import source overrides
 

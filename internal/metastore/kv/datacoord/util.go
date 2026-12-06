@@ -248,8 +248,8 @@ func marshalSegmentInfo(segment *datapb.SegmentInfo) (string, error) {
 	metautil.ExtractTextLogFilenames(segment.GetTextStatsLogs())
 	metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
 	if isV3Segment(segment) {
-		segment.ClusterStatsLogs = nil
-	} else if err := binlog.CompressFieldBinlogs(segment.ClusterStatsLogs); err != nil {
+		segment.VectorClusterLogs = nil
+	} else if err := binlog.CompressFieldBinlogs(segment.VectorClusterLogs); err != nil {
 		return "", err
 	}
 

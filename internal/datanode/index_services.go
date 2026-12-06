@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datanode/index"
@@ -361,11 +362,7 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		return merr.Status(err), nil
 	}
 
-	switch req.GetMode() {
-	case clusteringpb.AnalyzeMode_TrainAndAssign,
-		clusteringpb.AnalyzeMode_RefreshStats,
-		clusteringpb.AnalyzeMode_MeasureClusterScore:
-	default:
+	if req.GetMode() != clusteringpb.AnalyzeMode_VectorClusterTrain {
 		return merr.Status(merr.WrapErrParameterInvalidMsg("unsupported Analyze mode %s", req.GetMode())), nil
 	}
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
@@ -398,6 +395,180 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 	}
 	mlog.Info(context.TODO(), "DataNode analyze job enqueued successfully")
 	return ret, nil
+}
+
+func (node *DataNode) createVectorClusterRefreshTask(ctx context.Context, req *workerpb.VectorClusterRefreshRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+	scope := req.GetExpectedSnapshot().GetScope()
+	mlog.Info(ctx, "receive vector cluster refresh job",
+		mlog.String("clusterID", req.GetClusterID()),
+		mlog.Int64("taskID", req.GetTaskID()),
+		mlog.Int64("collectionID", scope.GetCollectionId()),
+		mlog.Int64("partitionID", scope.GetPartitionId()),
+		mlog.Int64("fieldID", scope.GetFieldId()),
+		mlog.Int64("version", req.GetVersion()),
+		mlog.Int64("taskSlot", req.GetTaskSlot()),
+	)
+	if req.GetTaskSlot() <= 0 {
+		req.TaskSlot = 65535
+	}
+	pluginContext, err := hookutil.GetCPluginContext(req.GetPluginContext(), scope.GetCollectionId())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	taskCtx, taskCancel := context.WithCancel(node.ctx)
+	key := index.Key{ClusterID: req.GetClusterID(), TaskID: req.GetTaskID()}
+	info := &index.VectorClusterRefreshTaskInfo{
+		Version: req.GetVersion(),
+		Cancel:  taskCancel,
+		State:   indexpb.JobState_JobStateInProgress,
+	}
+	if oldInfo := node.taskManager.LoadOrStoreVectorClusterRefreshTask(key.ClusterID, key.TaskID, info); oldInfo != nil {
+		taskCancel()
+		err := merr.WrapErrTaskDuplicate(taskcommon.VectorClusterRefresh,
+			fmt.Sprintf("vector cluster refresh task already existed with %s-%d", req.GetClusterID(), req.GetTaskID()))
+		mlog.Warn(ctx, "duplicated vector cluster refresh task", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	t := index.NewVectorClusterRefreshTask(taskCtx, taskCancel, req, cm, node.taskManager, info, pluginContext, resource)
+	if err := node.taskScheduler.TaskQueue.Enqueue(t); err != nil {
+		taskCancel()
+		t.Reset()
+		node.taskManager.RemoveVectorClusterRefreshTask(key, info)
+		mlog.Warn(ctx, "DataNode failed to schedule vector cluster refresh", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	mlog.Info(ctx, "DataNode vector cluster refresh job enqueued successfully")
+	return merr.Success(), nil
+}
+
+func (node *DataNode) queryVectorClusterRefreshTask(ctx context.Context, clusterID string, taskID int64) (*workerpb.QueryTaskResponse, error) {
+	info := node.taskManager.GetVectorClusterRefreshTaskInfo(clusterID, taskID)
+	if info == nil {
+		return &workerpb.QueryTaskResponse{
+			Status: merr.Status(merr.WrapErrServiceInternalMsg("vector cluster refresh task '%d' not found", taskID)),
+		}, nil
+	}
+	res := &workerpb.VectorClusterRefreshResult{
+		TaskID:            taskID,
+		Version:           info.Version,
+		State:             info.State,
+		FailReason:        info.FailReason,
+		PublishedSnapshot: info.PublishedSnapshot,
+		CentroidsUpdated:  info.CentroidsUpdated,
+		DriftedGroupIds:   info.DriftedGroupIDs,
+	}
+	payload, err := proto.Marshal(res)
+	if err != nil {
+		return &workerpb.QueryTaskResponse{Status: merr.Status(err)}, nil
+	}
+	resProperties := taskcommon.NewProperties(nil)
+	resProperties.AppendTaskState(info.State)
+	resProperties.AppendReason(info.FailReason)
+	return &workerpb.QueryTaskResponse{
+		Status:     merr.Success(),
+		Payload:    payload,
+		Properties: resProperties,
+	}, nil
+}
+
+func (node *DataNode) dropVectorClusterRefreshTask(ctx context.Context, clusterID string, taskID int64) (*commonpb.Status, error) {
+	infos := node.taskManager.DeleteVectorClusterRefreshTaskInfos(ctx, []index.Key{{ClusterID: clusterID, TaskID: taskID}})
+	for _, info := range infos {
+		if info.Cancel != nil {
+			info.Cancel()
+		}
+	}
+	return merr.Success(), nil
+}
+
+func (node *DataNode) createVectorClusterScoreTask(ctx context.Context, req *workerpb.VectorClusterScoreRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+	scope := req.GetExpectedSnapshot().GetScope()
+	mlog.Info(ctx, "receive vector cluster score job",
+		mlog.String("clusterID", req.GetClusterID()),
+		mlog.Int64("taskID", req.GetTaskID()),
+		mlog.Int64("collectionID", scope.GetCollectionId()),
+		mlog.Int64("partitionID", scope.GetPartitionId()),
+		mlog.Int64("fieldID", scope.GetFieldId()),
+		mlog.Int64("version", req.GetVersion()),
+		mlog.Int64("taskSlot", req.GetTaskSlot()),
+	)
+	if req.GetTaskSlot() <= 0 {
+		req.TaskSlot = 65535
+	}
+	pluginContext, err := hookutil.GetCPluginContext(req.GetPluginContext(), scope.GetCollectionId())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	taskCtx, taskCancel := context.WithCancel(node.ctx)
+	key := index.Key{ClusterID: req.GetClusterID(), TaskID: req.GetTaskID()}
+	info := &index.VectorClusterScoreTaskInfo{
+		Version: req.GetVersion(),
+		Cancel:  taskCancel,
+		State:   indexpb.JobState_JobStateInProgress,
+	}
+	if oldInfo := node.taskManager.LoadOrStoreVectorClusterScoreTask(key.ClusterID, key.TaskID, info); oldInfo != nil {
+		taskCancel()
+		err := merr.WrapErrTaskDuplicate(taskcommon.VectorClusterScore,
+			fmt.Sprintf("vector cluster score task already existed with %s-%d", req.GetClusterID(), req.GetTaskID()))
+		mlog.Warn(ctx, "duplicated vector cluster score task", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	t := index.NewVectorClusterScoreTask(taskCtx, taskCancel, req, cm, node.taskManager, info, pluginContext, resource)
+	if err := node.taskScheduler.TaskQueue.Enqueue(t); err != nil {
+		taskCancel()
+		t.Reset()
+		node.taskManager.RemoveVectorClusterScoreTask(key, info)
+		mlog.Warn(ctx, "DataNode failed to schedule vector cluster score", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	mlog.Info(ctx, "DataNode vector cluster score job enqueued successfully")
+	return merr.Success(), nil
+}
+
+func (node *DataNode) queryVectorClusterScoreTask(ctx context.Context, clusterID string, taskID int64) (*workerpb.QueryTaskResponse, error) {
+	info := node.taskManager.GetVectorClusterScoreTaskInfo(clusterID, taskID)
+	if info == nil {
+		return &workerpb.QueryTaskResponse{
+			Status: merr.Status(merr.WrapErrServiceInternalMsg("vector cluster score task '%d' not found", taskID)),
+		}, nil
+	}
+	res := &workerpb.VectorClusterScoreResult{
+		TaskID:      taskID,
+		Version:     info.Version,
+		State:       info.State,
+		FailReason:  info.FailReason,
+		GroupScores: info.GroupScores,
+	}
+	payload, err := proto.Marshal(res)
+	if err != nil {
+		return &workerpb.QueryTaskResponse{Status: merr.Status(err)}, nil
+	}
+	resProperties := taskcommon.NewProperties(nil)
+	resProperties.AppendTaskState(info.State)
+	resProperties.AppendReason(info.FailReason)
+	return &workerpb.QueryTaskResponse{
+		Status:     merr.Success(),
+		Payload:    payload,
+		Properties: resProperties,
+	}, nil
+}
+
+func (node *DataNode) dropVectorClusterScoreTask(ctx context.Context, clusterID string, taskID int64) (*commonpb.Status, error) {
+	infos := node.taskManager.DeleteVectorClusterScoreTaskInfos(ctx, []index.Key{{ClusterID: clusterID, TaskID: taskID}})
+	for _, info := range infos {
+		if info.Cancel != nil {
+			info.Cancel()
+		}
+	}
+	return merr.Success(), nil
 }
 
 func (node *DataNode) createStatsTask(ctx context.Context, req *workerpb.CreateStatsRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
@@ -556,15 +727,11 @@ func (node *DataNode) queryAnalyzeTask(ctx context.Context, req *workerpb.QueryJ
 		info := node.taskManager.GetAnalyzeTaskInfo(req.GetClusterID(), taskID)
 		if info != nil {
 			results = append(results, &workerpb.AnalyzeResult{
-				TaskID:            taskID,
-				State:             info.State,
-				FailReason:        info.FailReason,
-				Version:           info.Version,
-				CentroidsFile:     info.CentroidsFile,
-				PublishedSnapshot: info.PublishedSnapshot,
-				GroupScores:       info.GroupScores,
-				CentroidsUpdated:  info.CentroidsUpdated,
-				DriftedGroupIds:   info.DriftedGroupIDs,
+				TaskID:        taskID,
+				State:         info.State,
+				FailReason:    info.FailReason,
+				Version:       info.Version,
+				CentroidsFile: info.CentroidsFile,
 			})
 		}
 	}

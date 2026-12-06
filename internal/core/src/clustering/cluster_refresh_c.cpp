@@ -186,7 +186,11 @@ class TypedClusterRefresh final : public ClusterRefresh {
         const size_t dim = static_cast<size_t>(dim_);
         const bool is_cosine = (metric_ == knowhere::metric::COSINE);
 
-        // Start from old centroids and base counts; changed clusters default to 0 until observed in partial_.
+        // Pure positive-only finalize:
+        //   - Cold clusters (changed_mask[i] == 0) retain old_ centroid and base_counts[i] with 0 I/O.
+        //   - Changed clusters with n > 0 surviving rows recompute mean in float64 (re-normalized
+        //     for COSINE) and cast back to T; changed clusters with n == 0 keep old_ to avoid
+        //     publishing zero/NaN centroids while still updating next_counts[i] = 0.
         std::vector<T> result = old_;
         for (int64_t i = 0; i < count; ++i) {
             if (base_counts[i] < 0) {

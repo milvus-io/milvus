@@ -258,7 +258,7 @@ func (kc *Catalog) applyBinlogInfo(segments []*datapb.SegmentInfo, insertLogs, d
 		if err = binlog.CompressFieldBinlogs(segmentInfo.Bm25Statslogs); err != nil {
 			return err
 		}
-		if err = binlog.CompressFieldBinlogs(segmentInfo.ClusterStatsLogs); err != nil {
+		if err = binlog.CompressFieldBinlogs(segmentInfo.VectorClusterLogs); err != nil {
 			return err
 		}
 	}

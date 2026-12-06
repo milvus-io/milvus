@@ -27,7 +27,7 @@ type flatClusterSearchHints struct {
 	boundaries, ids []int64
 }
 
-func flattenClusterSearchHints(h *clusteringpb.SegmentSearchHints, nq int64) flatClusterSearchHints {
+func flattenClusterSearchHints(h *clusteringpb.VectorSegmentSearchHints, nq int64) flatClusterSearchHints {
 	count, ok := clusterquery.Count(h, nq)
 	if !ok {
 		return flatClusterSearchHints{}
@@ -47,12 +47,12 @@ func flattenClusterSearchHints(h *clusteringpb.SegmentSearchHints, nq int64) fla
 
 // ForClusterScope returns a borrowed request copy when this segment cannot use
 // its optional hints. Other parallel segment searches keep their own hints.
-func (req *SearchRequest) ForClusterScope(segment, fieldID, groupID, rows int64) *SearchRequest {
+func (req *SearchRequest) ForClusterScope(segment, groupID, rows int64) *SearchRequest {
 	hint := req.clusterHints[segment]
 	if hint == nil {
 		return req
 	}
-	if fieldID == req.searchFieldID && groupID > 0 && groupID == hint.GetClusterGroupId() && hint.GetFieldId() == fieldID && hint.GetNumRows() == rows {
+	if groupID > 0 && groupID == hint.GetClusterGroupId() && hint.GetFieldId() == req.searchFieldID && hint.GetNumRows() == rows {
 		return req
 	}
 	ordinary := *req

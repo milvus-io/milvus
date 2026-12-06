@@ -424,14 +424,11 @@ func attachIndexClusterStats(req *workerpb.CreateJobRequest, info *indexcgopb.Bu
 	default:
 		return nil
 	}
-	if req.GetClusterFieldId() == 0 && req.GetClusterGroupId() == 0 && len(req.GetClusterStatsLogs()) == 0 {
+	if req.GetClusterGroupId() == 0 && len(req.GetVectorClusterLogs()) == 0 {
 		return nil
 	}
-	if req.GetClusterFieldId() <= 0 || req.GetClusterGroupId() <= 0 {
+	if req.GetClusterGroupId() <= 0 {
 		return merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on index build request")
-	}
-	if req.GetClusterFieldId() != field.GetFieldID() {
-		return nil
 	}
 	if field.GetNullable() {
 		return merr.WrapErrDataIntegrityMsg("cluster statistics require a non-nullable physical vector field")
@@ -449,19 +446,23 @@ func attachIndexClusterStats(req *workerpb.CreateJobRequest, info *indexcgopb.Bu
 		}
 	}
 	paths, rows, err := packed.NewStatsResolver(req.GetManifest(), req.GetStorageConfig()).
-		WithClusterStatsLogs(req.GetClusterStatsLogs()).
-		ClusterRowStats(field.GetFieldID(), root, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID())
+		WithVectorClusterLogs(req.GetVectorClusterLogs()).
+		VectorClusterLogs(field.GetFieldID(), root, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID())
 	if err != nil {
 		return err
 	}
-	if err := clusterutil.ValidateRowStatsChunks(paths, rows, req.GetNumRows()); err != nil {
+	if len(paths) == 0 {
+		// Segment has no MCLV stats for this vector field (e.g. non-clustering vector column
+		// on a clustered segment, or scalar clustering key).
+		return nil
+	}
+	if err := clusterutil.ValidateVectorRowStatsChunks(paths, rows, req.GetNumRows()); err != nil {
 		return err
 	}
-	if !metautil.MatchesClusterRowStatsPaths(root, manifestBase, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), field.GetFieldID(), paths) {
+	if !metautil.MatchesVectorClusterLogPaths(root, manifestBase, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), field.GetFieldID(), paths) {
 		return merr.WrapErrDataIntegrityMsg("foreign cluster row statistics path on index build for segment %d", req.GetSegmentID())
 	}
-	info.ClusterStatsFiles = append(info.ClusterStatsFiles, paths...)
-	info.ClusterStatsRows = append(info.ClusterStatsRows, rows...)
+	info.VectorClusterLogFiles = append(info.VectorClusterLogFiles, paths...)
 	return nil
 }
 

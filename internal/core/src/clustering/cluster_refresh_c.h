@@ -35,7 +35,7 @@ BuildClusterGroups(const uint8_t* serialized_centroids,
                    int64_t target_rows,
                    int32_t* group_offsets);
 
-// Pure positive-only centroid & MCCC refresh accumulator (for AnalyzeMode_RefreshStats).
+// Pure positive-only centroid & MCCC refresh accumulator (for AnalyzeMode_VectorClusterRefresh).
 typedef void* CClusterRefresh;
 
 CStatus

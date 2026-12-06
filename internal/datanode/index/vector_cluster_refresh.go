@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	sio "io"
 	"maps"
 	"slices"
@@ -38,12 +39,140 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+var _ Task = (*vectorClusterRefreshTask)(nil)
+
+type vectorClusterRefreshTask struct {
+	ident         string
+	ctx           context.Context
+	cancel        context.CancelFunc
+	req           *workerpb.VectorClusterRefreshRequest
+	tr            *timerecord.TimeRecorder
+	cm            storage.ChunkManager
+	manager       *TaskManager
+	info          *VectorClusterRefreshTaskInfo
+	pluginContext *indexcgopb.StoragePluginContext
+	resource      taskcommon.Resource
+}
+
+func NewVectorClusterRefreshTask(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	req *workerpb.VectorClusterRefreshRequest,
+	cm storage.ChunkManager,
+	manager *TaskManager,
+	info *VectorClusterRefreshTaskInfo,
+	pluginContext *indexcgopb.StoragePluginContext,
+	resource taskcommon.Resource,
+) *vectorClusterRefreshTask {
+	return &vectorClusterRefreshTask{
+		ident:         fmt.Sprintf("%s/%d", req.GetClusterID(), req.GetTaskID()),
+		ctx:           ctx,
+		cancel:        cancel,
+		req:           req,
+		cm:            cm,
+		manager:       manager,
+		info:          info,
+		pluginContext: pluginContext,
+		resource:      resource,
+		tr:            timerecord.NewTimeRecorder(fmt.Sprintf("VectorClusterRefresh ClusterID: %s, TaskID: %d", req.GetClusterID(), req.GetTaskID())),
+	}
+}
+
+func (t *vectorClusterRefreshTask) Ctx() context.Context            { return t.ctx }
+func (t *vectorClusterRefreshTask) Name() string                    { return t.ident }
+func (t *vectorClusterRefreshTask) GetSlot() int64                  { return t.req.GetTaskSlot() }
+func (t *vectorClusterRefreshTask) GetResource() taskcommon.Resource { return t.resource }
+func (t *vectorClusterRefreshTask) IsVectorIndex() bool             { return false }
+
+func (t *vectorClusterRefreshTask) OnEnqueue(ctx context.Context) error {
+	t.tr.RecordSpan()
+	mlog.Info(ctx, "vectorClusterRefreshTask enqueued",
+		mlog.String("clusterID", t.req.GetClusterID()),
+		mlog.Int64("TaskID", t.req.GetTaskID()))
+	return nil
+}
+
+func (t *vectorClusterRefreshTask) PreExecute(ctx context.Context) error {
+	t.tr.RecordSpan()
+	scope := t.req.GetExpectedSnapshot().GetScope()
+	mlog.Info(ctx, "Begin to prepare vector cluster refresh task",
+		mlog.String("clusterID", t.req.GetClusterID()),
+		mlog.Int64("TaskID", t.req.GetTaskID()),
+		mlog.Int64("Collection", scope.GetCollectionId()),
+		mlog.FieldPartitionID(scope.GetPartitionId()),
+		mlog.FieldFieldID(scope.GetFieldId()))
+	return nil
+}
+
+func (t *vectorClusterRefreshTask) Execute(ctx context.Context) error {
+	if err := t.executeVectorClusterRefresh(ctx); err != nil {
+		mlog.Error(ctx, "failed to refresh vector cluster stats",
+			mlog.Int64("TaskID", t.req.GetTaskID()), mlog.Err(err))
+		return err
+	}
+	mlog.Info(ctx, "vector cluster refresh done",
+		mlog.Int64("TaskID", t.req.GetTaskID()),
+		mlog.Int64("costMs", t.tr.RecordSpan().Milliseconds()))
+	return nil
+}
+
+func (t *vectorClusterRefreshTask) PostExecute(ctx context.Context) error {
+	t.tr.Elapse("vector cluster refresh task done")
+	return nil
+}
+
+func (t *vectorClusterRefreshTask) SetState(state indexpb.JobState, failReason string) {
+	t.manager.StoreVectorClusterRefreshTaskState(t.req.GetClusterID(), t.req.GetTaskID(), t.info, state, failReason)
+}
+
+func (t *vectorClusterRefreshTask) GetState() indexpb.JobState {
+	return t.manager.LoadVectorClusterRefreshTaskState(t.req.GetClusterID(), t.req.GetTaskID())
+}
+
+func (t *vectorClusterRefreshTask) Reset() {
+	t.ident = ""
+	t.ctx = nil
+	t.cancel = nil
+	t.req = nil
+	t.tr = nil
+	t.manager = nil
+	t.cm = nil
+	t.pluginContext = nil
+}
+
+func resolveTTLField(schema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	if schema == nil {
+		return nil
+	}
+	ttlFieldName := ""
+	for _, pair := range schema.GetProperties() {
+		if pair.GetKey() == common.CollectionTTLFieldKey {
+			ttlFieldName = pair.GetValue()
+			break
+		}
+	}
+	if ttlFieldName == "" {
+		return nil
+	}
+	for _, f := range schema.GetFields() {
+		if f.GetName() == ttlFieldName {
+			return f
+		}
+	}
+	return nil
+}
 
 type chunkManagerBlobWriter struct {
 	cm storage.ChunkManager
@@ -53,14 +182,14 @@ func (w chunkManagerBlobWriter) Write(ctx context.Context, key string, data []by
 	return w.cm.Write(ctx, key, data)
 }
 
-// executeRefreshStats executes pure positive-only group-level centroid & MCCC refresh:
+// executeVectorClusterRefresh executes pure positive-only group-level centroid & MCCC refresh:
 //   - Only L2 segments belonging to changed_group_ids are scanned (cold groups are inherited with 0 I/O).
 //   - Surviving rows (after deltalog + collection/entity TTL) are accumulated positively into ClusterRefresh.
 //   - Tiered publish:
 //     1) Centroids moved -> write MCCN + MCCC + head/* + ClusterStatsSnapshot, compute cumulative drift & drifted_group_ids.
 //     2) Only MCCC counts changed -> reuse old MCCN & head/*, write only new MCCC + ClusterStatsSnapshot.
 //     3) Neither changed -> no-op publish.
-func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
+func (at *vectorClusterRefreshTask) executeVectorClusterRefresh(ctx context.Context) error {
 	if at.cm == nil {
 		return merr.WrapErrServiceInternalMsg("missing object store for RefreshStats task")
 	}
@@ -123,7 +252,7 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 		return err
 	}
 	k := len(prevVec.GetClusterIds())
-	baseCounts, err := clusterutil.UnmarshalClusterCounts(baseCountsRaw, k)
+	baseCounts, err := clusterutil.UnmarshalVectorClusterCounts(baseCountsRaw, k)
 	if err != nil {
 		return err
 	}
@@ -152,19 +281,17 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 	}
 	defer refresher.Close()
 
-	segments := at.req.GetRefreshSegments()
+	segments := at.req.GetVectorSegments()
 	if err := binlog.DecompressCompactionBinlogsWithRootPath(root, segments); err != nil {
 		return err
 	}
 	vecByteWidth := int(dim) * clusterutil.MCCNElementBytes(prevMeta.GetDataType())
 	ttlDuration := time.Duration(at.req.GetCollectionTtlSeconds()) * time.Second
-	ttlFieldID := at.req.GetTtlFieldId()
-	var ttlField *schemapb.FieldSchema
-	if ttlFieldID >= common.StartOfUserFieldID {
-		ttlField = typeutil.GetField(schema, ttlFieldID)
-	}
+	ttlField := resolveTTLField(schema)
 	now := time.Now()
 
+	// Only scan segments belonging to changedGroups; cold groups are never read and their
+	// base centroids/counts are carried forward directly inside refresher.Finalize().
 	for _, seg := range segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -194,38 +321,40 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 		}
 	}
 
+	// Tiered publish decision:
+	//   - No centroid movement and identical counts -> skip publish completely (no-op).
+	//   - Counts changed only -> write new MCCC + snapshot while reusing base MCCN and head index.
+	//   - Centroids moved -> write MCCN + MCCC + rebuilt head index + snapshot, and advance
+	//     per-group cumulative drift to flag groups needing MeasureClusterScore.
 	countsChanged := !slices.Equal(res.NextCounts, baseCounts) || !maps.Equal(nextGroupLiveRows, prevMeta.GetGroupLiveRows())
 	if !res.CentroidsMoved && !countsChanged {
 		mlog.Info(ctx, "RefreshStats detected no centroid or count change, skipping publish",
 			mlog.Int64("taskID", at.req.GetTaskID()),
 			mlog.Int64("collectionID", scope.GetCollectionId()),
 			mlog.Int64("partitionID", scope.GetPartitionId()))
-		at.manager.StoreAnalyzeRefreshResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, nil, false, nil)
+		at.manager.StoreVectorClusterRefreshResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, nil, false, nil)
 		return nil
 	}
 
-	attemptPrefix := metautil.ClusterAttemptPrefix(root, at.req.GetTaskID(), max(int64(1), at.req.GetVersion()))
+	artifactPrefix := metautil.BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), candidate.GetVersion())
 	nextMeta := proto.Clone(prevMeta).(*clusteringpb.ClusterStatsSnapshot)
 	nextMeta.Version = candidate.GetVersion()
 	nextMeta.TopologyVersion = clusterutil.EffectiveTopologyVersion(prevMeta)
 	nextMeta.GroupLiveRows = nextGroupLiveRows
 	nextVec := nextMeta.GetVector()
 
-	rawCounts, err := clusterutil.MarshalClusterCounts(res.NextCounts)
+	rawCounts, err := clusterutil.MarshalVectorClusterCounts(res.NextCounts)
 	if err != nil {
 		return err
 	}
-	nextVec.ClusterCountFile = attemptPrefix + "cluster_counts.bin"
+	nextVec.ClusterCountFile = artifactPrefix + "cluster_counts.bin"
 	if err := at.cm.Write(ctx, nextVec.ClusterCountFile, rawCounts); err != nil {
 		return err
 	}
 
 	var driftedGroupIDs []int64
 	if res.CentroidsMoved {
-		tolerance := at.req.GetScoreDriftTolerance()
-		if tolerance <= 0 {
-			tolerance = paramtable.Get().DataCoordCfg.ClusterIndexScoreDriftTolerance.GetAsFloat()
-		}
+		tolerance := paramtable.Get().DataCoordCfg.ClusterIndexVectorScoreDriftTolerance.GetAsFloat()
 		groupDrift, err := analyzecgowrapper.ComputeGroupCentroidDriftMCCN(baseCentroidsMCCN, res.CentroidsMCCN, prevVec.GetClusterGroupIds())
 		if err != nil {
 			return err
@@ -234,7 +363,7 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 		driftedGroupIDs = drifted
 
 		nextVec.CentroidsVersion = nextMeta.Version
-		nextVec.CentroidsFile = attemptPrefix + common.Centroids
+		nextVec.CentroidsFile = artifactPrefix + common.Centroids
 		nextVec.CentroidsFileSize = int64(len(res.CentroidsMCCN))
 		nextVec.HeadIndexVersion = clusteringindex.DefaultHeadVersion()
 		nextVec.HeadIndexParams = maps.Clone(paramtable.Get().KnowhereConfig.GetClusterIndexParams())
@@ -244,7 +373,7 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 		if err := at.cm.Write(ctx, nextVec.CentroidsFile, res.CentroidsMCCN); err != nil {
 			return err
 		}
-		nextVec.HeadIndexFiles, err = clusteringindex.Build(ctx, chunkManagerBlobWriter{cm: at.cm}, nextMeta, res.CentroidsMCCN, attemptPrefix)
+		nextVec.HeadIndexFiles, err = clusteringindex.Build(ctx, chunkManagerBlobWriter{cm: at.cm}, nextMeta, res.CentroidsMCCN, artifactPrefix)
 		if err != nil {
 			return err
 		}
@@ -253,10 +382,11 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 		nextVec.CentroidsVersion = clusterutil.EffectiveCentroidsVersion(prevMeta)
 	}
 
+	// Verify monotonic version, unchanged TopologyVersion, and immutable artifact paths before writing.
 	if err := snapshot.ValidateSuccessor(nextMeta); err != nil {
 		return err
 	}
-	if err := clusterutil.ValidatePublicationArtifacts(nextMeta, prevMeta, candidate, root, at.req.GetTaskID(), max(int64(1), at.req.GetVersion())); err != nil {
+	if err := clusterutil.ValidatePublicationArtifacts(nextMeta, prevMeta, candidate, root); err != nil {
 		return err
 	}
 	nextSnap, err := clusterutil.NewSnapshot(nextMeta)
@@ -273,7 +403,7 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 
 	published := proto.Clone(candidate).(*clusteringpb.ClusterSnapshotRef)
 	published.TopologyVersion = nextMeta.GetTopologyVersion()
-	at.manager.StoreAnalyzeRefreshResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, published, res.CentroidsMoved, driftedGroupIDs)
+	at.manager.StoreVectorClusterRefreshResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, published, res.CentroidsMoved, driftedGroupIDs)
 	mlog.Info(ctx, "RefreshStats published candidate snapshot",
 		mlog.Int64("taskID", at.req.GetTaskID()),
 		mlog.Int64("version", published.GetVersion()),
@@ -282,7 +412,7 @@ func (at *analyzeTask) executeRefreshStats(ctx context.Context) error {
 	return nil
 }
 
-func (at *analyzeTask) accumulateRefreshSegment(
+func (at *vectorClusterRefreshTask) accumulateRefreshSegment(
 	ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs,
 	schema *schemapb.CollectionSchema,
@@ -312,12 +442,12 @@ func (at *analyzeTask) accumulateRefreshSegment(
 		}
 	}
 	paths, rows, err := packed.NewStatsResolver(seg.GetManifest(), storageCfg).
-		WithClusterStatsLogs(seg.GetClusterStatsLogs()).
-		ClusterRowStats(vecField.GetFieldID(), root, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetSegmentID())
+		WithVectorClusterLogs(seg.GetVectorClusterLogs()).
+		VectorClusterLogs(vecField.GetFieldID(), root, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetSegmentID())
 	if err != nil {
 		return err
 	}
-	if !metautil.MatchesClusterRowStatsPaths(root, manifestBase, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetSegmentID(), vecField.GetFieldID(), paths) {
+	if !metautil.MatchesVectorClusterLogPaths(root, manifestBase, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetSegmentID(), vecField.GetFieldID(), paths) {
 		return merr.WrapErrDataIntegrityMsg("foreign cluster stats on RefreshStats segment %d", seg.GetSegmentID())
 	}
 
@@ -365,7 +495,7 @@ func (at *analyzeTask) accumulateRefreshSegment(
 		}
 		return err
 	}
-	reader, err = storage.WithClusterStatsReader(ctx, reader, vecField.GetFieldID(), seg.GetClusterGroupId(), paths, rows, opts...)
+	reader, err = storage.WithVectorClusterLogReader(ctx, reader, vecField.GetFieldID(), seg.GetClusterGroupId(), paths, rows, opts...)
 	if err != nil {
 		return err
 	}
@@ -401,7 +531,7 @@ func (at *analyzeTask) accumulateRefreshSegment(
 		if r.Len() == 0 {
 			continue
 		}
-		clusterData := storage.GetRecordClusterData(r)
+		clusterData := storage.GetRecordVectorClusterData(r)
 		if clusterData == nil || len(clusterData.Stats.ClusterIDs) != r.Len() {
 			return merr.WrapErrDataIntegrityMsg("missing MCLV cluster rows on RefreshStats segment %d", seg.GetSegmentID())
 		}

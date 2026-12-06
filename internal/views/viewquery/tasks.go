@@ -27,7 +27,7 @@ type QuerySegmentTasks interface {
 // the provider's ownership of the selected physical resources.
 type SearchTasksWithOptions struct {
 	SearchSegmentTasks
-	ClusterHints map[int64]*clusteringpb.SegmentSearchHints
+	VectorClusterHints map[int64]*clusteringpb.VectorSegmentSearchHints
 	Options      *viewpb.SearchExecutionOptions
 }
 

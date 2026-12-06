@@ -220,7 +220,6 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
 		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
 		ClusterGroupId:       loadInfo.GetClusterGroupId(),
-		ClusterFieldId:       loadInfo.GetClusterFieldId(),
 	}
 }
 
@@ -823,7 +822,7 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
 	info := s.LoadInfo()
-	result, err := native.Search(ctx, searchReq.ForClusterScope(s.ID(), info.GetClusterFieldId(), info.GetClusterGroupId(), info.GetNumOfRows()))
+	result, err := native.Search(ctx, searchReq.ForClusterScope(s.ID(), info.GetClusterGroupId(), info.GetNumOfRows()))
 	if err != nil {
 		log.Warn(ctx, "Search failed")
 		return nil, err

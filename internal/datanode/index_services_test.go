@@ -233,7 +233,7 @@ func TestQuerySlotCountsTaskWaitingForBuildAdmission(t *testing.T) {
 }
 
 func prepareAnalyzeServiceRequest(req *workerpb.AnalyzeRequest, segment, rows, logID int64) {
-	req.Mode = clusteringpb.AnalyzeMode_TrainAndAssign
+	req.Mode = clusteringpb.AnalyzeMode_VectorClusterTrain
 	req.MetricType = "L2"
 	req.NumClusters = 1
 	req.Field = &schemapb.FieldSchema{

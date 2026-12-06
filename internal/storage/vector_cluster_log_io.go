@@ -23,9 +23,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// WithClusterRows requests a cluster-aware writer that persists row-aligned
+// WithVectorClusterRows requests a cluster-aware writer that persists row-aligned
 // cluster statistics alongside physical insert chunks.
-func WithClusterRows() RwOption {
+func WithVectorClusterRows() RwOption {
 	return func(opts *rwOptions) { opts.clusterRows = true }
 }
 

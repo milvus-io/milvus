@@ -218,7 +218,7 @@ func (r *materializedRecord) cleanupDerived() {
 }
 
 type selectedRecord struct {
-	clusterData *storage.ClusterRecordData
+	clusterData *storage.VectorClusterRecordData
 	base        storage.Record
 	selection   *recordSelection
 	columns     map[int64]arrow.Array
@@ -249,9 +249,9 @@ func newSelectedRecord(base storage.Record, schema *schemapb.CollectionSchema, p
 		}
 		columns[fieldID] = col
 	}
-	var data *storage.ClusterRecordData
-	if source := storage.GetRecordClusterData(base); source != nil {
-		data = &storage.ClusterRecordData{FieldID: source.FieldID, GroupID: source.GroupID}
+	var data *storage.VectorClusterRecordData
+	if source := storage.GetRecordVectorClusterData(base); source != nil {
+		data = &storage.VectorClusterRecordData{FieldID: source.FieldID, GroupID: source.GroupID}
 		for _, span := range selection.ranges {
 			if err := data.AppendRange(source, span.start, span.end); err != nil {
 				releaseArrowArrays(columns)
@@ -688,7 +688,7 @@ func cleanupMaterializedRecord(record storage.Record) {
 	}
 }
 
-func (r *materializedRecord) ClusterData() *storage.ClusterRecordData {
-	return storage.GetRecordClusterData(r.base)
+func (r *materializedRecord) ClusterData() *storage.VectorClusterRecordData {
+	return storage.GetRecordVectorClusterData(r.base)
 }
-func (r *selectedRecord) ClusterData() *storage.ClusterRecordData { return r.clusterData }
+func (r *selectedRecord) ClusterData() *storage.VectorClusterRecordData { return r.clusterData }

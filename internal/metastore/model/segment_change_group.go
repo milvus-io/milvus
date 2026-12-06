@@ -138,20 +138,13 @@ type ClusterChangeState struct {
 	ExpectedSnapshot  *clusteringpb.ClusterSnapshotRef `json:"expectedSnapshot,omitempty"`
 	PublishedSnapshot *clusteringpb.ClusterSnapshotRef `json:"publishedSnapshot,omitempty"`
 	RepairGroupIDs    []int64                          `json:"repairGroupIds,omitempty"`
-	FullRetrain       bool                             `json:"fullRetrain,omitempty"`
 }
 
 func (c *ClusterChangeState) EffectiveKind() ClusterChangeKind {
 	if c == nil {
 		return ClusterChangeKindUnspecified
 	}
-	if c.Kind != ClusterChangeKindUnspecified {
-		return c.Kind
-	}
-	if c.PublishedSnapshot == nil && c.TopologyVersion > 0 {
-		return ClusterChangeKindShuffle
-	}
-	return ClusterChangeKindTopologyReplace
+	return c.Kind
 }
 
 func (c *ClusterChangeState) Scope() *clusteringpb.ClusterScope {
@@ -233,11 +226,6 @@ type SegmentChangeGroup struct {
 
 func (g *SegmentChangeGroup) HasCluster() bool {
 	return g != nil && g.Cluster != nil
-}
-
-// RequiresSort returns the Sort policy for a SegmentChangeGroup.
-func (g *SegmentChangeGroup) RequiresSort(defaultEnabled bool) bool {
-	return defaultEnabled
 }
 
 // Clone returns a deep copy of the group.

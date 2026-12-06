@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -132,16 +133,16 @@ func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
 // schema-behind, the C23 fail-fast must still fire this round instead of
 // waiting out the batch until the first member converges (design C23).
 func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.SegmentChangeGroup) {
-	if g.HasCluster() && !i.mt.ClusterScopeLive(g.Cluster.Scope()) {
-		i.abortGroup(ctx, g, "cluster scope dropped while staged")
-		return
-	}
 	coll := i.mt.GetCollection(g.CollectionID)
 	if coll == nil || coll.Schema == nil {
 		i.failGroup(ctx, g, "collection dropped or schema-less while staged")
 		return
 	}
-	readiness := i.mt.PrepareGroupReadiness(coll, g)
+	if g.PartitionID > 0 && coll.Partitions != nil && !slices.Contains(coll.Partitions, g.PartitionID) {
+		i.abortGroup(ctx, g, "partition dropped while staged")
+		return
+	}
+	readiness := i.mt.PrepareReadiness(coll)
 	if readiness == nil {
 		i.failGroup(ctx, g, "cannot prepare readiness for collection")
 		return
@@ -181,6 +182,10 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 			return
 		}
 		if !meta.IsEmptySegmentChangeOutput(seg) && !readiness.Ready(seg) {
+			// General staged-group latency optimization (all SegmentChangeGroup sources, not
+			// cluster-only): once a member's data & sort are ready, proactively poke the
+			// Index and Stats workers via non-blocking signals instead of waiting for their
+			// background polling ticks.
 			if readiness.DataReady(seg) && readiness.SortReady(seg) {
 				if !readiness.IndexReady(seg) {
 					meta.NotifySegmentIndexBuild(seg.GetID())
@@ -257,7 +262,7 @@ func (i *segmentChangeInspector) groupNoLongerReady(ctx context.Context, g *mode
 	if coll == nil || coll.Schema == nil {
 		return true
 	}
-	readiness := i.mt.PrepareGroupReadiness(coll, g)
+	readiness := i.mt.PrepareReadiness(coll)
 	if readiness == nil {
 		return true
 	}

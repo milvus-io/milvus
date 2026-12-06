@@ -382,17 +382,14 @@ func (t *MixCompactionTask) NeedReAssignNodeID() bool {
 }
 
 func (t *MixCompactionTask) processCompleted() bool {
-	if err := t.resetSegmentCompacting(); err != nil {
-		return false
-	}
+	t.resetSegmentCompacting()
 	mlog.Info(context.TODO(), "mixCompactionTask processCompleted done")
 	return true
 }
 
-func (t *MixCompactionTask) resetSegmentCompacting() error {
+func (t *MixCompactionTask) resetSegmentCompacting() {
 	plan := t.GetTaskProto()
 	t.Meta.SetSegmentsCompacting(context.TODO(), plan.GetInputSegments(), false)
-	return nil
 }
 
 func (t *MixCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {
@@ -534,8 +531,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			PartitionID:            segInfo.GetPartitionID(),
 			Level:                  segInfo.GetLevel(),
 			ClusterGroupId:         segInfo.GetClusterGroupId(),
-			ClusterFieldId:         segInfo.GetClusterFieldId(),
-			ClusterStatsLogs:       segInfo.GetClusterStatsLogs(),
+			VectorClusterLogs:      segInfo.GetVectorClusterLogs(),
 			ClusterSnapshotVersion: segInfo.GetClusterSnapshotVersion(),
 			InsertChannel:          segInfo.GetInsertChannel(),
 			FieldBinlogs:           segInfo.GetBinlogs(),

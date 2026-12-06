@@ -30,6 +30,8 @@ const (
 	Index                     Type = "Index"
 	Stats                     Type = "Stats"
 	Analyze                   Type = "Analyze"
+	VectorClusterRefresh      Type = "VectorClusterRefresh"
+	VectorClusterScore        Type = "VectorClusterScore"
 	RefreshExternalCollection Type = "RefreshExternalCollection"
 	CopySegment               Type = "CopySegment"
 	// ExternalCopySegment is a fail-closed capability discriminator. Workers
@@ -48,6 +50,8 @@ var TypeList = []Type{
 	Index,
 	Stats,
 	Analyze,
+	VectorClusterRefresh,
+	VectorClusterScore,
 	RefreshExternalCollection,
 	CopySegment,
 	ExternalCopySegment,

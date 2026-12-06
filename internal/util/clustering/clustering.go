@@ -107,3 +107,50 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 	}
 	return nil
 }
+
+// ResolveExistingClusteringKeyField resolves the clustering key field from schema for a
+// segment that already carries cluster ownership, independent of runtime feature toggles
+// (which only gate new clustering plans, not reading or preserving existing L2 segments).
+func ResolveExistingClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	if collectionSchema == nil {
+		return nil
+	}
+	var clusteringKeyField, partitionKeyField *schemapb.FieldSchema
+	var denseVectors []*schemapb.FieldSchema
+	byID := make(map[int64]*schemapb.FieldSchema, len(collectionSchema.GetFields()))
+	totalVectorFields := 0
+	for _, field := range collectionSchema.GetFields() {
+		byID[field.GetFieldID()] = field
+		if field.IsClusteringKey {
+			clusteringKeyField = field
+		}
+		if field.IsPartitionKey {
+			partitionKeyField = field
+		}
+		if typeutil.IsVectorType(field.GetDataType()) {
+			totalVectorFields++
+			if !field.GetNullable() && typeutil.IsDenseFloatVectorType(field.GetDataType()) {
+				denseVectors = append(denseVectors, field)
+			}
+		}
+	}
+	if clusteringKeyField != nil {
+		return clusteringKeyField
+	}
+	if partitionKeyField != nil {
+		return partitionKeyField
+	}
+	for _, kv := range collectionSchema.GetProperties() {
+		if kv.GetKey() == common.ImplicitClusteringKeyFieldIDKey {
+			if id, err := strconv.ParseInt(kv.GetValue(), 10, 64); err == nil {
+				if pinned := byID[id]; pinned != nil && !pinned.GetNullable() && typeutil.IsDenseFloatVectorType(pinned.GetDataType()) {
+					return pinned
+				}
+			}
+		}
+	}
+	if totalVectorFields == 1 && len(denseVectors) == 1 {
+		return denseVectors[0]
+	}
+	return nil
+}

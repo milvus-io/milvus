@@ -245,13 +245,12 @@ func ValidateSnapshotBinding(snapshot *clusteringpb.ClusterStatsSnapshot, ref *c
 // SegmentClusterMetadata is the common flat metadata on segment catalog records and compaction messages.
 type SegmentClusterMetadata interface {
 	GetClusterGroupId() int64
-	GetClusterFieldId() int64
-	GetClusterStatsLogs() []*datapb.FieldBinlog
+	GetVectorClusterLogs() []*datapb.FieldBinlog
 	GetClusterSnapshotVersion() int64
 }
 
 func HasClusterOwnership(seg SegmentClusterMetadata) bool {
-	return seg != nil && (seg.GetClusterGroupId() != 0 || seg.GetClusterFieldId() != 0 || len(seg.GetClusterStatsLogs()) != 0 || seg.GetClusterSnapshotVersion() != 0)
+	return seg != nil && (seg.GetClusterGroupId() != 0 || len(seg.GetVectorClusterLogs()) != 0 || seg.GetClusterSnapshotVersion() != 0)
 }
 
 func SameClusterGroup(a, b SegmentClusterMetadata) bool {
@@ -262,9 +261,7 @@ func SameClusterGroup(a, b SegmentClusterMetadata) bool {
 	if !aHas || !bHas {
 		return false
 	}
-	return a.GetClusterFieldId() > 0 && a.GetClusterGroupId() > 0 &&
-		a.GetClusterFieldId() == b.GetClusterFieldId() &&
-		a.GetClusterGroupId() == b.GetClusterGroupId()
+	return a.GetClusterGroupId() > 0 && a.GetClusterGroupId() == b.GetClusterGroupId()
 }
 
 // Mix inputs and outputs share one physical ownership domain.
@@ -326,7 +323,7 @@ func ValidateMixOutputCluster(exemplar, output SegmentClusterMetadata, rows int6
 	if output != nil && output.GetClusterSnapshotVersion() < 0 {
 		return merr.WrapErrDataIntegrityMsg("negative Mix output cluster snapshot version %d", output.GetClusterSnapshotVersion())
 	}
-	if isV3 && output != nil && len(output.GetClusterStatsLogs()) > 0 {
+	if isV3 && output != nil && len(output.GetVectorClusterLogs()) > 0 {
 		return merr.WrapErrDataIntegrityMsg("StorageV3 Mix output must not carry V1 cluster stats logs")
 	}
 	if rows == 0 && !HasClusterOwnership(output) {
@@ -335,17 +332,17 @@ func ValidateMixOutputCluster(exemplar, output SegmentClusterMetadata, rows int6
 	if !SameClusterGroup(exemplar, output) {
 		return merr.WrapErrDataIntegrityMsg("Mix output lost or changed its cluster ownership")
 	}
-	// Scalar clustered segments carry cluster_group_id + cluster_field_id without MCLV cluster_stats_logs.
+	// Scalar clustered segments carry cluster_group_id without MCLV vector_cluster_logs.
 	// Validate MCLV logs only when the exemplar carries them (vector cluster index on V1/V2).
-	if HasClusterOwnership(output) && !isV3 && len(exemplar.GetClusterStatsLogs()) > 0 {
-		if err := ValidateClusterStatsLogs(output.GetClusterFieldId(), output.GetClusterStatsLogs(), rows); err != nil {
+	if HasClusterOwnership(output) && !isV3 && len(exemplar.GetVectorClusterLogs()) > 0 {
+		if err := ValidateVectorClusterLogs(exemplar.GetVectorClusterLogs()[0].GetFieldID(), output.GetVectorClusterLogs(), rows); err != nil {
 			return merr.WrapErrDataIntegrity(err, "invalid Mix output cluster stats logs")
 		}
 	}
 	return nil
 }
 
-func ValidateClusterStatsLogs(fieldID int64, logs []*datapb.FieldBinlog, expectedRows int64) error {
+func ValidateVectorClusterLogs(fieldID int64, logs []*datapb.FieldBinlog, expectedRows int64) error {
 	if fieldID <= 0 || expectedRows < 0 {
 		return merr.WrapErrServiceInternalMsg("invalid segment cluster stats log metadata")
 	}
@@ -386,7 +383,7 @@ func ValidateClusterStatsLogs(fieldID int64, logs []*datapb.FieldBinlog, expecte
 	return nil
 }
 
-func ValidateRowStatsChunks(paths []string, rows []int64, expectedRows int64) error {
+func ValidateVectorRowStatsChunks(paths []string, rows []int64, expectedRows int64) error {
 	if expectedRows < 0 || len(paths) != len(rows) {
 		return merr.WrapErrServiceInternalMsg("unaligned cluster row stats chunks")
 	}
@@ -410,13 +407,14 @@ func ValidateRowStatsChunks(paths []string, rows []int64, expectedRows int64) er
 }
 
 // ValidatePublicationArtifacts checks complete keys against the actual store's
-// root and task attempt, allowing partial updates (RefreshStats) to reuse
-// unchanged artifacts from prev.
-func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef, root string, ownerID, attempt int64) error {
+// root and snapshot version directory, allowing partial updates (RefreshStats)
+// to reuse unchanged artifacts from prev.
+func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnapshot, ref *clusteringpb.ClusterSnapshotRef, root string) error {
 	if err := ValidateSnapshotBinding(snapshot, ref); err != nil {
 		return err
 	}
-	if _, _, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath()); !ok {
+	scope, version, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath())
+	if !ok {
 		return merr.WrapErrDataIntegrityMsg("cluster snapshot outside its storage root")
 	}
 	// Scalar snapshots store ranges inline and own no external binary artifacts.
@@ -426,20 +424,20 @@ func ValidatePublicationArtifacts(snapshot, prev *clusteringpb.ClusterStatsSnaps
 	vec := snapshot.GetVector()
 	prevVec := prev.GetVector()
 	reusedCentroids := prevVec != nil && vec.GetCentroidsFile() == prevVec.GetCentroidsFile() && vec.GetCentroidsFileSize() == prevVec.GetCentroidsFileSize()
-	if !reusedCentroids && !metautil.IsClusterAttemptObject(root, ownerID, attempt, vec.GetCentroidsFile()) {
-		return merr.WrapErrDataIntegrityMsg("centroid object outside its registered cluster attempt")
+	if !reusedCentroids && !metautil.IsClusterSnapshotArtifact(root, scope, version, vec.GetCentroidsFile()) {
+		return merr.WrapErrDataIntegrityMsg("centroid object outside its cluster snapshot directory")
 	}
 	reusedHead := prevVec != nil && slices.Equal(vec.GetHeadIndexFiles(), prevVec.GetHeadIndexFiles())
 	if !reusedHead {
 		for _, key := range vec.GetHeadIndexFiles() {
-			if !metautil.IsClusterAttemptObject(root, ownerID, attempt, key) {
-				return merr.WrapErrDataIntegrityMsg("head object outside its registered cluster attempt")
+			if !metautil.IsClusterSnapshotArtifact(root, scope, version, key) {
+				return merr.WrapErrDataIntegrityMsg("head object outside its cluster snapshot directory")
 			}
 		}
 	}
 	reusedCount := prevVec != nil && vec.GetClusterCountFile() == prevVec.GetClusterCountFile()
-	if !reusedCount && !metautil.IsClusterAttemptObject(root, ownerID, attempt, vec.GetClusterCountFile()) {
-		return merr.WrapErrDataIntegrityMsg("cluster count object outside its registered cluster attempt")
+	if !reusedCount && !metautil.IsClusterSnapshotArtifact(root, scope, version, vec.GetClusterCountFile()) {
+		return merr.WrapErrDataIntegrityMsg("cluster count object outside its cluster snapshot directory")
 	}
 	if reusedCentroids || reusedHead || reusedCount {
 		if !slices.Equal(vec.GetClusterIds(), prevVec.GetClusterIds()) || !slices.Equal(vec.GetClusterGroupIds(), prevVec.GetClusterGroupIds()) {

@@ -1630,14 +1630,11 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 	}
 
 	clusterLogs := make(map[string]struct{})
-	if len(cloned.GetClusterStatsLogs()) > 0 {
-		fieldID := cloned.GetClusterFieldId()
-		if fieldID <= 0 {
-			return merr.WrapErrDataIntegrityMsg("segment %d has cluster stats logs without cluster field ID", cloned.GetID())
-		}
-		for _, flog := range cloned.GetClusterStatsLogs() {
-			if flog.GetFieldID() != fieldID {
-				return merr.WrapErrDataIntegrityMsg("segment %d has mismatched cluster stats field %d vs %d", cloned.GetID(), flog.GetFieldID(), fieldID)
+	if len(cloned.GetVectorClusterLogs()) > 0 {
+		for _, flog := range cloned.GetVectorClusterLogs() {
+			fieldID := flog.GetFieldID()
+			if fieldID <= 0 {
+				return merr.WrapErrDataIntegrityMsg("segment %d has cluster stats logs without field ID", cloned.GetID())
 			}
 			for _, b := range flog.GetBinlogs() {
 				key := b.GetLogPath()
@@ -1645,9 +1642,9 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 					if b.GetLogID() <= 0 {
 						return merr.WrapErrDataIntegrityMsg("segment %d has invalid cluster stats log ID", cloned.GetID())
 					}
-					key = metautil.BuildClusterStatsLogPath(gc.Option.Cli.RootPath(), cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, b.GetLogID())
+					key = metautil.BuildVectorClusterLogPath(gc.Option.Cli.RootPath(), cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, b.GetLogID())
 					b.LogPath = key
-				} else if !metautil.MatchesClusterRowStatsPaths(gc.Option.Cli.RootPath(), "", cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, []string{key}) {
+				} else if !metautil.MatchesVectorClusterLogPaths(gc.Option.Cli.RootPath(), "", cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), fieldID, []string{key}) {
 					return merr.WrapErrDataIntegrityMsg("segment %d has invalid cluster stats path %q for field %d", cloned.GetID(), key, fieldID)
 				}
 				clusterLogs[key] = struct{}{}
@@ -1905,7 +1902,7 @@ func getLogs(sinfo *meta.SegmentInfo) map[string]struct{} {
 			logs[l.GetLogPath()] = struct{}{}
 		}
 	}
-	for _, flog := range sinfo.GetClusterStatsLogs() {
+	for _, flog := range sinfo.GetVectorClusterLogs() {
 		for _, l := range flog.GetBinlogs() {
 			logs[l.GetLogPath()] = struct{}{}
 		}

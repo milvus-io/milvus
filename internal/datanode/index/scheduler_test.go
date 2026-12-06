@@ -47,8 +47,8 @@ import (
 )
 
 func TestGlobalClusterJobErrorsAreTerminal(t *testing.T) {
-	scoreTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_MeasureClusterScore}}
-	refreshTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_RefreshStats}}
+	scoreTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_VectorClusterScore}}
+	refreshTask := &analyzeTask{req: &workerpb.AnalyzeRequest{Mode: clusteringpb.AnalyzeMode_VectorClusterRefresh}}
 	oom := fmt.Errorf("training: %w", merr.SegcoreError(int32(merr.CodeMemAllocateFailed), "allocator failed"))
 	for _, task := range []Task{&analyzeTask{}, scoreTask, refreshTask} {
 		for _, err := range []error{oom, syscall.ENOMEM, merr.ErrServiceMemoryLimitExceeded, merr.ErrDataIntegrity, merr.SegcoreError(int32(merr.CodeDataFormatBroken), "invalid vector shape")} {

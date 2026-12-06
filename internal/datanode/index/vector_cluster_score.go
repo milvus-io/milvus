@@ -18,9 +18,9 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -29,29 +29,133 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/analyzecgowrapper"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// executeMeasureClusterScore evaluates group-level clusterScore (centroid ownership hit ratio)
+var _ Task = (*vectorClusterScoreTask)(nil)
+
+type vectorClusterScoreTask struct {
+	ident         string
+	ctx           context.Context
+	cancel        context.CancelFunc
+	req           *workerpb.VectorClusterScoreRequest
+	tr            *timerecord.TimeRecorder
+	cm            storage.ChunkManager
+	manager       *TaskManager
+	info          *VectorClusterScoreTaskInfo
+	pluginContext *indexcgopb.StoragePluginContext
+	resource      taskcommon.Resource
+}
+
+func NewVectorClusterScoreTask(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	req *workerpb.VectorClusterScoreRequest,
+	cm storage.ChunkManager,
+	manager *TaskManager,
+	info *VectorClusterScoreTaskInfo,
+	pluginContext *indexcgopb.StoragePluginContext,
+	resource taskcommon.Resource,
+) *vectorClusterScoreTask {
+	return &vectorClusterScoreTask{
+		ident:         fmt.Sprintf("%s/%d", req.GetClusterID(), req.GetTaskID()),
+		ctx:           ctx,
+		cancel:        cancel,
+		req:           req,
+		cm:            cm,
+		manager:       manager,
+		info:          info,
+		pluginContext: pluginContext,
+		resource:      resource,
+		tr:            timerecord.NewTimeRecorder(fmt.Sprintf("VectorClusterScore ClusterID: %s, TaskID: %d", req.GetClusterID(), req.GetTaskID())),
+	}
+}
+
+func (t *vectorClusterScoreTask) Ctx() context.Context            { return t.ctx }
+func (t *vectorClusterScoreTask) Name() string                    { return t.ident }
+func (t *vectorClusterScoreTask) GetSlot() int64                  { return t.req.GetTaskSlot() }
+func (t *vectorClusterScoreTask) GetResource() taskcommon.Resource { return t.resource }
+func (t *vectorClusterScoreTask) IsVectorIndex() bool             { return false }
+
+func (t *vectorClusterScoreTask) OnEnqueue(ctx context.Context) error {
+	t.tr.RecordSpan()
+	mlog.Info(ctx, "vectorClusterScoreTask enqueued",
+		mlog.String("clusterID", t.req.GetClusterID()),
+		mlog.Int64("TaskID", t.req.GetTaskID()))
+	return nil
+}
+
+func (t *vectorClusterScoreTask) PreExecute(ctx context.Context) error {
+	t.tr.RecordSpan()
+	scope := t.req.GetExpectedSnapshot().GetScope()
+	mlog.Info(ctx, "Begin to prepare vector cluster score task",
+		mlog.String("clusterID", t.req.GetClusterID()),
+		mlog.Int64("TaskID", t.req.GetTaskID()),
+		mlog.Int64("Collection", scope.GetCollectionId()),
+		mlog.FieldPartitionID(scope.GetPartitionId()),
+		mlog.FieldFieldID(scope.GetFieldId()))
+	return nil
+}
+
+func (t *vectorClusterScoreTask) Execute(ctx context.Context) error {
+	if err := t.executeVectorClusterScore(ctx); err != nil {
+		mlog.Error(ctx, "failed to measure vector cluster score",
+			mlog.Int64("TaskID", t.req.GetTaskID()), mlog.Err(err))
+		return err
+	}
+	mlog.Info(ctx, "vector cluster score done",
+		mlog.Int64("TaskID", t.req.GetTaskID()),
+		mlog.Int64("costMs", t.tr.RecordSpan().Milliseconds()))
+	return nil
+}
+
+func (t *vectorClusterScoreTask) PostExecute(ctx context.Context) error {
+	t.tr.Elapse("vector cluster score task done")
+	return nil
+}
+
+func (t *vectorClusterScoreTask) SetState(state indexpb.JobState, failReason string) {
+	t.manager.StoreVectorClusterScoreTaskState(t.req.GetClusterID(), t.req.GetTaskID(), t.info, state, failReason)
+}
+
+func (t *vectorClusterScoreTask) GetState() indexpb.JobState {
+	return t.manager.LoadVectorClusterScoreTaskState(t.req.GetClusterID(), t.req.GetTaskID())
+}
+
+func (t *vectorClusterScoreTask) Reset() {
+	t.ident = ""
+	t.ctx = nil
+	t.cancel = nil
+	t.req = nil
+	t.tr = nil
+	t.manager = nil
+	t.cm = nil
+	t.pluginContext = nil
+}
+
+// executeVectorClusterScore evaluates group-level clusterScore (centroid ownership hit ratio)
 // by sampling a small fraction (default 1%) of vectors from target L2 segments and measuring
 // whether each row's historical centroid offset still matches its nearest live centroid.
-func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
+func (at *vectorClusterScoreTask) executeVectorClusterScore(ctx context.Context) error {
 	if at.cm == nil {
 		return merr.WrapErrServiceInternalMsg("missing object store for MeasureClusterScore task")
 	}
 	ref := at.req.GetExpectedSnapshot()
 	scope := ref.GetScope()
-	if scope == nil || scope.GetCollectionId() != at.req.GetCollectionID() ||
-		scope.GetPartitionId() != at.req.GetPartitionID() || scope.GetFieldId() != at.req.GetFieldID() {
-		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore snapshot scope differs from request")
+	if scope == nil || scope.GetCollectionId() <= 0 || scope.GetFieldId() <= 0 {
+		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore missing valid snapshot scope")
 	}
 	root := at.req.GetStorageConfig().GetRootPath()
 	parsedScope, parsedVer, ok := metautil.ParseClusterStatsSnapshotPath(root, ref.GetPath())
@@ -74,8 +178,8 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 	if vec == nil {
 		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore requires a vector cluster snapshot")
 	}
-	field := at.req.GetField()
-	if field == nil && at.req.GetSchema() != nil {
+	var field *schemapb.FieldSchema
+	if at.req.GetSchema() != nil {
 		field = typeutil.GetField(at.req.GetSchema(), scope.GetFieldId())
 	}
 	if field == nil || field.GetNullable() || !clusterutil.IsVectorClusterDataType(field.GetDataType()) {
@@ -85,8 +189,8 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 	if err != nil || dim != vec.GetDim() || field.GetDataType() != md.GetDataType() {
 		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore vector schema differs from snapshot")
 	}
-	if !strings.HasPrefix(vec.GetCentroidsFile(), metautil.ClusterAttemptsPrefix(root)) || strings.Contains(vec.GetCentroidsFile(), "..") {
-		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore centroid file %q is outside attempt prefix", vec.GetCentroidsFile())
+	if centScope, _, rel, ok := metautil.ParseClusterSnapshotObject(root, vec.GetCentroidsFile()); !ok || rel == metautil.ClusterSnapshotFile || !proto.Equal(centScope, scope) {
+		return merr.WrapErrDataIntegrityMsg("MeasureClusterScore centroid file %q is outside cluster snapshot scope", vec.GetCentroidsFile())
 	}
 	keySize, err := at.cm.Size(ctx, vec.GetCentroidsFile())
 	if err != nil {
@@ -112,7 +216,7 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 	width := int(dim) * elemBytes
 	sampleRatio := at.req.GetSampleRatio()
 	if sampleRatio <= 0 {
-		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexScoreSampleRatio.GetAsFloat()
+		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorScoreSampleRatio.GetAsFloat()
 	}
 
 	type groupAcc struct {
@@ -121,7 +225,7 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 	}
 	perGroup := make(map[int64]*groupAcc)
 
-	segments := at.req.GetRefreshSegments()
+	segments := at.req.GetVectorSegments()
 	if err := binlog.DecompressCompactionBinlogsWithRootPath(root, segments); err != nil {
 		return err
 	}
@@ -134,11 +238,7 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 		if gid <= 0 {
 			continue
 		}
-		stats := at.req.GetSegmentStats()[segID]
-		numRows := int64(0)
-		if stats != nil {
-			numRows = stats.GetNumRows()
-		}
+		numRows := at.req.GetSegmentNumRows()[segID]
 		if numRows <= 0 {
 			continue
 		}
@@ -150,26 +250,28 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 			}
 		}
 		paths, rows, err := packed.NewStatsResolver(seg.GetManifest(), at.req.GetStorageConfig()).
-			WithClusterStatsLogs(seg.GetClusterStatsLogs()).
-			ClusterRowStats(scope.GetFieldId(), root, seg.GetCollectionID(), seg.GetPartitionID(), segID)
+			WithVectorClusterLogs(seg.GetVectorClusterLogs()).
+			VectorClusterLogs(scope.GetFieldId(), root, seg.GetCollectionID(), seg.GetPartitionID(), segID)
 		if err != nil {
 			return err
 		}
-		if err := clusterutil.ValidateRowStatsChunks(paths, rows, numRows); err != nil {
+		if err := clusterutil.ValidateVectorRowStatsChunks(paths, rows, numRows); err != nil {
 			return merr.WrapErrDataIntegrity(err, "invalid cluster score row statistics for segment %d", segID)
 		}
-		if !metautil.MatchesClusterRowStatsPaths(root, manifestBase, seg.GetCollectionID(), seg.GetPartitionID(), segID, scope.GetFieldId(), paths) {
+		if !metautil.MatchesVectorClusterLogPaths(root, manifestBase, seg.GetCollectionID(), seg.GetPartitionID(), segID, scope.GetFieldId(), paths) {
 			return merr.WrapErrDataIntegrityMsg("foreign cluster score row statistics for segment %d", segID)
 		}
-		n, err := clusterutil.ScoreSampleCount(numRows, sampleRatio)
+		n, err := clusterutil.VectorScoreSampleCount(numRows, sampleRatio)
 		if err != nil {
 			return err
 		}
-		info, err := at.scoreSegmentInfo(seg, numRows, field, dim)
+		info, err := at.scoreSegmentInfo(scope, seg, numRows, field, dim)
 		if err != nil {
 			return err
 		}
 		cursor := scoreMembershipReader{paths: paths, rows: rows, cm: at.cm, snapshot: snapshot, group: gid}
+		// Deterministic per-(segment, snapshotVersion) seed: reproducible within one measurement
+		// while drawing a fresh sample whenever centroids advance to a new snapshot version.
 		seed := uint64(segID) ^ (uint64(ref.GetVersion()) * 0x9e3779b97f4a7c15)
 		acc := perGroup[gid]
 		if acc == nil {
@@ -203,11 +305,11 @@ func (at *analyzeTask) executeMeasureClusterScore(ctx context.Context) error {
 			scores[gid] = float64(acc.hits) / float64(acc.samples)
 		}
 	}
-	at.manager.StoreAnalyzeClusterScoreResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, scores)
+	at.manager.StoreVectorClusterScoreResult(at.req.GetClusterID(), at.req.GetTaskID(), at.info, scores)
 	return nil
 }
 
-func (at *analyzeTask) scoreSegmentInfo(seg *datapb.CompactionSegmentBinlogs, numRows int64, f *schemapb.FieldSchema, dim int64) (*clusteringpb.AnalyzeInfo, error) {
+func (at *vectorClusterScoreTask) scoreSegmentInfo(scope *clusteringpb.ClusterScope, seg *datapb.CompactionSegmentBinlogs, numRows int64, f *schemapb.FieldSchema, dim int64) (*clusteringpb.AnalyzeInfo, error) {
 	segID := seg.GetSegmentID()
 	source := &indexpb.SegmentStats{ID: segID, NumRows: numRows, ManifestPath: seg.GetManifest()}
 	if seg.GetManifest() == "" {
@@ -241,15 +343,15 @@ func (at *analyzeTask) scoreSegmentInfo(seg *datapb.CompactionSegmentBinlogs, nu
 	}
 	return buildAnalyzeInfo(&workerpb.AnalyzeRequest{
 		TaskID:        at.req.GetTaskID(),
-		CollectionID:  at.req.GetCollectionID(),
-		PartitionID:   at.req.GetPartitionID(),
+		CollectionID:  scope.GetCollectionId(),
+		PartitionID:   scope.GetPartitionId(),
 		Version:       at.req.GetVersion(),
 		StorageConfig: at.req.GetStorageConfig(),
 		FieldID:       f.GetFieldID(),
 		Field:         f,
 		Dim:           dim,
 		FieldType:     f.GetDataType(),
-		Mode:          clusteringpb.AnalyzeMode_MeasureClusterScore,
+		Mode:          clusteringpb.AnalyzeMode_VectorClusterScore,
 		SegmentStats:  map[int64]*indexpb.SegmentStats{segID: source},
 	}), nil
 }
@@ -282,7 +384,7 @@ func (r *scoreMembershipReader) offsets(ctx context.Context, first int64, count 
 			if err != nil {
 				return nil, err
 			}
-			r.stats, err = clusterutil.UnmarshalRowStats(raw, r.rows[0])
+			r.stats, err = clusterutil.UnmarshalVectorRowStats(raw, r.rows[0])
 			if err != nil {
 				return nil, err
 			}

@@ -213,7 +213,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 	}
 
 	if hasVectorClusterOwnership(t.plan.GetSchema(), t.plan.GetSegmentBinlogs()[0]) {
-		writerOpts = append(writerOpts, storage.WithClusterRows())
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
 	}
 	return writerOpts
 }
@@ -248,7 +248,7 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 	mWriter.SetSegmentMaxRows(t.plan.GetMaxSegmentRows())
 	if first := t.plan.GetSegmentBinlogs()[0]; clusterutil.HasClusterOwnership(first) {
-		mWriter.SetClusterOwnership(first.GetClusterGroupId(), first.GetClusterFieldId(), clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
+		mWriter.SetClusterOwnership(first.GetClusterGroupId(), clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
 	} else {
 		mWriter.SetClusterSnapshotVersion(clusterutil.MinClusterSnapshotVersion(t.plan.GetSegmentBinlogs()))
 	}

@@ -216,9 +216,9 @@ func validateSnapshotRefPath(root string, scope *clusteringpb.ClusterScope, ref 
 		ref.GetPath() == metautil.BuildClusterStatsSnapshotPath(root, scope.CollectionId, scope.PartitionId, scope.Channel, scope.FieldId, ref.GetVersion())
 }
 
-// prepareStableMapping sets up Vector R0 / FullRetrain mapping (TrainAndAssign only).
-func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) error {
-	if t.plan.GetAnalyzeMode() != clusteringpb.AnalyzeMode_TrainAndAssign {
+// prepareVectorClusterMapping sets up Vector R0 / FullRetrain mapping (TrainAndAssign only).
+func (t *clusteringCompactionTask) prepareVectorClusterMapping(ctx context.Context) error {
+	if t.plan.GetAnalyzeMode() != clusteringpb.AnalyzeMode_VectorClusterTrain {
 		return merr.WrapErrDataIntegrityMsg("invalid vector cluster mapping analyze mode %s", t.plan.GetAnalyzeMode())
 	}
 	scope := &clusteringpb.ClusterScope{
@@ -248,7 +248,7 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 	if expected != nil && (!validateSnapshotRefPath(root, scope, expected) || candidate.GetVersion() <= expected.GetVersion()) {
 		return merr.WrapErrDataIntegrityMsg("invalid TrainAndAssign expected/candidate snapshot pair on plan %d", t.plan.GetPlanID())
 	}
-	centroidsFile := t.plan.GetAnalyzeCentroidsFile()
+	centroidsFile := t.plan.GetVectorAnalyzeCentroidsFile()
 	if centroidsFile == "" || !strings.HasPrefix(centroidsFile, strings.TrimSuffix(analyzeResultPath, "/")+"/") {
 		return merr.WrapErrDataIntegrityMsg("invalid trained centroids file %q", centroidsFile)
 	}
@@ -265,11 +265,11 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "decode trained MCCN centroids")
 	}
-	counts, err := clusterutil.UnmarshalClusterCounts(blobs[1], int(hdr.Count))
+	counts, err := clusterutil.UnmarshalVectorClusterCounts(blobs[1], int(hdr.Count))
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "decode trained MCCC counts")
 	}
-	if hdr.Count != t.plan.GetClusterNumClusters() || int64(len(counts)) != hdr.Count || hdr.Dim != dim || hdr.DataType != t.clusteringKeyField.GetDataType() {
+	if hdr.Count != t.plan.GetVectorClusterNumClusters() || int64(len(counts)) != hdr.Count || hdr.Dim != dim || hdr.DataType != t.clusteringKeyField.GetDataType() {
 		return merr.WrapErrDataIntegrityMsg("unexpected first training geometry")
 	}
 
@@ -278,16 +278,16 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 	if planParams == nil {
 		planParams = make(map[string]string, 1)
 	}
-	planParams["metric_type"] = t.plan.GetClusterMetricType()
+	planParams["metric_type"] = t.plan.GetVectorClusterMetricType()
 	groups, err := analyzecgowrapper.BuildCompactionPlan(ctx, centroidsMCCN, t.clusteringKeyField.GetDataType(), counts, cfg.ClusterType.GetValue(), planParams, t.plan.GetPreferSegmentRows())
 	if err != nil {
 		return err
 	}
-	ids, groupIDs, err := initialClusterIdentities(t.plan.GetClusterStableIdBegin(), groups, counts)
+	ids, groupIDs, err := initialClusterIdentities(t.plan.GetVectorClusterStableIdBegin(), groups, counts)
 	if err != nil {
 		return err
 	}
-	attemptPrefix := metautil.ClusterAttemptPrefix(root, t.plan.GetPlanID(), 1)
+	artifactPrefix := metautil.BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), candidate.GetVersion())
 	topoVer := candidate.GetTopologyVersion()
 	if topoVer <= 0 {
 		topoVer = candidate.GetVersion()
@@ -302,15 +302,15 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 			Vector: &clusteringpb.VectorClusterSpec{
 				CentroidsVersion:  candidate.GetVersion(),
 				Dim:               dim,
-				MetricType:        t.plan.GetClusterMetricType(),
+				MetricType:        t.plan.GetVectorClusterMetricType(),
 				ClusterIds:        ids,
 				ClusterGroupIds:   groupIDs,
-				CentroidsFile:     attemptPrefix + common.Centroids,
+				CentroidsFile:     artifactPrefix + common.Centroids,
 				CentroidsFileSize: int64(len(centroidsMCCN)),
-				HeadIndexFiles:    []string{attemptPrefix + "head/placeholder"},
+				HeadIndexFiles:    []string{artifactPrefix + "head/placeholder"},
 				HeadIndexVersion:  clusteringindex.DefaultHeadVersion(),
 				HeadIndexParams:   maps.Clone(cfg.GetClusterIndexParams()),
-				ClusterCountFile:  attemptPrefix + "cluster_counts.bin",
+				ClusterCountFile:  artifactPrefix + "cluster_counts.bin",
 			},
 		},
 	}
@@ -321,7 +321,7 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 	assigner, err := analyzecgowrapper.OpenClusterAssigner(
 		centroidsMCCN,
 		t.clusteringKeyField.GetDataType(),
-		t.plan.GetClusterMetricType(),
+		t.plan.GetVectorClusterMetricType(),
 		cfg.ClusterType.GetValue(),
 		maps.Clone(cfg.GetClusterIndexParams()),
 	)
@@ -361,7 +361,7 @@ func (t *clusteringCompactionTask) prepareStableMapping(ctx context.Context) err
 			return merr.WrapErrDataIntegrityMsg("invalid cluster mapping segment level %s", s.GetLevel())
 		}
 		if effLevel == datapb.SegmentLevel_L2 {
-			if s.GetClusterFieldId() != scope.FieldId || s.GetClusterGroupId() <= 0 {
+			if s.GetClusterGroupId() <= 0 {
 				assigner.Close()
 				return merr.WrapErrDataIntegrityMsg("missing source L2 ownership for segment %d", id)
 			}
@@ -415,7 +415,7 @@ func (t *clusteringCompactionTask) prepareScalarClusterMapping(ctx context.Conte
 	if expected != nil && (!validateSnapshotRefPath(root, scope, expected) || candidate.GetVersion() <= expected.GetVersion()) {
 		return merr.WrapErrDataIntegrityMsg("invalid scalar expected/candidate snapshot pair on plan %d", t.plan.GetPlanID())
 	}
-	groupIDBegin := t.plan.GetClusterGroupIdBegin()
+	groupIDBegin := t.plan.GetScalarClusterGroupIdBegin()
 	if groupIDBegin <= 0 {
 		return merr.WrapErrDataIntegrityMsg("missing cluster_group_id_begin on scalar cluster plan %d", t.plan.GetPlanID())
 	}
@@ -481,7 +481,7 @@ func (t *clusteringCompactionTask) prepareScalarClusterMapping(ctx context.Conte
 		if err != nil {
 			return err
 		}
-		writer.SetClusterOwnership(gid, scope.FieldId, candidate.GetVersion())
+		writer.SetClusterOwnership(gid, candidate.GetVersion())
 		b := newClusterBuffer(len(t.clusterBuffers), writer, nil)
 		mapping.groups[gid] = b
 		t.clusterBuffers = append(t.clusterBuffers, b)
@@ -630,6 +630,8 @@ func (t *clusteringCompactionTask) sampleScalarSegment(
 			if entityFilter.Filtered(pk, uint64(tsCol.Value(row)), expireTs) {
 				continue
 			}
+			// Count NULL rows toward liveCount (for group sizing), but omit them from the
+			// quantile reservoir; BuildScalarRangesFromSamples routes NULLs via contains_null.
 			liveCount++
 			key, err := clusteringScalarValue(keyCol, t.clusteringKeyField, row)
 			if err != nil {
@@ -695,6 +697,8 @@ func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Contex
 			break
 		}
 	}
+	// If every input row was deleted or TTL-expired, avoid installing an empty cluster head:
+	// R0 publishes nil (scope stays unclustered), while FullRetrain preserves expectedRef.
 	if !hasNonEmptyOutput {
 		if t.stable.expectedRef != nil {
 			t.stable.publishedSnapshot = proto.Clone(t.stable.expectedRef).(*clusteringpb.ClusterSnapshotRef)
@@ -712,7 +716,7 @@ func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Contex
 		for _, r := range t.stable.scalarRanges {
 			md.GroupLiveRows[r.GetGroupId()] = t.stable.groupLiveRows[r.GetGroupId()]
 		}
-		if err := clusterutil.ValidatePublicationArtifacts(md, nil, candidate, t.compactionParams.StorageConfig.GetRootPath(), t.plan.GetPlanID(), 1); err != nil {
+		if err := clusterutil.ValidatePublicationArtifacts(md, nil, candidate, t.compactionParams.StorageConfig.GetRootPath()); err != nil {
 			return err
 		}
 		snap, err := clusterutil.NewSnapshot(md)
@@ -735,8 +739,6 @@ func (t *clusteringCompactionTask) finalizeClusterPublication(ctx context.Contex
 		ctx,
 		t.binlogIO,
 		t.compactionParams.StorageConfig.GetRootPath(),
-		t.plan.GetPlanID(),
-		1,
 		candidate,
 		nil,
 		t.stable.r0Meta,
@@ -754,15 +756,15 @@ func writeVectorClusterSnapshotCandidate(
 	ctx context.Context,
 	binlogIO io.BinlogIO,
 	root string,
-	ownerID, attempt int64,
 	candidate *clusteringpb.ClusterSnapshotRef,
 	prevMeta *clusteringpb.ClusterStatsSnapshot,
 	md *clusteringpb.ClusterStatsSnapshot,
 	centroidsMCCN []byte,
 	counts []int64,
 ) error {
-	prefix := metautil.ClusterAttemptPrefix(root, ownerID, attempt)
-	rawCounts, err := clusterutil.MarshalClusterCounts(counts)
+	scope := candidate.GetScope()
+	prefix := metautil.BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), candidate.GetVersion())
+	rawCounts, err := clusterutil.MarshalVectorClusterCounts(counts)
 	if err != nil {
 		return err
 	}
@@ -806,7 +808,7 @@ func writeVectorClusterSnapshotCandidate(
 	if err != nil {
 		return err
 	}
-	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root, ownerID, attempt); err != nil {
+	if err := clusterutil.ValidatePublicationArtifacts(md, prevMeta, candidate, root); err != nil {
 		return err
 	}
 	snapshot, err := clusterutil.NewSnapshot(md)

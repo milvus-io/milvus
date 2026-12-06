@@ -173,8 +173,7 @@ message QueryViewVersion {
 // Immutable physical group ownership in this view. Missing fields use ordinary search.
 message ClusterSegmentBinding {
     int64 num_rows = 1;
-    int64 cluster_group_id = 45;
-    int64 cluster_field_id = 46;
+    int64 cluster_group_id = 2;
 }
 
 // QueryViewOfPartition tracks assigned and ready segments for one partition.
@@ -283,8 +282,8 @@ message QueryPlanWorkNode {
     SegmentSelection segment_selection = 3;
     // Positional, parallel to hybrid subrequests. Each entry is explicit.
     repeated SegmentSelection sub_selections = 4;
-    // Segment ID -> positional hints for query vectors [0, nq).
-    map<int64, clustering.SegmentSearchHints> cluster_hints = 5;
+    // Segment ID -> positional cluster hints for query vectors [0, nq) (Vector Cluster Index only).
+    map<int64, clustering.VectorSegmentSearchHints> vector_cluster_hints = 5;
 }
 
 // Selection is relative to the existing View/request scope. All and None carry
@@ -470,8 +469,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
-    // Segment ID -> positional hints for query vectors [0, nq).
-    map<int64, clustering.SegmentSearchHints> cluster_hints = 9;
+    // Segment ID -> positional cluster hints for query vectors [0, nq) (Vector Cluster Index only).
+    map<int64, clustering.VectorSegmentSearchHints> vector_cluster_hints = 9;
 }
 
 message SearchOnViewResponse {

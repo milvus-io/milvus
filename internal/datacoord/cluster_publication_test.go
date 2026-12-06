@@ -77,25 +77,25 @@ func clusterTestOutput(t *testing.T, m *meta.Meta, inputID, id, rows int64) *met
 	out := proto.Clone(m.GetSegment(t.Context(), inputID).SegmentInfo).(*datapb.SegmentInfo)
 	out.ID, out.Level, out.IsInvisible, out.IsSorted = id, datapb.SegmentLevel_L2, true, true
 	out.NumOfRows = rows
-	out.ClusterFieldId = 2
 	out.ClusterGroupId = 1
 	out.ClusterSnapshotVersion = 3
-	out.ClusterStatsLogs = []*datapb.FieldBinlog{{
+	out.VectorClusterLogs = []*datapb.FieldBinlog{{
 		FieldID: 2,
 		Binlogs: []*datapb.Binlog{{
 			LogID:      45,
 			EntriesNum: rows,
-			LogPath:    metautil.BuildClusterStatsLogPath(m.ChunkManager.RootPath(), 10, 100, id, 2, 45),
+			LogPath:    metautil.BuildVectorClusterLogPath(m.ChunkManager.RootPath(), 10, 100, id, 2, 45),
 		}},
 	}}
 	return meta.NewSegmentInfo(out)
 }
 
-func writeClusterTestSnapshot(t *testing.T, m *meta.Meta, planID int64, ref *clusteringpb.ClusterSnapshotRef) {
+func writeClusterTestSnapshot(t *testing.T, m *meta.Meta, _ int64, ref *clusteringpb.ClusterSnapshotRef) {
 	t.Helper()
 	ctx := t.Context()
-	prefix := metautil.ClusterAttemptPrefix(m.ChunkManager.RootPath(), planID, 1)
-	countsBytes, err := clusterutil.MarshalClusterCounts([]int64{5})
+	scope := ref.GetScope()
+	prefix := metautil.BuildClusterStatsSnapshotDir(m.ChunkManager.RootPath(), scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), ref.GetVersion())
+	countsBytes, err := clusterutil.MarshalVectorClusterCounts([]int64{5})
 	require.NoError(t, err)
 	s := &clusteringpb.ClusterStatsSnapshot{
 		FormatVersion:   clusterutil.SnapshotFormatVersion,
@@ -245,32 +245,31 @@ func TestClusterPublicationShuffleRefreshStatsCASAndRepairHealth(t *testing.T) {
 		part := dataview.ClusterPartition(latest.DataView(), r0Ref.GetScope())
 		require.Equal(t, []int64{1001, 1002}, part.GetSegmentIds())
 		require.True(t, proto.Equal(v4Ref, part.GetClusterStats()[0]), "shuffle must not overwrite RefreshStats snapshot v4")
-
-		// Turnover tracker recorded Shuffle in-rows for group 1.
-		require.EqualValues(t, 5, m.ClusterTurnover().PeekTurnover(r0Ref.GetScope())[1].InRows)
 	})
 
-	t.Run("Persisted ClusterGroupHealth drives repair shuffle planning", func(t *testing.T) {
+	t.Run("In-memory per-group VectorClusterScoreCache drives repair shuffle planning", func(t *testing.T) {
 		m, g := seedClusterPublication(t)
 		require.NoError(t, m.PublishGroup(ctx, g, meta.NewMockAllocator(t)))
 		scope := g.Cluster.PublishedSnapshot.GetScope()
 
-		// Persist degraded ClusterGroupHealth for group 1 (clusterScore=0.10 < threshold).
-		health := &clusteringpb.ClusterGroupHealth{
-			Scope:            scope,
-			TopologyVersion:  3,
-			CentroidsVersion: 3,
-			GroupScores:      map[int64]float64{1: 0.10},
-		}
-		require.NoError(t, m.UpdateClusterGroupHealth(ctx, health))
-		loaded := m.GetClusterGroupHealth(scope)
-		require.NotNil(t, loaded)
-		require.Equal(t, 0.10, loaded.GetGroupScores()[1])
+		// Record degraded score for group 1 at (topo=3, centroids=3) in pure in-memory cache.
+		m.UpdateClusterGroupScores(scope, 3, 3, map[int64]float64{1: 0.10})
+		score, ok := m.GetClusterGroupScore(scope, 1, 3, 3)
+		require.True(t, ok)
+		require.Equal(t, 0.10, score)
 
-		// Reloading Meta restores persisted ClusterGroupHealth from KV.
+		// Per-group version isolation: measuring group 1 at v4 does NOT mask unmeasured group 2 at v4.
+		m.UpdateClusterGroupScores(scope, 3, 4, map[int64]float64{2: 0.95})
+		_, ok = m.GetClusterGroupScore(scope, 1, 3, 4)
+		require.False(t, ok)
+		score1v3, ok := m.GetClusterGroupScore(scope, 1, 3, 3)
+		require.True(t, ok)
+		require.Equal(t, 0.10, score1v3)
+
+		// Reloading Meta starts with an empty in-memory score cache (never persisted to etcd).
 		reloaded := reloadSegmentChangeMeta(t, m)
-		require.NotNil(t, reloaded.GetClusterGroupHealth(scope))
-		require.Equal(t, 0.10, reloaded.GetClusterGroupHealth(scope).GetGroupScores()[1])
+		_, ok = reloaded.GetClusterGroupScore(scope, 1, 3, 3)
+		require.False(t, ok)
 
 		// Policy plans a ClusterShuffleCompaction repair task for degraded group 1.
 		setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
@@ -300,11 +299,21 @@ func TestClusterPublicationShuffleRefreshStatsCASAndRepairHealth(t *testing.T) {
 			},
 		}))
 		pol.SetClusterIndexCatalogs(idx)
-		plans, _, err := pol.TriggerOneCollection(ctx, 10, true)
+		// Auto trigger plans a ClusterShuffleCompaction repair task for degraded group 1.
+		plans, _, err := pol.TriggerOneCollection(ctx, 10, false)
 		require.NoError(t, err)
 		require.NotEmpty(t, plans)
 		plan := plans[0].(*policy.ClusteringSegmentsView)
 		require.True(t, plan.ClusterPlan.IsShuffle)
 		require.Equal(t, []int64{1}, plan.ClusterPlan.RepairGroupIDs)
+
+		// Manual trigger always plans a full-scope Cluster Index rebuild replacing the published snapshot.
+		manualPlans, _, err := pol.TriggerOneCollection(ctx, 10, true)
+		require.NoError(t, err)
+		require.NotEmpty(t, manualPlans)
+		manualPlan := manualPlans[0].(*policy.ClusteringSegmentsView)
+		require.False(t, manualPlan.ClusterPlan.IsShuffle)
+		require.Equal(t, clusteringpb.AnalyzeMode_VectorClusterTrain, manualPlan.ClusterPlan.Mode)
+		require.True(t, proto.Equal(g.Cluster.PublishedSnapshot, manualPlan.ClusterPlan.ExpectedSnapshot))
 	})
 }

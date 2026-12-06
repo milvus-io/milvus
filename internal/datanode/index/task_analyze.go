@@ -115,27 +115,15 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 
 	log.Info(ctx, "Begin to execute analyze task")
 
-	switch at.req.GetMode() {
-	case clusteringpb.AnalyzeMode_TrainAndAssign:
-		analyzeInfo := buildAnalyzeInfo(at.req)
-		var err error
-		at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
-		if err != nil {
-			log.Error(ctx, "failed to analyze data", mlog.Err(err))
-			return err
-		}
-	case clusteringpb.AnalyzeMode_RefreshStats:
-		if err := at.executeRefreshStats(ctx); err != nil {
-			log.Error(ctx, "failed to refresh cluster stats", mlog.Err(err))
-			return err
-		}
-	case clusteringpb.AnalyzeMode_MeasureClusterScore:
-		if err := at.executeMeasureClusterScore(ctx); err != nil {
-			log.Error(ctx, "failed to measure cluster score", mlog.Err(err))
-			return err
-		}
-	default:
+	if at.req.GetMode() != clusteringpb.AnalyzeMode_VectorClusterTrain {
 		return merr.WrapErrDataIntegrityMsg("unsupported Analyze mode %s", at.req.GetMode())
+	}
+	analyzeInfo := buildAnalyzeInfo(at.req)
+	var err error
+	at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
+	if err != nil {
+		log.Error(ctx, "failed to analyze data", mlog.Err(err))
+		return err
 	}
 
 	analyzeLatency := at.tr.RecordSpan()
@@ -144,10 +132,6 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 }
 
 func (at *analyzeTask) PostExecute(ctx context.Context) error {
-	if at.req.GetMode() != clusteringpb.AnalyzeMode_TrainAndAssign {
-		at.tr.Elapse("cluster stats task done")
-		return nil
-	}
 	log := mlog.With(mlog.String("clusterID", at.req.GetClusterID()),
 		mlog.Int64("TaskID", at.req.GetTaskID()), mlog.Int64("Collection", at.req.GetCollectionID()),
 		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()))

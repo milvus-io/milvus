@@ -20,17 +20,8 @@ TEST(ClusterAnalyzeTest, FrozenTrainingTakesTenPercentAndAtLeastKRows) {
     EXPECT_EQ(TrainingSampleRows(25, 2), 3);
     EXPECT_EQ(TrainingSampleRows(10'000'000, 200), 1'000'000);
     EXPECT_EQ(TrainingSampleRows(3, 2), 2);
-    // Memory budget caps 10% sample down to max_train_bytes / row_bytes,
-    // while keeping at least K rows so K-means always receives K centers.
-    EXPECT_EQ(TrainingSampleRows(10'000'000,
-                                 200,
-                                 /*max_train_bytes=*/100'000 * 512,
-                                 /*row_bytes=*/512),
-              100'000);
-    EXPECT_EQ(
-        TrainingSampleRows(
-            10'000'000, 200, /*max_train_bytes=*/50 * 512, /*row_bytes=*/512),
-        200);
+    EXPECT_EQ(TrainingSampleRows(10'000'000, 200, 0.01), 100'000);
+    EXPECT_EQ(TrainingSampleRows(1'000, 200, 0.05), 200);
     try {
         TrainingSampleRows(1, 2);
         FAIL() << "trained with fewer frozen rows than centers";

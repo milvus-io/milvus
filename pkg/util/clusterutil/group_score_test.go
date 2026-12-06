@@ -25,12 +25,12 @@ import (
 
 func TestScoreSampleCountIncludesEveryNonemptySegment(t *testing.T) {
 	for _, tc := range []struct{ rows, want int64 }{{0, 0}, {1, 1}, {100, 1}, {101, 2}, {9999, 100}} {
-		k, err := ScoreSampleCount(tc.rows, .01)
+		k, err := VectorScoreSampleCount(tc.rows, .01)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, k)
 	}
 	for _, r := range []float64{0, -1, 1.1, math.NaN()} {
-		_, err := ScoreSampleCount(100, r)
+		_, err := VectorScoreSampleCount(100, r)
 		require.Error(t, err)
 	}
 }

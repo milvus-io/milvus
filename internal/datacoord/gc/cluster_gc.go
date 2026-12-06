@@ -18,7 +18,6 @@ package gc
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"time"
 
@@ -34,10 +33,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
+// clusterReferences separates readable live snapshot paths from reserved-only candidate directories:
+//   - pin(): snapshot is already published/persisted; GC protects both the descriptor and its
+//     referenced MCCN/MCCC/head objects (fail-closed if unreadable).
+//   - reserveOnly(): in-flight CandidateSnapshot may be uploading centroids/counts/head objects
+//     before writing its descriptor, so GC protects the entire candidate version directory prefix
+//     without attempting to read the descriptor yet.
 type clusterReferences struct {
 	paths         map[string]bool
 	readablePaths map[string]bool
-	plans         map[int64]bool
+	candidateDirs map[string]bool
 	analyzes      map[int64]bool
 }
 
@@ -48,10 +53,29 @@ func (r *clusterReferences) pin(ref *clusteringpb.ClusterSnapshotRef) {
 	}
 }
 
-func (r *clusterReferences) reserveOnly(ref *clusteringpb.ClusterSnapshotRef) {
-	if ref != nil && ref.Path != "" {
-		r.paths[ref.Path] = true
+func (r *clusterReferences) reserveOnly(root string, ref *clusteringpb.ClusterSnapshotRef) {
+	if ref == nil {
+		return
 	}
+	if ref.Path != "" {
+		r.paths[ref.Path] = true
+		if dir, ok := strings.CutSuffix(ref.Path, metautil.ClusterSnapshotFile); ok && strings.HasSuffix(dir, "/") {
+			r.candidateDirs[dir] = true
+		}
+	}
+	if scope := ref.GetScope(); scope != nil && scope.GetCollectionId() > 0 && scope.GetPartitionId() > 0 && scope.GetChannel() != "" && scope.GetFieldId() > 0 && ref.GetVersion() > 0 {
+		dir := metautil.BuildClusterStatsSnapshotDir(root, scope.GetCollectionId(), scope.GetPartitionId(), scope.GetChannel(), scope.GetFieldId(), ref.GetVersion())
+		r.candidateDirs[dir] = true
+	}
+}
+
+func (r *clusterReferences) inCandidateDir(key string) bool {
+	for dir := range r.candidateDirs {
+		if strings.HasPrefix(key, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 type clusterViewCatalog interface {
@@ -67,10 +91,11 @@ func terminalClusterJob(state indexpb.JobState) bool {
 // producer ID from resident DataViews, persisted views, non-terminal
 // SegmentChangeGroups, active AnalyzeTasks, and non-cleaned CompactionTasks.
 func (gc *GarbageCollector) collectClusterReferences(ctx context.Context) (*clusterReferences, error) {
+	root := gc.Option.Cli.RootPath()
 	r := &clusterReferences{
 		paths:         make(map[string]bool),
 		readablePaths: make(map[string]bool),
-		plans:         make(map[int64]bool),
+		candidateDirs: make(map[string]bool),
 		analyzes:      make(map[int64]bool),
 	}
 	if gc.Meta.DataViewManager != nil {
@@ -92,7 +117,6 @@ func (gc *GarbageCollector) collectClusterReferences(ctx context.Context) (*clus
 	}
 	for _, g := range gc.Meta.GetSegmentChangeGroupsByCollection(ctx, 0) {
 		if !g.IsTerminal() && g.HasCluster() {
-			r.plans[g.SourceJobID] = true
 			r.pin(g.Cluster.ExpectedSnapshot)
 			r.pin(g.Cluster.PublishedSnapshot)
 		}
@@ -132,7 +156,7 @@ func (gc *GarbageCollector) collectClusterReferences(ctx context.Context) (*clus
 		if !terminalClusterJob(a.GetState()) {
 			r.analyzes[a.GetTaskID()] = true
 			r.pin(a.GetExpectedSnapshot())
-			r.reserveOnly(a.GetCandidateSnapshot())
+			r.reserveOnly(root, a.GetCandidateSnapshot())
 			r.pin(a.GetPublishedSnapshot())
 		}
 	}
@@ -148,12 +172,11 @@ func (gc *GarbageCollector) collectClusterReferences(ctx context.Context) (*clus
 			task.GetType() != datapb.CompactionType_ClusterShuffleCompaction {
 			continue
 		}
-		r.plans[task.GetPlanID()] = true
 		if task.GetAnalyzeTaskID() > 0 {
 			r.analyzes[task.GetAnalyzeTaskID()] = true
 		}
 		r.pin(task.GetExpectedSnapshot())
-		r.reserveOnly(task.GetCandidateSnapshot())
+		r.reserveOnly(root, task.GetCandidateSnapshot())
 	}
 	gc.clusterDependencyMu.Lock()
 	for key := range gc.clusterDependencies {
@@ -212,9 +235,10 @@ func (gc *GarbageCollector) resolveProtectedClusterFiles(ctx context.Context, re
 	return protected, nil
 }
 
-// RecycleClusterArtifacts performs a stateless mark-and-sweep over
-// <root>/cluster_snapshot/ and <root>/cluster_attempt/, and retires finished
-// cluster AnalyzeTasks that are no longer referenced by active compaction tasks.
+// RecycleClusterArtifacts performs a single-pass stateless mark-and-sweep over
+// <root>/cluster_snapshot/ (covering both snapshot descriptors and their MCCN/MCCC/head
+// artifacts), and retires finished cluster AnalyzeTasks that are no longer referenced
+// by active compaction tasks.
 func (gc *GarbageCollector) RecycleClusterArtifacts(ctx context.Context, signal <-chan gcCmd) {
 	refs, err := gc.collectClusterReferences(ctx)
 	if err != nil {
@@ -238,53 +262,26 @@ func (gc *GarbageCollector) RecycleClusterArtifacts(ctx context.Context, signal 
 	}
 
 	cli := gc.Option.Cli
-	// 1. Sweep unreferenced snapshot descriptors under <root>/cluster_snapshot/.
-	snapshotPrefix := metautil.ClusterSnapshotsPrefix(cli.RootPath())
+	root := cli.RootPath()
+	// Sweep unreferenced descriptors and artifact objects under <root>/cluster_snapshot/
+	// at per-file granularity so counts-only RefreshStats snapshots can safely reuse
+	// centroids.bin and head/* from earlier version directories.
+	snapshotPrefix := metautil.ClusterSnapshotsPrefix(root)
 	_ = cli.WalkWithPrefix(ctx, snapshotPrefix, true, func(o *storage.ChunkObjectInfo) bool {
 		if signal != nil {
 			gc.ackSignal(signal)
 		}
-		if refs.paths[o.FilePath] || o.ModifyTime.IsZero() || time.Since(o.ModifyTime) < gc.Option.MissingTolerance {
+		if refs.paths[o.FilePath] || protectedFiles[o.FilePath] || refs.inCandidateDir(o.FilePath) ||
+			o.ModifyTime.IsZero() || time.Since(o.ModifyTime) < gc.Option.MissingTolerance {
 			return ctx.Err() == nil
 		}
-		if scope, _, ok := metautil.ParseClusterStatsSnapshotPath(cli.RootPath(), o.FilePath); ok &&
+		if scope, _, _, ok := metautil.ParseClusterSnapshotObject(root, o.FilePath); ok &&
 			gc.PausedCollection != nil && gc.IsPaused(scope.CollectionId) {
 			return ctx.Err() == nil
 		}
 		if rmErr := cli.Remove(ctx, o.FilePath); rmErr != nil {
-			mlog.Warn(ctx, "failed to remove unreferenced cluster snapshot", mlog.String("key", o.FilePath), mlog.Err(rmErr))
+			mlog.Warn(ctx, "failed to remove unreferenced cluster snapshot object", mlog.String("key", o.FilePath), mlog.Err(rmErr))
 		}
 		return ctx.Err() == nil
 	})
-
-	// 2. Sweep unreferenced attempt objects under <root>/cluster_attempt/<ownerID>/.
-	attemptPrefix := metautil.ClusterAttemptsPrefix(cli.RootPath())
-	var candidateOwners []int64
-	_ = cli.WalkWithPrefix(ctx, attemptPrefix, false, func(o *storage.ChunkObjectInfo) bool {
-		name := strings.TrimSuffix(strings.TrimPrefix(o.FilePath, attemptPrefix), "/")
-		id, parseErr := strconv.ParseInt(name, 10, 64)
-		if parseErr == nil && id > 0 && name == strconv.FormatInt(id, 10) &&
-			!refs.plans[id] && !refs.analyzes[id] {
-			candidateOwners = append(candidateOwners, id)
-		}
-		return ctx.Err() == nil
-	})
-	for _, ownerID := range candidateOwners {
-		if ctx.Err() != nil {
-			return
-		}
-		if signal != nil {
-			gc.ackSignal(signal)
-		}
-		ownerPrefix := attemptPrefix + strconv.FormatInt(ownerID, 10) + "/"
-		_ = cli.WalkWithPrefix(ctx, ownerPrefix, true, func(o *storage.ChunkObjectInfo) bool {
-			if o.ModifyTime.IsZero() || time.Since(o.ModifyTime) < gc.Option.MissingTolerance || protectedFiles[o.FilePath] {
-				return ctx.Err() == nil
-			}
-			if rmErr := cli.Remove(ctx, o.FilePath); rmErr != nil {
-				mlog.Warn(ctx, "failed to remove unreferenced cluster attempt object", mlog.String("key", o.FilePath), mlog.Err(rmErr))
-			}
-			return ctx.Err() == nil
-		})
-	}
 }

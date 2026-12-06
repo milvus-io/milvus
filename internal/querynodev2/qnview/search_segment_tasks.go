@@ -15,7 +15,7 @@ var (
 )
 
 type QNSearchSegmentTask struct {
-	Hint            *clusteringpb.SegmentSearchHints
+	Hint            *clusteringpb.VectorSegmentSearchHints
 	Binding         *viewpb.ClusterSegmentBinding
 	SnapshotVersion int64
 	Options         *viewpb.SearchExecutionOptions

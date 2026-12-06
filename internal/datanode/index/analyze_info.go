@@ -22,7 +22,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -104,24 +103,16 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 
 	var clusterType string
 	var clusterParams map[string]string
-	var maxTrainBytes int64
 	if req.GetMode() != clusteringpb.AnalyzeMode_AnalyzeModeUnspecified {
 		cfg := &paramtable.Get().KnowhereConfig
 		clusterType = cfg.ClusterType.GetValue()
 		clusterParams = maps.Clone(cfg.GetAnalyzeParams())
 	}
 	var trainSampleRatio float64
-	if req.GetMode() == clusteringpb.AnalyzeMode_TrainAndAssign {
-		ratio := req.GetMaxTrainSizeRatio()
-		if ratio <= 0 {
-			ratio = paramtable.Get().DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat()
-		}
-		if ratio > 0 {
-			maxTrainBytes = int64(float64(hardware.GetMemoryCount()) * ratio)
-		}
+	if req.GetMode() == clusteringpb.AnalyzeMode_VectorClusterTrain {
 		trainSampleRatio = req.GetTrainSampleRatio()
 		if trainSampleRatio <= 0 {
-			trainSampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexTrainSampleRatio.GetAsFloat()
+			trainSampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()
 		}
 	}
 
@@ -143,7 +134,6 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		ClusterType:       clusterType,
 		ClusterParams:     clusterParams,
 		PackedInsertFiles: packedFiles,
-		MaxTrainBytes:     maxTrainBytes,
 		TrainSampleRatio:  trainSampleRatio,
 	}
 }

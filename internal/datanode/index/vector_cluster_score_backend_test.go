@@ -58,8 +58,8 @@ func TestMeasureClusterScoreWorkerWithRegisteredBackend(t *testing.T) {
 
 	mccnRaw, err := clusterutil.MarshalCentroidsMCCN(2, 1, field.DataType, "L2", typeutil.Float32ArrayToBytes([]float32{0, 10}))
 	require.NoError(t, err)
-	prefix := metautil.ClusterAttemptPrefix(root, 20, 1)
-	countsRaw, err := clusterutil.MarshalClusterCounts([]int64{100, 1})
+	prefix := metautil.BuildClusterStatsSnapshotDir(root, 1, 2, "ch", 101, 1)
+	countsRaw, err := clusterutil.MarshalVectorClusterCounts([]int64{100, 1})
 	require.NoError(t, err)
 	require.NoError(t, cm.Write(ctx, prefix+"centroids", mccnRaw))
 	require.NoError(t, cm.Write(ctx, prefix+"cluster_counts", countsRaw))
@@ -107,54 +107,44 @@ func TestMeasureClusterScoreWorkerWithRegisteredBackend(t *testing.T) {
 		require.Len(t, logs, 1)
 		insertPath := metautil.BuildInsertLogPath(root, 1, 2, segID, 101, 3)
 		require.NoError(t, cm.Write(ctx, insertPath, logs[0].Value))
-		statsPath := metautil.BuildClusterStatsLogPath(root, 1, 2, segID, 101, 4)
+		statsPath := metautil.BuildVectorClusterLogPath(root, 1, 2, segID, 101, 4)
 		statsRaw, err := membership.MarshalBinary()
 		require.NoError(t, err)
 		require.NoError(t, cm.Write(ctx, statsPath, statsRaw))
 		refreshSegs = append(refreshSegs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:        segID,
-			CollectionID:     1,
-			PartitionID:      2,
-			InsertChannel:    "ch",
-			Level:            datapb.SegmentLevel_L2,
-			ClusterGroupId:   7,
-			ClusterFieldId:   101,
-			FieldBinlogs:     []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: int64(n)}}}},
-			ClusterStatsLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 4, EntriesNum: int64(n)}}}},
+			SegmentID:         segID,
+			CollectionID:      1,
+			PartitionID:       2,
+			InsertChannel:     "ch",
+			Level:             datapb.SegmentLevel_L2,
+			ClusterGroupId:    7,
+			FieldBinlogs:      []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: int64(n)}}}},
+			VectorClusterLogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 4, EntriesNum: int64(n)}}}},
 		})
 	}
 
 	mgr := NewTaskManager(ctx)
-	req := &workerpb.AnalyzeRequest{
+	req := &workerpb.VectorClusterScoreRequest{
 		ClusterID:        "test",
 		TaskID:           21,
 		Version:          1,
-		CollectionID:     1,
-		PartitionID:      2,
-		Channel:          "ch",
-		FieldID:          101,
-		Field:            field,
-		FieldType:        field.DataType,
-		Dim:              1,
-		MetricType:       "L2",
-		Mode:             clusteringpb.AnalyzeMode_MeasureClusterScore,
 		ExpectedSnapshot: ref,
 		ChangedGroupIds:  []int64{7},
 		SampleRatio:      1.0,
 		Schema:           schema,
 		StorageConfig:    &indexpb.StorageConfig{StorageType: "local", RootPath: root},
-		SegmentStats: map[int64]*indexpb.SegmentStats{
-			10: {ID: 10, NumRows: 100},
-			11: {ID: 11, NumRows: 1},
+		SegmentNumRows: map[int64]int64{
+			10: 100,
+			11: 1,
 		},
-		RefreshSegments: refreshSegs,
+		VectorSegments: refreshSegs,
 	}
-	owner := &AnalyzeTaskInfo{Version: 1}
-	require.Nil(t, mgr.LoadOrStoreAnalyzeTask("test", 21, owner))
-	task := NewAnalyzeTask(ctx, cancel, req, cm, mgr, owner, nil, taskcommon.Resource{Memory: 1})
+	owner := &VectorClusterScoreTaskInfo{Version: 1}
+	require.Nil(t, mgr.LoadOrStoreVectorClusterScoreTask("test", 21, owner))
+	task := NewVectorClusterScoreTask(ctx, cancel, req, cm, mgr, owner, nil, taskcommon.Resource{Memory: 1})
 	defer task.Reset()
 	require.NoError(t, task.Execute(ctx))
 	require.NoError(t, task.PostExecute(ctx))
-	res := mgr.GetAnalyzeTaskInfo("test", 21)
+	res := mgr.GetVectorClusterScoreTaskInfo("test", 21)
 	require.InDelta(t, 100.0/101.0, res.GroupScores[7], 1e-6)
 }

@@ -625,19 +625,16 @@ BuildSession::NormalizeAndValidateRequest() {
     AssertInfo(!req_.staging_parent.empty(),
                "index-build staging parent is not configured");
 
-    if (!req_.cluster_stats_files.empty() || !req_.cluster_stats_rows.empty()) {
+    if (!req_.vector_cluster_log_files.empty()) {
         const auto type = field_spec_.field_type;
-        if (req_.cluster_stats_files.empty() ||
-            req_.cluster_stats_files.size() != req_.cluster_stats_rows.size() ||
-            field_spec_.nullable ||
+        if (field_spec_.nullable ||
             (type != DataType::VECTOR_FLOAT &&
              type != DataType::VECTOR_FLOAT16 &&
              type != DataType::VECTOR_BFLOAT16) ||
             (req_.family != index::families::kVectorMem &&
              req_.family != index::families::kVectorDisk)) {
             ThrowInfo(DataFormatBroken,
-                      "cluster stats require aligned row chunks for a non-nullable "
-                      "dense vector field");
+                      "cluster stats require a non-nullable dense vector field");
         }
     }
 
@@ -935,11 +932,10 @@ BuildSession::Materialize() {
                     materializer, make_materializer, "disk vector");
             }
             materializer->FinishPrimary();
-            if (!req_.cluster_stats_files.empty()) {
+            if (!req_.vector_cluster_log_files.empty()) {
                 materializer->SetClusterData(
                     ReadClusterStats(*file_manager_context_.chunkManagerPtr,
-                                     req_.cluster_stats_files,
-                                     req_.cluster_stats_rows,
+                                     req_.vector_cluster_log_files,
                                      req_.expected_rows));
             }
             if (materializer->RequiresEngineBuild() &&
@@ -975,11 +971,10 @@ BuildSession::Materialize() {
                 materialize_primary(
                     materializer, make_materializer, "resident vector");
             }
-            if (!req_.cluster_stats_files.empty()) {
+            if (!req_.vector_cluster_log_files.empty()) {
                 materializer->SetClusterData(
                     ReadClusterStats(*file_manager_context_.chunkManagerPtr,
-                                     req_.cluster_stats_files,
-                                     req_.cluster_stats_rows,
+                                     req_.vector_cluster_log_files,
                                      req_.expected_rows));
             }
             if (vector_side_input.has_value()) {
