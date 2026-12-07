@@ -91,7 +91,12 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 	viewSource := &msgpb.InsertRequest{NumRows: source.GetNumRows(), RowIDs: source.GetRowIDs(), Timestamps: source.GetTimestamps(), FieldsData: columns, Version: msgpb.InsertDataVersion_ColumnBased}
 	// Current Proxy deletes refer to preserved existing keys. Group their
 	// occurrences by VChannel in original delete order.
-	deleteOffsets, err := matchUpsertDeletesFiltered(ids, deletion.GetPrimaryKeys(), source.HashValues, included)
+	var deleteOffsets map[uint32][]int
+	if included == nil {
+		deleteOffsets, err = matchUpsertDeletes(ids, deletion.GetPrimaryKeys(), source.HashValues)
+	} else {
+		deleteOffsets, err = matchUpsertDeletesFiltered(ids, deletion.GetPrimaryKeys(), source.HashValues, included)
+	}
 	if err != nil {
 		return nil, err
 	}

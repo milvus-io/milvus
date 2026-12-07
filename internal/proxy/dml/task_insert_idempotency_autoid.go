@@ -166,8 +166,10 @@ func appendAutoIDCandidatesByChannels(buckets [][]int64, rowIDs []int64, primary
 	if err != nil {
 		return err
 	}
-	for i, bucket := range indexes {
-		buckets[bucket] = append(buckets[bucket], rowIDs[i])
+	for channel, selected := range groupRowsByChannel(indexes, len(channelNames)) {
+		for _, row := range selected {
+			buckets[channel] = append(buckets[channel], rowIDs[row])
+		}
 	}
 	return nil
 }

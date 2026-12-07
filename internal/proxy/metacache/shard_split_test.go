@@ -17,6 +17,7 @@
 package metacache
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -83,4 +85,47 @@ func TestPrepareCachesInitialReadEpoch(t *testing.T) {
 	image.PublishedShardTopology.ReadVchannels = nil
 	_, err = cache.GetCollectionInfo(t.Context(), "db", "c", 12)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestMetaCacheFillRetriesLoadSchemaOnRetiredShard(t *testing.T) {
+	require.False(t, IsSplitRefusalError(nil))
+	require.False(t, IsSplitRefusalError(merr.ErrCollectionNotFound))
+	require.True(t, IsSplitRefusalError(streamingstatus.NewShardFenced("retired")))
+	require.True(t, IsSplitRefusalError(streamingstatus.NewRoutingStale("stale")))
+
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+	schema := &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
+	staleDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"s"}, Schema: schema, UpdateTimestamp: 1}
+	freshDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"a", "b"}, Schema: schema, UpdateTimestamp: 2}
+	staleImage := &etcdpb.SplitRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardFenced}, {Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
+	freshImage := &etcdpb.SplitRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{"a", "b"}}}
+	info, err := NewSchemaInfo(schema)
+	require.NoError(t, err)
+	wal, client := &schemaTestWAL{}, &schemaTestClient{}
+	p := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer p.UnPatch()
+	p = mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+	defer p.UnPatch()
+	var seen []string
+	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).To(func(_ *schemaTestClient, _ context.Context, req streaming.GetSchemaVersionRequest) (*SchemaInfo, error) {
+		seen = append(seen, req.VChannel)
+		if req.VChannel == "s" {
+			return nil, streamingstatus.NewShardFenced("retired source")
+		}
+		return info, nil
+	}).Build()
+	defer p.UnPatch()
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil).Once()
+	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil).Once()
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(freshDesc, nil).Once()
+	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: freshDesc, Routing: freshImage}, nil).Once()
+
+	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
+	require.NoError(t, err)
+	require.Equal(t, []string{"s", "a"}, seen)
+	require.Equal(t, []string{"a", "b"}, coll.VChannels)
+	require.Equal(t, uint64(1), coll.ReadShardEpoch)
 }

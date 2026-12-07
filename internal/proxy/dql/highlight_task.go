@@ -22,6 +22,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -108,12 +109,13 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 		return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
 	}
 	result := &querypb.GetHighlightResponse{Status: merr.Success()}
+	refreshed := false
 	for _, task := range t.GetTasks() {
 		texts := make([][]byte, len(task.GetTexts()))
 		for i, text := range task.GetTexts() {
 			texts[i] = []byte(text)
 		}
-		response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, &streamingpb.StreamingNodeRunAnalyzerRequest{
+		req := &streamingpb.StreamingNodeRunAnalyzerRequest{
 			Placeholder: texts,
 			Source: &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
 				CollectionId: t.collectionID, Vchannel: info.VChannels[0], FieldId: task.GetFieldId(), AnalyzerNames: task.GetAnalyzerNames(), ReadSchemaVersion: t.readSchemaVersion,
@@ -123,7 +125,21 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 				QueryTextNum: int64(len(task.GetQueries())), Topks: t.GetTopks(),
 				FragmentSize: task.GetOptions().GetFragmentSize(), FragmentOffset: task.GetOptions().GetFragmentOffset(), NumOfFragments: task.GetOptions().GetNumOfFragments(),
 			}},
-		})
+		}
+		response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
+		if !refreshed && metacache.IsSplitRefusalError(err) {
+			refreshed = true
+			t.GetMetaCache().RemoveCollectionsByID(ctx, t.collectionID)
+			info, err = t.GetMetaCache().GetCollectionInfo(ctx, t.dbName, "", t.collectionID)
+			if err != nil {
+				return err
+			}
+			if len(info.VChannels) == 0 {
+				return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+			}
+			req.GetFieldAnalyzer().Vchannel = info.VChannels[0]
+			response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
+		}
 		if err != nil {
 			if status.IsCanceled(err) {
 				return err

@@ -2168,10 +2168,11 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.schema = schema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {

@@ -341,6 +341,17 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	if err != nil {
 		return nil, err
 	}
+	schemaInfo, err := loadCollectionSchema(ctx, collection)
+	if IsSplitRefusalError(err) {
+		collection, image, err = m.describeCollection(ctx, database, collectionName, collectionID)
+		if err != nil {
+			return nil, err
+		}
+		schemaInfo, err = loadCollectionSchema(ctx, collection)
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	realName := collection.Schema.GetName()
 	// the caller may have addressed the collection by an alias; cache under the
@@ -353,11 +364,6 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		return nil, err
 	}
 	queryMode := common.GetQueryMode(collection.Properties...)
-
-	schemaInfo, err := loadCollectionSchema(ctx, collection)
-	if err != nil {
-		return nil, err
-	}
 
 	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
 	if image != nil {
