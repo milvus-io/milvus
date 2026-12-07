@@ -143,10 +143,15 @@ LCMID pin is introduced. Repeated lookups do not renew retention. A replicated B
 with a reused source TxnID clears the old failed-attempt record before registering
 the new session.
 
-Definite failure records are local to the current WAL instance. Handoff discards
-these records, and recovery can discard uncommitted transactions before building
-the TxnManager. TimeTick uses the request type and retained history to classify
-a missing session.
+Startup replay reconstructs definite failures for unfinished transactions dropped by
+keepalive expiry or a scoped exclusive operation. A durable Rollback also proves
+failure when its Begin precedes the replay floor. The recovery scanner records the
+drop TimeTick and applies the same count and lifetime bounds through the startup
+TimeTick. A later Begin with a reused CDC TxnID or a durable Commit clears the
+old failure. TxnManager imports retained records in FIFO order with their original
+timestamps, skipping active sessions. Commit returns `TRANSACTION_NOT_FOUND`
+when the evidence precedes the replay floor or has been evicted and no successful
+result is retained. TimeTick handles missing sessions according to request type.
 
 - For a body or Rollback, it returns `TRANSACTION_EXPIRED` when the session is
   missing and there is no committed tombstone for the same TxnID and VChannel.

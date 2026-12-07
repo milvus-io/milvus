@@ -68,6 +68,9 @@ L:
 	}
 	snapshot = r.getSnapshot()
 	snapshot.TxnBuffer = rs.TxnBuffer()
+	if snapshot.TxnBuffer != nil && snapshot.TxnBuffer.ExpiredTxns() != nil {
+		snapshot.TxnBuffer.ExpiredTxns().Advance(lastTimeTickMessage.TimeTick())
+	}
 	snapshot.TxnTombstones = tombstones
 	logFields := []mlog.Field{
 		mlog.String("channel", recoveryStreamBuilder.Channel().String()),

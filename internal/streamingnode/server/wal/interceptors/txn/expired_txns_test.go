@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -66,36 +67,35 @@ func TestExpiredTxnRetentionBounds(t *testing.T) {
 		paramtable.Get().Reset(cfg.TxnTombstoneMaxCount.Key)
 		paramtable.Get().Reset(cfg.TxnTombstoneMaxLifetime.Key)
 	})
-	var records expiredTxns
+	var records utility.ExpiredTxns
 	start := tsoutil.ComposeTS(1000, 0)
-	records.advance(start)
-	records.add(1)
-	records.advance(tsoutil.AddPhysicalDurationOnTs(start, 500*time.Millisecond))
-	records.add(1) // Duplicate retirement must not renew the original age.
-	records.add(2)
-	records.add(3)
-	require.False(t, records.contains(1), "capacity removes the oldest result")
-	require.True(t, records.contains(2))
-	records.remove(2) // A replicated Begin may reuse a source TxnID.
-	records.add(2)
-	records.advance(start) // A regressing tick must not move the clock back.
-	records.advance(tsoutil.AddPhysicalDurationOnTs(start, 1500*time.Millisecond))
-	require.False(t, records.contains(2))
-	require.False(t, records.contains(3))
-	require.Empty(t, records.entries)
-	require.Zero(t, records.order.Len())
+	records.Advance(start)
+	records.Add(1)
+	records.Advance(tsoutil.AddPhysicalDurationOnTs(start, 500*time.Millisecond))
+	records.Add(1) // Duplicate retirement must not renew the original age.
+	records.Add(2)
+	records.Add(3)
+	require.False(t, records.Contains(1), "capacity removes the oldest result")
+	require.True(t, records.Contains(2))
+	records.Remove(2) // A replicated Begin may reuse a source TxnID.
+	records.Add(2)
+	records.Advance(start) // A regressing tick must not move the clock back.
+	records.Advance(tsoutil.AddPhysicalDurationOnTs(start, 1500*time.Millisecond))
+	require.False(t, records.Contains(2))
+	require.False(t, records.Contains(3))
+	records.ForEach(func(id message.TxnID, _ uint64) { t.Errorf("unexpected retained txn %d", id) })
 
-	var aging expiredTxns
-	aging.advance(start)
-	aging.add(1)
-	aging.advance(tsoutil.AddPhysicalDurationOnTs(start, 500*time.Millisecond))
-	aging.add(1)
-	aging.advance(tsoutil.AddPhysicalDurationOnTs(start, time.Second))
-	require.False(t, aging.contains(1), "duplicate retirement does not refresh TTL")
+	var aging utility.ExpiredTxns
+	aging.Advance(start)
+	aging.Add(1)
+	aging.Advance(tsoutil.AddPhysicalDurationOnTs(start, 500*time.Millisecond))
+	aging.Add(1)
+	aging.Advance(tsoutil.AddPhysicalDurationOnTs(start, time.Second))
+	require.False(t, aging.Contains(1), "duplicate retirement does not refresh TTL")
 	for _, disabled := range []string{cfg.TxnTombstoneMaxCount.Key, cfg.TxnTombstoneMaxLifetime.Key} {
 		require.NoError(t, paramtable.Get().Save(disabled, "0"))
-		records.add(4)
-		require.False(t, records.contains(4))
+		records.Add(4)
+		require.False(t, records.Contains(4))
 		paramtable.Get().Reset(disabled)
 	}
 }
@@ -127,7 +127,7 @@ func TestExpiredTxnEvictionAndReplicaReuse(t *testing.T) {
 	m.FailTxnAtVChannel("v1", 1)
 	replica, err = m.BeginNewTxn(ctx, message.MustAsMutableBeginTxnMessageV2(begin))
 	require.NoError(t, err)
-	require.False(t, m.expired.contains(replica.TxnContext().TxnID))
+	require.False(t, m.expired.Contains(replica.TxnContext().TxnID))
 	require.NoError(t, replica.AddNewMessage(ctx, 1))
 	replica.AddNewMessageDoneAndKeepalive(1)
 	require.NoError(t, replica.RequestCommitAndWait(ctx, 1, 1))
@@ -183,4 +183,27 @@ func TestScopeAbortDoesNotInventCommitFailure(t *testing.T) {
 		require.ErrorContains(t, err, "not found")
 		require.False(t, status.AsStreamingError(err).IsTxnExpired())
 	}
+}
+
+func TestRecoverExpiredTxns(t *testing.T) {
+	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	m := NewTxnManager(types.PChannelInfo{Name: t.Name()}, nil)
+	start := tsoutil.ComposeTS(1000, 0)
+	active, err := m.BeginNewTxn(context.Background(), newBeginTxnMessage(start, time.Second))
+	require.NoError(t, err)
+	id := active.TxnContext().TxnID
+	records := utility.NewExpiredTxns()
+	ttl := paramtable.Get().StreamingCfg.TxnTombstoneMaxLifetime.GetAsDurationByParse()
+	next := tsoutil.AddPhysicalDurationOnTs(start, ttl/2)
+	records.AddAt(id+1, start)
+	records.AddAt(id, next)
+	records.AddAt(id+2, next)
+	m.RecoverExpiredTxns(records, tsoutil.AddPhysicalDurationOnTs(start, ttl))
+	require.False(t, m.expired.Contains(id))
+	require.False(t, m.expired.Contains(id+1))
+	require.True(t, m.expired.Contains(id+2))
+	require.True(t, records.Contains(id+1), "manager aging must not mutate replay history")
+	m.CleanupTxnUntil(tsoutil.AddPhysicalDurationOnTs(next, ttl))
+	require.False(t, m.expired.Contains(id+2))
 }
