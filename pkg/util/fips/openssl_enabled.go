@@ -124,6 +124,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// Enabled reports whether Milvus was built with MILVUS_FIPS_ENABLED=ON.
+const Enabled = true
+
 const (
 	opensslConfigPath      = C.MILVUS_OPENSSL_CONFIG
 	opensslProviderVersion = C.MILVUS_FIPS_PROVIDER_VERSION
