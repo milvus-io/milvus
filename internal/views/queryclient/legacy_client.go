@@ -391,7 +391,6 @@ func (c *legacyClient) queryOnChannels(ctx context.Context, req *LegacyQueryRequ
 }
 
 func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest, chunkBytes int, vchannels []string) (*LegacyQueryResult, error) {
-
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) (queryreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.QueryStream(ctx, &ShardQueryRequest{

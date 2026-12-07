@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -65,7 +64,7 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 // ApplySplitRouting commits only the routing projection of a collection. DDL
 // broadcast locks serialize overlapping splits; other collection fields may
 // have changed since DataCoord constructed the image.
-func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *messagespb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
+func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *etcdpb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
 	var oldView, newView *metacache.CollectionInfo
 	defer func() {
 		if newView.IsCreated() {
@@ -122,17 +121,21 @@ func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, 
 	if err := mt.catalog.AlterCollection(ctx, coll, next, metastore.MODIFY, next.UpdateTimestamp, false); err != nil {
 		return nil, err
 	}
-	beforeChannels := typeutil.NewSet(coll.VirtualChannelNames...)
-	afterChannels := typeutil.NewSet(next.VirtualChannelNames...)
 	stats := channel.StaticPChannelStatsManager.MustGet()
-	for name := range beforeChannels {
-		if !afterChannels.Contain(name) {
-			stats.RemoveVChannel(name)
+	if image == nil {
+		stats.RemoveVChannel(source)
+	} else {
+		beforeChannels := typeutil.NewSet(coll.VirtualChannelNames...)
+		afterChannels := typeutil.NewSet(next.VirtualChannelNames...)
+		for name := range beforeChannels {
+			if !afterChannels.Contain(name) {
+				stats.RemoveVChannel(name)
+			}
 		}
-	}
-	for name := range afterChannels {
-		if !beforeChannels.Contain(name) {
-			stats.AddVChannel(name)
+		for name := range afterChannels {
+			if !beforeChannels.Contain(name) {
+				stats.AddVChannel(name)
+			}
 		}
 	}
 	oldView, _ = mt.collViews.Get(collectionID)
@@ -141,7 +144,7 @@ func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, 
 	return newView, nil
 }
 
-func (c *DDLCallback) applySplitAck(ctx context.Context, msg message.BasicMessage, id int64, source string, image *messagespb.SplitRoutingImage, ts, ackTick uint64) error {
+func (c *DDLCallback) applySplitAck(ctx context.Context, msg message.BasicMessage, id int64, source string, image *etcdpb.SplitRoutingImage, ts, ackTick uint64) error {
 	coll, err := c.meta.ApplySplitRouting(ctx, id, source, image, ts)
 	if err != nil || coll == nil {
 		return err

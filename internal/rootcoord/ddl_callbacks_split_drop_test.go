@@ -59,8 +59,10 @@ func TestDropSplitUsesEachLocalWALResult(t *testing.T) {
 	raw := message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{CollectionId: 19}).
 		WithBody(&msgpb.DropCollectionRequest{CollectionID: 19, CollectionName: "split", DbName: "db"}).
 		WithBroadcast(channels).MustBuildBroadcast()
-	result := message.BroadcastResultDropCollectionMessageV1{Message: message.MustAsBroadcastDropCollectionMessageV1(raw),
-		Results: map[string]*message.AppendResult{channels[0]: {TimeTick: 51}, channels[1]: {TimeTick: 49}, channels[2]: {TimeTick: 92}}}
+	result := message.BroadcastResultDropCollectionMessageV1{
+		Message: message.MustAsBroadcastDropCollectionMessageV1(raw),
+		Results: map[string]*message.AppendResult{channels[0]: {TimeTick: 51}, channels[1]: {TimeTick: 49}, channels[2]: {TimeTick: 92}},
+	}
 	// If the coordinator loses the request before the ordinary broadcast is
 	// durable, Drop has made no persistent change to the running split.
 	beforeSave := merr.WrapErrServiceUnavailableMsg("broadcast task was not persisted")

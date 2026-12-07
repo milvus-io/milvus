@@ -40,7 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -772,31 +772,142 @@ func TestDescribeCollection_SchemaMatchesDeepCopy(t *testing.T) {
 func TestApplySplitRoutingPersistsAndPreservesCollection(t *testing.T) {
 	catalog := mocks.NewRootCoordCatalog(t)
 	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
 	coll := newViewTestCollection()
-	coll.VirtualChannelNames = []string{"source"}
+	coll.VirtualChannelNames = []string{src}
 	coll.PhysicalChannelNames = []string{"p0"}
 	coll.ShardsNum = 1
 	mt.setCollectionLocked(coll)
-	image := &messagespb.SplitRoutingImage{ShardModulus: 2, NextVchannelIndex: 3, VirtualChannelNames: []string{"source", "t1", "t2"}, PhysicalChannelNames: []string{"p0", "p1", "p2"}, ShardInfos: []*pb.CollectionShardInfo{{State: pb.ShardState_ShardFenced}, {Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &pb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{"t1", "t2"}}}
-	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Twice()
-	view, err := mt.ApplySplitRouting(t.Context(), viewTestCollID, "source", image, 120)
+	stats := channel.StaticPChannelStatsManager.MustGet()
+	stats.AddVChannel(src)
+	require.ElementsMatch(t, []string{"p0"}, stats.PChannels())
+
+	image := &pb.SplitRoutingImage{
+		ShardModulus:           2,
+		NextVchannelIndex:      3,
+		VirtualChannelNames:    []string{src, t1, t2},
+		PhysicalChannelNames:   []string{"p0", "p1", "p2"},
+		ShardInfos:             []*pb.CollectionShardInfo{{State: pb.ShardState_ShardFenced}, {Residues: []uint32{0}}, {Residues: []uint32{1}}},
+		PublishedShardTopology: &pb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{t1, t2}},
+	}
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Times(4)
+	// Prepare -> Abort removes prepared target channels from PChannelStatsManager.
+	prepImage := &pb.SplitRoutingImage{
+		ShardModulus:         2,
+		NextVchannelIndex:    3,
+		VirtualChannelNames:  []string{src, t1, t2},
+		PhysicalChannelNames: []string{"p0", "p1", "p2"},
+		ShardInfos: []*pb.CollectionShardInfo{
+			{State: pb.ShardState_ShardPreparingSplit},
+			{State: pb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: src, Residues: []uint32{0}},
+			{State: pb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: src, Residues: []uint32{1}},
+		},
+		PublishedShardTopology: &pb.PublishedShardTopology{ReadVchannels: []string{src}},
+	}
+	_, err := mt.ApplySplitRouting(t.Context(), viewTestCollID, src, prepImage, 110)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, nil, 112)
+	require.ErrorContains(t, err, "retiring shard")
+
+	rollbackImage := &pb.SplitRoutingImage{
+		NextVchannelIndex:      3,
+		VirtualChannelNames:    []string{src},
+		PhysicalChannelNames:   []string{"p0"},
+		PublishedShardTopology: &pb.PublishedShardTopology{ReadVchannels: []string{src}},
+	}
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, rollbackImage, 115)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"p0"}, stats.PChannels())
+
+	// Unknown collection, unknown shard, and misaligned channel arrays are handled safely.
+	nilView, err := mt.ApplySplitRouting(t.Context(), 99999, src, image, 118)
+	require.NoError(t, err)
+	require.Nil(t, nilView)
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, "unknown", nil, 118)
+	require.ErrorContains(t, err, "retiring unknown shard")
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, &pb.SplitRoutingImage{VirtualChannelNames: []string{src}}, 118)
+	require.ErrorContains(t, err, "channel counts differ")
+
+	view, err := mt.ApplySplitRouting(t.Context(), viewTestCollID, src, image, 120)
 	require.NoError(t, err)
 	require.Equal(t, viewTestDBName, view.DatabaseName)
 	now := mt.collID2Meta[viewTestCollID]
 	require.Equal(t, coll.Properties, now.Properties)
 	require.Equal(t, image.PublishedShardTopology, now.PublishedShardTopology)
-	require.Equal(t, pb.ShardState_ShardFenced, now.ShardInfos["source"].State)
-	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, "source", nil, 125)
+	require.Equal(t, pb.ShardState_ShardFenced, now.ShardInfos[src].State)
+	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
+
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, nil, 125)
 	require.NoError(t, err)
-	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos["source"].State)
-	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, "source", image, 120)
+	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos[src].State)
+	require.ElementsMatch(t, []string{"p1", "p2"}, stats.PChannels(), "retiring source shard must release its VChannel from PChannelStatsManager")
+
+	// Retrying retirement is idempotent, and stale pre-retire images do not resurrect retired shards.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, nil, 126)
 	require.NoError(t, err)
-	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos["source"].State)
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, src, image, 120)
+	require.NoError(t, err)
+	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos[src].State)
 }
+
+func TestTruncateCollectionWithRetiredShardAndStatsRecovery(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	coll := newViewTestCollection()
+	coll.VirtualChannelNames = []string{src, t1, t2}
+	coll.PhysicalChannelNames = []string{"p0", "p1", "p2"}
+	coll.ShardsNum = 2
+	coll.ShardModulus = 2
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.CollectionOnTruncatingKey, Value: "true"})
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: pb.ShardState_ShardRetired, LastTruncateTimeTick: 40},
+		t1:  {PChannelName: "p1", VChannelName: t1, State: pb.ShardState_ShardNormal, Residues: []uint32{0}, LastTruncateTimeTick: 40},
+		t2:  {PChannelName: "p2", VChannelName: t2, State: pb.ShardState_ShardNormal, Residues: []uint32{1}, LastTruncateTimeTick: 40},
+	}
+	mt.setCollectionLocked(coll)
+
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
+	truncateMsg := message.MustAsBroadcastTruncateCollectionMessageV2(
+		message.NewTruncateCollectionMessageBuilderV2().
+			WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: viewTestCollID}).
+			WithBody(&message.TruncateCollectionMessageBody{}).
+			WithBroadcast(coll.DDLChannels()).
+			MustBuildBroadcast(),
+	)
+	err := mt.TruncateCollection(t.Context(), message.BroadcastResultTruncateCollectionMessageV2{
+		Message: truncateMsg,
+		Results: map[string]*message.AppendResult{
+			t1: {TimeTick: 910},
+			t2: {TimeTick: 920},
+		},
+	})
+	require.NoError(t, err)
+	updated := mt.collID2Meta[viewTestCollID]
+	require.EqualValues(t, 40, updated.ShardInfos[src].LastTruncateTimeTick)
+	require.EqualValues(t, 910, updated.ShardInfos[t1].LastTruncateTimeTick)
+	require.EqualValues(t, 920, updated.ShardInfos[t2].LastTruncateTimeTick)
+
+	// Startup reload must also exclude retired shards from StaticPChannelStatsManager.
+	catalog.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
+		{ID: 1, Name: util.DefaultDBName},
+		{ID: viewTestDBID, Name: viewTestDBName},
+	}, nil).Once()
+	catalog.EXPECT().ListCollectionsForRecovery(mock.Anything, mock.Anything, mock.Anything).Return(map[int64][]*model.Collection{
+		viewTestDBID: {updated.Clone()},
+	}, nil).Once()
+	catalog.EXPECT().ListAliases(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Times(3)
+	catalog.EXPECT().ListFileResource(mock.Anything).Return([]*internalpb.FileResourceInfo{}, uint64(1), nil).Once()
+	channel.ResetStaticPChannelStatsManager()
+	require.NoError(t, mt.reload())
+	require.ElementsMatch(t, []string{"p1", "p2"}, channel.StaticPChannelStatsManager.MustGet().PChannels())
+}
+
 func TestActivateSplitRequiresAllAcknowledgments(t *testing.T) {
 	control := funcutil.GetControlChannel("test")
 	channels := []string{"s", "a", "b", control}
-	msg := message.MustAsBroadcastActivateSplitMessageV2(message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, FenceTimeTick: 1, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).WithBody(&message.ActivateSplitMessageBody{RoutingPostImage: &messagespb.SplitRoutingImage{}}).WithBroadcast(channels).MustBuildBroadcast())
+	msg := message.MustAsBroadcastActivateSplitMessageV2(message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, FenceTimeTick: 1, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).WithBody(&message.ActivateSplitMessageBody{RoutingPostImage: &pb.SplitRoutingImage{}}).WithBroadcast(channels).MustBuildBroadcast())
 	for _, missing := range channels {
 		acks := map[string]*message.AppendResult{}
 		for _, ch := range channels {

@@ -87,7 +87,6 @@ func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (r
 }
 
 func (c *viewQueryClientImpl) searchOnChannels(ctx context.Context, req *SearchRequest, vchannels []string) (*SearchResult, error) {
-
 	// Build reranker (nil if no reranking needed).
 	rnk, err := c.rerankerBuilder.Build(ctx, &reranker.BuildRequest{
 		CollectionID:   req.Req.CollectionID,
@@ -186,7 +185,6 @@ func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (res
 }
 
 func (c *viewQueryClientImpl) queryOnChannels(ctx context.Context, req *QueryRequest, vchannels []string) (*QueryResult, error) {
-
 	// Build renderer (no reranker for Query).
 	rnd, err := c.rendererBuilder.Build(ctx, &renderer.BuildRequest{
 		CollectionID: req.Req.CollectionID,

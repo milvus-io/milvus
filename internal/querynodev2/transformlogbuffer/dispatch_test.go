@@ -243,7 +243,7 @@ func TestDispatchReplaysTransformPayload(t *testing.T) {
 			got = proto.Clone(entry).(*streamingpb.TransformLogEntry)
 			return original(s, ctx, entry)
 		}).Build()
-		registration, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v"})
+		registration, err := buffer.RegisterSegment(ctx, "v", &fakeSegment{id: 1, vchannel: "v"})
 		require.NoError(t, err)
 		defer registration.Unregister()
 		require.NoError(t, registration.WaitCatchup(ctx))

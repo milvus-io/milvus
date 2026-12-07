@@ -20,6 +20,7 @@ func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *
 		return c.statisticsOnChannels(ctx, collectionID, req, barrierMVCC, vchannels)
 	})
 }
+
 func (c *legacyClient) statisticsOnChannels(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64, vchannels []string) (int64, error) {
 	counts := make([]int64, len(vchannels))
 	group, groupCtx := errgroup.WithContext(ctx)

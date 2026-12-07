@@ -182,7 +182,7 @@ func TestStatisticsDiscardsPartialCountWhenTopologyRefreshCannotFinish(t *testin
 	for _, cancelOnRefresh := range []bool{false, true} {
 		name := "Describe failed"
 		if cancelOnRefresh {
-			name = "caller cancelled after Describe"
+			name = "caller canceled after Describe"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
