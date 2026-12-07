@@ -41,6 +41,7 @@ func TestCatalogCheckpointLifecycleOnTiKV(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	const pchannel = "p1"
+	catalog = claimWriter(t, catalog, pchannel, 1)
 
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, pchannel, &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 1, Term: 1},
@@ -63,8 +64,8 @@ func TestCatalogCheckpointLifecycleOnTiKV(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), checkpoint.GetTimeTick())
 
-	// a successor takes the pchannel over with a newer term
-	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, pchannel, &metastore.WALRecoverySnapshot{
+	successor := claimWriter(t, catalog, pchannel, 2)
+	require.NoError(t, successor.SaveRecoverySnapshot(ctx, pchannel, &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 2, Term: 2},
 	}))
 	err = catalog.SaveRecoverySnapshot(ctx, pchannel, &metastore.WALRecoverySnapshot{

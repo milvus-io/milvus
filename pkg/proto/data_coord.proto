@@ -1432,7 +1432,9 @@ message CopySegmentResult {
 
   // Present on workers that rewrote (or proved empty) the copied manifest's
   // index section. The build IDs are the entries actually published there.
-  // Absence identifies an older worker and requires DataCoord read-back.
+  // Absence identifies an older worker and requires target-manifest readback.
+  // Nonempty acknowledged index sections also require readback; only an
+  // explicitly acknowledged empty section can skip it.
   optional bool manifest_index_rewritten = 11;
   repeated int64 manifest_index_build_ids = 12;
   FieldLogicalSizes field_logical_sizes = 13;
@@ -2397,7 +2399,7 @@ enum ExportSnapshotJobState {
   ExportSnapshotJobPublishing = 5;
 }
 
-// ExportSnapshotJob is the constant-size durable record owned by DataCoord.
+// ExportSnapshotJob stores frozen inputs and publication state, never file lists.
 // external_spec is retained only while the job is non-terminal.
 message ExportSnapshotJob {
   int64 job_id = 1;
@@ -2422,6 +2424,10 @@ message ExportSnapshotJob {
   string snapshot_metadata_uri = 20;
   int64 pin_id = 21;
   int64 total_bytes = 22;
+  SnapshotExportCopyRequest copy_request = 23;
+  bool copy_plan_complete = 24;
+  int64 copy_segment_count = 25;
+  int64 copy_segments_per_task = 26;
 }
 
 message ExportSnapshotJobInfo {
@@ -2512,4 +2518,45 @@ message GetDataViewRetentionResponse {
   repeated int64 collection_ids = 2 [packed = true];
   repeated uint32 vchannel_indices = 3 [packed = true];
   repeated uint64 transform_start_after_timeticks = 4 [packed = true];
+}
+
+// One durable segment-range copy task. Results persist only at completion.
+message SnapshotExportCopyTask {
+  int64 task_id = 1;
+  int64 node_id = 2;
+  int64 segment_start = 3;
+  int64 segment_end = 4;
+  SnapshotExportCopyResponse result = 5;
+  bool retired = 6;
+}
+
+message SnapshotExportCopyRequest {
+  string cluster_id = 1;
+  int64 job_id = 2;
+  int64 task_id = 3;
+  uint64 deadline_time = 4;
+  index.StorageConfig source_storage_config = 5;
+  string target_uri = 6; // UUID-namespaced job root, shared by all range tasks.
+  string external_spec = 7;
+  string snapshot_metadata_path = 8;
+  int64 snapshot_id = 9;
+  int64 collection_id = 10;
+  int64 segment_start = 11;
+  int64 segment_end = 12;
+  // Scheduler weight frozen by DataCoord; zero defaults to one slot.
+  int64 task_slot = 13;
+}
+
+message SnapshotExportCopyResponse {
+  common.Status status = 1;
+  int64 task_id = 2;
+  ImportTaskStateV2 state = 3;
+  string reason = 4;
+  int64 copied_files = 5;
+  int64 copied_bytes = 6;
+  int64 total_files = 7;
+  // BuildIDs accounted for by this shard when exporting a summary-mode snapshot.
+  repeated int64 resolved_build_ids = 8;
+  // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
+  repeated int64 retired_build_ids = 9;
 }

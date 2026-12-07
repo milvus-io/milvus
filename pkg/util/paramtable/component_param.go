@@ -91,7 +91,7 @@ const (
 	DefaultLoadNumThreadRatio            = 8.0
 	DefaultBeamWidthRatio                = 4.0
 	MaxClusterIDBits                     = 3
-	defaultTakeForOutputResultCountLimit = "10000"
+	defaultTakeForOutputResultCountLimit = "1000000"
 )
 
 // ComponentParam is used to quickly and easily access all components' configurations.
@@ -180,11 +180,10 @@ func (p *ComponentParam) init(bt *BaseTable) {
 	p.QueryNodeCfg.init(bt, &p.LocalStorageCfg)
 	p.DataCoordCfg.init(bt)
 	p.CommonCfg.UseLoonFFI = ParamItem{
-		Key:           "common.storage.useLoonFFI",
-		Version:       "2.6.7",
-		DefaultValue:  "true",
-		forbiddenWhen: &p.DataCoordCfg.SegmentIndexSummariesEnabled,
-		Export:        true,
+		Key:          "common.storage.useLoonFFI",
+		Version:      "2.6.7",
+		DefaultValue: "true",
+		Export:       true,
 	}
 	p.CommonCfg.UseLoonFFI.Init(bt.mgr)
 	p.DataNodeCfg.init(bt)
@@ -3442,7 +3441,7 @@ please adjust in embedded Milvus: false`,
 	p.ReplicaSelectionPolicy = ParamItem{
 		Key:          "proxy.replicaSelectionPolicy",
 		Version:      "2.3.0",
-		DefaultValue: "look_aside",
+		DefaultValue: "latency_weighted",
 		Doc:          "Replica selection policy: round_robin, look_aside, refined_look_aside, or latency_weighted. Live changes apply to new shard requests. QueryView uses its existing round-robin router unless latency_weighted is selected.",
 		Export:       true,
 	}
@@ -3461,7 +3460,7 @@ please adjust in embedded Milvus: false`,
 	p.LatencyWeightedMinShare.Init(base.mgr)
 
 	p.HedgingEnabled = ParamItem{
-		Key: "proxy.hedging.enabled", DefaultValue: "false", Version: "3.0.0",
+		Key: "proxy.hedging.enabled", DefaultValue: "true", Version: "3.0.0",
 		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.", Export: true,
 	}
 	p.HedgingEnabled.Init(base.mgr)
@@ -3798,7 +3797,7 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
@@ -6051,9 +6050,10 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0",
+		DefaultValue: "0.15",
 		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
 A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
+Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
 0 disables the limit: a task waits until it is executed or its deadline passes.`,
 		Export: true,
 	}
@@ -6958,17 +6958,12 @@ type dataCoordConfig struct {
 	// Index related configuration
 	IndexMemSizeEstimateMultiplier      ParamItem `refreshable:"true"`
 	IndexStorePathVersion               ParamItem `refreshable:"true"`
-	SegmentIndexSummariesEnabled        ParamItem `refreshable:"false"`
 	WriteSegmentIndexToManifest         ParamItem `refreshable:"false"`
 	SegmentIndexManifestLoadConcurrency ParamItem `refreshable:"false"`
 	ManifestIndexBackfillEnabled        ParamItem `refreshable:"false"`
 	ManifestIndexBackfillInterval       ParamItem `refreshable:"true"`
 	ManifestIndexBackfillBatchSize      ParamItem `refreshable:"true"`
 	ManifestIndexBackfillConcurrency    ParamItem `refreshable:"true"`
-	ManifestIndexRollbackEnabled        ParamItem `refreshable:"false"`
-	ManifestIndexRollbackInterval       ParamItem `refreshable:"true"`
-	ManifestIndexRollbackBatchSize      ParamItem `refreshable:"true"`
-	ManifestIndexRollbackConcurrency    ParamItem `refreshable:"true"`
 	HybridIndexLowCardinalityIndexType  ParamItem `refreshable:"true"`
 	HybridIndexHighCardinalityIndexType ParamItem `refreshable:"true"`
 
@@ -7014,7 +7009,8 @@ type dataCoordConfig struct {
 	SnapshotMaxCompactionProtectionSeconds ParamItem `refreshable:"true"`
 	SnapshotRestorePinTTLSeconds           ParamItem `refreshable:"true"`
 	SnapshotCrossBucketEndpointAllowlist   ParamItem `refreshable:"true"`
-	SnapshotExportCopyConcurrency          ParamItem `refreshable:"true"`
+	SnapshotTaskSlotUsage                  ParamItem `refreshable:"true"`
+	SnapshotExportCopyConcurrency          ParamItem `refreshable:"true"` // Deprecated: No longer used.
 	SnapshotExportJobTimeout               ParamItem `refreshable:"true"`
 	SnapshotExportJobRetention             ParamItem `refreshable:"true"`
 	SnapshotExportMaxConcurrentJobs        ParamItem `refreshable:"true"`
@@ -7105,6 +7101,7 @@ type dataCoordConfig struct {
 	TaskResourceAnalyzeMemoryFactor      ParamItem `refreshable:"true"`
 	TaskResourceImportMemoryFactor       ParamItem `refreshable:"true"`
 	TaskResourceMinTaskMemory            ParamItem `refreshable:"true"`
+	TaskResourceCopySegmentMemory        ParamItem `refreshable:"true"`
 	TaskResourceExternalRefreshMemory    ParamItem `refreshable:"true"`
 
 	EnableSortCompaction       ParamItem `refreshable:"true"`
@@ -7789,21 +7786,13 @@ Layout 1 is additionally gated on no QueryNode still reporting an older release 
 	}
 	p.IndexStorePathVersion.Init(base.mgr)
 
-	p.SegmentIndexSummariesEnabled = ParamItem{
-		Key: "dataCoord.index.segmentIndexSummariesEnabled", Version: "3.0.0", DefaultValue: "false", Forbidden: true,
-		Doc: "Use SegmentInfo summaries and on-demand manifest reads instead of resident completed index records. New empty clusters only; the first startup choice is durable and cannot be changed. Requires common.storage.useLoonFFI=true, manifest index publication and no index migration/rollback. Incompatible snapshot restores are rejected.", Export: true,
-	}
-	p.SegmentIndexSummariesEnabled.Init(base.mgr)
-
 	p.WriteSegmentIndexToManifest = ParamItem{
-		Key:           "dataCoord.index.writeSegmentIndexToManifest",
-		Version:       "3.0.0",
-		DefaultValue:  "true",
-		forbiddenWhen: &p.SegmentIndexSummariesEnabled,
-		Doc: `Whether completed StorageV3 index artifacts are published in segment manifests. On by default: successful builds with artifact files publish a new manifest revision, which advances the DataView and drives QueryView resource preparation; that commit atomically deletes the corresponding Finished etcd row. Unissued, InProgress, Failed, fake-finished, and other task states remain in etcd. Off keeps the legacy etcd-only path, which does not drive QueryView index refresh. StorageV1/V2 always use etcd.
-New StorageV3 builds also write artifacts under the segment manifest base/_index/<build>/<version> (path version 2). Upgrade all workers and QueryNodes before enabling. Old-layout tasks keep their original etcd publication mode; external index paths are never added.
-The setting applies when a build task is created. Existing builds keep their persisted mode across switches and restarts: path version 2 publishes to manifests, while versions 0/1 finish in etcd. Published records remain recoverable through the segment's manifest_has_index marker.
-The value must be exactly true or false. A value that does not parse as a boolean, such as yes, is silently read as false, i.e. the legacy etcd behavior.`,
+		Key:          "dataCoord.index.writeSegmentIndexToManifest",
+		Version:      "3.0.0",
+		DefaultValue: "true",
+		Doc: `Publish new StorageV3 index builds as SegmentInfo summaries and keep their file lists in segment manifests. Requires Loon FFI.
+New StorageV3 tasks select path version 2 under the segment's _index directory. Tasks keep the layout selected at creation across restarts. Disabling publication directs new tasks to etcd. Existing summaries remain readable.
+Keep the switch disabled during a mixed-binary rollout. Enable it after upgrading all coordinators, DataNodes and QueryNodes. StorageV1/V2 and historical local files that require relocation remain catalog-backed.`,
 		Export: true,
 	}
 	p.WriteSegmentIndexToManifest.Init(base.mgr)
@@ -7815,22 +7804,18 @@ The value must be exactly true or false. A value that does not parse as a boolea
 		Formatter: func(v string) string {
 			return strconv.Itoa(min(256, max(1, getAsInt(v))))
 		},
-		Doc: `Concurrency of StorageV3 manifest index reads during startup and snapshot restore. Reads await asynchronous transaction callbacks in Go. Values are clamped to [1, 256], and the coordinator read limit is also capped by positive minio.maxConnections values. Restore assembly and verification share the same budget.
-Startup continuously schedules bounded concurrent reads and retries failed reads per segment. An exhausted read or invalid manifest fails startup without replaying successful reads through the metastore retry loop. Recovery follows the durable manifest_has_index marker independently of the current write-mode switch.`,
+		Doc:    `Concurrency of on-demand StorageV3 manifest index reads. Values are clamped to [1, 256] and capped by positive minio.maxConnections values. Load, restore and GC share this budget.`,
 		Export: true,
 	}
 	p.SegmentIndexManifestLoadConcurrency.Init(base.mgr)
 
 	p.ManifestIndexBackfillEnabled = ParamItem{
-		Key:           "dataCoord.index.manifestIndexBackfill.enabled",
-		Version:       "3.0.1",
-		DefaultValue:  "false",
-		forbiddenWhen: &p.SegmentIndexSummariesEnabled,
-		Doc: `Whether DataCoord migrates historical finished StorageV3 SegmentIndex catalog rows into segment manifests. This is an operator-controlled, restart-scoped migration and is inert unless dataCoord.index.writeSegmentIndexToManifest is also true.
-Artifact files are copied with object-storage server-side Copy into the segment _index directory before publication; local-storage layout migration is unsupported. Copies run concurrently under a shared storage I/O budget.
-Each eligible record is moved through the ordinary segment manifest commit: the new manifest pointer, manifest_has_index marker, and deletion of the old catalog row land in one transaction. No separate index-prune phase is required. Failed, in-flight, fake-finished, deleted, StorageV1/V2, and L0 records remain on their existing lifecycle paths.
-Enable only after all DataCoord replicas, workers and QueryNodes support path version 2 and manifest-index reload. Migrated rows are not recreated when this switch is disabled, so rolling DataCoord back to an older version is unsupported after migration starts.
-Watch milvus_datacoord_manifest_index_backfill_pending_records. Zero means no eligible historical catalog row remains; mixed manifest and etcd placement is safe while the migration is still running.`,
+		Key:          "dataCoord.index.manifestIndexBackfill.enabled",
+		Version:      "3.0.1",
+		DefaultValue: "false",
+		Doc: `Migrate eligible finished StorageV3 index catalog rows into segment manifests and summaries. Requires effective dataCoord.index.writeSegmentIndexToManifest.
+Restart DataCoord to start an inspector that was disabled at startup. A running inspector checks both settings before each scan.
+Migrated indexes remain readable when backfill is disabled. Historical local artifacts that require file relocation remain catalog-backed.`,
 		Export: true,
 	}
 	p.ManifestIndexBackfillEnabled.Init(base.mgr)
@@ -7880,32 +7865,6 @@ Watch milvus_datacoord_manifest_index_backfill_pending_records. Zero means no el
 		Export: true,
 	}
 	p.ManifestIndexBackfillConcurrency.Init(base.mgr)
-
-	p.ManifestIndexRollbackEnabled = ParamItem{
-		Key: "dataCoord.index.manifestIndexRollback.enabled", Version: "3.0.1", DefaultValue: "false",
-		forbiddenWhen: &p.SegmentIndexSummariesEnabled,
-		Doc: `Copy StorageV3 path-version-2 index files to index_v1 with object-storage server-side Copy, then atomically restore etcd records with path version 1 and remove their manifest entries. Source files remain retained for readers and snapshots. Local-storage layout migration is unsupported. This restart-scoped switch overrides forward backfill and creation of new manifest index tasks; already-created version-2 tasks still finish in manifests and are then eligible for rollback.
-Only in-memory manifest-resident records are migrated. Untracked manifest entries remain owned by GC. Readiness reports that the current record backlog is empty; later records wake the inspector.`,
-		Export: true,
-	}
-	p.ManifestIndexRollbackEnabled.Init(base.mgr)
-	p.ManifestIndexRollbackInterval = ParamItem{
-		Key: "dataCoord.index.manifestIndexRollback.interval", Version: "3.0.1", DefaultValue: "60",
-		Doc: "Seconds between rollback scans while manifest-resident records remain. Scans stop after readiness and resume on manifest-resident record notifications. Nonpositive durations use 60 seconds.", Export: true,
-	}
-	p.ManifestIndexRollbackInterval.Init(base.mgr)
-	p.ManifestIndexRollbackBatchSize = ParamItem{
-		Key: "dataCoord.index.manifestIndexRollback.batchSize", Version: "3.0.1", DefaultValue: "1000",
-		Formatter: func(v string) string { return strconv.Itoa(max(1, getAsInt(v))) },
-		Doc:       "Maximum segments visited per rollback scan. Each visit restores at most maxEtcdTxnNum-1 indexes atomically.", Export: true,
-	}
-	p.ManifestIndexRollbackBatchSize.Init(base.mgr)
-	p.ManifestIndexRollbackConcurrency = ParamItem{
-		Key: "dataCoord.index.manifestIndexRollback.concurrency", Version: "3.0.1", DefaultValue: "8",
-		Formatter: func(v string) string { return strconv.Itoa(min(256, max(1, getAsInt(v)))) },
-		Doc:       "Maximum segments processed concurrently during rollback, clamped to [1, 256].", Export: true,
-	}
-	p.ManifestIndexRollbackConcurrency.Init(base.mgr)
 
 	p.HybridIndexLowCardinalityIndexType = ParamItem{
 		Key:          "dataCoord.index.hybridIndex.lowCardinalityIndexType",
@@ -8238,12 +8197,27 @@ Only in-memory manifest-resident records are migrated. Untracked manifest entrie
 	}
 	p.SnapshotCrossBucketEndpointAllowlist.Init(base.mgr)
 
+	p.SnapshotTaskSlotUsage = ParamItem{
+		Key:          "dataCoord.snapshot.taskSlotUsage",
+		Version:      "3.0.7",
+		DefaultValue: "1",
+		Doc:          "Scheduler slots per snapshot export/restore task, frozen at creation.",
+		Formatter: func(v string) string {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return "1"
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.SnapshotTaskSlotUsage.Init(base.mgr)
+
 	p.SnapshotExportCopyConcurrency = ParamItem{
 		Key:          "dataCoord.snapshot.exportCopyConcurrency",
 		Version:      "2.6.15",
 		DefaultValue: "16",
-		Doc: "Maximum concurrent provider-side object copy requests for ExportSnapshot. " +
-			"Invalid or non-positive values are coerced to the default value 16.",
+		Doc:          "Deprecated: No longer used. Use dataNode.snapshot.copyConcurrencyPerCPUCore for node-wide snapshot copy concurrency.",
 		Formatter: func(v string) string {
 			parsed, err := strconv.Atoi(v)
 			if err != nil || parsed <= 0 {
@@ -8859,7 +8833,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.MaxSegmentsPerCopyTask = ParamItem{
 		Key:          "dataCoord.import.maxSegmentsPerCopyTask",
 		Version:      "2.5.0",
-		Doc:          "Maximum number of segments that can be grouped into a single copy task during snapshot restore.",
+		Doc:          "Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.",
 		DefaultValue: "100",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -9187,6 +9161,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.TaskResourceMinTaskMemory.Init(base.mgr)
 
+	p.TaskResourceCopySegmentMemory = ParamItem{
+		Key:          "dataCoord.taskResource.copySegmentMemory",
+		Version:      "3.0.7",
+		DefaultValue: "1g",
+		Doc:          "Memory budget per snapshot export or restore copy task.",
+		Export:       false,
+	}
+	p.TaskResourceCopySegmentMemory.Init(base.mgr)
+
 	p.TaskResourceExternalRefreshMemory = ParamItem{
 		Key:          "dataCoord.taskResource.externalRefreshMemory",
 		Version:      "3.0.1",
@@ -9361,16 +9344,17 @@ type dataNodeConfig struct {
 	ChannelWorkPoolSize ParamItem `refreshable:"true"`
 
 	// import
-	ImportConcurrencyPerCPUCore     ParamItem `refreshable:"true"`
-	MaxImportFileSizeInGB           ParamItem `refreshable:"true"`
-	ImportBaseBufferSize            ParamItem `refreshable:"true"`
-	ImportDeleteBufferSize          ParamItem `refreshable:"true"`
-	ReshardSpillMaxStreams          ParamItem `refreshable:"false"`
-	ImportMemoryLimitPercentage     ParamItem `refreshable:"true"`
-	ImportMaxWriteRetryAttempts     ParamItem `refreshable:"true"`
-	ImportWriteRetryInitialInterval ParamItem `refreshable:"true"`
-	ImportWriteRetryMaxInterval     ParamItem `refreshable:"true"`
-	ImportCopyObjectTimeout         ParamItem `refreshable:"true"`
+	ImportConcurrencyPerCPUCore       ParamItem `refreshable:"true"`
+	MaxImportFileSizeInGB             ParamItem `refreshable:"true"`
+	ImportBaseBufferSize              ParamItem `refreshable:"true"`
+	ImportDeleteBufferSize            ParamItem `refreshable:"true"`
+	ReshardSpillMaxStreams            ParamItem `refreshable:"false"`
+	ImportMemoryLimitPercentage       ParamItem `refreshable:"true"`
+	ImportMaxWriteRetryAttempts       ParamItem `refreshable:"true"`
+	ImportWriteRetryInitialInterval   ParamItem `refreshable:"true"`
+	ImportWriteRetryMaxInterval       ParamItem `refreshable:"true"`
+	ImportCopyObjectTimeout           ParamItem `refreshable:"true"`
+	SnapshotCopyConcurrencyPerCPUCore ParamItem `refreshable:"false"`
 
 	// Compaction
 	L0BatchMemoryRatio        ParamItem `refreshable:"true"`
@@ -9769,6 +9753,22 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	}
 	p.ImportCopyObjectTimeout.Init(base.mgr)
 
+	p.SnapshotCopyConcurrencyPerCPUCore = ParamItem{
+		Key:          "dataNode.snapshot.copyConcurrencyPerCPUCore",
+		Version:      "3.0.7",
+		DefaultValue: "8",
+		Doc:          "Node-wide concurrent snapshot export/restore copy permits per CPU core.",
+		Formatter: func(v string) string {
+			n, err := strconv.ParseInt(v, 10, 32)
+			if err != nil || n <= 0 {
+				return "8"
+			}
+			return v
+		},
+		Export: false,
+	}
+	p.SnapshotCopyConcurrencyPerCPUCore.Init(base.mgr)
+
 	p.L0BatchMemoryRatio = ParamItem{
 		Key:          "dataNode.compaction.levelZeroBatchMemoryRatio",
 		Version:      "2.4.0",
@@ -10077,7 +10077,6 @@ type streamingConfig struct {
 	WALBalancerBackoffMultiplier      ParamItem `refreshable:"true"`
 	WALBalancerBackoffMaxInterval     ParamItem `refreshable:"true"`
 	WALBalancerOperationTimeout       ParamItem `refreshable:"true"`
-	WALBalancerNodeLostGracePeriod    ParamItem `refreshable:"true"`
 
 	// balancer Policy
 	WALBalancerPolicyName                               ParamItem `refreshable:"true"`
@@ -10299,18 +10298,6 @@ If the operation exceeds this timeout, it will be canceled.`,
 		Export:       true,
 	}
 	p.WALBalancerOperationTimeout.Init(base.mgr)
-
-	p.WALBalancerNodeLostGracePeriod = ParamItem{
-		Key:     "streaming.walBalancer.nodeLostGracePeriod",
-		Version: "3.0.2",
-		Doc: `The wait time before assigning the pchannels of a streaming node that has left the session view to another streaming node, 5s by default.
-It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
-It gives the old streaming node time to exit before another streaming node writes to the same wal.
-It lowers the chance of two writers on one wal but does not rule it out. 0 disables the wait.`,
-		DefaultValue: "5s",
-		Export:       true,
-	}
-	p.WALBalancerNodeLostGracePeriod.Init(base.mgr)
 
 	p.WALBalancerPolicyName = ParamItem{
 		Key:          "streaming.walBalancer.balancePolicy.name",

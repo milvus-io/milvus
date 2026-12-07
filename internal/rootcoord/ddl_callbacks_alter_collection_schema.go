@@ -88,6 +88,9 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	}
 	if plan.HasField() {
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			// Admission markers belong to the prepared WAL schema. Keep the
+			// request reusable when later validation or broadcasting fails.
+			plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
 			schema := coll.ToCollectionSchemaPB()
 			if typeutil.IsExternalCollection(schema) && !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
 				return merr.WrapErrParameterInvalidMsg("external collection %s does not support adding struct sub-fields", coll.Name)
@@ -386,14 +389,15 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if err := validateAddedStructSubFieldProperties(originalName, validationField); err != nil {
 		return err
 	}
-	if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
 		return err
 	}
 	// Only the added sub-field: stored siblings may carry these params from an
 	// earlier version, so the merged struct below is not checked for them.
-	if err := schemautil.RejectStructSubFieldTextMatch(field); err != nil {
+	if err := schemautil.ValidateStructSubFieldTextMatch(field); err != nil {
 		return err
 	}
+	schemautil.MarkStructSubFieldTextMatch(field)
 	// Segments written before this add have no column for the new sub-field;
 	// the marker keeps it from becoming the only remaining sub-field, which
 	// would leave those segments without a stored sibling (see

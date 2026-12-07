@@ -115,8 +115,8 @@ func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[analyzerFunct
 }
 
 func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) error {
-	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
-	for _, field := range schema.GetFields() {
+	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if err := resolveFieldAnalyzerPaths(schema, field, previous, oldFields[field.GetName()]); err != nil {
 			return err
 		}
@@ -194,10 +194,10 @@ func usesNamedAnalyzers(schema *schemapb.CollectionSchema, field *schemapb.Field
 
 func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
 	previous := coll.ToCollectionSchemaPB()
-	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
+	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
 	var changed []*querypb.AnalyzerInfo
 	var retained []*querypb.AnalyzerInfo
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		before := oldFields[field.GetName()]
 		var oldInfos, infos []*querypb.AnalyzerInfo
 		if before != nil && usesNamedAnalyzers(previous, before) == usesNamedAnalyzers(schema, field) {

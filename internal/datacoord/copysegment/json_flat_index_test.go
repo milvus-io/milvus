@@ -72,17 +72,18 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 		acknowledged       bool
 		admitted           bool
 		artifactProperties bool
-		summaryMode        bool
+		segmentRooted      bool
 	}{
 		{name: "legacy result"},
 		{name: "acknowledged result", acknowledged: true},
 		{name: "artifact properties", acknowledged: true, artifactProperties: true},
 		{name: "restart after target finalization", acknowledged: true, admitted: true},
-		{name: "segment summaries", acknowledged: true, summaryMode: true},
+		{name: "segment-rooted artifacts", acknowledged: true, segmentRooted: true},
 	} {
 		s.Run(scenario.name, func() {
 			ctx := context.Background()
 			task, copies, m, im, resp, entries := s.newCopiedJSONFlatManifestFixture()
+			s.Require().NoError(im.UseSegmentSummaries(m.MetaStore))
 			result := resp.GetSegmentResults()[0]
 			if scenario.acknowledged {
 				result.ManifestIndexRewritten = proto.Bool(true)
@@ -92,8 +93,7 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 				// Artifact properties are independent of collection index parameters.
 				entries[1].Properties = map[string]string{common.JSONCastTypeKey: "DOUBLE"}
 			}
-			if scenario.summaryMode {
-				s.Require().NoError(im.UseSegmentSummaries(m.MetaStore))
+			if scenario.segmentRooted {
 				entries[0].Path = "files/insert_log/100/10/2001/_index/9001/0"
 				entries[1].Path = "files/insert_log/100/10/2001/_index/9002/0"
 				for i := range entries {
@@ -101,50 +101,36 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 					result.IndexInfos[entries[i].BuildID].IndexStorePathVersion = entries[i].IndexStorePathVersion
 				}
 			}
+			defer mockey.Mock(packed.GetManifestIndexInfosAsync).Return(entries, nil).Build().UnPatch()
 			if scenario.admitted {
-				// Finalization follows index installation; replay must retain that state.
-				s.Require().NoError(syncVectorScalarIndexes(ctx, result, task, m, im, copies, map[int64]int64{9001: 300, 9002: 301}))
+				// Simulate a restart after durable target installation and before task completion.
 				s.Require().NoError(copies.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(true)))
-				s.Require().NoError(m.UpdateSegmentsInfo(ctx,
-					meta.UpdateStatusOperator(2001, commonpb.SegmentState_Flushed),
-					meta.UpdateManifest(2001, result.GetManifestPath()),
-				))
+				s.Require().NoError(installCopySegmentResult(ctx, result, task, copies, m, im, map[int64]int64{9001: 300, 9002: 301}, false))
 				var err error
 				copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, im, nil, nil)
 				s.Require().NoError(err)
 				task = copies.GetTask(ctx, task.GetTaskId())
 			}
-			defer mockey.Mock(packed.GetManifestIndexInfosAsync).Return(entries, nil).Build().UnPatch()
-
 			s.Require().NoError(SyncCopySegmentTask(ctx, task, resp, copies, m, im))
 			s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
 			s.False(task.GetCleanupRequired())
 			s.Equal(commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2001).GetState())
 			s.Len(im.GetIndexesForCollection(100, "json_flat"), 1)
-			if scenario.summaryMode {
-				summaries := m.GetSegment(ctx, 2001).GetIndexSummaries()
-				s.Require().Len(summaries, 2)
-				byBuild := make(map[int64]*datapb.SegmentIndexSummary)
-				for _, summary := range summaries {
-					byBuild[summary.GetBuildId()] = summary
-				}
-				s.Require().Contains(byBuild, int64(9002))
-				s.True(byBuild[9002].GetHasArtifact())
-				persisted, err := m.Catalog.ListSegments(ctx, 100)
-				s.Require().NoError(err)
-				s.Require().Len(persisted, 1)
-				s.Require().Len(persisted[0].GetIndexSummaries(), len(summaries))
-				for _, summary := range persisted[0].GetIndexSummaries() {
-					s.True(proto.Equal(byBuild[summary.GetBuildId()], summary), "durable summary must match build %d", summary.GetBuildId())
-				}
-			} else {
-				flat, flatInstalled := im.GetIndexJob(9002)
-				s.Require().True(flatInstalled, "published flat artifacts need an ownership record for GC")
-				s.True(flat.ManifestPublished)
-				s.Equal(commonpb.IndexState_Finished, flat.IndexState)
-				s.Equal([]string{"json-flat.bin"}, flat.IndexFileKeys)
-				_, vectorInstalled := im.GetIndexJob(9001)
-				s.True(vectorInstalled, "ordinary indexes must still be installed")
+			summaries := m.GetSegment(ctx, 2001).GetIndexSummaries()
+			s.Require().Len(summaries, 2)
+			byBuild := make(map[int64]*datapb.SegmentIndexSummary)
+			for _, summary := range summaries {
+				byBuild[summary.GetBuildId()] = summary
+				s.True(summary.GetHasArtifact())
+			}
+			s.EqualValues(300, byBuild[9001].GetIndexId())
+			s.EqualValues(301, byBuild[9002].GetIndexId())
+			persisted, err := m.Catalog.ListSegments(ctx, 100)
+			s.Require().NoError(err)
+			s.Require().Len(persisted, 1)
+			s.Require().Len(persisted[0].GetIndexSummaries(), len(summaries))
+			for _, summary := range persisted[0].GetIndexSummaries() {
+				s.True(proto.Equal(byBuild[summary.GetBuildId()], summary), "durable summary must match build %d", summary.GetBuildId())
 			}
 			physical := im.GetPhysicalIndexesForCollection(100)
 			s.Require().Len(physical, 1)

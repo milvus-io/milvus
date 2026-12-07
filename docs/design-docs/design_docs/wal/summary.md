@@ -982,17 +982,10 @@ idempotency and remove the shared prefix.
 
 ### 6.2 Checkpoint Ownership And Truncation
 
-WALSummary creates no etcd key. Its caller owns `WALCheckpoint` and must claim
-it with the new assignment term before reading summary storage, leaving its
-position unchanged. Otherwise an old publisher could advance the checkpoint
-between the new owner's probe and claim, covering records the new owner never
-adopted and making their WAL unavailable for replay.
-
-The catalog rejects older terms and guards an existing checkpoint with a value
-CAS over its serialized value. First creation uses a version-zero CAS; read-back
-verification detects a rejected or ambiguously completed guarded write. Every
-later publication carries the owner's term. This is a checkpoint-publication
-fence, not an object-store deletion fence.
+RecoveryStorage claims the PChannel catalog writer term before reading the
+published checkpoint and probing summary storage. Each physical catalog write
+compares that term in the same transaction. A successor can restore Summary
+without its predecessor advancing the checkpoint past the adopted manifest.
 
 Checkpoint publication satisfies the Summary confirmation bound in §3.4. Summary storage
 stalls can therefore pin WAL truncation even while the append side still makes
@@ -1006,19 +999,10 @@ WALSummary; the replay interval must remain available until safely summarized.
   not a supported reset procedure. A higher-term manifest causes rejection,
   rather than being adopted by a lower-term writer; that check alone cannot
   distinguish every reuse of a previous incarnation's names and terms.
-- RecoveryStorage supplies the owner's checkpoint with recovery snapshots.
-  `SaveRecoverySnapshot` wraps the transaction KV with a value-equality guard on
-  the checkpoint captured before publication. Every component batch and the
-  final commit use that guard, including the large-snapshot fallback. Initial
-  ownership is established with a checkpoint-only publication before component
-  writes. A component may precede the final checkpoint without escaping the
-  ownership check. This metadata fence does not authorize object-store deletion
-  or solve cross-owner Summary GC; see [checkpoint persistence](checkpoint-persistence.md).
-- Losing a guarded publication does not guarantee one uniform public
-  superseded-owner error across backends. The catalog verifies the stored value;
-  callers must handle a failed or ambiguous publication without advancing their
-  own persisted frontier. The old assertion that every lost CAS necessarily
-  retries until context timeout no longer describes the catalog implementation.
+- Component-only batches compare the writer term and leave the checkpoint in
+  place. RecoveryStorage publishes changes to the position or embedded control
+  after all component writes. It retries uncertain writes with the same frozen
+  snapshot. A term mismatch ends persistence for the old handle.
 - Background garbage scans and old-manifest cleanup may lag or fail. Their
   cost is not part of the 100-generation discovery stride, and cross-owner GC
   safety remains unresolved (§9). Elapsed time or retention crossing a term is
@@ -1255,7 +1239,7 @@ publishes a manifest.
 
 The earlier idempotency design published `pending_gc` before deleting exact
 `{generation, term}` objects and serialized manifest updates within a manager.
-Checkpoint term fencing prevents stale checkpoint advancement, but does not
+Catalog term fencing prevents stale checkpoint advancement, but does not
 fence S3 deletions or protect readers on another node.
 
 Its argument that an old owner's retention boundary is more conservative does
@@ -1310,6 +1294,6 @@ Key source files, relative to the repository root:
   `async_test.go`, `workflow_test.go` and `transform_test.go`.
 - `pkg/proto/streaming.proto`: authoritative manifest, coverage and section fields.
 - `internal/metastore/kv/streamingnode/update.go` and `checkpoint_cas_test.go`:
-  checkpoint CAS, term validation and ambiguous-write verification.
+  catalog writer-term predicates and idempotent retries.
 - [Idempotent Write](../20260604-idempotent_write.md#test-coverage): consumer/API
   tests and integration gaps.

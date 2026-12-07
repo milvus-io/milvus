@@ -374,7 +374,8 @@ VisitFieldDataFromStorageV2(
     DataType element_type,
     int64_t dim,
     milvus_storage::ArrowFileSystemPtr fs,
-    const FieldDataVisitor& visitor);
+    const FieldDataVisitor& visitor,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 namespace detail {
 
@@ -390,7 +391,8 @@ VisitFieldDataFromStorageV2Paged(
     const FieldDataVisitor& visitor,
     size_t max_rows,
     size_t offset,
-    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT);
+    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 }  // namespace detail
 
@@ -456,7 +458,8 @@ VisitFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes = kStreamingInflightBytes);
+    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 // Visits a Milvus-written TEXT column of a manifest as logical UTF-8 values.
 // Such a column stores LOB-encoded cells: a value below the inline threshold
@@ -569,6 +572,23 @@ CreateFieldDataFromDefaultValue(
     int64_t element_count,
     const std::optional<DefaultValueType>& default_value,
     std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+
+// Count total elements across a sibling batch for a physically absent struct
+// text child while validating non-nullable row compatibility.
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling);
+
+// Open a manifest once and return the first candidate field physically
+// present in its column groups, preserving candidate priority order.
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings);
 
 int64_t
 GetByteSizeOfFieldDatas(const std::vector<FieldDataPtr>& field_datas);

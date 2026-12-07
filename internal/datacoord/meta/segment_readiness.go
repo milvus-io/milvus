@@ -90,8 +90,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Text and JSON key stats are only built on top-level fields.
-	for _, field := range collection.Schema.GetFields() {
+	// Include match-enabled VarChar struct sub-fields in text readiness.
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}

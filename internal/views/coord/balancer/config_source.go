@@ -97,9 +97,13 @@ func (b *DefaultBalancer) watchBalanceConfig(ctx context.Context, params *paramt
 	}
 
 	var mu sync.Mutex
+	stopped := false
 	refresh := func() {
 		mu.Lock()
 		defer mu.Unlock()
+		if stopped {
+			return
+		}
 		value, valid := readBalanceConfig(params)
 		if !valid {
 			mlog.Warn(ctx, "invalid QueryView balance configuration; retaining last valid configuration")
@@ -115,6 +119,11 @@ func (b *DefaultBalancer) watchBalanceConfig(ctx context.Context, params *paramt
 	}
 	refresh()
 	return func() {
+		// Wait for an active refresh and disable callbacks still queued in
+		// a dispatcher snapshot.
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
 		for _, key := range keys {
 			params.Unwatch(key, handler)
 		}
