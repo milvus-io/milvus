@@ -1024,4 +1024,12 @@ func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
 	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
 	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
 	require.ErrorContains(t, err, "invalid default value for geometry field")
+
+	emptyDefault := &schemapb.FieldSchema{
+		Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err = checkFieldSchema([]*schemapb.FieldSchema{first, emptyDefault})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }
