@@ -19,11 +19,13 @@ package meta
 import (
 	"context"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -31,6 +33,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	. "github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -696,6 +699,74 @@ func (suite *CollectionManagerSuite) releaseAll() {
 func (suite *CollectionManagerSuite) clearMemory() {
 	suite.mgr.collections = make(map[int64]*Collection)
 	suite.mgr.partitions = make(map[int64]*Partition)
+}
+
+func TestGetCollectionWithLoadPercentage(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewCollectionManager(nil)
+	const collectionID int64 = 100
+
+	got, percentage := mgr.GetCollectionWithLoadPercentage(ctx, collectionID)
+	require.Nil(t, got)
+	require.EqualValues(t, -1, percentage)
+
+	collection := &Collection{CollectionLoadInfo: &querypb.CollectionLoadInfo{CollectionID: collectionID}}
+	require.NoError(t, mgr.PutCollectionWithoutSave(ctx, collection))
+	got, percentage = mgr.GetCollectionWithLoadPercentage(ctx, collectionID)
+	require.Same(t, collection, got)
+	require.EqualValues(t, -1, percentage)
+
+	for _, want := range []int32{0, 50} {
+		require.NoError(t, mgr.PutPartitionWithoutSave(ctx, &Partition{
+			PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: collectionID, PartitionID: 1},
+			LoadPercentage:    want,
+		}))
+		got, percentage = mgr.GetCollectionWithLoadPercentage(ctx, collectionID)
+		require.Same(t, collection, got)
+		require.Equal(t, want, percentage)
+	}
+}
+
+func TestGetCollectionWithLoadPercentageDuringReplacement(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogmocks.NewQueryCoordCatalog(t)
+	catalog.EXPECT().SaveCollection(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mgr := NewCollectionManager(catalog)
+	const collectionID int64 = 100
+	publish := func(percentage int32) {
+		require.NoError(t, mgr.PutCollection(ctx,
+			&Collection{
+				CollectionLoadInfo: &querypb.CollectionLoadInfo{CollectionID: collectionID},
+				LoadPercentage:     percentage,
+			},
+			&Partition{
+				PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: collectionID, PartitionID: 1},
+				LoadPercentage:    percentage,
+			}))
+	}
+
+	publish(0)
+	stop := make(chan struct{})
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		for {
+			collection, percentage := mgr.GetCollectionWithLoadPercentage(ctx, collectionID)
+			if collection.LoadPercentage != percentage {
+				t.Errorf("collection progress %d and partition progress %d came from different updates", collection.LoadPercentage, percentage)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	})
+	defer reader.Wait()
+	defer close(stop)
+	for percentage := int32(1); percentage <= 100; percentage++ {
+		publish(percentage)
+	}
 }
 
 func TestCollectionManager(t *testing.T) {
