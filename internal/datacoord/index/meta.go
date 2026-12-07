@@ -1316,6 +1316,22 @@ func (m *IndexMeta) GetSegmentIndexTasksLocked(collectionID, segmentID UniqueID,
 	return ret
 }
 
+// rangeSegmentIndexesBySegment visits, without cloning, the SegmentIndex record
+// of each index of each segment: the records getSegmentIndexes filters. Writers
+// replace a resident record instead of mutating it, so fn may read it but must
+// neither mutate nor keep it; fn returns false to stop. Like any sync.Map
+// traversal, it may miss concurrent updates.
+func (m *IndexMeta) rangeSegmentIndexesBySegment(fn func(segIdx *model.SegmentIndex) bool) {
+	m.SegmentIndexes.Range(func(_ UniqueID, segIndexes *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]) bool {
+		next := true
+		segIndexes.Range(func(_ UniqueID, segIdx *model.SegmentIndex) bool {
+			next = fn(segIdx)
+			return next
+		})
+		return next
+	})
+}
+
 func (m *IndexMeta) GetFieldIDByIndexID(collID, indexID UniqueID) UniqueID {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
@@ -2054,6 +2070,10 @@ func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID Uni
 	return isIndexed, SegmentIndexes
 }
 
+func (m *IndexMeta) PublishStoredIndexSizes() {
+	m.taskCounts.publishStoredSizes()
+}
+
 func (m *IndexMeta) HasBuildInfo(buildID int64) bool {
 	_, ok := m.SegmentBuildInfo.Get(buildID)
 	return ok
@@ -2084,12 +2104,6 @@ func (m *IndexMeta) LiveIndexIDsOnColumnsLocked(collectionID int64, columns map[
 }
 
 func (m *IndexMeta) UnlockBuildIDs(buildIDs []int64) { m.KeyLock.UnlockMany(buildIDs) }
-
-func (m *IndexMeta) UpdateSegmentIndex(segIdx *model.SegmentIndex) { m.updateSegmentIndex(segIdx) }
-
-func (m *IndexMeta) PublishStoredIndexSizes() {
-	m.taskCounts.publishStoredSizes()
-}
 
 func (m *IndexMeta) StageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*meta.StagedSegmentIndexMutation, error) {
 	return m.stageSegmentIndexMutation(mut)
