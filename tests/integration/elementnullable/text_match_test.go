@@ -55,8 +55,10 @@ func (s *ElementNullableSuite) TestArrayTextMatchLifecycle() {
 	}, StructArrayFields: []*schemapb.StructArrayFieldSchema{{
 		FieldID: 103, Name: "reviews", Nullable: true, Fields: []*schemapb.FieldSchema{
 			varcharArray(104, "body", true, true), varcharArray(105, "lang", false, false),
-			{FieldID: 107, Name: "weight", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float,
-				Nullable: true, TypeParams: []*commonpb.KeyValuePair{kv(common.MaxCapacityKey, "8")}},
+			{
+				FieldID: 107, Name: "weight", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float,
+				Nullable: true, TypeParams: []*commonpb.KeyValuePair{kv(common.MaxCapacityKey, "8")},
+			},
 			{
 				FieldID: 106, Name: "vec", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
 				Nullable: true, TypeParams: []*commonpb.KeyValuePair{kv(common.DimKey, "8"), kv(common.MaxCapacityKey, "8")},

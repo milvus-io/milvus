@@ -6298,8 +6298,10 @@ func TestElementBooleanPredicates(t *testing.T) {
 			case "MATCH_LEAST", "MATCH_MOST", "MATCH_EXACT":
 				threshold = ", threshold=1"
 			}
-			for _, child := range []string{"TRUE", "FALSE", "1 == 2", "FALSE && " + comparison, "FALSE || " + comparison,
-				comparison + ` && $[sub_str] == "york"`} {
+			for _, child := range []string{
+				"TRUE", "FALSE", "1 == 2", "FALSE && " + comparison, "FALSE || " + comparison,
+				comparison + ` && $[sub_str] == "york"`,
+			} {
 				dsl := fmt.Sprintf("%s(%s, %s%s)", op, "struct_array", child, threshold)
 				expr, err := ParseExpr(helper, dsl, nil)
 				require.NoError(t, err, dsl)
