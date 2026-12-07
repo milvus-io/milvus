@@ -473,6 +473,7 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 			Manifest:            segInfo.GetManifestPath(),
 			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			DataSize:            segInfo.EnsureStats().GetInsertBinlogSize(),
 		})
 	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {

@@ -210,9 +210,9 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_V2ToV2Format() {
 	s.Empty(segment.Deltalogs)
 }
 
-// TestCompactKeepsInputSizedBloomFilterForSingleOutput deletes most input rows, so the output segment has far fewer rows than
+// TestCompactSizesBloomFilterForSingleOutput deletes most input rows, so the output segment has far fewer rows than
 // the input. A single-output estimate must retain the existing BF sizing even when deferred sizing is enabled.
-func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBloomFilterForSingleOutput() {
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSizesBloomFilterForSingleOutput() {
 	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false)
 }
 
@@ -308,15 +308,12 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	}
 	stats := s.readOutputPkStats(result.GetSegments()[0], statsBlobs, version)
 	fp := paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat()
-	inputRows := int64(len(segments) * rowsPerSegment)
-	expectedRows := inputRows
 	if overestimate {
 		s.Greater(s.task.estimatedOutputSegmentCount, int64(1))
-		expectedRows = outputRows
 	} else {
 		s.LessOrEqual(s.task.estimatedOutputSegmentCount, int64(1))
 	}
-	s.Equal(bloomfilter.NewBloomFilterWithType(uint(expectedRows), fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
+	s.Equal(bloomfilter.NewBloomFilterWithType(uint(outputRows), fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
 	for _, segID := range segments {
 		for i := int64(deletedPerSegment); i < rowsPerSegment; i++ {
 			var key [8]byte
@@ -422,7 +419,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 		totalRows += segment.GetNumOfRows()
 		stats := s.readOutputPkStats(segment, statsBlobs, version)
 		expectedRows := uint(inputRows)
-		if enabled && !underestimate {
+		if enabled {
 			expectedRows = uint(rows[i])
 			s.Less(stats.BF.Cap(), bloomfilter.NewBloomFilterWithType(inputRows, fp, bloomfilter.BlockBFName).Cap())
 		}

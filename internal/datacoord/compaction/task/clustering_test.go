@@ -371,6 +371,7 @@ func (s *ClusteringCompactionTaskSuite) newNamespaceClusteringTask(enableNamespa
 	for _, segID := range []int64{101, 102} {
 		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			Stats:         &datapb.Statistics{InsertBinlogSize: 8192, StatsBinlogSize: 96},
 			CollectionID:  1,
 			PartitionID:   10,
 			InsertChannel: "ch-1",
@@ -424,6 +425,10 @@ func (s *ClusteringCompactionTaskSuite) TestBuildCompactionRequest_NamespaceFile
 		task := s.newNamespaceClusteringTask(true, []int64{7})
 		plan, err := task.BuildCompactionRequest()
 		s.Require().NoError(err)
+		s.Require().Len(plan.GetSegmentBinlogs(), 2)
+		for _, seg := range plan.GetSegmentBinlogs() {
+			s.EqualValues(8192, seg.GetDataSize())
+		}
 		s.Equal(expectedResources, plan.GetFileResources())
 		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion(),
 			"clustering plan must carry CurrentScalarIndexVersion for inline text index metadata")

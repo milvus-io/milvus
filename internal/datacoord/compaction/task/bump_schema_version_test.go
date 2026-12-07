@@ -226,6 +226,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequestCarries
 			NumOfRows:       1000,
 			StorageVersion:  storage.StorageV3,
 			ManifestPath:    manifest,
+			Stats:           &datapb.Statistics{InsertBinlogSize: 8192, DeltaBinlogSize: 24},
 			CommitTimestamp: commitTimestamp,
 			Binlogs: []*datapb.FieldBinlog{
 				{
@@ -245,6 +246,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequestCarries
 	s.Require().Len(plan.GetSegmentBinlogs(), 1)
 	s.EqualValues(storage.StorageV3, plan.GetSegmentBinlogs()[0].GetStorageVersion())
 	s.Equal(manifest, plan.GetSegmentBinlogs()[0].GetManifest())
+	s.EqualValues(8192, plan.GetSegmentBinlogs()[0].GetDataSize())
 	s.Equal(commitTimestamp, plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
 	s.Require().NotNil(plan.GetSchema())
 	s.Equal(task.GetTaskProto().GetSchema().GetVersion(), plan.GetSchema().GetVersion())

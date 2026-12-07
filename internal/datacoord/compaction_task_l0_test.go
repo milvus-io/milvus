@@ -200,6 +200,7 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 		[]*meta.SegmentInfo{
 			{SegmentInfo: &datapb.SegmentInfo{
 				ID:            200,
+				Stats:         &datapb.Statistics{InsertBinlogSize: 512, StatsBinlogSize: 128},
 				Level:         datapb.SegmentLevel_L1,
 				InsertChannel: channel,
 			}},
@@ -219,6 +220,7 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			Stats:         &datapb.Statistics{InsertBinlogSize: 16, DeltaBinlogSize: 256},
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -241,6 +243,10 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 	plan, err := task.BuildCompactionRequest()
 	s.Require().NoError(err)
 
+	sizes := map[int64]int64{100: 16, 101: 16, 200: 512, 201: 0, 202: 0}
+	for _, seg := range plan.GetSegmentBinlogs() {
+		s.Equal(sizes[seg.GetSegmentID()], seg.GetDataSize())
+	}
 	s.Equal(5, len(plan.GetSegmentBinlogs()))
 	segIDs := lo.Map(plan.GetSegmentBinlogs(), func(b *datapb.CompactionSegmentBinlogs, _ int) int64 {
 		return b.GetSegmentID()

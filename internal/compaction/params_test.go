@@ -201,11 +201,23 @@ func TestDeferredBloomFilterPlanParams(t *testing.T) {
 	pt := paramtable.Get()
 	key := pt.DataNodeCfg.EnableDeferredBloomFilter.Key
 	defer pt.Reset(key)
+	pt.Reset(key)
+	defaultPlan, err := GenerateJSONParams(nil)
+	require.NoError(t, err)
+	assert.Contains(t, defaultPlan, `"enable_deferred_bloom_filter":true`)
+	var legacy struct {
+		StorageVersion int64 `json:"storage_version"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(defaultPlan), &legacy))
+	assert.Equal(t, GenParams().StorageVersion, legacy.StorageVersion)
 	for _, enabled := range []bool{false, true} {
 		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
 			require.NoError(t, pt.Save(key, strconv.FormatBool(enabled)))
 			payload, err := GenerateJSONParams(nil)
 			require.NoError(t, err)
+			if !enabled {
+				assert.NotContains(t, payload, "enable_deferred_bloom_filter")
+			}
 			require.NoError(t, pt.Save(key, strconv.FormatBool(!enabled)))
 			params, err := ParseParamsFromJSON(payload)
 			require.NoError(t, err)

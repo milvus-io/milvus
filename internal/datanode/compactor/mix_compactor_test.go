@@ -1625,11 +1625,11 @@ func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
 		outputs   int64
 		want      bool
 	}{
-		{name: "default multi output", inputSize: 1001, outputs: 2},
+		{name: "default multi output", inputSize: 1001, outputs: 2, want: true},
 		{name: "disabled multi output", enabled: "false", inputSize: 1001, outputs: 2},
-		{name: "enabled unknown output", enabled: "true"},
-		{name: "below segment boundary", enabled: "true", inputSize: 999, outputs: 1},
-		{name: "at segment boundary", enabled: "true", inputSize: 1000, outputs: 1},
+		{name: "enabled unknown output", enabled: "true", want: true},
+		{name: "below segment boundary", enabled: "true", inputSize: 999, outputs: 1, want: true},
+		{name: "at segment boundary", enabled: "true", inputSize: 1000, outputs: 1, want: true},
 		{name: "above segment boundary", enabled: "true", inputSize: 1001, outputs: 2, want: true},
 		{name: "at second boundary", enabled: "true", inputSize: 2000, outputs: 2, want: true},
 		{name: "above second boundary", enabled: "true", inputSize: 2001, outputs: 3, want: true},
@@ -1684,4 +1684,50 @@ func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMixPreCompactOutputEstimate(t *testing.T) {
+	legacyFields := []*datapb.FieldBinlog{
+		{Binlogs: []*datapb.Binlog{{MemorySize: 20, EntriesNum: 2}, {MemorySize: 60, EntriesNum: 3}}},
+		{Binlogs: []*datapb.Binlog{{MemorySize: 100, EntriesNum: 5}}},
+	}
+	legacy := &datapb.CompactionSegmentBinlogs{StorageVersion: storage.StorageV2, FieldBinlogs: legacyFields}
+	v3 := &datapb.CompactionSegmentBinlogs{StorageVersion: storage.StorageV3, DataSize: 150}
+	for _, tc := range []struct {
+		name                                     string
+		segments                                 []*datapb.CompactionSegmentBinlogs
+		totalRows, rowLimit, wantRows, wantCount int64
+	}{
+		{"manifest only", []*datapb.CompactionSegmentBinlogs{v3, v3}, 10, 0, 10, 3},
+		{"legacy binlogs", []*datapb.CompactionSegmentBinlogs{legacy}, 0, 0, 5, 2},
+		{"persisted size wins", []*datapb.CompactionSegmentBinlogs{{DataSize: 90, FieldBinlogs: legacyFields}}, 0, 0, 5, 1},
+		{"mixed plan rows", []*datapb.CompactionSegmentBinlogs{legacy, v3}, 33, 6, 33, 6},
+		{"mixed fallback rows", []*datapb.CompactionSegmentBinlogs{legacy, v3}, 0, 6, 5, 4},
+		{"empty", []*datapb.CompactionSegmentBinlogs{{}}, 0, 6, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &mixCompactionTask{ctx: t.Context(), plan: &datapb.CompactionPlan{
+				Schema: &schemapb.CollectionSchema{}, SegmentBinlogs: tc.segments,
+				MaxSize: 100, TotalRows: tc.totalRows, MaxSegmentRows: tc.rowLimit,
+			}}
+			assert.NoError(t, task.preCompact())
+			assert.Equal(t, tc.wantRows, task.maxRows)
+			assert.Equal(t, tc.wantCount, task.estimatedOutputSegmentCount)
+		})
+	}
+}
+
+func expectDeferredPkStatsCollector(t *testing.T, rows int64) {
+	t.Helper()
+	want := storage.DefaultPkStatsConfig(rows)
+	want.UseDeferredBloomFilter = true
+	var original func(int64, *schemapb.CollectionSchema, int64, *storage.PkStatsConfig) (*storage.PkStatsCollector, error)
+	patch := mockey.Mock(storage.NewPkStatsCollector).To(func(id int64, schema *schemapb.CollectionSchema, capacity int64, config *storage.PkStatsConfig) (*storage.PkStatsCollector, error) {
+		assert.Equal(t, &want, config)
+		return original(id, schema, capacity, config)
+	}).Origin(&original).Build()
+	t.Cleanup(func() {
+		assert.Equal(t, 1, patch.Times())
+		patch.UnPatch()
+	})
 }

@@ -92,6 +92,7 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter(
 			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(&meta.SegmentInfo{
 				SegmentInfo: &datapb.SegmentInfo{
 					ID:      200,
+					Stats:   &datapb.Statistics{InsertBinlogSize: 2048, DeltaBinlogSize: 96},
 					State:   commonpb.SegmentState_Flushed,
 					Binlogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 1)},
 				},
@@ -109,6 +110,8 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter(
 			plan, err := task.BuildCompactionRequest()
 			s.Require().NoError(err)
 			s.Require().NotEmpty(plan.GetJsonParams())
+			s.Require().Len(plan.GetSegmentBinlogs(), 1)
+			s.EqualValues(2048, plan.GetSegmentBinlogs()[0].GetDataSize())
 			// Simulate a DataNode with the opposite local setting. Decode the
 			// actual plan using the same parser as the DataNode RPC handler.
 			s.Require().NoError(pt.Save(key, strconv.FormatBool(!enabled)))

@@ -9824,8 +9824,8 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.EnableDeferredBloomFilter = ParamItem{
 		Key:          "dataNode.compaction.enableDeferredBloomFilter",
 		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          "Enable deferred Bloom filter sizing for mix compactions estimated to produce multiple output segments. Read by DataCoord and passed to DataNode in the compaction plan. Single-output estimates use the existing path.",
+		DefaultValue: "true",
+		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
 		Export:       true,
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)

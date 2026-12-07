@@ -1181,6 +1181,21 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteNormalizesCommitTi
 	s.Equal([]int64{5000, 5000, 5000}, writer.writtenTimestamp)
 }
 
+func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDeferredBloomFilterAfterTTL() {
+	s.prepareBumpSchemaVersionCompactionWithDroppedField()
+	s.Require().True(s.task.compactionParams.EnableDeferredBloomFilter)
+	s.task.plan.CollectionTtl = int64(time.Hour)
+	s.task.currentTime = getMilvusBirthday().Add(2 * time.Hour)
+	expectDeferredPkStatsCollector(s.T(), s.task.plan.GetTotalRows())
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().Len(result.GetSegments(), 1)
+	segment := result.GetSegments()[0]
+	s.Zero(segment.GetNumOfRows())
+	s.Empty(segment.GetManifest())
+	s.Zero(segment.GetStats().GetStatsBinlogSize())
+}
+
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteAddsWriterStatsToManifest() {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
 	newSegmentID := s.task.plan.GetPreAllocatedSegmentIDs().GetBegin()

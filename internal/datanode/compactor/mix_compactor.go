@@ -127,18 +127,23 @@ func (t *mixCompactionTask) preCompact() error {
 	t.bm25FieldIDs = GetBM25FieldIDs(t.plan.GetSchema())
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	currSize := int64(0)
-	for _, segmentBinlog := range t.plan.GetSegmentBinlogs() {
-		for i, fieldBinlog := range segmentBinlog.GetFieldBinlogs() {
-			for _, binlog := range fieldBinlog.GetBinlogs() {
-				if i == 0 {
-					t.maxRows += binlog.GetEntriesNum()
-				}
+	t.maxRows = max(t.plan.GetTotalRows(), 0)
+	for _, segment := range t.plan.GetSegmentBinlogs() {
+		fields := segment.GetFieldBinlogs()
+		if t.plan.GetTotalRows() <= 0 && len(fields) > 0 {
+			for _, binlog := range fields[0].GetBinlogs() {
+				t.maxRows += binlog.GetEntriesNum()
+			}
+		}
+		if size := segment.GetDataSize(); size > 0 {
+			currSize += size
+			continue
+		}
+		for _, field := range fields {
+			for _, binlog := range field.GetBinlogs() {
 				currSize += binlog.GetMemorySize()
 			}
 		}
-	}
-	if t.maxRows == 0 {
-		t.maxRows = t.plan.GetTotalRows()
 	}
 
 	t.estimatedOutputSegmentCount = int64(math.Ceil(float64(currSize) / float64(t.targetSize)))
@@ -176,13 +181,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
-	// Enable deferred sizing only when multiple outputs are expected to avoid hash caching overhead for single-output compactions.
-	// An inaccurate estimate affects memory usage, not correctness.
-	if t.compactionParams.EnableDeferredBloomFilter && t.estimatedOutputSegmentCount > 1 {
-		pkStatsConfig := storage.DefaultPkStatsConfig(t.maxRows)
-		pkStatsConfig.UseDeferredBloomFilter = true
-		writerOpts = append(writerOpts, storage.WithPkStatsConfig(pkStatsConfig))
-	}
+	writerOpts = withDeferredBloomFilter(writerOpts, t.compactionParams.EnableDeferredBloomFilter, t.maxRows)
 
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
 		// LOB base path at partition level, sharing the manifest root rule so

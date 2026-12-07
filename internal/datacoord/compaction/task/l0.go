@@ -406,6 +406,7 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			IsSortedByNamespace: info.GetIsSortedByNamespace(),
 			Manifest:            info.GetManifestPath(),
 			CommitTimestamp:     info.GetCommitTimestamp(),
+			DataSize:            info.EnsureStats().GetInsertBinlogSize(),
 		})
 	}
 
@@ -448,6 +449,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			Manifest:            segInfo.GetManifestPath(),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			DataSize:            segInfo.EnsureStats().GetInsertBinlogSize(),
 		})
 		segments = append(segments, segInfo)
 	}
