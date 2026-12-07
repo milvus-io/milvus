@@ -367,8 +367,10 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffWithManifestAndPartialFields) {
     auto properties = properties_singleton.GetProperties();
     ASSERT_NE(properties, nullptr);
 
+    const auto sparse = schema_->AddDebugField(
+        "sparse", DataType::VECTOR_SPARSE_U32_F32, 1, knowhere::metric::BM25);
     auto group = std::make_shared<storage_api::ColumnGroup>();
-    group->columns = {"100", "104"};
+    group->columns = {"100", "104", std::to_string(sparse.get())};
     group->format = "parquet";
     group->files = {{base_path + "/data.parquet", 0, 1}};
     auto groups = std::make_shared<storage_api::ColumnGroups>(
@@ -404,9 +406,30 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffWithManifestAndPartialFields) {
     ASSERT_EQ(diff.column_groups_to_lazyload.size(), 1);
     EXPECT_EQ(diff.column_groups_to_lazyload[0].first, 0);
     EXPECT_EQ(diff.column_groups_to_lazyload[0].second,
-              std::vector<FieldId>{FieldId(104)});
+              (std::vector<FieldId>{FieldId(104), sparse}));
     EXPECT_TRUE(diff.binlogs_to_load.empty());
     EXPECT_TRUE(diff.field_data_to_drop.empty());
+
+    schema_->UpdateLoadFields({sparse.get()});
+    auto* index = test_proto.add_index_infos();
+    index->set_fieldid(sparse.get());
+    index->set_indexid(6001);
+    auto* type = index->add_index_params();
+    type->set_key("index_type");
+    type->set_value("SPARSE_WAND");
+    auto* metric = index->add_index_params();
+    metric->set_key("metric_type");
+    metric->set_value("BM25");
+    auto unbuilt = SegmentLoadInfo(test_proto, schema_).GetLoadDiff();
+    ASSERT_EQ(unbuilt.column_groups_to_load.size(), 1);
+    EXPECT_EQ(unbuilt.column_groups_to_load.front().second,
+              std::vector<FieldId>{sparse});
+    index->add_index_file_paths("/idx/sparse");
+    auto indexed = SegmentLoadInfo(test_proto, schema_).GetLoadDiff();
+    EXPECT_TRUE(indexed.column_groups_to_load.empty());
+    ASSERT_EQ(indexed.column_groups_to_lazyload.size(), 1);
+    EXPECT_EQ(indexed.column_groups_to_lazyload.front().second,
+              (std::vector<FieldId>{FieldId(100), FieldId(104), sparse}));
 }
 
 TEST_F(SegmentLoadInfoTest, GetLoadDiffWithEmptyInfo) {

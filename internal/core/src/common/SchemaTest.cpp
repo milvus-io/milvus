@@ -423,7 +423,7 @@ TEST_F(SchemaTest, WarmupPolicyFallbackToCollectionLevel) {
     EXPECT_EQ(policy2, "disable");
 }
 
-TEST_F(SchemaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
+TEST_F(SchemaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     milvus::proto::schema::CollectionSchema schema_proto;
 
     auto* pk_field = schema_proto.add_fields();
@@ -438,6 +438,8 @@ TEST_F(SchemaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
     bm25_vector->set_data_type(
         milvus::proto::schema::DataType::SparseFloatVector);
 
+    bm25_vector->set_is_function_output(true);
+
     auto* function = schema_proto.add_functions();
     function->set_type(milvus::proto::schema::BM25);
     function->add_output_field_ids(101);
@@ -445,9 +447,9 @@ TEST_F(SchemaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
     auto schema = Schema::ParseFrom(schema_proto);
 
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
-    EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
-    schema->UpdateLoadFields({101});
+    schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 

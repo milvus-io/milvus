@@ -23,6 +23,7 @@
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "index/IndexFactory.h"
+#include "index/Meta.h"
 #include "milvus-storage/column_groups.h"
 #include "pb/segcore.pb.h"
 #include "segcore/Types.h"
@@ -221,6 +222,7 @@ class SegmentLoadInfo {
           converted_index_infos_(std::move(other.converted_index_infos_)),
           converted_field_index_cache_(
               std::move(other.converted_field_index_cache_)),
+          fields_skipping_raw_data_(std::move(other.fields_skipping_raw_data_)),
           field_binlog_cache_(std::move(other.field_binlog_cache_)),
           column_groups_(std::move(other.column_groups_)) {
     }
@@ -251,6 +253,8 @@ class SegmentLoadInfo {
             converted_index_infos_ = std::move(other.converted_index_infos_);
             converted_field_index_cache_ =
                 std::move(other.converted_field_index_cache_);
+            fields_skipping_raw_data_ =
+                std::move(other.fields_skipping_raw_data_);
             field_binlog_cache_ = std::move(other.field_binlog_cache_);
             column_groups_ = std::move(other.column_groups_);
         }
@@ -746,7 +750,7 @@ class SegmentLoadInfo {
         // Convert index infos to LoadIndexInfo and build per-field cache
         converted_index_infos_.clear();
         converted_field_index_cache_.clear();
-        field_index_has_raw_data_.clear();
+        fields_skipping_raw_data_.clear();
         for (int i = 0; i < info_.index_infos_size(); i++) {
             const auto& index_info = info_.index_infos(i);
             if (index_info.index_file_paths_size() == 0) {
@@ -766,8 +770,17 @@ class SegmentLoadInfo {
                     load_index_info.enable_mmap,
                     load_index_info.num_rows,
                     load_index_info.dim);
-            if (request.has_raw_data) {
-                field_index_has_raw_data_.insert(field_id);
+            const auto metric =
+                load_index_info.index_params.find(index::METRIC_TYPE);
+            const bool bm25 =
+                IsSparseFloatVectorDataType(load_index_info.field_type) &&
+                metric != load_index_info.index_params.end() &&
+                metric->second == knowhere::metric::BM25;
+            const bool nullable_vector =
+                IsVectorDataType(load_index_info.field_type) &&
+                load_index_info.schema.nullable();
+            if ((request.has_raw_data || bm25) && !nullable_vector) {
+                fields_skipping_raw_data_.insert(field_id);
             }
             converted_field_index_cache_[field_id].push_back(
                 std::move(load_index_info));
@@ -796,8 +809,8 @@ class SegmentLoadInfo {
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>>
         converted_field_index_cache_;
 
-    // set of field ids that corresponding index has raw data
-    std::set<FieldId> field_index_has_raw_data_;
+    // Fields whose index supplies raw data or serves a search-only BM25 output.
+    std::set<FieldId> fields_skipping_raw_data_;
 
     // Cache for quick field -> binlog lookup
     std::map<FieldId, const proto::segcore::FieldBinlog*> field_binlog_cache_;

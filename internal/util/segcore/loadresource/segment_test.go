@@ -41,6 +41,69 @@ func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 24, estimateTantivyValidityBitmapBytes(129))
 }
 
+func TestBM25RawGroupEstimates(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+	}}
+	const rawBytes = 4096
+	for _, tc := range []struct {
+		name     string
+		metric   string
+		hasFile  bool
+		groupID  int64
+		children []int64
+		wantDisk uint64
+	}{
+		{"no index", "", false, 101, nil, rawBytes},
+		{"unbuilt BM25", metric.BM25, false, 101, nil, rawBytes},
+		{"indexed BM25", metric.BM25, true, 101, nil, 0},
+		{"different group ID", metric.BM25, true, 7, []int64{101}, 0},
+		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, rawBytes},
+		{"sparse IP", metric.IP, true, 101, nil, rawBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{SegmentID: 1, NumOfRows: 10}
+			if tc.metric != "" {
+				idx := &querypb.FieldIndexInfo{FieldID: 101, NumRows: 10, IndexSize: 128, IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "SPARSE_WAND"},
+					{Key: common.MetricTypeKey, Value: tc.metric},
+				}}
+				if tc.hasFile {
+					idx.IndexFilePaths = []string{"sparse.idx"}
+				}
+				info.IndexInfos = []*querypb.FieldIndexInfo{idx}
+			}
+			estimate := func() (uint64, uint64) {
+				peak, err := EstimateSegmentLoadingResource(context.Background(), schema, info, SegmentLoadingEstimateOptions{
+					MmapVectorField: true, MmapScalarField: true,
+				}, nil)
+				require.NoError(t, err)
+				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{
+					MmapVectorField: true, MmapScalarField: true,
+				}, nil)
+				require.NoError(t, err)
+				return peak.DiskBytes, final.DiskBytes
+			}
+			indexPeak, indexFinal := estimate()
+			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: tc.groupID, ChildFields: tc.children,
+				Binlogs: []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
+			}}
+			peak, final := estimate()
+			require.Equal(t, indexPeak+tc.wantDisk, peak)
+			require.Equal(t, indexFinal+tc.wantDisk, final)
+		})
+	}
+}
+
+func TestRawDataIndexStillNeedsNullableVectorColumn(t *testing.T) {
+	field := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector, Nullable: true}
+	skip, err := indexSkipsRawField(field, &querypb.FieldIndexInfo{}, true)
+	require.NoError(t, err)
+	require.False(t, skip)
+}
+
 func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name: "test_final_estimate",

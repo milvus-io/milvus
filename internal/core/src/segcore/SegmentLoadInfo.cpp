@@ -246,12 +246,11 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             auto iter = cur_field_ids.find(field_id);
             // If this field doesn't exist in current, mark the column group for loading
             if (iter == cur_field_ids.end() || iter->second != i) {
-                if (schema_->ShouldLoadField(FieldId(field_id)) &&
-                    field_index_has_raw_data_.find(FieldId(field_id)) ==
-                        field_index_has_raw_data_.end()) {
+                const auto fid = FieldId(field_id);
+                if (new_info.schema_->ShouldLoadField(fid) &&
+                    !new_info.fields_skipping_raw_data_.count(fid)) {
                     fields.emplace_back(field_id);
                 } else {
-                    // put lazy load & index_has_raw_data field in lazy_fields
                     lazy_fields.emplace_back(field_id);
                 }
             }
@@ -275,13 +274,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
 void
 SegmentLoadInfo::ComputeDiffReloadFields(LoadDiff& diff,
                                          SegmentLoadInfo& new_info) {
-    // Find fields that were previously skipped (index had raw data)
-    // but now need loading (index no longer has raw data or was dropped)
-    for (const auto& field_id : field_index_has_raw_data_) {
-        // If new_info doesn't have this field in index_has_raw_data_,
-        // we need to reload the field data
-        if (new_info.field_index_has_raw_data_.find(field_id) ==
-            new_info.field_index_has_raw_data_.end()) {
+    for (const auto& field_id : fields_skipping_raw_data_) {
+        if (!new_info.fields_skipping_raw_data_.count(field_id)) {
             diff.fields_to_reload.emplace_back(field_id);
         }
     }
