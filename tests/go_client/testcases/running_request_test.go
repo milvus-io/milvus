@@ -384,7 +384,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	close(start)
 
 	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
-	list := func() []*entity.RunningRequest {
+	list := func() *client.ListRunningRequestsResult {
 		result, err := mc.ListRunningRequests(ctx, option)
 		require.NoError(t, err)
 		require.NotEmpty(t, result.NodeResults)
@@ -392,16 +392,19 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 			require.NoError(t, node.Err)
 			require.False(t, node.Unimplemented)
 		}
-		return result.Requests
+		return result
 	}
 	ids := make(map[string]string, 2)
+	owners := make(map[string]int64, 2)
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
 		clear(ids)
-		for _, row := range list() {
+		clear(owners)
+		for _, row := range list().Requests {
 			if _, ok := calls[row.Expr]; ok {
 				require.NotContains(t, ids, row.Expr)
 				require.Equal(t, "Search", row.Type)
 				ids[row.Expr] = row.ID
+				owners[row.Expr] = row.ProxyID
 			}
 		}
 		for expr, done := range calls {
@@ -447,7 +450,11 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 		t.Fatal(ctx.Err())
 	}
 	require.EqualValues(t, 2, counter.sent.Load()-before, "isolation must send exactly the target and control Search RPCs")
-	for _, row := range list() {
+	listed := list()
+	for _, owner := range owners {
+		requireRunningRequestOwnerAnswer(t, listed, owner)
+	}
+	for _, row := range listed.Requests {
 		require.NotEqual(t, ids[targetExpr], row.ID)
 		require.NotEqual(t, ids[controlExpr], row.ID)
 	}
