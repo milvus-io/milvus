@@ -358,7 +358,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 
 	router.POST(RoleCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &RoleReq{} }, wrapperTraceLog(h.createRole))))
 	router.POST(RoleCategory+AlterAction, timeoutMiddleware(wrapperPost(func() any { return &RoleReq{} }, wrapperTraceLog(h.alterRole))))
-	router.POST(RoleCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &RoleReq{} }, wrapperTraceLog(h.dropRole))))
+	router.POST(RoleCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &DropRoleReq{} }, wrapperTraceLog(h.dropRole))))
 	router.POST(RoleCategory+GrantPrivilegeAction, timeoutMiddleware(wrapperPost(func() any { return &GrantReq{} }, wrapperTraceLog(h.addPrivilegeToRole))))
 	router.POST(RoleCategory+RevokePrivilegeAction, timeoutMiddleware(wrapperPost(func() any { return &GrantReq{} }, wrapperTraceLog(h.removePrivilegeFromRole))))
 	router.POST(RoleCategory+GrantPrivilegeActionV2, timeoutMiddleware(wrapperPost(func() any { return &GrantV2Req{} }, wrapperTraceLog(h.grantV2))))
@@ -3709,9 +3709,10 @@ func (h *HandlersV2) alterRole(ctx context.Context, c *gin.Context, anyReq any, 
 }
 
 func (h *HandlersV2) dropRole(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	getter, _ := anyReq.(RoleNameGetter)
+	httpReq := anyReq.(*DropRoleReq)
 	req := &milvuspb.DropRoleRequest{
-		RoleName: getter.GetRoleName(),
+		RoleName:  httpReq.GetRoleName(),
+		ForceDrop: httpReq.Force,
 	}
 	resp, err := h.wrapperProxy(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/DropRole", func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.DropRole(reqCtx, req.(*milvuspb.DropRoleRequest))

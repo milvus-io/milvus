@@ -797,6 +797,20 @@ func (req *RoleReq) GetDescription() string {
 	return req.Description
 }
 
+// DropRoleReq is the body of roles/drop. Force mirrors DropRoleRequest.force_drop:
+// drop the role together with its privilege grants instead of rejecting it.
+type DropRoleReq struct {
+	DbName   string `json:"dbName"`
+	RoleName string `json:"roleName" binding:"required"`
+	Force    bool   `json:"force"`
+}
+
+func (req *DropRoleReq) GetDbName() string { return req.DbName }
+
+func (req *DropRoleReq) GetRoleName() string {
+	return req.RoleName
+}
+
 type PrivilegeGroupReq struct {
 	PrivilegeGroupName string   `json:"privilegeGroupName" binding:"required"`
 	Privileges         []string `json:"privileges"`
