@@ -2,6 +2,7 @@ package idf
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,36 +57,61 @@ func TestPrewarmFailureRequiresAnotherExplicitRequest(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
-func TestPrewarmFinishesOldTargetWithoutFollowingNewView(t *testing.T) {
-	started := make(chan context.Context, 1)
-	finish := make(chan struct{})
-	var calls atomic.Int32
-	mockSealedResources(t, func(ctx context.Context, version qviews.DataVersion) ([]*datapb.StreamingNodeBM25Resource, error) {
-		calls.Add(1)
-		if version.StreamingVersion == 10 {
-			started <- ctx
-			select {
-			case <-finish:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+func TestPrewarmStopsWhenDataVersionAdvances(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		queryStarts bool
+	}{
+		{name: "prewarm_only"},
+		{name: "query_started", queryStarts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldTarget := qviews.DataVersion{StreamingVersion: 10}
+			newTarget := qviews.DataVersion{StreamingVersion: 11}
+			started := make(chan context.Context, 1)
+			reads := make(chan qviews.DataVersion, 2)
+			mockSealedResources(t, func(ctx context.Context, version qviews.DataVersion) ([]*datapb.StreamingNodeBM25Resource, error) {
+				reads <- version
+				if version.EQ(oldTarget) {
+					started <- ctx
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return nil, nil
+			})
+			r := newLazyOracle(t)
+			ctx := t.Context()
+			queryDone := make(chan error, 1)
+			var loadCtx context.Context
+			if tc.queryStarts {
+				go func() { queryDone <- r.ensureMaterialized(ctx) }()
+				loadCtx = <-started
 			}
-		}
-		return nil, nil
-	})
-	r := newLazyOracle(t)
-	done := startPrewarm(t.Context(), r, r.currentVersion)
-	ctx := <-started
-	require.NoError(t, r.PrepareDataVersion(t.Context(), qviews.DataVersion{StreamingVersion: 11}))
-	require.NoError(t, ctx.Err(), "changing the View must preserve the acquired reads")
-	close(finish)
-	require.NoError(t, <-done)
-	require.EqualValues(t, 1, calls.Load())
-	r.mu.RLock()
-	stats := r.currentStats
-	r.mu.RUnlock()
-	require.Nil(t, stats, "old aggregate cannot be published for the new target")
-	require.NoError(t, <-startPrewarm(t.Context(), r, qviews.DataVersion{StreamingVersion: 11}))
-	require.EqualValues(t, 2, calls.Load())
+			warmDone := startPrewarm(ctx, r, oldTarget)
+			if tc.queryStarts {
+				require.Eventually(t, func() bool {
+					r.mu.RLock()
+					defer r.mu.RUnlock()
+					return r.materialization != nil && r.materialization.waiters == 2
+				}, 5*time.Second, time.Millisecond)
+			} else {
+				loadCtx = <-started
+			}
+
+			require.NoError(t, r.PrepareDataVersion(ctx, newTarget))
+			require.ErrorIs(t, loadCtx.Err(), context.Canceled)
+			require.ErrorIs(t, <-warmDone, context.Canceled)
+			expectedReads := []qviews.DataVersion{oldTarget}
+			if tc.queryStarts {
+				require.NoError(t, <-queryDone)
+				expectedReads = append(expectedReads, newTarget)
+			}
+			require.Len(t, reads, len(expectedReads))
+			for _, version := range expectedReads {
+				require.Equal(t, version, <-reads)
+			}
+		})
+	}
 }
 
 func TestPrewarmCancellationPreservesSharingQuery(t *testing.T) {
@@ -144,8 +170,10 @@ func TestPrewarmCancellationAndShutdownDiscardUnsharedWork(t *testing.T) {
 	}
 }
 
-func TestPrewarmShutdownDrainsDetachedFlight(t *testing.T) {
+func TestPrewarmShutdownWaitsForCanceledRead(t *testing.T) {
 	started, finish := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(finish) })
+	defer unblock()
 	mockSealedResources(t, func(context.Context, qviews.DataVersion) ([]*datapb.StreamingNodeBM25Resource, error) {
 		close(started)
 		<-finish // Simulate a storage call that cannot immediately honor cancellation.
@@ -159,10 +187,10 @@ func TestPrewarmShutdownDrainsDetachedFlight(t *testing.T) {
 	go func() { r.Close(); close(closed) }()
 	select {
 	case <-closed:
-		t.Fatal("closed resources before the detached materialization returned")
+		t.Fatal("closed resources before the canceled read returned")
 	case <-time.After(20 * time.Millisecond):
 	}
-	close(finish)
+	unblock()
 	require.ErrorIs(t, <-done, context.Canceled)
 	select {
 	case <-closed:

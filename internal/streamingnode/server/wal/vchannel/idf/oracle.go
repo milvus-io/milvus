@@ -213,7 +213,6 @@ type idfDiff struct {
 
 type materializationCall struct {
 	waiters     int
-	warmWaiters int
 	warmStarted bool
 	target      qviews.DataVersion
 	ctx         context.Context
@@ -236,17 +235,16 @@ type oracleRuntime struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 
-	advanceMu         sync.Mutex
-	mu                sync.RWMutex
-	lazy              bool
-	closed            bool
-	currentVersion    qviews.DataVersion
-	currentStats      bm25Stats
-	currentSealed     map[int64]*datapb.StreamingNodeBM25Resource
-	currentGrowing    map[int64]struct{}
-	materialization   *materializationCall
-	materializationWG sync.WaitGroup
-	growingStore      *growingStatsStore
+	advanceMu       sync.Mutex
+	mu              sync.RWMutex
+	lazy            bool
+	closed          bool
+	currentVersion  qviews.DataVersion
+	currentStats    bm25Stats
+	currentSealed   map[int64]*datapb.StreamingNodeBM25Resource
+	currentGrowing  map[int64]struct{}
+	materialization *materializationCall
+	growingStore    *growingStatsStore
 
 	functionKey string // Owns the exact immutable schema and managed BM25 runners.
 	closeOnce   sync.Once
@@ -436,13 +434,8 @@ func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.Da
 		r.currentGrowing = nil
 		r.growingStore.cleanup(target, nil)
 		if call != nil && !call.target.EQ(target) {
-			if call.warmWaiters > 0 {
-				// The old request finishes the reads it borrowed. A query for
-				// the new target can independently materialize the new data.
-				r.materialization = nil
-			} else {
-				call.cancel()
-			}
+			// Keep the canceled read registered so View release can wait for it.
+			call.cancel()
 		}
 		r.mu.Unlock()
 		return nil
@@ -518,17 +511,12 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 				warmStarted: target != nil,
 			}
 			r.materialization = call
-			r.materializationWG.Add(1)
-			go func(call *materializationCall) {
-				defer r.materializationWG.Done()
+			go func() {
 				defer cancel()
 				_ = r.materialize(call)
-			}(call)
+			}()
 		}
 		call.waiters++
-		if target != nil {
-			call.warmWaiters++
-		}
 		r.mu.Unlock()
 
 		if shared && target == nil {
@@ -540,9 +528,6 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		call.waiters--
-		if target != nil {
-			call.warmWaiters--
-		}
 		if call.warmStarted && call.waiters == 0 {
 			call.cancel()
 		}
@@ -612,8 +597,6 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 		return context.Canceled
 	}
 	if r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) {
-		// Cache reads completed, but this aggregate is no longer current.
-		// Queries observe the changed target and retry; prewarm ends here.
 		return nil
 	}
 	for id, segment := range r.growingStore.segments {
@@ -769,10 +752,12 @@ func (r *oracleRuntime) Close() {
 		}()
 		r.mu.Lock()
 		r.closed = true
+		call := r.materialization
 		r.cancel()
 		r.mu.Unlock()
-		// Detached warmup flights still own resources from their old target.
-		r.materializationWG.Wait()
+		if call != nil {
+			<-call.done
+		}
 		r.advanceMu.Lock()
 		defer r.advanceMu.Unlock()
 		r.mu.Lock()

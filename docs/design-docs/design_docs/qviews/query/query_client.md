@@ -38,10 +38,9 @@ and query transports, with its own one-attempt orchestration. The version is cap
 matching load-info metadata, waits independently for each shard to advertise Up, and
 asks `GetPrewarmPlan` for that exact version. The request retains that topology
 and SN owner through execution; it does not use query retry/replan loops.
-View replacement leaves borrowed resources running. A request-owned load-info
-probe cancels on release/config replacement or probe failure; caller timeout,
-client closure and Proxy shutdown also cancel the request. No hint is persisted
-or passed through View synchronization. See the
+A request-owned load-info probe cancels on release, config replacement or probe
+failure. Caller timeout, client closure and Proxy shutdown also cancel the
+request. No hint is persisted or passed through View synchronization. See the
 [warmup design](../../20260907-load-collection-warmup-hint.md) for lifetime and
 all-replica semantics.
 

@@ -10,7 +10,7 @@
 - Proxy performs an ordinary load, then asynchronously submits a separate prewarm request after load admission succeeds. Each shard starts prewarming when its own serving View is Up; it does not wait for whole-collection loading progress. Queries and public loading progress do not wait for prewarming.
 - Hinted loads retain ordinary load validation and configuration semantics, including field/index checks. The separate prewarm operation never loads a collection or modifies its load configuration.
 - Each explicit hint creates a new request. Existing cache entries or an already materialized BM25 aggregate can make the pass cheap.
-- Balance, flush, compaction, new writes and restart neither inherit nor restore the request. Already borrowed resources continue warming across View replacement; the request never follows a new View or retries on another node.
+- Each request makes one attempt per target on the selected View and node. Another pass requires an explicit hint. QueryNode continues warming borrowed ReadStates across View replacement. StreamingNode cancels a lazy BM25 load when its oracle advances to a newer DataVersion.
 - Release, load-config replacement, timeout and Proxy shutdown discard pending work and cancel running requests. A canceled warm must not abort a cache load shared by a live query.
 
 This is best-effort work without a public completion guarantee. SDK load waits, `GetLoadingProgress` and `GetLoadState` describe ordinary loading. Queries may share an in-progress cache read or BM25 materialization and wait for that read; prewarming also consumes CPU, memory and storage bandwidth.
@@ -33,7 +33,7 @@ Each target independently waits in the existing replica-discovery subscription f
 
 The returned request-local plan captures the SN owner ID and channel term together with the View and QN placements. Proxy dispatches `PrewarmOnView` directly through the query transports. Both phases pin their target and disable configured transport retries; SN execution does not reread the current assignment. Planning and execution concurrency is bounded, while cold Up waits do not occupy dispatch slots. Errors on one target do not cancel other targets.
 
-The request lifetime is owned by Proxy, independent of completion/cancellation of the original load RPC, and bounded by the existing load timeout. A request-owned, read-only load-info probe checks the original config version every second (each probe has a one-second timeout). Release, a new load-config version or a failed probe cancels outstanding waits and worker calls. Query client closure and Proxy shutdown also cancel them. This is cooperative cancellation, not an atomic release barrier. View replacement alone does not cancel borrowed resources. No state, epoch, allocator call, DDL mutation or recovery task is introduced.
+The request lifetime is owned by Proxy, independent of completion/cancellation of the original load RPC, and bounded by the existing load timeout. A request-owned, read-only load-info probe checks the original config version every second (each probe has a one-second timeout). Release, a new load-config version or a failed probe cancels outstanding waits and worker calls. Query client closure and Proxy shutdown also cancel them. This is cooperative cancellation, not an atomic release barrier. No state, epoch, allocator call, DDL mutation or recovery task is introduced.
 
 ## 4. Persistence, recovery and CDC
 
@@ -53,12 +53,12 @@ A running warm holds an operation reference. Explicit cancellation reaches nativ
 
 The SN handler acquires the exact serving View lease and calls the optional resource-module prewarmer with the request context. Ordinary preparation and Ready notifications never initiate warming.
 
-BM25 prewarming joins or starts materialization for that View's exact data version. Queries and warm requests share flights and count their waiters. A warm-originated flight is canceled only after its last waiter leaves; canceling one warm therefore cannot abort a query or another warm using it.
+BM25 prewarming joins or starts materialization for that View's exact DataVersion. Queries and prewarm requests share one load and count their waiters. For the current target, a prewarm-initiated load is canceled when its last waiter leaves.
 
-If a new lazy target arrives during the flight, the old warm continues its borrowed reads while the new target can materialize independently. The old aggregate is not published as current, and the warm does not follow the replacement target. Node shutdown cancels and drains all flights, including detached old-target flights, before releasing oracle resources. Storage errors require another explicit request to start new prewarming.
+A newer lazy target cancels the old load, including when queries or prewarm requests are still waiting. The old load stays registered until its reads exit, so View release can wait before the old files become eligible for collection. Prewarm ends at its original target. Live queries retry for the new target after the old read exits. Node shutdown cancels and drains outstanding loads before releasing oracle resources. Storage errors require another explicit request to start new prewarming.
 
 ## 7. Verification scope
 
-Regression tests cover per-shard Up dispatch before whole-collection readiness, all-replica routing without load mutation, ordinary hinted-load field/index validation, release/reload before the first metadata lookup, admission identity across callback completion and reload, release/reload/shutdown cancellation, one-attempt planning and worker RPC behavior, including fixed SN ownership across assignment changes, immutable QN ReadState borrowing across View replacement, shared-query cancellation protection, and old-target SN materialization without following new data.
+Regression tests cover per-shard Up dispatch before whole-collection readiness, all-replica routing without load mutation, ordinary hinted-load field/index validation, release/reload before the first metadata lookup, admission identity across callback completion and reload, release/reload/shutdown cancellation, one-attempt planning and worker RPC behavior, including fixed SN ownership across assignment changes, immutable QN ReadState borrowing across View replacement, shared-query cancellation protection, and cancellation of superseded SN BM25 reads with queries retrying at the newer DataVersion.
 
 Source tracing covers proxy admission, ordinary load/WAL replay, load-config recovery, automatic placement, manual placement, native ReadState pinning, and QN/SN request routing. No deployment performance claim is made by this change.

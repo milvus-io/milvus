@@ -72,9 +72,10 @@ The default eager mode materializes the aggregate during initialization. With
 `queryView.idfOracle.lazyLoadSealedStats=true`, initialization prepares growing
 stats only. The first BM25 query discovers sealed resources for the runtime's
 recorded target DataVersion and materializes the shared aggregate. Concurrent
-queries share one load. Canceling a query only cancels its wait; runtime close cancels the shared load. A newer target cancels a query-only
-flight; a flight borrowed by prewarm finishes its old-target reads without
-publishing a stale aggregate. Waiters retry against a changed target.
+queries share one load. Canceling a query releases its waiter. A newer target
+cancels the shared load, which remains registered until its reads exit. Queries
+with live request contexts then retry against the new target. Runtime close
+cancels and drains outstanding reads.
 The same applied-event barrier and final-commit checks protect first publication.
 During Phase 1, typed retryable IDF resource failures and resource RPC Unavailable
 or DeadlineExceeded errors become VIEW_INVALIDATED, allowing the caller to retry
@@ -85,8 +86,9 @@ and is never turned into a view retry. A failed materialization is not cached.
 Changing the lazy setting affects subsequently created field oracles.
 
 An independent `PrewarmOnView` request can borrow a serving View and start this
-materialization for its exact data version. View replacement preserves already
-borrowed work; it does not trigger warming of the new target. See
+materialization for its exact DataVersion. The attempt ends if the oracle
+advances to a newer target. A prewarm-initiated load at the current target is
+canceled when its last waiter leaves. See
 [the warmup hint design](../../20260907-load-collection-warmup-hint.md#6-streamingnode-lazy-bm25).
 
 `queryView.idfOracle.sealedStatsLoadConcurrencyRatio` defaults to 4 times CPU cores
