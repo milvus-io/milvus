@@ -73,9 +73,15 @@ func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ordinal, key := range []uint32{0, 2} {
-		dst := table.LocateByHash(key)
-		if !dst.Preparing() || dst.LogicalVChannel != names[ordinal+3] || dst.PhysicalWriteVChannel != "s" || dst.SplitTargetOrdinal != uint32(ordinal) {
+	for ordinal, target := range []struct {
+		hash uint32
+		name string
+	}{
+		{0, "left"},
+		{2, "right"},
+	} {
+		dst := table.LocateByHash(target.hash)
+		if !dst.Preparing() || dst.LogicalVChannel != target.name || dst.PhysicalWriteVChannel != "s" || dst.SplitTargetOrdinal != uint32(ordinal) {
 			t.Fatalf("unexpected route %+v", dst)
 		}
 	}
@@ -100,8 +106,13 @@ func TestCompileRejectsIncompleteImages(t *testing.T) {
 		infos    []*etcdpb.CollectionShardInfo
 		modulus  uint32
 	}{
-		{}, {[]string{"s"}, nil, 1}, {[]string{"s"}, []*etcdpb.CollectionShardInfo{nil}, 1}, {[]string{"s", "s"}, nil, 0},
-		{[]string{""}, nil, 0}, {[]string{"s"}, []*etcdpb.CollectionShardInfo{source}, 0},
+		{},
+		{[]string{"s"}, nil, 1},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{nil}, 1},
+		{[]string{"s", "s"}, nil, 0},
+		{[]string{"s", "u"}, []*etcdpb.CollectionShardInfo{normal}, 0},
+		{[]string{""}, nil, 0},
+		{[]string{"s"}, []*etcdpb.CollectionShardInfo{source}, 0},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{normal}, MaxShardModulus + 1},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{normal}, 1},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}}, 2},

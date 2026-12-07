@@ -43,7 +43,7 @@ type ShardRoutingTable struct {
 // Compile consumes a single catalog image. Preparing children are appended in
 // the PrepareSplit target order, which also defines the WAL ordinal.
 func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uint32) (*ShardRoutingTable, error) {
-	if len(channels) == 0 || (len(infos) != len(channels) && !(len(infos) == 0 && modulus == 0)) {
+	if len(channels) == 0 || (len(infos) != len(channels) && (len(infos) != 0 || modulus != 0)) {
 		return nil, merr.WrapErrDataIntegrityMsg("channel list and shard metadata are inconsistent: %d channels, %d entries", len(channels), len(infos))
 	}
 	legacy := modulus == 0
@@ -194,6 +194,7 @@ func CompileSplitTargets(modulus uint32, first, second []uint32) (*SplitTargets,
 	}
 	return t, nil
 }
+
 func (t *SplitTargets) LocateByHash(hash uint32) (uint32, bool) {
 	slot := t.slots[hash%uint32(len(t.slots))]
 	if slot == 0 {
