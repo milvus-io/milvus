@@ -845,7 +845,7 @@ func TestSearchLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 
 	sd := &shardDelegator{vchannelName: "channel", distribution: dist, workerManager: manager}
 	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{}}
-	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows)
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, rows, nil)
 	require.Error(t, err)
 	moved := dist.sealedSegments[movedSegment]
 	assert.Equal(t, newWorker, moved.NodeID)
