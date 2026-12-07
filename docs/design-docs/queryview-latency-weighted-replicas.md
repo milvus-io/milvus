@@ -148,12 +148,13 @@ deletes, so it does not share this streaming partial-delete failure mode.
 For ordinary reads without another eligible replica, including single-replica
 collections, a queue-wait refusal is returned to the caller.
 
-With a positive ratio, QueryNode also submits QueryView Search and Query tasks
-to its read scheduler. The view retains its selected segment handles until
-the task completes or the queue refuses it. The scheduler executes those
-exact handles and keeps each view's Search separate from other tasks. With
-an explicit zero ratio, QueryView executes directly. StreamingNode
-growing reads use their own executor.
+QueryNode always submits QueryView Search and Query tasks to its read
+scheduler (including when `maxQueueWaitRatio` is `0`, which disables only
+queue-wait refusals while keeping `MaxReadConcurrency` and queue-capacity
+limits active). The view retains its selected segment handles until the task
+completes or the queue refuses it. The scheduler executes those exact handles
+and keeps each view's Search separate from other tasks. StreamingNode growing
+reads use their own executor.
 
 **One extra attempt, then the refusal goes to the client.** Across both the
 non-adaptive router (`executeShard`) and the adaptive selector (`executeAdaptiveShard`),
