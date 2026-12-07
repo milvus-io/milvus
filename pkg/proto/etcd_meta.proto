@@ -100,6 +100,17 @@ message CollectionShardInfo {
   uint64 split_time_tick = 5;
 }
 
+// Only routing fields belong in the image. Other collection properties can change
+// while a split is running. The three shard arrays are parallel in channel order.
+message SplitRoutingImage {
+  uint32 shard_modulus = 1;
+  uint32 next_vchannel_index = 2;
+  repeated string virtual_channel_names = 3;
+  repeated string physical_channel_names = 4;
+  repeated CollectionShardInfo shard_infos = 5;
+  PublishedShardTopology published_shard_topology = 6;
+}
+
 message PartitionInfo {
   int64 partitionID = 1;
   string partitionName = 2;
