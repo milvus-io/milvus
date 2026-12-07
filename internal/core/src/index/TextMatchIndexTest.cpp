@@ -1610,6 +1610,42 @@ TEST(TextMatch, BuildIndexFromFieldDataSingleBatchNullable) {
     ASSERT_FALSE(res2[3]);
 }
 
+TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
+    using Index = index::TextMatchIndex;
+    auto index = std::make_unique<Index>(60000,
+                                         "growing_first_batch_visible",
+                                         "milvus_tokenizer",
+                                         "{}",
+                                         /*enable_background_merge=*/true);
+    index->Commit();
+    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->RegisterAnalyzer("milvus_tokenizer", "{}");
+
+    const std::vector<std::string> batch1 = {"new york", "paris"};
+    const std::array<bool, 2> valid1 = {true, true};
+    index->AddTextsGrowing(batch1.size(), batch1.data(), valid1.data(), 0);
+
+    auto match_res = index->MatchQuery("york", 1);
+    ASSERT_EQ(match_res.size(), 2);
+    ASSERT_TRUE(match_res[0]);
+    ASSERT_FALSE(match_res[1]);
+
+    auto phrase_res = index->PhraseMatchQuery("new york", 0);
+    ASSERT_EQ(phrase_res.size(), 2);
+    ASSERT_TRUE(phrase_res[0]);
+    ASSERT_FALSE(phrase_res[1]);
+
+    const std::vector<std::string> batch2 = {"tokyo"};
+    const std::array<bool, 1> valid2 = {true};
+    index->AddTextsGrowing(batch2.size(), batch2.data(), valid2.data(), 2);
+
+    // Steady-state commits remain governed by commit_interval_in_ms_.
+    auto second_res = index->MatchQuery("tokyo", 1);
+    ASSERT_EQ(second_res.size(), 2);
+    ASSERT_FALSE(second_res[0]);
+    ASSERT_FALSE(second_res[1]);
+}
+
 TEST(TextMatch, GrowingNaive) {
     auto schema = GenTestSchema();
     auto seg = CreateGrowingSegment(schema, empty_index_meta);

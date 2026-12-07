@@ -290,6 +290,10 @@ TextMatchIndex::AddTextsGrowing(size_t n,
         }
     }
     wrapper_->add_data(texts, n, offset_begin);
+    if (n > 0) {
+        added_count_.fetch_add(static_cast<int64_t>(n),
+                               std::memory_order_release);
+    }
     if (shouldTriggerCommit()) {
         Commit();
     }
@@ -418,6 +422,17 @@ TextMatchIndex::Finish() {
 
 bool
 TextMatchIndex::shouldTriggerCommit() {
+    if (commit_interval_in_ms_ == std::numeric_limits<int64_t>::max()) {
+        return false;
+    }
+    const auto added = added_count_.load(std::memory_order_acquire);
+    const auto committed = committed_count_.load(std::memory_order_acquire);
+    if (added <= committed) {
+        return false;
+    }
+    if (committed == 0) {
+        return true;
+    }
     auto span = (std::chrono::duration<double, std::milli>(
                      stdclock::now() - last_commit_time_.load()))
                     .count();
@@ -428,7 +443,9 @@ void
 TextMatchIndex::Commit() {
     std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
     if (lck.try_lock()) {
+        const auto target = added_count_.load(std::memory_order_acquire);
         wrapper_->commit();
+        committed_count_.store(target, std::memory_order_release);
         last_commit_time_.store(stdclock::now());
     }
 }
@@ -437,7 +454,9 @@ void
 TextMatchIndex::Reload() {
     std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
     if (lck.try_lock()) {
+        const auto target = committed_count_.load(std::memory_order_acquire);
         wrapper_->reload();
+        reloaded_count_.store(target, std::memory_order_release);
     }
 }
 
@@ -456,9 +475,31 @@ TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
 // the text-index query methods so the commit/reload logic lives in one place.
 TargetBitmap
 TextMatchIndex::PrepareBitset() {
-    if (shouldTriggerCommit()) {
-        Commit();
-        Reload();
+    if (commit_interval_in_ms_ != std::numeric_limits<int64_t>::max()) {
+        const bool initial_publish =
+            reloaded_count_.load(std::memory_order_acquire) == 0 &&
+            added_count_.load(std::memory_order_acquire) > 0;
+        if (initial_publish) {
+            std::unique_lock<std::mutex> lck(mtx_);
+            const auto target = added_count_.load(std::memory_order_acquire);
+            if (committed_count_.load(std::memory_order_acquire) < target) {
+                wrapper_->commit();
+                committed_count_.store(target, std::memory_order_release);
+                last_commit_time_.store(stdclock::now());
+            }
+            const auto committed =
+                committed_count_.load(std::memory_order_acquire);
+            if (reloaded_count_.load(std::memory_order_acquire) < committed) {
+                wrapper_->reload();
+                reloaded_count_.store(committed, std::memory_order_release);
+            }
+        } else if (shouldTriggerCommit()) {
+            Commit();
+            Reload();
+        } else if (committed_count_.load(std::memory_order_acquire) >
+                   reloaded_count_.load(std::memory_order_acquire)) {
+            Reload();
+        }
     }
     return TargetBitmap{static_cast<size_t>(Count())};
 }

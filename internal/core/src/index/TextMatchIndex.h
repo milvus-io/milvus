@@ -119,6 +119,9 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     mutable std::mutex mtx_;
     std::atomic<stdclock::time_point> last_commit_time_;
     int64_t commit_interval_in_ms_;
+    std::atomic<int64_t> added_count_{0};
+    std::atomic<int64_t> committed_count_{0};
+    std::atomic<int64_t> reloaded_count_{0};
 };
 
 class TextMatchIndexHolder {

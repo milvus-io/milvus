@@ -189,7 +189,7 @@ func (s *StructSubFieldSuite) TestTextMatchOnAddedVarChar() {
 				if len(stats.GetFiles()) == 0 {
 					return false
 				}
-				basePath := metautil.BuildTextIndexPrefix(s.Cluster.ChunkManager.RootPath(), stats.GetBuildID(), stats.GetVersion(),
+				basePath := metautil.BuildTextIndexPrefix(s.Cluster.RootPath(), stats.GetBuildID(), stats.GetVersion(),
 					seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), storedBody.GetFieldID())
 				files := stats.GetFiles()
 				if seg.GetManifestPath() != "" {
@@ -207,7 +207,9 @@ func (s *StructSubFieldSuite) TestTextMatchOnAddedVarChar() {
 					if file == "" {
 						return false
 					}
-					exists, err := s.Cluster.ChunkManager.Exist(ctx, path.Join(basePath, file))
+				}
+				for _, file := range metautil.BuildStatsFilePaths(basePath, files) {
+					exists, err := s.Cluster.ChunkManager.Exist(ctx, file)
 					if err != nil || !exists {
 						return false
 					}

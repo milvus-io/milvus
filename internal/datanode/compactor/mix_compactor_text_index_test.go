@@ -153,6 +153,7 @@ func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
 			read := mockey.Mock(packed.GetManifestFieldIDs).Return(fields, nil).Build()
 			defer read.UnPatch()
 			build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, params *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+				require.Equal(t, int64(2), params.GetNumRows())
 				require.NotNil(t, params.GetStructTextSource())
 				require.Nil(t, params.GetStructTextSource().GetSiblingFieldSchema())
 				require.Len(t, params.GetStructTextSource().GetCandidateSiblingSchemas(), 1)
