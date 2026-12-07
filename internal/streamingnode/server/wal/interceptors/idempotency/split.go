@@ -68,18 +68,37 @@ func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg messa
 }
 
 // Duplicate decisions and BeginTxn must respect the same physical shard gate
-// as data-bearing appends. BeginTxn and ManualFlush have no target ordinal.
+// as data-bearing appends. Ordinary collection ManualFlush (round == 0) remains
+// admissible across split states so broadcast flushes never block on preparing
+// targets or fenced/retired sources; split-internal preflushes (round > 0) require
+// an active source.
 func validateSplitAdmission(msg message.MutableMessage, state *streamingpb.VChannelSplitState) error {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		h := message.MustAsMutableInsertMessageV1(msg).Header()
+		switch msg.Version() {
+		case message.VersionOld, message.VersionV1:
+			h := message.MustAsMutableInsertMessageV1(msg).Header()
+			_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
+			return err
+		default:
+			h := message.MustAsMutableInsertMessageV2(msg).Header()
+			_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
+			return err
+		}
+	case message.MessageTypeUpsert:
+		h := message.MustAsMutableUpsertMessageV2(msg).Header()
 		_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
 		return err
 	case message.MessageTypeDelete:
 		h := message.MustAsMutableDeleteMessageV1(msg).Header()
 		_, err := splitstate.Target(state, msg.VChannel(), h.SplitTargetOrdinal, h.SplitTargetVchannel, msg.ReplicateHeader() != nil)
 		return err
-	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn, message.MessageTypeManualFlush:
+	case message.MessageTypeManualFlush:
+		if message.MustAsMutableManualFlushMessageV2(msg).Header().GetSplitPreflushRound() > 0 &&
+			state.State != etcdpb.ShardState_ShardNormal && state.State != etcdpb.ShardState_ShardPreparingSplit {
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.State)
+		}
+	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:
 		if state.State != etcdpb.ShardState_ShardNormal && state.State != etcdpb.ShardState_ShardPreparingSplit {
 			return status.NewShardFenced("shard %s is %s", msg.VChannel(), state.State)
 		}

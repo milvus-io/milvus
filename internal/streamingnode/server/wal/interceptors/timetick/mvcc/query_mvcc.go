@@ -49,7 +49,7 @@ func (cm *QueryMVCCManager) ApplyRecoveryBarrier(channel string, tick uint64) {
 	cm.throughNotifier.Advance(published)
 }
 
-// FenceReads rejects new Strong plans while old generation leases can drain.
+// FenceReads rejects new Phase 1 query plans across all consistency levels while old generation leases can drain.
 func (cm *QueryMVCCManager) FenceReads(channel string) {
 	cm.mu.Lock()
 	cm.readFences[channel] = struct{}{}

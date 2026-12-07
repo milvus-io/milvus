@@ -38,13 +38,14 @@ type WritePathRecoveryModuleSnapshot struct {
 // Schema is shared with recovery history; it and its nested values must remain
 // immutable. Schema changes must use a new snapshot.
 type VChannelWritePathRecoveryState struct {
-	VChannel       string
-	CollectionID   int64
-	PartitionIDs   []int64
-	Schema         *schemapb.CollectionSchema
-	SchemaTimeTick uint64
-	Split          *streamingpb.VChannelSplitState
-	Seed           *streamingpb.IdempotencySeedRef
+	VChannel             string
+	CollectionID         int64
+	PartitionIDs         []int64
+	Schema               *schemapb.CollectionSchema
+	SchemaTimeTick       uint64
+	SplitGenesisTimeTick uint64
+	Split                *streamingpb.VChannelSplitState
+	Seed                 *streamingpb.IdempotencySeedRef
 }
 
 type SegmentWritePathRecoveryState struct {

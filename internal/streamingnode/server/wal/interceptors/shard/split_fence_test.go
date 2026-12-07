@@ -25,6 +25,7 @@ func (s splitFenceRecord) Load(_ context.Context, key string) (string, error) {
 	}
 	return s.value, s.err
 }
+
 func TestOriginalSplitFenceRequiresArmedSource(t *testing.T) {
 	task := &datapb.ShardSplitTaskInfo{CollectionId: 8, TaskId: 42, SourceVchannel: "src", TargetVchannels: []string{"a", "b"}, State: datapb.ShardSplitTaskState_ShardSplitFencing, FenceAttempt: datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued}
 	state := splitFenceRecord{key: metautil.ShardSplitTaskKey(8, 42)}
