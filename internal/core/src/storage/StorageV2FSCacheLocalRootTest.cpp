@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <string>
 
+#include "common/EasyAssert.h"
 #include "common/type_c.h"
 #include "milvus-storage/properties.h"
 #include "pb/clustering.pb.h"
@@ -28,6 +29,7 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "storage/storage_c.h"
 
 namespace {
 
@@ -295,4 +297,26 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
     };
     check_proto(milvus::proto::indexcgo::StorageConfig{});
     check_proto(milvus::proto::clustering::StorageConfig{});
+}
+
+TEST(StorageProperties, AzureForceFlatNamespaceIsNodeLocal) {
+    const auto restore =
+        folly::makeGuard([] { InitAzureForceFlatNamespace(false); });
+    CStorageConfig config{};
+    config.storage_type = "remote";
+    config.cloud_provider = "azure";
+    config.address = "core.windows.net";
+    config.bucket_name = "container";
+    config.root_path = "files";
+    config.access_key_id = "account";
+    const auto force_flat = [&] {
+        return std::get<bool>(MakeStorageProperties(config)->at(
+            PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE));
+    };
+    EXPECT_FALSE(force_flat());
+
+    // Published once per process; configs from job messages follow it.
+    const auto status = InitAzureForceFlatNamespace(true);
+    ASSERT_EQ(status.error_code, milvus::Success);
+    EXPECT_TRUE(force_flat());
 }
