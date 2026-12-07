@@ -8,7 +8,6 @@ import io
 import json
 import os
 import random
-import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -57,24 +56,6 @@ def grep_chain(args, *, text_field="content", match_field="matches"):
         name="grep",
         output_columns=[match_field],
     ).grep(text_field, arguments=args, output=match_field)
-
-
-def run_grep(client, name, args="-F -e error", *, entry="grep", text_field="content", match_field="matches", **kwargs):
-    options = {
-        "filter": "",
-        "output_fields": FIELDS,
-        "limit": 100,
-        "offset": 0,
-        "consistency_level": "Strong",
-        "timeout": TIMEOUT,
-    }
-    options.update(kwargs)
-    if entry == "grep":
-        return client.grep(name, text_field, args, match_field=match_field, **options)
-    assert entry == "query"
-    return client.query(
-        name, function_chains=grep_chain(args, text_field=text_field, match_field=match_field), **options
-    )
 
 
 def visible_ids(client, name, *, ignore_growing=False):
@@ -250,25 +231,6 @@ def grep_semantic_data(request):
         client.close()
 
 
-def assert_input_error(operation, reason, *, server_codes=(1100, 1101, 1102, 2042)):
-    """Only a public, relevant request error satisfies a negative test."""
-    with pytest.raises(MilvusException) as caught:
-        operation()
-    error = caught.value
-    message = str(error)
-    # Request parameter codes from merr/errors.go; 2042 is the native
-    # InvalidParameter code preserved by merr/segcore_codes_gen.go. Runtime
-    # errors containing words like "grep" or "QueryScan" cannot satisfy this.
-    if not isinstance(error, ParamError):
-        assert error.code in server_codes, (error.code, message)
-    assert not re.search(r"deadline|timed? out|connection|unavailable|not ready", message, re.I), message
-    assert re.search(reason, message, re.I), message
-    log.info(
-        f"Grep rejection layer={'SDK' if isinstance(error, ParamError) else 'server'} "
-        f"type={type(error).__name__} code={error.code} reason={message}"
-    )
-
-
 @pytest.fixture(scope="module")
 def grep_validation_data(request):
     client = new_client()
@@ -291,7 +253,9 @@ def grep_complex_data(request):
 def grep_projection_data(request):
     client = new_client()
     try:
-        return prepare_collection(client, request, projected_rows(), state=request.param, complex_fields=True)
+        # The matching IDs 101 and 202 straddle a nonmatch in both insertion and primary-key order.
+        rows = projected_rows(nonmatching_id=150)
+        return prepare_collection(client, request, rows, state=request.param, complex_fields=True)
     finally:
         client.close()
 
@@ -1976,26 +1940,10 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
             visible = assert_results(ordinary, rows, {pk: [] for pk in all_ids}, FIELDS, match_field=None)
 
             expected_sealed = set() if stage == "growing" else all_ids
-            deadline = time.monotonic() + 60
-            while True:
-                sealed_only = client.query(
-                    collection_name=name,
-                    filter="",
-                    output_fields=["id"],
-                    limit=100,
-                    consistency_level="Strong",
-                    ignore_growing=True,
-                    timeout=10,
-                )
-                sealed_ids = {row["id"] for row in sealed_only}
-                if sealed_ids == expected_sealed:
-                    break
-                if time.monotonic() >= deadline:
-                    pytest.skip(f"BLOCKED: {stage} expected Sealed IDs {expected_sealed}, got {sealed_ids}")
-                time.sleep(0.5)
+            confirm_state(client, name, rows, expected_sealed, wait=True)
             log.info(
                 f"Long TEXT visible collection={name} stage={stage} load={load_state} "
-                f"ids={sorted(visible)} sealed_ids={sorted(sealed_ids)}"
+                f"ids={sorted(visible)} confirmed_sealed_ids={sorted(expected_sealed)}"
             )
 
             for pattern, expected_hits in expected.items():
@@ -3548,6 +3496,9 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
                 timeout=60,
             )
             assert len(all_visible) == len(current_ids) and {row["id"] for row in all_visible} == current_ids
+            # After reload the six appended rows may have sealed; the original batch must still be Sealed.
+            required_sealed = base_ids if expected_sealed is None else expected_sealed
+            previous_layout = None
             deadline = time.monotonic() + 60
             while True:
                 sealed_only = client.query(
@@ -3572,24 +3523,29 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
                         collection_name=name, states=[ClientSegmentState.Flushed], timeout=60
                     )
                 }
-                # Re-observe the appended batch after release/load.
-                if expected_sealed is None:
-                    wanted_state = base_ids <= actual_sealed <= current_ids
-                else:
-                    wanted_state = actual_sealed == expected_sealed
-                if (
-                    wanted_state
-                    and len(sealed_only) == len(actual_sealed)
-                    and set(loaded) <= flushed
-                    and sum(loaded.values()) == len(actual_sealed)
-                ):
-                    break
+                sealed_rows = sum(loaded.values())
+                layout_confirmed = set(loaded) <= flushed and (bool(loaded) or not flushed)
+                counts_agree = len(sealed_only) == len(actual_sealed) == sealed_rows
+                if layout_confirmed and counts_agree and required_sealed <= actual_sealed <= current_ids:
+                    if expected_sealed is None or actual_sealed == expected_sealed:
+                        break
+                    # Two matching layout samples bracket this Query and confirm that Growing rows sealed early.
+                    if previous_layout == (loaded, flushed):
+                        pytest.skip(
+                            f"Growing data sealed before {stage} in {name}: "
+                            f"expected {len(required_sealed)} Sealed rows, observed {sealed_rows}; "
+                            f"newly sealed IDs (first 10)={sorted(actual_sealed - required_sealed)[:10]}, loaded={loaded}"
+                        )
                 if time.monotonic() >= deadline:
-                    pytest.skip(
-                        f"BLOCKED: collection={name} stage={stage} expected sealed rows="
-                        f"{len(expected_sealed) if expected_sealed is not None else 'at least 2048'}, "
-                        f"actual sealed rows={len(actual_sealed)} loaded={loaded} flushed={sorted(flushed)}"
+                    allowed_ids = current_ids if expected_sealed is None else expected_sealed
+                    pytest.fail(
+                        f"Sealed state mismatch for {name} at {stage}: required={len(required_sealed)}, "
+                        f"loaded rows={sealed_rows}, query rows={len(sealed_only)}, unique IDs={len(actual_sealed)}, "
+                        f"missing IDs (first 10)={sorted(required_sealed - actual_sealed)[:10]}, "
+                        f"unexpected IDs (first 10)={sorted(actual_sealed - allowed_ids)[:10]}, "
+                        f"loaded segments={loaded}, flushed segment IDs={sorted(flushed)}"
                     )
+                previous_layout = (loaded, flushed)
                 time.sleep(1)
             if has_ngram and min(loaded.values()) <= 1024:
                 pytest.skip(f"BLOCKED: collection={name} stage={stage} loaded Sealed segments too small: {loaded}")
@@ -3733,6 +3689,8 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
         cases = [
             ("-F -e error", None, 100, 0, None),
             ("-F -m 0 -e error", 0, 100, 0, None),
+            # A zero line cap returns an empty result before regex compilation.
+            ("-m 0 -e '['", 0, 100, 0, None),
             ("-F -m 1 -e error", 1, 100, 0, None),
             ("-F -m 2 -e error", 2, 100, 0, None),
             ("-F -m2 -e error", 2, 100, 0, None),
@@ -3801,7 +3759,7 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
             client.grep(
                 collection_name=name,
                 text_field="content",
-                args="-m 0 -e '['",
+                args="-m 1 -e '['",
                 filter="",
                 output_fields=FIELDS,
                 limit=100,
@@ -3811,7 +3769,7 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
                 timeout=60,
             )
         chain = FunctionChain(FunctionChainStage.QUERY_SCAN, name="grep", output_columns=["matches"])
-        chain.grep("content", arguments="-m 0 -e '['", output="matches")
+        chain.grep("content", arguments="-m 1 -e '['", output="matches")
         with pytest.raises(MilvusException) as query_error:
             client.query(
                 collection_name=name,

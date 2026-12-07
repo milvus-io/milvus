@@ -96,12 +96,13 @@ def semantics_rows():
     return rows
 
 
-def projected_rows():
+def projected_rows(*, nonmatching_id=303):
     rows = [
         source_row(101, "header\nerror\nfooter", repo="a"),
         source_row(202, "中文 error", repo="a"),
-        source_row(303, "info only", repo="b"),
+        source_row(nonmatching_id, "info only", repo="b"),
     ]
+    rows.sort(key=lambda row: row["id"])
     for i, row in enumerate(rows):
         row["vector"] = [i + 0.25, i + 0.5, i + 0.75, i + 1.0]
         row.update(
