@@ -5083,6 +5083,71 @@ func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolat
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestHybridSearchPartitionScope() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	s.collectionInfo.schema = newSchemaInfo(schema)
+	s.collectionInfo.partitionKeyIsolation = false
+	s.mockMetaCache.EXPECT().GetPartitionsIndex(mock.Anything, mock.Anything, mock.Anything).Return([]string{"partition_1", "partition_2"}, nil)
+	s.mockMetaCache.EXPECT().GetPartitions(mock.Anything, mock.Anything, mock.Anything).Return(map[string]int64{"partition_1": 1, "partition_2": 2}, nil)
+
+	placeholderGroup, err := proto.Marshal(constructPlaceholderGroup(1, testVecDim))
+	s.Require().NoError(err)
+
+	for _, tc := range []struct {
+		name string
+		dsls []string
+		all  bool
+	}{
+		{"restricted", []string{testVarCharField + ` == "a"`, testVarCharField + ` == "b"`}, false},
+		{"unrestricted last", []string{testVarCharField + ` == "a"`, ""}, true},
+		{"unrestricted first", []string{"", testVarCharField + ` == "a"`}, true},
+		{"all unrestricted", []string{"", ""}, true},
+		{"other field filter", []string{testVarCharField + ` == "a"`, testInt64Field + " > 0"}, true},
+	} {
+		s.Run(tc.name, func() {
+			subReqs := make([]*milvuspb.SubSearchRequest, 0, len(tc.dsls))
+			for _, dsl := range tc.dsls {
+				subReqs = append(subReqs, &milvuspb.SubSearchRequest{
+					Dsl:              dsl,
+					DslType:          commonpb.DslType_BoolExprV1,
+					PlaceholderGroup: placeholderGroup,
+					Nq:               1,
+					SearchParams:     getValidSearchParams(),
+				})
+			}
+			task := &searchTask{
+				ctx:            s.ctx,
+				collectionName: s.colName,
+				SearchRequest:  &internalpb.SearchRequest{},
+				request: &milvuspb.SearchRequest{
+					DbName:         s.dbName,
+					CollectionName: s.colName,
+					Nq:             1,
+					SearchParams: []*commonpb.KeyValuePair{
+						{Key: LimitKey, Value: "5"},
+					},
+					SubReqs: subReqs,
+				},
+			}
+			s.Require().NoError(task.OnEnqueue())
+			s.Require().NoError(task.PreExecute(s.ctx))
+			var union []int64
+			for i, sub := range task.SubReqs {
+				if tc.dsls[i] == "" || tc.dsls[i] == testInt64Field+" > 0" {
+					s.Empty(sub.PartitionIDs)
+				} else {
+					s.NotEmpty(sub.PartitionIDs)
+					union = append(union, sub.PartitionIDs...)
+				}
+			}
+			if tc.all {
+				s.Empty(task.PartitionIDs, "an unrestricted sub-search must pin all partitions")
+			} else {
+				s.ElementsMatch(lo.Uniq(union), task.PartitionIDs)
+			}
+		})
+	}
+}
 func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolationInvalidOr() {
 	isAdanceds := []bool{true, false}
 	for _, isAdvanced := range isAdanceds {

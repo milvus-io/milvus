@@ -450,6 +450,7 @@ func (t *searchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
 	t.hybridElementLevel = false
 	queryFieldIDs := []int64{}
+	searchAllPartitions := false
 	for index, subReq := range t.request.GetSubReqs() {
 		plan, queryInfo, offset, subIsIterator, err := t.tryGeneratePlan(subReq.GetSearchParams(), subReq.GetDsl(), subReq.GetExprTemplateValues())
 		if err != nil {
@@ -547,6 +548,9 @@ func (t *searchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			if len(partitionIDs) > 0 {
 				internalSubReq.PartitionIDs = partitionIDs
 				t.partitionIDsSet.Upsert(partitionIDs...)
+			} else {
+				// An unrestricted sub-search makes the union unrestricted too.
+				searchAllPartitions = true
 			}
 		} else {
 			internalSubReq.PartitionIDs = t.GetPartitionIDs()
@@ -619,6 +623,9 @@ func (t *searchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	if t.partitionKeyMode {
 		t.PartitionIDs = t.partitionIDsSet.Collect()
+		if searchAllPartitions {
+			t.PartitionIDs = nil
+		}
 	}
 
 	return nil
