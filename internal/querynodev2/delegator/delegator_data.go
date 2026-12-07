@@ -1349,10 +1349,9 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 
 func (sd *shardDelegator) SyncTargetVersion(action *querypb.SyncAction, partitions []int64) {
 	sd.growingSegmentLock.Lock()
-	sd.tombstones.retire(action.GetSealedInTarget())
-	sd.tombstones.retire(action.GetDroppedInTarget())
-	sd.growingSegmentLock.Unlock()
 	sd.distribution.SyncTargetVersion(action, partitions)
+	sd.tombstones.retireTarget(action.GetSealedInTarget(), action.GetDroppedInTarget())
+	sd.growingSegmentLock.Unlock()
 	// clean delete buffer after distribution becomes serviceable
 	if sd.distribution.queryView.Serviceable() {
 		checkpoint := action.GetCheckpoint()

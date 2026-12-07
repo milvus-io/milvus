@@ -134,8 +134,7 @@ type ShardDelegatorOption func(*shardDelegator)
 // WithGrowingTombstones protects retired segments before channel replay starts.
 func WithGrowingTombstones(ctx context.Context, allocate func(context.Context) (uint64, error), flushed, dropped []int64) ShardDelegatorOption {
 	return func(sd *shardDelegator) {
-		sd.tombstones.retire(flushed)
-		sd.tombstones.retire(dropped)
+		sd.tombstones.retireTarget(flushed, dropped)
 		if allocate != nil {
 			sd.stopTombstones = sd.tombstones.start(ctx, sd.vchannelName, sd.excludedSegments.cleanInterval, sd.GetTSafe, allocate)
 		}

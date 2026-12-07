@@ -53,6 +53,57 @@ func TestGrowingTombstoneFences(t *testing.T) {
 	require.False(t, retired.contains(3))
 }
 
+func TestGrowingTombstoneTargetSyncDedup(t *testing.T) {
+	var retired growingTombstones
+	ctx := context.Background()
+
+	retired.retireTarget(nil, nil)
+	require.NoError(t, retired.maintain(ctx, 100, func(context.Context) (uint64, error) {
+		t.Fatal("empty target should not allocate")
+		return 0, nil
+	}))
+
+	// Initial target retires sealed and dropped IDs once.
+	retired.retireTarget([]int64{1, 2}, []int64{3})
+	require.True(t, retired.contains(1))
+	require.True(t, retired.contains(2))
+	require.True(t, retired.contains(3))
+	calls := 0
+	require.NoError(t, retired.maintain(ctx, 100, func(context.Context) (uint64, error) {
+		calls++
+		return 120, nil
+	}))
+	require.Equal(t, 1, calls)
+	require.NoError(t, retired.maintain(ctx, 121, nil))
+	require.False(t, retired.contains(1))
+	require.False(t, retired.contains(2))
+	require.False(t, retired.contains(3))
+
+	// Repeated steady-state target sync with the same IDs must not re-retire or allocate TSOs.
+	retired.retireTarget([]int64{1, 2}, []int64{3})
+	require.False(t, retired.contains(1))
+	require.False(t, retired.contains(2))
+	require.False(t, retired.contains(3))
+	require.NoError(t, retired.maintain(ctx, 122, func(context.Context) (uint64, error) {
+		t.Fatal("steady-state target sync should not allocate a new timestamp")
+		return 0, nil
+	}))
+
+	// Compaction moves ID 2 from sealed to dropped and introduces new sealed ID 4.
+	retired.retireTarget([]int64{1, 4}, []int64{2, 3})
+	require.False(t, retired.contains(1))
+	require.False(t, retired.contains(2))
+	require.False(t, retired.contains(3))
+	require.True(t, retired.contains(4))
+	require.NoError(t, retired.maintain(ctx, 130, func(context.Context) (uint64, error) {
+		calls++
+		return 150, nil
+	}))
+	require.Equal(t, 2, calls)
+	require.NoError(t, retired.maintain(ctx, 151, nil))
+	require.False(t, retired.contains(4))
+}
+
 func TestGrowingTombstoneWorkerShutdown(t *testing.T) {
 	var retired growingTombstones
 	retired.retire([]int64{1})
@@ -60,7 +111,15 @@ func TestGrowingTombstoneWorkerShutdown(t *testing.T) {
 	ctx, cancelNode := context.WithCancel(context.Background())
 	defer cancelNode()
 	finished := make(chan struct{})
+	attempts := 0
 	stop := retired.start(ctx, "ch", time.Second, func() uint64 { return 99 }, func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		attempts++
+		if attempts == 1 {
+			return 0, context.DeadlineExceeded
+		}
 		defer close(finished)
 		close(started)
 		<-ctx.Done()
