@@ -18,11 +18,11 @@ package dml
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -103,6 +103,7 @@ type splitRefusalWAL struct {
 func (w *splitRefusalWAL) AppendMessages(_ context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 	return w.append(msgs)
 }
+
 func (w *splitRefusalWAL) AppendMessagesWithOptions(_ context.Context, msgs []message.MutableMessage, _ ...streaming.AppendOption) types.AppendResponses {
 	return w.append(msgs)
 }
@@ -237,7 +238,8 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 func TestSplitRelativeUpdateHonorsCommitOutcome(t *testing.T) {
 	names := []string{"s", "u", "a", "b"}
 	preparing, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
-		{State: etcdpb.ShardState_ShardPreparingSplit}, {Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardPreparingSplit},
+		{Residues: []uint32{1, 3}},
 		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
 		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
 	}, 4)
@@ -371,4 +373,33 @@ func TestSplitRelativeUpdateHonorsCommitOutcome(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveWriteSchemaRefreshesAfterRetiredShard(t *testing.T) {
+	active, err := routing.Compile([]string{"a", "b"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, 2)
+	require.NoError(t, err)
+	route := routing.NewWriteRoute(active)
+	stale := &collectionInfo{CollID: 15, VChannels: []string{"s"}}
+	fresh := &collectionInfo{CollID: 15, VChannels: []string{"a", "b"}, WriteRoute: route, ReadShardEpoch: 2}
+	wantSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}})
+
+	var channels []string
+	patch := mockey.Mock((*collectionInfo).GetWriteSchema).To(func(info *collectionInfo, _ context.Context) (*schemaInfo, error) {
+		channels = append(channels, info.VChannels[0])
+		if info.VChannels[0] == "s" {
+			return nil, status.NewShardFenced("retired source shard")
+		}
+		return wantSchema, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	cache := NewMockCache(t)
+	cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(15)).Return(nil).Once()
+	cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "", int64(15)).Return(fresh, nil).Once()
+
+	gotInfo, gotSchema, err := resolveWriteSchemaWithSplitRefresh(t.Context(), cache, "default", 15, stale)
+	require.NoError(t, err)
+	require.Same(t, fresh, gotInfo)
+	require.Same(t, wantSchema, gotSchema)
+	require.Equal(t, []string{"s", "a"}, channels)
 }
