@@ -18,9 +18,12 @@ package routing
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
@@ -180,5 +183,112 @@ func TestSplitExistingResiduesAndLimit(t *testing.T) {
 	}
 	if _, _, err = table.SplitResidues("1", [2]string{"one", "two"}); err == nil {
 		t.Fatal("exceeded modulus cap")
+	}
+}
+
+func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
+	names := []string{"s", "u", "left", "right"}
+	infos := []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardPreparingSplit},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+	}
+	table, err := Compile(names, infos, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"left", "right", "u", "s"} {
+		if _, _, err := table.SplitResidues(source, [2]string{"c0", "c1"}); err == nil {
+			t.Fatalf("expected SplitResidues(%q) to reject preparing table", source)
+		}
+	}
+}
+
+// Reference digests match Milvus native rescores/Murmur3.c (x86_32,
+// little-endian int64, seed 0, 0x7fffffff mask) and IEEE CRC-32 (zlib crc32)
+// over the first 100 UTF-8 bytes.
+func TestNativePKHashVectorsAndResidueRouting(t *testing.T) {
+	intVectors := []struct {
+		pk   int64
+		want uint32
+	}{
+		{0, 1669671676},
+		{1, 1392991556},
+		{-1, 1651860712},
+		{42, 1871679806},
+		{-123456789, 1466770636},
+		{math.MinInt64, 1366273829},
+		{math.MaxInt64, 40977599},
+	}
+	strVectors := []struct {
+		pk   string
+		want uint32
+	}{
+		{"", 0},
+		{"a", 3904355907},
+		{"雪", 4257491738},
+		{strings.Repeat("x", 100) + "A", 1577999759},
+		{strings.Repeat("x", 100) + "B", 1577999759},
+	}
+
+	var hashes []uint32
+	for _, tc := range intVectors {
+		got, err := typeutil.Hash32Int64(tc.pk)
+		if err != nil || got != tc.want {
+			t.Fatalf("int64 PK %d: got (%d, %v), want %d", tc.pk, got, err, tc.want)
+		}
+		hashes = append(hashes, got)
+	}
+	for _, tc := range strVectors {
+		got := typeutil.HashString2Uint32(tc.pk)
+		if got != tc.want {
+			t.Fatalf("string PK %q: got %d, want %d", tc.pk, got, tc.want)
+		}
+		hashes = append(hashes, got)
+	}
+
+	table, err := Compile([]string{"s", "u"}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step, split := range []struct {
+		source   string
+		children [2]string
+	}{
+		{"s", [2]string{"t1", "t2"}},
+		{"t1", [2]string{"t3", "t4"}},
+	} {
+		modulus, residues, err := table.SplitResidues(split.source, split.children)
+		if err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		workerTargets, err := CompileSplitTargets(modulus, residues[split.children[0]], residues[split.children[1]])
+		if err != nil {
+			t.Fatalf("step %d worker targets: %v", step, err)
+		}
+		nextNames := make([]string, 0, len(residues))
+		nextInfos := make([]*etcdpb.CollectionShardInfo, 0, len(residues))
+		for ch, slots := range residues {
+			nextNames = append(nextNames, ch)
+			nextInfos = append(nextInfos, &etcdpb.CollectionShardInfo{Residues: slots})
+		}
+		nextTable, err := Compile(nextNames, nextInfos, modulus)
+		if err != nil {
+			t.Fatalf("step %d compile: %v", step, err)
+		}
+		for _, h := range hashes {
+			before := table.LocateByHash(h).LogicalVChannel
+			after := nextTable.LocateByHash(h).LogicalVChannel
+			ordinal, inSplit := workerTargets.LocateByHash(h)
+			if before == split.source {
+				if !inSplit || split.children[ordinal] != after {
+					t.Fatalf("step %d hash %d: table=%s worker=(%d,%v)", step, h, after, ordinal, inSplit)
+				}
+			} else if inSplit || after != before {
+				t.Fatalf("step %d sibling hash %d: before=%s after=%s inSplit=%v", step, h, before, after, inSplit)
+			}
+		}
+		table = nextTable
 	}
 }
