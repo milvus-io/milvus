@@ -146,6 +146,11 @@ func (t *ShardRoutingTable) SplitResidues(source string, children [2]string) (ui
 	if children[0] == "" || children[1] == "" || children[0] == children[1] {
 		return 0, nil, merr.WrapErrParameterInvalidMsg("split requires two distinct child names")
 	}
+	for _, target := range t.targets {
+		if target.Preparing() {
+			return 0, nil, merr.WrapErrParameterInvalidMsg("collection already has a preparing shard split on %q", target.PhysicalWriteVChannel)
+		}
+	}
 	assignments := make(map[string][]uint32, len(t.targets)+1)
 	for r, slot := range t.slots {
 		owner := t.targets[slot-1].LogicalVChannel
