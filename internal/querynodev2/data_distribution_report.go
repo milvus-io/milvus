@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -121,6 +122,7 @@ func (c *dataDistributionDeltaTracker) markChannelRemove(channel string) {
 }
 
 func buildSegmentVersionInfo(s segments.Segment) *querypb.SegmentVersionInfo {
+	loadInfo := s.LoadInfo()
 	return &querypb.SegmentVersionInfo{
 		ID:                 s.ID(),
 		Collection:         s.Collection(),
@@ -134,7 +136,8 @@ func buildSegmentVersionInfo(s segments.Segment) *querypb.SegmentVersionInfo {
 			return info.IndexInfo.IndexID, info.IndexInfo
 		}),
 		JsonStatsInfo: s.GetFieldJSONIndexStats(),
-		ManifestPath:  s.LoadInfo().GetManifestPath(),
+		ManifestPath:  loadInfo.GetManifestPath(),
+		NumRows:       proto.Int64(loadInfo.GetNumOfRows()),
 	}
 }
 
