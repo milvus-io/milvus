@@ -115,10 +115,12 @@ def prepare_indexed_search(path, resources, target, operator):
     return path, collection, target, operator, vectors, invoke
 
 
-def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descending):
+def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descending, eligible):
     assert len(actual) == len(baseline) == len(vectors)
     verified = set()
     for hits, expected, vector in zip(actual, baseline, vectors):
+        assert all(eligible(hit["id"]) for hit in expected), expected
+        assert all(eligible(hit["id"]) for hit in hits), hits
         scores = [hit["distance"] for hit in hits]
         expected_scores = [hit["distance"] for hit in expected]
         assert len(scores) == len(expected_scores) == TOPK
@@ -149,7 +151,8 @@ def check_cancel_search_on_specialized_index(
     running_requests_endpoint, indexed_search, management_transport="python", token=None
 ):
     path, collection, app, operator, vectors, search = indexed_search
-    target_expr, control_expr = "id >= 0", "id >= -1"
+    # Each partition retains both even- and odd-ID BM25 text samples.
+    target_expr, control_expr = "id % 4 < 2", "id % 4 >= 2"
     reason = f"indexed-cancel-{uuid4().hex}"
     baseline = search(app, vectors, filter_expr=control_expr)
     start = Barrier(2)
@@ -165,6 +168,7 @@ def check_cancel_search_on_specialized_index(
         for row in rows.values():
             assert row.nq == len(vectors) and row.topk == TOPK and row.cancellable, row
         assert target.request_id != control.request_id
+
         def require_in_flight():
             for expr, call in calls.items():
                 if call.done():
@@ -202,6 +206,7 @@ def check_cancel_search_on_specialized_index(
             search,
             app,
             descending=path in ("sparse", "bm25"),
+            eligible=lambda pk: 0 <= pk < ROWS and pk % 4 >= 2,
         )
 
     remaining = management_records(operator, collection_name=collection)
@@ -280,4 +285,12 @@ def check_rest_manage_indexed_search(
         actual = [[{"id": int(hit["id"]), "distance": hit["distance"]} for hit in result["data"]]]
     else:
         actual = search(app, vectors[:1], filter_expr=expr)
-    assert_ranked_control(actual, baseline, vectors[:1], search, app, descending=path in {"sparse", "bm25"})
+    assert_ranked_control(
+        actual,
+        baseline,
+        vectors[:1],
+        search,
+        app,
+        descending=path in {"sparse", "bm25"},
+        eligible=lambda pk: 0 <= pk < ROWS,
+    )

@@ -252,11 +252,13 @@ class TestRunningRequestsLifecycle:
         app, operator = management_clients
         collection = f"running_requests_batch_{uuid4().hex}"
         completed_expr = "id >= 0"
-        live_exprs = ("id >= -1", "id >= -2")
+        live_exprs = ("id % 2 == 0", "id >= 0 and id % 2 == 0")
+        control_expr = "id % 2 == 1"
+        expressions = (*live_exprs, control_expr)
         missing_id = f"unknown_{uuid4().hex}"
         reason = f"batch-{uuid4().hex}"
 
-        with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=2) as pool:
+        with search_collection(app, collection) as vectors, ThreadPoolExecutor(max_workers=len(expressions)) as pool:
             baseline = search_for_management(app, collection, vectors[:1], completed_expr)
             assert len(baseline) == 1 and len(baseline[0]) == TOPK, baseline
             completed_vectors = np.repeat(vectors[:1], 128, axis=0)
@@ -273,31 +275,49 @@ class TestRunningRequestsLifecycle:
             assert all(
                 row.request_id != completed_id for row in management_records(operator, collection_name=collection)
             )
-            start = Barrier(len(live_exprs))
+            (control_baseline,) = search_for_management(app, collection, vectors[:1], control_expr)
+            expected_ids = [hit["id"] for hit in control_baseline]
+            assert len(set(expected_ids)) == len(expected_ids) == TOPK
+            assert all(pk >= 0 and pk % 2 == 1 for pk in expected_ids), expected_ids
+            expected_scores = pytest.approx([hit["distance"] for hit in control_baseline])
+            control_vectors = np.repeat(vectors[:1], len(vectors), axis=0)
+            start = Barrier(len(expressions))
 
             def live_search(expr):
                 start.wait(timeout=10)
-                return search_for_management(app, collection, vectors, expr)
+                data = control_vectors if expr == control_expr else vectors
+                return search_for_management(app, collection, data, expr)
 
-            calls = {expr: pool.submit(live_search, expr) for expr in live_exprs}
-            live = wait_for_requests(operator, collection, calls)
-            live_ids = {row.request_id for row in live.values()}
-            assert len(live_ids) == len(live_exprs) and completed_id not in live_ids
-            assert not any(call.done() for call in calls.values()), "Search completed before batch Cancel"
-            canceled = operator.cancel_requests(
-                [completed_id, *sorted(live_ids), missing_id], reason=reason, timeout=10
-            )
-            assert len(canceled.canceled) == len(live_ids), canceled
-            assert {row.request_id for row in canceled.canceled} == live_ids, canceled
-            assert len(canceled.not_found) == 2 and set(canceled.not_found) == {completed_id, missing_id}, canceled
-            assert not canceled.undetermined, canceled
-            for call in calls.values():
-                with pytest.raises(MilvusException) as error:
-                    call.result(timeout=60)
-                assert error.value.code == 3002 and reason in error.value.message
-            assert live_ids.isdisjoint(
-                row.request_id for row in management_records(operator, collection_name=collection)
-            )
+            with dql_rpc_attempts(app) as attempts:
+                calls = {expr: pool.submit(live_search, expr) for expr in expressions}
+                live = wait_for_requests(operator, collection, calls)
+                observed_ids = {row.request_id for row in live.values()}
+                assert len(observed_ids) == len(expressions) and completed_id not in observed_ids
+                live_ids = {live[expr].request_id for expr in live_exprs}
+                assert not any(call.done() for call in calls.values()), "Search completed before batch Cancel"
+                canceled = operator.cancel_requests(
+                    [completed_id, *sorted(live_ids), missing_id], reason=reason, timeout=10
+                )
+                assert len(canceled.canceled) == len(live_ids), canceled
+                assert {row.request_id for row in canceled.canceled} == live_ids, canceled
+                assert len(canceled.not_found) == 2 and set(canceled.not_found) == {completed_id, missing_id}, canceled
+                assert not canceled.undetermined, canceled
+                for expr in live_exprs:
+                    with pytest.raises(MilvusException) as error:
+                        calls[expr].result(timeout=60)
+                    assert error.value.code == 3002 and reason in error.value.message
+                control_results = calls[control_expr].result(timeout=90)
+                assert attempts[control_expr] == 1, f"Control Search was sent {attempts[control_expr]} times"
+                assert len(control_results) == len(control_vectors)
+                for hits in control_results:
+                    assert [hit["id"] for hit in hits] == expected_ids
+                    assert [hit["distance"] for hit in hits] == expected_scores
+
+            remaining = operator.list_running_requests(collection_name=collection, timeout=10)
+            assert remaining.complete and remaining.node_results, remaining
+            for proxy_id in {row.proxy_id for row in live.values()}:
+                assert_running_request_owner_answer(remaining, proxy_id)
+            assert observed_ids.isdisjoint(row.request_id for row in remaining.requests)
 
 
 class TestRunningRequestsAsync:
@@ -460,7 +480,13 @@ class TestRunningRequestsClientExit:
                 if exit_kind == "client-cancel":
                     assert calls[0].cancel()
                 elif exit_kind == "disconnect":
+                    original_call = calls[0]
+                    assert not original_call.done(), "Original Search RPC ended before disconnect"
                     handler._channel.close()
+                    with pytest.raises((grpc.RpcError, grpc.FutureCancelledError)) as disconnected:
+                        original_call.result(timeout=10)
+                    if isinstance(disconnected.value, grpc.RpcError):
+                        assert disconnected.value.code() == grpc.StatusCode.CANCELLED, disconnected.value
 
                 with pytest.raises((grpc.RpcError, grpc.FutureCancelledError, MilvusException)) as failure:
                     search.result(timeout=95)

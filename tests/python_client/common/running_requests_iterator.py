@@ -78,6 +78,7 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
                 distances = list(actual.distances())
                 expected_distances = list(expected.distances())
                 assert len(distances) == len(expected_distances) == batch_size
+                assert all(left <= right for left, right in zip(distances, distances[1:])), "L2 page is out of order"
                 assert all(pk >= 0 for pk in actual_ids)
                 assert set(actual_ids) == set(expected_ids)
                 assert dict(zip(actual_ids, distances)) == pytest.approx(dict(zip(expected_ids, expected_distances)))

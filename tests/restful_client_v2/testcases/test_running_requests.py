@@ -92,8 +92,12 @@ def rest_search_workload(rest, request, single_proxy_id):
     )
     request.addfinalizer(lambda: successful(rest, "collections/drop", filters, timeout=60))
     generator = np.random.default_rng(1113)
-    for start in range(0, 100_000, 5000):
-        vectors = generator.random((5000, 128), dtype=np.float32).tolist()
+    inserted_vectors = np.empty((100_000, 128), dtype=np.float32)
+    batch_size = 5000
+    for start in range(0, len(inserted_vectors), batch_size):
+        batch = inserted_vectors[start : start + batch_size]
+        batch[:] = generator.random(batch.shape, dtype=np.float32)
+        vectors = batch.tolist()
         inserted = successful(
             rest,
             "entities/insert",
@@ -109,7 +113,15 @@ def rest_search_workload(rest, request, single_proxy_id):
         sleep(0.5)
 
     vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
-    return filters, node_id, vectors
+    # Match the float32 probe sent over REST, then compute squared L2 independently.
+    probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
+    distances = np.empty(len(inserted_vectors), dtype=np.float64)
+    for start in range(0, len(inserted_vectors), batch_size):
+        batch = slice(start, start + batch_size)
+        differences = inserted_vectors[batch] - probe
+        distances[batch] = np.einsum("ij,ij->i", differences, differences)
+    top_ids = np.argsort(distances)[:TOPK]
+    return filters, node_id, vectors, (top_ids.tolist(), distances[top_ids].tolist())
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -147,7 +159,7 @@ def test_list_cancel_invalid_input(rest, method, payload, code):
 @pytest.mark.tags(CaseLabel.L0)
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
-    filters, node_id, vectors = rest_search_workload
+    filters, node_id, vectors, expected = rest_search_workload
     collection = filters["collectionName"]
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
     reason = f"rest-cancel-{uuid4().hex}"
@@ -191,7 +203,10 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
     remaining = records()
     assert all(item["requestId"] != request_id for item in remaining), remaining
     control = search(vectors[:1])
-    assert control["code"] == 0 and len(control["data"]) == TOPK, control
+    assert control["code"] == 0 and control["topks"] == [TOPK], control
+    expected_ids, expected_distances = expected
+    assert [int(hit["id"]) for hit in control["data"]] == expected_ids
+    assert [hit["distance"] for hit in control["data"]] == pytest.approx(expected_distances, abs=1e-4)
     assert row["nq"] == NQ and row["topk"] == TOPK, row
 
 
@@ -199,7 +214,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload):
 @pytest.mark.parametrize("invalid_first", [False, True], ids=["valid-first", "invalid-first"])
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_workload, invalid_first):
-    filters, node_id, vectors = rest_search_workload
+    filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
 
     def records():
@@ -258,7 +273,7 @@ def test_rest_list_rejects_additional_invalid_filter_types(rest, payload):
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_workload):
-    filters, node_id, vectors = rest_search_workload
+    filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
 
     def records(**extra):
@@ -339,7 +354,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
-    filters, node_id, vectors = rest_search_workload
+    filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
 
     def records(payload):
@@ -402,7 +417,7 @@ def test_rest_cancel_unknown_id_boundaries(rest, single_proxy_id):
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, endpoint, token):
-    filters, node_id, vectors = rest_search_workload
+    filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
     reason = f"rest-id-{uuid4().hex}\n第二行取消原因"
 

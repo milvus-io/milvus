@@ -1,5 +1,6 @@
 import pytest
 import yaml
+from milvus_pytest_redaction import credential_pattern, redact_report
 
 
 def pytest_addoption(parser):
@@ -44,18 +45,7 @@ def pytest_runtest_makereport(item, call):
     """Redact configured Milvus credentials before REST reports are exported."""
     outcome = yield
     report = outcome.get_result()
-    tokens = [item.config.getoption("--token"), item.config.getoption("--secondary_token")]
-    for token in sorted(filter(None, tokens), key=len, reverse=True):
-        replacement = "[REDACTED MILVUS TOKEN]"
-        if isinstance(report.longrepr, tuple):
-            report.longrepr = tuple(
-                part.replace(token, replacement) if isinstance(part, str) else part for part in report.longrepr
-            )
-        elif report.longrepr is not None:
-            rendered = report.longreprtext
-            if token in rendered:
-                report.longrepr = rendered.replace(token, replacement)
-        report.sections = [(name, text.replace(token, replacement)) for name, text in report.sections]
+    redact_report(report, credential_pattern(item.config))
 
 
 @pytest.fixture(scope="module")

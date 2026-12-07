@@ -81,6 +81,19 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	const limit = 10
 	reason := "go sdk cancel test-" + strings.Repeat("取消原因", 1024) + "-end"
 	vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
+	controlSearch := func() ([]client.ResultSet, error) {
+		return mc.Search(ctx, client.NewSearchOption(schema.CollectionName, limit, vectors[:1]).
+			WithFilter(fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)).
+			WithConsistencyLevel(entity.ClStrong))
+	}
+	baseline, err := controlSearch()
+	require.NoError(t, err)
+	require.Len(t, baseline, 1)
+	require.Equal(t, limit, baseline[0].ResultCount)
+	require.NotNil(t, baseline[0].IDs)
+	require.Equal(t, limit, baseline[0].IDs.Len())
+	require.Len(t, baseline[0].Scores, limit)
+	before := counter.sent.Load()
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	defer cancelSearch()
 	searchErr := make(chan error, 1)
@@ -176,7 +189,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		t.Fatal("the search did not return within 60s of being canceled")
 	}
 
-	require.EqualValues(t, 1, counter.sent.Load(), "operator-canceled Search must not be retransmitted")
+	require.EqualValues(t, 1, counter.sent.Load()-before, "operator-canceled Search must not be retransmitted")
 
 	// Match the Python lifecycle: check List once immediately after error 3002.
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
@@ -189,12 +202,12 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	for _, request := range listed.Requests {
 		require.NotEqual(t, running.ID, request.ID, "Canceled Search remains registered")
 	}
-	control, err := mc.Search(ctx, client.NewSearchOption(schema.CollectionName, limit, vectors[:1]).
-		WithFilter(fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)).
-		WithConsistencyLevel(entity.ClStrong))
+	control, err := controlSearch()
 	require.NoError(t, err)
 	require.Len(t, control, 1)
 	require.Equal(t, limit, control[0].ResultCount)
+	require.Equal(t, baseline[0].IDs, control[0].IDs)
+	require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
 
 	// Canceling the same id again: it is gone, so it is reported as not found.
 	again, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID))
@@ -356,15 +369,25 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	t.Helper()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	targetExpr := fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)
-	controlExpr := fmt.Sprintf("%s >= -1", common.DefaultInt64FieldName)
+	const topK = 10
+	targetExpr := fmt.Sprintf("%s %% 2 == 0", common.DefaultInt64FieldName)
+	controlExpr := fmt.Sprintf("%s %% 2 == 1", common.DefaultInt64FieldName)
 	search := func(expr string) ([]client.ResultSet, error) {
-		return mc.Search(ctx, client.NewSearchOption(collection, 10, vectors).
+		return mc.Search(ctx, client.NewSearchOption(collection, topK, vectors).
 			WithFilter(expr).WithConsistencyLevel(entity.ClStrong))
 	}
 	baseline, err := search(controlExpr)
 	require.NoError(t, err)
 	require.Len(t, baseline, len(vectors))
+	for _, hits := range baseline {
+		require.NotNil(t, hits.IDs)
+		require.Equal(t, topK, hits.IDs.Len())
+		for i := 0; i < topK; i++ {
+			id, err := hits.IDs.GetAsInt64(i)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, id%2, "control Search returned a non-odd primary key")
+		}
+	}
 	before := counter.sent.Load()
 	type outcome struct {
 		result []client.ResultSet
@@ -636,9 +659,15 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	store, err := newMinIOClient(storeConfig)
 	require.NoError(t, err)
 	exists, err := store.BucketExists(ctx, storeConfig.bucket)
-	if err != nil || !exists {
-		t.Skipf("MinIO bucket %q is unavailable", storeConfig.bucket)
+	_, _, configured := inferGoSDKMinIOConfig()
+	for _, name := range []string{"MINIO_ADDRESS", "MINIO_BUCKET", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "MINIO_ROOT_PATH"} {
+		configured = configured || os.Getenv(name) != ""
 	}
+	if !configured && (err != nil || !exists) {
+		t.Skipf("Optional local MinIO bucket %q is unavailable", storeConfig.bucket)
+	}
+	require.NoError(t, err, "Cannot access MinIO bucket %q", storeConfig.bucket)
+	require.True(t, exists, "MinIO bucket %q does not exist", storeConfig.bucket)
 
 	name := common.GenRandomString("rr_external", 10)
 	prefix := "external-e2e-test/" + name

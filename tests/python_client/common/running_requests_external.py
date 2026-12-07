@@ -146,15 +146,22 @@ def check_cancel_external_dql(
         assert hit["distance"] == pytest.approx(0, abs=1e-5), hit
         return hit["id"]
 
+    def check_query_result(rows):
+        ids = [int(row["id"]) for row in rows]
+        assert len(ids) == 16_000 and set(ids) == set(range(16_000))
+        embeddings = np.asarray([row["embedding"] for row in rows])
+        expected = vectors[ids]
+        assert embeddings.shape == expected.shape, (
+            f"External Query returned embedding shape {embeddings.shape}, expected {expected.shape}"
+        )
+        assert np.allclose(embeddings, expected), "External Query returned incorrect embeddings"
+
     control_filter = "id >= 0 and id < 16000" if kind == "Query" else expr
     baseline = invoke(operator, 1, control_filter)
     if kind == "Search":
         expected_virtual_id = check_search_result(baseline)
     else:
-        ids = [int(row["id"]) for row in baseline]
-        expected_ids = set(range(16_000))
-        assert len(ids) == 16_000 and set(ids) == expected_ids
-        assert np.allclose([row["embedding"] for row in baseline], vectors[ids])
+        check_query_result(baseline)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(invoke, app, NQ)
@@ -211,6 +218,4 @@ def check_cancel_external_dql(
     if kind == "Search":
         assert check_search_result(actual) == expected_virtual_id
     else:
-        actual_ids = [int(row["id"]) for row in actual]
-        assert len(actual_ids) == len(ids) and set(actual_ids) == expected_ids
-        assert np.allclose([row["embedding"] for row in actual], vectors[actual_ids])
+        check_query_result(actual)

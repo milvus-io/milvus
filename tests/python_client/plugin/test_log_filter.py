@@ -9,6 +9,19 @@ from _pytest.reports import TestReport
 from plugin import log_filter
 
 
+def test_uri_password_is_redacted_in_structured_logs(tmp_path):
+    config = SimpleNamespace(option=SimpleNamespace(uri="https://qa:p%40ss@db.example:badport"))
+    item = SimpleNamespace(nodeid="case.py::test_case", config=config)
+    handler = log_filter.ConditionalLogHandler(SimpleNamespace(log_path=str(tmp_path)))
+    handler.start_test(item)
+    record = logging.LogRecord("audit", logging.ERROR, "case.py", 1, "failed for %s", ("p@ss",), None)
+    record.persist_on_pass = True
+    handler.emit(record)
+    buffer = handler.buffers[item.nodeid]
+    for logs in (buffer.get_structured_logs(), buffer.get_pass_audit_logs()):
+        assert logs["error"][0]["message"] == f"failed for {log_filter.REDACTED_TOKEN}"
+
+
 def phase_report(phase, outcome):
     longrepr = ("case.py", 1, "skip reason") if outcome == "skipped" else f"{phase} error"
     return TestReport(
