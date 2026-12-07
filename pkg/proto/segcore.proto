@@ -117,11 +117,6 @@ message FieldIndexInfo {
   index.IndexStorePathVersion index_store_path_version = 14;
 }
 
-message FieldLogicalSize {
-  uint64 payload_bytes = 1;
-  uint64 validity_bits = 2;
-}
-
 message SegmentLoadInfo {
   int64 segmentID = 1;
   int64 partitionID = 2;
@@ -151,6 +146,7 @@ message SegmentLoadInfo {
   // MVCC/TTL/delete logic uses the commit time instead of raw row timestamps.
   uint64 commit_timestamp = 24;
   repeated int64 field_hints = 25; // Preload preferences within the explicit query scope; empty means all scope fields.
-  // Verified logical sizes for the loaded growing manifest's num_of_rows.
-  map<int64, FieldLogicalSize> field_logical_sizes = 26;
+  reserved 26;
+  // Uncompressed bytes for each field covering num_of_rows in the pinned growing manifest.
+  map<int64, uint64> field_uncompressed_sizes = 27;
 }

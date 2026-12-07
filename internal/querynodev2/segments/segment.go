@@ -513,7 +513,7 @@ func NewSegment(ctx context.Context,
 	if _, err := GetDynamicPool().Submit(func() (any, error) {
 		createPoolWait.Observe(time.Since(submitTime), stage.Success)
 		var err error
-		csegment, err = collection.CreateCSegment(&segcore.CreateCSegmentRequest{
+		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
 			SegmentID:    loadInfo.GetSegmentID(),
 			SegmentType:  segmentType,
 			IsSorted:     loadInfo.GetIsSorted(),

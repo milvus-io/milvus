@@ -4,15 +4,21 @@ AgentBase uses a distribution-installed reporter to record one `bytes` value at 
 
 | Contribution | Measurement |
 | --- | --- |
-| Predicate | For every segment selected by the plan, count the entire logical column for each planned predicate reference. A short-circuit or an empty result leaves this amount unchanged. Two separate references may each incur the column size. |
-| Grep | Count the whole logical input column in each selected segment. A predicate on the same column is a separate read. Grep output is included with the other returned values. |
+| Predicate | For every segment selected by the plan, count the whole column for each planned predicate reference. A short-circuit or an empty result leaves this amount unchanged. Two separate references may each incur the column size. |
+| Grep | Count the whole input column in each selected segment. A predicate on the same column is a separate read. Grep output is included with the other returned values. |
 | Grouping and aggregation | Count the whole input columns in each selected segment. Keys and aggregate arguments that share one projection count once in that projection. `COUNT(*)` has no input column. |
 | Sorting | Count the whole column for each planned sort key in each selected segment, including keys also used for grouping. |
 | Output | Count the logical values in the final result at Proxy. For example, 100 returned INT64 values contribute 800 bytes. Projection alone contributes no predicate bytes. |
 
 Filtering, MVCC and the number of groups do not reduce the planned column sizes.
 
-AgentBase read metering applies to QueryView. Query and Search workers count column references on the segment handles acquired for the request before evaluating predicates. Sealed statistics come from the manifest and row count bound to the loaded read state. Growing and sealed columns both report logical payload bytes and validity bits. A NULL contributes no value bytes. Growing recovery reuses both persisted counters when the accounting version, manifest revision, and row count match, then adds subsequent WAL inserts using the same measurement rules. Missing statistics for a planned column fail the request. A known zero remains valid.
+AgentBase read metering applies to QueryView. Query and Search workers count column references on the segment handles acquired for the request before evaluating predicates.
+
+For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For external TEXT bodies this measures the encoded references in the main data file. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871)
+
+DataCoord uses its existing per-field payload counters in segment metadata to estimate task memory, including external TEXT bodies. QueryView load requests omit those counters.
+
+Growing recovery uses the same manifest bytes for the persisted rows. Inserts after that prefix contribute their in-memory logical payload and validity bits as rows become visible. The same rows can have a different measured size after recovery or sealed handoff. A metered read fails if any planned column lacks full statistics, including a column in an older manifest. An explicit zero is valid.
 
 Workers return their usage in the Query or Search response. Proxy combines completed worker contributions and the returned values, then reports once after the outer request succeeds. A failed or canceled request emits no usage. Empty results retain their planned usage. Each successful QueryIterator page is measured independently. Metered requests use the unary QueryView client path.
 

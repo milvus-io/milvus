@@ -17,53 +17,108 @@
 package segments
 
 import (
+	"path/filepath"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestCollectSealedPredicateReadUsage(t *testing.T) {
-	segment := NewMockSegment(t)
-	segment.EXPECT().ID().Return(7).Maybe()
-	manifest := packed.MarshalManifestPath("segments/7", 10)
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := filepath.Join(root, "insert_log/1/2/7")
+	columns := []string{"100", "101", "102"}
+	groups := func(file, sizes string) []packed.ColumnGroupEntry {
+		return []packed.ColumnGroupEntry{{
+			Columns: columns, Format: "parquet",
+			Files: []packed.ColumnGroupFileEntry{{
+				Path: file, EndIndex: 8,
+				Properties: map[string]string{"column_uncompressed_sizes": sizes},
+			}},
+		}}
+	}
+	path, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, &packed.ManifestUpdates{
+		ColumnGroups: groups("first.parquet", `{"100":33,"101":0}`),
+	})
+	require.NoError(t, err)
+	nextPath, err := packed.CommitManifestUpdates(path, config, &packed.ManifestUpdates{
+		DropColumns: columns, ColumnGroups: groups("next.parquet", `{"100":32,"101":5}`),
+	})
+	require.NoError(t, err)
 	info := &querypb.SegmentLoadInfo{
-		ManifestPath:              manifest,
-		FieldLogicalSizesManifest: manifest,
-		Level:                     datapb.SegmentLevel_L1,
-		StorageVersion:            storage.StorageV3,
-		NumOfRows:                 8,
+		SegmentID: 7, ManifestPath: path, NumOfRows: 8, StorageVersion: storage.StorageV3,
 		Stats: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{
-			Version:  storage.FieldLogicalSizeVersion,
-			RowCount: 8,
-			Fields: map[int64]*datapb.FieldLogicalSize{
-				100: {PayloadBytes: 32, ValidityBits: 8},
-				101: {},
-			},
+			Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 999}, 102: {PayloadBytes: 1}},
 		}},
 	}
-	read := &sealedReadState{Segment: segment, fieldSizes: sealedQueryFieldSizes(info)}
+	collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int32},
+		{FieldID: 101, DataType: schemapb.DataType_VarChar},
+		{FieldID: 102, DataType: schemapb.DataType_Int64},
+	}})
+	native := &readinessNativeSegment{}
+	physical := &LocalSegment{
+		baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)},
+		ptrLock:     state.NewLoadStateLock(state.LoadStateDataLoaded),
+		csegment:    native,
+	}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(segcore.CSegment(native), nil).Build().UnPatch()
+	openManifest := func(path string) *packed.LoadManifest {
+		t.Helper()
+		manifest, err := packed.OpenLoadManifest(t.Context(), path, config)
+		require.NoError(t, err)
+		t.Cleanup(manifest.Close)
+		return manifest
+	}
+	prepare := func(manifest *packed.LoadManifest, reuse ReadState, info *querypb.SegmentLoadInfo) ReadState {
+		t.Helper()
+		read, err := physical.PrepareReadState(packed.WithLoadManifest(t.Context(), manifest), reuse, info, collection)
+		require.NoError(t, err)
+		t.Cleanup(read.ReleaseReadState)
+		return read
+	}
+	manifest := openManifest(path)
+	nextManifest := openManifest(nextPath)
+	nextInfo := &querypb.SegmentLoadInfo{SegmentID: 7, ManifestPath: nextPath, NumOfRows: 8}
+	read := prepare(manifest, nil, info)
+	wrongRevision := prepare(manifest, read, nextInfo)
+	wrongRows := prepare(manifest, read, &querypb.SegmentLoadInfo{SegmentID: 7, ManifestPath: path, NumOfRows: 9})
+	next := prepare(nextManifest, read, nextInfo)
+	manifest.Close()
+	nextManifest.Close()
 
 	usage, err := CollectPlannedReadUsage(t.Context(), []Segment{read}, []int64{100, 101, 100})
 	require.NoError(t, err)
 	bytes, err := querymeter.BillableBytes(usage, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 66, bytes)
+	usage, err = CollectPlannedReadUsage(t.Context(), []Segment{next}, []int64{100, 101, 100})
+	require.NoError(t, err)
+	bytes, err = querymeter.BillableBytes(usage, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 69, bytes)
+	for _, invalid := range []struct {
+		read  Segment
+		field int64
+	}{{read, 102}, {wrongRevision, 100}, {wrongRows, 100}} {
+		_, err := CollectPlannedReadUsage(t.Context(), []Segment{invalid.read}, []int64{invalid.field})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
 
-	_, err = CollectPlannedReadUsage(t.Context(), []Segment{read}, []int64{102})
-	require.ErrorContains(t, err, "missing logical size for field 102 in segment 7")
-
-	info.ManifestPath = packed.MarshalManifestPath("segments/7", 11)
-	read.fieldSizes = sealedQueryFieldSizes(info)
-	_, err = CollectPlannedReadUsage(t.Context(), []Segment{read}, []int64{100})
-	require.ErrorContains(t, err, "missing logical size for field 100 in segment 7")
-
-	usage, err = CollectPlannedReadUsage(t.Context(), []Segment{read}, nil)
+	usage, err = CollectPlannedReadUsage(t.Context(), []Segment{wrongRevision}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, usage)
 	require.Zero(t, usage.GetDataBytes())

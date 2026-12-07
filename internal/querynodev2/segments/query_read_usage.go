@@ -19,12 +19,9 @@ package segments
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -43,11 +40,11 @@ func CollectPlannedReadUsage(ctx context.Context, selected []Segment, fields []i
 		switch segment := segment.(type) {
 		case *sealedReadState:
 			for _, fieldID := range fields {
-				size := segment.fieldSizes.GetFields()[fieldID]
-				if size == nil {
+				size, ok := segment.fieldSizes[fieldID]
+				if !ok {
 					return nil, missingQueryFieldSize(segment, fieldID)
 				}
-				if err := querymeter.AddColumn(usage, fieldID, size.GetPayloadBytes(), size.GetValidityBits()); err != nil {
+				if err := querymeter.AddDataBytes(usage, size); err != nil {
 					return nil, err
 				}
 			}
@@ -69,17 +66,6 @@ func CollectPlannedReadUsage(ctx context.Context, selected []Segment, fields []i
 	return usage, nil
 }
 
-func sealedQueryFieldSizes(info *querypb.SegmentLoadInfo) *datapb.FieldLogicalSizes {
-	if info.GetStorageVersion() != storage.StorageV3 || info.GetLevel() == datapb.SegmentLevel_L0 {
-		return nil
-	}
-	sizes := info.GetStats().GetFieldLogicalSizes()
-	if !storage.FieldLogicalSizesCoverManifest(sizes, info.GetNumOfRows(), info.GetFieldLogicalSizesManifest(), info.GetManifestPath()) {
-		return nil
-	}
-	return sizes
-}
-
 func missingQueryFieldSize(segment Segment, fieldID int64) error {
-	return merr.WrapErrServiceInternalMsg("missing logical size for field %d in segment %d", fieldID, segment.ID())
+	return merr.WrapErrServiceInternalMsg("missing column size for field %d in segment %d", fieldID, segment.ID())
 }

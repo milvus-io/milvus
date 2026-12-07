@@ -115,6 +115,7 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	}
 	cloned := segment.Clone()
 	segmentutil.ReCalcRowCount(segment.SegmentInfo, cloned.SegmentInfo)
+	meta.ClearFieldLogicalSizes(cloned.SegmentInfo)
 	// Expand compressed log IDs on the snapshot, preserving the compact
 	// representation in the metadata cache.
 	if err := binlog.DecompressBinLogs(cloned.SegmentInfo); err != nil {
@@ -167,7 +168,6 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 		Priority:                    commonpb.LoadPriority_HIGH,
 		ManifestPath:                segment.GetManifestPath(),
 		Stats:                       segment.GetStats(),
-		FieldLogicalSizesManifest:   segment.GetFieldLogicalSizesManifest(),
 		DataVersion:                 segment.GetDataVersion(),
 		CommitTimestamp:             segment.GetCommitTimestamp(),
 		TransformStartAfterTimetick: segment.GetTransformStartAfterTimetick(),

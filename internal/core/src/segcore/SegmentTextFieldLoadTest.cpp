@@ -360,16 +360,13 @@ TEST(SegmentTextFieldLoadTest,
     info.set_num_of_rows(rows);
     info.set_manifest_path(manifest);
     info.set_insert_channel("text_lob_load_test");
-    uint64_t persisted_payload_bytes = 0;
-    for (int64_t row = 0; row < rows; ++row) {
-        if (row != 7) {
-            persisted_payload_bytes += texts[row].size();
-        }
-    }
+    // The physical TEXT column stores a validity bitmap, binary offsets and
+    // the non-null LOB references.
+    const uint64_t persisted_bytes = (rows + 7) / 8 +
+                                     (rows + 1) * sizeof(int32_t) +
+                                     (rows - 1) * refs.front().size();
     constexpr int64_t text_field_id = 101;
-    auto& persisted_size = (*info.mutable_field_logical_sizes())[text_field_id];
-    persisted_size.set_payload_bytes(persisted_payload_bytes);
-    persisted_size.set_validity_bits(rows);
+    (*info.mutable_field_uncompressed_sizes())[text_field_id] = persisted_bytes;
     auto segment = CreateGrowingSegment(schema, empty_index_meta, 3);
     segment->SetLoadInfo(info);
     tracer::TraceContext trace;
@@ -389,8 +386,10 @@ TEST(SegmentTextFieldLoadTest,
     ASSERT_NE(growing, nullptr);
     CFieldLogicalSize size{};
     ASSERT_EQ(growing->GetFieldLogicalSizes(&text_field_id, 1, &size), 1);
-    EXPECT_EQ(size.payload_bytes, persisted_payload_bytes);
-    EXPECT_EQ(size.validity_bits, rows);
+    EXPECT_EQ(size.payload_bytes, persisted_bytes);
+    EXPECT_EQ(size.validity_bits, 0);
+    constexpr int64_t pk_field_id = 100;
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&pk_field_id, 1, &size), 0);
 
     const std::string replay_text = "wal replay";
     auto replay = DataGen(schema, 1, 42, rows);
@@ -406,8 +405,18 @@ TEST(SegmentTextFieldLoadTest,
                     replay.timestamps_.data(),
                     replay.owner);
     ASSERT_EQ(growing->GetFieldLogicalSizes(&text_field_id, 1, &size), 1);
-    EXPECT_EQ(size.payload_bytes, persisted_payload_bytes + replay_text.size());
-    EXPECT_EQ(size.validity_bits, rows + 1);
+    EXPECT_EQ(size.payload_bytes, persisted_bytes + replay_text.size());
+    EXPECT_EQ(size.validity_bits, 1);
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&pk_field_id, 1, &size), 0);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(schema->get_schema_version() + 1);
+    const auto added = FieldId(102);
+    evolved->AddField(
+        FieldName("added"), added, DataType::INT64, true, std::nullopt);
+    segment->Reopen(evolved);
+    const int64_t added_id = added.get();
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 0);
 }
 
 }  // namespace

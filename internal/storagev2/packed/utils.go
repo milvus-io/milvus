@@ -16,6 +16,7 @@ package packed
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -57,7 +58,7 @@ func NewFragmentIDGenerator(start int64) FragmentIDGenerator {
 // SplitFileToFragments splits a large file into multiple fragments based on row count.
 // If totalRows <= rowLimit, returns a single fragment covering the entire file.
 // Otherwise, splits the file into multiple fragments with rowLimit rows each.
-// Every fragment shares the source file's immutable properties.
+// Only a fragment covering the whole file retains its per-column byte totals.
 func SplitFileToFragments(
 	filePath string,
 	totalRows int64,
@@ -76,6 +77,10 @@ func SplitFileToFragments(
 		}}
 	}
 
+	if _, ok := properties[columnUncompressedSizesProperty]; ok {
+		properties = maps.Clone(properties)
+		delete(properties, columnUncompressedSizesProperty)
+	}
 	var fragments []Fragment
 	for start := int64(0); start < totalRows; start += rowLimit {
 		end := start + rowLimit

@@ -174,16 +174,18 @@ NewSegment(CCollection collection,
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
-CStatus
-NewSegmentWithLoadInfo(CCollection collection,
-                       SegmentType seg_type,
-                       int64_t segment_id,
-                       CSegmentInterface* newSegment,
-                       bool is_sorted_by_pk,
-                       const uint8_t* load_info_blob,
-                       const int64_t load_info_length) {
-    SCOPE_CGO_CALL_METRIC();
+static std::shared_ptr<milvus_storage::api::ColumnGroups>
+ImportLoadColumnGroups(const void* manifest);
 
+static CStatus
+CreateSegmentWithLoadInfo(CCollection collection,
+                          SegmentType seg_type,
+                          int64_t segment_id,
+                          CSegmentInterface* newSegment,
+                          bool is_sorted_by_pk,
+                          const uint8_t* load_info_blob,
+                          const int64_t load_info_length,
+                          const void* manifest) {
     try {
         AssertInfo(load_info_blob, "load info is null");
         milvus::proto::segcore::SegmentLoadInfo load_info;
@@ -194,11 +196,52 @@ NewSegmentWithLoadInfo(CCollection collection,
 
         auto segment =
             CreateSegment(col, seg_type, segment_id, is_sorted_by_pk);
+        if (manifest != nullptr) {
+            static_cast<milvus::segcore::SegmentGrowingImpl*>(segment.get())
+                ->SetLoadColumnGroups(ImportLoadColumnGroups(manifest));
+        }
         segment->SetLoadInfo(std::move(load_info));
         *newSegment = segment.release();
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+NewSegmentWithLoadInfo(CCollection collection,
+                       SegmentType seg_type,
+                       int64_t segment_id,
+                       CSegmentInterface* output,
+                       bool sorted,
+                       const uint8_t* load_blob,
+                       int64_t load_length) {
+    SCOPE_CGO_CALL_METRIC();
+    return CreateSegmentWithLoadInfo(collection,
+                                     seg_type,
+                                     segment_id,
+                                     output,
+                                     sorted,
+                                     load_blob,
+                                     load_length,
+                                     nullptr);
+}
+
+CStatus
+NewGrowingSegmentWithManifest(CCollection collection,
+                              int64_t segment_id,
+                              CSegmentInterface* output,
+                              const uint8_t* load_blob,
+                              int64_t load_length,
+                              const void* manifest) {
+    SCOPE_CGO_CALL_METRIC();
+    return CreateSegmentWithLoadInfo(collection,
+                                     Growing,
+                                     segment_id,
+                                     output,
+                                     false,
+                                     load_blob,
+                                     load_length,
+                                     manifest);
 }
 
 static std::shared_ptr<milvus_storage::api::ColumnGroups>

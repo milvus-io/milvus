@@ -138,19 +138,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     load_column_group_data_internal(const LoadFieldDataInfo& load_info);
 
+    enum class FieldDataSource { Binlog, Manifest };
+
     void
     // `reserved_offset` is the logical offset PreInsert reserved for this
     // batch. Every structure this function writes -- column data, validity,
     // pk2offset_, the growing indexes, array offsets -- addresses the batch by
     // it rather than by "wherever I currently am" (#52637).
-    load_field_data_common(
-        FieldId field_id,
-        size_t reserved_offset,
-        const std::vector<FieldDataPtr>& field_data,
-        FieldId primary_field_id,
-        size_t num_rows,
-        bool text_is_remote_lob_ref = false,
-        std::optional<CFieldLogicalSize> persisted_size = std::nullopt);
+    load_field_data_common(FieldId field_id,
+                           size_t reserved_offset,
+                           const std::vector<FieldDataPtr>& field_data,
+                           FieldId primary_field_id,
+                           size_t num_rows,
+                           FieldDataSource source = FieldDataSource::Binlog);
+
+    void
+    SetLoadColumnGroups(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+        load_column_groups_ = std::move(groups);
+    }
 
     // Test-only: inject TEXT LOB base path.
     void
@@ -1045,6 +1051,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     };
     mutable std::mutex field_usage_mutex_;
     std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;
+
+    std::shared_ptr<milvus_storage::api::ColumnGroups> load_column_groups_;
 
     // milvus storage internal api reader instance
     std::unique_ptr<milvus_storage::api::Reader> reader_;

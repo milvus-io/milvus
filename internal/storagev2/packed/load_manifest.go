@@ -25,9 +25,11 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // LoadManifest owns the manifest and its Go projections for a physical load.
@@ -99,6 +101,32 @@ func (m *LoadManifest) Indexes() ([]ManifestIndexInfo, error) {
 		m.indexes, m.indexErr = manifestIndexInfos(m.native, m.path)
 	})
 	return m.indexes, m.indexErr
+}
+
+// FieldUncompressedSizes returns the input Arrow buffer bytes of complete
+// physical columns, keyed by the field IDs that read them in this schema.
+// The map remains valid after the manifest closes.
+func (m *LoadManifest) FieldUncompressedSizes(schema *schemapb.CollectionSchema, numRows int64) map[int64]uint64 {
+	if m == nil || m.native == nil || schema == nil || numRows <= 0 {
+		return nil
+	}
+	groups, err := columnGroupEntriesFromC(&m.native.column_groups)
+	if err != nil {
+		return nil
+	}
+	sizes := columnUncompressedSizes(groups, numRows)
+	if len(sizes) == 0 {
+		return nil
+	}
+	fields := make(map[int64]uint64, len(sizes))
+	resolver := typeutil.NewStorageColumnResolver(schema)
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		column, stored := resolver.ManifestStoredColumnName(field)
+		if size, ok := sizes[column]; stored && ok {
+			fields[field.GetFieldID()] = size
+		}
+	}
+	return fields
 }
 
 func (m *LoadManifest) DeltaPaths() []string {

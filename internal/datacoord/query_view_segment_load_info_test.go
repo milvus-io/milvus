@@ -31,19 +31,25 @@ import (
 )
 
 func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
+	manifest := packed.MarshalManifestPath("files/insert_log/1/2/10", 1)
 	segment := &datapb.SegmentInfo{
 		ID: 10, CollectionID: 1, PartitionID: 2, NumOfRows: 100,
-		StorageVersion: storage.StorageV3, ManifestPath: "segment/_manifest/1.manifest",
+		StorageVersion: storage.StorageV3, ManifestPath: manifest, TransformStartAfterTimetick: 1,
+		FieldLogicalSizesManifest: manifest,
 		Stats: &datapb.Statistics{
 			InsertBinlogSize: 1600, DeltaBinlogSize: 64,
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 800}}},
 			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
 				{GroupId: 100, FieldIds: []int64{100, 101}, MemorySize: 1600},
 			}},
 		},
 	}
-	info, err := (&Server{}).packQueryViewSegmentLoadInfo(segment, nil, nil, true)
+	original := proto.CloneOf(segment)
+	info, _, err := (&Server{}).getQueryViewSegmentLoadInfo(t.Context(), 1, 10, &meta.SegmentInfo{SegmentInfo: segment}, nil, nil, types.QueryViewIndexMetadataOnly)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(segment.GetStats(), info.GetStats()))
+	require.Nil(t, info.GetStats().GetFieldLogicalSizes())
+	require.EqualValues(t, 1600, info.GetStats().GetInsertBinlogSize())
+	require.True(t, proto.Equal(original, segment))
 	require.Empty(t, info.GetBinlogPaths())
 	require.Empty(t, info.GetDeltalogs())
 	binlogs, deltalogs := loadresource.ResolveSegmentEstimateLogs(&schemapb.CollectionSchema{}, info)

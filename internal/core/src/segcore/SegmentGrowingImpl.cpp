@@ -26,6 +26,7 @@
 #include <folly/futures/Future.h>
 #include <iosfwd>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <filesystem>
 #include <memory>
@@ -350,10 +351,16 @@ GetVectorArrayLength(const proto::schema::VectorField& vec_field,
     return 0;
 }
 
-void
-AddLogicalSize(CFieldLogicalSize& total, CFieldLogicalSize size) {
+bool
+TryAddLogicalSize(CFieldLogicalSize& total, CFieldLogicalSize size) {
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    if (size.payload_bytes > max - total.payload_bytes ||
+        size.validity_bits > max - total.validity_bits) {
+        return false;
+    }
     total.payload_bytes += size.payload_bytes;
     total.validity_bits += size.validity_bits;
+    return true;
 }
 
 // Insert data can be dense with NULL placeholders or compact with just
@@ -566,11 +573,10 @@ AddLoadedArraySize(CFieldLogicalSize& size, const ArrayValueView& array) {
     }
 }
 
-std::optional<CFieldLogicalSize>
+CFieldLogicalSize
 MeasureLoadedField(const std::vector<FieldDataPtr>& batches,
                    const FieldMeta& field,
-                   size_t rows,
-                   bool text_is_remote_lob_ref) {
+                   size_t rows) {
     CFieldLogicalSize size{0, RowValidityBits(field, rows)};
     const auto type = field.get_data_type();
     for (const auto& data : batches) {
@@ -623,16 +629,6 @@ MeasureLoadedField(const std::vector<FieldDataPtr>& batches,
                 if (field.is_element_nullable()) {
                     size.validity_bits += value.length();
                 }
-            } else if (type == DataType::TEXT && text_is_remote_lob_ref) {
-                const auto& ref =
-                    static_cast<const std::string*>(data->Data())[row];
-                if (ref.empty() ||
-                    !milvus_storage::lob_column::IsInlineData(
-                        reinterpret_cast<const uint8_t*>(ref.data()))) {
-                    // External references do not carry the original length.
-                    return std::nullopt;
-                }
-                size.payload_bytes += ref.size() - 1;
             } else {
                 size.payload_bytes += data->DataSize(row);
             }
@@ -2272,12 +2268,8 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                  this->get_segment_id(),
                  field_id.get());
         auto field_data = storage::CollectFieldDataChannel(channel);
-        load_field_data_common(field_id,
-                               reserved_offset,
-                               field_data,
-                               primary_field_id,
-                               num_rows,
-                               /*text_is_remote_lob_ref=*/false);
+        load_field_data_common(
+            field_id, reserved_offset, field_data, primary_field_id, num_rows);
         // Build geometry cache for GEOMETRY fields, matching both storage-v2
         // load paths. Without this the rows loaded here are acked below
         // (readable) but have no cache entry, so once a later insert populates
@@ -2336,13 +2328,13 @@ SegmentGrowingImpl::FieldLogicalUsage::PublishThrough(int64_t visible_end) {
             it = pending.erase(it);
             continue;
         }
-        if (!range.size) {
+        if (!range.size || (begin == previous->end &&
+                            !TryAddLogicalSize(*previous->size, *range.size))) {
             published.size.reset();
             pending.clear();
             return;
         }
         if (begin == previous->end) {
-            AddLogicalSize(*previous->size, *range.size);
             previous->end = range.end;
             it = pending.erase(it);
         } else {
@@ -2392,8 +2384,7 @@ SegmentGrowingImpl::load_field_data_common(
     const std::vector<FieldDataPtr>& field_data,
     FieldId primary_field_id,
     size_t num_rows,
-    bool text_is_remote_lob_ref,
-    std::optional<CFieldLogicalSize> persisted_size) {
+    FieldDataSource source) {
     if (field_id == TimestampFieldID) {
         // step 2: sort timestamp
         // query node already guarantees that the timestamp is ordered, avoid field data copy in c++
@@ -2439,7 +2430,7 @@ SegmentGrowingImpl::load_field_data_common(
         growing_indexes_.CanReleaseVectorColumn(field_id,
                                                 insert_record_.row_count());
     if (!index_owns_raw_data && field_meta.get_data_type() == DataType::TEXT &&
-        !text_is_remote_lob_ref) {
+        source == FieldDataSource::Binlog) {
         auto* spillover = GetTextLobSpillover(field_id);
         AssertInfo(spillover != nullptr,
                    "TEXT field {} has no local spillover",
@@ -2490,7 +2481,7 @@ SegmentGrowingImpl::load_field_data_common(
                                                              field_data);
     }
     if (field_meta.get_data_type() == DataType::TEXT &&
-        text_is_remote_lob_ref) {
+        source == FieldDataSource::Manifest) {
         // Publish the physical representation boundary only after the V3 refs
         // are in the column. Feed/query reads take one snapshot of this value
         // per batch and never confuse legacy raw text with an encoded ref.
@@ -2532,11 +2523,13 @@ SegmentGrowingImpl::load_field_data_common(
     }
 
     stats_.mem_size += storage::GetByteSizeOfFieldDatas(field_data);
-    if (!persisted_size) {
-        persisted_size = MeasureLoadedField(
-            field_data, field_meta, num_rows, text_is_remote_lob_ref);
+    if (source == FieldDataSource::Binlog) {
+        RecordFieldLogicalSize(
+            field_id,
+            reserved_offset,
+            num_rows,
+            MeasureLoadedField(field_data, field_meta, num_rows));
     }
-    RecordFieldLogicalSize(field_id, reserved_offset, num_rows, persisted_size);
 
     LOG_INFO("segment {} loads field {} done",
              this->get_segment_id(),
@@ -2718,8 +2711,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                    reserved_offset,
                                    field_data,
                                    primary_field_id,
-                                   num_rows,
-                                   /*text_is_remote_lob_ref=*/false);
+                                   num_rows);
             // Build geometry cache for GEOMETRY fields
             if (schema->operator[](field_id).get_data_type() ==
                     DataType::GEOMETRY &&
@@ -4611,11 +4603,14 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         schema->get_primary_field_id().value_or(FieldId(-1));
     const auto& storage_properties =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-    auto properties = storage_properties.GetProperties(
-        {.talon_stage = milvus::storage::kTalonStageManifest});
-    auto loon_manifest = GetLoonManifest(manifest_path, properties);
-    auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
-        loon_manifest->columnGroups());
+    auto column_groups = std::move(load_column_groups_);
+    if (!column_groups) {
+        auto properties = storage_properties.GetProperties(
+            {.talon_stage = milvus::storage::kTalonStageManifest});
+        auto manifest = GetLoonManifest(manifest_path, properties);
+        column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
+            manifest->columnGroups());
+    }
 
     // Initialize LOB paths before field data is loaded so TEXT text-match
     // indexes can be built from resolved text instead of raw LOB references.
@@ -4623,7 +4618,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
 
     auto arrow_schema =
         schema->ConvertToLoonArrowSchema(/*text_lob_as_binary=*/true);
-    properties = storage_properties.GetProperties(
+    auto properties = storage_properties.GetProperties(
         {.talon_stage = milvus::storage::kTalonStageLoadOpen});
     reader_ = milvus_storage::api::Reader::create(
         column_groups, arrow_schema, nullptr, properties);
@@ -4742,24 +4737,14 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         stats_.mem_size += num_rows * sizeof(int64_t);
     }
 
-    const auto& field_sizes = load_info_.field_logical_sizes();
     for (auto& column_group_result : column_group_results) {
         for (auto& [field_id, field_data] : column_group_result) {
-            std::optional<CFieldLogicalSize> persisted_size;
-            if (reserved_offset == 0) {
-                if (auto it = field_sizes.find(field_id.get());
-                    it != field_sizes.end()) {
-                    persisted_size = CFieldLogicalSize{
-                        it->second.payload_bytes(), it->second.validity_bits()};
-                }
-            }
             load_field_data_common(field_id,
                                    reserved_offset,
                                    field_data,
                                    primary_field_id,
                                    num_rows,
-                                   /*text_is_remote_lob_ref=*/true,
-                                   persisted_size);
+                                   FieldDataSource::Manifest);
             // Build geometry cache for GEOMETRY fields
             if (schema->operator[](field_id).get_data_type() ==
                     DataType::GEOMETRY &&
@@ -4770,6 +4755,22 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         }
     }
 
+    // Manifest bytes already include the durable prefix's validity buffers.
+    const auto& manifest_sizes = load_info_.field_uncompressed_sizes();
+    // A protobuf map's Abseil hash seed can differ across shared libraries.
+    const std::unordered_map<int64_t, uint64_t> sizes(manifest_sizes.begin(),
+                                                      manifest_sizes.end());
+    for (auto field_id : schema->get_field_ids()) {
+        if (field_id.get() < START_USER_FIELDID) {
+            continue;
+        }
+        const auto it = sizes.find(field_id.get());
+        std::optional<CFieldLogicalSize> size;
+        if (it != sizes.end()) {
+            size = CFieldLogicalSize{it->second, 0};
+        }
+        RecordFieldLogicalSize(field_id, reserved_offset, num_rows, size);
+    }
     FillAbsentFieldsThrough(reserved_offset + num_rows);
     CompleteGrowingRawRange(reserved_offset,
                             reserved_offset + num_rows,
@@ -5042,7 +5043,13 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
     int64_t recorded_end;
     {
         std::lock_guard lock(field_usage_mutex_);
-        const auto& usage = field_usage_[field_id];
+        auto [it, added] = field_usage_.try_emplace(field_id);
+        auto& usage = it->second;
+        const bool has_manifest_rows =
+            !load_info_.manifest_path().empty() && load_info_.num_of_rows() > 0;
+        if (added && has_manifest_rows) {
+            usage.published.size.reset();
+        }
         recorded_end = usage.published.size
                            ? std::min(usage.RecordedEnd(), total_row_num)
                            : total_row_num;

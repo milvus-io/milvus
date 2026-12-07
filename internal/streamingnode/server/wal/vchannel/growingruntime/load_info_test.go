@@ -1,24 +1,38 @@
 package growingruntime
 
 import (
+	"math"
+	"path/filepath"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
 	manifest := packed.MarshalManifestPath("test/segment", 2)
-	sizes := &datapb.FieldLogicalSizes{
-		Version:  storage.FieldLogicalSizeVersion,
-		RowCount: 230,
-		Fields:   map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 12_345}},
-	}
 	visible := walview.VisibleSegment{
 		SegmentID:   10,
 		PartitionID: 20,
@@ -32,7 +46,6 @@ func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
 		Data: walview.SegmentSnapshotData{
 			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
 				ManifestPath: manifest,
-				Statistics:   &datapb.Statistics{FieldLogicalSizes: sizes},
 				Binlogs: []*streamingpb.L1SegmentBinLogs{
 					{
 						FieldBinlog: []*datapb.FieldBinlog{
@@ -53,12 +66,156 @@ func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
 
 	loadInfo := loadInfoFromVisibleSegment(visible)
 	require.Equal(t, int64(230), loadInfo.GetNumOfRows())
-	require.Equal(t, manifest, loadInfo.GetFieldLogicalSizesManifest())
-	require.Equal(t, sizes, loadInfo.GetStats().GetFieldLogicalSizes())
+	require.Equal(t, manifest, loadInfo.GetManifestPath())
+	require.EqualValues(t, storage.StorageV3, loadInfo.GetStorageVersion())
 }
 
 // Snapshot assignment stats cover only durable data after recovery-storage extraction.
 func TestLoadInfoFromVisibleSegmentUsesDurableAssignmentStats(t *testing.T) {
 	visible := walview.VisibleSegment{Assignment: &streamingpb.SegmentAssignmentMeta{CheckpointTimeTick: 100, Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000}}, Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: "manifest"}}}
 	require.Equal(t, int64(1000), loadInfoFromVisibleSegment(visible).GetNumOfRows())
+}
+
+func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
+	initSegcoreForRuntimeTest(t)
+	dir := t.TempDir()
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+
+	base := filepath.Join(dir, "insert_log/1/10/1000")
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "100", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "101", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+	writer, err := packed.NewFFIPackedWriter(base, arrowSchema, []storagecommon.ColumnGroup{
+		{Columns: []int{0, 1}, GroupID: storagecommon.DefaultShortColumnGroupID},
+	}, config, nil)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+	builder.Field(1).(*array.Int64Builder).AppendValues([]int64{3, 0}, []bool{true, false})
+	record := builder.NewRecord()
+	defer record.Release()
+	require.NoError(t, writer.WriteRecordBatch(record))
+	out, err := writer.Close()
+	require.NoError(t, err)
+	defer out.Destroy()
+	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{NewFiles: out})
+	require.NoError(t, err)
+
+	groups, err := packed.ReadManifestColumnGroups(manifest, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0].Files, 1)
+	updates := &packed.ManifestUpdates{DropColumns: groups[0].Columns, ColumnGroups: groups}
+	props := groups[0].Files[0].Properties
+	require.Contains(t, props, "column_uncompressed_sizes")
+	delete(props, "column_uncompressed_sizes")
+	legacy, err := packed.CommitManifestUpdates(manifest, config, updates)
+	require.NoError(t, err)
+	props["column_uncompressed_sizes"] = `{"101":0}`
+	zero, err := packed.CommitManifestUpdates(legacy, config, updates)
+	require.NoError(t, err)
+	props["column_uncompressed_sizes"] = `{"101":18446744073709551615}`
+	limit, err := packed.CommitManifestUpdates(zero, config, updates)
+	require.NoError(t, err)
+
+	schema := &schemapb.CollectionSchema{Name: "growing_read_bytes", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64, Nullable: true},
+	}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+	const checkpoint = 10
+	body := &msgpb.InsertRequest{
+		CollectionID: 1, PartitionID: 10, SegmentID: 1000, Version: msgpb.InsertDataVersion_ColumnBased,
+		RowIDs: []int64{3}, Timestamps: []uint64{checkpoint + 1}, NumRows: 1,
+		FieldsData: []*schemapb.FieldData{
+			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "pk", 100, []int64{3}),
+			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "value", 101, []int64{4}),
+		},
+	}
+	typeutil.SetFieldDataValidData(body.FieldsData[1], []bool{true})
+	tail := message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{CollectionId: 1, Partitions: []*messagespb.PartitionSegmentAssignment{
+			{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 1000}},
+		}}).WithBody(body).MustBuildMutable().WithTimeTick(checkpoint + 1).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(checkpoint + 1))
+	const nullableInt64ColumnBytes = 2*8 + 1
+	for _, tc := range []struct {
+		name, path string
+		rows       int
+		known      bool
+		bytes      uint64
+		pinnedPath string
+	}{
+		{"writer", manifest, 2, true, nullableInt64ColumnBytes, ""},
+		{"pinned revision", manifest, 2, true, nullableInt64ColumnBytes, manifest},
+		{"different pinned revision", manifest, 2, true, nullableInt64ColumnBytes, legacy},
+		{"legacy", legacy, 2, false, 0, ""},
+		{"partial checkpoint", manifest, 1, false, 0, ""},
+		{"empty checkpoint", manifest, 0, true, 0, ""},
+		{"explicit zero", zero, 2, true, 0, ""},
+		{"WAL counter overflow", limit, 2, true, math.MaxUint64, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.pinnedPath != "" {
+				pinned, err := packed.OpenLoadManifest(ctx, tc.pinnedPath, config)
+				require.NoError(t, err)
+				defer pinned.Close()
+				ctx = packed.WithLoadManifest(ctx, pinned)
+			}
+			visible := walview.VisibleSegment{
+				SegmentID: 1000, PartitionID: 10, Schema: schema,
+				Assignment: &streamingpb.SegmentAssignmentMeta{CollectionId: 1, CheckpointTimeTick: checkpoint,
+					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: uint64(tc.rows)}},
+				Data: walview.SegmentSnapshotData{
+					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: tc.path,
+						Statistics: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{
+							Version: 1, RowCount: int64(tc.rows), Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 999}},
+						}}},
+					InsertMessages: []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 1000, checkpoint)},
+				},
+			}
+			restored, err := newGrowingSegmentFromVisible(ctx, collection, visible)
+			require.NoError(t, err)
+			defer restored.release()
+			checkSize := func(segment *growingSegment, rows int, known bool, bytes, bits uint64) {
+				t.Helper()
+				read, ok := segment.csegment()
+				require.True(t, ok)
+				require.EqualValues(t, rows, read.RowNum())
+				view := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
+					CollectionID: 1, PartitionID: 10, VChannel: "v1",
+				}, read)
+				usage, err := segments.CollectPlannedReadUsage(ctx, []segments.Segment{view}, []int64{101})
+				if !known {
+					require.ErrorIs(t, err, merr.ErrServiceInternal)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, bytes, usage.GetDataBytes())
+				require.Equal(t, bits, usage.GetValidityBits()[101])
+			}
+			checkSize(restored, tc.rows, tc.known, tc.bytes, 0)
+			require.NoError(t, restored.applySnapshotInsert(ctx, tail))
+			knownAfterInsert := tc.known && tc.bytes <= math.MaxUint64-8
+			checkSize(restored, tc.rows+1, knownAfterInsert, tc.bytes+8, 1)
+
+			visible.Data.InsertMessages = append(visible.Data.InsertMessages, tail)
+			reopened, err := newGrowingSegmentFromVisible(ctx, collection, visible)
+			require.NoError(t, err)
+			defer reopened.release()
+			checkSize(reopened, tc.rows+1, knownAfterInsert, tc.bytes+8, 1)
+		})
+	}
 }

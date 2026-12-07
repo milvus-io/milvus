@@ -6,8 +6,8 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -26,7 +26,7 @@ type sealedReadState struct {
 	Segment
 	parent     *LocalSegment
 	native     segcore.CSegment
-	fieldSizes *datapb.FieldLogicalSizes
+	fieldSizes map[int64]uint64
 	refs       atomic.Int64
 }
 
@@ -89,7 +89,7 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 		s.Unpin()
 		return nil, err
 	}
-	read := &sealedReadState{Segment: s, parent: s, native: native, fieldSizes: sealedQueryFieldSizes(info)}
+	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
 	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
 		read.ReleaseReadState()
@@ -111,6 +111,8 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 		read.ReleaseReadState()
 		return nil, err
 	}
+	manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
+	read.fieldSizes = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
 	return read, nil
 }
 

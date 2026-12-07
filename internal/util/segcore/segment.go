@@ -74,19 +74,38 @@ func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
 
 // CreateCSegment creates a segment from a CreateCSegmentRequest.
 func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
+	return CreateCSegmentWithContext(context.Background(), req)
+}
+
+// CreateCSegmentWithContext reuses the pinned manifest for growing recovery.
+func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	var status C.CStatus
 	var createTimer stage.Timer
 	if req.LoadInfo != nil {
+		path := req.LoadInfo.GetManifestPath()
+		manifest := req.LoadManifest
+		growingManifest := req.SegmentType == SegmentTypeGrowing && req.LoadInfo.GetStorageVersion() == storage.StorageV3 && path != ""
+		if growingManifest && !manifest.Matches(path) {
+			manifest = packed.LoadManifestFromContext(ctx, path)
+			if manifest == nil {
+				var err error
+				manifest, err = packed.OpenLoadManifest(ctx, path, packed.CreateStorageConfig())
+				if err != nil {
+					return nil, merr.Wrapf(err, "open manifest for growing segment %d", req.SegmentID)
+				}
+				defer manifest.Close()
+			}
+		}
 		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, req.LoadManifest, packed.ManifestReadCreate)
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
 		segLoadInfo.FieldHints = req.FieldHints
-		if req.SegmentType == SegmentTypeGrowing {
-			segLoadInfo.FieldLogicalSizes = growingFieldLogicalSizes(req.LoadInfo)
+		if growingManifest {
+			segLoadInfo.FieldUncompressedSizes = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
 		}
 		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
@@ -102,6 +121,8 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 		createTimer = segmentCgoCreate.Begin()
 		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
 			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
+		} else if growingManifest {
+			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native())
 		} else {
 			// Legacy load fields control preloading; they are not an immutable
 			// QueryView field selection. Preserve lazy loading and schema evolution.
@@ -129,27 +150,6 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 		}
 	}
 	return seg, nil
-}
-
-// growingFieldLogicalSizes returns the verified persisted prefix of growing usage.
-func growingFieldLogicalSizes(info *querypb.SegmentLoadInfo) map[int64]*segcorepb.FieldLogicalSize {
-	if info.GetStorageVersion() != storage.StorageV3 {
-		return nil
-	}
-	sizes := info.GetStats().GetFieldLogicalSizes()
-	if !storage.FieldLogicalSizesCoverManifest(sizes, info.GetNumOfRows(), info.GetFieldLogicalSizesManifest(), info.GetManifestPath()) {
-		return nil
-	}
-	result := make(map[int64]*segcorepb.FieldLogicalSize, len(sizes.GetFields()))
-	for fieldID, size := range sizes.GetFields() {
-		if size != nil {
-			result[fieldID] = &segcorepb.FieldLogicalSize{
-				PayloadBytes: size.GetPayloadBytes(),
-				ValidityBits: size.GetValidityBits(),
-			}
-		}
-	}
-	return result
 }
 
 // cSegmentImpl is a wrapper for cSegmentImplInterface.
