@@ -137,7 +137,6 @@ Schema::Schema(const Schema& other)
       namespace_field_id_opt_(other.namespace_field_id_opt_),
       ttl_field_id_opt_(other.ttl_field_id_opt_),
       load_fields_(other.load_fields_),
-      bm25_function_output_fields_(other.bm25_function_output_fields_),
       schema_version_(other.schema_version_),
       has_mmap_setting_(other.has_mmap_setting_),
       mmap_enabled_(other.mmap_enabled_),
@@ -175,8 +174,6 @@ Schema::operator=(const Schema& other) {
     std::swap(namespace_field_id_opt_, copied.namespace_field_id_opt_);
     std::swap(ttl_field_id_opt_, copied.ttl_field_id_opt_);
     std::swap(load_fields_, copied.load_fields_);
-    std::swap(bm25_function_output_fields_,
-              copied.bm25_function_output_fields_);
     std::swap(schema_version_, copied.schema_version_);
     std::swap(has_mmap_setting_, copied.has_mmap_setting_);
     std::swap(mmap_enabled_, copied.mmap_enabled_);
@@ -265,25 +262,6 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
             process_field(field);
             schema->struct_field_children_[child.name()].emplace_back(
                 field.fieldid());
-        }
-    }
-
-    for (const auto& function : schema_proto.functions()) {
-        if (function.type() != milvus::proto::schema::BM25) {
-            continue;
-        }
-        for (const auto output_field_id : function.output_field_ids()) {
-            auto field_id = FieldId(output_field_id);
-            if (schema->is_function_output(field_id)) {
-                schema->bm25_function_output_fields_.emplace(field_id);
-            }
-        }
-        for (const auto& output_field_name : function.output_field_names()) {
-            auto it = schema->name_ids_.find(FieldName(output_field_name));
-            if (it != schema->name_ids_.end() &&
-                schema->is_function_output(it->second)) {
-                schema->bm25_function_output_fields_.emplace(it->second);
-            }
         }
     }
 

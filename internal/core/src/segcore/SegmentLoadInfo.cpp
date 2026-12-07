@@ -480,8 +480,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
             const bool restore_raw =
-                field_index_has_raw_data_.contains(child_field_id) &&
-                !new_info.field_index_has_raw_data_.contains(child_field_id);
+                IndexSkipsRawFieldData(child_field_id) &&
+                !new_info.IndexSkipsRawFieldData(child_field_id);
             if (!group_mapping_differs && !group_files_changed &&
                 !restore_raw) {
                 continue;
@@ -513,8 +513,7 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             continue;
         }
         if (new_binlog_fields.find(field_id) == new_binlog_fields.end()) {
-            if (prefer_field_data &&
-                new_info.field_index_has_raw_data_.count(fid) > 0) {
+            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -596,9 +595,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             auto cur_iter = cur_field_to_files.find(field_id);
             bool was_default_filled =
                 fields_filled_with_default_.count(fid) > 0;
-            const bool restore_raw =
-                field_index_has_raw_data_.contains(fid) &&
-                !new_info.field_index_has_raw_data_.contains(fid);
+            const bool restore_raw = IndexSkipsRawFieldData(fid) &&
+                                     !new_info.IndexSkipsRawFieldData(fid);
             bool is_new_field = cur_iter == cur_field_to_files.end() &&
                                 !was_default_filled && !restore_raw;
             // A field that was present in current must go to replace when
@@ -610,40 +608,25 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                                  !same_files(*cur_iter->second, cg->files);
             bool is_replace_field =
                 was_default_filled || files_changed || restore_raw;
-            bool index_has_raw_data =
-                new_info.field_index_has_raw_data_.count(fid) > 0;
+            bool skip_raw_field = new_info.IndexSkipsRawFieldData(fid);
             bool is_vector_field =
                 IsVectorDataType(fields->operator[](fid).get_data_type());
-            // When a VECTOR field's index already carries the raw data
-            // (IVF_FLAT / DiskANN / HNSW-with-raw), the separate raw vector
-            // column is redundant and must NOT be made resident — neither eager
-            // nor "lazy" (the loon lazy path still materializes a
-            // ProxyChunkColumn and sets field_data_ready, so it stays on disk on
-            // top of the index, ~doubling the footprint). retrieve reconstructs
-            // the vector from the index (get_vector). Restricted to vector
-            // fields on purpose: scalar / JSON / ARRAY raw columns stay resident
-            // because their index-read paths do not cover every consumer
-            // (nullable Reverse_Lookup, column-scan-only exprs like TIMESTAMPTZ
-            // arith, etc.) — those are tracked separately. prefer_field_data is
-            // the explicit opt-in to keep both resident; system fields load.
+            // Indexed BM25 outputs and vectors retrievable from the index
+            // can omit the raw column. Scalar consumers still use the column.
             if (field_id >= START_USER_FIELDID && is_vector_field &&
-                index_has_raw_data && !prefer_field_data) {
-                // Free a stale resident copy on the no-raw-index -> raw-index
-                // reopen transition (the raw column was loaded because the
-                // current index had no raw data; now the index carries it).
-                // Steady state (already skipped, never resident) drops nothing.
+                skip_raw_field && !prefer_field_data) {
+                // Drop the old raw column when the new index makes it redundant.
                 if (cur_iter != cur_field_to_files.end() &&
-                    field_index_has_raw_data_.count(fid) == 0) {
+                    !IndexSkipsRawFieldData(fid)) {
                     diff.field_data_to_drop.emplace(field_id);
                 }
                 continue;
             }
             // Eager-load when: system field, OR schema says load AND
             // (we want to keep field data alongside index, OR index can't serve raw).
-            bool should_eager_load =
-                field_id < START_USER_FIELDID ||
-                (fields->ShouldLoadField(fid) &&
-                 (prefer_field_data || !index_has_raw_data));
+            bool should_eager_load = field_id < START_USER_FIELDID ||
+                                     (fields->ShouldLoadField(fid) &&
+                                      (prefer_field_data || !skip_raw_field));
             if (is_new_field) {
                 // Field not in current and not default-filled → new load
                 if (should_eager_load) {
@@ -695,8 +678,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             continue;
         }
         if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
-            if (prefer_field_data &&
-                new_info.field_index_has_raw_data_.count(fid) > 0) {
+            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -1203,9 +1185,8 @@ SegmentLoadInfo::ComputeDiff(
             for (const auto field_id : fields->get_field_ids()) {
                 if (new_info.HasFieldInSchema(field_id) &&
                     (!HasFieldInSchema(field_id) ||
-                     (field_index_has_raw_data_.contains(field_id) &&
-                      !new_info.field_index_has_raw_data_.contains(
-                          field_id)))) {
+                     (IndexSkipsRawFieldData(field_id) &&
+                      !new_info.IndexSkipsRawFieldData(field_id)))) {
                     diff.load_external_manifest = true;
                     break;
                 }

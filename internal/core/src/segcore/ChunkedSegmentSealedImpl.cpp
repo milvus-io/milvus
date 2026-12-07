@@ -8715,20 +8715,23 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
     }
 
     // Index batches have resolved capabilities, including prepared requests.
-    std::unordered_set<FieldId> index_raw_fields;
+    std::unordered_set<FieldId> skip_raw_fields;
     if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
         std::unordered_set<FieldId> binlogs_replaced_fields;
         for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
             binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
         }
         const auto& staged = *committer.staged_state();
-        index_raw_fields.reserve(schema_snapshot->get_field_ids().size());
+        skip_raw_fields.reserve(schema_snapshot->get_field_ids().size());
         for (const auto field : schema_snapshot->get_field_ids()) {
             const bool pending_drop = diff.indexes_to_drop.contains(field) &&
                                       !diff.indexes_to_load.contains(field) &&
                                       !diff.indexes_to_replace.contains(field);
+            const bool has_bm25_index =
+                get_bit_if_present(staged.index_ready_bitset, field) &&
+                segment_load_info.HasBM25Index(field);
             if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
-                !HasIndexRawDataFromState(staged, field)) {
+                !(HasIndexRawDataFromState(staged, field) || has_bm25_index)) {
                 continue;
             }
             // An interim index bound to the old column cannot skip its replacement.
@@ -8737,7 +8740,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                 !get_bit_if_present(staged.index_ready_bitset, field)) {
                 continue;
             }
-            index_raw_fields.insert(field);
+            skip_raw_fields.insert(field);
         }
     }
 
@@ -8920,7 +8923,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            false,
                            committer,
-                           index_raw_fields);
+                           skip_raw_fields);
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -8932,7 +8935,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                            op_ctx,
                            true,
                            committer,
-                           index_raw_fields);
+                           skip_raw_fields);
     }
 
     std::unordered_set<FieldId> affected_fields;
@@ -10668,7 +10671,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    const std::unordered_set<FieldId>& index_raw_fields) {
+    const std::unordered_set<FieldId>& skip_raw_fields) {
     LOG_INFO("Loading field binlog for {} fields in segment {}",
              field_binlog_to_load.size(),
              id_);
@@ -10696,7 +10699,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                        field_id.get());
         }
 
-        bool index_has_raw_data = true;
+        bool skip_group_raw_data = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;
         bool is_vector = false;
@@ -10717,8 +10720,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             has_mmap_setting = has_mmap_setting || field_has_setting;
             mmap_enabled = mmap_enabled || field_mmap_enabled;
 
-            index_has_raw_data =
-                index_has_raw_data && index_raw_fields.contains(child_field_id);
+            skip_group_raw_data =
+                skip_group_raw_data && skip_raw_fields.contains(child_field_id);
 
             AccumulateWarmupPolicyForGroup(
                 resolve_field_data_warmup_policy(
@@ -10727,14 +10730,9 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         }
 
         auto group_id = field_binlog.fieldid();
-        // Normally we skip loading field data when the index already carries
-        // raw data, but prefer_field_data_when_index_has_raw_data opts into
-        // keeping both resident so retrieve can read the column directly.
-        if (index_has_raw_data && !prefer_field_data) {
+        if (skip_group_raw_data && !prefer_field_data) {
             LOG_INFO(
-                "Skip loading fielddata for segment {} group {} because "
-                "index "
-                "has raw data",
+                "Indexes allow skipping raw field data for segment {} group {}",
                 id_,
                 group_id);
             continue;
