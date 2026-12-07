@@ -62,6 +62,37 @@ var (
 		},
 	)
 
+	// CGOFutureNotifyLatency is the time from a C++ thread queuing a future
+	// completion to the Go dispatcher draining it. A tail near 10ms means the
+	// netpoller is only being polled by sysmon because every P is busy.
+	CGOFutureNotifyLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: subsystemCGO,
+			Name:      "future_notify_latency_seconds",
+			Help:      "Latency from a cgo future completion being queued in C to the Go dispatcher picking it up.",
+			Buckets: []float64{
+				time.Microsecond.Seconds(),
+				5 * time.Microsecond.Seconds(),
+				10 * time.Microsecond.Seconds(),
+				20 * time.Microsecond.Seconds(),
+				50 * time.Microsecond.Seconds(),
+				100 * time.Microsecond.Seconds(),
+				250 * time.Microsecond.Seconds(),
+				500 * time.Microsecond.Seconds(),
+				time.Millisecond.Seconds(),
+				2 * time.Millisecond.Seconds(),
+				5 * time.Millisecond.Seconds(),
+				10 * time.Millisecond.Seconds(),
+				20 * time.Millisecond.Seconds(),
+				50 * time.Millisecond.Seconds(),
+				100 * time.Millisecond.Seconds(),
+			},
+		}, []string{
+			nodeIDLabelName,
+		},
+	)
+
 	CGOQueueDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -82,5 +113,6 @@ func RegisterCGOMetrics(registry *prometheus.Registry) {
 		registry.MustRegister(RunningCgoCallTotal)
 		registry.MustRegister(CGODuration)
 		registry.MustRegister(CGOQueueDuration)
+		registry.MustRegister(CGOFutureNotifyLatency)
 	})
 }
