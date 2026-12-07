@@ -178,3 +178,68 @@ func TestIdleSeedExpiryDrivesCheckpointThroughLastLocalWrite(t *testing.T) {
 	require.Len(t, seals, 1)
 	require.Len(t, writes, 1)
 }
+
+func TestSplitGenesisTimeTickPreservedAcrossConsecutiveSplits(t *testing.T) {
+	const t1 = "p_1v4"
+	const t3 = "p_1v6"
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", SummaryManager: summary})
+	require.NoError(t, err)
+	defer manager.Close()
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	observe := func(raw message.ImmutableMessage) {
+		summary.ObserveMessage(t.Context(), raw)
+		owner := tracker.Track(raw)
+		ref := owner.Clone()
+		manager.ObserveMessage(t.Context(), ref)
+		ref.Release()
+		owner.Release()
+	}
+
+	// First split prepares T1 at tick 20; genesis tick G_1 is assigned on ActivateSplit.
+	id20 := walimplstest.NewTestMessageID(20)
+	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}}).
+		WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+		MustBuildMutable().WithLastConfirmed(id20).WithTimeTick(20).IntoImmutableMessage(id20))
+	require.Zero(t, manager.Module(t1).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
+
+	// Activate first split on T1 at tick 30 (with fence tick 25) -> G_1 = 30.
+	id30 := walimplstest.NewTestMessageID(30)
+	observe(message.NewActivateSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "source_1v1", TargetVchannels: []string{t1, "q_1v5"}, FenceTimeTick: 25}).
+		WithBody(&message.ActivateSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id30).WithTimeTick(30).IntoImmutableMessage(id30))
+	require.EqualValues(t, 30, manager.Module(t1).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
+
+	// Second split uses T1 as source at tick 50 and creates/activates T3 at ticks 51/60.
+	id50 := walimplstest.NewTestMessageID(50)
+	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t1).
+		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
+		WithBody(&message.PrepareSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id50).WithTimeTick(50).IntoImmutableMessage(id50))
+	t1Meta := manager.Module(t1).vchannelView.AssignmentMeta()
+	require.EqualValues(t, 30, t1Meta.GetSplitGenesisTimeTick(), "consecutive split on T1 must preserve T1's activation genesis tick")
+	require.EqualValues(t, 50, t1Meta.GetSplit().GetPrepareTimeTick())
+
+	id51 := walimplstest.NewTestMessageID(51)
+	observe(message.NewPrepareSplitMessageBuilderV2().WithVChannel(t3).
+		WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}}).
+		WithBody(&message.PrepareSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{1}}).
+		MustBuildMutable().WithLastConfirmed(id51).WithTimeTick(51).IntoImmutableMessage(id51))
+	id60 := walimplstest.NewTestMessageID(60)
+	observe(message.NewActivateSplitMessageBuilderV2().WithVChannel(t3).
+		WithHeader(&message.ActivateSplitMessageHeader{CollectionId: 1, SplitTaskId: 9, SourceVchannel: t1, TargetVchannels: []string{t3, "q_1v7"}, FenceTimeTick: 55}).
+		WithBody(&message.ActivateSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id60).WithTimeTick(60).IntoImmutableMessage(id60))
+	require.EqualValues(t, 60, manager.Module(t3).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
+
+	// Recovery from persisted VChannelMeta preserves SplitGenesisTimeTick in WritePathRecoveryState.
+	recovered, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p", VChannelMetas: map[string]*streamingpb.VChannelMeta{t1: t1Meta}})
+	require.NoError(t, err)
+	defer recovered.Close()
+	require.EqualValues(t, 30, recovered.Module(t1).vchannelView.AssignmentMeta().GetSplitGenesisTimeTick())
+	wpState, live := recovered.Module(t1).vchannelView.WritePathRecoveryState()
+	require.True(t, live)
+	require.EqualValues(t, 30, wpState.SplitGenesisTimeTick)
+}

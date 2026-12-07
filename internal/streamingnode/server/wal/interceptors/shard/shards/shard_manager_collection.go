@@ -282,6 +282,9 @@ func (m *shardManagerImpl) GetCollectionSchema(collectionID int64, schemaVersion
 func (m *shardManagerImpl) GetWriteSchema(collectionID int64, vchannel string) (*schemapb.CollectionSchema, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.splits[vchannel].GetState() == etcdpb.ShardState_ShardRetired {
+		return nil, status.NewShardFenced("shard %s is retired", vchannel)
+	}
 	collection, ok := m.collections[collectionID]
 	if !ok || collection.VChannel != vchannel {
 		return nil, status.NewUnrecoverableError("collection %d is not present on vchannel %s", collectionID, vchannel)

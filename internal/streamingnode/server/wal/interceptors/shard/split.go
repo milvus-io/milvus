@@ -2,9 +2,9 @@ package shard
 
 import (
 	"context"
-	"errors"
 	"slices"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"

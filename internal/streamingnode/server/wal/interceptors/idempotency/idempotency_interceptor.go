@@ -214,7 +214,8 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	case replicated:
 		admission = &impl.replicatedMu
 	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg) || msg.MessageType() == message.MessageTypeManualFlush ||
-		msg.MessageType() == message.MessageTypeInsert || msg.MessageType() == message.MessageTypeDelete || msg.MessageType() == message.MessageTypeCreateSegment:
+		msg.MessageType() == message.MessageTypeInsert || msg.MessageType() == message.MessageTypeUpsert ||
+		msg.MessageType() == message.MessageTypeDelete || msg.MessageType() == message.MessageTypeCreateSegment:
 		admission = impl.replicatedMu.RLocker()
 	default:
 		return impl.appendMessage(ctx, msg, append)

@@ -13,9 +13,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
@@ -27,6 +30,15 @@ type analyzerWALTest struct{ walimpls.WALImpls }
 
 func (*analyzerWALTest) Channel() types.PChannelInfo { panic("unpatched Channel") }
 
+type analyzerShardManager struct {
+	shards.ShardManager
+	state map[string]*streamingpb.VChannelSplitState
+}
+
+func (m *analyzerShardManager) SplitState(vc string) *streamingpb.VChannelSplitState {
+	return m.state[vc]
+}
+
 func TestWALFieldAnalyzerCurrentSchema(t *testing.T) {
 	mockey.PatchConvey("field analyzer uses the current WAL schema without a requested version", t, func() {
 		mockey.Mock((*analyzerWALTest).Channel).Return(types.PChannelInfo{Name: "p", Term: 1, AccessMode: types.AccessModeRW}).Build()
@@ -36,7 +48,7 @@ func TestWALFieldAnalyzerCurrentSchema(t *testing.T) {
 		schema := &schemapb.CollectionSchema{Version: 3, Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_analyzer", Value: "true"}}}}}
 		require.NoError(t, fm.Alloc(collectionID, key, schema))
 		defer fm.Release(collectionID, key)
-		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}}
+		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}, param: &interceptors.InterceptorBuildParam{ShardManager: &analyzerShardManager{}}}
 		req := &streamingpb.StreamingNodeRunAnalyzerRequest{Placeholder: [][]byte{[]byte("hello-world")}, Source: &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{CollectionId: collectionID, Vchannel: "p_1v0", FieldId: 101}}, Operation: &streamingpb.StreamingNodeRunAnalyzerRequest_Tokenize{Tokenize: &streamingpb.TokenizeOptions{}}}
 		resp, err := w.RunAnalyzer(context.Background(), req)
 		require.NoError(t, err)
@@ -113,7 +125,7 @@ func TestWALFieldAnalyzerLifetimeAndNames(t *testing.T) {
 			<-release
 			return [][]*milvuspb.AnalyzerToken{{{Token: "one"}}, {{Token: "two"}}}, nil
 		}).Build()
-		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}}
+		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}, param: &interceptors.InterceptorBuildParam{ShardManager: &analyzerShardManager{}}}
 		req := &streamingpb.StreamingNodeRunAnalyzerRequest{Placeholder: [][]byte{[]byte("one"), []byte("two")}, Source: &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{CollectionId: 7, Vchannel: "p_7v0"}}, Operation: &streamingpb.StreamingNodeRunAnalyzerRequest_Tokenize{Tokenize: &streamingpb.TokenizeOptions{}}}
 		req.GetFieldAnalyzer().AnalyzerNames = []string{"one", "two", "three"}
 		resp, err := w.RunAnalyzer(context.Background(), req)
@@ -179,7 +191,7 @@ func TestWALPhraseAnalyzerKeepsSchemaAcrossBatches(t *testing.T) {
 			}
 			return tokens, err
 		}).Build()
-		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}}
+		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}, param: &interceptors.InterceptorBuildParam{ShardManager: &analyzerShardManager{}}}
 		req := &streamingpb.StreamingNodeRunAnalyzerRequest{
 			Placeholder: make([][]byte, 100),
 			Source:      &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{CollectionId: collectionID, Vchannel: "p_2v0", FieldId: 101, AnalyzerNames: []string{"ignored", "for single field"}}},
@@ -231,7 +243,7 @@ func TestWALPhraseAnalyzerPinsRunnerOnce(t *testing.T) {
 			}
 			return tokens, nil
 		}).Build()
-		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}}
+		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()}, rwWALImpls: &analyzerWALTest{}, param: &interceptors.InterceptorBuildParam{ShardManager: &analyzerShardManager{}}}
 		field := &streamingpb.StreamingFieldAnalyzer{CollectionId: 7, Vchannel: "p_7v0", AnalyzerNames: make([]string, 100)}
 		req := &streamingpb.StreamingNodeRunAnalyzerRequest{Placeholder: make([][]byte, 100), Source: &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: field}, Operation: &streamingpb.StreamingNodeRunAnalyzerRequest_PhraseMatch{PhraseMatch: &streamingpb.PhraseMatchOptions{QueryText: "query"}}}
 		for i := range req.Placeholder {
@@ -254,5 +266,29 @@ func TestWALPhraseAnalyzerPinsRunnerOnce(t *testing.T) {
 		for _, matched := range resp.GetPhraseMatch().GetIsMatch() {
 			require.True(t, matched)
 		}
+	})
+}
+
+func TestWALFieldAnalyzerRejectsRetiredShard(t *testing.T) {
+	mockey.PatchConvey("field analyzer returns SHARD_FENCED after source retirement", t, func() {
+		mockey.Mock((*analyzerWALTest).Channel).Return(types.PChannelInfo{AccessMode: types.AccessModeRW}).Build()
+		sm := &analyzerShardManager{
+			state: map[string]*streamingpb.VChannelSplitState{
+				"p_1v0": {State: etcdpb.ShardState_ShardRetired, SourceVchannel: "p_1v0", SplitTaskId: 11},
+			},
+		}
+		w := &walAdaptorImpl{
+			roWALAdaptorImpl: &roWALAdaptorImpl{lifetime: typeutil.NewLifetime()},
+			rwWALImpls:       &analyzerWALTest{},
+			param:            &interceptors.InterceptorBuildParam{ShardManager: sm},
+		}
+		req := &streamingpb.StreamingNodeRunAnalyzerRequest{
+			Placeholder: [][]byte{[]byte("hello")},
+			Source:      &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{CollectionId: 1, Vchannel: "p_1v0", FieldId: 101}},
+			Operation:   &streamingpb.StreamingNodeRunAnalyzerRequest_Tokenize{Tokenize: &streamingpb.TokenizeOptions{}},
+		}
+		_, err := w.RunAnalyzer(t.Context(), req)
+		require.True(t, status.AsStreamingError(err).IsShardFenced())
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 }

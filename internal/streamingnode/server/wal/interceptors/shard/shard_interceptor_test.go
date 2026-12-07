@@ -1174,8 +1174,10 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 					source: {VChannel: source, CollectionID: 71, PartitionIDs: []int64{72}, Schema: schema, Split: split},
 				},
 				GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{
-					73: {VChannel: source, CollectionID: 71, PartitionID: 72, SegmentID: 73, SplitTargetVchannel: target,
-						Stat: &streamingpb.SegmentAssignmentStat{MaxBinarySize: 10000, CreateSegmentTimeTick: 11}},
+					73: {
+						VChannel: source, CollectionID: 71, PartitionID: 72, SegmentID: 73, SplitTargetVchannel: target,
+						Stat: &streamingpb.SegmentAssignmentStat{MaxBinarySize: 10000, CreateSegmentTimeTick: 11},
+					},
 				},
 			},
 		},
@@ -1188,12 +1190,16 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 	replica := &message.ReplicateHeader{ClusterID: "primary", VChannel: "remote_71v0", MessageID: id, LastConfirmedMessageID: id, TimeTick: 13}
 	insert := func(ordinal *uint32, tag string) message.MutableMessage {
 		return message.NewInsertMessageBuilderV1().WithVChannel(source).
-			WithHeader(&message.InsertMessageHeader{CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag,
-				Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}}}).
+			WithHeader(&message.InsertMessageHeader{
+				CollectionId: 71, SplitTargetOrdinal: ordinal, SplitTargetVchannel: tag,
+				Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}},
+			}).
 			WithBody(&msgpb.InsertRequest{
 				CollectionID: 71, PartitionID: 72, NumRows: 1, Version: msgpb.InsertDataVersion_ColumnBased,
-				FieldsData: []*schemapb.FieldData{{FieldId: 100, FieldName: "pk", Type: schemapb.DataType_Int64,
-					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{101}}}}}}},
+				FieldsData: []*schemapb.FieldData{{
+					FieldId: 100, FieldName: "pk", Type: schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{101}}}}},
+				}},
 			}).MustBuildMutable().WithTimeTick(14)
 	}
 	del := func(ordinal *uint32, tag string) message.MutableMessage {
@@ -1257,8 +1263,10 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	}
 	recovered, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 		PChannel: "p0", VChannelMetas: map[string]*streamingpb.VChannelMeta{
-			source: {Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 25,
-				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 71}, Split: retired},
+			source: {
+				Vchannel: source, State: streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, CheckpointTimeTick: 25,
+				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 71}, Split: retired,
+			},
 		},
 	})
 	require.NoError(t, err)

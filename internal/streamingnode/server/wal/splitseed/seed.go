@@ -2,12 +2,12 @@ package splitseed
 
 import (
 	"context"
-	"errors"
 	"path"
 	"slices"
 	"strconv"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/storage"

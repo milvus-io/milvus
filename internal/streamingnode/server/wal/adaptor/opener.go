@@ -411,7 +411,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		if split.GetSourceVchannel() == vchannel && split.GetActivateTimeTick() > 0 {
 			param.MVCCManager.QueryMVCC().FenceReads(vchannel)
 		}
-		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
+		param.MVCCManager.ApplyRecoveryBarrier(vchannel, max(param.LastTimeTickMessage.TimeTick(), state.SplitGenesisTimeTick))
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
 	wal.readSide = readSide

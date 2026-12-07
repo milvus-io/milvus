@@ -571,8 +571,10 @@ func TestResumableProducerWaitsForLocalSplitAdoption(t *testing.T) {
 		got, err := p.produceInternal(t.Context(), msg)
 		require.NoError(t, err)
 		require.EqualValues(t, 21, got.TimeTick)
-		require.Equal(t, []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond, 700 * time.Millisecond,
-			1500 * time.Millisecond, 2500 * time.Millisecond, 3500 * time.Millisecond}, attempts)
+		require.Equal(t, []time.Duration{
+			0, 100 * time.Millisecond, 300 * time.Millisecond, 700 * time.Millisecond,
+			1500 * time.Millisecond, 2500 * time.Millisecond, 3500 * time.Millisecond,
+		}, attempts)
 	})
 }
 
