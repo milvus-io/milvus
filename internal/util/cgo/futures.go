@@ -185,20 +185,33 @@ func (f *futureImpl) cancel(err error) {
 
 // blockUntilReady block until the future is ready or canceled.
 func (f *futureImpl) blockUntilReady() {
-	if !f.state.CheckUnready() {
+	var wait func()
+	// Register under the state lock: once another caller sees the future
+	// ready, it may Release it, and registering on a destroyed C future is a
+	// use-after-free. The registration is a short non-blocking C call, so the
+	// lock (also taken by the future manager to cancel) is held only briefly.
+	if !f.state.RunIfUnready(func() { wait = f.registerReadyWaiter() }) {
 		// only unready future should be block until ready.
 		return
 	}
-
-	mu := &sync.Mutex{}
-	mu.Lock()
-	getCGOCaller().call("future_go_register_ready_callback", func() {
-		C.future_go_register_ready_callback(f.future, (*C.CLockedGoMutex)(unsafe.Pointer(mu)))
-	})
-	mu.Lock()
+	wait()
 
 	// mark the future as ready at go side to avoid more cgo calls.
 	f.state.IntoReady()
 	// notify the future manager that the future is ready.
 	f.ctxCancel()
+}
+
+// registerReadyWaiter registers a waiter on the C future and returns a
+// function that blocks until the future is ready.
+func (f *futureImpl) registerReadyWaiter() func() {
+	if useFutureReadyNotifier() {
+		return f.registerReadyNotify()
+	}
+	// Direct call for the same reason as registerReadyNotify: it runs under
+	// the state lock and does not block.
+	mu := &sync.Mutex{}
+	mu.Lock()
+	C.future_go_register_ready_callback(f.future, (*C.CLockedGoMutex)(unsafe.Pointer(mu)))
+	return mu.Lock
 }
