@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -63,11 +64,21 @@ func (r *splitWriteRows) retry(refused map[string]bool) {
 }
 
 func isSplitRefusal(err error) bool {
-	if err == nil || merr.IsMilvusError(err) {
-		return false
+	return metacache.IsSplitRefusalError(err)
+}
+
+func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName string, collID int64, colInfo *collectionInfo) (*collectionInfo, *schemaInfo, error) {
+	schema, err := colInfo.GetWriteSchema(ctx)
+	if !isSplitRefusal(err) {
+		return colInfo, schema, err
 	}
-	st := status.AsStreamingError(err)
-	return st.IsShardFenced() || st.IsRoutingStale()
+	cache.RemoveCollectionsByID(ctx, collID)
+	refreshed, err := cache.GetCollectionInfo(ctx, dbName, "", collID)
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, err = refreshed.GetWriteSchema(ctx)
+	return refreshed, schema, err
 }
 
 // An ambiguous or unrelated failure takes precedence over a routing refusal.
