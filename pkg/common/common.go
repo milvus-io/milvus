@@ -522,6 +522,28 @@ const (
 	// internal/util/schemautil/struct_subfield_origin.go.
 	StructSubFieldAddedKey = "__struct_sub_field_added__"
 
+	// ArrayTextMatchKey marks a flat Array<VarChar> field (top-level Array<VarChar>
+	// or Struct<VarChar> sub-field) admitted with validated text analysis support.
+	// Why it exists: pre-3.0 CreateCollection/AddCollectionField did not reject
+	// enable_analyzer, enable_match, or analyzer_params on flat Array<VarChar>
+	// fields and silently ignored them at runtime, so existing etcd schemas, WAL
+	// entries, and snapshots may carry unvalidated legacy flags; gating activation
+	// on this marker also keeps rolling upgrades safe when an older RootCoord sends
+	// raw legacy schemas to newer workers.
+	// Scope: flat FieldSchema.TypeParams for Array<VarChar> only. 3.0+ nested
+	// TypeSchema types (e.g. Struct[Array<VarChar>], Array<Array<VarChar>>, and
+	// deeper nested types) reject unsupported text params at DDL time from day one,
+	// so they never accumulate legacy dirty schemas and must not use or recurse
+	// this marker when text match is enabled for them later.
+	// Lifecycle: DescribeCollection returns this marker so backups record which
+	// VarChar struct sub-fields had text match enabled; CreateCollection accepts
+	// it on VarChar struct sub-fields with enable_analyzer=true as an
+	// undocumented ops parameter and validates marked children strictly
+	// (including analyzer and file resource checks), while unmarked children
+	// under preserve_field_ids=true remain unmarked to match in-place upgrades.
+	// AlterCollectionField rejects setting or deleting it.
+	ArrayTextMatchKey = "__array_text_match__"
+
 	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
 	// under 2.6 row-domain semantics so 3.0+ skips loading and rebuilds them.
 	LegacyRowDomainKey = "legacy_row_domain"

@@ -53,7 +53,7 @@ func (c *Core) PrepareRestoreCollection(ctx context.Context, req *milvuspb.Creat
 	// struct: the restored collection reuses the source segments, which lack
 	// those sub-fields, and the sub-field drop rule depends on the marker.
 	task := &createCollectionTask{
-		Core: c, Req: req, preserveFieldID: true, allowStructSubFieldOriginMarker: true,
+		Core: c, Req: req, preserveFieldID: true, allowInternalStructSubFieldParams: true,
 		restoreAnalyzerDefinitions: !external,
 		header:                     &message.CreateCollectionMessageHeader{},
 		body:                       &message.CreateCollectionRequest{DbName: req.GetDbName(), CollectionName: req.GetCollectionName(), CollectionSchema: schema},
