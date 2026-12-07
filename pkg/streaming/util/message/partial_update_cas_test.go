@@ -50,9 +50,8 @@ func TestPartialUpdateCASMetadataStoredInBody(t *testing.T) {
 }
 
 func TestPartialUpdateCASBuilderEncryptsMetadataWithBody(t *testing.T) {
-	oldCipher := cipher
-	cipher = partialUpdateCASTestCipher{}
-	t.Cleanup(func() { cipher = oldCipher })
+	resetCipher(t)
+	RegisterCipher(partialUpdateCASTestCipher{})
 
 	meta := validPartialUpdateCAS()
 	body := &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}

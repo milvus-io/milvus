@@ -88,6 +88,20 @@ func (c *cipherConfig) Save(key string, value string) error {
 	return c.cipherBase.Save(key, value)
 }
 
+func (c *cipherConfig) Reset(key string) error {
+	return c.cipherBase.Reset(key)
+}
+
 func (c *cipherConfig) GetAll() map[string]string {
-	return c.cipherBase.mgr.GetConfigs()
+	configs := c.cipherBase.mgr.GetConfigs()
+	// Runtime overrides are stored without dots. Give the plugin its public
+	// key for either configured spelling, leaving its default alone when unset.
+	period := &c.UpdatePeriodInMinutes
+	for _, key := range append([]string{period.Key}, period.FallbackKeys...) {
+		if value, err := c.cipherBase.Load(key); err == nil {
+			configs[period.Key] = value
+			break
+		}
+	}
+	return configs
 }
