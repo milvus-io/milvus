@@ -10,14 +10,12 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -241,15 +239,8 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 	// Plans are identical, so checking one is sufficient. Keep function-chain
 	// failures scoped to the original request instead of propagating them to
 	// every request in a merged task through Done.
-	plan := &planpb.PlanNode{}
-	if err := proto.Unmarshal(t.req.GetReq().GetSerializedExprPlan(), plan); err != nil {
-		return false
-	}
-	if len(plan.GetQuerynodeFunctionChains()) > 0 {
-		return false
-	}
-
-	return true
+	hasChains, err := execution.HasQueryNodeFunctionChains(t.req.GetReq().GetSerializedExprPlan())
+	return err == nil && !hasChains
 }
 
 // absorb adds other, which must be a standalone task, to this group without

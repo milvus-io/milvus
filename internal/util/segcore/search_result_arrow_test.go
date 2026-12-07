@@ -4,6 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/cdata"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -209,4 +212,103 @@ func TestExportSearchResultWithInputPlanCancelled(t *testing.T) {
 		assert.Nil(t, record)
 		assert.Nil(t, chunks)
 	}
+}
+
+func TestImportSearchResultSchema(t *testing.T) {
+	check := func(source *arrow.Schema, cached bool) {
+		t.Helper()
+		var cSchema, reference cdata.CArrowSchema
+		exportSearchSchemaForTest(source, &cSchema)
+		defer cdata.ReleaseCArrowSchema(&cSchema)
+		exportSearchSchemaForTest(source, &reference)
+		want, err := cdata.ImportCArrowSchema(&reference)
+		require.NoError(t, err)
+		got, err := importSearchResultSchema(&cSchema)
+		require.NoError(t, err)
+		require.True(t, want.Equal(got))
+		require.True(t, want.Metadata().Equal(got.Metadata()))
+		for i, field := range want.Fields() {
+			require.True(t, field.Metadata.Equal(got.Field(i).Metadata))
+		}
+		hit := false
+		for _, s := range systemColumnSchemas {
+			hit = hit || got == s
+		}
+		require.Equal(t, cached, hit)
+	}
+	for _, schema := range systemColumnSchemas {
+		check(schema, true)
+	}
+	base := systemColumnSchemas[0]
+	meta := arrow.MetadataFrom(map[string]string{"milvus.field_id": "10"})
+	check(arrow.NewSchema(base.Fields(), &meta), false)
+	fields := base.Fields()
+	fields[0].Metadata = meta
+	check(arrow.NewSchema(fields, nil), false)
+	fields = base.Fields()
+	fields[0].Nullable = false
+	check(arrow.NewSchema(fields, nil), false)
+	check(arrow.NewSchema(append(base.Fields(), arrow.Field{Name: "$group_by_10", Type: arrow.PrimitiveTypes.Int64, Nullable: true}), nil), false)
+}
+
+func TestConsumeArrowRecordBatchImportFailures(t *testing.T) {
+	schemaImport := mockey.Mock(importSearchResultSchema).Return(nil, merr.ErrServiceInternal).Build()
+	defer schemaImport.UnPatch()
+	record, err := consumeArrowRecordBatch(nil, nil, nil)
+	require.Nil(t, record)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "failed to import Arrow schema")
+
+	schemaImport.Return(systemColumnSchemas[0], nil)
+	recordImport := mockey.Mock(cdata.ImportCRecordBatchWithSchema).Return(nil, merr.ErrServiceInternal).Build()
+	defer recordImport.UnPatch()
+	record, err = consumeArrowRecordBatch(nil, nil, nil)
+	require.Nil(t, record)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "failed to import Arrow RecordBatch")
+}
+
+func BenchmarkSearchResultSchemaImport(b *testing.B) {
+	for _, cached := range []bool{true, false} {
+		name := "uncached"
+		if cached {
+			name = "cached"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			var schema cdata.CArrowSchema
+			for i := 0; i < b.N; i++ {
+				exportSearchSchemaForTest(systemColumnSchemas[0], &schema)
+				if cached {
+					_, err := importSearchResultSchema(&schema)
+					if err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					_, err := cdata.ImportCArrowSchema(&schema)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				cdata.ReleaseCArrowSchema(&schema)
+			}
+		})
+	}
+}
+
+func TestFastReduceValidationAndNativeFailure(t *testing.T) {
+	plan := NewDummySearchPlanForTest(t)
+	placeholder := NewDummyPlaceholderGroupForTest()
+	_, err := ReduceSearchResultsFast(t.Context(), nil, nil, nil, nil, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = ReduceSearchResultsFast(ctx, plan, placeholder, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = ReduceSearchResultsFast(t.Context(), plan, placeholder, []*SearchResult{nil}, []int64{1}, []int64{1})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	// An empty C result is rejected by the native read-lease check before the
+	// plan is dereferenced. Preserve the native failure across the wrapper.
+	_, err = ReduceSearchResultsFast(t.Context(), plan, placeholder, []*SearchResult{{}}, []int64{1}, []int64{1})
+	require.ErrorContains(t, err, "null search result")
 }
