@@ -9550,7 +9550,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                 skip_group_raw_data &&
                 !SystemProperty::Instance().IsSystem(child_field_id) &&
                 ((persisted &&
-                  segment_load_info.HasBM25Index(child_field_id)) ||
+                  schema_snapshot->IsBM25FunctionOutput(child_field_id)) ||
                  ((persisted || interim) &&
                   HasIndexRawDataFromState(visible_state, child_field_id)));
 
