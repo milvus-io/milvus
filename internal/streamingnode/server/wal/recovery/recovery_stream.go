@@ -35,8 +35,10 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 
 	r.Logger().Info(context.TODO(), "recover from wal stream...")
 	recoveryTimeTick := r.checkpoint.TimeTick
+	expiredTxns := utility.NewExpiredTxns()
 	var lastSwitchTick uint64
 	rs := recoveryStreamBuilder.Build(BuildRecoveryStreamParam{
+		ExpiredTxns:     expiredTxns,
 		StartCheckpoint: r.checkpoint.MessageID,
 		RecoveryBarrier: lastTimeTickMessage,
 		StopAtWALSwitch: true,
@@ -98,6 +100,7 @@ L:
 						return nil, merr.Wrap(err, "open next WAL recovery leg")
 					}
 					rs = recoveryStreamBuilder.Build(BuildRecoveryStreamParam{
+						ExpiredTxns:     expiredTxns,
 						StartCheckpoint: start, StartAfterCheckpoint: true,
 						RecoveryBarrier: lastTimeTickMessage, StopAtWALSwitch: true,
 					})
@@ -115,6 +118,9 @@ L:
 	snapshot.TxnBuffer = rs.TxnBuffer()
 	if fromReplica {
 		tombstones = replicaStream.TxnTombstones()
+	}
+	if snapshot.TxnBuffer != nil && snapshot.TxnBuffer.ExpiredTxns() != nil {
+		snapshot.TxnBuffer.ExpiredTxns().Advance(lastTimeTickMessage.TimeTick())
 	}
 	snapshot.TxnTombstones = tombstones
 	snapshot.SummaryRecovery, err = r.buildIdempotencySnapshots(ctx)

@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
@@ -623,6 +624,77 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 			require.Equal(t, commit.TxnContext(), result.TxnCtx)
 		})
 	}
+}
+
+func TestReplicaPromotionRetainsExpiredTxnsAfterTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	opener, backend, _ := coldReplicaTestOpener(t)
+	opener.interceptorBuilders = []interceptors.InterceptorBuilder{timetick.NewInterceptorBuilder()}
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 1}
+	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	defer raw.Close()
+
+	const aged, recent message.TxnID = 1, 2
+	ttl := paramtable.Get().StreamingCfg.TxnTombstoneMaxLifetime.GetAsDurationByParse()
+	now := time.Now()
+	old := tsoutil.ComposeTSByTime(now.Add(-ttl - ttl/4))
+	anchor := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, old)
+	cp := &utility.WALCheckpoint{MessageID: anchor.MessageID(), TimeTick: old, Magic: utility.RecoveryMagicRecoveryStorageV2, Term: channel.Term}
+	catalog := claimTestWriter(t, resource.Resource().StreamingNodeCatalog(), channel.Name, channel.Term)
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}))
+	target := channel
+	target.AccessMode, target.Term = types.AccessModeRO, 0
+	reader, err := opener.Open(ctx, &wal.OpenOption{Channel: target})
+	require.NoError(t, err)
+	defer reader.Close()
+	ro := reader.(*roWALAdaptorImpl)
+
+	// Hold a snapshot at an earlier writer fence while the same scanner continues.
+	cursor, _, err := ro.replicaBuffer.Pin(true)
+	require.NoError(t, err)
+	rollback := func(id message.TxnID, ts uint64) {
+		msg := recoveryTestMessage(t, message.MessageTypeRollbackTxn, ts).
+			WithTxnContext(message.TxnContext{TxnID: id, Keepalive: message.TxnKeepaliveInfinite})
+		persistRecoveryTestMessage(t, raw, msg)
+	}
+	rollback(aged, old+1)
+	first := appendRecoveryTestMessage(t, raw, message.MessageTypeRecoveryBarrier, old+2)
+	require.NoError(t, ro.WaitThrough(ctx, first.TimeTick()))
+	atFirst, _, ok := cursor.TakeTransactions(first)
+	require.True(t, ok)
+	require.NotNil(t, atFirst.ExpiredTxns())
+	require.True(t, atFirst.ExpiredTxns().Contains(aged))
+	cursor.Close()
+
+	// Both rollbacks are within TTL at truncation. Only the earlier one is
+	// outside TTL when the writer appends its startup barrier.
+	recentTick := tsoutil.ComposeTSByTime(now.Add(-ttl / 2))
+	rollback(recent, recentTick)
+	confirmed := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, recentTick+1)
+	require.NoError(t, ro.WaitThrough(ctx, confirmed.TimeTick()))
+	cp.MessageID, cp.TimeTick = confirmed.MessageID(), confirmed.TimeTick()
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp.IntoProto()}))
+	ro.replicaBuffer.Truncate(cp.TimeTick)
+	floor, _ := ro.replicaBuffer.Floor()
+	require.Equal(t, cp.TimeTick, floor)
+
+	channel.Term++
+	writer, err := ro.Promote(ctx, channel, func(context.Context) error { return nil })
+	require.NoError(t, err)
+	defer writer.Close()
+	retry := func(id message.TxnID) *status.StreamingError {
+		commit := recoveryTestMessage(t, message.MessageTypeCommitTxn, 1).
+			WithTxnContext(message.TxnContext{TxnID: id, Keepalive: message.TxnKeepaliveInfinite})
+		_, err := writer.Append(ctx, commit)
+		require.Error(t, err)
+		return status.AsStreamingError(err)
+	}
+	require.True(t, retry(recent).IsTxnExpired())
+	require.True(t, retry(aged).IsTxnNotFound())
+	require.True(t, atFirst.ExpiredTxns().Contains(aged))
+	require.False(t, atFirst.ExpiredTxns().Contains(recent))
 }
 
 func coldReplicaTestOpener(t *testing.T, wrapStore ...func(kv.MetaKv) kv.MetaKv) (*openerAdaptorImpl, walimpls.OpenerImpls, kv.MetaKv) {
