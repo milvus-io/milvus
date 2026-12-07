@@ -1452,6 +1452,81 @@ func (s *DelegatorDataSuite) TestLoadSegments() {
 	})
 }
 
+func (s *DelegatorDataSuite) TestUpdateSchemaAfterReopen() {
+	s.checkSchemaFanoutAfter(func(schema *schemapb.CollectionSchema) {
+		worker := cluster.NewMockWorker(s.T())
+		worker.EXPECT().LoadSegments(mock.Anything, mock.Anything).Return(nil).Once()
+		s.workerManager.EXPECT().GetWorker(mock.Anything, int64(3)).Return(worker, nil).Once()
+		s.Require().NoError(s.delegator.LoadSegments(context.Background(), &querypb.LoadSegmentsRequest{
+			Base:          &commonpb.MsgBase{},
+			CollectionID:  s.collectionID,
+			DstNodeID:     3,
+			Infos:         []*querypb.SegmentLoadInfo{{SegmentID: 30, Level: datapb.SegmentLevel_L1}},
+			LoadScope:     querypb.LoadScope_Reopen,
+			Schema:        schema,
+			LoadMeta:      &querypb.LoadMetaInfo{SchemaBarrierTs: 200},
+			IndexInfoList: mock_segcore.GenTestIndexInfoList(s.collectionID, schema),
+		}))
+	}, 200)
+}
+
+func (s *DelegatorDataSuite) TestUpdateSchemaAfterSiblingShard() {
+	s.checkSchemaFanoutAfter(func(schema *schemapb.CollectionSchema) {
+		peer, err := NewShardDelegator(context.Background(), s.collectionID, s.replicaID, "rootcoord-dml_1000v1",
+			s.version, s.workerManager, s.manager, s.loader, 10000, nil, s.chunkManager,
+			NewChannelQueryView(nil, nil, nil, initialTargetVersion), nil)
+		s.Require().NoError(err)
+		peer.Start()
+		s.T().Cleanup(peer.Close)
+		expectWorkerSchemaUpdate(s.T(), s.workerManager, paramtable.GetNodeID(), s.manager.Collection)
+		s.Require().NoError(peer.UpdateSchema(context.Background(), schema, 200))
+	}, 100)
+}
+
+func (s *DelegatorDataSuite) checkSchemaFanoutAfter(advanceSharedSchema func(*schemapb.CollectionSchema), eventBarrier uint64) {
+	s.T().Helper()
+	s.delegator.Start()
+	const workerID, fieldID = 2, 140
+	s.delegator.SyncDistribution(context.Background(),
+		SegmentEntry{NodeID: workerID, SegmentID: 20},
+		SegmentEntry{NodeID: 4, SegmentID: 40},
+	)
+	s.delegator.distribution.MarkOfflineSegments(4, []int64{40})
+	remote := segments.NewCollectionManager()
+	s.Require().NoError(remote.PutOrRef(s.collectionID, s.delegator.collection.Schema(), nil, nil))
+	defer remote.Unref(s.collectionID, 1)
+
+	schema := typeutil.Clone(s.delegator.collection.Schema())
+	schema.Version++
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: fieldID, Name: "new_field", DataType: schemapb.DataType_Int64, Nullable: true,
+	})
+	advanceSharedSchema(schema)
+	s.Require().Equal(schema.GetVersion(), s.delegator.collection.Schema().GetVersion())
+
+	predicate := &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: fieldID, DataType: schemapb.DataType_Int64},
+		Op:         planpb.OpType_GreaterThan,
+		Value:      &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 0}},
+	}}}
+	expr, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Predicates{Predicates: predicate}})
+	s.Require().NoError(err)
+	query := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, SerializedExprPlan: expr}}
+	collection := remote.Get(s.collectionID)
+	_, err = collection.NewRetrievePlan(query)
+	s.Require().ErrorContains(err, "Cannot find field with field_id")
+
+	expectWorkerSchemaUpdate(s.T(), s.workerManager, paramtable.GetNodeID(), s.manager.Collection)
+	expectWorkerSchemaUpdate(s.T(), s.workerManager, workerID, remote)
+	s.Require().NoError(s.delegator.UpdateSchema(context.Background(), schema, eventBarrier))
+	_, version, barrier := collection.SchemaSnapshot()
+	s.Equal(uint64(schema.GetVersion()), version)
+	s.Equal(eventBarrier, barrier)
+	plan, err := collection.NewRetrievePlan(query)
+	s.Require().NoError(err)
+	plan.Delete()
+}
+
 func (s *DelegatorDataSuite) TestSyncCollectionMetaUpdatesFunctionRunners() {
 	ctx := context.Background()
 	s.delegator.Start()
@@ -1468,9 +1543,8 @@ func (s *DelegatorDataSuite) TestSyncCollectionMetaUpdatesFunctionRunners() {
 	s.Equal(uint64(1), s.delegator.schemaBarrierTs)
 	s.Require().NotNil(s.delegator.getIDFOracle())
 
-	// The load path has already advanced the collection snapshot, so the DDL
-	// event is skipped as a no-op. The function runner key must still point at
-	// the schema installed by the load path.
+	// Replaying the schema on the local worker preserves the installed runner.
+	expectWorkerSchemaUpdate(s.T(), s.workerManager, paramtable.GetNodeID(), s.manager.Collection)
 	s.Require().NoError(s.delegator.UpdateSchema(ctx, schema, 1))
 	ok, err := function.GetManager().RunWithRunner(ctx, s.collectionID, delegatorFunctionRunnerKey(s.vchannelName), 102, func(function.FunctionRunner) error {
 		return nil

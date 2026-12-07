@@ -1398,16 +1398,14 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	sd.schemaChangeMutex.Lock()
 	defer sd.schemaChangeMutex.Unlock()
 
-	if !segments.ShouldUpdateCollectionSchema(sd.collection, schema, schemaBarrierTs) {
-		mlog.Info(ctx, "delegator skip stale or no-op schema event",
-			mlog.Uint64("schemaVersion", schemaVersion),
-			mlog.Uint64("schemaBarrierTs", schemaBarrierTs),
-		)
-		return sd.updateDelegatorSchemaLocked(ctx)
-	}
-
+	// A load or a sibling shard may have updated our shared collection without
+	// reaching this shard's workers. Each worker checks freshness on receipt.
 	sealed, growing, version := sd.distribution.PinOnlineSegments()
 	defer sd.distribution.Unpin(version)
+
+	// PinOnlineSegments can leave an empty group for an offline sealed worker.
+	// Keep the local streaming worker as a target even when it has no segments.
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 })
 
 	mlog.Info(ctx, "update schema targets...",
 		mlog.Int("sealedNum", len(sealed)),
