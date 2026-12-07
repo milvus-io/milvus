@@ -211,6 +211,58 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
 }
 
+TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
+    constexpr int64_t prefix_rows = 100;
+    constexpr int64_t batch_rows = 20;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    auto owned = CreateGrowingSegment(schema, empty_index_meta);
+    auto* segment = dynamic_cast<SegmentGrowingImpl*>(owned.get());
+    ASSERT_NE(segment, nullptr);
+
+    const std::array<int64_t, 2> fields = {value.get(), pk.get()};
+    auto expect_sizes = [&](int64_t published_rows) {
+        ASSERT_EQ(segment->get_row_count(), published_rows);
+        std::array<CFieldLogicalSize, 2> sizes{};
+        ASSERT_EQ(segment->GetFieldLogicalSizes(
+                      fields.data(), fields.size(), sizes.data()),
+                  fields.size());
+        for (const auto& size : sizes) {
+            EXPECT_EQ(size.payload_bytes, published_rows * sizeof(int64_t));
+            EXPECT_EQ(size.validity_bits, 0);
+        }
+    };
+
+    auto prefix = DataGen(schema, prefix_rows);
+    const auto first = segment->PreInsert(prefix_rows);
+    segment->Insert(first,
+                    prefix_rows,
+                    prefix.row_ids_.data(),
+                    prefix.timestamps_.data(),
+                    prefix.SharedRaw());
+    expect_sizes(prefix_rows);
+
+    auto batch = DataGen(schema, batch_rows, 42, prefix_rows);
+    const auto offset = segment->PreInsert(batch_rows);
+    ASSERT_EQ(offset, prefix_rows);
+    // Write just one column of the reserved batch, as during field-by-field
+    // recovery. A query can still see only the previously published prefix.
+    auto field_data = CreateFieldDataFromDataArray(
+        batch_rows, batch.get_col(value).get(), (*schema)[value]);
+    segment->load_field_data_common(
+        value, offset, {field_data}, pk, batch_rows);
+    expect_sizes(prefix_rows);
+
+    segment->Insert(offset,
+                    batch_rows,
+                    batch.row_ids_.data(),
+                    batch.timestamps_.data(),
+                    batch.SharedRaw());
+    expect_sizes(prefix_rows + batch_rows);
+}
+
 TEST(Growing, DeleteCount) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
