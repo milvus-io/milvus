@@ -96,8 +96,8 @@ def export_snapshot(url, collection, snapshot, prefix, db_name, api_key, externa
     assert type(code) is int and (data is None or isinstance(data, dict)), "Invalid Export create response"
     raw_job_id = (data or {}).get("jobId")
     job_id = str(raw_job_id) if re.fullmatch(r"[1-9][0-9]*", str(raw_job_id)) else None
-    # REST binding rejects missing fields before calling Proxy. A missing or blank
-    # target path is also rejected by Proxy/DataCoord before allocating a job ID.
+    # REST binding, target-path validation, and source lookup can reject
+    # Export before it creates a job.
     message = result.get("message", "")
     rejected = (
         raw_job_id is None
@@ -105,6 +105,8 @@ def export_snapshot(url, collection, snapshot, prefix, db_name, api_key, externa
         and (
             (code == 1802 and "missing required parameters" in message)
             or (code in (1100, 1101) and "target_s3_path is required" in message)
+            or (code == 100 and "collection not found" in message)
+            or (code == 2600 and "snapshot not found" in message)
         )
     )
     if job_id:
@@ -552,15 +554,17 @@ def request_snapshot_import(url, payload, api_key):
     data = result.get("data")
     assert type(code) is int and (data is None or isinstance(data, dict)), "Invalid Import create response"
     job_id = (data or {}).get("jobId")
-    # These codes come from Import's collection/partition/DB and request validation.
-    # The message prefixes are added by DataCoord before it broadcasts the job.
+    # REST binding can reject missing fields before dispatch. DataCoord
+    # validates the request and captures the snapshot before broadcasting the job.
     message = result.get("message", "")
     admission_rejected = (
-        code != 0
+        job_id is None
+        and code != 0
         and isinstance(message, str)
         and bool(message.strip())
         and (
             code in (100, 200, 800, 1100, 1101, 1102, 2100)
+            or (code == 1802 and message.startswith("missing required parameters"))
             or "failed to validate import request:" in message
             or "failed to capture snapshot import source:" in message
         )

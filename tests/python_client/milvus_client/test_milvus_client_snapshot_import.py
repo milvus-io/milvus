@@ -3938,6 +3938,33 @@ ER03_SOURCE_FAILURES = {
 }
 
 
+def _capture_source_with_l0(batch, rows, deleted):
+    """Capture a referenced snapshot containing the requested rows and L0 deletes."""
+    for attempt in range(1, 4):
+        source = batch.create(f"source_l0_{attempt}", properties={"collection.autocompaction.enabled": "false"})
+        source_id = batch.client.describe_collection(source)["collection_id"]
+        assert batch.client.insert(source, deepcopy(rows))["insert_count"] == len(rows)
+        batch.client.flush(source)
+        assert batch.client.delete(source, ids=sorted(deleted))["delete_count"] == len(deleted)
+        uri = batch.snapshot(source)
+        _, snapshot = batch.snapshots[-1]
+        _, segments, _, captured = read_snapshot_inventory(batch.store, batch.bucket, uri, allow_empty=True)
+        count = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
+        assert count <= len(rows) and captured <= deleted, (count, captured)
+        evidence = (
+            f"{batch.node} L0 fixture attempt={attempt}, source_id={source_id}, "
+            f"raw_rows={count}/{len(rows)}, deletes={sorted(captured)}"
+        )
+        if count == len(rows) and captured == deleted:
+            log.info(f"{evidence}, captured")
+            return source, uri
+        log.warning(f"{evidence}, incomplete")
+        batch.client.drop_snapshot(snapshot, source, db_name=batch.db)
+        batch.client.drop_collection(source)
+        assert not batch.client.has_collection(source)
+    pytest.fail(f"{evidence}. L0 fixture preparation failed; Import was not submitted")
+
+
 class TestSnapshotImportErrors(SnapshotBatchBase):
     @staticmethod
     def _source(batch, partitions=()):
@@ -3954,36 +3981,15 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
 
     @staticmethod
     def _source_with_l0(batch):
-        """Capture the real eight deletes before exporting the private fault input."""
+        """Export the verified L0 fixture to the default bucket for error tests."""
         rows = plain_rows(range(32))
         deleted = set(range(8))
-        for attempt in range(1, 4):
-            source = batch.create(f"source_l0_{attempt}", properties={"collection.autocompaction.enabled": "false"})
-            source_id = batch.client.describe_collection(source)["collection_id"]
-            assert batch.client.insert(source, deepcopy(rows))["insert_count"] == len(rows)
-            batch.client.flush(source)
-            assert batch.client.delete(source, ids=sorted(deleted))["delete_count"] == len(deleted)
-            uri = batch.snapshot(source)
-            _, snapshot = batch.snapshots[-1]
-            _, segments, _, captured = read_snapshot_inventory(batch.store, batch.bucket, uri, allow_empty=True)
-            count = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
-            assert count <= len(rows) and captured <= deleted, (count, captured)
-            evidence = (
-                f"{batch.node} L0 fixture attempt={attempt}, source_id={source_id}, "
-                f"raw_rows={count}/{len(rows)}, deletes={sorted(captured)}"
-            )
-            if count == len(rows) and captured == deleted:
-                log.info(f"{evidence}, captured")
-                uri = batch.export(source, snapshot, uri)
-                _, segments, _, exported = read_snapshot_inventory(batch.store, batch.bucket, uri, "self_contained")
-                assert sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1) == count
-                assert exported == deleted
-                return source, uri
-            log.warning(f"{evidence}, incomplete")
-            batch.client.drop_snapshot(snapshot, source, db_name=batch.db)
-            batch.client.drop_collection(source)
-            assert not batch.client.has_collection(source)
-        pytest.fail(f"{evidence}. L0 fixture preparation failed; Import was not submitted")
+        source, uri = _capture_source_with_l0(batch, rows, deleted)
+        uri = batch.export(source, batch.snapshots[-1][1], uri)
+        _, segments, _, exported = read_snapshot_inventory(batch.store, batch.bucket, uri, "self_contained")
+        assert sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1) == len(rows)
+        assert exported == deleted
+        return source, uri
 
     @staticmethod
     def _target(batch, suffix="target", partitions=()):
@@ -4601,17 +4607,18 @@ class TestSnapshotImportSecurity(SnapshotBatchBase):
         """
         cfg = get_minio_config(minio_host, minio_bucket)
         extra = [("text", DataType.TEXT, {})] if variant == "deny_lob" else []
-        source = batch.create("source", extra, properties={"collection.autocompaction.enabled": "false"})
         rows = plain_rows(range(32))
-        if extra:
-            for row in rows:
-                row["text"] = "small" if row["id"] else "长文本🙂" * 20000
-        batch.client.insert(source, deepcopy(rows))
-        batch.client.flush(source)
-        if variant == "deny_l0":
-            batch.client.delete(source, ids=list(range(8)))
+        deleted = set(range(8)) if variant == "deny_l0" else set()
+        if deleted:
+            source, uri = _capture_source_with_l0(batch, rows, deleted)
+        else:
+            source = batch.create("source", extra, properties={"collection.autocompaction.enabled": "false"})
+            if extra:
+                for row in rows:
+                    row["text"] = "small" if row["id"] else "长文本🙂" * 20000
+            batch.client.insert(source, deepcopy(rows))
             batch.client.flush(source)
-        uri = batch.snapshot(source)
+            uri = batch.snapshot(source)
         with external_snapshot_bucket(cfg, tmp_path, lambda: bool(batch.jobs or batch.uncertain)) as external:
             spec = json.loads(external.read_spec)
             batch.secret_tokens.extend([spec["extfs"]["access_key_value"]])
@@ -4651,7 +4658,23 @@ class TestSnapshotImportSecurity(SnapshotBatchBase):
                 elif variant == "deny_data":
                     denied = [key for key in keys if "/_data/" in key]
                 elif variant == "deny_l0":
-                    denied = [key for key in keys if "/delta_log/" in key or "/deltalog/" in key]
+                    metadata, segments, _, exported_deletes = read_snapshot_inventory(
+                        external.store, external.bucket, foreign_uri, "self_contained"
+                    )
+                    raw_rows = sum(s["num_of_rows"] for s in segments if s["segment_level"] != 1)
+                    assert raw_rows == len(rows) and exported_deletes == deleted, (raw_rows, exported_deletes)
+                    denied = sorted(
+                        {
+                            _snapshot_read_path(
+                                entry["log_path"], metadata, metadata_key, external.bucket, "self_contained"
+                            )
+                            for segment in segments
+                            if segment["segment_level"] == 1
+                            for field in segment["deltalog_files"]
+                            for entry in field["binlogs"]
+                        }
+                    )
+                    batch.record("exported_l0", raw_rows=raw_rows, deleted_pks=sorted(exported_deletes), keys=denied)
                 else:
                     denied = [key for key in keys if "/lobs/" in key]
                 assert denied, "Denied object class missing from real exported fixture"
@@ -4714,7 +4737,7 @@ class TestSnapshotImportSecurity(SnapshotBatchBase):
             # Restore the same owned identity, then prove a new job succeeds.
             admin.policy_add(policy_name, str(tmp_path / "source-readonly-policy.json"))
             control = batch.create("valid_target", extra)
-            expected = [row for row in rows if variant != "deny_l0" or row["id"] >= 8]
+            expected = [row for row in rows if row["id"] not in deleted]
             batch.import_ok(
                 control,
                 foreign_uri,
