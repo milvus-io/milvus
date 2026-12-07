@@ -47,9 +47,12 @@ var ErrLoonTransient = errors.New("loon FFI transient error")
 
 // ErrLoonPermanent marks a loon FFI failure whose err_code the producer
 // itself reports as non-retryable (loon_ffi_is_retryable_errcode == 0):
-// access denied, malformed input, corrupt data. Retrying cannot succeed;
-// callers' retry guards must terminate on it.
+// access denied, malformed input, corrupt data.
 var ErrLoonPermanent = errors.New("loon FFI permanent error")
+
+// ErrLoonCommitRetryable marks a native transaction commit failure eligible
+// for the StorageV3 manifest retry policy.
+var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -582,10 +585,19 @@ func commitTransaction(handle C.LoonTransactionHandle, basePath string, storageC
 	// goroutine's OS thread; bound it process-wide like openTransaction.
 	acquireManifestFFI(context.Background())
 	defer releaseManifestFFI()
-	if err := HandleLoonFFIResult(C.loon_transaction_commit(handle, &version, &size)); err != nil {
-		return "", err
+	result := C.loon_transaction_commit(handle, &version, &size)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return "", markLoonCommitRetryable(int32(result.err_code), err)
 	}
 	return CommittedManifestPath(basePath, int64(version), int64(size), storageConfig.GetStorageType()), nil
+}
+
+func markLoonCommitRetryable(code int32, err error) error {
+	// Replaying the same updates cannot resolve a resolver rejection.
+	if code == int32(C.loon_errcode_txn_resolution_failed) {
+		return err
+	}
+	return merr.Mark(err, ErrLoonCommitRetryable)
 }
 
 // CompareManifestPath compares two manifest paths by their version.

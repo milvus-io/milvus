@@ -156,7 +156,7 @@ func (bw *BulkPackWriterV3) loadPriorBM25Stats(ctx context.Context, fieldPaths m
 //     filesystem FFI — and assemble a single packed.ManifestUpdates payload
 //     describing every change the segment needs to register. SyncTask retries
 //     transient failures with a fresh writer, including failures in Write/Close.
-//  2. Phase 2 (fast, retried on transient loon errors): call
+//  2. Phase 2 (fast, retried on eligible commit failures): call
 //     packed.CommitManifestUpdates once. The loon transaction handle is
 //     opened, all changes are staged, and the transaction is committed in
 //     one shot, producing exactly one manifest version bump.
@@ -226,9 +226,8 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 
 	// Phase 2: commit the assembled updates. CommitManifestUpdates short-
 	// circuits to the unchanged manifest path when updates carry nothing.
-	// The outer retry.Do handles transient FFI errors classified as
-	// packed.ErrLoonTransient; loon's own optimistic retry covers
-	// manifest-version conflicts within a single attempt.
+	// retry.Do reuses the same base manifest and updates. Loon handles
+	// manifest-version conflicts within each attempt.
 	err = retry.Do(ctx, func() error {
 		newPath, commitErr := packed.CommitManifestUpdates(bw.initialManifestPath, bw.storageConfig, updates)
 		if commitErr != nil {
@@ -257,15 +256,13 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 	return
 }
 
-// classifyStorageV3Err retries explicitly transient failures. Loon FFI errors
-// carry ErrLoonTransient/ErrLoonPermanent; the older packed writer used for
-// deltalogs carries a retriable merr classification instead. Other failures
-// terminate the retry loop immediately.
+// classifyStorageV3Err allows retryable manifest commits and storage failures
+// classified as transient by Loon or merr.
 func classifyStorageV3Err(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, packed.ErrLoonTransient) || merr.IsRetryableErr(err) {
+	if errors.Is(err, packed.ErrLoonCommitRetryable) || errors.Is(err, packed.ErrLoonTransient) || merr.IsRetryableErr(err) {
 		return err
 	}
 	return retry.Unrecoverable(err)
