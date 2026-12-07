@@ -39,7 +39,11 @@ func TestPartialUpdateChainBodyBeforeBeginIsRejected(t *testing.T) {
 			appended = true
 			return env.nextMessageID(), nil
 		})
-		requireOrderTestCode(t, err, streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_NOT_FOUND, name+" before BeginTxn")
+		want := streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_EXPIRED
+		if msg.MessageType() == message.MessageTypeCommitTxn {
+			want = streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_NOT_FOUND
+		}
+		requireOrderTestCode(t, err, want, name+" before BeginTxn")
 		require.ErrorContains(t, err, "not found")
 		require.False(t, appended, "%s before BeginTxn reached the WAL", name)
 		require.Nil(t, env.partial.state.getTxn(txnContext.TxnID), "%s before BeginTxn created a record", name)

@@ -141,15 +141,11 @@ func (g *ProduceGuard) produceTxn(ctx context.Context, msgs ...message.MutableMe
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		result, bodyFailed, err := g.produceWithTxnOnce(ctx, msgs...)
+		result, err := g.produceWithTxnOnce(ctx, msgs...)
 		if err == nil {
 			return result, nil
 		}
-		se := status.AsStreamingError(err)
-		// A missing body session is safe to retry because this guard has never
-		// sent its Commit. A missing session at Commit leaves the outcome unknown.
-		retryTxn := se.IsTxnExpired() || (bodyFailed && se.IsTxnNotFound())
-		if !retryTxn {
+		if !status.AsStreamingError(err).IsTxnExpired() {
 			return nil, err
 		}
 		for _, msg := range msgs {
@@ -161,8 +157,8 @@ func (g *ProduceGuard) produceTxn(ctx context.Context, msgs ...message.MutableMe
 	}
 }
 
-// produceWithTxnOnce reports whether the attempt failed while appending its body.
-func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.MutableMessage) (result *types.AppendResult, bodyFailed bool, err error) {
+// produceWithTxnOnce appends Begin, body messages and Commit for one transaction.
+func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.MutableMessage) (*types.AppendResult, error) {
 	partialUpdateCAS := false
 	for _, msg := range msgs {
 		if message.HasPartialUpdateCAS(msg) && msg.ReplicateHeader() == nil {
@@ -173,13 +169,12 @@ func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.M
 	// a txn batch should always belong to one vchannel.
 	txn, err := g.beginTxn(ctx, msgs[0].VChannel())
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := g.appendTxnBody(ctx, txn, msgs...); err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	result, err = g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS, uint64(len(msgs)))
-	return result, false, err
+	return g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS, uint64(len(msgs)))
 }
 
 // beginTxn begins a new transaction.

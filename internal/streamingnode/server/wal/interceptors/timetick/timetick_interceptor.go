@@ -216,7 +216,7 @@ func (impl *timeTickAppendInterceptor) handleRollback(ctx context.Context, msg m
 	if err != nil {
 		return nil, err
 	}
-	session, err = impl.txnManager.GetSessionOfTxn(rollbackTxnMsg.TxnContext().TxnID)
+	session, err = impl.getPreCommitSession(rollbackTxnMsg.TxnContext().TxnID, msg.VChannel())
 	if err != nil {
 		return nil, err
 	}
@@ -230,8 +230,7 @@ func (impl *timeTickAppendInterceptor) handleRollback(ctx context.Context, msg m
 
 // handleTxnMessage handle the transaction body message.
 func (impl *timeTickAppendInterceptor) handleTxnMessage(ctx context.Context, msg message.MutableMessage) (session *txn.TxnSession, err error) {
-	txnContext := msg.TxnContext()
-	session, err = impl.txnManager.GetSessionOfTxn(txnContext.TxnID)
+	session, err = impl.getPreCommitSession(msg.TxnContext().TxnID, msg.VChannel())
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +239,16 @@ func (impl *timeTickAppendInterceptor) handleTxnMessage(ctx context.Context, msg
 		return nil, err
 	}
 	return session, nil
+}
+
+// getPreCommitSession preserves the expiration response older producers expect
+// for a missing body or rollback, unless a retained result shows it committed.
+func (impl *timeTickAppendInterceptor) getPreCommitSession(id message.TxnID, vchannel string) (*txn.TxnSession, error) {
+	session, err := impl.txnManager.GetSessionOfTxn(id)
+	if err != nil && status.AsStreamingError(err).IsTxnNotFound() && impl.tombstones.Get(id, vchannel) == nil {
+		return nil, status.NewTransactionExpired("txn %d not found before commit", id)
+	}
+	return session, err
 }
 
 // appendMsg is a helper function to append message.

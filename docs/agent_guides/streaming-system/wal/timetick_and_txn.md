@@ -145,24 +145,23 @@ the new session.
 
 Definite failure records are local to the current WAL instance. Handoff discards
 these records, and recovery can discard uncommitted transactions before building
-the TxnManager. If earlier transaction history has been evicted or is missing
-after recovery, the server returns `TRANSACTION_NOT_FOUND`.
+the TxnManager. TimeTick uses the request type and retained history to classify
+a missing session.
+
+- For a body or Rollback, it returns `TRANSACTION_EXPIRED` when the session is
+  missing and there is no committed tombstone for the same TxnID and VChannel.
+  Older Proxies recognize this code during a rolling upgrade. If a matching
+  tombstone survives session cleanup, TimeTick preserves `TRANSACTION_NOT_FOUND`.
+  A live session applies its own state checks.
+- For Commit, a retained successful result or definite expiration record answers
+  the retry. When the outcome history is missing, `TRANSACTION_NOT_FOUND` ends
+  the current producer's retry loop.
 
 On transport failure, the producer retries the same message, preserving any
-assigned TxnID. The server response and the stage of the VChannel transaction
-determine whether the producer can start a fresh attempt.
-
-- At Begin, only `TRANSACTION_EXPIRED` permits a fresh attempt.
-- During body append, either `TRANSACTION_EXPIRED` or `TRANSACTION_NOT_FOUND`
-  permits a fresh attempt. The producer waits for every body append to succeed
-  before constructing Commit, so this TxnID cannot have committed.
-- At Commit, only `TRANSACTION_EXPIRED` permits a fresh attempt. A
-  `TRANSACTION_NOT_FOUND` response leaves the write outcome unknown and ends
-  the producer's retry loop.
-
-For a fresh attempt, the producer replays ordinary messages on the affected
-VChannel with a new TxnID. If the batch contains a partial-update CAS message,
-it returns `PartialUpdateRetryable` so Proxy can re-read and rebuild the write.
+assigned TxnID. Only a server response of `TRANSACTION_EXPIRED` permits a fresh
+transaction. The producer replays ordinary messages on the affected VChannel
+with a new TxnID. If the batch contains a partial-update CAS message, it
+returns `PartialUpdateRetryable` so Proxy can re-read and rebuild the write.
 
 Proxy maps Commit-stage `TRANSACTION_NOT_FOUND` to the non-retriable
 system error `ErrServiceWriteOutcomeUnknown` (public code 13), telling the caller

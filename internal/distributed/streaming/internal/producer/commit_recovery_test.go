@@ -60,13 +60,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if tc.legacy {
-					// Reproduce the old classification while exercising the same real
-					// retry loop: an unrecognized code is not terminal for that client.
-					classification := mockey.Mock((*status.StreamingError).IsUnrecoverable).To(func(e *status.StreamingError) bool {
-						return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE ||
-							e.IsInvalidArgument() || e.IsReplicateViolation() || e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
-					}).Build()
-					defer classification.UnPatch()
+					useLegacyProducerClassification(t)
 				}
 				params := paramtable.Get()
 				if tc.evicted {
@@ -165,16 +159,31 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 	}
 }
 
+// Older producers retry an unrecognized streaming code on the same TxnID.
+func useLegacyProducerClassification(t *testing.T) {
+	t.Helper()
+	classification := mockey.Mock((*status.StreamingError).IsUnrecoverable).To(func(e *status.StreamingError) bool {
+		return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE ||
+			e.IsInvalidArgument() || e.IsReplicateViolation() || e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
+	}).Build()
+	t.Cleanup(func() { classification.UnPatch() })
+}
+
 type partialUpdateCASRejectProducer struct{ handlerproducer.Producer }
 
 // Business decisions must be identical with and without a preceding transport
 // failure. The real server distinguishes a live, expired session from no record.
 func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 	for _, phase := range []message.MessageType{message.MessageTypeInsert, message.MessageTypeCommitTxn} {
-		for _, outcome := range []string{"expired", "cleaned", "aborted", "not found", "rejected commit"} {
-			if outcome == "rejected commit" && phase != message.MessageTypeCommitTxn {
-				continue
-			}
+		outcomes := []string{"expired", "cleaned", "aborted", "not found"}
+		if phase == message.MessageTypeInsert {
+			outcomes = append(outcomes, "not found with legacy producer")
+		} else {
+			outcomes = append(outcomes, "rejected commit")
+		}
+		for _, outcome := range outcomes {
+			legacy := outcome == "not found with legacy producer"
+			missing := legacy || outcome == "not found"
 			for _, disconnect := range []bool{false, true} {
 				for _, cas := range []bool{false, true} {
 					name := phase.String() + "/" + outcome
@@ -204,7 +213,11 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						begins, commits := 0, 0
 						invalidated := false
 						rejected := false
-						if outcome == "not found" {
+						var missingBodyCodes []streamingpb.StreamingCode
+						if legacy {
+							useLegacyProducerClassification(t)
+						}
+						if missing {
 							cfg := paramtable.Get().StreamingCfg.TxnTombstoneMaxCount.Key
 							require.NoError(t, paramtable.Get().Save(cfg, "0"))
 							defer paramtable.Get().Reset(cfg)
@@ -258,6 +271,9 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 								return nil, io.ErrUnexpectedEOF
 							}
 							if err != nil {
+								if missing && msg.MessageType() == message.MessageTypeInsert {
+									missingBodyCodes = append(missingBodyCodes, status.AsStreamingError(err).Code)
+								}
 								return nil, err
 							}
 							return &types.AppendResult{MessageID: id, TimeTick: extra.TimeTick, LastConfirmedMessageID: extra.LastConfirmedMessageID, TxnCtx: extra.TxnCtx}, nil
@@ -282,7 +298,13 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						guard, err := p.BeginProduce(ctx, msgs...)
 						require.NoError(t, err)
 						response := producer.BatchCommitProduce(ctx, guard).Responses[0]
-						if phase == message.MessageTypeCommitTxn && outcome == "not found" {
+						if missing && phase == message.MessageTypeInsert {
+							require.Len(t, missingBodyCodes, len(msgs), "each original body must receive one terminal append response")
+							for _, code := range missingBodyCodes {
+								require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_EXPIRED, code)
+							}
+						}
+						if phase == message.MessageTypeCommitTxn && missing {
 							require.ErrorContains(t, response.Error, "not found")
 							require.True(t, status.AsStreamingError(response.Error).IsTxnNotFound())
 							require.False(t, status.AsStreamingError(response.Error).IsTxnExpired())
