@@ -182,17 +182,15 @@ func NewLoader(
 	manager *Manager,
 	cm storage.ChunkManager,
 ) *segmentLoader {
-	duf := NewDiskUsageFetcher(ctx)
-	go duf.Start()
-
 	loader := &segmentLoader{
 		manager:                   manager,
 		cm:                        cm,
 		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
 		committedResourceNotifier: syncutil.NewVersionedNotifier(),
-		duf:                       duf,
+		duf:                       NewDiskUsageFetcher(ctx),
 	}
 
+	go loader.startDiskUsageFetcher()
 	return loader
 }
 
@@ -230,7 +228,8 @@ type segmentLoader struct {
 	// The channel will be closed as the segment loaded
 	loadingSegments *typeutil.ConcurrentMap[int64, *loadResult]
 
-	mut                       sync.Mutex // guards committedResource
+	mut                       sync.Mutex // guards committedResource and pendingDiskBytes
+	pendingDiskBytes          uint64     // released reservations awaiting a covering disk scan
 	committedResource         LoadResource
 	committedLogicalResource  LoadResource
 	committedResourceNotifier *syncutil.VersionedNotifier
@@ -557,6 +556,7 @@ func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, sche
 	if err != nil {
 		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
 	}
+	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskBytes
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
 	result := requestResourceResult{
@@ -565,15 +565,14 @@ func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, sche
 
 	if loader.committedResource.MemorySize+physicalMemoryUsage >= totalMemory {
 		return result, merr.WrapErrServiceMemoryLimitExceeded(float32(loader.committedResource.MemorySize+physicalMemoryUsage), float32(totalMemory))
-	} else if loader.committedResource.DiskSize+uint64(physicalDiskUsage) >= diskCap {
-		return result, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
+	} else if diskUsage >= diskCap {
+		return result, merr.WrapErrServiceDiskLimitExceeded(float32(diskUsage), float32(diskCap))
 	}
 
 	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), len(infos))
 
 	if tieredEvictionEnabled && !reservedLoadingResource {
 		memUsage := physicalMemoryUsage + loader.committedResource.MemorySize
-		diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize
 		return result, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
 				logutil.ToMB(float64(memUsage+loadingUsage.MemorySize)),
@@ -592,7 +591,7 @@ func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, sche
 	// 	return result, err
 	// }
 
-	if err := loader.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage); err != nil {
+	if err := loader.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, diskUsage); err != nil {
 		return result, err
 	}
 
@@ -626,6 +625,7 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	resource := requestResourceResult.Resource
 	loader.mut.Lock()
 	loader.committedResource.Sub(resource)
+	loader.pendingDiskBytes += resource.DiskSize
 	loader.mut.Unlock()
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
@@ -1988,14 +1988,13 @@ func (loader *segmentLoader) checkLoadingResource(
 	maxSegmentSize uint64,
 	totalMem uint64,
 	memUsage uint64,
-	localDiskUsage int64,
+	diskUsage uint64,
 ) error {
 	memUsage += loader.committedResource.MemorySize
 	if memUsage == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
 	predictMemUsage := memUsage + loadingUsage.MemorySize
 	predictDiskUsage := diskUsage + loadingUsage.DiskSize
 

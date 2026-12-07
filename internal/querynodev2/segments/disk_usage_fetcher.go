@@ -49,32 +49,44 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 	return d.usage.Load(), d.err.Load()
 }
 
-func (d *diskUsageFetcher) fetch() {
-	diskUsage, err := segcore.GetLocalUsedSize(d.path)
+// The single sampler retires only reservations released before the scan began.
+func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
+	d := loader.duf
+	loader.mut.Lock()
+	covered := loader.pendingDiskBytes
+	loader.mut.Unlock()
+
+	diskUsage, err := measure(d.path)
+	loader.mut.Lock()
+	if err == nil {
+		d.usage.Store(diskUsage)
+		loader.pendingDiskBytes -= covered
+	}
+	d.err.Store(err)
+	loader.mut.Unlock()
+
 	if err != nil {
 		mlog.Warn(d.ctx, "failed to get disk usage", mlog.Err(err))
-		d.err.Store(err)
 		return
 	}
-	d.usage.Store(diskUsage)
-	d.err.Store(nil)
+	loader.committedResourceNotifier.NotifyAll()
 	metrics.QueryNodeDiskUsedSize.WithLabelValues(paramtable.GetStringNodeID()).Set(float64(diskUsage) / 1024 / 1024)
 	// in MB
 	mlog.RatedInfo(d.ctx, rate.Limit(300), "querynode disk usage", mlog.Int64("size", diskUsage), mlog.FieldNodeID(paramtable.GetNodeID()))
 }
 
-func (d *diskUsageFetcher) Start() {
-	d.fetch() // Synchronously fetch once before starting.
+func (loader *segmentLoader) startDiskUsageFetcher() {
+	loader.refreshDiskUsage(segcore.GetLocalUsedSize) // Synchronously fetch once before starting.
 
 	interval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-d.ctx.Done():
+		case <-loader.duf.ctx.Done():
 			return
 		case <-ticker.C:
-			d.fetch()
+			loader.refreshDiskUsage(segcore.GetLocalUsedSize)
 			// apply dynamic update only when changed
 			newInterval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 			if newInterval != interval {
