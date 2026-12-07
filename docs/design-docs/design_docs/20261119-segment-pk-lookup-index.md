@@ -113,14 +113,22 @@ strategy is implemented.
 ```
 SegmentInfo:
   DataSorted           bool   // layout fact: physically PK-ordered (old IsSorted, meaning unchanged)
-  PKIndexed            bool   // index fact: PK lookup index built (STL_SORT/OTHER)
-  PKIndexType          enum   // meaningful only when PKIndexed: STL_SORT | OTHER; UNKNOWN (0) reserved
-  PKLookupReady        bool   // access path available: DataSorted || (PKIndexed && index ready)
+  // No pk-index mirrors on SegmentInfo (R2): the PK index fact lives in
+  // segment index meta and is served by the index catalog.
+
+PK index fact — segment index meta is the ONLY authoritative carrier (R1):
+  etcd track:    SegmentIndex row, system IndexID = -(pkFieldID), State=Finished,
+                 IndexParams[pk_index_type] = "STL_SORT" | "OTHER"
+  manifest track: _index/ entry, Properties[pk_index_type] = "STL_SORT" | "OTHER"
+
+Wire contract (R3 — only irreducible cross-component signals):
+  CompactionPlan.pk_index_type      // DataCoord -> DataNode: which impl to build; UNKNOWN = do not build
+  CompactionSegment.pk_index_ready  // DataNode -> DataCoord handshake: artifact persisted
 
 segmentReadiness.PKLookupReady(segment):  // dispatch shell over the old SortReady
   DataSorted           -> segment.GetIsSorted() || segment.GetIsSortedByNamespace()   // legacy logic, unchanged
-  PKIndexed (STL_SORT) -> segment.GetPKIndexReady()   // index file persisted
-  PKIndexed (OTHER)    -> segment.GetPKIndexReady()   // index file persisted
+  PKIndexed (STL_SORT) -> index catalog: finished SegmentIndex row IndexID=-(pkFieldID) with pk_index_type marker
+  PKIndexed (OTHER)    -> same catalog check; marker value OTHER
   PKIndexed (UNKNOWN)  -> false for the pk_indexed branch (reserved zero: bug/legacy must not fall back; data_sorted gate applies)
   neither              -> true (lazy-build fallback, today's unsorted behavior)
   both (DataSorted && PKIndexed) -> ready if either branch is true (OR)
@@ -309,7 +317,7 @@ feeds the `auto` resolution below.
 |---|---|---|
 | `auto` (default) | **pk_indexed-preferred** (decision 2026-12-03): `sortCompaction.enable=true` → `either` (pk_indexed accepted, legacy sorted tolerated through the migration window; relaxation vs today's `sorted`, never a regression), `false` → `none` (legacy no-gate preserved verbatim). Once the STL_SORT artifact build (Open question 1) lands and the fleet has converged, `auto` becomes strict `pk_indexed`. | derived from the resolved policy |
 | `sorted` | strict data_sorted: only physical PK order satisfies the gate | `IsSorted \|\| IsSortedByNamespace` |
-| `pk_indexed` | strict index: only a persisted PK lookup artifact satisfies the gate | `PkIndexed && PkIndexType != UNKNOWN && PkIndexReady` |
+| `pk_indexed` | strict index: only a persisted PK lookup artifact satisfies the gate | finished segment-index row `IndexID=-(pkFieldID)` carrying the `pk_index_type` marker (catalog) |
 | `either` | sorted OR pk_indexed — accepts segments upgraded from the legacy sorted layout while a fleet migrates to the index strategy | OR of both branches |
 | `none` | no PK-lookup readiness gate — every segment is ready | `true` |
 
@@ -359,13 +367,16 @@ inherits a memory saving that only `data_sorted` had.
 
 - `data_sorted` inputs → `mergeSortMultipleSegments` (unchanged; explicit option
   after the default flip).
-- `pk_indexed` inputs (physically unsorted) → `mergeSplit` (data merged
+- `pk_indexed` outputs (physically unsorted) → `mergeSplit` (data merged
   without reorder) + **rebuild the PK lookup index** on the merged segment.
+  DataNode learns the strategy from the plan-level directive
+  `CompactionPlan.pk_index_type` (it has no catalog access) and reports
+  persistence through the only handshake bit, `CompactionSegment.pk_index_ready`.
 - **Default** (decision 2026-12-03): new collections resolve to `pk_indexed` —
   `mergeSplit` + rebuild. This branch's dispatch flip ships with the artifact
   build (Open question 1): today `NewPKIndexBuilder` has no wired
-  implementation, so a pk_indexed output would be marked `PkIndexed` with
-  `PkIndexReady` unset and never satisfy the gate.
+  implementation, so a pk_indexed output would report `pk_index_ready` unset and
+  never satisfy the gate.
 
 Introduce the **`PKIndexBuilder`** abstraction (needed only by `pk_indexed`):
 
@@ -398,11 +409,10 @@ Migration rules:
   applies → lazy-build fallback — identical to today. Zero re-write of existing
   data.
 - New artifacts are only produced by compaction/import jobs that understand
-  `PKIndexType` (only `pk_indexed`); nothing backfills historical segments.
-  `PK_INDEX_TYPE_UNKNOWN` (0) is the reserved proto3 default: any segment that
-  never set `pk_index_type` deserializes to UNKNOWN, which is never a usable
-  implementation, so a bug or a legacy segment cannot silently fall back to
-  STL_SORT/OTHER.
+  `pk_index_type` (only `pk_indexed`); nothing backfills historical segments.
+  `PK_INDEX_TYPE_UNKNOWN` (0) is the reserved proto3 default: a segment whose
+  segment-index meta never carries the system key has no usable implementation,
+  so a bug or a legacy segment cannot silently fall back to STL_SORT/OTHER.
 - The `IsSorted`/`IsSortedByNamespace` fields keep their meaning (physical
   reorder facts) so existing consumers (`canMergeSort`, `dist_handler`) do not
   need to change.
@@ -430,10 +440,10 @@ Naming in this design: `pk_lookup_index` for fields/proto (avoiding
 Per the streaming replication rules (docs/agent_guides/streaming-system/
 replication/replicate.md): the PK lookup index is **derived physical state** —
 each cluster builds it locally from the WAL messages; it is not replicated. The
-message path carries `DataSorted`/`PKIndexed` metadata on the segment state
-(`PKIndexType` subtype for `pk_indexed` segments); the index files themselves
-are excluded from replication (built on the secondary like any local physical
-layout).
+PK index fact is derived segment index meta (system `SegmentIndex` row /
+manifest `_index/` entry written by DataCoord), not a segment-state mirror; the
+index files themselves are excluded from replication (built on the secondary
+like any local physical layout).
 
 ## Verification plan (G1–G4)
 
