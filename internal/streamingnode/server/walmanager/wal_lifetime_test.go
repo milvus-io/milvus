@@ -46,7 +46,7 @@ func TestWALLifetime(t *testing.T) {
 			return l, nil
 		})
 
-	wlt := newWALLifetime(context.Background(), opener, channel, mlog.With())
+	wlt := newWALLifetime(context.Background(), opener, channel, mlog.With(), nil)
 	assert.Nil(t, wlt.GetWAL())
 
 	// Test open.
@@ -150,7 +150,7 @@ func TestWALLifetimeOpeningCtxCancelsOpen(t *testing.T) {
 		})
 
 	openingCtx, cancelOpening := context.WithCancel(context.Background())
-	wlt := newWALLifetime(openingCtx, opener, "test", mlog.With())
+	wlt := newWALLifetime(openingCtx, opener, "test", mlog.With(), nil)
 	defer wlt.Close()
 	openErr := make(chan error, 1)
 	go func() {
@@ -179,7 +179,7 @@ func TestWALLifetimeRemoveAfterOpenCanceled(t *testing.T) {
 	opener := mock_wal.NewMockOpener(t)
 	opener.EXPECT().Open(mock.Anything, mock.Anything).Return(nil, errors.Wrap(context.DeadlineExceeded, "create pulsar producer"))
 
-	wlt := newWALLifetime(context.Background(), opener, "test", mlog.With())
+	wlt := newWALLifetime(context.Background(), opener, "test", mlog.With(), nil)
 	defer wlt.Close()
 
 	err := wlt.Open(context.Background(), types.PChannelInfo{Name: "test", Term: 1})

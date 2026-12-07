@@ -882,8 +882,11 @@ func (s *shardViewQueryClient) executeShard(
 // executeReplica completes one replica attempt. Only the caller decides whether
 // its results are published or another replica is tried.
 func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID qviews.ShardID, params *shardExecParams, deadNodes map[int64]struct{}) (*ShardPlan, bool, error) {
+	metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 	planReq := params.buildPlanReq(targetShardID)
+	planTimer := clientPlan.Begin()
 	response, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
+	planTimer.End(err)
 	if err != nil {
 		return nil, false, err
 	}
@@ -909,12 +912,14 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 		ShardID: shardID, Version: plan.Version, Mvcc: plan.GetMvcc(),
 		WorkNodes: workNodes, Selections: plan.GetWorkNodes(), ExecutionSummary: response.GetExecutionSummary(),
 	}
+	fanoutTimer := clientFanout.Begin()
 	if params.beforeDispatch != nil {
 		err = params.beforeDispatch(ctx, response, shardID)
 	}
 	if err == nil {
 		err = s.fanOutToWorkNodes(ctx, workNodes, plan, shardID, params.dispatchNode)
 	}
+	fanoutTimer.End(err)
 	if err != nil {
 		return retained, false, err
 	}

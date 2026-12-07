@@ -78,7 +78,7 @@ func TestDataScannerReleasesOwnerAfterAllModulesObserve(t *testing.T) {
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	module := &retainingRecoveryModule{}
@@ -166,7 +166,7 @@ func TestPersistRetryKeepsFrozenCheckpointAndSchedulesAckFollowUp(t *testing.T) 
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	storage.SetLogger(mlog.With())
@@ -294,8 +294,7 @@ func TestBuildRecoverySnapshotBatchesModuleMutations(t *testing.T) {
 	assert.Contains(t, snapshot.RemovedVChannels, "v3")
 	assert.Contains(t, snapshot.SegmentAssignments, int64(1))
 	assert.Equal(t, []int64{2}, snapshot.RemovedSegmentIDs)
-	assert.Equal(t, checkpoint.TimeTick, snapshot.ConsumeCheckpoint.GetTimeTick())
-	assert.Equal(t, checkpoint.Term, snapshot.ConsumeCheckpoint.GetTerm())
+	assert.Nil(t, snapshot.ConsumeCheckpoint)
 }
 
 func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
@@ -336,14 +335,15 @@ func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
 }
 
 func TestRetryOperationWithBackoffStopsOnNonRetryableError(t *testing.T) {
-	attempts := 0
-	expected := merr.WrapErrServiceInternalMsg("invalid recovery snapshot")
-	err := retryOperationWithBackoff(context.Background(), mlog.With(), func(context.Context) error {
-		attempts++
-		return expected
-	})
-	require.ErrorIs(t, err, expected)
-	assert.Equal(t, 1, attempts)
+	for _, expected := range []error{merr.WrapErrServiceInternalMsg("invalid recovery snapshot"), metastore.ErrRecoveryWriterFenced} {
+		attempts := 0
+		err := retryOperationWithBackoff(t.Context(), mlog.With(), func(context.Context) error {
+			attempts++
+			return expected
+		})
+		require.ErrorIs(t, err, expected)
+		assert.Equal(t, 1, attempts)
+	}
 }
 
 func newOrderedDirtySnapshot(
@@ -741,7 +741,9 @@ func TestSummaryFailureNotifiesWALOwner(t *testing.T) {
 			t.Cleanup(recovery.backgroundTaskNotifier.Cancel)
 			reported := make(chan error, 1)
 			WithRecoveryFatalHandler(func(err error) { reported <- err })(recovery)
-			recovery.summaryManager = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			var err error
+			recovery.summaryManager, err = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			require.NoError(t, err)
 			recovery.summaryManager.InitLastAcked(10)
 			patch := mockey.Mock((*storage.LocalChunkManager).Write).Return(walsummary.ErrStoreCorrupted).Build()
 			defer patch.UnPatch()

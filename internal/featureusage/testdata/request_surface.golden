@@ -53,7 +53,9 @@ enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
+enum	milvus.proto.plan.AggregateOp.m2
 enum	milvus.proto.plan.AggregateOp.max
+enum	milvus.proto.plan.AggregateOp.mean
 enum	milvus.proto.plan.AggregateOp.min
 enum	milvus.proto.plan.AggregateOp.sum
 enum	milvus.proto.plan.ArithOpType.Add
@@ -1133,6 +1135,9 @@ field	milvus.proto.plan.ScoreOption.boost_mode
 field	milvus.proto.plan.ScoreOption.function_mode
 field	milvus.proto.plan.SearchIteratorV2Info.batch_size
 field	milvus.proto.plan.SearchIteratorV2Info.last_bound
+field	milvus.proto.plan.SearchIteratorV2Info.last_element_index
+field	milvus.proto.plan.SearchIteratorV2Info.last_primary_key
+field	milvus.proto.plan.SearchIteratorV2Info.primary_key_type
 field	milvus.proto.plan.SearchIteratorV2Info.token
 field	milvus.proto.plan.TermExpr.column_info
 field	milvus.proto.plan.TermExpr.is_in_field

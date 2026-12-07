@@ -137,7 +137,11 @@ func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qv
 				}
 				retry = retry || !permanent
 			}
-			if len(eligible) > 0 {
+			if len(eligible) == 1 {
+				r.mu.Unlock()
+				return eligible[0], false, nil
+			}
+			if len(eligible) > 1 {
 				r.mu.Unlock()
 				return selectReplica(eligible), false, nil
 			}
@@ -191,6 +195,29 @@ func (r *replicaRoute) nextReplicaWithSelector(ctx context.Context, tried map[qv
 	}
 }
 
+func (r *replicaRoute) replicaCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || !r.snapshot.Valid {
+		return 0
+	}
+	return len(r.snapshot.Replicas)
+}
+
+func (r *replicaRoute) hasAlternative(primary int64, tried map[qviews.Replica]bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || !r.snapshot.Valid {
+		return false
+	}
+	for _, candidate := range r.snapshot.Replicas {
+		if _, attempted := tried[candidate]; !attempted && candidate.ReplicaID != primary {
+			return true
+		}
+	}
+	return false
+}
+
 // alternative uses only the subscription's current snapshot. A disconnected
 // directory or a lack of another eligible replica never stalls a running primary.
 func (r *replicaRoute) alternative(primary int64, tried map[qviews.Replica]bool, selectReplica func([]qviews.Replica) qviews.Replica) (qviews.Replica, bool) {
@@ -212,6 +239,9 @@ func (r *replicaRoute) alternative(primary int64, tried map[qviews.Replica]bool,
 	r.mu.Unlock()
 	if len(eligible) == 0 {
 		return qviews.Replica{}, false
+	}
+	if len(eligible) == 1 {
+		return eligible[0], true
 	}
 	return selectReplica(eligible), true
 }

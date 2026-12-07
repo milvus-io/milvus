@@ -18,6 +18,7 @@ package view
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -206,5 +207,8 @@ func PlanMaxSegmentRows(planMaxSize, expectedSize, maxRows int64) int64 {
 	if planMaxSize >= expectedSize {
 		return maxRows
 	}
-	return max(int64(float64(maxRows)*float64(planMaxSize)/float64(expectedSize)), 1)
+	// The product can exceed 64 bits, but the quotient is less than maxRows.
+	hi, lo := bits.Mul64(uint64(maxRows), uint64(planMaxSize))
+	rows, _ := bits.Div64(hi, lo, uint64(expectedSize))
+	return max(int64(rows), 1)
 }

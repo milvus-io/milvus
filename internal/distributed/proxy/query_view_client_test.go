@@ -147,12 +147,15 @@ func TestProxyReplicaSelectionConfiguration(t *testing.T) {
 	}
 	provider := proxyReplicaSelectionConfig()
 	require.NotNil(t, provider)
+	defaults := provider()
+	require.True(t, defaults.LatencyWeighted)
+	require.True(t, defaults.HedgeEnabled)
 
 	require.NoError(t, params.Save(cfg.ReplicaSelectionPolicy.Key, "look_aside"))
 	require.NoError(t, params.Save(cfg.HedgingEnabled.Key, "false"))
-	defaults := provider()
-	require.False(t, defaults.LatencyWeighted, "default preserves the existing QueryView router")
-	require.False(t, defaults.HedgeEnabled, "hedging defaults to disabled")
+	disabled := provider()
+	require.False(t, disabled.LatencyWeighted, "explicit look_aside preserves the existing QueryView router")
+	require.False(t, disabled.HedgeEnabled, "hedging can be explicitly disabled")
 
 	// Hedging can be enabled independently while keeping round-robin/look_aside selection.
 	require.NoError(t, params.Save(cfg.HedgingEnabled.Key, "true"))

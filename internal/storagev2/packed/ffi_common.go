@@ -539,6 +539,9 @@ func openTransaction(ctx context.Context, manifest ManifestJSON, cProperties *C.
 		return 0, err
 	}
 	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(manifest.ManifestVersion),
 		C.int64_t(manifest.Size), resolveID, retryLimit, &handle)
 	return handle, HandleLoonFFIResult(result)

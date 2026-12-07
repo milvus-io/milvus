@@ -3180,8 +3180,8 @@ class SealedMatchExprTest : public ::testing::Test {
 
 // The pinned sealed read snapshot must yield bit-identical results to the
 // per-call segment fallback for the struct-array MatchExpr path. This covers
-// ApplyStructRowValidity's per-chunk get_chunk_by_offset / chunk_size reads,
-// which go through SegmentChunkReader when pinned.
+// ApplyStructRowValidity's column and struct-offset reads through the captured
+// segment generation.
 TEST_F(SealedMatchExprTest, PinnedSnapshotMatchesUnpinnedForMatchExpr) {
     std::string target_str = "aaa";
     int32_t target_int = 100;
@@ -3220,11 +3220,11 @@ TEST_F(SealedMatchExprTest, PinnedSnapshotMatchesUnpinnedForMatchExpr) {
 }
 
 // The same pinned/unpinned parity for a nullable struct-array field across two
-// chunks. ApplyStructRowValidity must read validity data through the pinned
-// snapshot (SegmentChunkReader::ApplyFieldValidData). To make the validity
+// chunks. ApplyStructRowValidity must read validity data through the column
+// from the pinned snapshot. To make the validity
 // write observable, every row holds an empty array and the predicate is
 // match_all: an empty array is vacuously true, so the result bitset starts all
-// set and only the NULL rows (cleared by ApplyFieldValidData) flip to false.
+// set and only the NULL rows cleared by the validity mask flip to false.
 // Gutting the validity write to a no-op would leave the NULL rows set and fail
 // the count assertion below.
 TEST_F(SealedMatchExprTest,
@@ -4287,7 +4287,7 @@ TEST_F(SealedMatchExprTestNoIndex, ConjunctSkipMovesMatchChildCursor) {
 }
 
 // ==================== Parameterized Test for Different Int Types ====================
-// This tests that int8_t/int16_t/int32_t are correctly handled in ProcessDataChunksForElementLevel
+// This tests that int8_t/int16_t/int32_t are correctly handled in ProcessElementLevelByScan
 
 struct IntTypeTestParam {
     DataType int_type;
@@ -4319,7 +4319,7 @@ class SealedMatchExprIntTypeTest
 
         GenerateTestData();
         seg_ = CreateSealedWithFieldDataLoaded(schema_, generated_data_);
-        // No index loaded - test brute force path (ProcessDataChunksForElementLevel)
+        // No index loaded - test brute force path (ProcessElementLevelByScan)
     }
 
     void

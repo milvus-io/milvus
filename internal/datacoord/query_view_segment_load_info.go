@@ -3,7 +3,6 @@ package datacoord
 import (
 	"context"
 	"fmt"
-	"maps"
 
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
@@ -22,6 +21,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// captureLoadIndexSnapshot takes the field-index read lock before each segment
+// writer lock, matching column replacement and manifest publication.
+func (s *Server) captureLoadIndexSnapshot(ctx context.Context, collectionID int64, segmentIDs []int64) (
+	[]*model.Index, map[int64]map[int64]*model.SegmentIndex, map[int64]*meta.SegmentInfo,
+) {
+	segments := make(map[int64]*meta.SegmentInfo, len(segmentIDs))
+	indexes, tasks := s.indexMeta.GetQueryViewIndexSnapshot(collectionID, segmentIDs, func(id int64, readTasks func()) {
+		defer s.meta.LockSegments(id)()
+		segments[id] = s.meta.GetSegment(ctx, id)
+		readTasks()
+	})
+	return indexes, tasks, segments
+}
+
 func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return nil, nil, err
@@ -33,8 +46,7 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 		return nil, nil, nil
 	}
 
-	summaryMode := s.indexMeta.UsesSegmentSummaries()
-	if summaryMode && indexMode == types.QueryViewIndexResolveLocally {
+	if indexMode == types.QueryViewIndexResolveLocally {
 		collection := s.meta.GetCollection(collectionID)
 		if collection == nil || collection.Schema == nil || typeutil.IsExternalCollection(collection.Schema) {
 			indexMode = types.QueryViewIndexFull
@@ -42,19 +54,19 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	}
 
 	segmentIDs = lo.Uniq(segmentIDs)
-	indexes, segmentIndexes := s.indexMeta.GetQueryViewIndexSnapshot(collectionID, segmentIDs)
+	indexes, segmentIndexes, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
 	indexInfos := packQueryViewCollectionIndexInfos(indexes)
 	results := make([]*querypb.QueryViewSegmentLoadInfoResult, len(segmentIDs))
 	liveIndexes := lo.SliceToMap(indexInfos, func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
 		return index.GetIndexID(), index
 	})
 	load := func(i int, segmentID int64) {
-		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, liveIndexes, segmentIndexes[segmentID], indexMode)
+		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, segments[segmentID], liveIndexes, segmentIndexes[segmentID], indexMode)
 		results[i] = &querypb.QueryViewSegmentLoadInfoResult{
 			SegmentID: segmentID, Status: merr.Status(err), LoadInfo: info, ManifestIndexes: indexes,
 		}
 	}
-	if summaryMode && indexMode != types.QueryViewIndexMetadataOnly && len(segmentIDs) > 1 {
+	if indexMode != types.QueryViewIndexMetadataOnly && len(segmentIDs) > 1 {
 		// Full load metadata may require I/O even when local resolution was requested.
 		// A failed segment keeps its own status and does not cancel its siblings.
 		var group errgroup.Group
@@ -74,8 +86,7 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	return results, indexInfos, nil
 }
 
-func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
-	segment := s.meta.GetSegment(ctx, segmentID)
+func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, segment *meta.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
 	if segment == nil {
 		return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "missing segment info for query view")
 	}
@@ -86,24 +97,21 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", segmentID)
 	}
 	var manifestIndexes *querypb.QueryViewManifestIndexes
-	includeIndexFiles := true
-	if s.indexMeta.UsesSegmentSummaries() {
-		var err error
+	includeIndexFiles := indexMode != types.QueryViewIndexMetadataOnly
+	var err error
+	switch {
+	case indexMode == types.QueryViewIndexMetadataOnly:
 		live := func(indexID int64) bool { return indexInfos[indexID] != nil }
-		switch {
-		case indexMode == types.QueryViewIndexMetadataOnly:
-			segmentIndexes, _, err = meta.MergeSegmentIndexSummaries(segment.SegmentInfo, segmentIndexes, live)
-			includeIndexFiles = false
-		case indexMode == types.QueryViewIndexResolveLocally && segment.GetStorageVersion() == storage.StorageV3 &&
-			segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetManifestPath() != "":
-			manifestIndexes, err = s.packQueryViewManifestIndexes(segment.SegmentInfo, indexInfos, segmentIndexes)
-			segmentIndexes = nil
-		default:
-			segmentIndexes, err = s.meta.ResolveSegmentIndexes(ctx, segment.SegmentInfo, segmentIndexes, live)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
+		segmentIndexes, _, err = meta.MergeSegmentIndexSummaries(segment.SegmentInfo, segmentIndexes, live)
+	case indexMode == types.QueryViewIndexResolveLocally && segment.GetStorageVersion() == storage.StorageV3 &&
+		segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetManifestPath() != "":
+		manifestIndexes, err = s.packQueryViewManifestIndexes(segment.SegmentInfo, indexInfos, segmentIndexes)
+		segmentIndexes = nil
+	default:
+		segmentIndexes, err = s.meta.ResolveSegmentIndexes(ctx, segment.SegmentInfo, segmentIndexes, indexInfos)
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	cloned := segment.Clone()
 	segmentutil.ReCalcRowCount(segment.SegmentInfo, cloned.SegmentInfo)
@@ -116,30 +124,21 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	return info, manifestIndexes, err
 }
 
-// packQueryViewManifestIndexes uses the same pinned inventory and task
-// precedence as the full response. Only retained task rows need file paths.
+// packQueryViewManifestIndexes sends the catalog side of local resolution.
+// QueryNode gets the manifest side from the accepted revision.
 func (s *Server) packQueryViewManifestIndexes(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) (*querypb.QueryViewManifestIndexes, error) {
-	live := func(id int64) bool { return definitions[id] != nil }
-	records, _, err := meta.MergeSegmentIndexSummaries(segment, maps.Clone(tasks), live)
-	if err != nil {
-		return nil, err
-	}
 	result := &querypb.QueryViewManifestIndexes{}
-	for _, summary := range segment.GetIndexSummaries() {
-		if live(summary.GetIndexId()) {
-			result.Summaries = append(result.Summaries, summary)
-		}
-	}
 	for id, task := range tasks {
 		definition := definitions[id]
-		if definition == nil || task.IndexState != commonpb.IndexState_Finished || records[id] != task {
+		if definition == nil || task == nil || task.IsDeleted || task.IndexState != commonpb.IndexState_Finished {
 			continue
 		}
 		artifact := indexFilePathInfo(segment.GetID(), task, definition, nil)
-		artifact.IndexFilePaths, err = meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), task, segment)
+		filePaths, err := meta.SegmentIndexFilePaths(s.meta.ChunkManager.RootPath(), task, segment)
 		if err != nil {
 			return nil, merr.Wrap(err, "resolve query view index files")
 		}
+		artifact.IndexFilePaths = filePaths
 		result.FinishedTasks = append(result.FinishedTasks, artifact)
 	}
 	return result, nil

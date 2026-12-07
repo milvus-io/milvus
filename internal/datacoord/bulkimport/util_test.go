@@ -1743,7 +1743,10 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 				assert.Nil(t, req)
 				assert.True(t, errors.Is(err, importid.ErrIDRangeTooSmall),
 					"the sentinel must survive so the scheduler fails the job instead of retrying")
-				assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+				assert.True(t, errors.Is(err, merr.ErrImportSysFailed))
+				assert.True(t, merr.IsMilvusError(err))
+				assert.Equal(t, merr.Code(merr.ErrImportSysFailed), merr.Code(err))
+				assert.False(t, merr.IsRetryableErr(err))
 				assert.Contains(t, err.Error(),
 					fmt.Sprintf("%d rows, %d ids reserved", tc.rows, tc.end-tc.begin))
 				return
@@ -1756,6 +1759,71 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 			}
 			assert.Equal(t, tc.begin, req.GetFiles()[0].GetIdRange().GetBegin())
 			assert.Equal(t, tc.end, req.GetFiles()[0].GetIdRange().GetEnd())
+		})
+	}
+}
+
+func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dataTs        uint64
+		fileRange     *commonpb.IDRange
+		tsErr         error
+		allocNErr     error
+		wantRetryable bool
+		wantErrIs     []error
+	}{
+		{name: "transient AllocTimestamp", tsErr: errors.New("tso rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocTimestamp canceled", tsErr: merr.Wrap(context.Canceled, "tso canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocTimestamp deadline", tsErr: merr.Wrap(context.DeadlineExceeded, "tso timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocTimestamp", tsErr: merr.WrapErrServiceInternalMsg("tso invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocTimestamp", tsErr: merr.WrapErrParameterInvalidMsg("invalid timestamp count"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocTimestamp", tsErr: merr.Wrap(merr.ErrImportSysFailed, "timestamp allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocTimestamp", tsErr: merr.Wrap(merr.ErrServiceNotReady, "tso not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "transient AllocN", dataTs: 1000, allocNErr: errors.New("alloc id rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocN canceled", dataTs: 1000, allocNErr: merr.Wrap(context.Canceled, "alloc id canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocN deadline", dataTs: 1000, allocNErr: merr.Wrap(context.DeadlineExceeded, "alloc id timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocN", dataTs: 1000, allocNErr: merr.WrapErrServiceInternalMsg("alloc id invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocN", dataTs: 1000, allocNErr: merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrImportSysFailed, "ID allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrServiceNotReady, "allocator not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "ErrIDRangeTooSmall", dataTs: 1000, fileRange: &commonpb.IDRange{Begin: 100, End: 105}, wantErrIs: []error{merr.ErrImportSysFailed, importid.ErrIDRangeTooSmall}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := &internalpb.ImportFile{Id: 41, Paths: []string{"input.parquet"}, IdRange: tc.fileRange}
+			job := &Job{ImportJob: &datapb.ImportJob{
+				JobID: 11, CollectionID: 23, Version: internalpb.ImportVersion_ImportVersionV2,
+				State: internalpb.ImportJobState_Importing, DataTs: tc.dataTs, Files: []*internalpb.ImportFile{file},
+			}}
+			task := &Task{}
+			task.Task.Store(&datapb.ImportTaskV2{
+				JobID: 11, TaskID: 32, CollectionID: 23,
+				FileStats: []*datapb.ImportFileStats{{ImportFile: file, TotalRows: 10}},
+			})
+			alloc := allocator.NewMockAllocator(t)
+			if tc.tsErr != nil {
+				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.tsErr).Once()
+			}
+			if tc.allocNErr != nil {
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocNErr).Once()
+			}
+			req, err := AssembleImportRequest(task, job, nil, alloc)
+			require.Error(t, err)
+			require.Nil(t, req)
+			require.Equal(t, merr.Code(tc.wantErrIs[0]), merr.Code(err))
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			if tc.tsErr != nil {
+				require.True(t, errors.Is(err, tc.tsErr))
+				require.Contains(t, err.Error(), "allocate import timestamp")
+			} else {
+				if tc.allocNErr != nil {
+					require.True(t, errors.Is(err, tc.allocNErr))
+				}
+				require.Contains(t, err.Error(), "reserve import log IDs")
+			}
+			for _, target := range tc.wantErrIs {
+				require.True(t, errors.Is(err, target), "expected %v in %v", target, err)
+			}
 		})
 	}
 }

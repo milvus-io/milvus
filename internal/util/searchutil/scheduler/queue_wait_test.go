@@ -8,7 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -37,8 +39,11 @@ func taskWithTimeout(t *testing.T, now time.Time, timeout time.Duration) Task {
 func TestMaxQueueWait(t *testing.T) {
 	now := time.Now()
 
-	// Off by default: a task waits until it is executed or expires.
+	// By default, a task may spend 15% of its remaining time in the queue.
 	paramtable.Init()
+	assert.Equal(t, 300*time.Millisecond, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
+
+	setQueueWait(t, "0", "1s")
 	assert.Zero(t, maxQueueWait(taskWithTimeout(t, now, 2*time.Second), now))
 
 	setQueueWait(t, "0.1", "1s")
@@ -296,4 +301,57 @@ func TestQueueBudgetAfterCanceledOwnerPromotion(t *testing.T) {
 	require.Zero(t, s.GetWaitingTaskTotalNQ())
 	require.False(t, next.overloaded(now.Add(1100*time.Millisecond)), "owner expiry must not shorten survivor budget")
 	require.True(t, next.overloaded(now.Add(1300*time.Millisecond)), "promotion must not restart survivor wait")
+}
+
+func TestDeleteQueryQueueWaitExemption(t *testing.T) {
+	setQueueWait(t, "0.15", "1s")
+	now := time.Now()
+	newDelete := func(ctx context.Context) Task {
+		return newMockTask(mockTaskConfig{ctx: contextutil.WithQueryLabel(ctx, metrics.DeleteQueryLabel)})
+	}
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	defer s.Stop()
+	deleteTask := newDelete(t.Context())
+	require.Zero(t, maxQueueWait(deleteTask, now))
+	// An old head rejects ordinary reads but admits delete queries.
+	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
+	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
+	require.NoError(t, addAt(s, deleteTask, now))
+	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
+	require.True(t, next.valid())
+	require.Same(t, deleteTask, next.Task)
+	require.False(t, next.overloaded(now.Add(time.Hour)))
+
+	// Exemption does not lift capacity, cancellation, or deadlines.
+	require.ErrorIs(t, func() error {
+		errCh := make(chan error, 1)
+		s.handleAddTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
+		return <-errCh
+	}(), merr.ErrServiceTooManyRequests)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, addAt(s, newDelete(canceled), now), context.Canceled)
+	deadline, cancelDeadline := context.WithDeadline(t.Context(), now.Add(time.Minute))
+	defer cancelDeadline()
+	require.ErrorIs(t, addAt(s, newDelete(deadline), now.Add(2*time.Minute)), context.DeadlineExceeded)
+}
+
+func TestDeleteQueryRunsAfterWorkerWait(t *testing.T) {
+	setQueueWait(t, "0.15", "1ms")
+	s := newScheduler(newFIFOPolicy()).(*scheduler)
+	s.wg.Add(1)
+	go s.exec()
+	executed := false
+	task := newMockTask(mockTaskConfig{
+		ctx:       contextutil.WithQueryLabel(t.Context(), metrics.DeleteQueryLabel),
+		execution: func(context.Context) error { executed = true; return nil },
+	})
+	// The worker receives a task whose ordinary queue budget would be expired.
+	s.execChan <- newQueuedTask(task, time.Now().Add(-time.Minute))
+	require.NoError(t, task.Wait())
+	require.True(t, executed)
+	close(s.execChan)
+	s.wg.Wait()
+	s.pool.Release()
+	s.gpuPool.Release()
 }

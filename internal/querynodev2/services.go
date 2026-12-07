@@ -1967,8 +1967,8 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 		}))
 	}
 
-	// ignore error returned, since error segment is recorded into error map
-	_ = conc.AwaitAll(futures...)
+	// Wait for every segment to record its result before returning FailedIds.
+	_ = conc.BlockOnAll(futures...)
 
 	// Carry the typed per-segment failure (index-aligned with failed_ids) so
 	// the delegator can distinguish a retryable failure (OOM, transient IO --
@@ -1989,7 +1989,7 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 }
 
 func (node *QueryNode) runAnalyzer(req *querypb.RunAnalyzerRequest) ([]*milvuspb.AnalyzerResult, error) {
-	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), "")
+	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), `{"check_file_access":true}`)
 	if err != nil {
 		return nil, err
 	}

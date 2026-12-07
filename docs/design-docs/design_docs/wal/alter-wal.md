@@ -74,10 +74,9 @@ delivers AlterWAL(T) once, without a second confirmation at T. Reusing a backend
 after an intervening switch starts at the new S, never at its historical earliest
 or its moving latest position. An unreferenced prepared anchor is not a switch.
 
-Before the first hot switch, RecoveryStorage publishes recovery magic 4 through
-its normal owner-fenced checkpoint publisher, without advancing the data point.
-Older binaries reject this magic rather than interpreting a linked record as a
-legacy checkpoint-reset operation. A failed publication prevents the switch.
+Writer initialization publishes recovery magic 2 before admitting appends.
+Readers of that format follow linked WAL records, so the first hot switch uses
+the ordinary append path.
 
 Upgrade operations prohibit AlterWAL during the upgrade and enable hot switching
 only after all relevant nodes understand the linked format. Operations also
@@ -124,7 +123,6 @@ sequenceDiagram
     participant O as Old backend
     participant N as Target backend
     participant R as RecoveryStorage
-    Note over A,R: First switch only: publish reader capability magic 4
     Note over A,N: Sync exclusion + PChannel exclusive append lock
     A->>N: Persist anchor S at T
     A->>O: Persist AlterWAL(T, S)

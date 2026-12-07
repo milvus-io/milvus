@@ -689,7 +689,7 @@ func TestSnapshotImportL0URIRead(t *testing.T) {
 	for phase := 0; phase < 2; phase++ {
 		file := &internalpb.ImportFile{}
 		require.NoError(t, proto.Unmarshal(encoded, file))
-		readers := importutilv2.NewReaderFactory(ctx, cm, cfg, SnapshotImportTestOptions())
+		readers := importutilv2.NewReaderFactory(ctx, cm, cfg, SnapshotImportTestOptions(), nil)
 		shared, err := readers.PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, l0Source, 1024, 1024)
 		require.NoError(t, err)
 		reader, err := readers.NewReader(ctx, schema, file, 1024, 1024, shared)
@@ -776,7 +776,7 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 				ForeignCM: foreignCM, ForeignStorageConfig: foreignCfg,
 			}, nil).Build()
 			defer resolve.UnPatch()
-			read := mockey.Mock(snapshotstorage.NewSnapshotReader).When(func(cm milvusstorage.ChunkManager) bool {
+			read := mockey.Mock(snapshotstorage.NewSnapshotReader).When(func(cm milvusstorage.ChunkManager, _ ...snapshotstorage.SnapshotReaderOption) bool {
 				require.Same(t, foreignCM, cm)
 				return true
 			}).Return(&snapshotstorage.SnapshotReader{}).Build()
@@ -784,10 +784,10 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 			readSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 			defer readSnapshot.UnPatch()
 			validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(ctx context.Context,
-				cm milvusstorage.ChunkManager, uri string, data *snapshotstorage.SnapshotData, cfg *indexpb.StorageConfig,
+				uri string, data *snapshotstorage.SnapshotData,
 			) error {
-				require.Same(t, foreignCM, cm)
-				require.Same(t, foreignCfg, cfg)
+				require.Equal(t, "s3://source/root/snapshots/1/metadata/2.json", uri)
+				require.Same(t, snapshot, data)
 				return nil
 			}).Build()
 			defer validate.UnPatch()
@@ -1448,6 +1448,8 @@ func TestSnapshotSharedL0AssemblyFailure(t *testing.T) {
 	// No worker/allocator is supplied: malformed immutable inventories must
 	// fail before dispatch/allocation, not keep the job retrying until timeout.
 	pre.CreateTaskOnWorker(1, nil, pre.GetTaskResource())
+	require.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
+	job.State = internalpb.ImportJobState_Importing
 	imp.CreateTaskOnWorker(1, nil, imp.GetTaskResource())
 	require.Equal(t, 2, updates)
 	require.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
@@ -1457,7 +1459,9 @@ func TestSnapshotSharedL0AssemblyFailure(t *testing.T) {
 	updateJob.UnPatch()
 	persistFailure := mockey.Mock((*failedSourceMeta).UpdateJob).Return(merr.ErrIoKeyNotFound).Build()
 	defer persistFailure.UnPatch()
+	job.State = internalpb.ImportJobState_PreImporting
 	pre.CreateTaskOnWorker(1, nil, pre.GetTaskResource())
+	job.State = internalpb.ImportJobState_Importing
 	imp.CreateTaskOnWorker(1, nil, imp.GetTaskResource())
 	require.Zero(t, pre.retryTimes, "catalog write failures must not dispatch a malformed task")
 	require.Zero(t, imp.retryTimes)
@@ -2532,7 +2536,7 @@ func TestExpandSnapshotImportCommitTimestamps(t *testing.T) {
 				read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 				defer read.UnPatch()
 				fileChecks, manifestChecks := 0, 0
-				validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(context.Context, milvusstorage.ChunkManager, string, *snapshotstorage.SnapshotData, *indexpb.StorageConfig) error {
+				validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(context.Context, string, *snapshotstorage.SnapshotData) error {
 					fileChecks++
 					return nil
 				}).Build()

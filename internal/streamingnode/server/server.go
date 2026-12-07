@@ -80,7 +80,7 @@ func (s *Server) Stop() {
 // initBasicComponent initialize all underlying dependency for streamingnode.
 func (s *Server) initBasicComponent() {
 	var err error
-	s.walManager, err = walmanager.OpenManager()
+	s.walManager, err = walmanager.OpenManager(s.session.PublishWALRoutes)
 	if err != nil {
 		panic(fmt.Sprintf("open wal manager failed, %+v", err))
 	}
