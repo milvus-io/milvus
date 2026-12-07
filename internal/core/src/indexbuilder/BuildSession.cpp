@@ -582,10 +582,14 @@ BuildSession::LoadData() {
 }
 
 void
-BuildSession::Build() {
+BuildSession::Build(folly::CancellationToken token) {
     AssertInfo(state_ == State::Loaded,
                "index-build session requires prepared input");
+    build_context_.cancellation_token = std::move(token);
     try {
+        if (build_context_.cancellation_token.isCancellationRequested()) {
+            ThrowInfo(FollyCancel, "index build cancelled");
+        }
         if (materializer_) {
             product_.emplace(
                 BuildProduct::FromArtifact(std::move(*materializer_).Build()));

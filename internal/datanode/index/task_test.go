@@ -45,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -70,7 +71,7 @@ type emptyIndex struct {
 
 func (*emptyIndex) LoadData() error                { return nil }
 func (*emptyIndex) TryReserveBuild() (bool, error) { return true, nil }
-func (*emptyIndex) Build() error                   { return nil }
+func (*emptyIndex) Build(context.Context) error    { return nil }
 func (index *emptyIndex) Delete() error {
 	index.deleted = true
 	return nil
@@ -161,6 +162,25 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	err = cm.Write(ctx, suite.dataPath, vectorBlob.Value)
 	suite.NoError(err)
 
+	// Cancel an admitted attempt before native execution and retry the same input.
+	suite.Run("canceled attempt", func() {
+		taskCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		task := NewIndexBuildTask(taskCtx, stop, req, cm, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+		defer task.Reset()
+		suite.Require().NoError(task.PreExecute(taskCtx))
+		suite.Require().NoError(task.LoadData(taskCtx))
+		admitted, err := task.TryReserveBuild()
+		suite.Require().NoError(err)
+		suite.Require().True(admitted)
+		stop()
+		err = task.Execute(taskCtx)
+		suite.Require().ErrorIs(err, merr.ErrSegcoreFollyCancel)
+		suite.Equal(indexpb.JobState_JobStateRetry, getStateFromError(err))
+		_, err = task.index.UpLoad()
+		suite.Error(err)
+	})
+
 	t := NewIndexBuildTask(ctx, cancel, req, cm, NewTaskManager(context.Background()), nil, nil, taskcommon.Resource{})
 
 	err = t.PreExecute(context.Background())
@@ -203,7 +223,7 @@ func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation()
 				defer log.UnPatch()
 			}
 			// A real native call without LoadData reports its invalid state.
-			err = builder.Build()
+			err = builder.Build(ctx)
 			suite.Require().Error(err)
 			suite.ErrorIs(ctx.Err(), context.Canceled)
 			suite.NotErrorIs(err, context.Canceled)
@@ -247,7 +267,7 @@ func (suite *IndexBuildTaskSuite) TestBuildLatencyExcludesAdmissionWait() {
 		return nil
 	}).Build()
 	defer load.UnPatch()
-	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex) error {
+	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex, context.Context) error {
 		elapsed.Add(int64(5 * time.Second))
 		return nil
 	}).Build()
@@ -377,7 +397,9 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	params := &paramtable.ComponentParam{}
-	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	suite.Require().NoError(base.Save("localStorage.path", suite.T().TempDir()))
+	params.Init(base)
 	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
 	suite.Zero(params.CommonCfg.StorageTalonMode.GetAsUint32())
 

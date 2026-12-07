@@ -49,6 +49,12 @@ func NewCancellationGuard(ctx context.Context) *CancellationGuard {
 		done:   done,
 	}
 
+	// A caller entering native code with an already canceled context must see
+	// cancellation even if the monitoring goroutine has not run yet.
+	if ctx.Err() != nil {
+		C.CancelLoadCancellationSource(source)
+		return guard
+	}
 	guard.wg.Add(1)
 	go func() {
 		defer guard.wg.Done()

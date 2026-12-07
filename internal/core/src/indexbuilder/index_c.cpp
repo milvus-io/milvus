@@ -298,9 +298,17 @@ TryReserveIndexBuild(CIndex index, bool* admitted) {
 
 CStatus
 BuildIndex(CIndex index) {
+    return BuildIndexWithCancellation(index, nullptr);
+}
+
+CStatus
+BuildIndexWithCancellation(CIndex index, void* cancellation_source) {
     SCOPE_CGO_CALL_METRIC();
     try {
-        RequireBuildSession(index).Build();
+        auto* source =
+            static_cast<folly::CancellationSource*>(cancellation_source);
+        RequireBuildSession(index).Build(
+            source ? source->getToken() : folly::CancellationToken{});
         return SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

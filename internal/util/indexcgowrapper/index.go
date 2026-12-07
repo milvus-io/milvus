@@ -35,7 +35,7 @@ type PreparedIndex interface {
 	CodecIndex
 	LoadData() error
 	TryReserveBuild() (bool, error)
-	Build() error
+	Build(context.Context) error
 }
 
 var (
@@ -114,11 +114,13 @@ func (index *CgoIndex) TryReserveBuild() (bool, error) {
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
-func (index *CgoIndex) Build() error {
+func (index *CgoIndex) Build(ctx context.Context) error {
 	if index.close || index.indexPtr == nil {
 		return merr.WrapErrServiceInternalMsg("index builder is closed")
 	}
-	status := C.BuildIndex(index.indexPtr)
+	guard := segcore.NewCancellationGuard(ctx)
+	defer guard.Close()
+	status := C.BuildIndexWithCancellation(index.indexPtr, guard.Source())
 	return HandleCStatus(&status, "failed to build index")
 }
 

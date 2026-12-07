@@ -417,7 +417,7 @@ func (it *indexBuildTask) Execute(ctx context.Context) error {
 		return merr.WrapErrServiceInternalMsg("index input has not been prepared")
 	}
 	started := it.now()
-	if err := it.index.Build(); err != nil {
+	if err := it.index.Build(ctx); err != nil {
 		return err
 	}
 	buildIndexLatency := it.prepareDur + it.now().Sub(started)

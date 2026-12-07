@@ -164,7 +164,7 @@ func (i *waitingServiceIndex) TryReserveBuild() (bool, error) {
 	return i.admitted.Load(), nil
 }
 
-func (i *waitingServiceIndex) Build() error {
+func (i *waitingServiceIndex) Build(context.Context) error {
 	close(i.building)
 	<-i.release
 	return nil

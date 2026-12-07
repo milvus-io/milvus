@@ -185,7 +185,7 @@ class BuildSession final {
     TryReserveBuild();
 
     void
-    Build();
+    Build(folly::CancellationToken token = {});
 
     // Publish the retained outcome. Artifact writes may upload incrementally;
     // Finish finalizes publication. A failure leaves the outcome available for
