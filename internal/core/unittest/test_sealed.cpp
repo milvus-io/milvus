@@ -2749,21 +2749,27 @@ TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
     };
 
     using testing::_;
-    for (const std::string metric :
-         {knowhere::metric::BM25, knowhere::metric::IP}) {
-        SCOPED_TRACE(metric);
+    for (const bool bm25_output : {false, true}) {
+        const std::string field_name =
+            bm25_output ? "bm25_output" : "ordinary_sparse";
+        SCOPED_TRACE(field_name);
+        const std::string metric = knowhere::metric::BM25;
         auto schema = std::make_shared<Schema>();
         schema->set_primary_field_id(
             schema->AddDebugField("pk", DataType::INT64));
-        const auto field = schema->AddDebugField(
-            "sparse", DataType::VECTOR_SPARSE_U32_F32, 1, metric);
-        if (metric == knowhere::metric::BM25) {
-            auto proto = schema->ToProto();
+        auto proto = schema->ToProto();
+        const FieldId field(101);
+        auto* sparse = proto.add_fields();
+        sparse->set_name(field_name);
+        sparse->set_fieldid(field.get());
+        sparse->set_data_type(milvus::proto::schema::SparseFloatVector);
+        if (bm25_output) {
+            sparse->set_is_function_output(true);
             auto* function = proto.add_functions();
             function->set_type(milvus::proto::schema::BM25);
-            function->add_output_field_ids(field.get());
-            schema = Schema::ParseFrom(proto);
+            function->add_output_field_names(field_name);
         }
+        schema = Schema::ParseFrom(proto);
         MockFieldLoader segment(
             schema, nullptr, SegcoreConfig::default_config(), 1);
         segment.SetLoadInfo(
@@ -2789,14 +2795,12 @@ TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
         info.dim = 1;
         info.index_params = {{"index_type", create.index_type},
                              {"metric_type", metric}};
-        info.cache_index =
-            CreateTestCacheIndex("sparse_" + metric, std::move(index));
+        info.cache_index = CreateTestCacheIndex(field_name, std::move(index));
         segment.LoadIndex(info);
         ASSERT_TRUE(segment.HasIndex(field));
         ASSERT_FALSE(segment.HasRawData(field.get()));
 
-        EXPECT_CALL(segment, LoadFieldData(_, _))
-            .Times(metric == knowhere::metric::BM25 ? 0 : 1);
+        EXPECT_CALL(segment, LoadFieldData(_, _)).Times(bm25_output ? 0 : 1);
         segment.Load(trace);
     }
 }

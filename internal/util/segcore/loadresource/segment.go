@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
-	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -117,15 +116,17 @@ func estimateTantivyValidityBitmapBytes(numRows int64) uint64 {
 	return words * bytesPerWord
 }
 
-// A BM25 index can omit its sparse column because its output cannot be retrieved.
-func indexSkipsRawField(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, hasRaw bool) (bool, error) {
+// An indexed BM25 function output does not need its separate raw column.
+func indexSkipsRawField(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, hasRaw bool) (bool, error) {
 	isVector := typeutil.IsVectorType(field.GetDataType())
 	if hasRaw || !isVector {
 		// Nullable vectors may need the raw column for the row offset mapping.
 		return hasRaw && !(isVector && field.GetNullable()), nil
 	}
-	metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams())
-	return !field.GetNullable() && field.GetDataType() == schemapb.DataType_SparseFloatVector && metricType == metric.BM25, err
+	if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams()); err != nil {
+		return false, err
+	}
+	return !field.GetNullable() && typeutil.IsBM25FunctionOutputField(field, schema), nil
 }
 
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
@@ -174,7 +175,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
 		evictable.DiskBytes += estimate.FinalDiskBytes
 
-		skip, err := indexSkipsRawField(fieldSchema, fieldIndexInfo, estimate.HasRawData)
+		skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimate.HasRawData)
 		if err != nil {
 			return SegmentResourceUsage{}, merr.Wrapf(err, "failed to estimate final resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 				loadInfo.GetCollectionID(),
@@ -338,7 +339,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				fieldGPUMemorySize = append(fieldGPUMemorySize, estimateResult.MaxMemoryBytes)
 			}
 
-			skip, err := indexSkipsRawField(fieldSchema, fieldIndexInfo, estimateResult.HasRawData)
+			skip, err := indexSkipsRawField(schema, fieldSchema, fieldIndexInfo, estimateResult.HasRawData)
 			if err != nil {
 				return SegmentResourceUsage{}, merr.Wrapf(err, "failed to estimate loading resource usage of index, metric type not found, collection %d, segment %d, indexBuildID %d",
 					loadInfo.GetCollectionID(),

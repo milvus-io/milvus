@@ -3563,10 +3563,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
                     it != index_has_raw_data_.end() && it->second;
                 // BM25 outputs are search-only once their index is ready.
                 const bool has_bm25_index =
-                    IsSparseFloatVectorDataType(field_meta.get_data_type()) &&
-                    get_bit(index_ready_bitset_, child_field_id) &&
-                    vector_indexings_.get_field_indexing(child_field_id)
-                            ->metric_type_ == knowhere::metric::BM25;
+                    schema_->IsBM25FunctionOutput(child_field_id) &&
+                    get_bit(index_ready_bitset_, child_field_id);
                 can_skip_raw_binlog = index_has_raw || has_bm25_index;
             }
 

@@ -23,7 +23,6 @@
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "index/IndexFactory.h"
-#include "index/Meta.h"
 #include "milvus-storage/column_groups.h"
 #include "pb/segcore.pb.h"
 #include "segcore/Types.h"
@@ -770,16 +769,11 @@ class SegmentLoadInfo {
                     load_index_info.enable_mmap,
                     load_index_info.num_rows,
                     load_index_info.dim);
-            const auto metric =
-                load_index_info.index_params.find(index::METRIC_TYPE);
-            const bool bm25 =
-                IsSparseFloatVectorDataType(load_index_info.field_type) &&
-                metric != load_index_info.index_params.end() &&
-                metric->second == knowhere::metric::BM25;
             const bool nullable_vector =
                 IsVectorDataType(load_index_info.field_type) &&
                 load_index_info.schema.nullable();
-            if ((request.has_raw_data || bm25) && !nullable_vector) {
+            if (!nullable_vector && (request.has_raw_data ||
+                                     schema_->IsBM25FunctionOutput(field_id))) {
                 fields_skipping_raw_data_.insert(field_id);
             }
             converted_field_index_cache_[field_id].push_back(

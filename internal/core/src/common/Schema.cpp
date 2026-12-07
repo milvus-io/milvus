@@ -49,6 +49,20 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
         auto f = FieldMeta::ParseFrom(child);
         schema->AddField(std::move(f));
 
+        if (child.is_function_output() &&
+            child.data_type() == proto::schema::SparseFloatVector) {
+            for (const auto& fn : schema_proto.functions()) {
+                if (fn.type() == proto::schema::BM25 &&
+                    ((fn.output_field_ids_size() &&
+                      fn.output_field_ids(0) == child.fieldid()) ||
+                     (fn.output_field_names_size() &&
+                      fn.output_field_names(0) == child.name()))) {
+                    schema->bm25_function_output_fields_.insert(field_id);
+                    break;
+                }
+            }
+        }
+
         if (child.is_primary_key()) {
             AssertInfo(!schema->get_primary_field_id().has_value(),
                        "repetitive primary key");

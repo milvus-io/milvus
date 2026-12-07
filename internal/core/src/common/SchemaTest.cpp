@@ -446,6 +446,8 @@ TEST_F(SchemaTest, BM25FunctionOutputFollowsFieldLoadScope) {
 
     auto schema = Schema::ParseFrom(schema_proto);
 
+    EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 

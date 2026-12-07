@@ -367,8 +367,17 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffWithManifestAndPartialFields) {
     auto properties = properties_singleton.GetProperties();
     ASSERT_NE(properties, nullptr);
 
-    const auto sparse = schema_->AddDebugField(
-        "sparse", DataType::VECTOR_SPARSE_U32_F32, 1, knowhere::metric::BM25);
+    auto collection = schema_->ToProto();
+    const FieldId sparse(200);
+    auto* output = collection.add_fields();
+    output->set_fieldid(sparse.get());
+    output->set_name("bm25_output");
+    output->set_data_type(proto::schema::SparseFloatVector);
+    output->set_is_function_output(true);
+    auto* function = collection.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(sparse.get());
+    schema_ = Schema::ParseFrom(collection);
     auto group = std::make_shared<storage_api::ColumnGroup>();
     group->columns = {"100", "104", std::to_string(sparse.get())};
     group->format = "parquet";

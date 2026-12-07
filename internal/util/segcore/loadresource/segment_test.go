@@ -46,6 +46,9 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+		{FieldID: 102, Name: "ordinary_sparse", DataType: schemapb.DataType_SparseFloatVector},
+	}, Functions: []*schemapb.FunctionSchema{
+		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
 	}}
 	const rawBytes = 4096
 	for _, tc := range []struct {
@@ -61,12 +64,17 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 		{"indexed BM25", metric.BM25, true, 101, nil, 0},
 		{"different group ID", metric.BM25, true, 7, []int64{101}, 0},
 		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, rawBytes},
-		{"sparse IP", metric.IP, true, 101, nil, rawBytes},
+		{"sparse IP", metric.IP, true, 102, nil, rawBytes},
+		{"ordinary sparse with BM25 metric", metric.BM25, true, 102, nil, rawBytes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := &querypb.SegmentLoadInfo{SegmentID: 1, NumOfRows: 10}
 			if tc.metric != "" {
-				idx := &querypb.FieldIndexInfo{FieldID: 101, NumRows: 10, IndexSize: 128, IndexParams: []*commonpb.KeyValuePair{
+				fieldID := tc.groupID
+				if len(tc.children) > 0 {
+					fieldID = tc.children[0]
+				}
+				idx := &querypb.FieldIndexInfo{FieldID: fieldID, NumRows: 10, IndexSize: 128, IndexParams: []*commonpb.KeyValuePair{
 					{Key: common.IndexTypeKey, Value: "SPARSE_WAND"},
 					{Key: common.MetricTypeKey, Value: tc.metric},
 				}}
@@ -99,7 +107,7 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 
 func TestRawDataIndexStillNeedsNullableVectorColumn(t *testing.T) {
 	field := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector, Nullable: true}
-	skip, err := indexSkipsRawField(field, &querypb.FieldIndexInfo{}, true)
+	skip, err := indexSkipsRawField(nil, field, &querypb.FieldIndexInfo{}, true)
 	require.NoError(t, err)
 	require.False(t, skip)
 }
