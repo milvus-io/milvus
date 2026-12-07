@@ -45,4 +45,20 @@ func TestCipherConfigUpdatePeriodKey(t *testing.T) {
 
 	assert.Equal(t, "cipherPlugin.enableDiskEncryption", params.EnableDiskEncryption.Key)
 	assert.Equal(t, "false", params.EnableDiskEncryption.GetValue())
+
+	// Unset sibling parameters remain omitted until explicitly configured.
+	assert.NotContains(t, params.GetAll(), params.DefaultRootKey.Key)
+	assert.NotContains(t, params.GetAll(), params.RotationPeriodInHours.Key)
+
+	// Legacy fallback key for DefaultRootKey projects under the canonical key.
+	assert.NoError(t, params.Save("cipherPlugin.defaultKmsKeyArn", "legacy-kms-key"))
+	assert.Equal(t, "legacy-kms-key", params.GetAll()[params.DefaultRootKey.Key])
+
+	// Canonical DefaultRootKey overrides the legacy fallback once set.
+	assert.NoError(t, params.Save(params.DefaultRootKey.Key, "canonical-kms-key"))
+	assert.Equal(t, "canonical-kms-key", params.GetAll()[params.DefaultRootKey.Key])
+
+	// Runtime Save() on RotationPeriodInHours projects under its canonical key.
+	assert.NoError(t, params.Save(params.RotationPeriodInHours.Key, "24"))
+	assert.Equal(t, "24", params.GetAll()[params.RotationPeriodInHours.Key])
 }
