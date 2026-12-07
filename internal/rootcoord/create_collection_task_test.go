@@ -1803,6 +1803,42 @@ func TestPrepareSchemaMilvusTableMissingDynamicMetadata(t *testing.T) {
 	require.ErrorContains(t, err, "source")
 }
 
+func TestPrepareSchemaMilvusTableGeometryDefaults(t *testing.T) {
+	source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		{FieldID: 102, Name: "first", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "POINT (1 1)"}}},
+		{FieldID: 103, Name: "second", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "invalid WKT"}}},
+	}}
+	read := mockey.Mock(packed.ReadMilvusTableSnapshotMetadata).Return(
+		&datapb.SnapshotMetadata{Collection: &datapb.CollectionDescription{Schema: source}}, nil).Build()
+	defer read.UnPatch()
+
+	target := proto.CloneOf(source)
+	target.Name = "target"
+	target.ExternalSource = "s3://bucket/snapshot.json"
+	target.ExternalSpec = `{"format":"milvus-table","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`
+	for _, field := range target.Fields {
+		field.ExternalField = field.Name
+	}
+	prepare := func(preserve bool) error {
+		task := &createCollectionTask{
+			Req:             &milvuspb.CreateCollectionRequest{CollectionName: target.Name},
+			body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(target)},
+			preserveFieldID: preserve,
+		}
+		if err := task.prepareSchema(t.Context()); err != nil {
+			return err
+		}
+		require.True(t, proto.Equal(source.Fields[3].DefaultValue, task.body.CollectionSchema.Fields[3].DefaultValue))
+		return nil
+	}
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "invalid default value for geometry field")
+	target.Fields[3].DefaultValue = nil
+	require.ErrorContains(t, prepare(false), "definition mismatch")
+}
+
 func TestPrepareSchemaPreservesMilvusTableDynamicDefinition(t *testing.T) {
 	for _, warmup := range []string{common.WarmupDisable, "sync"} {
 		t.Run(warmup, func(t *testing.T) {
@@ -2394,8 +2430,22 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, proto.Equal(schema.Fields[3], restored.GetFields()[3]))
 		}
-		schema.Fields[3].TypeParams = []*commonpb.KeyValuePair{{Key: common.LocalFormatKey, Value: "unknown"}}
+		schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}, {Key: common.MmapEnabledKey, Value: "true"}}
+		schema.Fields[3].IndexParams = common.CloneKeyValuePairs(schema.Fields[2].TypeParams)
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated type param")
 		_, err := restore(true)
+		require.NoError(t, err)
+		schema.Fields[2].TypeParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated type param")
+		schema.Fields[2].TypeParams = nil
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated index param")
+		schema.Fields[3].IndexParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated index param")
+		schema.Fields[3].IndexParams = nil
+		schema.Fields[3].TypeParams = []*commonpb.KeyValuePair{{Key: common.LocalFormatKey, Value: "unknown"}}
+		_, err = restore(true)
 		require.ErrorContains(t, err, "invalid local_format")
 		schema.Fields[3].TypeParams = nil
 		schema.Fields[3].DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 5}}

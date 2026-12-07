@@ -63,7 +63,8 @@ type createCollectionTask struct {
 	restoreAnalyzerDefinitions bool
 	// Only PrepareRestoreCollection sets fromSnapshot. CreateCollection can
 	// preserve field IDs but still has to validate a newly supplied schema.
-	fromSnapshot bool
+	fromSnapshot        bool
+	verifiedMilvusTable bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -161,10 +162,10 @@ func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, dbC
 	return check(maxColNumPerDB)
 }
 
-func checkGeometryDefaultValue(value *schemapb.ValueField, fromSnapshot bool) error {
+func checkGeometryDefaultValue(value *schemapb.ValueField, stored bool) error {
 	// Older versions could persist malformed WKT. Backfill reports it
 	// when a segment actually needs the stored default.
-	if _, isText := value.GetData().(*schemapb.ValueField_StringData); fromSnapshot && isText {
+	if _, isText := value.GetData().(*schemapb.ValueField_StringData); stored && isText {
 		return nil
 	}
 	if _, err := common.ConvertWKTToWKB(value.GetStringData()); err != nil {
@@ -192,7 +193,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return merr.WrapErrParameterInvalid("collection name matches schema name", "don't match", msg)
 	}
 
-	if err := validateFieldSchemas(schema.GetFields(), t.fromSnapshot); err != nil {
+	if err := validateFieldSchemas(schema.GetFields(), t.fromSnapshot, t.verifiedMilvusTable); err != nil {
 		return err
 	}
 
@@ -594,7 +595,7 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
-
+	t.verifiedMilvusTable = true
 	return nil
 }
 
