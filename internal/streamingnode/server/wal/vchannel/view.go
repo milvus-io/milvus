@@ -136,9 +136,10 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
-		VChannel:     info.meta.GetVchannel(),
-		CollectionID: collection.GetCollectionId(),
-		Split:        proto.CloneOf(info.meta.Split),
+		VChannel:             info.meta.GetVchannel(),
+		CollectionID:         collection.GetCollectionId(),
+		SplitGenesisTimeTick: info.meta.GetSplitGenesisTimeTick(),
+		Split:                proto.CloneOf(info.meta.Split),
 
 		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
 	}
@@ -802,6 +803,9 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	if msg.MessageType() == message.MessageTypeActivateSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.GetSplit().GetActivateTimeTick() == 0 {
 		fence := message.MustAsImmutableActivateSplitMessageV2(msg).Header().GetFenceTimeTick()
 		next.FenceTimeTick = fence
+		if info.meta.SplitGenesisTimeTick == 0 {
+			info.meta.SplitGenesisTimeTick = msg.TimeTick()
+		}
 		info.meta.IdempotencySeedRef = &streamingpb.IdempotencySeedRef{TaskId: next.SplitTaskId, ExpireTs: tsoutil.AddPhysicalDurationOnTs(fence, idempotencyview.LoadRetentionConfig().TTL)}
 	}
 	closing := next.GetState() == etcdpb.ShardState_ShardRetired && next != info.meta.Split
