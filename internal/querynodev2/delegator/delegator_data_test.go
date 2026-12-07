@@ -279,13 +279,13 @@ func newDelegatorInsertData(rows int, ts uint64) *InsertData {
 					FieldId: 100,
 				},
 				{
-					Type:      schemapb.DataType_FloatVector,
+					Type:      schemapb.DataType_BinaryVector,
 					FieldName: "vector",
 					Field: &schemapb.FieldData_Vectors{
 						Vectors: &schemapb.VectorField{
 							Dim: 128,
-							Data: &schemapb.VectorField_FloatVector{
-								FloatVector: &schemapb.FloatArray{Data: make([]float32, 128*rows)},
+							Data: &schemapb.VectorField_BinaryVector{
+								BinaryVector: make([]byte, 16*rows),
 							},
 						},
 					},
@@ -347,6 +347,64 @@ func (s *DelegatorDataSuite) TestRetiredGrowingReplay() {
 		SegmentIDs: []int64{active}, Scope: querypb.DataScope_Streaming,
 	}, true))
 	s.False(sd.VerifyExcludedSegments(active, 10040))
+}
+
+func (s *DelegatorDataSuite) TestSyncTargetVersionRetirementOrder() {
+	sd := s.delegator
+	const source1, sorted1, source2, sorted2 = int64(801), int64(802), int64(803), int64(804)
+
+	// Hold distribution.mut so SyncTargetVersion pauses before publishing the new view.
+	// While the old view is still active, tombstones must not yet drop pending inserts for source1.
+	sd.distribution.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: sorted1, PartitionID: 500, Version: 1})
+	sd.distribution.mut.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sd.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion: 6, DroppedInTarget: []int64{source1}, SealedInTarget: []int64{sorted1},
+			SealedSegmentRowCount: map[int64]int64{sorted1: 10}, Checkpoint: &msgpb.MsgPosition{Timestamp: 10001},
+		}, []int64{500})
+	}()
+	s.Require().Eventually(func() bool {
+		if sd.growingSegmentLock.TryLock() {
+			sd.growingSegmentLock.Unlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+	s.True(sd.VerifyExcludedSegments(source1, 10010), "tombstone must not activate before distribution publishes new target")
+	sd.distribution.mut.Unlock()
+	<-done
+	s.False(sd.VerifyExcludedSegments(source1, 10010))
+
+	// Hold growingSegmentLock while SyncTargetVersion waits: a growing segment registered
+	// before SyncTargetVersion completes must be marked redundant and tombstoned atomically.
+	sd.distribution.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: sorted2, PartitionID: 500, Version: 1})
+	sd.growingSegmentLock.Lock()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		sd.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion: 7, DroppedInTarget: []int64{source2}, SealedInTarget: []int64{sorted1, sorted2},
+			SealedSegmentRowCount: map[int64]int64{sorted1: 10, sorted2: 12}, Checkpoint: &msgpb.MsgPosition{Timestamp: 10002},
+		}, []int64{500})
+	}()
+	sd.addGrowing(SegmentEntry{
+		NodeID:        paramtable.GetNodeID(),
+		SegmentID:     source2,
+		PartitionID:   500,
+		Version:       0,
+		TargetVersion: initialTargetVersion,
+	})
+	sd.growingSegmentLock.Unlock()
+	<-done2
+
+	s.False(sd.VerifyExcludedSegments(source2, 10020))
+	sealed, growing, _, version, err := sd.distribution.PinReadableSegments(1, 500)
+	s.Require().NoError(err)
+	defer sd.distribution.Unpin(version)
+	s.Require().Len(sealed, 1)
+	s.Empty(growing)
 }
 
 func (s *DelegatorDataSuite) TestProcessInsert() {

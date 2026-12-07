@@ -3157,6 +3157,9 @@ func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
 
 	started, stopped := make(chan struct{}), make(chan struct{})
 	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		close(started)
 		<-ctx.Done()
 		close(stopped)

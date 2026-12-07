@@ -29,8 +29,9 @@ import (
 // growingTombstones protects retired IDs until the insert stage has applied the
 // WAL through their retirement. A zero fence means allocation is still pending.
 type growingTombstones struct {
-	mu     sync.RWMutex
-	fences map[int64]uint64
+	mu          sync.RWMutex
+	fences      map[int64]uint64
+	targetKnown map[int64]struct{}
 }
 
 func (t *growingTombstones) retire(ids []int64) {
@@ -47,6 +48,35 @@ func (t *growingTombstones) retire(ids []int64) {
 			t.fences[id] = 0
 		}
 	}
+}
+
+// retireTarget records retired IDs from a target snapshot, skipping IDs already
+// seen in the previous target so steady-state syncs do not re-trigger TSO RPCs.
+func (t *growingTombstones) retireTarget(sealed, dropped []int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(sealed) == 0 && len(dropped) == 0 {
+		t.targetKnown = nil
+		return
+	}
+	next := make(map[int64]struct{}, len(sealed)+len(dropped))
+	add := func(ids []int64) {
+		for _, id := range ids {
+			next[id] = struct{}{}
+			if _, seen := t.targetKnown[id]; seen {
+				continue
+			}
+			if t.fences == nil {
+				t.fences = make(map[int64]uint64, len(ids))
+			}
+			if _, exists := t.fences[id]; !exists {
+				t.fences[id] = 0
+			}
+		}
+	}
+	add(sealed)
+	add(dropped)
+	t.targetKnown = next
 }
 
 func (t *growingTombstones) contains(id int64) bool {
@@ -98,7 +128,7 @@ func (t *growingTombstones) start(ctx context.Context, channel string, interval 
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := t.maintain(ctx, applied(), allocate); err != nil {
+				if err := t.maintain(ctx, applied(), allocate); err != nil && ctx.Err() == nil {
 					log.Ctx(ctx).Warn("failed to allocate growing segment retirement timestamp", zap.String("channel", channel), zap.Error(err))
 				}
 			}
