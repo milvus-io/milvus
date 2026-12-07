@@ -3858,8 +3858,6 @@ class SnapshotRestoreChecker(Checker):
         super().__init__(collection_name=collection_name, schema=schema)
         self.snapshot_name = None
         self.restored_collection = None
-        self.snapshot_row_count = 0
-        self.snapshot_sample_pks = []
 
     def _do_insert(self, nb=100):
         """Insert rows into the checker's own collection."""
@@ -3919,36 +3917,33 @@ class SnapshotRestoreChecker(Checker):
         except Exception as e:
             log.warning(f"[SnapshotRestoreChecker] DML operation {op} failed: {e}")
 
+    def _query_row_count(self, collection_name):
+        res = self.milvus_client.query(
+            collection_name=collection_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
+        )
+        if not res:
+            raise ValueError(f"Count query for {collection_name} returned no result")
+        return res[0]["count(*)"]
+
     def _capture_snapshot_state(self):
-        """Capture current collection state after flush."""
-        try:
-            res = self.milvus_client.query(
-                collection_name=self.c_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
-            )
-            self.snapshot_row_count = res[0]["count(*)"] if res else 0
+        """Capture the count and sampled PKs for this restore cycle."""
+        row_count = self._query_row_count(self.c_name)
+        if row_count == 0:
+            return 0, []
+        sample_size = min(50, row_count)
+        res = self.milvus_client.query(
+            collection_name=self.c_name,
+            filter="",
+            output_fields=[self.int64_field_name],
+            limit=sample_size,
+            consistency_level="Strong",
+        )
+        sample_pks = [r[self.int64_field_name] for r in res]
+        if len(sample_pks) != sample_size:
+            raise ValueError(f"Expected {sample_size} sample PKs, got {len(sample_pks)}")
+        return row_count, sample_pks
 
-            if self.snapshot_row_count > 0:
-                sample_size = min(50, self.snapshot_row_count)
-                res = self.milvus_client.query(
-                    collection_name=self.c_name,
-                    filter=f"{self.int64_field_name} >= 0",
-                    output_fields=[self.int64_field_name],
-                    limit=sample_size,
-                    consistency_level="Strong",
-                )
-                self.snapshot_sample_pks = [r[self.int64_field_name] for r in res]
-            else:
-                self.snapshot_sample_pks = []
-
-            log.info(
-                f"[SnapshotRestoreChecker] Captured snapshot state: row_count={self.snapshot_row_count}, sample_pks={len(self.snapshot_sample_pks)}"
-            )
-        except Exception as e:
-            log.warning(f"Failed to capture snapshot state: {e}")
-            self.snapshot_row_count = 0
-            self.snapshot_sample_pks = []
-
-    def _verify_restored_data(self, restored_name):
+    def _verify_restored_data(self, restored_name, expected_count, sample_pks):
         """Verify data correctness after restore."""
         try:
             self.milvus_client.load_collection(restored_name)
@@ -3957,20 +3952,15 @@ class SnapshotRestoreChecker(Checker):
             return False, f"Failed to load restored collection: {e}"
 
         try:
-            res = self.milvus_client.query(
-                collection_name=restored_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
-            )
-            actual_count = res[0]["count(*)"] if res else 0
+            actual_count = self._query_row_count(restored_name)
 
-            log.info(
-                f"[SnapshotRestoreChecker] Verify restored data: expected={self.snapshot_row_count}, actual={actual_count}"
-            )
+            log.info(f"[SnapshotRestoreChecker] Verify restored data: expected={expected_count}, actual={actual_count}")
 
-            if actual_count != self.snapshot_row_count:
-                return False, f"Row count mismatch: expected {self.snapshot_row_count}, got {actual_count}"
+            if actual_count != expected_count:
+                return False, f"Row count mismatch: expected {expected_count}, got {actual_count}"
 
-            if self.snapshot_sample_pks:
-                filter_expr = f"{self.int64_field_name} in {self.snapshot_sample_pks}"
+            if sample_pks:
+                filter_expr = f"{self.int64_field_name} in {sample_pks}"
                 res = self.milvus_client.query(
                     collection_name=restored_name,
                     filter=filter_expr,
@@ -3978,13 +3968,13 @@ class SnapshotRestoreChecker(Checker):
                     consistency_level="Strong",
                 )
                 found_pks = {r[self.int64_field_name] for r in res}
-                expected_pks = set(self.snapshot_sample_pks)
+                expected_pks = set(sample_pks)
 
                 if found_pks != expected_pks:
                     missing = expected_pks - found_pks
                     return False, f"Missing PKs after restore: {missing}"
 
-            return True, f"Data verified: row_count={actual_count}, sample_pks={len(self.snapshot_sample_pks)}"
+            return True, f"Data verified: row_count={actual_count}, sample_pks={len(sample_pks)}"
         except Exception as e:
             return False, f"Verification failed: {e}"
 
@@ -4010,9 +4000,11 @@ class SnapshotRestoreChecker(Checker):
             self.milvus_client.create_snapshot(self.snapshot_name, self.c_name)
             log.info(f"Created snapshot {self.snapshot_name} for collection {self.c_name}")
 
-            self._capture_snapshot_state()
-            row_count_before = self.snapshot_row_count
-            log.info(f"State after snapshot: row_count={row_count_before}, sample_pks={len(self.snapshot_sample_pks)}")
+            try:
+                expected_count, sample_pks = self._capture_snapshot_state()
+            except Exception as e:
+                return f"Failed to capture snapshot state: {e}", False
+            log.info(f"State after snapshot: row_count={expected_count}, sample_pks={len(sample_pks)}")
 
             # 4. Restore to new collection
             self.restored_collection = cf.gen_unique_str("restored_")
@@ -4035,7 +4027,7 @@ class SnapshotRestoreChecker(Checker):
                 return f"Restore timeout after {restore_timeout}s", False
 
             # 6. Verify data correctness
-            verified, msg = self._verify_restored_data(self.restored_collection)
+            verified, msg = self._verify_restored_data(self.restored_collection, expected_count, sample_pks)
             if not verified:
                 return msg, False
 
