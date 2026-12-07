@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -573,6 +574,91 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 		run(indexpb.StatsSubJob_Sort, enableDelta, false)
 	}
 	run(indexpb.StatsSubJob_TextIndexJob, false, true)
+}
+
+func statsStructTextBuildSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 200, Name: "s", Fields: []*schemapb.FieldSchema{{
+			FieldID: 201, Name: "s[text]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+				{Key: common.StructSubFieldAddedKey, Value: "true"},
+			},
+		}, {
+			FieldID: 202, Name: "s[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		}},
+	}}}
+}
+
+func TestStructTextStatsBuildsStoredAndMissingChildren(t *testing.T) {
+	paramtable.Init()
+	for _, version := range []int64{storage.StorageV1, storage.StorageV3} {
+		for _, present := range []bool{false, true} {
+			for _, sub := range []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_Sort} {
+				t.Run(fmt.Sprintf("storage=%d/present=%t/sub=%s", version, present, sub), func(t *testing.T) {
+					ctx := context.Background()
+					cfg := &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
+					base := cfg.GetRootPath() + "/insert_log/1/2/3"
+					var manifest string
+					var logs []*datapb.FieldBinlog
+					if version == storage.StorageV3 {
+						columns := []string{"202"}
+						if present {
+							columns = append(columns, "201")
+						}
+						var err error
+						manifest, err = packed.CreateManifestForSegment(base, columns, "parquet", []packed.Fragment{{FilePath: base + "/input.parquet", RowCount: 2, EndRow: 2}}, cfg)
+						require.NoError(t, err)
+					} else {
+						logs = []*datapb.FieldBinlog{{FieldID: 202, Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: base + "/sibling.parquet"}}}}
+						if present {
+							logs = append(logs, &datapb.FieldBinlog{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: base + "/target.parquet"}}})
+						}
+					}
+					mgr := NewTaskManager(ctx)
+					info := &StatsTaskInfo{}
+					mgr.LoadOrStoreStatsTask("c1", 10, info)
+					req := &workerpb.CreateStatsRequest{
+						ClusterID: "c1", TaskID: 10, CollectionID: 1, PartitionID: 2, SegmentID: 3, TargetSegmentID: 3,
+						TaskVersion: 1, NumRows: 2, StorageVersion: version, SubJobType: sub, InsertLogs: logs,
+						ManifestPath: manifest, StorageConfig: cfg, Schema: statsStructTextBuildSchema(), EnableManifestDelta: true,
+					}
+					st := NewStatsTask(ctx, nil, req, mgr, info, nil, nil, taskcommon.Resource{})
+					st.manifestPath = manifest
+					build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, params *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+						require.Equal(t, int64(201), params.GetFieldSchema().GetFieldID())
+						if version == storage.StorageV3 {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Nil(t, params.GetStructTextSource().GetSiblingFieldSchema())
+							require.Len(t, params.GetStructTextSource().GetCandidateSiblingSchemas(), 1)
+							require.Equal(t, int64(202), params.GetStructTextSource().GetCandidateSiblingSchemas()[0].GetFieldID())
+						} else if present {
+							require.Nil(t, params.GetStructTextSource())
+						} else {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Equal(t, int64(202), params.GetStructTextSource().GetSiblingFieldSchema().GetFieldID())
+							require.Empty(t, params.GetInsertFiles())
+							require.Equal(t, []string{base + "/sibling.parquet"}, params.GetStructTextSource().GetSiblingInsertFiles())
+						}
+						return manifestStatsTextIndex{}, nil
+					}).Build()
+					defer build.UnPatch()
+					require.NoError(t, st.createTextIndex(ctx, cfg, 1, 2, 3, 1, 10, logs))
+					stats := mgr.GetStatsTaskInfo("c1", 10).TextStatsLogs[201]
+					require.NotNil(t, stats)
+					require.EqualValues(t, 1, build.Times())
+					require.NotEmpty(t, stats.GetFiles(), "stored and reconstructed children both produce ordinary persistent indexes")
+					if manifest != "" && sub == indexpb.StatsSubJob_Sort {
+						persisted, _, err := packed.NewStatsResolver(st.manifestPath, cfg).TextAndJSONIndexStats()
+						require.NoError(t, err)
+						require.NotEmpty(t, persisted[201].GetFiles())
+					}
+				})
+			}
+		}
+	}
 }
 
 func genCollectionSchemaWithBM25() *schemapb.CollectionSchema {
