@@ -4386,6 +4386,89 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     }
 }
 
+ChunkedSegmentSealedImpl::OpenedVectorIterator
+ChunkedSegmentSealedImpl::OpenIndexedVectorIterator(
+    const query::Plan* plan,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    const SearchInfo& search_info,
+    const knowhere::DataSetPtr& query_dataset,
+    const BitsetView& bitset,
+    milvus::OpContext* op_context) const {
+    std::shared_lock vector_state_lck(mutex_);
+    check_search(plan);
+    auto snapshot = ToPublishedState(read_snapshot);
+    AssertInfo(snapshot != nullptr && snapshot->system_field_ready,
+               "System field is not ready");
+    auto runtime = snapshot->runtime;
+    auto field_id = search_info.field_id_;
+    const auto& field_meta = snapshot->fields->operator[](field_id);
+    AssertInfo(field_meta.is_vector(),
+               "The meta type of vector field is not vector type");
+
+    OpenedVectorIterator opened;
+    SearchInfo effective_search_info = search_info;
+    if (get_bit(snapshot->binlog_index_bitset, field_id)) {
+        auto config_it = runtime->vec_binlog_config.find(field_id);
+        AssertInfo(config_it != runtime->vec_binlog_config.end(),
+                   "The binlog params is not generate.");
+        effective_search_info = config_it->second->GetSearchConf(search_info);
+        opened.used_interim_index = true;
+    } else if (!get_bit(snapshot->index_ready_bitset, field_id)) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "segment {} field {} has no vector index for segment "
+                  "iterator",
+                  id_,
+                  field_id.get());
+    }
+
+    opened.index_reader = CreateIndexReader(op_context, runtime, field_id);
+    AssertInfo(opened.index_reader,
+               "vector indexes isn't ready for field " +
+                   std::to_string(field_id.get()));
+    auto* reader =
+        dynamic_cast<const index::IVectorReader*>(opened.index_reader.get());
+    AssertInfo(reader != nullptr,
+               "vector reader capabilities are incomplete for field {}",
+               field_id.get());
+    AssertInfo(reader->Metric() == effective_search_info.metric_type_,
+               "Metric type of field index isn't the same with search info, "
+               "field index: {}, search info: {}",
+               reader->Metric(),
+               effective_search_info.metric_type_);
+
+    index::VectorSearchParams search_params{
+        effective_search_info.search_params_,
+        effective_search_info.metric_type_,
+        effective_search_info.topk_,
+        effective_search_info.trace_ctx_};
+    auto search_json = reader->PrepareSearchParams(search_params);
+    search_json[knowhere::meta::RETAIN_ITERATOR_ORDER] = true;
+
+    auto expected = reader->Iterators(query_dataset, search_json, bitset);
+    if (!expected.has_value()) {
+        const auto err = expected.error();
+        if (err == knowhere::Status::not_implemented ||
+            err == knowhere::Status::invalid_args ||
+            err == knowhere::Status::invalid_metric_type) {
+            ThrowInfo(ErrorCode::Unsupported,
+                      "segment {} index {} does not support segment iterator: "
+                      "{}",
+                      id_,
+                      reader->KnowhereIndexType(),
+                      knowhere::Status2String(err));
+        }
+        ThrowInfo(KnowhereStatusToErrorCode(err),
+                  "failed to open knowhere iterator on segment {}: {}",
+                  id_,
+                  expected.what());
+    }
+    AssertInfo(expected.value().size() == 1,
+               "segment iterator expects 1 native iterator, got {}",
+               expected.value().size());
+    opened.iterator = std::move(expected.value()[0]);
+    return opened;
+}
+
 ChunkedSegmentSealedImpl::ValidResult
 ChunkedSegmentSealedImpl::FilterVectorValidOffsetsFromIndex(
     const index::IVectorReader& reader,

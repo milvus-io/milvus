@@ -1,0 +1,497 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+#include <cstdint>
+#include <future>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "common/Consts.h"
+#include "common/EasyAssert.h"
+#include "common/Schema.h"
+#include "common/Types.h"
+#include "futures/future_c.h"
+#include "index/Meta.h"
+#include "knowhere/comp/index_param.h"
+#include "pb/schema.pb.h"
+#include "query/Plan.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/search_segment_iterator_c.h"
+#include "segcore/test_utils/ConsumerIndexTestUtils.h"
+#include "test_utils/DataGen.h"
+#include "test_utils/c_api_test_utils.h"
+#include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/storage_test_utils.h"
+
+namespace milvus::segcore {
+namespace {
+
+CStatus
+AwaitFuture(CFuture* future, void** out_ptr) {
+    std::promise<void> ready;
+    auto done = ready.get_future();
+    future_register_ready_callback(
+        future,
+        [](CLockedGoMutex* state) {
+            reinterpret_cast<std::promise<void>*>(state)->set_value();
+        },
+        reinterpret_cast<CLockedGoMutex*>(&ready));
+    done.wait();
+    CStatus status = future_leak_and_get(future, out_ptr);
+    future_destroy(future);
+    return status;
+}
+
+std::pair<SchemaPtr, std::unique_ptr<SegmentSealed>>
+BuildIndexedHnswSegment(int64_t n,
+                        int dim,
+                        const std::vector<float>& vectors,
+                        const std::vector<int64_t>& int64_vals,
+                        const std::vector<int64_t>& pks,
+                        bool load_index = true,
+                        const std::string& metric = knowhere::metric::L2) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto tag_fid = schema->AddDebugField("tag", DataType::INT64);
+    auto vec_fid = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, dim, metric);
+    schema->set_primary_field_id(pk_fid);
+
+    auto raw = DataGen(schema, n, 42);
+    for (auto& fd : *raw.raw_->mutable_fields_data()) {
+        if (fd.field_id() == pk_fid.get()) {
+            auto* data = fd.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < n; ++i) {
+                data->set_data(static_cast<int>(i), pks[i]);
+            }
+        } else if (fd.field_id() == tag_fid.get()) {
+            auto* data = fd.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < n; ++i) {
+                data->set_data(static_cast<int>(i), int64_vals[i]);
+            }
+        } else if (fd.field_id() == vec_fid.get()) {
+            auto* data = fd.mutable_vectors()->mutable_float_vector();
+            for (size_t i = 0; i < vectors.size(); ++i) {
+                data->set_data(static_cast<int>(i), vectors[i]);
+            }
+        }
+    }
+
+    auto segment = CreateSealedWithFieldDataLoaded(schema, raw);
+    if (load_index) {
+        auto indexing = GenVecIndexing(
+            n, dim, vectors.data(), knowhere::IndexEnum::INDEX_HNSW);
+        LoadIndexInfo load_info{};
+        load_info.field_id = vec_fid.get();
+        SetTestIndexMetadata(
+            load_info, *indexing, milvus::index::families::kVectorMem);
+        load_info.index_params = GenIndexParams(indexing.get());
+        load_info.index_params["metric_type"] = metric;
+        load_info.index = CreateTestIndex("test_hnsw", std::move(indexing));
+        segment->LoadIndex(load_info);
+    }
+    return {schema, std::move(segment)};
+}
+
+std::vector<float>
+MakeDeterministicVectors(int64_t n, int dim, float base_offset = 0.0f) {
+    std::vector<float> vecs(static_cast<size_t>(n) * dim, 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        vecs[static_cast<size_t>(i) * dim] = base_offset + static_cast<float>(i);
+    }
+    return vecs;
+}
+
+TEST(SearchSegmentIteratorTest, FilteredMultiPullSurvivesPlanDeletion) {
+    const int64_t n = 60;
+    const int dim = 8;
+    const int64_t topk = 12;
+    const int64_t batch_size = 4;
+
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = 1000 + i;
+        tags[i] = i % 2;  // Keep even rows only.
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "tag == 0", "vec", topk, knowhere::metric::L2, "{\"ef\": 64}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+    plan->target_entries_.push_back(schema->get_field_id(FieldName("tag")));
+
+    std::vector<float> query_vec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, query_vec.data());
+    auto ph =
+        query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+    CTraceContext trace{};
+    void* raw_iter = nullptr;
+    auto open_status = AwaitFuture(
+        AsyncOpenSearchSegmentIterator(trace,
+                                       segment.get(),
+                                       plan.get(),
+                                       ph.get(),
+                                       MAX_TIMESTAMP,
+                                       0,
+                                       0,
+                                       0,
+                                       false,
+                                       batch_size),
+        &raw_iter);
+    ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
+    ASSERT_NE(raw_iter, nullptr);
+
+    // Destroy plan and placeholder group before any pull to verify ownership.
+    ph.reset();
+    plan.reset();
+
+    std::vector<int64_t> got_pks;
+    std::vector<float> got_scores;
+    std::vector<int64_t> got_tags;
+    int chunks = 0;
+    int64_t all_search_count_sum = 0;
+
+    while (true) {
+        void* raw_chunk = nullptr;
+        auto next_status = AwaitFuture(
+            AsyncNextSearchSegmentIterator(trace, raw_iter), &raw_chunk);
+        ASSERT_EQ(next_status.error_code, Success) << next_status.error_msg;
+        auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
+        ASSERT_NE(chunk, nullptr);
+        if (chunk->eof) {
+            DeleteSearchSegmentIteratorChunk(chunk);
+            break;
+        }
+        ++chunks;
+        if (chunks == 1) {
+            EXPECT_TRUE(chunk->is_first_chunk);
+            EXPECT_EQ(chunk->total_data_cnt, n);
+        } else {
+            EXPECT_FALSE(chunk->is_first_chunk);
+            EXPECT_EQ(chunk->total_data_cnt, 0);
+        }
+
+        milvus::proto::schema::SearchResultData data;
+        ASSERT_TRUE(data.ParseFromArray(chunk->proto.proto_blob,
+                                        static_cast<int>(chunk->proto.proto_size)));
+        ASSERT_EQ(data.num_queries(), 1);
+        ASSERT_EQ(data.top_k(), topk);
+        ASSERT_EQ(data.topks_size(), 1);
+        const int count = static_cast<int>(data.topks(0));
+        EXPECT_LE(count, batch_size);
+        all_search_count_sum += data.all_search_count();
+        ASSERT_EQ(data.ids().int_id().data_size(), count);
+        ASSERT_EQ(data.scores_size(), count);
+        ASSERT_EQ(data.fields_data_size(), 1);
+        const auto& tag_field = data.fields_data(0).scalars().long_data();
+        ASSERT_EQ(tag_field.data_size(), count);
+        for (int i = 0; i < count; ++i) {
+            got_pks.push_back(data.ids().int_id().data(i));
+            got_scores.push_back(data.scores(i));
+            got_tags.push_back(tag_field.data(i));
+        }
+        DeleteSearchSegmentIteratorChunk(chunk);
+    }
+
+    DeleteSearchSegmentIterator(raw_iter);
+
+    EXPECT_EQ(chunks, 3);
+    EXPECT_EQ(all_search_count_sum, n);
+    ASSERT_EQ(got_pks.size(), static_cast<size_t>(topk));
+
+    std::unordered_set<int64_t> seen;
+    for (size_t i = 0; i < got_pks.size(); ++i) {
+        EXPECT_TRUE(seen.insert(got_pks[i]).second) << "duplicate pk";
+        EXPECT_EQ(got_tags[i], 0) << "filter violated";
+        EXPECT_EQ((got_pks[i] - 1000) % 2, 0);
+        if (i > 0) {
+            EXPECT_TRUE(got_scores[i - 1] > got_scores[i] ||
+                        (got_scores[i - 1] == got_scores[i] &&
+                         got_pks[i - 1] < got_pks[i]))
+                << "ordering broken at index " << i;
+        }
+    }
+}
+
+TEST(SearchSegmentIteratorTest, EarlyStopPullsOnlyInitialBudget) {
+    const int64_t n = 80;
+    const int dim = 8;
+    const int64_t topk = 40;
+    const int64_t batch_size = 5;
+
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = i + 1;
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "", "vec", topk, knowhere::metric::L2, "{\"ef\": 64}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+
+    std::vector<float> query_vec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, query_vec.data());
+    auto ph =
+        query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+    CTraceContext trace{};
+    void* raw_iter = nullptr;
+    auto open_status = AwaitFuture(
+        AsyncOpenSearchSegmentIterator(trace,
+                                       segment.get(),
+                                       plan.get(),
+                                       ph.get(),
+                                       MAX_TIMESTAMP,
+                                       0,
+                                       0,
+                                       0,
+                                       false,
+                                       batch_size),
+        &raw_iter);
+    ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
+
+    void* raw_chunk = nullptr;
+    auto next_status = AwaitFuture(
+        AsyncNextSearchSegmentIterator(trace, raw_iter), &raw_chunk);
+    ASSERT_EQ(next_status.error_code, Success) << next_status.error_msg;
+    auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
+    ASSERT_FALSE(chunk->eof);
+    // Distinct distances: batch_size hits + 1 lookahead hit for tie boundary.
+    EXPECT_EQ(chunk->pulled_count, batch_size + 1);
+    DeleteSearchSegmentIteratorChunk(chunk);
+    DeleteSearchSegmentIterator(raw_iter);
+}
+
+TEST(SearchSegmentIteratorTest, EqualDistanceTiesOrderedByPkAcrossChunks) {
+    const int64_t n = 20;
+    const int dim = 8;
+    const int64_t topk = 10;
+    const int64_t batch_size = 3;
+
+    // 10 rows share identical vector (distance 0), inserted with descending PKs.
+    std::vector<float> vecs(static_cast<size_t>(n) * dim, 0.0f);
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = 100 - i;
+        if (i >= 10) {
+            vecs[static_cast<size_t>(i) * dim] = static_cast<float>(i);
+        }
+    }
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "", "vec", topk, knowhere::metric::L2, "{\"ef\": 64}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+
+    std::vector<float> query_vec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, query_vec.data());
+    auto ph =
+        query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+    CTraceContext trace{};
+    void* raw_iter = nullptr;
+    auto open_status = AwaitFuture(
+        AsyncOpenSearchSegmentIterator(trace,
+                                       segment.get(),
+                                       plan.get(),
+                                       ph.get(),
+                                       MAX_TIMESTAMP,
+                                       0,
+                                       0,
+                                       0,
+                                       false,
+                                       batch_size),
+        &raw_iter);
+    ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
+
+    std::vector<int64_t> got_pks;
+    while (true) {
+        void* raw_chunk = nullptr;
+        ASSERT_EQ(
+            AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter),
+                        &raw_chunk)
+                .error_code,
+            Success);
+        auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
+        if (chunk->eof) {
+            DeleteSearchSegmentIteratorChunk(chunk);
+            break;
+        }
+        milvus::proto::schema::SearchResultData data;
+        ASSERT_TRUE(data.ParseFromArray(chunk->proto.proto_blob,
+                                        static_cast<int>(chunk->proto.proto_size)));
+        for (int i = 0; i < data.ids().int_id().data_size(); ++i) {
+            EXPECT_FLOAT_EQ(data.scores(i), 0.0f);
+            got_pks.push_back(data.ids().int_id().data(i));
+        }
+        DeleteSearchSegmentIteratorChunk(chunk);
+    }
+    DeleteSearchSegmentIterator(raw_iter);
+
+    ASSERT_EQ(got_pks.size(), static_cast<size_t>(topk));
+    for (int64_t i = 0; i < topk; ++i) {
+        EXPECT_EQ(got_pks[i], 91 + i);
+    }
+}
+
+TEST(SearchSegmentIteratorTest, AllFilteredEmitsOneEmptyMetadataChunk) {
+    const int64_t n = 16;
+    const int dim = 8;
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n, 1);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = i;
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "tag == 999", "vec", 5, knowhere::metric::L2, "{\"ef\": 32}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+    plan->target_entries_.push_back(schema->get_field_id(FieldName("tag")));
+
+    std::vector<float> query_vec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, query_vec.data());
+    auto ph =
+        query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+    CTraceContext trace{};
+    void* raw_iter = nullptr;
+    ASSERT_EQ(AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                         segment.get(),
+                                                         plan.get(),
+                                                         ph.get(),
+                                                         MAX_TIMESTAMP,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         false,
+                                                         2),
+                          &raw_iter)
+                  .error_code,
+              Success);
+
+    void* first_raw = nullptr;
+    ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter),
+                          &first_raw)
+                  .error_code,
+              Success);
+    auto* first = static_cast<CSearchSegmentIteratorChunk*>(first_raw);
+    EXPECT_FALSE(first->eof);
+    EXPECT_TRUE(first->is_first_chunk);
+    milvus::proto::schema::SearchResultData data;
+    ASSERT_TRUE(data.ParseFromArray(first->proto.proto_blob,
+                                    static_cast<int>(first->proto.proto_size)));
+    EXPECT_EQ(data.topks_size(), 1);
+    EXPECT_EQ(data.topks(0), 0);
+    EXPECT_EQ(data.all_search_count(), n);
+    EXPECT_EQ(data.fields_data_size(), 1);
+    DeleteSearchSegmentIteratorChunk(first);
+
+    void* second_raw = nullptr;
+    ASSERT_EQ(AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter),
+                          &second_raw)
+                  .error_code,
+              Success);
+    auto* second = static_cast<CSearchSegmentIteratorChunk*>(second_raw);
+    EXPECT_TRUE(second->eof);
+    DeleteSearchSegmentIteratorChunk(second);
+    DeleteSearchSegmentIterator(raw_iter);
+}
+
+TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
+    const int64_t n = 16;
+    const int dim = 8;
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = i;
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+
+    // 1. Unindexed sealed segment -> Unsupported.
+    auto [schema, unindexed] =
+        BuildIndexedHnswSegment(n, dim, vecs, tags, pks, false);
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes =
+        handle.ParseSearch("", "vec", 5, knowhere::metric::L2, "{\"ef\": 16}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+    std::vector<float> q1(dim, 0.0f);
+    auto ph1_raw = CreatePlaceholderGroupFromBlob(1, dim, q1.data());
+    auto ph1 =
+        query::ParsePlaceholderGroup(plan.get(), ph1_raw.SerializeAsString());
+
+    CTraceContext trace{};
+    void* raw_iter = nullptr;
+    auto st = AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                         unindexed.get(),
+                                                         plan.get(),
+                                                         ph1.get(),
+                                                         MAX_TIMESTAMP,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         false,
+                                                         2),
+                          &raw_iter);
+    EXPECT_EQ(st.error_code, Unsupported);
+    EXPECT_EQ(raw_iter, nullptr);
+    free(const_cast<char*>(st.error_msg));
+
+    // 2. Indexed segment with nq = 2 -> Unsupported.
+    auto [schema2, indexed] =
+        BuildIndexedHnswSegment(n, dim, vecs, tags, pks, true);
+    std::vector<float> q2(2 * dim, 0.0f);
+    auto ph2_raw = CreatePlaceholderGroupFromBlob(2, dim, q2.data());
+    auto ph2 =
+        query::ParsePlaceholderGroup(plan.get(), ph2_raw.SerializeAsString());
+    auto st2 = AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                          indexed.get(),
+                                                          plan.get(),
+                                                          ph2.get(),
+                                                          MAX_TIMESTAMP,
+                                                          0,
+                                                          0,
+                                                          0,
+                                                          false,
+                                                          2),
+                           &raw_iter);
+    EXPECT_EQ(st2.error_code, Unsupported);
+    EXPECT_EQ(raw_iter, nullptr);
+    free(const_cast<char*>(st2.error_msg));
+}
+
+}  // namespace
+}  // namespace milvus::segcore
