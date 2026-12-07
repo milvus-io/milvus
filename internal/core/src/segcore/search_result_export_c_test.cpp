@@ -4847,3 +4847,257 @@ TEST(SearchResultExport, GlobalRefine_EndToEnd_ForcedSealedRefine) {
         EXPECT_FALSE(std::isinf(score));
     }
 }
+
+TEST(SearchResultExport, FastReduceRefillAndElementTies) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    for (bool strings : {false, true}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField(
+            "pk", strings ? DataType::VARCHAR : DataType::INT64);
+        schema->set_primary_field_id(pk);
+        auto vec = schema->AddDebugField(
+            "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+        auto data = DataGen(schema, 8, 1);
+        auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+        auto bytes = BuildSimpleVectorSearchPlan(vec, 3);
+        auto plan = milvus::query::CreateSearchPlanByExpr(
+            schema, bytes.data(), bytes.size());
+        plan->target_entries_ = {pk};
+        for (bool elements : {false, true}) {
+            SearchResult empty, first, second;
+            for (auto* sr : {&empty, &first, &second}) {
+                sr->total_nq_ = 2;
+                sr->element_level_ = elements;
+                AttachSealedRequestLease(*sr, segment.get());
+            }
+            first.unity_topK_ = second.unity_topK_ = 3;
+            first.total_data_cnt_ = second.total_data_cnt_ = 8;
+            first.seg_offsets_ = {0, 1, 2, 3, 3, 3};
+            first.distances_ = {1, .8, .6, 1, 1, 1};
+            second.seg_offsets_ = {0, 2, 4, 3, 3, 4};
+            second.distances_ = {.9, .7, .5, 1, 1, .5};
+            if (elements) {
+                first.element_indices_ = {0, 0, 0, 9, 3, 2};
+                second.element_indices_ = {0, 0, 0, 2, 4, 0};
+            }
+            CSearchResult input[] = {&empty, &first, &second};
+            int64_t nqs[] = {1, 1}, ks[] = {3, 1};
+            CFastReduceResult out{};
+            auto cleanup =
+                folly::makeGuard([&] { FreeFastReduceResult(&out); });
+            auto status = ReduceSearchResultsFast(
+                {}, plan.get(), nullptr, input, 3, nqs, 2, ks, &out, nullptr);
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+            ASSERT_EQ(out.total_nq, 2);
+            ASSERT_EQ(out.total_rows, 4);
+            EXPECT_EQ(out.all_search_count, 16);
+            EXPECT_EQ(out.is_string_pk, strings);
+            EXPECT_EQ(out.topks[0], 3);
+            EXPECT_EQ(out.topks[1], 1);
+            EXPECT_EQ(std::vector<float>(out.scores, out.scores + 4),
+                      (std::vector<float>{1, .8f, .7f, 1}));
+            EXPECT_EQ(
+                std::vector<int32_t>(out.seg_indices, out.seg_indices + 4),
+                (std::vector<int32_t>{1, 1, 2, 1}));
+            EXPECT_EQ(
+                std::vector<int64_t>(out.seg_offsets, out.seg_offsets + 4),
+                (std::vector<int64_t>{0, 1, 2, 3}));
+            if (strings) {
+                auto pks = data.get_col<std::string>(pk);
+                for (int i = 0; i < 4; ++i) {
+                    EXPECT_EQ(
+                        std::string(
+                            out.str_id_data + out.str_id_offsets[i],
+                            out.str_id_offsets[i + 1] - out.str_id_offsets[i]),
+                        pks[i]);
+                }
+            } else {
+                EXPECT_EQ(
+                    std::vector<int64_t>(out.int64_ids, out.int64_ids + 4),
+                    (std::vector<int64_t>{0, 1, 2, 3}));
+            }
+            if (elements) {
+                EXPECT_EQ(out.element_indices[3], 2);
+            } else {
+                EXPECT_EQ(out.element_indices, nullptr);
+            }
+            CProto fields{};
+            status = FillOutputFieldsOrdered(input,
+                                             3,
+                                             plan.get(),
+                                             out.seg_indices,
+                                             out.seg_offsets,
+                                             4,
+                                             &fields,
+                                             nullptr);
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+            auto release = folly::makeGuard(
+                [&] { free(const_cast<void*>(fields.proto_blob)); });
+            milvus::proto::schema::SearchResultData decoded;
+            ASSERT_TRUE(
+                decoded.ParseFromArray(fields.proto_blob, fields.proto_size));
+            ASSERT_EQ(decoded.fields_data_size(), 1);
+            if (strings) {
+                EXPECT_EQ(
+                    decoded.fields_data(0).scalars().string_data().data(3),
+                    data.get_col<std::string>(pk)[3]);
+            } else {
+                EXPECT_EQ(decoded.fields_data(0).scalars().long_data().data(3),
+                          3);
+            }
+        }
+    }
+}
+
+TEST(SearchResultExport, FastReduceEmptyCancellationAndInvalidScores) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto vec = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto data = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto bytes = BuildSimpleVectorSearchPlan(vec, 1);
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        schema, bytes.data(), bytes.size());
+    SearchResult sr;
+    AttachSealedRequestLease(sr, segment.get());
+    sr.total_nq_ = 1;
+    CSearchResult input[] = {&sr};
+    int64_t one = 1;
+    CFastReduceResult out{};
+    auto run = [&](void* source) {
+        return ReduceSearchResultsFast(
+            {}, plan.get(), nullptr, input, 1, &one, 1, &one, &out, source);
+    };
+    auto status = run(nullptr);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    ASSERT_NE(out.topks, nullptr);
+    EXPECT_EQ(out.topks[0], 0);
+    EXPECT_EQ(out.total_rows, 0);
+    EXPECT_EQ(out.has_target_entries, false);
+    FreeFastReduceResult(&out);
+    FreeFastReduceResult(&out);
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    status = run(&cancel);
+    EXPECT_EQ(status.error_code, milvus::FollyCancel);
+    free(const_cast<char*>(status.error_msg));
+    for (float bad : {std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+        sr.unity_topK_ = 1;
+        sr.seg_offsets_ = {0};
+        sr.distances_ = {bad};
+        status = run(nullptr);
+        ASSERT_NE(status.error_code, 0);
+        EXPECT_STREQ(status.error_msg, MILVUS_FAST_REDUCE_NONFINITE);
+        free(const_cast<char*>(status.error_msg));
+        EXPECT_EQ(out.topks, nullptr);
+    }
+}
+
+TEST(SearchResultExport, FastReduceGlobalRefineAndStorageCost) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    class RefiningSegment : public InstrumentedGrowingSearchSegment {
+     public:
+        using InstrumentedGrowingSearchSegment::
+            InstrumentedGrowingSearchSegment;
+        bool
+        IsIndexRefineEnabled(OpContext*, FieldId) const override {
+            return true;
+        }
+        bool
+        CalcDistByIDs(OpContext*,
+                      FieldId,
+                      const knowhere::DataSetPtr&,
+                      const int64_t* offsets,
+                      size_t n,
+                      bool,
+                      float* distances) const override {
+            for (size_t i = 0; i < n; ++i) {
+                distances[i] = offsets[i];
+            }
+            return true;
+        }
+    };
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto vec = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    RefiningSegment segment(schema);
+    auto data = DataGen(schema, 4);
+    auto base = segment.PreInsert(4);
+    segment.Insert(base,
+                   4,
+                   data.row_ids_.data(),
+                   data.timestamps_.data(),
+                   std::make_shared<InsertRecordProto>(*data.raw_));
+    auto bytes = BuildSimpleVectorSearchPlan(vec, 2);
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        schema, bytes.data(), bytes.size());
+    auto& info = plan->plan_node_->search_info_;
+    info.global_refine_enable_ = true;
+    info.refine_topk_ratio_ = 2;
+    info.metric_type_ = "L2";
+    auto placeholder = CreatePlaceholderGroup(1, 16, 42);
+    auto group = milvus::query::ParsePlaceholderGroup(
+        plan.get(), placeholder.SerializeAsString());
+    SearchResult fast, reference;
+    for (auto* sr : {&fast, &reference}) {
+        sr->segment_ = &segment;
+        sr->total_nq_ = 1;
+        sr->unity_topK_ = 3;
+        sr->distances_ = {1, .75, .5};
+        sr->seg_offsets_ = {2, 1, 0};
+    }
+    segment.before_read = [&](FieldId field, OpContext* ctx) {
+        EXPECT_EQ(field, pk);
+        ctx->storage_usage.scanned_cold_bytes += 5;
+        ctx->storage_usage.scanned_total_bytes += 9;
+    };
+    CSearchResult input[] = {&fast}, baseline[] = {&reference};
+    int64_t nq = 1, k = 2, count = 0;
+    CFastReduceResult out{};
+    auto cleanup = folly::makeGuard([&] { FreeFastReduceResult(&out); });
+    auto status = ReduceSearchResultsFast(
+        {}, plan.get(), group.get(), input, 1, &nq, 1, &k, &out, nullptr);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    ASSERT_EQ(out.total_rows, 2);
+    EXPECT_EQ(out.int64_ids[0], 0);
+    EXPECT_EQ(out.int64_ids[1], 1);
+    EXPECT_GE(fast.search_storage_cost_.scanned_remote_bytes, 5);
+    EXPECT_GE(fast.search_storage_cost_.scanned_total_bytes, 9);
+    status = PrepareSearchResultsForExport(
+        {}, plan.get(), group.get(), baseline, 1, &nq, 1, &k, &count, nullptr);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    ArrowSchema arrow_schema{};
+    ArrowArray array{};
+    int64_t* sizes = nullptr;
+    int64_t num_chunks = 0;
+    status = ExportSearchResultAsArrowRecordBatchWithInputPlan(&reference,
+                                                               plan.get(),
+                                                               nullptr,
+                                                               0,
+                                                               &arrow_schema,
+                                                               &array,
+                                                               &sizes,
+                                                               &num_chunks,
+                                                               nullptr);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto chunk_owner = AdoptChunkSizes(sizes);
+    auto record = ImportExportedRecordBatch(&array, &arrow_schema);
+    ASSERT_TRUE(record.ok()) << record.status().ToString();
+    auto ids =
+        std::static_pointer_cast<arrow::Int64Array>((*record)->column(0));
+    auto scores =
+        std::static_pointer_cast<arrow::FloatArray>((*record)->column(1));
+    for (int64_t i = 0; i < out.total_rows; ++i) {
+        EXPECT_EQ(out.int64_ids[i], ids->Value(i));
+        EXPECT_EQ(out.scores[i], scores->Value(i));
+    }
+}

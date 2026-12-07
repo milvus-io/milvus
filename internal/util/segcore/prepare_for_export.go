@@ -56,29 +56,9 @@ func PrepareSearchResultsForExport(
 	sliceNQs []int64,
 	sliceTopKs []int64,
 ) (int64, error) {
-	if err := ctx.Err(); err != nil {
+	cResults, err := reduceInputs(ctx, plan, placeholderGroup, searchResults, sliceNQs, sliceTopKs)
+	if err != nil {
 		return 0, err
-	}
-	if plan == nil || plan.cSearchPlan == nil {
-		return 0, merr.WrapErrParameterInvalidMsg("nil search plan")
-	}
-	if placeholderGroup == nil {
-		return 0, merr.WrapErrParameterInvalidMsg("nil placeholder group")
-	}
-	if len(searchResults) == 0 {
-		return 0, merr.WrapErrParameterInvalidMsg("empty search results")
-	}
-	if len(sliceNQs) == 0 || len(sliceNQs) != len(sliceTopKs) {
-		return 0, merr.WrapErrParameterInvalidMsg("unaligned slice nqs (%d) and topks (%d)",
-			len(sliceNQs), len(sliceTopKs))
-	}
-
-	cResults := make([]C.CSearchResult, len(searchResults))
-	for i, r := range searchResults {
-		if r == nil {
-			return 0, merr.WrapErrParameterInvalidMsg("nil search result at index %d", i)
-		}
-		cResults[i] = r.cSearchResult
 	}
 
 	traceCtx := ParseCTraceContext(ctx)
@@ -109,4 +89,33 @@ func PrepareSearchResultsForExport(
 		return 0, err
 	}
 	return int64(allSearchCount), nil
+}
+
+func reduceInputs(ctx context.Context, plan *SearchPlan, placeholderGroup unsafe.Pointer, searchResults []*SearchResult, sliceNQs, sliceTopKs []int64) ([]C.CSearchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if plan == nil || plan.cSearchPlan == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("nil search plan")
+	}
+	if placeholderGroup == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("nil placeholder group")
+	}
+	if len(searchResults) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("empty search results")
+	}
+	if len(sliceNQs) == 0 || len(sliceNQs) != len(sliceTopKs) {
+		return nil, merr.WrapErrParameterInvalidMsg("unaligned slice nqs (%d) and topks (%d)",
+			len(sliceNQs), len(sliceTopKs))
+	}
+
+	cResults := make([]C.CSearchResult, len(searchResults))
+	for i, r := range searchResults {
+		if r == nil {
+			return nil, merr.WrapErrParameterInvalidMsg("nil search result at index %d", i)
+		}
+		cResults[i] = r.cSearchResult
+	}
+
+	return cResults, nil
 }

@@ -57,6 +57,9 @@ const char*
 GetMetricType(CSearchPlan plan);
 
 bool
+HasGroupBy(CSearchPlan plan);
+
+bool
 HasTargetEntries(CSearchPlan plan);
 
 void

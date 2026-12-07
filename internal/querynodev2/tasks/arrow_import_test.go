@@ -139,3 +139,32 @@ func TestDataFrameFromArrowRecordBatch_ReleasesRetainedChunksOnMetadataError(t *
 
 	rec.Release()
 }
+
+func TestArrowRecordBatchSingleChunkOwnership(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer pool.AssertSize(t, 0)
+	builder := array.NewInt64Builder(pool)
+	builder.Append(42)
+	values := builder.NewArray()
+	builder.Release()
+	defer values.Release()
+	makeRecord := func(metadata arrow.Metadata) arrow.Record {
+		schema := arrow.NewSchema([]arrow.Field{{Name: "number", Type: arrow.PrimitiveTypes.Int64, Metadata: metadata}}, nil)
+		return array.NewRecord(schema, []arrow.Array{values}, 1)
+	}
+	record := makeRecord(arrow.MetadataFrom(map[string]string{arrowMetadataFieldIDKey: "101"}))
+	df, err := dataFrameFromArrowRecordBatch(record, []int64{1})
+	record.Release()
+	require.NoError(t, err)
+	require.Same(t, values, df.Column("number").Chunk(0))
+	df.Release()
+
+	_, err = dataFrameFromArrowRecordBatch(nil, nil)
+	require.Error(t, err)
+	bad := makeRecord(arrow.MetadataFrom(map[string]string{arrowMetadataDataTypeKey: "bad"}))
+	defer bad.Release()
+	for _, sizes := range [][]int64{nil, {-1}, {2}, {1}} {
+		_, err = dataFrameFromArrowRecordBatch(bad, sizes)
+		require.Error(t, err)
+	}
+}

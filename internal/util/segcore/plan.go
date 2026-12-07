@@ -84,6 +84,10 @@ func (plan *SearchPlan) GetMetricType() string {
 	return metricType
 }
 
+func (plan *SearchPlan) HasGroupBy() bool {
+	return bool(C.HasGroupBy(plan.cSearchPlan))
+}
+
 func (plan *SearchPlan) HasTargetEntries() bool {
 	return bool(C.HasTargetEntries(plan.cSearchPlan))
 }
