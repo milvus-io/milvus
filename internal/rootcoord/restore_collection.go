@@ -101,10 +101,17 @@ func (c *Core) CompleteRestoreCollection(ctx context.Context, collectionID int64
 	return c.meta.CompleteRestoreCollection(ctx, collectionID)
 }
 
-// Restore admission includes unavailable names, which remain reserved on retry.
+// Restore admission includes non-dropped unavailable names (such as
+// CollectionCreating and CollectionRestoring), which remain reserved on retry.
+// Dropping/dropped collections stay in mt.names until GC runs, so they must not
+// block restoring into the same target name.
 func (c *Core) CheckRestoreTargetAbsent(ctx context.Context, db, name string) error {
-	_, err := c.meta.GetCollectionByName(ctx, db, name, typeutil.MaxTimestamp, true)
+	coll, err := c.meta.GetCollectionByName(ctx, db, name, typeutil.MaxTimestamp, true)
 	if err == nil {
+		if coll.State == etcdpb.CollectionState_CollectionDropping ||
+			coll.State == etcdpb.CollectionState_CollectionDropped {
+			return merr.WrapErrCollectionNotFoundWithDB(db, name)
+		}
 		return merr.WrapErrParameterInvalidMsg("target collection %s already exists in database %s", name, db)
 	}
 	return err
