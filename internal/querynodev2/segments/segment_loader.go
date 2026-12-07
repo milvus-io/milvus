@@ -1515,8 +1515,19 @@ func readExternalFiles(
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
 func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	// Check memory & storage limit
-	requestResourceResult, err := loader.requestResource(ctx, loadInfo)
+	collection := loader.manager.Collection.Get(segment.Collection())
+	if collection == nil {
+		return merr.WrapErrCollectionNotFound(segment.Collection())
+	}
+	schema := collection.Schema()
+	// The target's fields and indexes are already loaded. Reserve only for replaying deletes.
+	_, deltaLogs := loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	deltaEstimate := &querypb.SegmentLoadInfo{
+		SegmentID:    segment.ID(),
+		CollectionID: segment.Collection(),
+		Deltalogs:    deltaLogs,
+	}
+	requestResourceResult, err := loader.requestResource(ctx, deltaEstimate)
 	if err != nil {
 		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
 		return err
