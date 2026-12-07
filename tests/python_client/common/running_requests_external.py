@@ -136,13 +136,20 @@ def check_cancel_external_dql(
             )
         return client.query(collection, filter=filter_expr, output_fields=["id", "embedding"], limit=16_000, timeout=90)
 
+    def check_search_result(result):
+        ((hit,),) = result
+        if transport == "rest-query":
+            entity = hit.get("entity", hit)
+        else:
+            entity = hit.get("entity")
+        assert entity is not None and "id" in entity and int(entity["id"]) == 0, hit
+        assert hit["distance"] == pytest.approx(0, abs=1e-5), hit
+        return hit["id"]
+
     control_filter = "id >= 0 and id < 16000" if kind == "Query" else expr
     baseline = invoke(operator, 1, control_filter)
     if kind == "Search":
-        hit = baseline[0][0]
-        entity = hit.get("entity", hit)
-        assert int(entity["id"]) == 0
-        assert baseline[0][0]["distance"] == pytest.approx(0, abs=1e-5)
+        expected_virtual_id = check_search_result(baseline)
     else:
         ids = [int(row["id"]) for row in baseline]
         expected_ids = set(range(16_000))
@@ -202,8 +209,7 @@ def check_cancel_external_dql(
     assert all(row.request_id != request_id for row in management_records(operator, collection_name=collection))
     actual = invoke(operator, 1, control_filter)
     if kind == "Search":
-        assert actual[0][0]["id"] == baseline[0][0]["id"]
-        assert actual[0][0]["distance"] == pytest.approx(baseline[0][0]["distance"], abs=1e-5)
+        assert check_search_result(actual) == expected_virtual_id
     else:
         actual_ids = [int(row["id"]) for row in actual]
         assert len(actual_ids) == len(ids) and set(actual_ids) == expected_ids

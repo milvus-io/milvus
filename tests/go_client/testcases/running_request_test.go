@@ -3,7 +3,11 @@ package testcases
 import (
 	"context"
 	"fmt"
+	"math"
+	"os"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,7 +16,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 
+	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 	client "github.com/milvus-io/milvus/client/v3/milvusclient"
@@ -175,7 +181,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	// Match the Python lifecycle: check List once immediately after error 3002.
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
 	require.NoError(t, err)
-	require.NotEmpty(t, listed.NodeResults)
+	requireRunningRequestOwnerAnswer(t, listed, running.ProxyID)
 	for _, node := range listed.NodeResults {
 		require.NoError(t, node.Err)
 		require.False(t, node.Unimplemented)
@@ -201,7 +207,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	})
 	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, running.ProxyID, vectors)
 	t.Run("cancel-isolates-control", func(t *testing.T) {
-		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors)
+		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors, counter)
 	})
 }
 
@@ -253,4 +259,1248 @@ func TestCancelRequestsUnknownIDBoundaries(t *testing.T) {
 			require.Empty(t, result.Undetermined)
 		})
 	}
+}
+
+func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client.Client, collection, retiredID string, vectors []entity.Vector) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	const reason = "go sdk mixed batch cancellation"
+	const unknownID = "999999-to03zu-3a2"
+	start := make(chan struct{})
+	calls := make(map[string]<-chan error)
+	for _, offset := range []int{1, 2} {
+		expr := fmt.Sprintf("%s >= -%d", common.DefaultInt64FieldName, offset)
+		finished := make(chan error, 1)
+		calls[expr] = finished
+		go func() {
+			<-start
+			_, err := mc.Search(ctx, client.NewSearchOption(collection, 10, vectors).
+				WithFilter(expr).WithConsistencyLevel(entity.ClStrong))
+			finished <- err
+		}()
+	}
+	close(start)
+
+	var ids []string
+	owners := make(map[int64]bool)
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
+		require.NoError(t, err)
+		for _, node := range listed.NodeResults {
+			require.NoError(t, node.Err)
+			require.False(t, node.Unimplemented)
+		}
+		ids = ids[:0]
+		clear(owners)
+		for _, row := range listed.Requests {
+			if _, ok := calls[row.Expr]; ok {
+				ids = append(ids, row.ID)
+				owners[row.ProxyID] = true
+			}
+		}
+		if len(ids) == len(calls) {
+			break
+		}
+		for expr, finished := range calls {
+			select {
+			case err := <-finished:
+				t.Fatalf("Search %s finished before List captured both targets: %v", expr, err)
+			default:
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Len(t, ids, len(calls))
+	require.NotEqual(t, ids[0], ids[1])
+	require.NotContains(t, ids, retiredID)
+
+	result, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(ids[0], retiredID, unknownID, ids[1]).WithReason(reason))
+	require.NoError(t, err)
+	canceled := make([]string, 0, len(result.Canceled))
+	for _, row := range result.Canceled {
+		canceled = append(canceled, row.ID)
+	}
+	require.ElementsMatch(t, ids, canceled)
+	require.ElementsMatch(t, []string{retiredID, unknownID}, result.NotFound)
+	require.Empty(t, result.Undetermined)
+
+	for expr, finished := range calls {
+		select {
+		case err := <-finished:
+			var coded interface{ Code() int32 }
+			require.Error(t, err, expr)
+			require.True(t, errors.As(err, &coded), "Search error has no server code: %v", err)
+			require.EqualValues(t, 3002, coded.Code())
+			require.ErrorContains(t, err, reason)
+		case <-ctx.Done():
+			t.Fatalf("Canceled Search %s did not exit: %v", expr, ctx.Err())
+		}
+	}
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
+	require.NoError(t, err)
+	for owner := range owners {
+		requireRunningRequestOwnerAnswer(t, listed, owner)
+	}
+	for _, row := range listed.Requests {
+		require.NotContains(t, ids, row.ID)
+	}
+}
+
+// assertRunningSearchCancelIsolation checks two public requests with distinct
+// filters. QueryNode merged-member isolation is covered by
+// TestPruneCanceledDropsCanceledMember and TestPruneCanceledRegroupsWhenOwnerIsCanceled.
+func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *client.Client, collection string, vectors []entity.Vector, counter *runningRequestSearchWireCounter) {
+	t.Helper()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	targetExpr := fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)
+	controlExpr := fmt.Sprintf("%s >= -1", common.DefaultInt64FieldName)
+	search := func(expr string) ([]client.ResultSet, error) {
+		return mc.Search(ctx, client.NewSearchOption(collection, 10, vectors).
+			WithFilter(expr).WithConsistencyLevel(entity.ClStrong))
+	}
+	baseline, err := search(controlExpr)
+	require.NoError(t, err)
+	require.Len(t, baseline, len(vectors))
+	before := counter.sent.Load()
+	type outcome struct {
+		result []client.ResultSet
+		err    error
+	}
+	start := make(chan struct{})
+	calls := make(map[string]chan outcome, 2)
+	for _, expr := range []string{targetExpr, controlExpr} {
+		done := make(chan outcome, 1)
+		calls[expr] = done
+		go func() {
+			<-start
+			result, err := search(expr)
+			done <- outcome{result, err}
+		}()
+	}
+	close(start)
+
+	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
+	list := func() []*entity.RunningRequest {
+		result, err := mc.ListRunningRequests(ctx, option)
+		require.NoError(t, err)
+		require.NotEmpty(t, result.NodeResults)
+		for _, node := range result.NodeResults {
+			require.NoError(t, node.Err)
+			require.False(t, node.Unimplemented)
+		}
+		return result.Requests
+	}
+	ids := make(map[string]string, 2)
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		clear(ids)
+		for _, row := range list() {
+			if _, ok := calls[row.Expr]; ok {
+				require.NotContains(t, ids, row.Expr)
+				require.Equal(t, "Search", row.Type)
+				ids[row.Expr] = row.ID
+			}
+		}
+		for expr, done := range calls {
+			select {
+			case result := <-done:
+				t.Fatalf("Search %s finished before cancellation: %v", expr, result.err)
+			default:
+			}
+		}
+		if len(ids) == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Len(t, ids, 2)
+	require.NotEqual(t, ids[targetExpr], ids[controlExpr])
+	const reason = "isolation"
+	canceled, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(ids[targetExpr]).WithReason(reason))
+	require.NoError(t, err)
+	require.Len(t, canceled.Canceled, 1)
+	require.Equal(t, ids[targetExpr], canceled.Canceled[0].ID)
+	require.Empty(t, canceled.NotFound)
+	require.Empty(t, canceled.Undetermined)
+
+	select {
+	case target := <-calls[targetExpr]:
+		var coded interface{ Code() int32 }
+		require.True(t, errors.As(target.err, &coded))
+		require.EqualValues(t, 3002, coded.Code())
+		require.ErrorContains(t, target.err, reason)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case control := <-calls[controlExpr]:
+		require.NoError(t, control.err)
+		require.Len(t, control.result, len(baseline))
+		for i, hits := range control.result {
+			require.Equal(t, baseline[i].IDs, hits.IDs)
+			require.InDeltaSlice(t, baseline[i].Scores, hits.Scores, 1e-5)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.EqualValues(t, 2, counter.sent.Load()-before, "isolation must send exactly the target and control Search RPCs")
+	for _, row := range list() {
+		require.NotEqual(t, ids[targetExpr], row.ID)
+		require.NotEqual(t, ids[controlExpr], row.ID)
+	}
+}
+
+func TestCancelGoQueryAndHybridSearch(t *testing.T) {
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	queryCalls := &runningRequestSearchWireCounter{methods: []string{"/Query"}}
+	hybridCalls := &runningRequestSearchWireCounter{methods: []string{"/HybridSearch"}}
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(queryCalls), grpc.WithStatsHandler(hybridCalls))
+	app := hp.CreateMilvusClient(ctx, t, cfg)
+	operator := hp.CreateDefaultMilvusClient(ctx, t)
+	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
+	prepare.InsertData(ctx, t, app, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000))
+	prepare.FlushData(ctx, t, app, schema.CollectionName)
+	field := common.DefaultFloatVecFieldName
+	prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{
+		field: index.NewFlatIndex(entity.L2),
+	}))
+	prepare.Load(ctx, t, app, hp.NewLoadParams(schema.CollectionName))
+
+	expr := fmt.Sprintf("%s >= 0", common.DefaultInt64FieldName)
+	t.Run("Query", func(t *testing.T) {
+		const queryLimit = 16384
+		query := func(ctx context.Context, limit int) (client.ResultSet, error) {
+			return app.Query(ctx, client.NewQueryOption(schema.CollectionName).WithFilter(expr).
+				WithOutputFields(common.DefaultInt64FieldName, field).WithLimit(limit).
+				WithConsistencyLevel(entity.ClStrong))
+		}
+		readControl := func() map[int64]entity.FloatVector {
+			t.Helper()
+			control, err := app.Query(ctx, client.NewQueryOption(schema.CollectionName).
+				WithFilter(fmt.Sprintf("%s in [0, 1]", common.DefaultInt64FieldName)).
+				WithOutputFields(common.DefaultInt64FieldName, field).WithConsistencyLevel(entity.ClStrong))
+			require.NoError(t, err)
+			require.Equal(t, 2, control.ResultCount)
+			primary := control.GetColumn(common.DefaultInt64FieldName)
+			vectors, ok := control.GetColumn(field).(*column.ColumnFloatVector)
+			require.True(t, ok)
+			require.Len(t, vectors.Data(), control.ResultCount)
+			ids := make([]int64, control.ResultCount)
+			byID := make(map[int64]entity.FloatVector, control.ResultCount)
+			for i, vector := range vectors.Data() {
+				ids[i], err = primary.GetAsInt64(i)
+				require.NoError(t, err)
+				byID[ids[i]] = vector
+			}
+			require.ElementsMatch(t, []int64{0, 1}, ids)
+			return byID
+		}
+		baseline := readControl()
+		before := queryCalls.sent.Load()
+		cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
+			_, err := query(ctx, queryLimit)
+			return err
+		})
+		require.EqualValues(t, 1, queryCalls.sent.Load()-before, "canceled Query was retransmitted")
+		require.Equal(t, baseline, readControl(), "control vectors changed after Query cancellation")
+	})
+
+	t.Run("HybridSearch", func(t *testing.T) {
+		const nq, topK = 4096, 10
+		vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
+		hybrid := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
+			ann := client.NewAnnRequest(field, topK, inputs...).WithFilter(expr)
+			return app.HybridSearch(ctx, client.NewHybridSearchOption(schema.CollectionName, topK, ann, ann).
+				WithReranker(client.NewRRFReranker()).WithConsistencyLevel(entity.ClStrong))
+		}
+		baseline, err := hybrid(ctx, vectors[:1])
+		require.NoError(t, err)
+		require.Len(t, baseline, 1)
+		require.Equal(t, topK, baseline[0].ResultCount)
+		before := hybridCalls.sent.Load()
+		cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "HybridSearch", expr, 2*nq, topK, func(ctx context.Context) error {
+			_, err := hybrid(ctx, vectors)
+			return err
+		})
+		require.EqualValues(t, 1, hybridCalls.sent.Load()-before, "canceled HybridSearch was retransmitted")
+		control, err := hybrid(ctx, vectors[:1])
+		require.NoError(t, err)
+		require.Len(t, control, 1)
+		require.Equal(t, baseline[0].IDs, control[0].IDs)
+		require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
+	})
+}
+
+func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, collection, kind, expr string, nq, topK int, call func(context.Context) error) {
+	t.Helper()
+	callCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	finished := make(chan error, 1)
+	go func() { finished <- call(callCtx) }()
+	list := func() []*entity.RunningRequest {
+		result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
+		require.NoError(t, err)
+		require.NotEmpty(t, result.NodeResults)
+		for _, node := range result.NodeResults {
+			require.NoError(t, node.Err)
+			require.False(t, node.Unimplemented)
+		}
+		return result.Requests
+	}
+	var row *entity.RunningRequest
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		select {
+		case err := <-finished:
+			t.Fatalf("%s completed before List captured it: %v", kind, err)
+		default:
+		}
+		records := list()
+		if len(records) > 0 {
+			require.Len(t, records, 1)
+			row = records[0]
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	require.NotNil(t, row, "List did not capture %s", kind)
+	require.Equal(t, kind, row.Type)
+	require.Equal(t, collection, row.CollectionName)
+	require.Equal(t, expr, row.Expr)
+	require.Positive(t, row.ProxyID)
+	require.Equal(t, "default", row.DBName)
+	require.NotEmpty(t, row.ClientAddr)
+	require.False(t, row.StartTime.IsZero())
+	require.GreaterOrEqual(t, row.Elapsed, time.Duration(0))
+	require.GreaterOrEqual(t, row.Queued, time.Duration(0))
+	require.LessOrEqual(t, row.Queued, row.Elapsed)
+	require.Contains(t, []string{"Queued", "Running"}, row.State)
+	for _, task := range row.TaskIDs {
+		require.Positive(t, task)
+	}
+	require.True(t, row.Cancellable)
+	if nq > 0 || kind == "Query" {
+		require.EqualValues(t, nq, row.NQ)
+	}
+	if topK > 0 {
+		require.EqualValues(t, topK, row.TopK)
+	}
+
+	reason := "go dql cancellation " + common.GenRandomString("rr", 8) + "\n第二行取消原因"
+	result, err := operator.CancelRequests(ctx, client.NewCancelRequestsOption(row.ID).WithReason(reason))
+	require.NoError(t, err)
+	require.Len(t, result.Canceled, 1)
+	require.Equal(t, row.ID, result.Canceled[0].ID)
+	snapshot := result.Canceled[0]
+	require.Equal(t, row.ProxyID, snapshot.ProxyID)
+	require.Equal(t, row.Type, snapshot.Type)
+	require.Equal(t, row.DBName, snapshot.DBName)
+	require.Equal(t, row.CollectionName, snapshot.CollectionName)
+	require.Equal(t, row.User, snapshot.User)
+	require.Equal(t, row.Expr, snapshot.Expr)
+	require.Equal(t, row.NQ, snapshot.NQ)
+	require.Equal(t, row.TopK, snapshot.TopK)
+	require.Equal(t, row.StartTime, snapshot.StartTime)
+	require.Empty(t, result.NotFound)
+	require.Empty(t, result.Undetermined)
+	select {
+	case err := <-finished:
+		var coded interface{ Code() int32 }
+		require.ErrorContains(t, err, reason)
+		require.True(t, errors.As(err, &coded), "DQL error has no server code: %v", err)
+		require.EqualValues(t, 3002, coded.Code())
+	case <-time.After(60 * time.Second):
+		t.Fatalf("%s did not exit after cancellation", kind)
+	}
+	require.Empty(t, list())
+}
+
+func TestCancelGoExternalSearchAndQuery(t *testing.T) {
+	const dim, nq, rowsPerFile, files = 512, 16384, 4000, 10
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	app := hp.CreateDefaultMilvusClient(ctx, t)
+	operator := hp.CreateDefaultMilvusClient(ctx, t)
+	storeConfig := getMinIOConfig()
+	store, err := newMinIOClient(storeConfig)
+	require.NoError(t, err)
+	exists, err := store.BucketExists(ctx, storeConfig.bucket)
+	if err != nil || !exists {
+		t.Skipf("MinIO bucket %q is unavailable", storeConfig.bucket)
+	}
+
+	name := common.GenRandomString("rr_external", 10)
+	prefix := "external-e2e-test/" + name
+	t.Cleanup(func() { cleanupMinIOPrefix(context.Background(), store, storeConfig.bucket, prefix+"/") })
+	for i := 0; i < files; i++ {
+		data, err := generateParquetBytes(externalDataSchemaBasic, rowsPerFile, int64(i*rowsPerFile), dim)
+		require.NoError(t, err)
+		uploadParquetToMinIO(ctx, t, store, storeConfig.bucket, fmt.Sprintf("%s/chunk-%d.parquet", prefix, i), data)
+	}
+	schema := entity.NewSchema().WithName(name).
+		WithExternalSource(extTestURI(storeConfig, prefix)).WithExternalSpec(extTestSpec(storeConfig, "parquet")).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithExternalField("id")).
+		WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).
+			WithDim(dim).WithExternalField("embedding"))
+	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema)))
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		require.NoError(t, app.DropCollection(cleanup, client.NewDropCollectionOption(name)))
+	})
+	refreshAndWait(ctx, t, app, name)
+	idx, err := app.CreateIndex(ctx, client.NewCreateIndexOption(name, "embedding", index.NewFlatIndex(entity.L2)))
+	require.NoError(t, err)
+	require.NoError(t, idx.Await(ctx))
+	load, err := app.LoadCollection(ctx, client.NewLoadCollectionOption(name))
+	require.NoError(t, err)
+	require.NoError(t, load.Await(ctx))
+
+	const expr = "id >= 0"
+	vector := make(entity.FloatVector, dim)
+	for i := range vector {
+		vector[i] = float32(i) // The existing Parquet generator's vector for id=0.
+	}
+	t.Run("Search", func(t *testing.T) {
+		input := make([]entity.Vector, nq)
+		for i := range input {
+			input[i] = vector
+		}
+		search := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
+			return app.Search(ctx, client.NewSearchOption(name, 1, inputs).WithANNSField("embedding").
+				WithFilter(expr).WithOutputFields("id"))
+		}
+		verify := func() {
+			results, err := search(ctx, input[:1])
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, 1, results[0].ResultCount)
+			id, err := results[0].GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Zero(t, id)
+			require.InDelta(t, 0.0, results[0].Scores[0], 1e-5)
+		}
+		verify()
+		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
+			_, err := search(ctx, input)
+			return err
+		})
+		verify()
+	})
+
+	t.Run("Query", func(t *testing.T) {
+		query := func(ctx context.Context, filter string, limit int) (client.ResultSet, error) {
+			return app.Query(ctx, client.NewQueryOption(name).WithFilter(filter).WithLimit(limit).
+				WithOutputFields("id", "embedding"))
+		}
+		verify := func() {
+			result, err := query(ctx, "id == 0", 1)
+			require.NoError(t, err)
+			require.Equal(t, 1, result.ResultCount)
+			id, err := result.GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Zero(t, id)
+			embedding, ok := result.GetColumn("embedding").(*column.ColumnFloatVector)
+			require.True(t, ok)
+			require.Equal(t, []entity.FloatVector{vector}, embedding.Data())
+		}
+		verify()
+		const queryLimit = 16000
+		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
+			_, err := query(ctx, expr, queryLimit)
+			return err
+		})
+		verify()
+	})
+}
+
+func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
+	const nq, topK, rows = 16384, 10, 100000
+	tests := []struct {
+		name       string
+		fields     hp.CollectionFieldsType
+		field      string
+		vectorType entity.FieldType
+		index      index.Index
+		params     index.AnnParam
+	}{
+		{
+			"ivf-flat", hp.Int64Vec, common.DefaultFloatVecFieldName, entity.FieldTypeFloatVector,
+			index.NewIvfFlatIndex(entity.L2, 128), index.NewIvfAnnParam(128),
+		},
+		{
+			"binary", hp.VarcharBinary, common.DefaultBinaryVecFieldName, entity.FieldTypeBinaryVector,
+			index.NewBinFlatIndex(entity.HAMMING), nil,
+		},
+		{
+			"sparse", hp.Int64VarcharSparseVec, common.DefaultSparseVecFieldName, entity.FieldTypeSparseVector,
+			index.NewSparseInvertedIndex(entity.IP, 0), nil,
+		},
+		{
+			"bm25", hp.FullTextSearch, common.DefaultTextSparseVecFieldName, entity.FieldTypeNone,
+			index.NewSparseInvertedIndex(entity.BM25, 0), nil,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+			app := hp.CreateDefaultMilvusClient(ctx, t)
+			operator := hp.CreateDefaultMilvusClient(ctx, t)
+			fields := hp.TNewFieldsOption()
+			schemaOptions := hp.TNewSchemaOption()
+			insert := hp.TNewDataOption().TWithNb(rows)
+			if test.name == "bm25" {
+				fields.TWithAnalyzerParams(map[string]any{"tokenizer": "standard"})
+				schemaOptions.TWithFunction(hp.TNewBM25Function(common.DefaultTextFieldName, test.field))
+				texts := make([]string, rows)
+				for i := range texts {
+					if i%2 == 0 {
+						texts[i] = "running request cancellation"
+					} else {
+						texts[i] = "running request cancellation search"
+					}
+				}
+				insert.TWithTextData(texts)
+			}
+			prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app,
+				hp.NewCreateCollectionParams(test.fields), fields, schemaOptions)
+			prepare.InsertData(ctx, t, app, hp.NewInsertParams(schema), insert)
+			prepare.FlushData(ctx, t, app, schema.CollectionName)
+			prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).
+				TWithFieldIndex(map[string]index.Index{test.field: test.index}))
+			prepare.Load(ctx, t, app, hp.NewLoadParams(schema.CollectionName))
+
+			var query entity.Vector
+			if test.name == "bm25" {
+				query = entity.Text("running request cancellation")
+			} else {
+				query = hp.GenSearchVectors(1, common.DefaultDim, test.vectorType)[0]
+			}
+			vectors := make([]entity.Vector, nq)
+			for i := range vectors {
+				vectors[i] = query
+			}
+
+			search := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
+				opt := client.NewSearchOption(schema.CollectionName, topK, inputs).
+					WithANNSField(test.field).WithConsistencyLevel(entity.ClStrong)
+				if test.params != nil {
+					opt.WithAnnParam(test.params)
+				}
+				return app.Search(ctx, opt)
+			}
+			baseline, err := search(ctx, vectors[:1])
+			require.NoError(t, err)
+			require.Len(t, baseline, 1)
+			require.Equal(t, topK, baseline[0].ResultCount)
+			require.Len(t, baseline[0].Scores, topK)
+
+			cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "Search", "", nq, topK, func(ctx context.Context) error {
+				_, err := search(ctx, vectors)
+				return err
+			})
+
+			actual, err := search(ctx, vectors[:1])
+			require.NoError(t, err)
+			require.Len(t, actual, 1)
+			require.Equal(t, topK, actual[0].ResultCount)
+			require.InDeltaSlice(t, baseline[0].Scores, actual[0].Scores, 1e-5)
+			// Binary and text scores can tie. Verify unique IDs and keep
+			// every baseline hit whose score is better than the cutoff.
+			actualIDs := make(map[any]float32, topK)
+			for i := 0; i < topK; i++ {
+				id, err := actual[0].IDs.Get(i)
+				require.NoError(t, err)
+				actualIDs[id] = actual[0].Scores[i]
+			}
+			require.Len(t, actualIDs, topK)
+			descending := test.name == "sparse" || test.name == "bm25"
+			for i := 1; i < len(actual[0].Scores); i++ {
+				if descending {
+					require.GreaterOrEqual(t, actual[0].Scores[i-1], actual[0].Scores[i])
+				} else {
+					require.LessOrEqual(t, actual[0].Scores[i-1], actual[0].Scores[i])
+				}
+			}
+			baselineIDs := make(map[any]float32, topK)
+			for i := 0; i < topK; i++ {
+				id, err := baseline[0].IDs.Get(i)
+				require.NoError(t, err)
+				baselineIDs[id] = baseline[0].Scores[i]
+			}
+			for id, score := range actualIDs {
+				if expected, ok := baselineIDs[id]; ok {
+					require.InDelta(t, expected, score, 1e-5, "score for ID %v", id)
+					continue
+				}
+				require.InDelta(t, baseline[0].Scores[topK-1], score, 1e-5, "cutoff score for ID %v", id)
+				literal := fmt.Sprint(id)
+				if value, ok := id.(string); ok {
+					literal = strconv.Quote(value)
+				}
+				opt := client.NewSearchOption(schema.CollectionName, 1, vectors[:1]).
+					WithANNSField(test.field).WithFilter(fmt.Sprintf("%s in [%s]", schema.PKField().Name, literal)).
+					WithConsistencyLevel(entity.ClStrong)
+				if test.params != nil {
+					opt.WithAnnParam(test.params)
+				}
+				candidates, err := app.Search(ctx, opt)
+				require.NoError(t, err)
+				require.Len(t, candidates, 1)
+				require.Equal(t, 1, candidates[0].ResultCount)
+				got, err := candidates[0].IDs.Get(0)
+				require.NoError(t, err)
+				require.Equal(t, id, got)
+				require.InDelta(t, baseline[0].Scores[topK-1], candidates[0].Scores[0], 1e-5)
+			}
+			for i, distance := range baseline[0].Scores {
+				if distance != baseline[0].Scores[topK-1] {
+					id, err := baseline[0].IDs.Get(i)
+					require.NoError(t, err)
+					require.Contains(t, actualIDs, id)
+				}
+			}
+		})
+	}
+}
+
+func TestCancelGoIteratorBatch(t *testing.T) {
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	rpcCalls := &runningRequestSearchWireCounter{methods: []string{"/Search", "/Query"}}
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(rpcCalls))
+	app := hp.CreateMilvusClient(ctx, t, cfg)
+	operator := hp.CreateDefaultMilvusClient(ctx, t)
+	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
+	prepare.InsertData(ctx, t, app, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000))
+	prepare.FlushData(ctx, t, app, schema.CollectionName)
+	pk, field := common.DefaultInt64FieldName, common.DefaultFloatVecFieldName
+	prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{
+		field: index.NewFlatIndex(entity.L2),
+	}))
+	prepare.Load(ctx, t, app, hp.NewLoadParams(schema.CollectionName))
+	name := schema.CollectionName
+	expr := fmt.Sprintf("%s >= 0", pk)
+
+	t.Run("search", func(t *testing.T) {
+		vector := hp.GenSearchVectors(1, common.DefaultDim, entity.FieldTypeFloatVector)[0]
+		newIterator := func(mc *client.Client) client.SearchIterator {
+			opt := client.NewSearchIteratorOption(name, vector).
+				WithANNSField(field).WithFilter(expr).WithBatchSize(8192).WithIteratorLimit(24576)
+			it, err := mc.SearchIterator(ctx, opt)
+			require.NoError(t, err)
+			return it
+		}
+		baseline := newIterator(operator.Client)
+		expectedFirst, err := baseline.Next(ctx)
+		require.NoError(t, err)
+		expectedNext, err := baseline.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 8192, expectedFirst.ResultCount)
+		require.Equal(t, 8192, expectedNext.ResultCount)
+		checkPage := func(actual, expected client.ResultSet) {
+			t.Helper()
+			require.Equal(t, 8192, actual.ResultCount)
+			require.Equal(t, expected.IDs, actual.IDs)
+			require.InDeltaSlice(t, expected.Scores, actual.Scores, 1e-5)
+			for i := 0; i < actual.ResultCount; i++ {
+				id, err := actual.IDs.GetAsInt64(i)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, id, int64(0))
+			}
+		}
+		target := newIterator(app.Client)
+		control := newIterator(operator.Client)
+		first, err := control.Next(ctx)
+		require.NoError(t, err)
+		checkPage(first, expectedFirst)
+
+		before := rpcCalls.sent.Load()
+		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, 0, 0, func(ctx context.Context) error {
+			_, err := target.Next(ctx)
+			return err
+		})
+
+		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
+		next, err := control.Next(ctx)
+		require.NoError(t, err)
+		checkPage(next, expectedNext)
+		assertIteratorBatchesDisjoint(t, first.IDs, next.IDs)
+	})
+
+	t.Run("query", func(t *testing.T) {
+		newIterator := func(mc *client.Client) client.QueryIterator {
+			opt := client.NewQueryIteratorOption(name).WithFilter(expr).
+				WithBatchSize(16384).WithIteratorLimit(49152).WithOutputFields(pk, field)
+			it, err := mc.QueryIterator(ctx, opt)
+			require.NoError(t, err)
+			return it
+		}
+		target := newIterator(app.Client)
+		control := newIterator(operator.Client)
+
+		// Go QueryIterator caches its initial server response. Consume it
+		// before observing and canceling the next actual Query RPC.
+		initial, err := target.Next(ctx)
+		require.NoError(t, err)
+		initialIDs := initial.GetColumn(pk)
+		require.NotNil(t, initialIDs)
+		require.Equal(t, 16384, initialIDs.Len())
+		last, err := initialIDs.GetAsInt64(initialIDs.Len() - 1)
+		require.NoError(t, err)
+		secondExpr := fmt.Sprintf("(%s) and %s > %d", expr, pk, last)
+		first, err := control.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, initialIDs.Len(), first.ResultCount)
+
+		baseline := newIterator(operator.Client)
+		_, err = baseline.Next(ctx)
+		require.NoError(t, err)
+		expected, err := baseline.Next(ctx)
+		require.NoError(t, err)
+		expectedIDs := expected.GetColumn(pk)
+		require.NotNil(t, expectedIDs)
+		require.Equal(t, 16384, expectedIDs.Len())
+
+		before := rpcCalls.sent.Load()
+		cancelGoDQL(t, ctx, operator.Client, name, "Query", secondExpr, 0, 0, func(ctx context.Context) error {
+			_, err := target.Next(ctx)
+			return err
+		})
+
+		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
+		next, err := control.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 16384, next.ResultCount)
+		nextIDs := next.GetColumn(pk)
+		assertIteratorBatchesDisjoint(t, first.GetColumn(pk), nextIDs)
+		require.Equal(t, expectedIDs.Len(), nextIDs.Len())
+		expectedVectors, ok := expected.GetColumn(field).(*column.ColumnFloatVector)
+		require.True(t, ok, "baseline second page is missing float vectors")
+		nextVectors, ok := next.GetColumn(field).(*column.ColumnFloatVector)
+		require.True(t, ok, "control second page is missing float vectors")
+		require.Equal(t, expectedIDs.Len(), expectedVectors.Len())
+		require.Equal(t, nextIDs.Len(), nextVectors.Len())
+		for i := 0; i < expectedIDs.Len(); i++ {
+			expectedID, err := expectedIDs.GetAsInt64(i)
+			require.NoError(t, err)
+			actualID, err := nextIDs.GetAsInt64(i)
+			require.NoError(t, err)
+			require.Equal(t, expectedID, actualID, "second-page primary key at row %d", i)
+			require.Equal(t, expectedVectors.Data()[i], nextVectors.Data()[i], "second-page vector for primary key %d", actualID)
+		}
+	})
+}
+
+func assertIteratorBatchesDisjoint(t *testing.T, first, second column.Column) {
+	t.Helper()
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.Positive(t, first.Len())
+	require.Positive(t, second.Len())
+	seen := make(map[int64]struct{}, first.Len()+second.Len())
+	for _, batch := range []column.Column{first, second} {
+		for i := 0; i < batch.Len(); i++ {
+			id, err := batch.GetAsInt64(i)
+			require.NoError(t, err)
+			_, duplicate := seen[id]
+			require.False(t, duplicate, "duplicate primary key %v across iterator batches", id)
+			seen[id] = struct{}{}
+		}
+	}
+}
+
+func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
+	const dim, rows, batch, nq = 128, 40000, 1000, 16384
+	for _, variant := range []string{"mmap", "nullable", "add-field"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+			app := hp.CreateDefaultMilvusClient(ctx, t)
+			operator := hp.CreateDefaultMilvusClient(ctx, t)
+			name := common.GenRandomString("rr_schema", 10)
+			schema := entity.NewSchema().WithName(name).
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+				WithField(entity.NewField().WithName("vector").WithDataType(entity.FieldTypeFloatVector).WithDim(dim))
+			if variant == "nullable" {
+				schema.WithField(entity.NewField().WithName("extra").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+			}
+			require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+				WithConsistencyLevel(entity.ClStrong)))
+			t.Cleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				require.NoError(t, app.DropCollection(cleanupCtx, client.NewDropCollectionOption(name)))
+			})
+
+			var probe entity.FloatVector
+			var expectedID int64
+			expectedDistance := 0.0
+			if variant == "nullable" {
+				expectedDistance = math.Inf(1)
+			}
+			for start := 0; start < rows; start += batch {
+				ids := make([]int64, batch)
+				vectors := make([][]float32, batch)
+				for i := range ids {
+					ids[i] = int64(start + i)
+					vectors[i] = common.GenFloatVector(dim)
+				}
+				if start == 0 {
+					probe = entity.FloatVector(vectors[0])
+					if variant == "nullable" {
+						probe = entity.FloatVector(vectors[1])
+					}
+				}
+				insert := client.NewColumnBasedInsertOption(name).WithInt64Column("id", ids).
+					WithFloatVectorColumn("vector", dim, vectors)
+				if variant == "nullable" {
+					valid := make([]bool, batch)
+					values := make([]int64, 0, batch/2)
+					for i, id := range ids {
+						if id%2 != 0 {
+							valid[i] = true
+							values = append(values, id)
+							continue
+						}
+						var distance float64
+						for d, value := range vectors[i] {
+							delta := float64(value) - float64(probe[d])
+							distance += delta * delta
+						}
+						if distance < expectedDistance {
+							expectedID, expectedDistance = id, distance
+						}
+					}
+					extra, err := column.NewNullableColumnInt64("extra", values, valid)
+					require.NoError(t, err)
+					insert.WithColumns(extra)
+				}
+				result, err := app.Insert(ctx, insert)
+				require.NoError(t, err)
+				require.EqualValues(t, batch, result.InsertCount)
+			}
+			flush, err := app.Flush(ctx, client.NewFlushOption(name))
+			require.NoError(t, err)
+			require.NoError(t, flush.Await(ctx))
+			switch variant {
+			case "mmap":
+				require.NoError(t, app.AlterCollectionProperties(ctx,
+					client.NewAlterCollectionPropertiesOption(name).WithProperty("mmap.enabled", true)))
+				current, err := app.DescribeCollection(ctx, client.NewDescribeCollectionOption(name))
+				require.NoError(t, err)
+				require.Equal(t, "true", current.Properties["mmap.enabled"])
+			case "add-field":
+				extra := entity.NewField().WithName("extra").WithDataType(entity.FieldTypeInt64).
+					WithNullable(true).WithDefaultValueLong(7)
+				require.NoError(t, app.AddCollectionField(ctx, client.NewAddCollectionFieldOption(name, extra)))
+			}
+			idx, err := app.CreateIndex(ctx, client.NewCreateIndexOption(name, "vector", index.NewFlatIndex(entity.L2)))
+			require.NoError(t, err)
+			require.NoError(t, idx.Await(ctx))
+			load, err := app.LoadCollection(ctx, client.NewLoadCollectionOption(name))
+			require.NoError(t, err)
+			require.NoError(t, load.Await(ctx))
+
+			expr := "id >= 0"
+			if variant == "nullable" {
+				expr += " and extra is null"
+			}
+			search := func(ctx context.Context, vectors []entity.Vector, filter string) ([]client.ResultSet, error) {
+				opt := client.NewSearchOption(name, 1, vectors).WithANNSField("vector").
+					WithFilter(filter).WithConsistencyLevel(entity.ClStrong)
+				if variant != "mmap" {
+					opt.WithOutputFields("extra")
+				}
+				return app.Search(ctx, opt)
+			}
+			verify := func() {
+				result, err := search(ctx, []entity.Vector{probe}, expr)
+				require.NoError(t, err)
+				require.Len(t, result, 1)
+				require.Equal(t, 1, result[0].ResultCount)
+				require.Len(t, result[0].Scores, 1)
+				tolerance := 1e-5
+				if variant == "nullable" {
+					// The server accumulates squared L2 using float32 arithmetic.
+					tolerance = 1e-3
+				}
+				require.InDelta(t, expectedDistance, result[0].Scores[0], tolerance)
+				id, err := result[0].IDs.GetAsInt64(0)
+				require.NoError(t, err)
+				require.Equal(t, expectedID, id)
+				if variant == "nullable" {
+					null, err := result[0].GetColumn("extra").IsNull(0)
+					require.NoError(t, err)
+					require.True(t, null)
+				}
+				if variant == "add-field" {
+					value, err := result[0].GetColumn("extra").GetAsInt64(0)
+					require.NoError(t, err)
+					require.EqualValues(t, 7, value)
+				}
+			}
+
+			if variant == "nullable" {
+				// Without the filter, the probe matches its own non-NULL row.
+				unfiltered, err := search(ctx, []entity.Vector{probe}, "")
+				require.NoError(t, err)
+				require.Len(t, unfiltered, 1)
+				require.Equal(t, 1, unfiltered[0].ResultCount)
+				id, err := unfiltered[0].IDs.GetAsInt64(0)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, id)
+				require.NotEqual(t, expectedID, id)
+				require.InDelta(t, 0, unfiltered[0].Scores[0], 1e-5)
+			}
+
+			verify()
+			vectors := hp.GenSearchVectors(nq, dim, entity.FieldTypeFloatVector)
+			cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
+				_, err := search(ctx, vectors, expr)
+				return err
+			})
+			verify()
+		})
+	}
+}
+
+func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
+	const rows, dim, topK = 20000, 32, 10
+	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
+	app := hp.CreateDefaultMilvusClient(ctx, t)
+	operator := hp.CreateDefaultMilvusClient(ctx, t)
+	name := common.GenRandomString("rr_struct", 10)
+	structSchema := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("value").WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).WithDim(dim))
+	schema := entity.NewSchema().WithName(name).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("chunks").WithDataType(entity.FieldTypeArray).
+			WithElementType(entity.FieldTypeStruct).WithMaxCapacity(2).WithStructSchema(structSchema))
+	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+		WithConsistencyLevel(entity.ClStrong)))
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		require.NoError(t, app.DropCollection(cleanupCtx, client.NewDropCollectionOption(name)))
+	})
+
+	for start := 0; start < rows; start += 1000 {
+		ids := make([]int64, 1000)
+		chunks := make([]map[string]any, len(ids))
+		for i := range ids {
+			id := int64(start + i)
+			ids[i] = id
+			chunks[i] = map[string]any{
+				"value":     []int64{id % 2, id % 2},
+				"embedding": [][]float32{common.GenFloatVector(dim), common.GenFloatVector(dim)},
+			}
+		}
+		result, err := app.Insert(ctx, client.NewColumnBasedInsertOption(name).
+			WithInt64Column("id", ids).WithStructArrayColumn("chunks", structSchema, chunks))
+		require.NoError(t, err)
+		require.EqualValues(t, len(ids), result.InsertCount)
+	}
+	flush, err := app.Flush(ctx, client.NewFlushOption(name))
+	require.NoError(t, err)
+	require.NoError(t, flush.Await(ctx))
+	indexTask, err := app.CreateIndex(ctx, client.NewCreateIndexOption(name, "chunks[embedding]",
+		index.NewHNSWIndex(entity.MaxSimCosine, 8, 64)))
+	require.NoError(t, err)
+	require.NoError(t, indexTask.Await(ctx))
+	load, err := app.LoadCollection(ctx, client.NewLoadCollectionOption(name))
+	require.NoError(t, err)
+	require.NoError(t, load.Await(ctx))
+
+	const expr = "MATCH_ANY(chunks, $[value] == 0)"
+	t.Run("Search", func(t *testing.T) {
+		const nq = 2048
+		embedding := entity.FloatVectorArray{entity.FloatVector(common.GenFloatVector(dim))}
+		vectors := make([]entity.Vector, nq)
+		for i := range vectors {
+			vectors[i] = embedding
+		}
+		search := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
+			return app.Search(ctx, client.NewSearchOption(name, topK, inputs).
+				WithANNSField("chunks[embedding]").WithFilter(expr).
+				WithSearchParam("ef", "64").WithConsistencyLevel(entity.ClStrong))
+		}
+		baseline, err := search(ctx, vectors[:1])
+		require.NoError(t, err)
+		require.Len(t, baseline, 1)
+		require.Equal(t, topK, baseline[0].ResultCount)
+		for i := 0; i < topK; i++ {
+			id, err := baseline[0].IDs.GetAsInt64(i)
+			require.NoError(t, err)
+			require.Zero(t, id%2)
+		}
+		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, topK, func(ctx context.Context) error {
+			_, err := search(ctx, vectors)
+			return err
+		})
+		actual, err := search(ctx, vectors[:1])
+		require.NoError(t, err)
+		require.Len(t, actual, 1)
+		require.Equal(t, baseline[0].IDs, actual[0].IDs)
+		require.InDeltaSlice(t, baseline[0].Scores, actual[0].Scores, 1e-5)
+	})
+
+	t.Run("Query", func(t *testing.T) {
+		query := func(ctx context.Context, filter string, limit int) (client.ResultSet, error) {
+			return app.Query(ctx, client.NewQueryOption(name).WithFilter(filter).WithLimit(limit).
+				WithOutputFields("id", "chunks").WithConsistencyLevel(entity.ClStrong))
+		}
+		verify := func() any {
+			result, err := query(ctx, "id == 0 and "+expr, 1)
+			require.NoError(t, err)
+			require.Equal(t, 1, result.ResultCount)
+			id, err := result.GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Zero(t, id)
+			nested, err := result.GetColumn("chunks").Get(0)
+			require.NoError(t, err)
+			chunks, ok := nested.(map[string]any)
+			require.True(t, ok, "unexpected StructArray result: %T", nested)
+			require.Equal(t, []int64{0, 0}, chunks["value"])
+			require.Len(t, chunks["embedding"], 2)
+			embeddings := reflect.ValueOf(chunks["embedding"])
+			for i := 0; i < embeddings.Len(); i++ {
+				require.Len(t, embeddings.Index(i).Interface(), dim)
+			}
+			return chunks
+		}
+		baseline := verify()
+		const queryLimit = rows / 2
+		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
+			_, err := query(ctx, expr, queryLimit)
+			return err
+		})
+		require.Equal(t, baseline, verify())
+	})
+}
+
+func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.Client, first *entity.RunningRequest, submitted, firstBegin, firstEnd time.Time) {
+	t.Helper()
+	skew := 5 * time.Second
+	if configured := os.Getenv("MILVUS_CLOCK_SKEW_MAX_MS"); configured != "" {
+		ms, err := strconv.Atoi(configured)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, ms, 0)
+		require.LessOrEqual(t, ms, 60000)
+		skew = time.Duration(ms) * time.Millisecond
+	}
+	require.Equal(t, "default", first.DBName)
+	require.NotEmpty(t, first.ClientAddr)
+	require.Regexp(t, "^[0-9a-f]{32}$", first.TraceID)
+	require.NotEmpty(t, first.TaskIDs)
+	for _, id := range first.TaskIDs {
+		require.Positive(t, id)
+	}
+	require.False(t, first.StartTime.Before(submitted.Add(-skew)))
+	require.False(t, first.StartTime.After(firstEnd.Add(skew)))
+	require.InDelta(t, firstEnd.Sub(first.StartTime).Milliseconds(), first.Elapsed.Milliseconds(),
+		float64((skew + firstEnd.Sub(firstBegin) + 100*time.Millisecond).Milliseconds()))
+
+	time.Sleep(200 * time.Millisecond)
+	nextBegin := time.Now()
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(first.CollectionName).WithUser(first.User))
+	nextEnd := time.Now()
+	require.NoError(t, err)
+	require.Len(t, listed.Requests, 1)
+	next := listed.Requests[0]
+	require.Equal(t, first.ID, next.ID)
+	require.Equal(t, first.StartTime, next.StartTime)
+	require.Equal(t, first.ProxyID, next.ProxyID)
+	require.Equal(t, first.ClientAddr, next.ClientAddr)
+	require.Equal(t, first.Expr, next.Expr)
+	require.Equal(t, first.TraceID, next.TraceID)
+	require.Equal(t, first.Queued, next.Queued)
+	require.Subset(t, next.TaskIDs, first.TaskIDs)
+	delta := next.Elapsed - first.Elapsed
+	require.Positive(t, delta)
+	require.GreaterOrEqual(t, delta, nextBegin.Sub(firstEnd)-10*time.Millisecond)
+	require.LessOrEqual(t, delta, nextEnd.Sub(firstBegin)+10*time.Millisecond)
+}
+
+// assertRunningSearchFilters checks the live record using the same endpoint as
+// Search, so Go CI can exercise the contract on either deployment shape.
+func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Client, running *entity.RunningRequest) {
+	t.Helper()
+	require.NotEmpty(t, running.DBName)
+	require.Positive(t, running.ProxyID)
+	require.False(t, running.StartTime.IsZero())
+	require.GreaterOrEqual(t, running.Elapsed, time.Duration(0))
+	require.GreaterOrEqual(t, running.Queued, time.Duration(0))
+	require.LessOrEqual(t, running.Queued, running.Elapsed)
+	threshold := running.Elapsed.Truncate(time.Millisecond)
+	if threshold < time.Millisecond {
+		threshold = time.Millisecond
+	}
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+		WithCollectionName(running.CollectionName).WithDBName(running.DBName).
+		WithUser(running.User).WithMinElapsed(threshold))
+	require.NoError(t, err)
+	require.Len(t, listed.Requests, 1)
+	current := listed.Requests[0]
+	require.Equal(t, running.ID, current.ID)
+	require.Equal(t, running.StartTime, current.StartTime)
+	require.GreaterOrEqual(t, current.Elapsed, threshold)
+
+	missing := "missing_" + common.GenRandomString("rr", 8)
+	for _, test := range []struct {
+		name   string
+		option client.ListRunningRequestsOption
+	}{
+		{"database", client.NewListRunningRequestsOption().WithDBName(missing).WithCollectionName(running.CollectionName)},
+		{"collection", client.NewListRunningRequestsOption().WithDBName(running.DBName).WithCollectionName(missing)},
+		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
+		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
+		{"elapsed-large", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1_000_000_000 * time.Millisecond)},
+		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1<<63 - 1)},
+	} {
+		excluded, err := mc.ListRunningRequests(ctx, test.option)
+		require.NoError(t, err, test.name)
+		requireRunningRequestOwnerAnswer(t, excluded, running.ProxyID)
+		for _, node := range excluded.NodeResults {
+			require.NoError(t, node.Err, test.name)
+			require.False(t, node.Unimplemented, test.name)
+		}
+		require.Empty(t, excluded.Requests, test.name)
+	}
+	for _, duration := range []time.Duration{-time.Millisecond, 0} {
+		current, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
+			WithCollectionName(running.CollectionName).WithMinElapsed(duration))
+		require.NoError(t, err)
+		require.Len(t, current.Requests, 1, "live target must survive both excluded elapsed checks")
+		require.Equal(t, running.ID, current.Requests[0].ID)
+	}
+}
+
+type runningRequestSearchWireCounter struct {
+	sent    atomic.Int32
+	methods []string
+}
+
+type runningRequestSearchWireKey struct {
+	counter *runningRequestSearchWireCounter
+}
+
+func (c *runningRequestSearchWireCounter) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	methods := c.methods
+	if len(methods) == 0 {
+		methods = []string{"/Search"}
+	}
+	matched := false
+	for _, method := range methods {
+		matched = matched || strings.HasSuffix(info.FullMethodName, method)
+	}
+	return context.WithValue(ctx, runningRequestSearchWireKey{counter: c}, matched)
+}
+
+func (c *runningRequestSearchWireCounter) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	search, _ := ctx.Value(runningRequestSearchWireKey{counter: c}).(bool)
+	if _, sent := event.(*stats.OutHeader); search && sent {
+		c.sent.Add(1)
+	}
+}
+
+func (*runningRequestSearchWireCounter) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (*runningRequestSearchWireCounter) HandleConn(context.Context, stats.ConnStats) {}
+
+func checkRunningExpressionBoundaries(t *testing.T, ctx context.Context, mc *client.Client, collection string, proxyID int64, vectors []entity.Vector) {
+	t.Helper()
+	prefix := common.DefaultInt64FieldName + " >= 0"
+	for _, tc := range []struct {
+		name     string
+		expr     string
+		expected string
+	}{
+		{"255", fmt.Sprintf("%-255s", prefix), fmt.Sprintf("%-255s", prefix)},
+		{"256", fmt.Sprintf("%-256s", prefix), fmt.Sprintf("%-256s", prefix)},
+		{"257", fmt.Sprintf("%-257s", prefix), fmt.Sprintf("%-256s", prefix)},
+	} {
+		t.Run("expression-"+tc.name, func(t *testing.T) {
+			checkRunningExpression(t, ctx, mc, collection, proxyID, vectors, tc.expr, tc.expected)
+		})
+	}
+	for _, offset := range []int{254, 255} {
+		t.Run(fmt.Sprintf("expression-utf8-at-%d", offset), func(t *testing.T) {
+			before := fmt.Sprintf("%-*s", offset-1, prefix+" and ") + `"`
+			expr := before + `你" == "你"`
+			checkRunningExpression(t, ctx, mc, collection, proxyID, vectors, expr, before)
+		})
+	}
+}
+
+func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client, collection string, proxyID int64, vectors []entity.Vector, expr, expected string) {
+	t.Helper()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := mc.Search(ctx, client.NewSearchOption(collection, 10, vectors).WithFilter(expr))
+		done <- err
+	}()
+	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
+	var id string
+	for deadline := time.Now().Add(30 * time.Second); id == "" && time.Now().Before(deadline); {
+		select {
+		case err := <-done:
+			t.Fatalf("search ended before expression was observed: %v", err)
+		default:
+		}
+		result, err := mc.ListRunningRequests(ctx, option)
+		require.NoError(t, err)
+		for _, row := range result.Requests {
+			if row.Type == "Search" && strings.HasPrefix(row.Expr, common.DefaultInt64FieldName) {
+				require.Equal(t, expected, row.Expr)
+				require.Equal(t, proxyID, row.ProxyID)
+				id = row.ID
+				break
+			}
+		}
+		if id == "" {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	require.NotEmpty(t, id)
+	reason := "expression boundary " + t.Name()
+	canceled, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(id).WithReason(reason))
+	require.NoError(t, err)
+	require.Len(t, canceled.Canceled, 1)
+	require.Equal(t, id, canceled.Canceled[0].ID)
+	select {
+	case err := <-done:
+		var coded interface{ Code() int32 }
+		require.True(t, errors.As(err, &coded))
+		require.EqualValues(t, 3002, coded.Code())
+		require.ErrorContains(t, err, reason)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	result, err := mc.ListRunningRequests(ctx, option)
+	require.NoError(t, err)
+	requireRunningRequestOwnerAnswer(t, result, proxyID)
+	for _, row := range result.Requests {
+		require.NotEqual(t, id, row.ID)
+	}
+}
+
+func requireRunningRequestOwnerAnswer(t *testing.T, result *client.ListRunningRequestsResult, proxyID int64) {
+	t.Helper()
+	answers := 0
+	for _, node := range result.NodeResults {
+		if node.NodeID == proxyID {
+			answers++
+			require.NoError(t, node.Err, "owning Proxy %d", proxyID)
+			require.False(t, node.Unimplemented, "owning Proxy %d", proxyID)
+		}
+	}
+	require.Equal(t, 1, answers, "expected exactly one List outcome for owning Proxy %d", proxyID)
 }

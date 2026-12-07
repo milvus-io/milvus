@@ -23,12 +23,15 @@ from datetime import datetime
 
 import pytest
 
+REDACTED_TOKEN = "[REDACTED MILVUS TOKEN]"
+
 
 class LogBuffer:
     """Captures logs per test in memory"""
 
-    def __init__(self, test_nodeid):
+    def __init__(self, test_nodeid, token=""):
         self.test_nodeid = test_nodeid
+        self.token = token
         self.records = []  # List of LogRecord objects
         self.start_time = None
         self.end_time = None
@@ -66,17 +69,19 @@ class LogBuffer:
         """Get explicitly retained audit logs for a passed test"""
         return self._structure_logs(record for record in self.records if getattr(record, "persist_on_pass", False))
 
-    @staticmethod
-    def _structure_logs(records):
+    def _structure_logs(self, records):
         structured = {"debug": [], "info": [], "warning": [], "error": [], "critical": []}
 
         for record in records:
             try:
                 level = record.levelname.lower()
                 if level in structured:
+                    message = record.getMessage()
+                    if self.token:
+                        message = message.replace(self.token, REDACTED_TOKEN)
                     structured[level].append(
                         {
-                            "message": record.getMessage(),
+                            "message": message,
                             "timestamp": datetime.fromtimestamp(record.created).isoformat(),
                             "location": f"{record.filename}:{record.lineno}",
                             "logger": record.name,
@@ -131,7 +136,7 @@ class ConditionalLogHandler(logging.Handler):
 
     def start_test(self, item):
         """Create new buffer for this test"""
-        buffer = LogBuffer(item.nodeid)
+        buffer = LogBuffer(item.nodeid, item.config.getoption("--token", default=""))
         buffer.start_time = datetime.now()
         self.buffers[item.nodeid] = buffer
         self.current_test_buffer = buffer
@@ -888,9 +893,20 @@ def pytest_runtest_makereport(item, call):
     """Hook after each test phase (setup, call, teardown)"""
     outcome = yield
     report = outcome.get_result()
+    token = item.config.getoption("--token", default="")
+    if token:
+        if isinstance(report.longrepr, tuple):
+            report.longrepr = tuple(
+                part.replace(token, REDACTED_TOKEN) if isinstance(part, str) else part for part in report.longrepr
+            )
+        elif report.longrepr is not None:
+            rendered = report.longreprtext
+            if token in rendered:
+                report.longrepr = rendered.replace(token, REDACTED_TOKEN)
+        report.sections = [(name, text.replace(token, REDACTED_TOKEN)) for name, text in report.sections]
 
     integrity_case = item.get_closest_marker("compaction_data_integrity_serial") is not None
-    if integrity_case or report.when == "call":
+    if integrity_case or report.when == "call" or (report.when == "setup" and report.failed):
         global _conditional_handler
         if _conditional_handler:
             try:

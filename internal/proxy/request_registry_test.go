@@ -241,12 +241,18 @@ func TestRegisterAndCancelRequestOnProxy(t *testing.T) {
 	assert.Equal(t, reqregistry.StateQueued, listed[0].State)
 	assert.Empty(t, node.listRunningRequests(reqregistry.Filter{DBName: "other"}))
 
+	entry.MarkRunning(30 * time.Millisecond)
+	running := node.listRunningRequests(reqregistry.Filter{DBName: "db"})
+	require.Len(t, running, 1)
+	require.Equal(t, int64(30), toRunningRequestInfo(running[0]).GetQueuedMs())
+
 	canceled, notFound := node.cancelRequests(context.Background(), []string{testReqID(1), testReqID(2)}, "", "root", "test")
 	require.Len(t, canceled, 1)
 	assert.Equal(t, []string{testReqID(2)}, notFound)
 	assert.Equal(t, testReqID(1), canceled[0].RequestID)
 	assert.ErrorIs(t, reqregistry.CancelCause(ctx), merr.ErrRequestCanceled)
 	assert.True(t, canceled[0].ElapsedMS >= 0)
+	require.Equal(t, int64(30), toRunningRequestInfo(canceled[0]).GetQueuedMs())
 
 	node.unregisterRequest(entry)
 	assert.Empty(t, node.listRunningRequests(reqregistry.Filter{}))

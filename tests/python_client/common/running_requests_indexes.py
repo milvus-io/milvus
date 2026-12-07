@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from threading import Barrier
 from time import monotonic, sleep
 from uuid import uuid4
@@ -9,17 +10,39 @@ from uuid import uuid4
 import numpy as np
 import pytest
 import requests
-from common.running_requests import ROWS, TOPK, management_records, wait_for_requests
+from common.running_requests import ROWS, TOPK, management_records, resolve_endpoint, wait_for_requests
 from common.running_requests import management_clients as management_clients
 from common.running_requests import running_requests_endpoint as running_requests_endpoint
+from common.running_requests_rpc_attempts import dql_rpc_attempts
 from common.running_requests_transport import management_call
-from pymilvus import DataType, Function, FunctionType, MilvusException
+from pymilvus import DataType, Function, FunctionType, MilvusClient, MilvusException
+
+
+@pytest.fixture(scope="module")
+def indexed_searches(request):
+    option = request.config.getoption
+    uri = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
+    with ExitStack() as resources:
+        clients = []
+        for _ in range(2):
+            client = MilvusClient(
+                uri=uri, token=option("--token"), dedicated=True, grpc_options={"grpc.use_local_subchannel_pool": 1}
+            )
+            resources.callback(client.close)
+            clients.append(client)
+        yield {}, resources, clients
 
 
 @pytest.fixture
-def indexed_search(request, management_clients):
+def indexed_search(request, indexed_searches):
+    datasets, resources, clients = indexed_searches
     path = request.param
-    target, operator = management_clients
+    if path not in datasets:
+        datasets[path] = prepare_indexed_search(path, resources, *clients)
+    return datasets[path]
+
+
+def prepare_indexed_search(path, resources, target, operator):
     collection = f"running_t13_{path}_{uuid4().hex[:12]}"
     nq = 8192
     schema = target.create_schema(auto_id=False)
@@ -57,7 +80,7 @@ def indexed_search(request, management_clients):
             return [{0: 1.0, int(i): float(rng.random())} for i in rng.integers(1, 64, count)]
 
     target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
-    request.addfinalizer(lambda: target.drop_collection(collection, timeout=30))
+    resources.callback(target.drop_collection, collection, timeout=30)
     input_field = "text" if path == "bm25" else "vector"
     for first in range(0, ROWS, 5000):
         data = samples(min(5000, ROWS - first))
@@ -123,7 +146,7 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
 
 
 def check_cancel_search_on_specialized_index(
-    running_requests_endpoint, indexed_search, management_transport="python", host=None, port=None, token=None
+    running_requests_endpoint, indexed_search, management_transport="python", token=None
 ):
     path, collection, app, operator, vectors, search = indexed_search
     target_expr, control_expr = "id >= 0", "id >= -1"
@@ -135,18 +158,21 @@ def check_cancel_search_on_specialized_index(
         start.wait(timeout=10)
         return search(app, vectors, filter_expr=expr)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=2) as pool:
         calls = {expr: pool.submit(invoke, expr) for expr in (target_expr, control_expr)}
         rows = wait_for_requests(operator, collection, calls)
         target, control = rows[target_expr], rows[control_expr]
         for row in rows.values():
             assert row.nq == len(vectors) and row.topk == TOPK and row.cancellable, row
         assert target.request_id != control.request_id
-        if calls[target_expr].done():
-            calls[target_expr].result()
-            pytest.fail("Target search completed before Cancel")
+        def require_in_flight():
+            for expr, call in calls.items():
+                if call.done():
+                    call.result()
+                    pytest.fail(f"Search {expr!r} completed before Cancel")
 
         if management_transport == "python":
+            require_in_flight()
             canceled = operator.cancel_requests([target.request_id], reason=reason, timeout=10)
             canceled_ids = [row.request_id for row in canceled.canceled]
             not_found, undetermined = canceled.not_found, canceled.undetermined
@@ -157,6 +183,7 @@ def check_cancel_search_on_specialized_index(
             selected = [row for row in snapshot["rows"] if row["id"] == target.request_id]
             (item,) = selected
             assert item["proxy"] == target.proxy_id and item["kind"] == "Search" and item["cancellable"], item
+            require_in_flight()
             reply = management_call(management_transport, uri, token, "cancel", ids=[target.request_id], reason=reason)
             assert reply["code"] == 0, reply
             canceled_ids = [row["id"] for row in reply["rows"]]
@@ -166,8 +193,10 @@ def check_cancel_search_on_specialized_index(
         with pytest.raises(MilvusException) as error:
             calls[target_expr].result(timeout=60)
         assert error.value.code == 3002 and reason in error.value.message
+        control_hits = calls[control_expr].result(timeout=90)
+        assert attempts[control_expr] == 1, f"Control Search was sent {attempts[control_expr]} times"
         assert_ranked_control(
-            calls[control_expr].result(timeout=90),
+            control_hits,
             baseline,
             vectors,
             search,
@@ -180,7 +209,7 @@ def check_cancel_search_on_specialized_index(
 
 
 def check_rest_manage_indexed_search(
-    running_requests_endpoint, indexed_search, query_transport, host, port, token, management_transport="rest"
+    running_requests_endpoint, indexed_search, query_transport, token, management_transport="rest"
 ):
     path, collection, app, _, vectors, search = indexed_search
     uri = f"{running_requests_endpoint}"

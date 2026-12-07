@@ -715,17 +715,6 @@ def binary_id_collection(request, connect):
     return collection_name
 
 
-# for test exit in the future
-# @pytest.hookimpl(hookwrapper=True, tryfirst=True)
-# def pytest_runtest_makereport():
-#     result = yield
-#     report = result.get_result()
-#     if report.outcome == "failed":
-#         msg = "The execution of the test case fails and the test exits..."
-#         log.error(msg)
-#         pytest.exit(msg)
-
-
 # ---------------------------------------------------------------------------
 # FileResource test fixtures
 # ---------------------------------------------------------------------------

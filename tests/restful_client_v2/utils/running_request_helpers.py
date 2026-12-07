@@ -12,7 +12,7 @@ NQ = 16_384
 TOPK = 10
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def rest(endpoint, token):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -39,10 +39,19 @@ def successful(post, path, payload, timeout=10):
     return body["data"]
 
 
+@pytest.fixture(scope="module")
+def single_proxy_id(rest):
+    data = successful(rest, "requests/running/list", {"collectionName": f"missing_{uuid4().hex}"})
+    nodes = data["nodeResults"]
+    ids = [node["nodeId"] for node in nodes]
+    assert len(set(ids)) == len(ids), data
+    if len(ids) > 1:
+        pytest.skip("Requires a single Proxy")
+    return single_node_id(data)
+
+
 def single_node_id(data):
     nodes = data["nodeResults"]
-    if len(nodes) > 1:
-        pytest.skip("Requires a single Proxy")
     assert len(nodes) == 1, data
     node = nodes[0]
     assert node["code"] == 0 and node["message"] == "", node
@@ -51,11 +60,11 @@ def single_node_id(data):
     return node["nodeId"]
 
 
-@pytest.fixture
-def rest_search_workload(rest, request):
+@pytest.fixture(scope="module")
+def rest_search_workload(rest, request, single_proxy_id):
     collection = f"running_requests_{uuid4().hex}"
     filters = {"collectionName": collection}
-    node_id = single_node_id(successful(rest, "requests/running/list", filters))
+    node_id = single_proxy_id
     successful(
         rest,
         "collections/create",

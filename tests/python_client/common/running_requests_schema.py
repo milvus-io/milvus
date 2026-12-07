@@ -79,11 +79,24 @@ def check_cancel_search_on_evolved_or_mapped_schema(
         ), data
         return data
 
-    def search(client, nq):
+    probe = vectors[1] if variant == "nullable" else vectors[0]
+    expected_id, expected_distance = 0, 0.0
+    distance_tolerance = 1e-5
+    if variant == "nullable":
+        eligible = np.arange(0, len(vectors), 2)
+        effective_probe = probe.astype(np.float64)
+        if transport not in ("python", "go", "rest-management"):
+            effective_probe = effective_probe.round(6).astype(np.float32)
+        distances = np.sum((vectors[eligible].astype(np.float64) - effective_probe) ** 2, axis=1)
+        distance_tolerance = 1e-3  # Server-side float32 accumulation.
+        nearest = int(np.argmin(distances))
+        expected_id, expected_distance = int(eligible[nearest]), distances[nearest]
+
+    def search(client, data):
         if transport in ("python", "go", "rest-management"):
             return client.search(
                 collection,
-                vectors[:nq],
+                data,
                 anns_field="vector",
                 filter=expr,
                 limit=1,
@@ -95,7 +108,7 @@ def check_cancel_search_on_evolved_or_mapped_schema(
             "entities/search",
             {
                 "collectionName": collection,
-                "data": vectors[:nq].astype("float64").round(6).tolist(),
+                "data": data.astype("float64").round(6).tolist(),
                 "annsField": "vector",
                 "filter": expr,
                 "limit": 1,
@@ -105,7 +118,7 @@ def check_cancel_search_on_evolved_or_mapped_schema(
         )
 
     def check_control():
-        result = search(operator, 1)
+        result = search(operator, probe[None, :])
         if transport in ("python", "go", "rest-management"):
             assert len(result) == len(result[0]) == 1, result
             hit = result[0][0]
@@ -113,7 +126,8 @@ def check_cancel_search_on_evolved_or_mapped_schema(
         else:
             assert result["code"] == 0 and result["topks"] == [1] and len(result["data"]) == 1, result
             hit = entity = result["data"][0]
-        assert int(hit["id"]) == 0 and hit["distance"] == pytest.approx(0, abs=1e-5), hit
+        assert int(hit["id"]) == expected_id
+        assert hit["distance"] == pytest.approx(expected_distance, abs=distance_tolerance), hit
         if variant == "nullable":
             assert entity["extra"] is None
         if variant == "add-field":
@@ -121,7 +135,7 @@ def check_cancel_search_on_evolved_or_mapped_schema(
 
     check_control()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        call = pool.submit(search, app, NQ if transport == "python" else 8192)
+        call = pool.submit(search, app, vectors[: NQ if transport == "python" else 8192])
         if transport in ("python", "go", "rest-management"):
             row = wait_for_requests(operator, collection, {expr: call})[expr]
             assert row.cancellable

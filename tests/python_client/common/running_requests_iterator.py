@@ -56,8 +56,39 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
         resources.callback(target.close)
         reference = iterator(operator)
         resources.callback(reference.close)
-        baseline = reference.next()
-        assert len(baseline) > 0
+        batch_size = 8192 if kind == "Search" else 16384
+
+        def page_ids(page):
+            ids = list(page.ids()) if kind == "Search" else [row["id"] for row in page]
+            assert len(ids) == batch_size
+            assert len(set(ids)) == batch_size
+            return ids
+
+        first = reference.next()
+        first_ids = page_ids(first)
+        with ExitStack() as baseline_resources:
+            baseline = iterator(operator)
+            baseline_resources.callback(baseline.close)
+            baseline_first = baseline.next()
+            baseline_next = baseline.next()
+
+        def assert_page(actual, actual_ids, expected):
+            expected_ids = page_ids(expected)
+            if kind == "Search":
+                distances = list(actual.distances())
+                expected_distances = list(expected.distances())
+                assert len(distances) == len(expected_distances) == batch_size
+                assert all(pk >= 0 for pk in actual_ids)
+                assert set(actual_ids) == set(expected_ids)
+                assert dict(zip(actual_ids, distances)) == pytest.approx(dict(zip(expected_ids, expected_distances)))
+            else:
+                # QueryIterator advances by primary key on this unchanged collection.
+                assert actual_ids == expected_ids
+                for row, baseline_row in zip(actual, expected):
+                    assert len(row["vector"]) == len(baseline_row["vector"]) == DIM
+                    assert row["vector"] == baseline_row["vector"], f"Wrong vector for ID {row['id']}"
+
+        assert_page(first, first_ids, baseline_first)
 
         stub = app._get_connection()._stub
         original = getattr(stub, kind)
@@ -111,9 +142,6 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
             item.request_id != row.request_id for item in management_records(operator, collection_name=collection)
         )
         following = reference.next()
-        assert len(following) > 0
-        if kind == "Search":
-            assert set(baseline.ids()).isdisjoint(following.ids())
-        else:
-            assert {row["id"] for row in baseline}.isdisjoint(row["id"] for row in following)
-            assert all(len(row["vector"]) == DIM for row in following)
+        following_ids = page_ids(following)
+        assert set(first_ids).isdisjoint(following_ids)
+        assert_page(following, following_ids, baseline_next)

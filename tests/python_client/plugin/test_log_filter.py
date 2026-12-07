@@ -38,7 +38,11 @@ def test_integrity_report_waits_for_teardown_without_changing_ordinary_cases(
     monkeypatch, tmp_path, marked, outcomes, expected
 ):
     handler = log_filter.ConditionalLogHandler(SimpleNamespace(log_path=str(tmp_path)))
-    item = SimpleNamespace(nodeid="case.py::test_case", get_closest_marker=lambda name: marked or None)
+    item = SimpleNamespace(
+        nodeid="case.py::test_case",
+        get_closest_marker=lambda name: marked or None,
+        config=SimpleNamespace(getoption=lambda *args, **kwargs: ""),
+    )
     handler.start_test(item)
     # Restore the live handler before pytest reports this outer test's call phase,
     # including when an assertion inside the simulated hook sequence fails.
@@ -60,14 +64,16 @@ def test_integrity_report_waits_for_teardown_without_changing_ordinary_cases(
                 assert all(not handler.test_stats[key] for key in ("passed", "failed", "skipped"))
 
     if not marked:
-        # Preserve the pre-existing call-only reporting for ordinary tests.
-        expected = outcomes[1]
+        # Ordinary tests report the call or an earlier setup failure.
+        expected = outcomes[1] or ("failed" if outcomes[0] == "failed" else None)
         if expected is None:
             assert not any(handler.test_stats[key] for key in ("passed", "failed", "skipped"))
             return
     result = handler.test_stats[expected][0]
     expected_duration = (
-        sum(duration for duration, outcome in zip((0.1, 0.2, 0.4), outcomes) if outcome is not None) if marked else 0.2
+        sum(duration for duration, outcome in zip((0.1, 0.2, 0.4), outcomes) if outcome is not None)
+        if marked
+        else (0.1 if outcomes[0] == "failed" else 0.2)
     )
     assert result["duration"] == pytest.approx(expected_duration)
     assert sum(len(handler.test_stats[key]) for key in ("passed", "failed", "skipped")) == 1
@@ -82,7 +88,7 @@ def test_integrity_report_waits_for_teardown_without_changing_ordinary_cases(
         if expected == "passed":
             assert "logs" not in result
         else:
-            assert result["logs"]["info"][-1]["message"] == "call"
+            assert result["logs"]["info"][-1]["message"] == ("setup" if outcomes[0] == "failed" else "call")
     assert item.nodeid not in handler.buffers
     handler.generate_report()
     persisted = json.loads(Path(handler.report_json).read_text())["tests"][expected][0]
