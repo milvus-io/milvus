@@ -50,8 +50,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -204,6 +206,7 @@ func TestExportSearchResultsAsArrowReleasesCompletedDataFramesOnMultiSegmentErro
 // required to cover the nullable-vector output path. MutateInsertData lets a
 // test make generated segment rows deterministic before binlog serialization.
 type setupOpts struct {
+	StringPK         bool
 	NQ               int64
 	TopK             int64
 	OutputFieldIDs   []int64
@@ -245,7 +248,11 @@ func setupTestSegments(t *testing.T, numSegments int, msgLength int, opts setupO
 	if opts.NullableVec {
 		schema = mock_segcore.GenTestCollectionSchemaWithNullableVec("test-late-mat", schemapb.DataType_Int64)
 	} else {
-		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", schemapb.DataType_Int64, true)
+		pkType := schemapb.DataType_Int64
+		if opts.StringPK {
+			pkType = schemapb.DataType_VarChar
+		}
+		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", pkType, true)
 	}
 	indexMeta := mock_segcore.GenTestIndexMeta(collectionID, schema)
 
@@ -785,6 +792,22 @@ func TestLateMaterializeOutputFields_PreservesPrimaryKeyWithOtherFields(t *testi
 	pkData := searchResultData.FieldsData[0].GetScalars().GetLongData().GetData()
 	require.NotNil(t, searchResultData.GetIds().GetIntId())
 	assert.Equal(t, searchResultData.GetIds().GetIntId().GetData(), pkData)
+}
+
+func TestLateMaterializeOutputFieldsOrderedFailures(t *testing.T) {
+	fields := &schemapb.FieldData{FieldId: 103}
+	result := &schemapb.SearchResultData{FieldsData: []*schemapb.FieldData{fields}}
+	fill := mockey.Mock(segcore.FillOutputFieldsOrdered).Return(nil, context.Canceled).Build()
+	defer fill.UnPatch()
+	err := lateMaterializeOutputFieldsOrdered(t.Context(), nil, nil, nil, nil, result)
+	require.ErrorIs(t, err, context.Canceled)
+
+	fill.Return(nil, nil)
+	require.NoError(t, lateMaterializeOutputFieldsOrdered(t.Context(), nil, nil, nil, nil, result))
+	fill.Return([]byte{0xff}, nil)
+	require.Error(t, lateMaterializeOutputFieldsOrdered(t.Context(), nil, nil, nil, nil, result))
+	require.Len(t, result.FieldsData, 1)
+	require.Same(t, fields, result.FieldsData[0])
 }
 
 func TestLateMaterializeOutputFields_EmptySources(t *testing.T) {
@@ -2389,4 +2412,223 @@ func TestExecuteNullableVectorOutput(t *testing.T) {
 	assert.Equal(t, validCount*dim, len(returnedVecs),
 		"compacted vector buffer size must equal valid_count * dim")
 	t.Logf("nullable vector OK: %d total rows, %d valid, dim=%d", len(ids), validCount, dim)
+}
+
+func TestFastReduceMatchesArrow(t *testing.T) {
+	for _, strings := range []bool{false, true} {
+		for _, fields := range [][]int64{nil, {103, 109}} {
+			t.Run(fmt.Sprintf("str_%t_fields_%d", strings, len(fields)), func(t *testing.T) {
+				ts := setupTestSegments(t, 2, 16, setupOpts{
+					NQ: 3, TopK: 8, StringPK: strings, OutputFieldIDs: fields,
+					MutateInsertData: func(seg int, data *storage.InsertData) {
+						for row := 0; row < 16; row++ {
+							key := int64(seg*16 + row)
+							if strings {
+								data.Data[109].(*storage.StringFieldData).Data[row] = strconv.FormatInt(key, 10)
+							} else {
+								data.Data[109].(*storage.Int64FieldData).Data[row] = key
+							}
+						}
+					},
+				})
+				defer ts.cleanup()
+				ctx := t.Context()
+				task := &SearchTask{ctx: ctx, nq: 3, topk: 8, originNqs: []int64{1, 2}, originTopks: []int64{3, 8}, others: []*SearchTask{{}}}
+				var fastResults []*segcore.SearchResult
+				for _, segment := range ts.segs {
+					res, err := segment.Search(ctx, ts.searchReq)
+					require.NoError(t, err)
+					defer res.Release()
+					fastResults = append(fastResults, res)
+				}
+				req := ts.searchReq
+				tr := timerecord.NewTimeRecorder("fast-reduce-parity")
+				require.False(t, req.Plan().HasGroupBy())
+				require.NoError(t, task.executeFastReduce(req, fastResults, req.Plan().GetMetricType(), tr, 0))
+				count, err := segcore.PrepareSearchResultsForExport(ctx, req.Plan(), req.PlaceholderGroup(), ts.searchResults, task.originNqs, task.originTopks)
+				require.NoError(t, err)
+				dfs, err := task.exportSearchResultsAsArrow(ts.searchResults, req.Plan(), nil)
+				require.NoError(t, err)
+				for _, df := range dfs {
+					defer df.Release()
+				}
+				q := 0
+				for i, nq := range task.originNqs {
+					reduced, err := task.executeGoReduce(dfs, task.originTopks[i], nil, q, int(nq))
+					require.NoError(t, err)
+					defer reduced.DF.Release()
+					want, err := task.marshalReducedResult(i, reduced, count)
+					require.NoError(t, err)
+					require.NoError(t, lateMaterializeOutputFields(ctx, ts.searchResults, req.Plan(), reduced.Sources, want))
+					result := task.subTaskAt(i).result
+					got := result.GetResultData()
+					if got == nil {
+						got = &schemapb.SearchResultData{}
+						require.NoError(t, proto.Unmarshal(result.SlicedBlob, got))
+					}
+					require.True(t, proto.Equal(want, got), "slice %d: want %v, got %v", i, want, got)
+					q += int(nq)
+				}
+			})
+		}
+	}
+}
+
+func TestExecuteFastReduceEmptySliceAndFailures(t *testing.T) {
+	task := &SearchTask{ctx: t.Context(), originNqs: []int64{1, 1}, originTopks: []int64{2, 1}, others: []*SearchTask{{}}}
+	req := &segcore.SearchRequest{}
+	reduced := &segcore.FastReduceResult{IsStringPK: true, ElementLevel: true, HasTargetEntries: true, Topks: []int64{0, 1}, Scores: []float32{1}, StrIDs: []string{"p"}, ElementIndices: []int64{2}, SegIndices: []int32{1}, SegOffsets: []int64{3}, AllSearchCount: 3}
+	tr := timerecord.NewTimeRecorder("fast-reduce")
+	reduce := mockey.Mock(segcore.ReduceSearchResultsFast).Return(reduced, nil).Build()
+	defer reduce.UnPatch()
+	var slices []*schemapb.SearchResultData
+	fill := mockey.Mock(lateMaterializeOutputFieldsOrdered).To(func(_ context.Context, _ []*segments.SearchResult, _ *segcore.SearchPlan, seg []int32, offsets []int64, data *schemapb.SearchResultData) error {
+		require.Len(t, seg, len(data.Scores))
+		require.Len(t, offsets, len(data.Scores))
+		data.FieldsData = []*schemapb.FieldData{{FieldId: 103}}
+		return nil
+	}).Build()
+	defer fill.UnPatch()
+	encode := mockey.Mock((*SearchTask).encodeAndAssignReducedResult).To(func(_ *SearchTask, _ int, data *schemapb.SearchResultData, _ string, _ *timerecord.TimeRecorder, _ int64) error {
+		slices = append(slices, proto.Clone(data).(*schemapb.SearchResultData))
+		return nil
+	}).Build()
+	defer encode.UnPatch()
+	require.NoError(t, task.executeFastReduce(req, nil, "IP", tr, 0))
+	require.Len(t, slices, 2)
+	require.NotNil(t, slices[0].Ids.GetStrId())
+	require.Nil(t, slices[0].ElementIndices)
+	require.Len(t, slices[0].FieldsData, 1)
+	require.Equal(t, []int64{2}, slices[1].GetElementIndices().GetData())
+	encode.Return(context.Canceled)
+	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
+	fill.Return(context.Canceled)
+	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
+	reduce.Return(nil, context.Canceled)
+	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
+}
+
+func TestFastReduceEqualPKSourceFields(t *testing.T) {
+	// All segments return exactly the same distance. After PK 1 is consumed,
+	// either PK 7 is valid on the Arrow path. The fast reducer chooses segment 1.
+	ts := setupTestSegments(t, 3, 1, setupOpts{NQ: 1, TopK: 2, OutputFieldIDs: []int64{103}, MutateInsertData: func(seg int, data *storage.InsertData) {
+		data.Data[109].(*storage.Int64FieldData).Data[0] = []int64{1, 7, 7}[seg]
+		data.Data[103].(*storage.Int32FieldData).Data[0] = int32(seg)
+		vector := data.Data[107].(*storage.FloatVectorFieldData).Data
+		for i := range vector {
+			vector[i] = 1
+		}
+	}})
+	defer ts.cleanup()
+	req := ts.searchReq
+	var fresh []*segcore.SearchResult
+	for _, segment := range ts.segs {
+		res, err := segment.Search(t.Context(), req)
+		require.NoError(t, err)
+		defer res.Release()
+		fresh = append(fresh, res)
+	}
+	fast, err := segcore.ReduceSearchResultsFast(t.Context(), req.Plan(), req.PlaceholderGroup(), fresh, []int64{1}, []int64{2})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 7}, fast.Int64IDs)
+	require.Equal(t, []int32{0, 1}, fast.SegIndices)
+	fields := &schemapb.SearchResultData{}
+	require.NoError(t, lateMaterializeOutputFieldsOrdered(t.Context(), fresh, req.Plan(), fast.SegIndices, fast.SegOffsets, fields))
+	require.Equal(t, []int32{0, 1}, fields.FieldsData[0].GetScalars().GetIntData().Data)
+
+	reduced, dfs := runGoReducePipeline(t, ts)
+	defer reduced.DF.Release()
+	for _, df := range dfs {
+		defer df.Release()
+	}
+	arrowData, err := marshalReduceResult(reduced)
+	require.NoError(t, err)
+	require.NoError(t, lateMaterializeOutputFields(t.Context(), ts.searchResults, req.Plan(), reduced.Sources, arrowData))
+	require.Equal(t, fast.Int64IDs, arrowData.Ids.GetIntId().Data)
+	require.Equal(t, fast.Scores, arrowData.Scores)
+	require.Equal(t, fast.Topks, arrowData.Topks)
+	labels := arrowData.FieldsData[0].GetScalars().GetIntData().Data
+	require.Equal(t, int32(0), labels[0])
+	require.Contains(t, []int32{1, 2}, labels[1])
+}
+
+func TestFastReduceGrowingVectorArrayMatchesArrow(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+	const pkID, vectorID = 100, 101
+	const vectorName = "items[vector]"
+	schema := &schemapb.CollectionSchema{
+		Name:   "element_search",
+		Fields: []*schemapb.FieldSchema{{FieldID: pkID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 102, Name: "items", Fields: []*schemapb.FieldSchema{{
+			FieldID: vectorID, Name: vectorName, DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}, {Key: "max_capacity", Value: "8"}},
+		}}}},
+	}
+	indexMeta := &segcorepb.CollectionIndexMeta{MaxIndexRowCount: 1024, IndexMetas: []*segcorepb.FieldIndexMeta{{
+		FieldID: vectorID, IndexParams: []*commonpb.KeyValuePair{{Key: "metric_type", Value: "L2"}, {Key: "index_type", Value: "FLAT"}},
+	}}}
+	coll, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 123, Schema: schema, IndexMeta: indexMeta})
+	require.NoError(t, err)
+	defer coll.Release()
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: coll, SegmentID: 1, SegmentType: segcore.SegmentTypeGrowing})
+	require.NoError(t, err)
+	defer segment.Release()
+	pk := testutils.NewInt64FieldDataWithValue("pk", []int64{7, 9})
+	pk.FieldId = pkID
+	vecs := testutils.NewVectorArrayFieldData(vectorName, 2, 2)
+	vecs.FieldId = vectorID
+	rows := vecs.GetVectors().GetVectorArray().GetData()
+	rows[0].GetFloatVector().Data = []float32{3, 0, 1, 0}
+	rows[1].GetFloatVector().Data = []float32{2, 0, 4, 0}
+	_, err = segment.Insert(ctx, &segcore.InsertRequest{RowIDs: []int64{1, 2}, Timestamps: []uint64{1, 1}, Record: &segcorepb.InsertRecord{
+		NumRows: 2, FieldsData: []*schemapb.FieldData{pk, vecs},
+	}})
+	require.NoError(t, err)
+	plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		FieldId: vectorID, VectorType: planpb.VectorType_EmbListFloatVector, PlaceholderTag: "$0",
+		QueryInfo: &planpb.QueryInfo{Topk: 3, MetricType: "L2", SearchParams: "{}", RoundDecimal: -1, SearchTopkRatio: 2, RefineTopkRatio: 2},
+	}}, OutputFieldIds: []int64{pkID}})
+	require.NoError(t, err)
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8)},
+	}}})
+	require.NoError(t, err)
+	req, err := segcore.NewSearchRequest(coll, &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: plan, MvccTimestamp: typeutil.MaxTimestamp, Nq: 1}}, placeholder)
+	require.NoError(t, err)
+	defer req.Delete()
+	fastInput, err := segment.Search(ctx, req)
+	require.NoError(t, err)
+	defer fastInput.Release()
+	arrowInput, err := segment.Search(ctx, req)
+	require.NoError(t, err)
+	defer arrowInput.Release()
+	arrowInputs := []*segcore.SearchResult{arrowInput}
+	task := &SearchTask{ctx: ctx, nq: 1, topk: 3, originNqs: []int64{1}, originTopks: []int64{3}}
+	require.NoError(t, task.executeFastReduce(req, []*segcore.SearchResult{fastInput}, "L2", timerecord.NewTimeRecorder("elements"), 0))
+	got := task.result.GetResultData()
+	if got == nil {
+		got = &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(task.result.GetSlicedBlob(), got))
+	}
+	require.Equal(t, []int64{7, 9, 7}, got.GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{1, 0, 0}, got.GetElementIndices().GetData())
+	count, err := segcore.PrepareSearchResultsForExport(ctx, req.Plan(), req.PlaceholderGroup(), arrowInputs, task.originNqs, task.originTopks)
+	require.NoError(t, err)
+	dfs, err := task.exportSearchResultsAsArrow(arrowInputs, req.Plan(), nil)
+	require.NoError(t, err)
+	for _, df := range dfs {
+		defer df.Release()
+	}
+	reduced, err := task.executeGoReduce(dfs, task.topk, nil, 0, 1)
+	require.NoError(t, err)
+	defer reduced.DF.Release()
+	want, err := task.marshalReducedResult(0, reduced, count)
+	require.NoError(t, err)
+	require.NoError(t, lateMaterializeOutputFields(ctx, arrowInputs, req.Plan(), reduced.Sources, want))
+	require.True(t, proto.Equal(want, got), "Arrow %v, fast %v", want, got)
+	require.Equal(t, arrowInput.GetMetadata().StorageCost, fastInput.GetMetadata().StorageCost)
 }

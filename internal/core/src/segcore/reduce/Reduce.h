@@ -53,7 +53,7 @@ class ReduceHelper {
     // pipeline: filter invalid rows, optionally apply Global Refine
     // (truncate + refine), and fill primary keys.
     virtual void
-    PreReduce();
+    PreReduce(bool fill_primary_key = true);
 
     int64_t
     GetAllSearchCount() const {

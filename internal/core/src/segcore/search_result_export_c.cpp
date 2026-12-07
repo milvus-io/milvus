@@ -16,21 +16,29 @@
 #include <arrow/c/abi.h>
 #include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
+#include <folly/hash/Hash.h>
 #include <simdjson.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <future>
 #include <limits>
 #include <map>
 #include <memory>
+#include <queue>
 #include <set>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_set>
 #include <vector>
 
+#include "cachinglayer/Manager.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
@@ -39,6 +47,7 @@
 #include "log/Log.h"
 #include "common/QueryResult.h"
 #include "common/Types.h"
+#include "futures/Executor.h"
 #include "futures/Future.h"
 #include "monitor/Monitor.h"
 #include "monitor/scope_metric.h"
@@ -1644,4 +1653,381 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                              slice_topKs,
                                              all_search_count,
                                              folly::CancellationToken());
+}
+
+namespace {
+
+struct FastCursor {
+    float score;
+    int32_t segment;
+    size_t row;
+    size_t end;
+
+    bool
+    operator<(const FastCursor& other) const {
+        return score == other.score ? segment > other.segment
+                                    : score < other.score;
+    }
+};
+
+struct FastHit {
+    float score;
+    int32_t segment;
+    int64_t offset;
+    int32_t element;
+    milvus::PkType pk;
+};
+
+struct FastQuery {
+    size_t topk = 0;
+    std::priority_queue<FastCursor> heap;
+    std::vector<FastHit> round;
+    std::vector<FastHit> winners;
+    // A row-level hit uses element zero.
+    std::unordered_set<std::pair<int64_t, int32_t>, folly::Hash> seen_ints;
+    // Views borrow strings in winners, whose storage is reserved up front.
+    std::unordered_set<std::pair<std::string_view, int32_t>, folly::Hash>
+        seen_strings;
+};
+
+void
+PullFastCandidates(FastQuery& query,
+                   const std::vector<SearchResult*>& original) {
+    auto need = query.topk - query.winners.size();
+    if (need == 0) {
+        return;
+    }
+    while (!query.heap.empty()) {
+        auto cursor = query.heap.top();
+        if (query.round.size() >= need &&
+            cursor.score != query.round.back().score) {
+            break;
+        }
+        query.heap.pop();
+        auto* sr = original[cursor.segment];
+        query.round.push_back(
+            {cursor.score,
+             cursor.segment,
+             sr->seg_offsets_[cursor.row],
+             sr->element_level_ ? sr->element_indices_[cursor.row] : 0,
+             {}});
+        if (++cursor.row < cursor.end) {
+            cursor.score = sr->distances_[cursor.row];
+            query.heap.push(cursor);
+        }
+    }
+}
+
+void
+FillFastCandidatePKs(std::vector<FastQuery>& queries,
+                     const std::vector<SearchResult*>& original,
+                     milvus::query::Plan* plan,
+                     milvus::OpContext& op_ctx) {
+    std::vector<std::vector<FastHit*>> batches(original.size());
+    size_t active_segments = 0;
+    size_t rows = 0;
+    for (auto& query : queries) {
+        for (auto& hit : query.round) {
+            auto& batch = batches[hit.segment];
+            active_segments += batch.empty();
+            batch.push_back(&hit);
+            ++rows;
+        }
+    }
+    auto fill = [&](int32_t index, const std::vector<FastHit*>& hits) {
+        milvus::futures::throwIfCancelled(op_ctx.cancellation_token);
+        auto* sr = original[index];
+        SearchResult batch;
+        batch.segment_ = sr->segment_;
+        batch.read_snapshot_ = sr->read_snapshot_;
+        batch.distances_.resize(hits.size());
+        batch.seg_offsets_.reserve(hits.size());
+        for (auto* hit : hits) {
+            batch.seg_offsets_.push_back(hit->offset);
+        }
+        auto* segment =
+            static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
+        segment->FillPrimaryKeys(plan, batch, &op_ctx);
+        sr->search_storage_cost_.scanned_remote_bytes +=
+            batch.search_storage_cost_.scanned_remote_bytes;
+        sr->search_storage_cost_.scanned_total_bytes +=
+            batch.search_storage_cost_.scanned_total_bytes;
+        for (size_t i = 0; i < hits.size(); ++i) {
+            hits[i]->pk = std::move(batch.primary_keys_[i]);
+        }
+    };
+    if (active_segments <= 1 ||
+        (!milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled() &&
+         rows < milvus::segcore::kSearchFanoutMinRows)) {
+        for (size_t i = 0; i < batches.size(); ++i) {
+            if (!batches[i].empty()) {
+                fill(i, batches[i]);
+            }
+        }
+        return;
+    }
+    auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
+    std::vector<std::future<void>> futures;
+    futures.reserve(active_segments);
+    auto guard =
+        folly::makeGuard([&] { milvus::storage::DrainFutures(futures); });
+    for (size_t i = 0; i < batches.size(); ++i) {
+        if (batches[i].empty()) {
+            continue;
+        }
+        auto task = std::make_shared<std::packaged_task<void()>>(
+            [&fill, &batches, i] { fill(i, batches[i]); });
+        futures.push_back(task->get_future());
+        executor->add([task] { (*task)(); });
+    }
+    for (auto& future : futures) {
+        future.get();
+    }
+}
+
+void
+SelectFastWinners(FastQuery& query) {
+    auto begin = query.round.begin();
+    while (begin != query.round.end() && query.winners.size() < query.topk) {
+        auto end =
+            std::find_if(begin + 1, query.round.end(), [&](const auto& row) {
+                return row.score != begin->score;
+            });
+        std::stable_sort(begin, end, [](const auto& a, const auto& b) {
+            return std::tie(a.pk, a.element, a.segment) <
+                   std::tie(b.pk, b.element, b.segment);
+        });
+        for (auto it = begin; it != end && query.winners.size() < query.topk;
+             ++it) {
+            if (auto* pk = std::get_if<std::string>(&it->pk)) {
+                if (!query.seen_strings.contains({*pk, it->element})) {
+                    auto& winner = query.winners.emplace_back(std::move(*it));
+                    query.seen_strings.emplace(std::get<std::string>(winner.pk),
+                                               winner.element);
+                }
+            } else if (query.seen_ints
+                           .emplace(std::get<int64_t>(it->pk), it->element)
+                           .second) {
+                query.winners.push_back(std::move(*it));
+            }
+        }
+        begin = end;
+    }
+    query.round.clear();
+}
+
+template <typename T>
+T*
+AllocateFastColumn(size_t size) {
+    if (!size) {
+        return nullptr;
+    }
+    if (size > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        throw std::bad_alloc();
+    }
+    auto* ptr = static_cast<T*>(malloc(size * sizeof(T)));
+    if (!ptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+
+void
+PackFastResult(const std::vector<FastQuery>& queries, CFastReduceResult& out) {
+    out.total_nq = queries.size();
+    out.topks = AllocateFastColumn<int64_t>(queries.size());
+    for (size_t i = 0; i < queries.size(); ++i) {
+        const auto& hits = queries[i].winners;
+        out.topks[i] = hits.size();
+        out.total_rows += hits.size();
+        if (out.is_string_pk) {
+            for (const auto& hit : hits) {
+                out.str_id_data_len += std::get<std::string>(hit.pk).size();
+            }
+        }
+    }
+    const auto n = out.total_rows;
+    out.scores = AllocateFastColumn<float>(n);
+    if (out.is_string_pk) {
+        out.str_id_offsets = AllocateFastColumn<int64_t>(n + 1);
+        out.str_id_offsets[0] = 0;
+        out.str_id_data = AllocateFastColumn<char>(out.str_id_data_len);
+    } else {
+        out.int64_ids = AllocateFastColumn<int64_t>(n);
+    }
+    if (out.element_level) {
+        out.element_indices = AllocateFastColumn<int64_t>(n);
+    }
+    if (out.has_target_entries) {
+        out.seg_indices = AllocateFastColumn<int32_t>(n);
+        out.seg_offsets = AllocateFastColumn<int64_t>(n);
+    }
+    size_t i = 0;
+    for (const auto& query : queries) {
+        for (const auto& hit : query.winners) {
+            out.scores[i] = hit.score;
+            if (out.is_string_pk) {
+                const auto& pk = std::get<std::string>(hit.pk);
+                auto offset = out.str_id_offsets[i];
+                if (!pk.empty()) {
+                    memcpy(out.str_id_data + offset, pk.data(), pk.size());
+                }
+                out.str_id_offsets[i + 1] = offset + pk.size();
+            } else {
+                out.int64_ids[i] = std::get<int64_t>(hit.pk);
+            }
+            if (out.element_level) {
+                out.element_indices[i] = hit.element;
+            }
+            if (out.has_target_entries) {
+                out.seg_indices[i] = hit.segment;
+                out.seg_offsets[i] = hit.offset;
+            }
+            ++i;
+        }
+    }
+}
+}  // namespace
+
+void
+FreeFastReduceResult(CFastReduceResult* out) {
+    if (out) {
+        free(out->topks);
+        free(out->scores);
+        free(out->int64_ids);
+        free(out->str_id_offsets);
+        free(out->str_id_data);
+        free(out->element_indices);
+        free(out->seg_indices);
+        free(out->seg_offsets);
+        *out = {};
+    }
+}
+
+CStatus
+ReduceSearchResultsFast(CTraceContext trace,
+                        CSearchPlan c_plan,
+                        CPlaceholderGroup group,
+                        CSearchResult* results,
+                        int64_t num_segments,
+                        int64_t* slice_nqs,
+                        int64_t num_slices,
+                        int64_t* slice_topks,
+                        CFastReduceResult* out,
+                        void* source) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        AssertInfo(c_plan && out && num_segments > 0 &&
+                       num_segments <= INT32_MAX && num_slices > 0 &&
+                       slice_nqs && slice_topks,
+                   "invalid fast reduce arguments");
+        auto guard = folly::makeGuard([&] { FreeFastReduceResult(out); });
+        auto token =
+            source ? static_cast<folly::CancellationSource*>(source)->getToken()
+                   : folly::CancellationToken();
+        milvus::futures::throwIfCancelled(token);
+        AssertSearchResultReadLeases(results, num_segments);
+        auto* plan = static_cast<milvus::query::Plan*>(c_plan);
+        AssertInfo(!plan->plan_node_->search_info_.has_group_by(),
+                   "fast reduce does not support group by");
+        auto field = plan->schema_->get_primary_field_id().value();
+        out->is_string_pk =
+            plan->schema_->GetFieldType(field) == milvus::DataType::VARCHAR;
+        out->has_target_entries = !plan->target_entries_.empty();
+        std::vector<SearchResult*> original;
+        original.reserve(num_segments);
+        for (int64_t i = 0; i < num_segments; ++i) {
+            original.push_back(static_cast<SearchResult*>(results[i]));
+        }
+        auto nq = original.front()->total_nq_;
+        out->element_level = original.front()->element_level_;
+        for (auto* sr : original) {
+            AssertInfo(
+                sr->total_nq_ == nq && sr->element_level_ == out->element_level,
+                "inconsistent nq or element_level across segments");
+            AssertInfo(!sr->element_level_ || sr->seg_offsets_.size() ==
+                                                  sr->element_indices_.size(),
+                       "unaligned element indices");
+        }
+        auto surviving = original;
+        milvus::OpContext op_ctx(token);
+        op_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        milvus::tracer::TraceContext trace_ctx{
+            trace.traceID, trace.spanID, trace.traceFlags};
+        for (int64_t s = 0; s < num_slices; ++s) {
+            AssertInfo(slice_nqs[s] >= 0 && slice_topks[s] >= 0,
+                       "negative slice nq or topk");
+        }
+        milvus::segcore::ReduceHelper helper(
+            surviving,
+            plan,
+            static_cast<const milvus::query::PlaceholderGroup*>(group),
+            slice_nqs,
+            slice_topks,
+            num_slices,
+            &trace_ctx,
+            &op_ctx);
+        helper.PreReduce(false);
+        out->all_search_count = helper.GetAllSearchCount();
+        std::vector<FastQuery> queries(nq);
+        size_t qi = 0;
+        for (int64_t s = 0; s < num_slices; ++s) {
+            for (int64_t j = 0; j < slice_nqs[s]; ++j) {
+                auto& query = queries[qi++];
+                query.topk = slice_topks[s];
+                query.winners.reserve(query.topk);
+                if (out->is_string_pk) {
+                    query.seen_strings.reserve(query.topk);
+                } else {
+                    query.seen_ints.reserve(query.topk);
+                }
+            }
+        }
+        // PreReduce preserves the order of surviving pointers but compacts their indices.
+        size_t index = 0;
+        for (auto* sr : surviving) {
+            while (original[index] != sr) {
+                ++index;
+            }
+            for (float score : sr->distances_) {
+                if (!std::isfinite(score)) {
+                    return milvus::FailureCStatus(milvus::UnexpectedError,
+                                                  MILVUS_FAST_REDUCE_NONFINITE);
+                }
+            }
+            for (size_t q = 0; q < queries.size(); ++q) {
+                auto begin = sr->topk_per_nq_prefix_sum_[q],
+                     end = sr->topk_per_nq_prefix_sum_[q + 1];
+                if (begin != end) {
+                    queries[q].heap.push({sr->distances_[begin],
+                                          static_cast<int32_t>(index),
+                                          begin,
+                                          end});
+                }
+            }
+            ++index;
+        }
+        for (;;) {
+            milvus::futures::throwIfCancelled(token);
+            bool pulled = false;
+            for (auto& query : queries) {
+                PullFastCandidates(query, original);
+                pulled |= !query.round.empty();
+            }
+            if (!pulled) {
+                break;
+            }
+            FillFastCandidatePKs(queries, original, plan, op_ctx);
+            for (auto& query : queries) {
+                SelectFastWinners(query);
+            }
+        }
+        PackFastResult(queries, *out);
+        guard.dismiss();
+        return milvus::SuccessCStatus();
+    } catch (folly::FutureCancellation& e) {
+        return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
