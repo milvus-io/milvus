@@ -400,7 +400,10 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
 }
 
 void
-SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
+SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
+                                    SegmentLoadInfo& new_info,
+                                    const SealedFieldLayoutPtr& old_fields,
+                                    const SealedFieldLayoutPtr& fields) {
     auto prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
@@ -480,8 +483,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
             const bool restore_raw =
-                IndexSkipsRawFieldData(child_field_id) &&
-                !new_info.IndexSkipsRawFieldData(child_field_id);
+                IndexSkipsRawFieldData(child_field_id, old_fields) &&
+                !new_info.IndexSkipsRawFieldData(child_field_id, fields);
             if (!group_mapping_differs && !group_files_changed &&
                 !restore_raw) {
                 continue;
@@ -513,7 +516,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             continue;
         }
         if (new_binlog_fields.find(field_id) == new_binlog_fields.end()) {
-            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
+            if (prefer_field_data &&
+                new_info.IndexSkipsRawFieldData(fid, fields)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -524,6 +528,7 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
 void
 SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                                          SegmentLoadInfo& new_info,
+                                         const SealedFieldLayoutPtr& old_fields,
                                          const SealedFieldLayoutPtr& fields) {
     auto prefer_field_data =
         SegcoreConfig::default_config()
@@ -595,8 +600,9 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             auto cur_iter = cur_field_to_files.find(field_id);
             bool was_default_filled =
                 fields_filled_with_default_.count(fid) > 0;
-            const bool restore_raw = IndexSkipsRawFieldData(fid) &&
-                                     !new_info.IndexSkipsRawFieldData(fid);
+            const bool restore_raw =
+                IndexSkipsRawFieldData(fid, old_fields) &&
+                !new_info.IndexSkipsRawFieldData(fid, fields);
             bool is_new_field = cur_iter == cur_field_to_files.end() &&
                                 !was_default_filled && !restore_raw;
             // A field that was present in current must go to replace when
@@ -608,7 +614,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                                  !same_files(*cur_iter->second, cg->files);
             bool is_replace_field =
                 was_default_filled || files_changed || restore_raw;
-            bool skip_raw_field = new_info.IndexSkipsRawFieldData(fid);
+            bool skip_raw_field = new_info.IndexSkipsRawFieldData(fid, fields);
             bool is_vector_field =
                 IsVectorDataType(fields->operator[](fid).get_data_type());
             // Indexed BM25 outputs and vectors retrievable from the index
@@ -617,7 +623,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 skip_raw_field && !prefer_field_data) {
                 // Drop the old raw column when the new index makes it redundant.
                 if (cur_iter != cur_field_to_files.end() &&
-                    !IndexSkipsRawFieldData(fid)) {
+                    !IndexSkipsRawFieldData(fid, old_fields)) {
                     diff.field_data_to_drop.emplace(field_id);
                 }
                 continue;
@@ -678,7 +684,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             continue;
         }
         if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
-            if (prefer_field_data && new_info.IndexSkipsRawFieldData(fid)) {
+            if (prefer_field_data &&
+                new_info.IndexSkipsRawFieldData(fid, fields)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -1155,6 +1162,9 @@ SegmentLoadInfo::ComputeDiff(
     SegmentLoadInfo& new_info,
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
+    const auto& old_fields = existing_snapshot && existing_snapshot->fields
+                                 ? existing_snapshot->fields
+                                 : fields;
     LoadDiff diff;
 
     // Handle index changes
@@ -1185,20 +1195,20 @@ SegmentLoadInfo::ComputeDiff(
             for (const auto field_id : fields->get_field_ids()) {
                 if (new_info.HasFieldInSchema(field_id) &&
                     (!HasFieldInSchema(field_id) ||
-                     (IndexSkipsRawFieldData(field_id) &&
-                      !new_info.IndexSkipsRawFieldData(field_id)))) {
+                     (IndexSkipsRawFieldData(field_id, old_fields) &&
+                      !new_info.IndexSkipsRawFieldData(field_id, fields)))) {
                     diff.load_external_manifest = true;
                     break;
                 }
             }
         } else {
-            ComputeDiffColumnGroups(diff, new_info, fields);
+            ComputeDiffColumnGroups(diff, new_info, old_fields, fields);
         }
     } else {
         AssertInfo(
             !new_info.HasManifestPath(),
             "field binlogs could only be updated with non-manfest load info");
-        ComputeDiffBinlogs(diff, new_info);
+        ComputeDiffBinlogs(diff, new_info, old_fields, fields);
     }
 
     // Compute fields that need default value filling (schema evolution)
@@ -1255,10 +1265,10 @@ SegmentLoadInfo::GetLoadDiff(
             empty_info.info_.set_manifest_path("mocked manifest path");
             empty_info.column_groups_ =
                 std::make_shared<milvus_storage::api::ColumnGroups>();
-            empty_info.ComputeDiffColumnGroups(diff, *this, fields);
+            empty_info.ComputeDiffColumnGroups(diff, *this, fields, fields);
         }
     } else {
-        empty_info.ComputeDiffBinlogs(diff, *this);
+        empty_info.ComputeDiffBinlogs(diff, *this, fields, fields);
     }
 
     // Compute fields that need default value filling (schema evolution)

@@ -4284,10 +4284,25 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 }  // namespace
 
 TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
-    const auto sparse = schema_->AddDebugField(
-        "sparse", DataType::VECTOR_SPARSE_U32_F32, 0, knowhere::metric::BM25);
+    const auto ordinary =
+        schema_->AddDebugField("ordinary_sparse",
+                               DataType::VECTOR_SPARSE_U32_F32,
+                               0,
+                               knowhere::metric::BM25);
+    auto collection = schema_->ToProto();
+    const FieldId sparse(200);
+    auto* output = collection.add_fields();
+    output->set_fieldid(sparse.get());
+    output->set_name("bm25_output");
+    output->set_data_type(proto::schema::SparseFloatVector);
+    output->set_is_function_output(true);
+    auto* function = collection.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(sparse.get());
+    schema_ = Schema::ParseFrom(collection);
     const auto fields = LoadFieldsFor(schema_);
-    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}}});
+    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}},
+                                         {{ordinary.get()}, {"/cg/ordinary"}}});
     auto proto = MakeManifestProto("/manifest/new");
     auto* index = proto.add_index_infos();
     index->set_fieldid(sparse.get());
@@ -4308,6 +4323,10 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
         ColumnGroupFieldPresent(cold.column_groups_to_load, sparse.get()));
 
     index->add_index_file_paths("/idx/sparse");
+    auto* other = proto.add_index_infos();
+    other->CopyFrom(*index);
+    other->set_fieldid(ordinary.get());
+    other->set_indexid(6002);
     SegmentLoadInfo indexed(proto, fields);
     indexed.SetColumnGroupsForTesting(group);
     EXPECT_FALSE(indexed.FieldIndexHasRawData(sparse));
@@ -4317,12 +4336,14 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_lazyload,
                                          sparse.get()));
 
-    metric->set_value("IP");
-    index->set_indexid(6002);
-    SegmentLoadInfo ip(proto, fields);
-    ip.SetColumnGroupsForTesting(group);
+    EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                        ordinary.get()));
+
+    index->clear_index_file_paths();
+    SegmentLoadInfo without_index(proto, fields);
+    without_index.SetColumnGroupsForTesting(group);
     indexed.CompactRuntimeInfoForManifest();
-    auto restore = indexed.ComputeDiff(ip, fields);
+    auto restore = indexed.ComputeDiff(without_index, fields);
     EXPECT_TRUE(ColumnGroupFieldPresent(restore.column_groups_to_replace,
                                         sparse.get()));
 }

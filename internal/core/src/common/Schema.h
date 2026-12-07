@@ -587,6 +587,13 @@ class Schema {
     }
 
     bool
+    IsBM25FunctionOutput(FieldId field_id) const {
+        return bm25_function_output_fields_.count(field_id) > 0 &&
+               IsSparseFloatVectorDataType(
+                   fields_.at(field_id).get_data_type());
+    }
+
+    bool
     ShouldLoadRawField(FieldId field_id) const {
         auto it = fields_.find(field_id);
         return it == fields_.end() || it->second.NeedLoad();
@@ -757,6 +764,7 @@ class Schema {
     // field partial load list
     // work as hint now
     std::unordered_set<FieldId> load_fields_;
+    std::unordered_set<FieldId> bm25_function_output_fields_;
 
     // schema_version_, currently marked with update timestamp
     uint64_t schema_version_;

@@ -496,7 +496,6 @@ class SegmentLoadInfo {
           field_index_id_cache_(other.field_index_id_cache_),
           json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
-          bm25_index_fields_(other.bm25_index_fields_),
           fields_filled_with_default_(other.fields_filled_with_default_),
           column_groups_(other.column_groups_),
           created_text_indexes_(other.created_text_indexes_) {
@@ -516,7 +515,6 @@ class SegmentLoadInfo {
           field_index_id_cache_(std::move(other.field_index_id_cache_)),
           json_index_path_cache_(std::move(other.json_index_path_cache_)),
           field_index_has_raw_data_(std::move(other.field_index_has_raw_data_)),
-          bm25_index_fields_(std::move(other.bm25_index_fields_)),
           fields_filled_with_default_(
               std::move(other.fields_filled_with_default_)),
           field_binlog_cache_(std::move(other.field_binlog_cache_)),
@@ -540,7 +538,6 @@ class SegmentLoadInfo {
             field_index_id_cache_ = other.field_index_id_cache_;
             json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
-            bm25_index_fields_ = other.bm25_index_fields_;
             column_groups_ = other.column_groups_;
             fields_filled_with_default_ = other.fields_filled_with_default_;
             created_text_indexes_ = other.created_text_indexes_;
@@ -565,7 +562,6 @@ class SegmentLoadInfo {
             json_index_path_cache_ = std::move(other.json_index_path_cache_);
             field_index_has_raw_data_ =
                 std::move(other.field_index_has_raw_data_);
-            bm25_index_fields_ = std::move(other.bm25_index_fields_);
             fields_filled_with_default_ =
                 std::move(other.fields_filled_with_default_);
             field_binlog_cache_ = std::move(other.field_binlog_cache_);
@@ -686,17 +682,6 @@ class SegmentLoadInfo {
     [[nodiscard]] bool
     FieldIndexHasRawData(FieldId field_id) const {
         return field_index_has_raw_data_.count(field_id) > 0;
-    }
-
-    [[nodiscard]] bool
-    HasBM25Index(FieldId field_id) const {
-        return bm25_index_fields_.count(field_id) > 0;
-    }
-
-    // BM25 output vectors cannot be retrieved, even when the index lacks raw data.
-    [[nodiscard]] bool
-    IndexSkipsRawFieldData(FieldId field_id) const {
-        return FieldIndexHasRawData(field_id) || HasBM25Index(field_id);
     }
 
     [[nodiscard]] bool
@@ -1289,7 +1274,6 @@ class SegmentLoadInfo {
         prune_map(field_index_id_cache_);
         prune_map(json_index_path_cache_);
         prune_set(field_index_has_raw_data_);
-        prune_set(bm25_index_fields_);
         prune_set(fields_filled_with_default_);
         prune_set(created_text_indexes_);
     }
@@ -1314,7 +1298,6 @@ class SegmentLoadInfo {
         field_index_id_cache_.clear();
         json_index_path_cache_.clear();
         field_index_has_raw_data_.clear();
-        bm25_index_fields_.clear();
         for (int i = 0; i < info_.index_infos_size(); i++) {
             const auto& index_info = info_.index_infos(i);
             if (index_info.index_file_paths_size() == 0) {
@@ -1342,14 +1325,6 @@ class SegmentLoadInfo {
                     load_index_info.field_type, request.has_raw_data)) {
                 field_index_has_raw_data_.insert(field_id);
             }
-            if (IsSparseFloatVectorDataType(load_index_info.field_type)) {
-                auto metric =
-                    load_index_info.index_params.find(index::METRIC_TYPE);
-                if (metric != load_index_info.index_params.end() &&
-                    metric->second == knowhere::metric::BM25) {
-                    bm25_index_fields_.insert(field_id);
-                }
-            }
             if (load_index_info.field_type == DataType::JSON) {
                 auto path_it = load_index_info.index_params.find(JSON_PATH);
                 if (path_it != load_index_info.index_params.end()) {
@@ -1362,15 +1337,27 @@ class SegmentLoadInfo {
         }
     }
 
+    bool
+    IndexSkipsRawFieldData(FieldId field_id,
+                           const SealedFieldLayoutPtr& fields) const {
+        return FieldIndexHasRawData(field_id) ||
+               (field_index_id_cache_.count(field_id) != 0 &&
+                fields->IsBM25FunctionOutput(field_id));
+    }
+
     void
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 
     void
-    ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffBinlogs(LoadDiff& diff,
+                       SegmentLoadInfo& new_info,
+                       const SealedFieldLayoutPtr& old_fields,
+                       const SealedFieldLayoutPtr& fields);
 
     void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
+                            const SealedFieldLayoutPtr& old_fields,
                             const SealedFieldLayoutPtr& fields);
 
     // Plan construction from the target index identities and raw-field actions.
@@ -1429,7 +1416,6 @@ class SegmentLoadInfo {
 
     // set of field ids that corresponding index has raw data
     std::set<FieldId> field_index_has_raw_data_;
-    std::set<FieldId> bm25_index_fields_;
 
     // set of field ids that have been filled with default values
     std::set<FieldId> fields_filled_with_default_;

@@ -8729,7 +8729,7 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                                       !diff.indexes_to_replace.contains(field);
             const bool has_bm25_index =
                 get_bit_if_present(staged.index_ready_bitset, field) &&
-                segment_load_info.HasBM25Index(field);
+                schema_snapshot->IsBM25FunctionOutput(field);
             if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
                 !(HasIndexRawDataFromState(staged, field) || has_bm25_index)) {
                 continue;
