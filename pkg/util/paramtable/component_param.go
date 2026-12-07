@@ -4881,10 +4881,11 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
+	MaxUnsolvedQueueSize           ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio              ParamItem `refreshable:"true"`
+	MaxQueueWait                   ParamItem `refreshable:"true"`
+	SearchSegmentIteratorBatchSize ParamItem `refreshable:"true"`
+	MaxReadConcurrency             ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
 	MaxGroupNQ            ParamItem `refreshable:"true"`
 	NQMergeRatio          ParamItem `refreshable:"true"`
@@ -6037,6 +6038,15 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.SearchSegmentIteratorBatchSize = ParamItem{
+		Key:          "queryNode.searchSegmentIteratorBatchSize",
+		Version:      "3.0.0",
+		DefaultValue: "0",
+		Doc:          "Per-segment pull budget (in hits) for sealed indexed plain ANN search via segmentIterator on SearchOnViewStream. 0 disables segmentIterator streaming and uses the existing collect-reduce-split path.",
+		Export:       true,
+	}
+	p.SearchSegmentIteratorBatchSize.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",

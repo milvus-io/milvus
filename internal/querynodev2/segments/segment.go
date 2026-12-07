@@ -799,6 +799,24 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 	return s.searchWithSegment(ctx, searchReq, s.csegment)
 }
 
+// OpenSearchSegmentIterator opens a live plain ANN segment iterator and returns
+// an unpin callback that the caller must invoke after closing the iterator.
+func (s *LocalSegment) OpenSearchSegmentIterator(ctx context.Context, searchReq *segcore.SearchRequest, batchSize int64) (*segcore.SearchSegmentIterator, func(), error) {
+	return s.openSearchSegmentIteratorWithSegment(ctx, searchReq, batchSize, s.csegment)
+}
+
+func (s *LocalSegment) openSearchSegmentIteratorWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, batchSize int64, native segcore.CSegment) (*segcore.SearchSegmentIterator, func(), error) {
+	if !s.ptrLock.PinIf(state.IsNotReleased) {
+		return nil, nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
+	}
+	iter, err := segcore.OpenSearchSegmentIterator(ctx, native, searchReq, batchSize)
+	if err != nil {
+		s.ptrLock.Unpin()
+		return nil, nil, err
+	}
+	return iter, s.ptrLock.Unpin, nil
+}
+
 func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, native segcore.CSegment) (*segcore.SearchResult, error) {
 	filterOnly := searchReq.FilterOnly()
 	if !s.ptrLock.PinIf(state.IsNotReleased) {

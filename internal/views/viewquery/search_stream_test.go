@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -916,4 +917,263 @@ func (s *streamBlockingScheduler) Search(ctx context.Context, _ SearchSegmentTas
 
 func (s *streamBlockingScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
 	return nil, nil
+}
+
+type fakeStreamSearchScheduler struct {
+	openFn      func(ctx context.Context, tasks SearchSegmentTasks, chunkBytes int) (searchreducestream.ReduceStream, bool, error)
+	searchCalls int
+	searchRes   *internalpb.SearchResults
+}
+
+func (s *fakeStreamSearchScheduler) Search(_ context.Context, _ SearchSegmentTasks) (*internalpb.SearchResults, error) {
+	s.searchCalls++
+	return s.searchRes, nil
+}
+
+func (s *fakeStreamSearchScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
+	return nil, nil
+}
+
+func (s *fakeStreamSearchScheduler) OpenSearchStream(ctx context.Context, tasks SearchSegmentTasks, chunkBytes int) (searchreducestream.ReduceStream, bool, error) {
+	return s.openFn(ctx, tasks, chunkBytes)
+}
+
+type countingStreamTestProvider struct {
+	streamTestProvider
+	acquireCalls int
+}
+
+func (p *countingStreamTestProvider) AcquireSearchSegmentTasks(
+	ctx context.Context,
+	shardID qviews.ShardID,
+	version qviews.QueryViewVersion,
+	mvcc *viewpb.QueryPlanMVCC,
+	request *internalpb.SearchRequest,
+	selection *viewpb.SegmentSelection,
+) (SearchSegmentTasks, error) {
+	p.acquireCalls++
+	return p.streamTestProvider.AcquireSearchSegmentTasks(ctx, shardID, version, mvcc, request, selection)
+}
+
+type eventRecordingSearchTasks struct {
+	tasks        []SearchSegmentTask
+	releaseCount int
+	onRelease    func()
+}
+
+func (t *eventRecordingSearchTasks) Tasks() []SearchSegmentTask { return t.tasks }
+func (t *eventRecordingSearchTasks) Release() {
+	t.releaseCount++
+	if t.onRelease != nil {
+		t.onRelease()
+	}
+}
+
+func TestSearchOnViewStreamSegmentIteratorEarlyStopSkewed(t *testing.T) {
+	const (
+		numSegs   = 5
+		topK      = 100
+		budgetD   = 20
+		perSegLen = 120
+	)
+	distributions := []struct {
+		name      string
+		gtPerSeg  [numSegs]int
+		wantMaxD1 []int // segment indices expected to stay at 1 pull (budgetD)
+	}{
+		{name: "uniform", gtPerSeg: [numSegs]int{20, 20, 20, 20, 20}},
+		{name: "moderate", gtPerSeg: [numSegs]int{10, 20, 40, 20, 10}, wantMaxD1: []int{0, 4}},
+		{name: "extreme", gtPerSeg: [numSegs]int{80, 5, 5, 5, 5}, wantMaxD1: []int{1, 2, 3, 4}},
+	}
+
+	for _, tc := range distributions {
+		t.Run(tc.name, func(t *testing.T) {
+			type hit struct {
+				pk    int64
+				score float32
+			}
+			segHits := make([][]hit, numSegs)
+			expectedPKs := make([]int64, 0, topK)
+			// Assign top-100 ranks strictly descending from score 1000.0 down to 901.0.
+			rank := 0
+			for seg := 0; seg < numSegs; seg++ {
+				for c := 0; c < tc.gtPerSeg[seg]; c++ {
+					pk := int64(seg*10000 + rank + 1)
+					score := float32(1000 - rank)
+					segHits[seg] = append(segHits[seg], hit{pk: pk, score: score})
+					expectedPKs = append(expectedPKs, pk)
+					rank++
+				}
+			}
+			require.Equal(t, topK, rank)
+			// Fill each segment's tail with lower scores so every segment has perSegLen hits.
+			for seg := 0; seg < numSegs; seg++ {
+				for len(segHits[seg]) < perSegLen {
+					idx := len(segHits[seg])
+					segHits[seg] = append(segHits[seg], hit{
+						pk:    int64(seg*10000 + 5000 + idx),
+						score: float32(500 - idx) - float32(seg)*0.01,
+					})
+				}
+			}
+
+			pulledHits := make([]int, numSegs)
+			pulledBatches := make([]int, numSegs)
+			var closeMu sync.Mutex
+			var closeOrder []string
+			recordClose := func(ev string) {
+				closeMu.Lock()
+				closeOrder = append(closeOrder, ev)
+				closeMu.Unlock()
+			}
+
+			tasks := &eventRecordingSearchTasks{
+				tasks: make([]SearchSegmentTask, numSegs),
+				onRelease: func() {
+					recordClose("tasks_release")
+				},
+			}
+			provider := &countingStreamTestProvider{
+				streamTestProvider: streamTestProvider{searchTasks: tasks},
+			}
+			scheduler := &fakeStreamSearchScheduler{
+				openFn: func(ctx context.Context, _ SearchSegmentTasks, chunkBytes int) (searchreducestream.ReduceStream, bool, error) {
+					children := make([]searchreducestream.ReduceStream, numSegs)
+					for seg := 0; seg < numSegs; seg++ {
+						s := seg
+						cursor := 0
+						children[s] = reduce.NewSegmentIterator(
+							ctx,
+							func(context.Context) (*internalpb.SearchResults, error) {
+								if cursor >= len(segHits[s]) {
+									return nil, io.EOF
+								}
+								end := min(cursor+budgetD, len(segHits[s]))
+								slice := segHits[s][cursor:end]
+								isFirst := cursor == 0
+								cursor = end
+								pulledBatches[s]++
+								pulledHits[s] += len(slice)
+
+								ids := make([]int64, len(slice))
+								scores := make([]float32, len(slice))
+								for i, h := range slice {
+									ids[i] = h.pk
+									scores[i] = h.score
+								}
+								res := &internalpb.SearchResults{
+									Status:     merr.Success(),
+									MetricType: "IP",
+									NumQueries: 1,
+									TopK:       topK,
+									ResultData: &schemapb.SearchResultData{
+										NumQueries: 1,
+										TopK:       topK,
+										Topks:      []int64{int64(len(slice))},
+										Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+										Scores:     scores,
+									},
+								}
+								if isFirst {
+									res.SealedSegmentIDsSearched = []int64{int64(s + 1)}
+									res.ResultData.AllSearchCount = perSegLen
+								}
+								return res, nil
+							},
+							func() error {
+								recordClose(fmt.Sprintf("native_close_%d", s))
+								return nil
+							},
+							nil,
+						)
+					}
+					rs, err := searchreducestream.NewShardReduceStream(&internalpb.SearchRequest{
+						Nq:         1,
+						Topk:       topK,
+						MetricType: "IP",
+					}, children, chunkBytes)
+					return rs, err == nil, err
+				},
+			}
+
+			client, cleanup := startSearchStreamTestServer(t, NewServer(provider, scheduler))
+			defer cleanup()
+
+			req := streamTestRequest()
+			req.LegacyReq.Nq = 1
+			req.LegacyReq.Topk = topK
+			req.LegacyReq.IsIterator = false
+			req.StreamChunkBytes = 256
+
+			stream, err := reduce.NewSearchGRPCReduceStream(t.Context(), client, req)
+			require.NoError(t, err)
+			defer stream.Close()
+
+			var gotPKs []int64
+			var allSearchCount int64
+			for {
+				chunk, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					break
+				}
+				require.NoError(t, recvErr)
+				gotPKs = append(gotPKs, chunk.GetResultData().GetIds().GetIntId().GetData()...)
+				allSearchCount += chunk.GetResultData().GetAllSearchCount()
+			}
+
+			require.Equal(t, expectedPKs, gotPKs)
+			require.Equal(t, int64(numSegs*perSegLen), allSearchCount)
+			require.Equal(t, 1, provider.acquireCalls)
+			require.Equal(t, 0, scheduler.searchCalls)
+			require.Equal(t, 1, tasks.releaseCount)
+
+			totalPulled := 0
+			for s := 0; s < numSegs; s++ {
+				totalPulled += pulledHits[s]
+			}
+			// Must stay within topK + (S-1)*d (180 vs full-topK 500).
+			require.LessOrEqual(t, totalPulled, topK+(numSegs-1)*budgetD, "pulledHits=%v", pulledHits)
+			for _, s := range tc.wantMaxD1 {
+				require.Equal(t, 1, pulledBatches[s], "seg %d should stop after 1 pull (pulledBatches=%v)", s, pulledBatches)
+				require.Equal(t, budgetD, pulledHits[s])
+			}
+			// All native iterators must close strictly before tasks.Release runs.
+			closeMu.Lock()
+			gotCloseOrder := append([]string(nil), closeOrder...)
+			closeMu.Unlock()
+			require.Len(t, gotCloseOrder, numSegs+1)
+			require.Equal(t, "tasks_release", gotCloseOrder[numSegs])
+		})
+	}
+}
+
+func TestSearchOnViewStreamSegmentIteratorFallbackReusesTasks(t *testing.T) {
+	tasks := &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}
+	provider := &countingStreamTestProvider{
+		streamTestProvider: streamTestProvider{searchTasks: tasks},
+	}
+	res := streamTestResult()
+	scheduler := &fakeStreamSearchScheduler{
+		openFn: func(context.Context, SearchSegmentTasks, int) (searchreducestream.ReduceStream, bool, error) {
+			return nil, false, nil
+		},
+		searchRes: res,
+	}
+
+	client, cleanup := startSearchStreamTestServer(t, NewServer(provider, scheduler))
+	defer cleanup()
+
+	req := streamTestRequest()
+	req.LegacyReq.IsIterator = false
+	stream, err := reduce.NewSearchGRPCReduceStream(t.Context(), client, req)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	chunk := recvSearchStreamChunk(t, stream)
+	assertStreamChunk(t, chunk, []int64{1, 2, 3, 10, 11}, []int64{3, 2})
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 1, provider.acquireCalls)
+	require.Equal(t, 1, scheduler.searchCalls)
+	require.Equal(t, 1, tasks.releaseCount)
 }
