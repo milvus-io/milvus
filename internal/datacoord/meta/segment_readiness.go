@@ -17,7 +17,6 @@
 package meta
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -70,6 +69,12 @@ type segmentReadiness struct {
 	RequireSorted bool
 	pkPolicy      string
 
+	// PK lookup term. pkFieldID is the collection's primary field ID, used to
+	// address the system PK lookup index row (negative IndexID -(pkFieldID)) in
+	// segment index meta (design §System PK index identity). Zero when the
+	// collection has no primary field; the catalog query then never matches.
+	pkFieldID int64
+
 	// Stats term.
 	RequireTextStats     bool
 	textStatsFieldIDs    []int64
@@ -120,6 +125,15 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	}
 	r.RequireTextStats = len(r.textStatsFieldIDs) > 0
 	r.RequireJSONKeyStats = len(r.jsonKeyStatsFieldIDs) > 0
+
+	// PK lookup term: resolve the primary field so the pk_indexed branch can
+	// address the system PK lookup index row in segment index meta (negative
+	// IndexID -(pkFieldID), design §System PK index identity). A collection
+	// without a primary field leaves the ID at its zero value, and the catalog
+	// query never matches a real row.
+	if pkSchema, err := typeutil.GetPrimaryFieldSchema(collection.Schema); err == nil {
+		r.pkFieldID = pkSchema.GetFieldID()
+	}
 
 	// Index term: all vector fields, struct vector sub-fields included, must be
 	// indexed; when DVForceAllIndexReady every scalar-indexed field must be too
@@ -228,12 +242,13 @@ func resolvePKReadyPolicy() string {
 //     column is the access path — the legacy
 //     `GetIsSorted() || GetIsSortedByNamespace()` logic, byte-identical for
 //     existing collections; a pk_indexed artifact does not exempt;
-//   - pk_indexed (STL_SORT/OTHER): a PK lookup index artifact is persisted —
-//     `GetPKIndexReady()` (etcd track: SegmentIndex row State=Finished;
-//     manifest track: _index/ artifact entry present). A pk_indexed segment
-//     whose type is UNKNOWN (zero) carries no usable lookup index: a bug or
-//     legacy metadata must not grant the exemption; a data_sorted segment does
-//     not exempt;
+//   - pk_indexed (STL_SORT/OTHER): the system PK lookup index is Finished in
+//     segment index meta — a `SegmentIndex` row with IndexID = -(pkFieldID),
+//     State=Finished (design R1; the negative identity is the discriminator,
+//     DataCoord only publishes Finished for a plan whose pk_index_type was not
+//     UNKNOWN, so a Finished row always carries a usable implementation). A
+//     missing or unfinished row grants nothing: a bug or legacy metadata must
+//     not earn the exemption; a data_sorted segment does not exempt;
 //   - either: sorted OR pk_indexed — accepts segments upgraded from the legacy
 //     sorted layout while the fleet migrates to the index strategy;
 //   - none: no PK-ready gate — every segment is ready (today's behavior when
@@ -245,13 +260,12 @@ func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	// data_sorted is the legacy access path; pk_indexed is an explicit
-	// per-segment opt-in that must carry a persisted artifact of a real
-	// implementation (UNKNOWN is the reserved proto3 zero).
+	// data_sorted is the legacy access path; pk_indexed is served by segment
+	// index meta (design R1/R2) — the segment index catalog, not a SegmentInfo
+	// mirror, is the authority.
 	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
-	pkIndexed := segment.GetPkIndexed() &&
-		segment.GetPkIndexType() != datapb.PKIndexType_PK_INDEX_TYPE_UNKNOWN &&
-		segment.GetPkIndexReady()
+	pkIndexed := r.indexMeta != nil &&
+		r.indexMeta.GetPKLookupIndexReady(r.collectionID, segment.GetID(), r.pkFieldID)
 	switch r.pkPolicy {
 	case pkReadyPolicySorted:
 		return dataSorted
