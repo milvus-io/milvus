@@ -39,8 +39,8 @@ func ComposeCollectionIndexMeta(ctx context.Context, indexInfos []*indexpb.Index
 			IndexId:         info.GetIndexID(),
 			FieldID:         info.GetFieldID(),
 			IndexName:       info.GetIndexName(),
-			TypeParams:      info.GetTypeParams(),
-			IndexParams:     info.GetIndexParams(),
+			TypeParams:      indexparams.FilterBuildParams(info.GetTypeParams()),
+			IndexParams:     indexparams.FilterBuildParams(info.GetIndexParams()),
 			IsAutoIndex:     info.GetIsAutoIndex(),
 			UserIndexParams: info.GetUserIndexParams(),
 		})

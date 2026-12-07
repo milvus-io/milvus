@@ -281,7 +281,22 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	// Allocate or use provided index ID
+	// Validate the final request before the existing-index fast path. Runtime
+	// properties do not affect build identity, but malformed values must not be
+	// accepted as an idempotent retry.
+	typeParams := index.DeleteParams(req.GetTypeParams(), index.RuntimeConfigTypeParamKeys())
+	idx := &model.Index{
+		CollectionID:    req.GetCollectionID(),
+		FieldID:         req.GetFieldID(),
+		IndexName:       req.GetIndexName(),
+		TypeParams:      typeParams,
+		IndexParams:     req.GetIndexParams(),
+		CreateTime:      req.GetTimestamp(),
+		IsAutoIndex:     req.GetIsAutoIndex(),
+		UserIndexParams: req.GetUserIndexParams(),
+	}
+
+	// Allocate or use provided index ID.
 	var indexID int64
 	if req.GetPreserveIndexId() {
 		// For snapshot restore: use provided index ID instead of allocating a new one
@@ -294,7 +309,13 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 		mlog.Info(ctx, "using preserved index ID for snapshot restore",
 			mlog.Int64("indexID", indexID))
-	} else {
+	}
+
+	if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
+		return nil, err
+	}
+
+	if !req.GetPreserveIndexId() {
 		// Normal path: allocate new index ID
 		var err error
 		_, err = s.allocator.AllocID(ctx)
@@ -331,25 +352,8 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	// exclude the mmap.enable param, because it will be conflicted with the index's mmap.enable param
-	typeParams := index.DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey})
-	// exclude the warmup policy param also, similar to mmap.enable param
-	typeParams = index.DeleteParams(typeParams, []string{common.WarmupKey})
-	idx := &model.Index{
-		CollectionID:    req.GetCollectionID(),
-		FieldID:         req.GetFieldID(),
-		IndexID:         indexID,
-		IndexName:       req.GetIndexName(),
-		TypeParams:      typeParams,
-		IndexParams:     req.GetIndexParams(),
-		CreateTime:      req.GetTimestamp(),
-		IsAutoIndex:     req.GetIsAutoIndex(),
-		UserIndexParams: req.GetUserIndexParams(),
-	}
-	// Validate the index params.
-	if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
-		return nil, err
-	}
+	idx.IndexID = indexID
+	idx.IndexParams = req.GetIndexParams()
 
 	if _, err = broadcaster.Broadcast(ctx, message.NewCreateIndexMessageBuilderV2().
 		WithHeader(&message.CreateIndexMessageHeader{
@@ -378,6 +382,15 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		status.Reason = indexparams.JSONFlatIndexDeprecationReason
 	}
 	return status, nil
+}
+
+func validateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
+	for _, param := range params {
+		if param.GetKey() == common.EvictableKey {
+			return common.ValidateEvictableEnabled(param.GetValue())
+		}
+	}
+	return nil
 }
 
 func UpdateParams(idx *model.Index, from []*commonpb.KeyValuePair, updates []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
@@ -453,6 +466,9 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	}
 
 	reqIndexParamMap := funcutil.KeyValuePair2Map(req.GetParams())
+	if err := validateEvictableIndexParams(req.GetParams()); err != nil {
+		return merr.Status(merr.Wrap(err, "invalid evictable index params")), nil
+	}
 
 	// The indexes are shared with IndexMeta; edit shallow copies. The param
 	// lists below are replaced by new lists, never written in place.

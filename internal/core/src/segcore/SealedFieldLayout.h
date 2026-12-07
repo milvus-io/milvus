@@ -138,6 +138,10 @@ class SealedFieldLayout {
     MmapEnabled(FieldId id) const {
         return schema_->MmapEnabled(has_field(id) ? id : FieldId(-1));
     }
+    std::pair<bool, bool>
+    EvictableEnabled(FieldId id, bool vector, bool index) const {
+        return schema_->EvictableEnabled(id, vector, index);
+    }
     std::pair<bool, std::string>
     WarmupPolicy(FieldId id, bool vector, bool index) const {
         if (!scope_.ShouldPreload(id)) {

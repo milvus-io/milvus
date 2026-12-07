@@ -534,6 +534,44 @@ func TestWarmupPolicy(t *testing.T) {
 	})
 }
 
+func TestEvictableHelpers(t *testing.T) {
+	assert.Equal(t, "evictable", EvictableKey)
+	assert.Equal(t, "evictable.scalarField", EvictableScalarFieldKey)
+	assert.Equal(t, "evictable.scalarIndex", EvictableScalarIndexKey)
+	assert.Equal(t, "evictable.vectorField", EvictableVectorFieldKey)
+	assert.Equal(t, "evictable.vectorIndex", EvictableVectorIndexKey)
+
+	props := []*commonpb.KeyValuePair{{Key: EvictableKey, Value: "false"}}
+	enabled, exist := IsEvictableEnabled(props...)
+	assert.True(t, exist)
+	assert.False(t, enabled)
+
+	enabled, exist = GetEvictableByKey(EvictableScalarFieldKey, &commonpb.KeyValuePair{Key: EvictableScalarFieldKey, Value: "tRuE"})
+	assert.True(t, exist)
+	assert.True(t, enabled)
+
+	assert.True(t, IsFieldEvictableKey(EvictableKey))
+	assert.True(t, IsCollectionEvictableKey(EvictableScalarFieldKey))
+	assert.True(t, IsCollectionEvictableKey(EvictableScalarIndexKey))
+	assert.True(t, IsCollectionEvictableKey(EvictableVectorFieldKey))
+	assert.True(t, IsCollectionEvictableKey(EvictableVectorIndexKey))
+	assert.True(t, IsEvictableKey(EvictableKey))
+	assert.True(t, IsEvictableKey(EvictableVectorIndexKey))
+	assert.False(t, IsCollectionEvictableKey(EvictableKey))
+	assert.False(t, IsFieldEvictableKey(EvictableScalarFieldKey))
+	assert.False(t, IsEvictableKey("evictable.unknown"))
+
+	assert.NoError(t, ValidateEvictableEnabled("true"))
+	assert.NoError(t, ValidateEvictableEnabled("false"))
+	assert.NoError(t, ValidateEvictableEnabled("TRUE"))
+	assert.NoError(t, ValidateEvictableEnabled("False"))
+	for _, value := range []string{"sometimes", "1", "t", "T", "yes", " true", "true "} {
+		t.Run("invalid_"+value, func(t *testing.T) {
+			assert.Error(t, ValidateEvictableEnabled(value))
+		})
+	}
+}
+
 func TestQueryMode(t *testing.T) {
 	t.Run("GetQueryMode returns mode when set", func(t *testing.T) {
 		kvs := []*commonpb.KeyValuePair{

@@ -142,7 +142,7 @@ SealedIndexLoader::SealedIndexLoader(
           /* support_eviction */
           // if index data supports lazy load internally, we don't need to support eviction for index metadata
           // currently only vector index is possible to support lazy load
-          !lazy_load_,
+          load_index_info->support_eviction && !lazy_load_,
           std::nullopt,
           milvus::segcore::MetricAttributionFromShard(load_index_info->shard)) {
     // Resource estimation borrows these parameters only during construction.

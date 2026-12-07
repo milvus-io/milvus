@@ -37,6 +37,7 @@ struct TextMatchIndexLoadInfo {
     std::string
         warmup_policy;  // "disable", "sync", or "async"; empty means use global config
     std::string shard;
+    bool support_eviction{true};
 };
 
 /** @brief Prepare metadata and construct a sealed index with its own storage cache. */
