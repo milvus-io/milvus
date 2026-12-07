@@ -124,6 +124,7 @@ func (m *windowManager) registerRecoveredWindow(vc string, w *Window) {
 		return
 	}
 	m.windows[vc] = w
+	observeWindowEntries(vc, len(w.entries))
 }
 
 func (m *windowManager) expired(record *cachedRecord, now time.Time) bool {
