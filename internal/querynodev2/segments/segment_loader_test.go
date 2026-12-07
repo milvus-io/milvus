@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -43,10 +44,84 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/syncutil"
 )
+
+func TestDiskReservationUntilSample(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	paramtable.Init()
+	params := paramtable.Get()
+	for key, value := range map[string]string{
+		params.QueryNodeCfg.TieredEvictionEnabled.Key: "false",
+		params.QueryNodeCfg.MmapScalarField.Key:       "true",
+		params.QueryNodeCfg.DiskCapacityLimit.Key:     "1",
+	} {
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { params.Reset(key) })
+	}
+	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collections := NewMockCollectionManager(t)
+	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
+	loader := &segmentLoader{
+		manager:                   &Manager{Collection: collections},
+		duf:                       NewDiskUsageFetcher(ctx),
+		committedResourceNotifier: syncutil.NewVersionedNotifier(),
+	}
+	request := func(segmentID int64, size uint64) (requestResourceResult, error) {
+		return loader.requestResource(ctx, &querypb.SegmentLoadInfo{
+			CollectionID: 1, SegmentID: segmentID,
+			BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: int64(size)}}}},
+		})
+	}
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 3*chunk
+	loader.duf.usage.Store(sampled)
+
+	first, err := request(1, chunk)
+	require.NoError(t, err)
+	second, err := request(2, chunk)
+	require.NoError(t, err)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	loader.freeRequestResource(first)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+
+	scanErr := errors.New("disk scan failed")
+	loader.refreshDiskUsage(func(string) (int64, error) { return 0, scanErr })
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, chunk, loader.pendingDiskBytes)
+
+	// The scan covers the first load but has already visited the second load's directory.
+	loader.refreshDiskUsage(func(string) (int64, error) {
+		loader.freeRequestResource(second)
+		return sampled + chunk, nil
+	})
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	// A subsequent scan can now replace the second reservation with measured usage.
+	loader.refreshDiskUsage(func(string) (int64, error) { return sampled + chunk, nil })
+	retry, err := request(3, 2*chunk)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*chunk, retry.Resource.DiskSize)
+}
 
 func TestGetLocalDiskUsage(t *testing.T) {
 	duf := &diskUsageFetcher{
@@ -1128,7 +1203,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckSegmentSizeWithDiskLimit() {
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	_, _, err = suite.loader.checkSegmentSize(ctx, []*querypb.SegmentLoadInfo{loadInfo}, memUsage, totalMem, localDiskUsage)
 	suite.Error(err)
@@ -1160,7 +1235,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckSegmentSizeWithMemoryLimit() {
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	// Set memory threshold to 80%
 	paramtable.Get().Save("queryNode.overloadedMemoryThresholdPercentage", "0.8")

@@ -171,17 +171,15 @@ func NewLoader(
 	}
 
 	log.Info("SegmentLoader created", zap.Int("ioPoolSize", ioPoolSize))
-	duf := NewDiskUsageFetcher(ctx)
-	go duf.Start()
-
 	loader := &segmentLoader{
 		manager:                   manager,
 		cm:                        cm,
 		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
 		committedResourceNotifier: syncutil.NewVersionedNotifier(),
-		duf:                       duf,
+		duf:                       NewDiskUsageFetcher(ctx),
 	}
 
+	go loader.startDiskUsageFetcher()
 	return loader
 }
 
@@ -219,7 +217,8 @@ type segmentLoader struct {
 	// The channel will be closed as the segment loaded
 	loadingSegments *typeutil.ConcurrentMap[int64, *loadResult]
 
-	mut                       sync.Mutex // guards committedResource
+	mut                       sync.Mutex // guards committedResource and pendingDiskBytes
+	pendingDiskBytes          uint64     // released reservations awaiting a covering disk scan
 	committedResource         LoadResource
 	committedLogicalResource  LoadResource
 	committedResourceNotifier *syncutil.VersionedNotifier
@@ -495,14 +494,15 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	physicalMemoryUsage := hardware.GetUsedMemoryCount()
 	totalMemory := hardware.GetMemoryCount()
 
+	loader.mut.Lock()
+	defer loader.mut.Unlock()
+
 	physicalDiskUsage, err := loader.duf.GetDiskUsage()
 	if err != nil {
 		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
 	}
+	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskBytes
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
-
-	loader.mut.Lock()
-	defer loader.mut.Unlock()
 
 	result := requestResourceResult{
 		CommittedResource: loader.committedResource,
@@ -510,8 +510,8 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 
 	if loader.committedResource.MemorySize+physicalMemoryUsage >= totalMemory {
 		return result, merr.WrapErrServiceMemoryLimitExceeded(float32(loader.committedResource.MemorySize+physicalMemoryUsage), float32(totalMemory))
-	} else if loader.committedResource.DiskSize+uint64(physicalDiskUsage) >= diskCap {
-		return result, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
+	} else if diskUsage >= diskCap {
+		return result, merr.WrapErrServiceDiskLimitExceeded(float32(diskUsage), float32(diskCap))
 	}
 
 	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), len(infos))
@@ -524,7 +524,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	// }
 
 	// then get physical resource usage for loading segments
-	mu, du, err := loader.checkSegmentSize(ctx, infos, totalMemory, physicalMemoryUsage, physicalDiskUsage)
+	mu, du, err := loader.checkSegmentSize(ctx, infos, totalMemory, physicalMemoryUsage, diskUsage)
 	if err != nil {
 		log.Warn("no sufficient physical resource to load segments", zap.Error(err))
 		return result, err
@@ -563,6 +563,7 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	}
 
 	loader.committedResource.Sub(resource)
+	loader.pendingDiskBytes += resource.DiskSize
 	// loader.committedLogicalResource.Sub(logicalResource)
 	loader.committedResourceNotifier.NotifyAll()
 }
@@ -1593,7 +1594,7 @@ func (loader *segmentLoader) checkLogicalSegmentSize(ctx context.Context, segmen
 // checkSegmentSize checks whether the memory & disk is sufficient to load the segments
 // returns the memory & disk usage while loading if possible to load,
 // otherwise, returns error
-func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadInfos []*querypb.SegmentLoadInfo, totalMem, memUsage uint64, localDiskUsage int64) (uint64, uint64, error) {
+func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadInfos []*querypb.SegmentLoadInfo, totalMem, memUsage, diskUsage uint64) (uint64, uint64, error) {
 	if len(segmentLoadInfos) == 0 {
 		return 0, 0, nil
 	}
@@ -1606,8 +1607,6 @@ func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadIn
 	if memUsage == 0 || totalMem == 0 {
 		return 0, 0, merr.WrapErrServiceInternalMsg("get memory failed when checkSegmentSize")
 	}
-
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
 
 	maxFactor := resourceEstimateFactor{
 		memoryUsageFactor:           paramtable.Get().QueryNodeCfg.LoadMemoryUsageFactor.GetAsFloat(),
