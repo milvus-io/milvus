@@ -160,11 +160,15 @@ endif
 
 # All Go artifacts loaded into the same process must use the same snapshot.
 # Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
+override GO_FIPS_SNAPSHOT := v1.0.0
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
+ifneq ($(filter rpm,$(MAKECMDGOALS)),)
+$(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
+endif
 ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
 $(error FIPS build tags must not contain literal quote characters)
 endif
-	override GOFIPS140 := v1.0.0
+	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
 	# Go accepts whitespace-separated or comma-separated tags. Normalize custom
 	# lists before adding a required tag so the Go tool sees it as its own tag.
@@ -196,6 +200,13 @@ ifeq (${ENABLE_AZURE}, false)
 endif
 
 milvus: build-cpp print-build-info build-go build-pyudf-runtime-wheel
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+milvus: build-fips-provider
+
+.PHONY: build-fips-provider
+build-fips-provider:
+	@bash "$(PWD)/scripts/build_fips_provider.sh" "$(PWD)/cmake_build/fips_provider/artifacts"
+endif
 
 # Expose the server's Go module selection to external packaging builds.
 .PHONY: print-fips-go-module
@@ -319,6 +330,10 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+ifeq ($(OS),Linux)
+	@echo "Compiling and linking the FIPS package tests"
+	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
+endif
 
 # Build various components locally.
 binlog:
@@ -623,7 +638,7 @@ install: export MILVUS_AUDIT_AWS_RUNTIME ?= ON
 
 install: milvus build-pyudf-runtime-wheel
 	@echo "Installing binary to './bin'"
-	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) bash $(PWD)/scripts/install_milvus.sh)
+	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
 	@echo "Installation successful."
 
 clean:
