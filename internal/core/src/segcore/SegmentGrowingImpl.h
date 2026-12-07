@@ -830,6 +830,13 @@ class SegmentGrowingImpl : public SegmentGrowing {
     fill_empty_field(const FieldMeta& field_meta, int64_t total_row_num);
 
     void
+    FillEmptyFieldRange(const FieldMeta& field_meta,
+                        int64_t begin,
+                        int64_t end,
+                        int64_t backfill_end,
+                        bool record_size);
+
+    void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,
                                        int64_t row_count);
 
@@ -1021,13 +1028,20 @@ class SegmentGrowingImpl : public SegmentGrowing {
                            int64_t rows,
                            std::optional<CFieldLogicalSize> size);
 
-    // Keep one total per column. Only out-of-order batches need per-range
-    // state. The total must cover exactly the published row prefix.
     struct FieldLogicalUsage {
-        int64_t end = 0;
-        CFieldLogicalSize size{};
-        bool unknown = false;
-        std::map<int64_t, std::pair<int64_t, CFieldLogicalSize>> pending;
+        struct Range {
+            int64_t end;
+            std::optional<CFieldLogicalSize> size;
+        };
+        using Ranges = std::map<int64_t, Range>;
+        Range published{0, CFieldLogicalSize{}};
+        Ranges pending;
+
+        void
+        PublishThrough(int64_t visible_end);
+
+        int64_t
+        RecordedEnd() const;
     };
     mutable std::mutex field_usage_mutex_;
     std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;

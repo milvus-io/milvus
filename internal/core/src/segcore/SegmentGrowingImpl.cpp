@@ -1232,8 +1232,12 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
         // AckResponder inserts the new end before erasing the existing begin.
         // Allocation failure therefore leaves the query-visible boundary
         // unchanged, while the already-fed prefix remains retryable here.
+        std::lock_guard lock(field_usage_mutex_);
         insert_record_.ack_responder_->AddSegment(visible_end,
                                                   growing_index_feed_cursor_);
+        for (auto& [_, usage] : field_usage_) {
+            usage.PublishThrough(growing_index_feed_cursor_);
+        }
     }
 
     const auto published_end = insert_record_.row_count();
@@ -2312,27 +2316,52 @@ SegmentGrowingImpl::RecordFieldLogicalSize(
     }
     std::lock_guard lock(field_usage_mutex_);
     auto& usage = field_usage_[field_id];
-    if (usage.unknown || begin < usage.end) {
+    if (!usage.published.size || begin < usage.published.end) {
         return;
     }
-    if (!size) {
-        usage.unknown = true;
-        usage.pending.clear();
-        return;
+    usage.pending.try_emplace(begin,
+                              FieldLogicalUsage::Range{begin + rows, size});
+    if (const auto visible_end = get_row_count(); begin < visible_end) {
+        usage.PublishThrough(visible_end);
     }
-    if (begin != usage.end) {
-        usage.pending.try_emplace(begin, begin + rows, *size);
-        return;
+}
+
+void
+SegmentGrowingImpl::FieldLogicalUsage::PublishThrough(int64_t visible_end) {
+    auto* previous = &published;
+    for (auto it = pending.begin();
+         it != pending.end() && it->second.end <= visible_end;) {
+        auto& [begin, range] = *it;
+        if (range.end <= previous->end) {
+            it = pending.erase(it);
+            continue;
+        }
+        if (!range.size) {
+            published.size.reset();
+            pending.clear();
+            return;
+        }
+        if (begin == previous->end) {
+            AddLogicalSize(*previous->size, *range.size);
+            previous->end = range.end;
+            it = pending.erase(it);
+        } else {
+            previous = &range;
+            ++it;
+        }
     }
-    usage.end = begin + rows;
-    AddLogicalSize(usage.size, *size);
-    while (!usage.pending.empty() &&
-           usage.pending.begin()->first == usage.end) {
-        const auto [end, range_size] = usage.pending.begin()->second;
-        usage.end = end;
-        AddLogicalSize(usage.size, range_size);
-        usage.pending.erase(usage.pending.begin());
+}
+
+int64_t
+SegmentGrowingImpl::FieldLogicalUsage::RecordedEnd() const {
+    auto recorded_end = published.end;
+    for (const auto& [begin, range] : pending) {
+        if (begin != recorded_end) {
+            break;
+        }
+        recorded_end = range.end;
     }
+    return recorded_end;
 }
 
 int64_t
@@ -2347,12 +2376,11 @@ SegmentGrowingImpl::GetFieldLogicalSizes(const int64_t* fields,
             continue;
         }
         const auto it = field_usage_.find(FieldId(fields[index]));
-        if (it == field_usage_.end() || it->second.unknown ||
-            it->second.end < visible_rows) {
+        if (it == field_usage_.end() || !it->second.published.size ||
+            it->second.published.end != visible_rows) {
             return index;
         }
-        // Batches can already be resident while the index is publishing them.
-        sizes[index] = it->second.size;
+        sizes[index] = *it->second.published.size;
     }
     return field_count;
 }
@@ -4992,7 +5020,7 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
     // correct -- the suffix optimisation below is what a mapping buys, not
     // what correctness depends on.
     const auto& column_mapping = column->get_offset_mapping();
-    const int64_t filled =
+    int64_t filled =
         column_mapping.IsEnabled() ? column_mapping.GetTotalCount() : 0;
     AssertInfo(filled <= total_row_num,
                "field {} backfill holds {} rows, more than segment row count "
@@ -5001,8 +5029,7 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
                filled,
                total_row_num,
                id_);
-    const auto missing = total_row_num - filled;
-    if (missing == 0) {
+    if (filled == total_row_num) {
         LOG_INFO(
             "field {} (data type {}) already backfilled for growing segment "
             "{}, skip",
@@ -5012,6 +5039,39 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
         return;
     }
 
+    int64_t recorded_end;
+    {
+        std::lock_guard lock(field_usage_mutex_);
+        const auto& usage = field_usage_[field_id];
+        recorded_end = usage.published.size
+                           ? std::min(usage.RecordedEnd(), total_row_num)
+                           : total_row_num;
+    }
+    const auto visible_end = std::min(get_row_count(), total_row_num);
+    for (auto end : {std::min(recorded_end, visible_end),
+                     std::max(recorded_end, visible_end),
+                     total_row_num}) {
+        if (filled < end) {
+            FillEmptyFieldRange(
+                field_meta, filled, end, total_row_num, filled >= recorded_end);
+            filled = end;
+        }
+    }
+    LOG_INFO("fill empty field {} (data type {}) for growing segment {} done",
+             field_meta.get_data_type(),
+             field_id.get(),
+             id_);
+}
+
+void
+SegmentGrowingImpl::FillEmptyFieldRange(const FieldMeta& field_meta,
+                                        int64_t filled,
+                                        int64_t total_row_num,
+                                        int64_t backfill_end,
+                                        bool record_size) {
+    const auto field_id = field_meta.get_id();
+    auto* column = insert_record_.get_data_base(field_id);
+    const auto missing = total_row_num - filled;
     if (field_meta.get_data_type() == DataType::TEXT) {
         auto* spillover = GetTextLobSpillover(field_id);
         AssertInfo(spillover != nullptr,
@@ -5053,12 +5113,14 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
                     spillover->WriteAndEncode(value.data(), value.size()));
             }
             text_column->set_data_raw(offset, refs.data(), count);
-            RecordFieldLogicalSize(
-                field_id,
-                offset,
-                count,
-                CFieldLogicalSize{count * value.size(),
-                                  RowValidityBits(field_meta, count)});
+            if (record_size) {
+                RecordFieldLogicalSize(
+                    field_id,
+                    offset,
+                    count,
+                    CFieldLogicalSize{count * value.size(),
+                                      RowValidityBits(field_meta, count)});
+            }
         }
     } else {
         std::shared_ptr<StructElementOffsetsGrowing> struct_offsets;
@@ -5075,7 +5137,7 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
                 }
                 auto it = struct_element_offsets_map_.find(sibling_id);
                 if (it != struct_element_offsets_map_.end() &&
-                    it->second->GetRowCount() >= total_row_num) {
+                    it->second->GetRowCount() >= backfill_end) {
                     struct_offsets = it->second;
                     struct_provider = sibling_id;
                     break;
@@ -5115,6 +5177,14 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
             // no longer write or feed them, and both are freed with the
             // growing segment.
             data = bulk_subscript_not_exist_field(field_meta, missing);
+        }
+        FieldLogicalUsage::Ranges measurement;
+        if (record_size) {
+            measurement.emplace(
+                filled,
+                FieldLogicalUsage::Range{
+                    total_row_num,
+                    MeasureInsertField(*data, field_meta, missing)});
         }
         if (insert_record_.is_valid_data_exist(field_id)) {
             // Offset-addressed write: idempotent when `filled` is 0 for a
@@ -5156,16 +5226,15 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
             segcore_config_.get_enable_geometry_cache() && missing > 0) {
             BuildGeometryCacheForInsert(field_id, data.get(), filled, missing);
         }
-        RecordFieldLogicalSize(field_id,
-                               filled,
-                               missing,
-                               MeasureInsertField(*data, field_meta, missing));
+        if (!measurement.empty()) {
+            std::lock_guard lock(field_usage_mutex_);
+            auto& usage = field_usage_.at(field_id);
+            if (usage.published.size && filled >= usage.published.end) {
+                usage.pending.merge(measurement);
+                usage.PublishThrough(get_row_count());
+            }
+        }
     }
-
-    LOG_INFO("fill empty field {} (data type {}) for growing segment {} done",
-             field_meta.get_data_type(),
-             field_id.get(),
-             id_);
 }
 
 void

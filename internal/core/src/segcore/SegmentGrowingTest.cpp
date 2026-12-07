@@ -247,8 +247,6 @@ TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
     auto batch = DataGen(schema, batch_rows, 42, prefix_rows);
     const auto offset = segment->PreInsert(batch_rows);
     ASSERT_EQ(offset, prefix_rows);
-    // Write just one column of the reserved batch, as during field-by-field
-    // recovery. A query can still see only the previously published prefix.
     auto field_data = CreateFieldDataFromDataArray(
         batch_rows, batch.get_col(value).get(), (*schema)[value]);
     segment->load_field_data_common(
@@ -261,6 +259,62 @@ TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
                     batch.timestamps_.data(),
                     batch.SharedRaw());
     expect_sizes(prefix_rows + batch_rows);
+}
+
+TEST(Growing, RetriedTextBackfillMetersOnlyPublishedRows) {
+    class BackfillSegment : public SegmentGrowingImpl {
+     public:
+        using SegmentGrowingImpl::fill_empty_field;
+        using SegmentGrowingImpl::SegmentGrowingImpl;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto config = SegcoreConfig::default_config();
+    config.set_chunk_rows(4);
+    BackfillSegment segment(schema, empty_index_meta, config, 3);
+    auto insert = [&](int64_t offset, int64_t count) {
+        auto batch = DataGen(schema, count, 42, offset);
+        segment.Insert(offset,
+                       count,
+                       batch.row_ids_.data(),
+                       batch.timestamps_.data(),
+                       batch.SharedRaw());
+    };
+    insert(segment.PreInsert(3), 3);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(2);
+    DefaultValueType default_text;
+    default_text.set_string_data("xy");
+    std::map<std::string, std::string> params;
+    const auto text = evolved->AddDebugVarcharField(FieldName("added"),
+                                                    DataType::TEXT,
+                                                    128,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    params,
+                                                    default_text);
+    segment.Reopen(evolved);
+
+    auto expect_size = [&](int64_t visible_rows) {
+        const auto id = text.get();
+        CFieldLogicalSize size{};
+        ASSERT_EQ(segment.get_row_count(), visible_rows);
+        ASSERT_EQ(segment.GetFieldLogicalSizes(&id, 1, &size), 1);
+        EXPECT_EQ(size.payload_bytes,
+                  visible_rows * default_text.string_data().size());
+        EXPECT_EQ(size.validity_bits, visible_rows);
+    };
+    const auto reserved = segment.PreInsert(11);
+    for (int64_t raw_rows : {10, 13, 14, 14}) {
+        segment.fill_empty_field((*evolved)[text], raw_rows);
+        expect_size(3);
+    }
+    insert(reserved, 11);
+    expect_size(14);
 }
 
 TEST(Growing, DeleteCount) {
@@ -975,7 +1029,18 @@ TEST(Growing, ReopenBackfillsStructChildBeforeInsertLengths) {
     append(1, 2);
     auto next = make_schema(2, true);
     segment->Reopen(next);
+    const auto* growing =
+        dynamic_cast<const SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(growing, nullptr);
+    const auto added_id = added.get();
+    CFieldLogicalSize size{};
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 2);
     append(2, 3);
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 5);
 
     auto offsets = segment->GetStructElementOffsets(added);
     ASSERT_NE(offsets, nullptr);
