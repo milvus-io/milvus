@@ -14,6 +14,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/cockroachdb/errors"
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/googleapi"
@@ -235,6 +236,36 @@ func TestNewMinioClientSkipsBucketCheck(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 	assert.Zero(t, requestCount.Load())
+}
+
+// TestShouldRebuildOnForbidden covers the decision of whether NewMinioClient
+// should rebuild its client (fresh IAM credentials + fresh transport) after a
+// failed BucketExists/MakeBucket call. See issue: #56412 — minio-go v7.0.73
+// caches IAM credentials and keeps a 60s-idle-timeout connection across every
+// retry.Do attempt, so a transient 403 during IAM propagation never recovers
+// within the ~48s retry window without an explicit rebuild.
+func TestShouldRebuildOnForbidden(t *testing.T) {
+	forbidden := minio.ErrorResponse{StatusCode: http.StatusForbidden, Code: "AccessDenied"}
+	notFound := minio.ErrorResponse{StatusCode: http.StatusNotFound, Code: "NoSuchBucket"}
+
+	tests := []struct {
+		name   string
+		useIAM bool
+		err    error
+		want   bool
+	}{
+		{"iam_forbidden_rebuilds", true, forbidden, true},
+		{"static_creds_forbidden_does_not_rebuild", false, forbidden, false},
+		{"iam_not_found_does_not_rebuild", true, notFound, false},
+		{"iam_nil_err_does_not_rebuild", true, nil, false},
+		{"iam_generic_err_does_not_rebuild", true, errors.New("dial tcp: connection refused"), false},
+		{"iam_context_canceled_does_not_rebuild", true, context.Canceled, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, shouldRebuildOnForbidden(tt.useIAM, tt.err))
+		})
+	}
 }
 
 func TestNewAzureClientCredentialPrecedence(t *testing.T) {

@@ -62,8 +62,15 @@ func ResolveCloudProvider(c *Config) string {
 	}
 }
 
+// shouldRebuildOnForbidden reports whether a MinIO client should be rebuilt
+// (fresh credentials, fresh transport) after err. This is limited to the IAM
+// path: static access-key/secret credentials never change, so rebuilding for
+// them would discard a healthy connection without fixing anything.
+func shouldRebuildOnForbidden(useIAM bool, err error) bool {
+	return useIAM && minio.ToErrorResponse(err).StatusCode == http.StatusForbidden
+}
+
 func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
-	var creds *credentials.Credentials
 	newMinioFn := minio.New
 	bucketLookupType := minio.BucketLookupAuto
 
@@ -77,32 +84,15 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		bucketLookupType = minio.BucketLookupDNS
 		if c.UseIAM {
 			newMinioFn = aliyun.NewMinioClient
-		} else {
-			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
 		}
 	case CloudProviderGCP:
 		newMinioFn = gcp.NewMinioClient
-		if !c.UseIAM {
-			creds = credentials.NewStaticV2(c.AccessKeyID, c.SecretAccessKeyID, "")
-		}
 	case CloudProviderTencent:
 		bucketLookupType = minio.BucketLookupDNS
 		newMinioFn = tencent.NewMinioClient
-		if !c.UseIAM {
-			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
-		}
 	case CloudProviderHuawei:
 		bucketLookupType = minio.BucketLookupDNS
 		newMinioFn = huawei.NewMinioClient
-		if !c.UseIAM {
-			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
-		}
-	default: // aws, minio
-		if c.UseIAM {
-			creds = credentials.NewIAM("")
-		} else {
-			creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
-		}
 	}
 
 	// We must set the cert path by os environment variable "SSL_CERT_FILE",
@@ -115,27 +105,64 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		}
 	}
 
-	minioOpts := &minio.Options{
-		BucketLookup: bucketLookupType,
-		Creds:        creds,
-		Secure:       c.UseSSL,
-		Region:       c.Region,
-	}
+	// currentTransport is the *http.Transport backing the live client, kept so a
+	// rebuild can close its idle connections before replacing it. minio-go's
+	// DefaultTransport sets IdleConnTimeout to 60s, which outlives retry.Do's
+	// 3s max backoff, so a stale keep-alive connection otherwise survives every
+	// retry attempt below.
+	var currentTransport *http.Transport
 
-	if c.UseSSL && c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
-		tr, err := minio.DefaultTransport(true)
+	// buildClient constructs a fresh MinIO client, credentials and transport.
+	// It is re-invoked after an IAM 403/AccessDenied response so retries pick up
+	// newly propagated IAM credentials over a new connection, instead of the
+	// cached credentials and keep-alive connection from the failed attempt.
+	buildClient := func() (*minio.Client, error) {
+		var creds *credentials.Credentials
+		switch ResolveCloudProvider(c) {
+		case CloudProviderAliyun:
+			if !c.UseIAM {
+				creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
+			}
+		case CloudProviderGCP:
+			if !c.UseIAM {
+				creds = credentials.NewStaticV2(c.AccessKeyID, c.SecretAccessKeyID, "")
+			}
+		case CloudProviderTencent, CloudProviderHuawei:
+			if !c.UseIAM {
+				creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
+			}
+		default: // aws, minio
+			if c.UseIAM {
+				creds = credentials.NewIAM("")
+			} else {
+				creds = credentials.NewStaticV4(c.AccessKeyID, c.SecretAccessKeyID, "")
+			}
+		}
+
+		tr, err := minio.DefaultTransport(c.UseSSL)
 		if err != nil {
 			return nil, err
 		}
-		minVer, err := parseTLSMinVersion(c.SslTLSMinVersion)
-		if err != nil {
-			return nil, err
+		if c.UseSSL && c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
+			minVer, err := parseTLSMinVersion(c.SslTLSMinVersion)
+			if err != nil {
+				return nil, err
+			}
+			tr.TLSClientConfig.MinVersion = minVer
 		}
-		tr.TLSClientConfig.MinVersion = minVer
-		minioOpts.Transport = tr
+		currentTransport = tr
+
+		minioOpts := &minio.Options{
+			BucketLookup: bucketLookupType,
+			Creds:        creds,
+			Secure:       c.UseSSL,
+			Region:       c.Region,
+			Transport:    tr,
+		}
+		return newMinioFn(c.Address, minioOpts)
 	}
 
-	minIOClient, err := newMinioFn(c.Address, minioOpts)
+	minIOClient, err := buildClient()
 	// options nil or invalid formatted endpoint, don't need to retry
 	if err != nil {
 		return nil, err
@@ -146,12 +173,34 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 	if c.SkipBucketCheck {
 		return minIOClient, nil
 	}
+
+	// rebuildOnForbidden rebuilds the client when an IAM-authenticated request
+	// was rejected with HTTP 403, so the next retry attempt no longer reuses
+	// the stale credentials or connection that produced it. It leaves err and
+	// the caller's return value untouched: only the retry side effect changes.
+	rebuildOnForbidden := func(err error) {
+		if !shouldRebuildOnForbidden(c.UseIAM, err) {
+			return
+		}
+		mlog.Warn(ctx, "rebuilding minio client after IAM access-denied response", mlog.String("bucket", c.BucketName))
+		if currentTransport != nil {
+			currentTransport.CloseIdleConnections()
+		}
+		newClient, buildErr := buildClient()
+		if buildErr != nil {
+			mlog.Warn(ctx, "failed to rebuild minio client after IAM access-denied response", mlog.Err(buildErr))
+			return
+		}
+		minIOClient = newClient
+	}
+
 	var bucketExists bool
 	// check valid in first query
 	checkBucketFn := func() error {
 		bucketExists, err = minIOClient.BucketExists(ctx, c.BucketName)
 		if err != nil {
 			mlog.Warn(ctx, "failed to check blob bucket exist", mlog.String("bucket", c.BucketName), mlog.Err(err))
+			rebuildOnForbidden(err)
 			return err
 		}
 		if !bucketExists {
@@ -160,6 +209,7 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 				err := minIOClient.MakeBucket(ctx, c.BucketName, minio.MakeBucketOptions{})
 				if err != nil {
 					mlog.Warn(ctx, "failed to create blob bucket", mlog.String("bucket", c.BucketName), mlog.Err(err))
+					rebuildOnForbidden(err)
 					return err
 				}
 			} else {
