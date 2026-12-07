@@ -366,6 +366,7 @@ type commonConfig struct {
 	ThreadPoolMaxThreadsSize            ParamItem `refreshable:"true"`
 	ArrowCPUThreadPoolCoefficient       ParamItem `refreshable:"false"`
 	ArrowCPUThreadPoolMaxCapacity       ParamItem `refreshable:"false"`
+	CGOFutureReadyNotifierEnabled       ParamItem `refreshable:"true"`
 	ArrowIOThreadPoolCoefficient        ParamItem `refreshable:"false"`
 	ArrowIOThreadPoolMaxCapacity        ParamItem `refreshable:"false"`
 	ArrowReaderHoleSizeLimitBytes       ParamItem `refreshable:"true"`
@@ -935,6 +936,18 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export: true,
 	}
 	p.LowPriorityThreadCoreCoefficient.Init(base.mgr)
+
+	p.CGOFutureReadyNotifierEnabled = ParamItem{
+		Key:          "common.cgoFutureReadyNotifier.enabled",
+		Version:      "3.0.8",
+		DefaultValue: "true",
+		Doc: "Deliver cgo future completions through an eventfd watched by the Go netpoller " +
+			"instead of a C-to-Go callback. The callback path can leave the woken goroutine " +
+			"stranded on a P parked in syscall state until sysmon retakes it (10-20ms on a quiet node). " +
+			"Set to false to fall back to the callback path.",
+		Export: false,
+	}
+	p.CGOFutureReadyNotifierEnabled.Init(base.mgr)
 
 	p.ThreadPoolMaxThreadsSize = ParamItem{
 		Key:          "common.threadCoreCoefficient.maxThreadsSize",
