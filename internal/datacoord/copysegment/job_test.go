@@ -476,33 +476,34 @@ func (s *CopySegmentJobSuite) TestUpdateCopyJobState_CleanupTsCalculation() {
 		"cleanup time %v should be before or equal to %v", cleanupTime, expectedMax)
 }
 
-func (s *CopySegmentJobSuite) TestUpdateCopyJobState_PinnedDefersCleanupTs() {
-	retentionDuration := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
-
-	for _, state := range []datapb.CopySegmentJobState{
-		datapb.CopySegmentJobState_CopySegmentJobCompleted,
-		datapb.CopySegmentJobState_CopySegmentJobFailed,
+func (s *CopySegmentJobSuite) TestUpdateCopyJobState_PinnedUsesPinTTLPlusRetention() {
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	for _, tc := range []struct {
+		state      datapb.CopySegmentJobState
+		ttlSeconds string
+		pinTTL     time.Duration
+	}{
+		{datapb.CopySegmentJobState_CopySegmentJobCompleted, "3600", time.Hour},
+		{datapb.CopySegmentJobState_CopySegmentJobFailed, "7200", 2 * time.Hour},
+		{datapb.CopySegmentJobState_CopySegmentJobFailed, "-60", 0},
 	} {
-		job := &Job{
-			CopySegmentJob: &datapb.CopySegmentJob{
-				JobId:     200,
-				State:     datapb.CopySegmentJobState_CopySegmentJobExecuting,
-				PinId:     77,
-				CleanupTs: 12345, // cleared until pin release/expiry
-			},
-			Tr: timerecord.NewTimeRecorder("test job"),
-		}
-		UpdateCopyJobState(state)(job)
-		s.Equal(state, job.GetState())
-		s.Zero(job.GetCleanupTs(), "pinned terminal job must defer CleanupTs until pin becomes inactive")
+		s.Run(tc.state.String()+"/ttl="+tc.ttlSeconds, func() {
+			param := &Params.DataCoordCfg.SnapshotRestorePinTTLSeconds
+			old := param.SwapTempValue(tc.ttlSeconds)
+			defer param.SwapTempValue(old)
 
-		before := time.Now()
-		UpdateCopyJobCleanupTs()(job)
-		after := time.Now()
+			job := &Job{CopySegmentJob: &datapb.CopySegmentJob{PinId: 77}}
+			before := time.Now().Truncate(time.Millisecond)
+			UpdateCopyJobState(tc.state)(job)
+			s.Equal(tc.state, job.GetState())
+			s.WithinRange(tsoutil.PhysicalTime(job.GetCleanupTs()),
+				before.Add(tc.pinTTL+retention), time.Now().Add(tc.pinTTL+retention))
 
-		cleanupTime := tsoutil.PhysicalTime(job.GetCleanupTs())
-		s.True(cleanupTime.After(before.Add(retentionDuration).Add(-time.Second)))
-		s.True(cleanupTime.Before(after.Add(retentionDuration).Add(time.Second)))
+			before = time.Now().Truncate(time.Millisecond)
+			UpdateCopyJobCleanupTs()(job)
+			s.WithinRange(tsoutil.PhysicalTime(job.GetCleanupTs()),
+				before.Add(retention), time.Now().Add(retention))
+		})
 	}
 }
 

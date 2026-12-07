@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,13 +30,13 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // TestUpdateJobStateAndReleaseRef_UnpinsOnTerminal verifies that transitioning a
@@ -136,7 +135,7 @@ func TestUpdateJobStateAndReleaseRef_SkipsUnpinForLegacyJob(t *testing.T) {
 
 // TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed verifies that when UnpinSnapshot
 // returns an error the state transition is still persisted, and the caller receives nil.
-// The pin is expected to self-expire via TTL — failing the state machine would double-drive it.
+// The checker retries the unpin. If catalog writes keep failing, the pin TTL bounds its lifetime.
 func TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed(t *testing.T) {
 	catalog := mocks.NewDataCoordCatalog(t)
 	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
@@ -226,41 +225,48 @@ func TestUpdateJobStateAndReleaseRef_CatalogSaveErrorSkipsUnpin(t *testing.T) {
 	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.Jobs[jobID].GetState())
 }
 
-func newTestSnapshotMetaForPin(t *testing.T, catalog metastore.DataCoordCatalog, snap *datapb.SnapshotInfo) *SnapshotMeta {
+func newRestoreTestCatalog(t *testing.T, snap *datapb.SnapshotInfo) *kvdatacoord.Catalog {
 	t.Helper()
-	sm := &SnapshotMeta{
-		catalog:                      catalog,
-		SnapshotID2Info:              typeutil.NewConcurrentMap[UniqueID, *datapb.SnapshotInfo](),
-		SnapshotName2ID:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[string, UniqueID]](),
-		CollectionID2Snapshots:       typeutil.NewConcurrentMap[UniqueID, typeutil.UniqueSet](),
-		SnapshotID2RefIndex:          typeutil.NewConcurrentMap[UniqueID, *SnapshotRefIndex](),
-		SegmentProtectionUntil:       make(map[int64]uint64),
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
-		gcBlockedCollections:         typeutil.NewUniqueSet(),
-		segmentReferencedByGC:        typeutil.NewUniqueSet(),
-		buildIDReferencedByGC:        typeutil.NewUniqueSet(),
-		SnapshotPendingCollections:   typeutil.NewUniqueSet(),
-		writer:                       &snapshotstorage.SnapshotWriter{},
-	}
-	sm.SnapshotID2Info.Insert(snap.GetId(), snap)
-	nameMap := typeutil.NewConcurrentMap[string, UniqueID]()
-	nameMap.Insert(snap.GetName(), snap.GetId())
-	sm.SnapshotName2ID.Insert(snap.GetCollectionId(), nameMap)
-	sm.CollectionID2Snapshots.Insert(snap.GetCollectionId(), typeutil.NewUniqueSet(snap.GetId()))
-	sm.ensurePinMaps()
-	return sm
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	require.NoError(t, catalog.SaveSnapshot(context.Background(), snap))
+	return catalog
 }
 
-// TestRestoreTerminalStateHiddenUntilUnpinCompletes verifies that neither
-// Completed nor Failed becomes visible via GetRestoreState/ListRestoreJobs
-// until the source snapshot pin is actually released, and once visible,
-// DropSnapshot succeeds immediately without hitting ErrSnapshotPinned.
+func reloadRestoreTestMetas(t *testing.T, catalog metastore.DataCoordCatalog) (*SnapshotMeta, copysegment.CopySegmentMeta) {
+	t.Helper()
+	ctx := context.Background()
+	snapshots, err := NewSnapshotMeta(ctx, catalog, nil)
+	require.NoError(t, err)
+	t.Cleanup(snapshots.Close)
+	jobs, err := copysegment.NewCopySegmentMeta(ctx, catalog, nil, nil, snapshots, nil)
+	require.NoError(t, err)
+	return snapshots, jobs
+}
+
+func runRestoreCheckerUntil(t *testing.T, snapshots *SnapshotMeta, jobs copysegment.CopySegmentMeta, ready func() bool) {
+	t.Helper()
+	checker := copysegment.NewCopySegmentChecker(context.Background(), nil, nil, nil, jobs).(*copysegment.Checker)
+	checker.SnapshotSource = snapshots
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-done
+	}()
+	require.Eventually(t, ready, 5*time.Second, 50*time.Millisecond)
+}
+
 func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
+	ctx := context.Background()
 	cases := []struct {
 		name             string
 		internalState    datapb.CopySegmentJobState
 		expectedExternal datapb.RestoreSnapshotState
 		reason           string
+		otherPin         bool
 	}{
 		{
 			name:             "Completed",
@@ -273,49 +279,37 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 			expectedExternal: datapb.RestoreSnapshotState_RestoreSnapshotFailed,
 			reason:           "restore target collection dropped",
 		},
+		{
+			name:             "Completed with another active pin",
+			internalState:    datapb.CopySegmentJobState_CopySegmentJobCompleted,
+			expectedExternal: datapb.RestoreSnapshotState_RestoreSnapshotCompleted,
+			otherPin:         true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			catalog := &snapshotPinTestCatalog{}
-			mockSaveJob := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).Return(nil).Build()
-			defer mockSaveJob.UnPatch()
-
 			snap := &datapb.SnapshotInfo{
 				Id:           500,
 				CollectionId: 10,
 				Name:         "snap_barrier",
 				State:        datapb.SnapshotState_SnapshotStateCommitted,
 			}
-			snapMeta := newTestSnapshotMetaForPin(t, catalog, snap)
+			catalog := &snapshotPinTestCatalog{DataCoordCatalog: newRestoreTestCatalog(t, snap)}
+			snapMeta, copyMeta := reloadRestoreTestMetas(t, catalog)
+			var otherPinID int64
+			if tc.otherPin {
+				var err error
+				otherPinID, _, err = snapMeta.PinSnapshot(ctx, 10, "snap_barrier", 3600)
+				require.NoError(t, err)
+			}
 
-			// Allow pin persistence, then block the unpin write until explicitly released.
-			unpinStarted := make(chan struct{})
-			unpinRelease := make(chan struct{})
-			saveCalls := 0
-			mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
-				func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.SnapshotInfo) error {
-					saveCalls++
-					if saveCalls == 2 {
-						close(unpinStarted)
-						<-unpinRelease
-					}
-					return nil
-				}).Build()
-			defer mockSaveSnapshot.UnPatch()
-			pinID, _, err := snapMeta.PinSnapshot(context.TODO(), 10, "snap_barrier", 3600)
+			pinID, _, err := snapMeta.PinSnapshot(ctx, 10, "snap_barrier", 3600)
 			require.NoError(t, err)
 			require.Positive(t, pinID)
-			require.Equal(t, 1, saveCalls)
 
-			copyMeta := &copysegment.Meta{
-				Catalog:      catalog,
-				SnapshotMeta: snapMeta,
-				Jobs:         map[int64]copysegment.CopySegmentJob{},
-				Tasks:        copysegment.NewCopySegmentTasks(),
-			}
 			jobID := int64(2001)
-			copyMeta.Jobs[jobID] = &copysegment.Job{
+			require.NoError(t, copyMeta.AddJob(ctx, &copysegment.Job{
 				CopySegmentJob: &datapb.CopySegmentJob{
 					JobId:              jobID,
 					CollectionId:       20,
@@ -328,7 +322,7 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 					CopiedSegments:     1,
 				},
 				Tr: timerecord.NewTimeRecorder("test"),
-			}
+			}))
 
 			mgr := &Manager{
 				snapshotMeta:    snapMeta,
@@ -343,180 +337,137 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 				actions = append(actions, copysegment.UpdateCopyJobReason(tc.reason))
 			}
 
-			done := make(chan error, 1)
-			go func() {
-				done <- copyMeta.UpdateJobStateAndReleaseRef(context.TODO(), jobID, actions...)
+			before := time.Now().Truncate(time.Millisecond)
+			func() {
+				unpinStarted := make(chan struct{})
+				release := make(chan struct{})
+				blockUnpin := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
+					func(c *snapshotPinTestCatalog, ctx context.Context, updated *datapb.SnapshotInfo) error {
+						close(unpinStarted)
+						<-release
+						return c.DataCoordCatalog.SaveSnapshot(ctx, updated)
+					}).Build()
+				defer blockUnpin.UnPatch()
+
+				done := make(chan struct{})
+				var transitionErr error
+				go func() {
+					defer close(done)
+					transitionErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, jobID, actions...)
+				}()
+				defer func() {
+					close(release)
+					<-done
+					require.NoError(t, transitionErr)
+				}()
+				select {
+				case <-unpinStarted:
+				case <-done:
+					t.Fatal("terminal transition returned without trying to unpin")
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for unpin")
+				}
+
+				assert.Equal(t, tc.internalState, copyMeta.GetJob(ctx, jobID).GetState())
+				info, err := mgr.GetRestoreState(ctx, jobID)
+				require.NoError(t, err)
+				assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, info.GetState())
+				assert.Zero(t, info.GetTimeCost())
+				assert.Empty(t, info.GetReason())
+
+				listInfos, err := mgr.ListRestoreJobs(ctx, 20, 0)
+				require.NoError(t, err)
+				require.Len(t, listInfos, 1)
+				assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, listInfos[0].GetState())
+				assert.Zero(t, listInfos[0].GetTimeCost())
+				assert.Empty(t, listInfos[0].GetReason())
 			}()
 
-			<-unpinStarted
-
-			// Internal state is already terminal, but external queries still see Executing.
-			assert.Equal(t, tc.internalState, copyMeta.GetJob(context.TODO(), jobID).GetState())
-
-			info, err := mgr.GetRestoreState(context.TODO(), jobID)
-			require.NoError(t, err)
-			assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, info.GetState())
-			assert.Zero(t, info.GetTimeCost())
-			assert.Empty(t, info.GetReason())
-
-			listInfos, err := mgr.ListRestoreJobs(context.TODO(), 20, 0)
-			require.NoError(t, err)
-			require.Len(t, listInfos, 1)
-			assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, listInfos[0].GetState())
-			assert.Zero(t, listInfos[0].GetTimeCost())
-			assert.Empty(t, listInfos[0].GetReason())
-
-			// Release unpin and wait for completion.
-			close(unpinRelease)
-			require.NoError(t, <-done)
-
-			info, err = mgr.GetRestoreState(context.TODO(), jobID)
+			info, err := mgr.GetRestoreState(ctx, jobID)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedExternal, info.GetState())
 			assert.Equal(t, uint64(1000), info.GetTimeCost())
 			assert.Equal(t, tc.reason, info.GetReason())
+			retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+			assert.WithinRange(t, tsoutil.PhysicalTime(copyMeta.GetJob(ctx, jobID).GetCleanupTs()),
+				before.Add(retention), time.Now().Add(retention))
 
-			hasPins, err := snapMeta.HasActivePins(context.TODO(), 10, "snap_barrier")
+			hasPins, err := snapMeta.HasActivePins(ctx, 10, "snap_barrier")
 			require.NoError(t, err)
-			assert.False(t, hasPins)
+			assert.Equal(t, tc.otherPin, hasPins)
+			if tc.otherPin {
+				require.ErrorIs(t, snapMeta.DropSnapshot(ctx, 10, "snap_barrier"), merr.ErrSnapshotPinned)
+				_, _, remaining, err := snapMeta.UnpinSnapshot(ctx, otherPinID)
+				require.NoError(t, err)
+				require.Zero(t, remaining)
+			}
 
-			// DropSnapshot now succeeds without hitting ErrSnapshotPinned.
-			mockDrop := mockey.Mock((*snapshotPinTestCatalog).DropSnapshot).To(
-				func(_ *snapshotPinTestCatalog, _ context.Context, collectionID, snapshotID int64) error {
-					assert.Equal(t, int64(10), collectionID)
-					assert.Equal(t, int64(500), snapshotID)
-					return nil
-				}).Build()
-			defer mockDrop.UnPatch()
 			mockWriterDrop := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 			defer mockWriterDrop.UnPatch()
-			mockRebuild := mockey.Mock((*SnapshotMeta).RebuildAllSegmentProtection).Return().Build()
-			defer mockRebuild.UnPatch()
-
-			err = snapMeta.DropSnapshot(context.TODO(), 10, "snap_barrier")
-			assert.NoError(t, err)
-			assert.Equal(t, 3, saveCalls)
-			assert.Equal(t, 1, mockDrop.Times())
+			require.NoError(t, snapMeta.DropSnapshot(ctx, 10, "snap_barrier"))
+			remaining, err := catalog.ListSnapshots(ctx)
+			require.NoError(t, err)
+			assert.Empty(t, remaining)
 		})
 	}
 }
 
-// TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart verifies that when
-// the initial UnpinSnapshot fails (or DataCoord restarts after persisting the
-// terminal state), Checker.Start/checkGC retries the unpin idempotently and
-// subsequent ticks fast-path without writing to catalog.
 func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
-	catalog := &snapshotPinTestCatalog{}
-	mockSaveJob := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).Return(nil).Build()
-	defer mockSaveJob.UnPatch()
-
+	ctx := context.Background()
+	const jobID, pinID = 2002, 303
 	snap := &datapb.SnapshotInfo{
 		Id:            501,
 		CollectionId:  11,
 		Name:          "snap_retry",
 		State:         datapb.SnapshotState_SnapshotStateCommitted,
-		PinIds:        []int64{303},
-		PinExpireAtMs: map[int64]int64{303: time.Now().Add(time.Hour).UnixMilli()},
+		PinIds:        []int64{pinID},
+		PinExpireAtMs: map[int64]int64{pinID: time.Now().Add(time.Hour).UnixMilli()},
 	}
-	snapMeta := newTestSnapshotMetaForPin(t, catalog, snap)
-	snapMeta.pinID2SnapshotID.Insert(303, 501)
-
-	copyMeta := &copysegment.Meta{
-		Catalog:      catalog,
-		SnapshotMeta: snapMeta,
-		Jobs:         map[int64]copysegment.CopySegmentJob{},
-		Tasks:        copysegment.NewCopySegmentTasks(),
-	}
-	jobID := int64(2002)
-	copyMeta.Jobs[jobID] = &copysegment.Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              jobID,
-			CollectionId:       21,
-			SourceCollectionId: 11,
-			SnapshotName:       "snap_retry",
-			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			PinId:              303,
-		},
-		Tr: timerecord.NewTimeRecorder("test"),
-	}
-
-	mgr := &Manager{
-		snapshotMeta:    snapMeta,
-		copySegmentMeta: copyMeta,
-	}
-
-	// First UnpinSnapshot fails; terminal state is persisted, external state stays Executing.
-	var saveCalls atomic.Int32
-	mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.SnapshotInfo) error {
-			if saveCalls.Add(1) == 1 {
-				return errors.New("transient etcd error")
-			}
-			return nil
-		}).Build()
-	defer mockSaveSnapshot.UnPatch()
-	err := copyMeta.UpdateJobStateAndReleaseRef(context.TODO(), jobID,
-		copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
+	catalog := newRestoreTestCatalog(t, snap)
+	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		JobId:              jobID,
+		CollectionId:       21,
+		SourceCollectionId: snap.GetCollectionId(),
+		SnapshotName:       snap.GetName(),
+		State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+		PinId:              pinID,
+	}))
+	snapshots, jobs := reloadRestoreTestMetas(t, catalog)
+	failUnpin := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).Return(errors.New("transient etcd error")).Build()
+	err := jobs.UpdateJobStateAndReleaseRef(ctx, jobID, copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
+	failUnpin.UnPatch()
 	require.NoError(t, err)
-	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copyMeta.GetJob(context.TODO(), jobID).GetState())
+	initialDeadline := jobs.GetJob(ctx, jobID).GetCleanupTs()
+	snapshots.Close()
 
-	info, err := mgr.GetRestoreState(context.TODO(), jobID)
+	// Rebuild both the job and the pin reverse index from the persisted records.
+	snapshots, jobs = reloadRestoreTestMetas(t, catalog)
+	require.True(t, snapshots.IsPinActive(pinID))
+	require.Equal(t, initialDeadline, jobs.GetJob(ctx, jobID).GetCleanupTs())
+	mgr := &Manager{snapshotMeta: snapshots, copySegmentMeta: jobs}
+	info, err := mgr.GetRestoreState(ctx, jobID)
 	require.NoError(t, err)
-	assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, info.GetState())
+	require.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, info.GetState())
 
-	// Next SaveSnapshot (invoked by checker GC compensation) succeeds; only 1 write
-	// should happen even across multiple checker ticks.
-	checker := copysegment.NewCopySegmentChecker(context.TODO(), nil, nil, nil, copyMeta).(*copysegment.Checker)
-	checker.SnapshotSource = snapMeta
-	checkerDone := make(chan struct{})
-	go func() {
-		defer close(checkerDone)
-		checker.Start()
-	}()
-	defer func() {
-		checker.Close()
-		<-checkerDone
-	}()
+	before := time.Now().Truncate(time.Millisecond)
+	runRestoreCheckerUntil(t, snapshots, jobs, func() bool { return !snapshots.IsPinActive(pinID) })
 
-	require.Eventually(t, func() bool {
-		hasPins, checkErr := snapMeta.HasActivePins(context.TODO(), 11, "snap_retry")
-		return checkErr == nil && !hasPins
-	}, 5*time.Second, 50*time.Millisecond)
-
-	info, err = mgr.GetRestoreState(context.TODO(), jobID)
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	persisted, err := catalog.ListCopySegmentJobs(ctx)
+	require.NoError(t, err)
+	require.Len(t, persisted, 1)
+	assert.Less(t, persisted[0].GetCleanupTs(), initialDeadline)
+	assert.WithinRange(t, tsoutil.PhysicalTime(persisted[0].GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+	info, err = mgr.GetRestoreState(ctx, jobID)
 	require.NoError(t, err)
 	assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotCompleted, info.GetState())
-	assert.Equal(t, int32(2), saveCalls.Load())
 }
 
 // TestRestoreCheckerGCsJobWithExpiredPinWhenSaveSnapshotFails verifies that an
 // expired snapshot pin whose UnpinSnapshot PUT keeps failing (e.g. etcd NOSPACE)
 // does not block DELETE-based GC of elapsed copy-segment jobs and tasks.
 func TestRestoreCheckerGCsJobWithExpiredPinWhenSaveSnapshotFails(t *testing.T) {
-	catalog := &snapshotPinTestCatalog{}
-	var saveSnapshotCalls, dropTaskCalls, dropJobCalls atomic.Int32
-	mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.SnapshotInfo) error {
-			saveSnapshotCalls.Add(1)
-			return errors.New("etcdserver: mvcc: database space exceeded")
-		}).Build()
-	defer mockSaveSnapshot.UnPatch()
-	mockSaveTask := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentTask).Return(nil).Build()
-	defer mockSaveTask.UnPatch()
-	mockDropTask := mockey.Mock((*snapshotPinTestCatalog).DropCopySegmentTask).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ int64) error {
-			dropTaskCalls.Add(1)
-			return nil
-		}).Build()
-	defer mockDropTask.UnPatch()
-	mockDropJob := mockey.Mock((*snapshotPinTestCatalog).DropCopySegmentJob).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ int64) error {
-			dropJobCalls.Add(1)
-			return nil
-		}).Build()
-	defer mockDropJob.UnPatch()
-
-	// Real SnapshotMeta with an expired pin that is still indexed in memory.
+	ctx := context.Background()
 	snap := &datapb.SnapshotInfo{
 		Id:            502,
 		CollectionId:  12,
@@ -525,162 +476,123 @@ func TestRestoreCheckerGCsJobWithExpiredPinWhenSaveSnapshotFails(t *testing.T) {
 		PinIds:        []int64{404},
 		PinExpireAtMs: map[int64]int64{404: time.Now().Add(-time.Minute).UnixMilli()},
 	}
-	snapMeta := newTestSnapshotMetaForPin(t, catalog, snap)
-	snapMeta.pinID2SnapshotID.Insert(404, 502)
-	require.False(t, snapMeta.IsPinActive(404))
-
-	copyMeta := &copysegment.Meta{
-		Catalog:      catalog,
-		SnapshotMeta: snapMeta,
-		Jobs:         map[int64]copysegment.CopySegmentJob{},
-		Tasks:        copysegment.NewCopySegmentTasks(),
-	}
-	jobID := int64(2003)
-	copyMeta.Jobs[jobID] = &copysegment.Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              jobID,
-			CollectionId:       22,
-			SourceCollectionId: 12,
-			SnapshotName:       "snap_expired_nospace",
-			State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
-			PinId:              404,
-			CleanupTs:          tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
-		},
-		Tr: timerecord.NewTimeRecorder("test"),
-	}
-	task := &copysegment.Task{
-		CopyMeta: copyMeta,
-		Tr:       timerecord.NewTimeRecorder("test task"),
-		Times:    taskcommon.NewTimes(),
-	}
-	task.Task.Store(&datapb.CopySegmentTask{
+	catalog := newRestoreTestCatalog(t, snap)
+	const jobID = 2003
+	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		JobId:              jobID,
+		CollectionId:       22,
+		SourceCollectionId: snap.GetCollectionId(),
+		SnapshotName:       snap.GetName(),
+		State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		PinId:              404,
+		CleanupTs:          tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+	}))
+	require.NoError(t, catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
 		TaskId:       3001,
 		JobId:        jobID,
 		CollectionId: 22,
 		NodeId:       meta.NullNodeID,
 		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-	})
-	require.NoError(t, copyMeta.AddTask(context.TODO(), task))
+	}))
+	snapMeta, copyMeta := reloadRestoreTestMetas(t, catalog)
+	require.False(t, snapMeta.IsPinActive(404))
+	saveSnapshot := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).
+		Return(errors.New("etcdserver: mvcc: database space exceeded")).Build()
+	defer saveSnapshot.UnPatch()
+	runRestoreCheckerUntil(t, snapMeta, copyMeta, func() bool { return copyMeta.GetJob(ctx, jobID) == nil })
 
-	checker := copysegment.NewCopySegmentChecker(context.TODO(), nil, nil, nil, copyMeta).(*copysegment.Checker)
-	checker.SnapshotSource = snapMeta
-	checkerDone := make(chan struct{})
-	go func() {
-		defer close(checkerDone)
-		checker.Start()
-	}()
-	defer func() {
-		checker.Close()
-		<-checkerDone
-	}()
-
-	require.Eventually(t, func() bool {
-		return copyMeta.GetJob(context.TODO(), jobID) == nil &&
-			len(copyMeta.GetTasksByJobID(context.TODO(), jobID)) == 0
-	}, 5*time.Second, 50*time.Millisecond)
-
-	assert.GreaterOrEqual(t, saveSnapshotCalls.Load(), int32(1))
-	assert.Equal(t, int32(1), dropTaskCalls.Load())
-	assert.Equal(t, int32(1), dropJobCalls.Load())
+	assert.Positive(t, saveSnapshot.Times())
+	jobs, err := catalog.ListCopySegmentJobs(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, jobs)
+	tasks, err := catalog.ListCopySegmentTasks(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, tasks)
 }
 
-// TestRestoreDelayedUnpinPreservesTerminalVisibilityBeforeGC verifies that when
-// unpinning is delayed (or the initial post-unpin CleanupTs write fails/restarts),
-// CleanupTs starts only after the pin is no longer active, so the job is NOT
-// deleted in the same tick and callers can observe its terminal state, reason,
-// and time cost.
 func TestRestoreDelayedUnpinPreservesTerminalVisibilityBeforeGC(t *testing.T) {
-	catalog := &snapshotPinTestCatalog{}
-	var saveJobCalls, dropJobCalls atomic.Int32
-	mockSaveJob := mockey.Mock((*snapshotPinTestCatalog).SaveCopySegmentJob).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ *datapb.CopySegmentJob) error {
-			// Call 1: persist terminal state (CleanupTs == 0) succeeds.
-			// Call 2: post-unpin CleanupTs persistence fails transiently (simulates restart/PUT failure).
-			// Call 3+: checkGC persists CleanupTs after pin is already gone.
-			if saveJobCalls.Add(1) == 2 {
-				return errors.New("transient catalog error saving cleanup ts")
-			}
-			return nil
-		}).Build()
-	defer mockSaveJob.UnPatch()
-	mockDropJob := mockey.Mock((*snapshotPinTestCatalog).DropCopySegmentJob).To(
-		func(_ *snapshotPinTestCatalog, _ context.Context, _ int64) error {
-			dropJobCalls.Add(1)
-			return nil
-		}).Build()
-	defer mockDropJob.UnPatch()
-	mockSaveSnapshot := mockey.Mock((*snapshotPinTestCatalog).SaveSnapshot).Return(nil).Build()
-	defer mockSaveSnapshot.UnPatch()
-
+	ctx := context.Background()
+	const legacyJobID, newJobID = 2004, 2005
+	const legacyPinID, newPinID = 505, 506
+	now := time.Now()
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	pinTTL := Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsDuration(time.Second)
 	snap := &datapb.SnapshotInfo{
 		Id:            503,
 		CollectionId:  13,
 		Name:          "snap_visibility",
 		State:         datapb.SnapshotState_SnapshotStateCommitted,
-		PinIds:        []int64{505},
-		PinExpireAtMs: map[int64]int64{505: time.Now().Add(time.Hour).UnixMilli()},
+		PinIds:        []int64{legacyPinID, newPinID},
+		PinExpireAtMs: map[int64]int64{legacyPinID: now.Add(time.Hour).UnixMilli(), newPinID: now.Add(time.Hour).UnixMilli()},
 	}
-	snapMeta := newTestSnapshotMetaForPin(t, catalog, snap)
-	snapMeta.pinID2SnapshotID.Insert(505, 503)
+	catalog := newRestoreTestCatalog(t, snap)
+	// Older DataCoords started retention at the terminal transition, even with an active pin.
+	completedAt := now.Add(-retention - time.Hour)
+	legacy := &datapb.CopySegmentJob{
+		JobId:              legacyJobID,
+		PinId:              legacyPinID,
+		CollectionId:       23,
+		SourceCollectionId: snap.GetCollectionId(),
+		SnapshotName:       snap.GetName(),
+		State:              datapb.CopySegmentJobState_CopySegmentJobFailed,
+		Reason:             "legacy copy failed",
+		StartTs:            uint64(completedAt.Add(-2 * time.Second).UnixNano()),
+		CompleteTs:         uint64(completedAt.UnixNano()),
+		CleanupTs:          tsoutil.ComposeTSByTime(completedAt.Add(retention)),
+	}
+	require.NoError(t, catalog.SaveCopySegmentJob(ctx, legacy))
+	require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		JobId:              newJobID,
+		PinId:              newPinID,
+		CollectionId:       23,
+		SourceCollectionId: snap.GetCollectionId(),
+		SnapshotName:       snap.GetName(),
+		State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+		StartTs:            1_000_000_000,
+	}))
+	snapshots, jobs := reloadRestoreTestMetas(t, catalog)
+	mgr := &Manager{snapshotMeta: snapshots, copySegmentMeta: jobs}
+	info, err := mgr.GetRestoreState(ctx, legacyJobID)
+	require.NoError(t, err)
+	require.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotExecuting, info.GetState())
 
-	copyMeta := &copysegment.Meta{
-		Catalog:      catalog,
-		SnapshotMeta: snapMeta,
-		Jobs:         map[int64]copysegment.CopySegmentJob{},
-		Tasks:        copysegment.NewCopySegmentTasks(),
-	}
-	jobID := int64(2004)
-	copyMeta.Jobs[jobID] = &copysegment.Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              jobID,
-			CollectionId:       23,
-			SourceCollectionId: 13,
-			SnapshotName:       "snap_visibility",
-			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			PinId:              505,
-			StartTs:            1_000_000_000,
-		},
-		Tr: timerecord.NewTimeRecorder("test"),
-	}
-
-	mgr := &Manager{
-		snapshotMeta:    snapMeta,
-		copySegmentMeta: copyMeta,
-	}
-
-	err := copyMeta.UpdateJobStateAndReleaseRef(context.TODO(), jobID,
+	// Fail only the new job's post-unpin write. Its terminal transition still reaches the real catalog.
+	failTighten := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).When(
+		func(_ *kvdatacoord.Catalog, _ context.Context, job *datapb.CopySegmentJob) bool {
+			return job.GetJobId() == newJobID && !snapshots.IsPinActive(newPinID)
+		}).Return(errors.New("transient catalog error")).Build()
+	before := time.Now().Truncate(time.Millisecond)
+	err = jobs.UpdateJobStateAndReleaseRef(ctx, newJobID,
 		copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-		copysegment.UpdateCopyJobReason("copy task failed"),
-		copysegment.UpdateCopyJobCompleteTs(3_000_000_000))
+		copysegment.UpdateCopyJobReason("new copy failed"), copysegment.UpdateCopyJobCompleteTs(3_000_000_000))
+	assert.Equal(t, 1, failTighten.MockTimes())
+	failTighten.UnPatch()
 	require.NoError(t, err)
+	require.False(t, snapshots.IsPinActive(newPinID))
+	initialDeadline := jobs.GetJob(ctx, newJobID).GetCleanupTs()
+	require.WithinRange(t, tsoutil.PhysicalTime(initialDeadline), before.Add(pinTTL+retention), time.Now().Add(pinTTL+retention))
 
-	// Unpin succeeded, but post-unpin CleanupTs persistence failed, leaving CleanupTs == 0.
-	assert.False(t, snapMeta.IsPinActive(505))
-	assert.Zero(t, copyMeta.GetJob(context.TODO(), jobID).GetCleanupTs())
+	// Both jobs go through a complete checker tick. Only the legacy pin needs compensation.
+	before = time.Now().Truncate(time.Millisecond)
+	runRestoreCheckerUntil(t, snapshots, jobs, func() bool { return !snapshots.IsPinActive(legacyPinID) })
 
-	// Checker runs: even though UnpinSnapshot fast-paths (pin already removed) and
-	// CleanupTs was 0, checkGC must set a future CleanupTs instead of removing the job.
-	checker := copysegment.NewCopySegmentChecker(context.TODO(), nil, nil, nil, copyMeta).(*copysegment.Checker)
-	checker.SnapshotSource = snapMeta
-	checkerDone := make(chan struct{})
-	go func() {
-		defer close(checkerDone)
-		checker.Start()
-	}()
-	defer func() {
-		checker.Close()
-		<-checkerDone
-	}()
-
-	require.Eventually(t, func() bool {
-		job := copyMeta.GetJob(context.TODO(), jobID)
-		return job != nil && job.GetCleanupTs() > 0
-	}, 5*time.Second, 50*time.Millisecond)
-
-	assert.Zero(t, dropJobCalls.Load(), "job must not be GC'd before retention elapses")
-	info, err := mgr.GetRestoreState(context.TODO(), jobID)
-	require.NoError(t, err)
-	assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotFailed, info.GetState())
-	assert.Equal(t, "copy task failed", info.GetReason())
-	assert.Equal(t, uint64(2000), info.GetTimeCost())
+	// A fresh catalog reload also verifies that neither job was deleted or extended only in memory.
+	snapshots, jobs = reloadRestoreTestMetas(t, catalog)
+	mgr = &Manager{snapshotMeta: snapshots, copySegmentMeta: jobs}
+	legacyJob := jobs.GetJob(ctx, legacyJobID)
+	require.NotNil(t, legacyJob)
+	require.WithinRange(t, tsoutil.PhysicalTime(legacyJob.GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+	newJob := jobs.GetJob(ctx, newJobID)
+	require.NotNil(t, newJob)
+	assert.Equal(t, initialDeadline, newJob.GetCleanupTs())
+	for _, tc := range []struct {
+		id     int64
+		reason string
+	}{{legacyJobID, "legacy copy failed"}, {newJobID, "new copy failed"}} {
+		info, err := mgr.GetRestoreState(ctx, tc.id)
+		require.NoError(t, err)
+		assert.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotFailed, info.GetState())
+		assert.Equal(t, tc.reason, info.GetReason())
+		assert.Equal(t, uint64(2000), info.GetTimeCost())
+	}
 }

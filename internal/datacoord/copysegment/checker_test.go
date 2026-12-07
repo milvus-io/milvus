@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -733,223 +734,131 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsC
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinsTerminalJob() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
+	ctx := context.Background()
+	saveJob := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+	defer saveJob.UnPatch()
+	job := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: s.jobID, PinId: 88}}
+	UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted)(job)
+	s.Require().NoError(s.copyMeta.AddJob(ctx, job))
+	s.checker.SnapshotSource = &restoreSnapshotSource{}
+	unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).When(
+		func(_ *restoreSnapshotSource, _ context.Context, pinID int64) bool { return pinID == job.GetPinId() },
+	).Return(int64(10), "snap_gc", 0, nil).Build()
+	defer unpin.UnPatch()
 
-	unpinCalls := 0
-	var gotPinID int64
-	src := &restoreSnapshotSource{}
-	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
-		func(_ *restoreSnapshotSource, _ context.Context, pinID int64) (int64, string, int, error) {
-			unpinCalls++
-			gotPinID = pinID
-			if unpinCalls == 1 {
-				return 0, "", 0, errors.New("transient etcd error")
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	before := time.Now().Truncate(time.Millisecond)
+	s.checker.checkGC(job)
+	updated := s.copyMeta.GetJob(ctx, s.jobID)
+	s.Require().NotNil(updated)
+	s.WithinRange(tsoutil.PhysicalTime(updated.GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+	s.Less(updated.GetCleanupTs(), job.GetCleanupTs())
+
+	unpin.Return(int64(0), "", 0, nil)
+	s.checker.checkGC(updated)
+	s.Equal(updated.GetCleanupTs(), s.copyMeta.GetJob(ctx, s.jobID).GetCleanupTs())
+	s.Equal(2, saveJob.Times(), "only AddJob and the successful unpin write the job")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_NospaceDeletesExpiredJobWithoutSavingIt() {
+	ctx := context.Background()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	s.Require().NoError(catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+		JobId:     s.jobID,
+		PinId:     89,
+		State:     datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+	}))
+	s.Require().NoError(catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+		TaskId: 2001,
+		JobId:  s.jobID,
+		NodeId: meta.NullNodeID,
+		State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+	}))
+
+	nospace := errors.New("etcdserver: mvcc: database space exceeded")
+	unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).Return(int64(0), "", 0, nospace).Build()
+	defer unpin.UnPatch()
+	saveJob := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).Return(nospace).Build()
+	defer saveJob.UnPatch()
+	active := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
+	defer active.UnPatch()
+
+	// Each tick uses a fresh checker and reloads the same catalog, as after a restart.
+	check := func() {
+		jobs, err := NewCopySegmentMeta(ctx, catalog, nil, nil, nil, nil)
+		s.Require().NoError(err)
+		checker := NewCopySegmentChecker(ctx, nil, nil, nil, jobs).(*Checker)
+		checker.SnapshotSource = &restoreSnapshotSource{}
+		job := jobs.GetJob(ctx, s.jobID)
+		s.Require().NotNil(job)
+		checker.checkGC(job)
+	}
+	check()
+	jobs, err := catalog.ListCopySegmentJobs(ctx)
+	s.Require().NoError(err)
+	s.Len(jobs, 1)
+	tasks, err := catalog.ListCopySegmentTasks(ctx)
+	s.Require().NoError(err)
+	s.Len(tasks, 1)
+
+	active.Return(false)
+	check()
+	jobs, err = catalog.ListCopySegmentJobs(ctx)
+	s.Require().NoError(err)
+	s.Empty(jobs)
+	tasks, err = catalog.ListCopySegmentTasks(ctx)
+	s.Require().NoError(err)
+	s.Empty(tasks)
+	s.Equal(2, unpin.Times())
+	s.Zero(saveJob.Times(), "GC must make progress using only DELETEs")
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckGC_RefreshesElapsedCleanupTsAfterDelayedUnpin() {
+	for _, tc := range []struct {
+		name    string
+		jobID   int64
+		saveErr error
+	}{
+		{name: "deadline persisted", jobID: 100},
+		{name: "deadline write fails", jobID: 101, saveErr: errors.New("transient catalog error")},
+	} {
+		s.Run(tc.name, func() {
+			ctx := context.Background()
+			save := mockey.Mock((*mocks.DataCoordCatalog).SaveCopySegmentJob).Return(nil).Build()
+			defer save.UnPatch()
+			unpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).
+				Return(int64(0), "", 0, errors.New("transient etcd error")).Build()
+			defer unpin.UnPatch()
+			active := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
+			defer active.UnPatch()
+			s.checker.SnapshotSource = &restoreSnapshotSource{}
+
+			job := &Job{CopySegmentJob: &datapb.CopySegmentJob{
+				JobId:     tc.jobID,
+				PinId:     90,
+				State:     datapb.CopySegmentJobState_CopySegmentJobCompleted,
+				CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+			}}
+			s.Require().NoError(s.copyMeta.AddJob(ctx, job))
+			s.checker.checkGC(job)
+			s.Equal(job.GetCleanupTs(), s.copyMeta.GetJob(ctx, tc.jobID).GetCleanupTs())
+
+			unpin.Return(int64(10), "snap_delayed", 0, nil)
+			save.Return(tc.saveErr)
+			before := time.Now().Truncate(time.Millisecond)
+			s.checker.checkGC(job)
+			updated := s.copyMeta.GetJob(ctx, tc.jobID)
+			s.Require().NotNil(updated, "never delete the job in the tick that released the pin")
+			s.Equal(1, save.Times())
+			if tc.saveErr != nil {
+				s.Equal(job.GetCleanupTs(), updated.GetCleanupTs())
+				return
 			}
-			return 10, "snap_gc", 0, nil
-		}).Build()
-	defer mockUnpin.UnPatch()
-	mockIsPinActive := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
-	defer mockIsPinActive.UnPatch()
-
-	s.checker.SnapshotSource = src
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              s.jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: 10,
-			SnapshotName:       "snap_gc",
-			State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
-			PinId:              88,
-			CleanupTs:          tsoutil.ComposeTSByTime(time.Now().Add(time.Hour)),
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
+			retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+			s.WithinRange(tsoutil.PhysicalTime(updated.GetCleanupTs()), before.Add(retention), time.Now().Add(retention))
+		})
 	}
-	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
-
-	// First tick: unpin error on active pin is logged and blocks GC.
-	s.checker.checkGC(job)
-	// Second tick: unpin succeeds.
-	s.checker.checkGC(job)
-
-	s.Equal(2, unpinCalls)
-	s.Equal(int64(88), gotPinID)
-}
-
-func (s *CopySegmentCheckerSuite) TestCheckGC_UnpinErrorWithActiveVsExpiredPin() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, int64(2001)).Return(nil).Once()
-	s.catalog.EXPECT().DropCopySegmentJob(mock.Anything, s.jobID).Return(nil).Once()
-
-	pinActive := true
-	unpinCalls := 0
-	src := &restoreSnapshotSource{}
-	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
-		func(_ *restoreSnapshotSource, _ context.Context, _ int64) (int64, string, int, error) {
-			unpinCalls++
-			return 0, "", 0, errors.New("etcdserver: mvcc: database space exceeded")
-		}).Build()
-	defer mockUnpin.UnPatch()
-	mockIsPinActive := mockey.Mock((*restoreSnapshotSource).IsPinActive).To(
-		func(_ *restoreSnapshotSource, _ int64) bool {
-			return pinActive
-		}).Build()
-	defer mockIsPinActive.UnPatch()
-
-	s.checker.SnapshotSource = src
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              s.jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: 10,
-			SnapshotName:       "snap_nospace",
-			State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
-			PinId:              89,
-			CleanupTs:          tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
-
-	task := &Task{
-		CopyMeta:  s.copyMeta,
-		Meta:      s.meta,
-		indexMeta: s.dm.IndexMeta,
-		Tr:        timerecord.NewTimeRecorder("test task"),
-		Times:     taskcommon.NewTimes(),
-	}
-	task.Task.Store(&datapb.CopySegmentTask{
-		TaskId:       2001,
-		JobId:        s.jobID,
-		CollectionId: s.collectionID,
-		NodeId:       meta.NullNodeID,
-		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-	})
-	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
-
-	// Active pin + unpin PUT failure: GC must stay blocked so retry continues.
-	s.checker.checkGC(job)
-	s.Equal(1, unpinCalls)
-	s.NotNil(s.copyMeta.GetJob(context.TODO(), s.jobID))
-	s.Len(s.copyMeta.GetTasksByJobID(context.TODO(), s.jobID), 1)
-
-	// Once pin expires, the same unpin PUT failure must not block DELETE-based GC.
-	pinActive = false
-	s.checker.checkGC(job)
-	s.Equal(2, unpinCalls)
-	s.Nil(s.copyMeta.GetJob(context.TODO(), s.jobID))
-	s.Empty(s.copyMeta.GetTasksByJobID(context.TODO(), s.jobID))
-}
-
-func (s *CopySegmentCheckerSuite) TestCheckGC_DeferredCleanupTsAfterDelayedUnpin() {
-	// AddJob saves once; checkGC persists CleanupTs once after unpin succeeds (never deletes in same tick).
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Times(2)
-
-	unpinCalls := 0
-	src := &restoreSnapshotSource{}
-	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
-		func(_ *restoreSnapshotSource, _ context.Context, _ int64) (int64, string, int, error) {
-			unpinCalls++
-			if unpinCalls == 1 {
-				return 0, "", 0, errors.New("transient etcd error")
-			}
-			return 10, "snap_delayed", 0, nil
-		}).Build()
-	defer mockUnpin.UnPatch()
-	mockIsPinActive := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(true).Build()
-	defer mockIsPinActive.UnPatch()
-
-	s.checker.SnapshotSource = src
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              s.jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: 10,
-			SnapshotName:       "snap_delayed",
-			State:              datapb.CopySegmentJobState_CopySegmentJobCompleted,
-			PinId:              90,
-			CleanupTs:          0, // deferred while pin is active
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
-
-	// Tick 1: unpin fails while pin is active; CleanupTs stays 0 and job is retained.
-	s.checker.checkGC(job)
-	s.Zero(s.copyMeta.GetJob(context.TODO(), s.jobID).GetCleanupTs())
-	s.NotNil(s.copyMeta.GetJob(context.TODO(), s.jobID))
-
-	// Tick 2: unpin succeeds; CleanupTs is set to a future deadline and job is NOT removed in the same tick.
-	before := time.Now()
-	s.checker.checkGC(job)
-	updated := s.copyMeta.GetJob(context.TODO(), s.jobID)
-	s.NotNil(updated)
-	s.NotZero(updated.GetCleanupTs())
-	s.True(tsoutil.PhysicalTime(updated.GetCleanupTs()).After(before))
-}
-
-func (s *CopySegmentCheckerSuite) TestCheckGC_DeferredCleanupTsNospaceFallbackAllowsDelete() {
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil).Once() // AddJob
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Once()
-	// Subsequent SaveCopySegmentJob (persisting CleanupTs) fails with NOSPACE.
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).
-		Return(errors.New("etcdserver: mvcc: database space exceeded")).Times(2)
-	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, int64(2002)).Return(nil).Once()
-	s.catalog.EXPECT().DropCopySegmentJob(mock.Anything, s.jobID).Return(nil).Once()
-
-	src := &restoreSnapshotSource{}
-	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).
-		Return(int64(0), "", 0, errors.New("etcdserver: mvcc: database space exceeded")).Build()
-	defer mockUnpin.UnPatch()
-	mockIsPinActive := mockey.Mock((*restoreSnapshotSource).IsPinActive).Return(false).Build()
-	defer mockIsPinActive.UnPatch()
-
-	s.checker.SnapshotSource = src
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              s.jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: 10,
-			SnapshotName:       "snap_nospace_deferred",
-			State:              datapb.CopySegmentJobState_CopySegmentJobFailed,
-			Reason:             "copy failed",
-			PinId:              91,
-			CleanupTs:          0,
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
-	task := &Task{
-		CopyMeta:  s.copyMeta,
-		Meta:      s.meta,
-		indexMeta: s.dm.IndexMeta,
-		Tr:        timerecord.NewTimeRecorder("test task"),
-		Times:     taskcommon.NewTimes(),
-	}
-	task.Task.Store(&datapb.CopySegmentTask{
-		TaskId:       2002,
-		JobId:        s.jobID,
-		CollectionId: s.collectionID,
-		NodeId:       meta.NullNodeID,
-		State:        datapb.CopySegmentTaskState_CopySegmentTaskFailed,
-	})
-	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
-
-	// Tick 1: pin is expired and PUTs fail with NOSPACE. Checker records an in-memory
-	// retention deadline and retains the job so callers can observe the terminal state.
-	s.checker.checkGC(job)
-	s.NotNil(s.copyMeta.GetJob(context.TODO(), s.jobID))
-	deadline, ok := s.checker.fallbackCleanupDeadlines[s.jobID]
-	s.True(ok)
-	s.True(deadline.After(time.Now()))
-
-	// Once the in-memory deadline elapses, DELETE-based GC proceeds even though PUTs still fail.
-	s.checker.fallbackCleanupDeadlines[s.jobID] = time.Now().Add(-time.Second)
-	s.checker.checkGC(job)
-	s.Nil(s.copyMeta.GetJob(context.TODO(), s.jobID))
-	s.Empty(s.copyMeta.GetTasksByJobID(context.TODO(), s.jobID))
-	_, stillTracked := s.checker.fallbackCleanupDeadlines[s.jobID]
-	s.False(stillTracked)
 }
 
 func (s *CopySegmentCheckerSuite) TestLogJobStats() {

@@ -110,12 +110,6 @@ type Checker struct {
 
 	closeOnce sync.Once     // Ensures Close is called only once
 	closeChan chan struct{} // Channel for signaling shutdown
-
-	// fallbackCleanupDeadlines holds in-memory GC deadlines for pinned terminal jobs
-	// whose CleanupTs could not be persisted after their snapshot pin became inactive
-	// (e.g. etcd NOSPACE rejects PUTs while still permitting DELETEs). This guarantees
-	// a terminal-state visibility window without blocking DELETE-based GC indefinitely.
-	fallbackCleanupDeadlines map[int64]time.Time
 }
 
 // NewCopySegmentChecker creates a new copy segment job checker.
@@ -913,6 +907,14 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
 				mlog.String("snapshot", job.GetSnapshotName()),
 				mlog.Int("remainingPins", remaining))
+			// Older jobs may already be past their deadline when the pin is released.
+			if c.CopyMeta != nil {
+				if err := c.CopyMeta.UpdateJob(c.Ctx, job.GetJobId(), UpdateCopyJobCleanupTs()); err != nil {
+					mlog.Warn(c.Ctx, "failed to update cleanup ts after unpinning source snapshot",
+						mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+				}
+			}
+			return
 		}
 	}
 	if job.(*Job).GetCreatesCollection() {
@@ -927,35 +929,7 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		}
 	}
 
-	var cleanupTime time.Time
-	if job.GetPinId() > 0 && job.GetCleanupTs() == 0 {
-		// Terminal state is now visible (pin released or expired), so start the
-		// GC retention countdown now instead of deleting the job in the same tick.
-		if c.CopyMeta != nil {
-			if err := c.CopyMeta.UpdateJob(c.Ctx, job.GetJobId(), UpdateCopyJobCleanupTs()); err == nil {
-				delete(c.fallbackCleanupDeadlines, job.GetJobId())
-				return
-			} else {
-				mlog.Warn(c.Ctx, "failed to persist cleanup ts for terminal job, using in-memory retention deadline",
-					mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
-			}
-		}
-		if c.fallbackCleanupDeadlines == nil {
-			c.fallbackCleanupDeadlines = make(map[int64]time.Time)
-		}
-		deadline, ok := c.fallbackCleanupDeadlines[job.GetJobId()]
-		if !ok {
-			dur := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
-			deadline = time.Now().Add(dur)
-			c.fallbackCleanupDeadlines[job.GetJobId()] = deadline
-			return
-		}
-		cleanupTime = deadline
-	} else {
-		delete(c.fallbackCleanupDeadlines, job.GetJobId())
-		cleanupTime = tsoutil.PhysicalTime(job.GetCleanupTs())
-	}
-
+	cleanupTime := tsoutil.PhysicalTime(job.GetCleanupTs())
 	if time.Now().After(cleanupTime) {
 		log := mlog.With(mlog.FieldJobID(job.GetJobId()))
 		GCRetention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
@@ -1015,7 +989,6 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			log.Warn(c.Ctx, "failed to remove copy segment job", mlog.Err(err))
 			return
 		}
-		delete(c.fallbackCleanupDeadlines, job.GetJobId())
 		log.Info(c.Ctx, "copy segment job removed")
 	}
 }
