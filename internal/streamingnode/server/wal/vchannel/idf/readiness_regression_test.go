@@ -222,31 +222,41 @@ func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
 }
 
 func TestReleaseWaitsForCanceledLazyReaderToExit(t *testing.T) {
-	oracle := newLazyOracle(t)
-	module := &Runtime{fields: map[fieldKey]*fieldResource{{fieldID: 102}: {oracle: oracle}}}
-	defer module.Close()
 	entered, canceled, unwind := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(unwind) })
-	defer unblock()
-	patch := mockey.Mock((*Provider).getSealedBM25Resources).To(func(_ *Provider, ctx context.Context, _ int64, _ string, _ qviews.DataVersion, _ []int64, _ uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
+	mockSealedResources(t, func(ctx context.Context, _ qviews.DataVersion) ([]*datapb.StreamingNodeBM25Resource, error) {
 		close(entered)
 		<-ctx.Done()
 		close(canceled)
 		<-unwind
 		return nil, ctx.Err()
-	}).Build()
-	defer patch.UnPatch()
+	})
+	oracle := newLazyOracle(t)
+	module := &Runtime{fields: map[fieldKey]*fieldResource{{fieldID: 102}: {oracle: oracle}}}
+	defer module.Close()
+	defer unblock()
 	queryCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	queryDone := make(chan error, 1)
 	go func() { queryDone <- oracle.ensureMaterialized(queryCtx) }()
 	<-entered
+	prewarmDone := startPrewarm(t.Context(), oracle, oracle.currentVersion)
+	require.Eventually(t, func() bool {
+		oracle.mu.RLock()
+		defer oracle.mu.RUnlock()
+		return oracle.materialization != nil && oracle.materialization.waiters == 2
+	}, 5*time.Second, time.Millisecond)
 	cancel()
 	require.ErrorIs(t, <-queryDone, context.Canceled)
 	released := make(chan error, 1)
 	go func() { released <- module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 11}) }()
-	<-canceled
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("release did not cancel the old BM25 read")
+	}
 	require.Never(t, func() bool { return len(released) > 0 }, 20*time.Millisecond, time.Millisecond)
 	unblock()
+	require.ErrorIs(t, <-prewarmDone, context.Canceled)
 	require.NoError(t, <-released)
 }

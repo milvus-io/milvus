@@ -214,11 +214,13 @@ type idfDiff struct {
 }
 
 type materializationCall struct {
-	target qviews.DataVersion
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	waiters     int
+	warmStarted bool
+	target      qviews.DataVersion
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	err         error
 }
 
 type oracleRuntime struct {
@@ -433,10 +435,11 @@ func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.Da
 		r.currentVersion = target
 		r.currentGrowing = nil
 		r.growingStore.cleanup(target, nil)
-		r.mu.Unlock()
 		if call != nil && !call.target.EQ(target) {
+			// Keep the canceled read registered so View release can wait for it.
 			call.cancel()
 		}
+		r.mu.Unlock()
 		return nil
 	}
 	r.mu.Unlock()
@@ -451,59 +454,101 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) (retErr error) {
 	timer := bm25Materialized.Begin()
 	defer timer.EndError(&retErr)
 	for {
-		if err := ctx.Err(); err != nil {
+		if retry, err := r.awaitMaterialization(ctx); !retry {
 			return err
 		}
+	}
+}
 
+// awaitMaterialization starts the shared materialization of the current target,
+// or joins the running one, and waits for it. retry reports that a newer target
+// canceled it.
+func (r *oracleRuntime) awaitMaterialization(ctx context.Context) (retry bool, err error) {
+	return r.awaitMaterializationAt(ctx, nil)
+}
+
+// A warm pins its target. Queries pass nil and may follow newer targets. Only
+// a warm-originated flight with no remaining waiters can be canceled by request
+// cancellation; an active query sharing that flight retains its own waiter.
+func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qviews.DataVersion) (retry bool, err error) {
+	var call *materializationCall
+	var waitTimer stage.Timer
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
-			return context.Canceled
+			return false, context.Canceled
+		}
+		if target != nil && !r.currentVersion.EQ(*target) {
+			r.mu.Unlock()
+			return true, context.Canceled
 		}
 		if r.currentStats != nil {
 			r.mu.Unlock()
-			return nil
+			return false, nil
 		}
-		call := r.materialization
+		call = r.materialization
+		if call != nil && call.ctx.Err() != nil {
+			// Do not join an abandoned warm and surface its cancellation to a
+			// new query. Drain it before starting another flight.
+			r.mu.Unlock()
+			select {
+			case <-call.done:
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
 		shared := call != nil
 		if call == nil {
 			materializationCtx, cancel := context.WithCancel(r.ctx)
 			call = &materializationCall{
-				target: r.currentVersion,
-				ctx:    materializationCtx,
-				cancel: cancel,
-				done:   make(chan struct{}),
+				target:      r.currentVersion,
+				ctx:         materializationCtx,
+				cancel:      cancel,
+				done:        make(chan struct{}),
+				warmStarted: target != nil,
 			}
 			r.materialization = call
 			go func() {
 				defer cancel()
-				_ = r.materialize(call) // The deferred completion publishes the error to waiters.
+				_ = r.materialize(call)
 			}()
 		}
+		call.waiters++
 		r.mu.Unlock()
 
-		// Only a caller joining another caller's materialization records a shared wait.
-		var waitTimer stage.Timer
-		if shared {
+		if shared && target == nil {
 			waitTimer = bm25SharedWait.Begin()
 		}
-		select {
-		case <-call.done:
-			waitTimer.End(call.err)
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			r.mu.RLock()
-			targetChanged := !r.currentVersion.EQ(call.target)
-			r.mu.RUnlock()
-			if targetChanged {
-				continue
-			}
-			return call.err
-		case <-ctx.Done():
-			waitTimer.End(ctx.Err())
-			return ctx.Err()
+		break
+	}
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		call.waiters--
+		if call.warmStarted && call.waiters == 0 {
+			call.cancel()
 		}
+	}()
+
+	select {
+	case <-call.done:
+		waitTimer.End(call.err)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r.mu.RLock()
+		targetChanged := !r.currentVersion.EQ(call.target)
+		r.mu.RUnlock()
+		return targetChanged, call.err
+	case <-ctx.Done():
+		err := ctx.Err()
+		waitTimer.End(err)
+		return false, err
 	}
 }
 
@@ -547,11 +592,14 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) {
-		if err := call.ctx.Err(); err != nil {
-			return err
-		}
+	if err := call.ctx.Err(); err != nil {
+		return err
+	}
+	if r.closed {
 		return context.Canceled
+	}
+	if r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) {
+		return nil
 	}
 	for id, segment := range r.growingStore.segments {
 		_, sealedHere := sealed[id]
@@ -715,8 +763,8 @@ func (r *oracleRuntime) Close() {
 		}()
 		r.mu.Lock()
 		r.closed = true
-		r.cancel()
 		call := r.materialization
+		r.cancel()
 		r.mu.Unlock()
 		if call != nil {
 			<-call.done
