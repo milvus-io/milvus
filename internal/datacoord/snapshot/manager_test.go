@@ -70,6 +70,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -1478,7 +1479,10 @@ func TestRestoreSnapshot_ValidationPassesThenBroadcastSucceeds(t *testing.T) {
 	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
 	defer m2.UnPatch()
 
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
+	m3 := mockey.Mock((*Manager).RestoreCollection).To(func(_ *Manager, ctx context.Context, _ *snapshotstorage.SnapshotData, _, _ string) (int64, error) {
+		require.True(t, contextutil.IsLocalSnapshotRestore(ctx))
+		return 200, nil
+	}).Build()
 	defer m3.UnPatch()
 
 	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
@@ -5776,11 +5780,12 @@ func TestRestoreExternalSnapshot_BroadcastCarriesExternalSpec(t *testing.T) {
 	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).To(
 		func(
 			_ *Manager,
-			_ context.Context,
+			ctx context.Context,
 			_ *snapshotstorage.SnapshotData,
 			_, _ string,
 		) (int64, error) {
 			assert.True(t, phase0Lock.CloseCalled.Load())
+			assert.False(t, contextutil.IsLocalSnapshotRestore(ctx))
 			return 200, nil
 		}).Build()
 	defer mockRestoreCollection.UnPatch()
