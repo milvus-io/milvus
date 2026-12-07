@@ -66,6 +66,23 @@ func (s *CompactionTargetSuite) TestCreateDoesNotRetryAfterUnavailable() {
 	s.Nil(result)
 }
 
+func (s *CompactionTargetSuite) TestCreateDoesNotRetryAfterRateLimit() {
+	var attempts atomic.Int32
+	call := s.mock.EXPECT().CreateCompactionTarget(mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *milvuspb.CreateCompactionTargetRequest) (*milvuspb.CreateCompactionTargetResponse, error) {
+			if attempts.Add(1) == 1 {
+				return &milvuspb.CreateCompactionTargetResponse{Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_RateLimit}}, nil
+			}
+			return &milvuspb.CreateCompactionTargetResponse{Status: &commonpb.Status{}, TargetId: 42}, nil
+		})
+	defer call.Unset()
+
+	result, err := s.client.CreateCompactionTarget(s.T().Context(), NewRewriteCompactionTargetOption("products"))
+	s.EqualValues(8, ErrorCode(err))
+	s.Nil(result)
+	s.EqualValues(1, attempts.Load())
+}
+
 func (s *CompactionTargetSuite) TestCreateDoesNotReplayWithGRPCServiceConfig() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

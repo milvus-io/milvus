@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,7 +48,7 @@ func (c *Client) CreateCompactionTarget(ctx context.Context, opt CreateCompactio
 
 	// Disable both middleware retries and gRPC replay after sending the request.
 	// Once the request can reach the server, a retry may create a second target.
-	opts := append(append([]grpc.CallOption(nil), callOptions...), grpc_retry.Disable(), grpc.MaxRetryRPCBufferSize(0))
+	opts := append(append([]grpc.CallOption(nil), callOptions...), WithRetryDisabled(), grpc.MaxRetryRPCBufferSize(0))
 	var result *milvuspb.CreateCompactionTargetResponse
 	err := c.callService(func(service milvuspb.MilvusServiceClient) error {
 		resp, err := service.CreateCompactionTarget(ctx, req, opts...)
