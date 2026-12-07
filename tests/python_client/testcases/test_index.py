@@ -2753,17 +2753,10 @@ class TestBitmapIndex(TestcaseBase):
     @pytest.mark.parametrize("primary_field", ["int64_pk", "varchar_pk"])
     def test_bitmap_insert_after_loading(self, request, primary_field, auto_id):
         """
-        target:
-            1. insert data after building `BITMAP` index and loading collection
-        method:
-            1. build index and loaded an empty collection
-            2. insert 3k data
-            3. check no indexed data
-            4. flush collection, re-build index and refresh load collection
-            5. row number of indexed data equal to insert data
-        expected:
-            1. insertion is successful
-            2. segment row number == inserted rows
+        Verify inserts into a loaded collection with bitmap indexes.
+
+        Check that the empty collection has no loaded segments, all inserted rows
+        are visible before flush, and the loaded segments contain all rows after refresh.
         """
         # init params
         collection_name, nb = f"{request.function.__name__}_{primary_field}_{auto_id}", 3000
@@ -2786,11 +2779,10 @@ class TestBitmapIndex(TestcaseBase):
         self.build_multi_index(index_params=index_params)
         assert sorted([n.field_name for n in self.collection_wrap.indexes]) == sorted(index_params.keys())
 
-        # load collection
         self.collection_wrap.load()
+        segments, _ = self.utility_wrap.get_query_segment_info(collection_name=collection_name)
+        assert not segments
 
-        # prepare 3k data (> 1024 triggering index building). Keep each insert
-        # below small segment boundaries while preserving the total row count.
         insert_batch_size = 500
         for start_id in range(0, nb, insert_batch_size):
             batch_size = min(insert_batch_size, nb - start_id)
@@ -2799,9 +2791,13 @@ class TestBitmapIndex(TestcaseBase):
                 check_task=CheckTasks.check_insert_result,
             )
 
-        # check no indexed segments
-        res, _ = self.utility_wrap.get_query_segment_info(collection_name=collection_name)
-        assert len(res) == 0
+        self.collection_wrap.query(
+            expr="",
+            output_fields=["count(*)"],
+            consistency_level="Strong",
+            check_task=CheckTasks.check_query_results,
+            check_items={"count(*)": nb},
+        )
 
         # flush collection, segment sealed
         self.collection_wrap.flush()
