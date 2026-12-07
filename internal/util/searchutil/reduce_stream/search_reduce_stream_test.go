@@ -683,6 +683,46 @@ func TestOrderedReduceStreamAcceptsEncodedChunk(t *testing.T) {
 	assertSearchChunk(t, recvChunk(t, stream), []int64{1}, []float32{0.9}, []int64{1})
 }
 
+func TestOrderedReduceStreamAcceptsLegacyEmptyChunk(t *testing.T) {
+	for _, encoded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encoded=%t", encoded), func(t *testing.T) {
+			empty := newSearchChunk(2, 1)
+			data := empty.GetResultData()
+			data.Topks = nil
+			if encoded {
+				blob, err := proto.Marshal(data)
+				require.NoError(t, err)
+				empty.ResultData = nil
+				empty.SlicedBlob = blob
+			}
+			hits := newSearchChunk(2, 1, []testHit{{id: 1, score: 0.9}}, []testHit{{id: 2, score: 0.8}})
+			stream, err := NewReduceStream(
+				&internalpb.SearchRequest{Nq: 2, Topk: 1, MetricType: "IP", IsIterator: true},
+				[]ReduceStream{
+					&fakeReduceStream{recv: []fakeStreamRecv{{chunk: empty}}},
+					&fakeReduceStream{recv: []fakeStreamRecv{{chunk: hits}}},
+				},
+				1024,
+			)
+			require.NoError(t, err)
+			assertSearchChunk(t, recvChunk(t, stream), []int64{1, 2}, []float32{0.9, 0.8}, []int64{1, 1})
+			require.Empty(t, data.GetTopks())
+		})
+	}
+}
+
+func TestDecodeChunkRejectsMalformedTopks(t *testing.T) {
+	hits := newSearchChunk(2, 1, []testHit{{id: 1, score: 0.9}})
+	hits.ResultData.Topks = nil
+	_, err := decodeChunk(hits, 2, 1)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+	empty := newSearchChunk(2, 1)
+	empty.ResultData.Topks = []int64{0}
+	_, err = decodeChunk(empty, 2, 1)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
 func TestSplitSearchResultReusesSingleChunk(t *testing.T) {
 	for _, shape := range []string{"plain", "nullable", "grouped", "legacy_grouped", "elements", "string_pk"} {
 		for _, encoded := range []bool{false, true} {

@@ -817,7 +817,7 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 
 	log := mlog.With()
 	// Decode all search results
-	validSearchResults, err := decodeSearchResults(ctx, toReduceResults)
+	validSearchResults, err := decodeSearchResults(ctx, toReduceResults, nq)
 	if err != nil {
 		log.Warn(ctx, "failed to decode search results", mlog.Err(err))
 		return nil, err
@@ -845,24 +845,29 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 	return result, nil
 }
 
-func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
+func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, nq int64) ([]*schemapb.SearchResultData, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "decodeSearchResults")
 	defer sp.End()
 	tr := timerecord.NewTimeRecorder("decodeSearchResults")
 	results := make([]*schemapb.SearchResultData, 0)
-	for _, partialSearchResult := range searchResults {
-		if partialSearchResult.ResultData != nil {
-			// Pre-decoded by delegator — use directly, no unmarshal needed.
-			results = append(results, partialSearchResult.ResultData)
-		} else if partialSearchResult.SlicedBlob != nil {
-			var partialResultData schemapb.SearchResultData
-			// Decode with the configured fast or standard protobuf decoder.
-			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
-			if err != nil {
+	for i, partialSearchResult := range searchResults {
+		// The delegator can provide either decoded data or serialized bytes.
+		data := partialSearchResult.GetResultData()
+		if data == nil {
+			blob := partialSearchResult.GetSlicedBlob()
+			if blob == nil {
+				continue
+			}
+			data = &schemapb.SearchResultData{}
+			if err := resource.UnmarshalSearchResultData(blob, data); err != nil {
 				return nil, err
 			}
-			results = append(results, &partialResultData)
 		}
+		normalized, err := reduce.NormalizeSearchResultTopks(data, nq)
+		if err != nil {
+			return nil, merr.Wrapf(err, "decode search result %d", i)
+		}
+		results = append(results, normalized)
 	}
 	tr.CtxElapse(ctx, "decodeSearchResults done")
 	return results, nil
