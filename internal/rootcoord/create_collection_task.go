@@ -271,9 +271,10 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 	var err error
 	if t.restoreAnalyzerDefinitions {
 		previous := &model.Collection{
-			Fields:          model.UnmarshalFieldModels(schema.GetFields()),
-			Functions:       model.UnmarshalFunctionModels(schema.GetFunctions()),
-			FileResourceIds: schema.GetFileResourceIds(),
+			Fields:            model.UnmarshalFieldModels(schema.GetFields()),
+			StructArrayFields: model.UnmarshalStructArrayFieldModels(schema.GetStructArrayFields()),
+			Functions:         model.UnmarshalFunctionModels(schema.GetFunctions()),
+			FileResourceIds:   schema.GetFileResourceIds(),
 		}
 		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
 	} else {

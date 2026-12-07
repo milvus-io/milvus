@@ -3335,6 +3335,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 			&commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: "invalid legacy multi analyzer"})
 		before := proto.Clone(child)
 		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.NoError(t, task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema))
 		require.True(t, proto.Equal(before, child), "restoring does not migrate stored children")
 		require.False(t, typeutil.IsTextMatchEnabled(child))
 		require.False(t, typeutil.CreateFieldSchemaHelper(child).EnableAnalyzer())
@@ -3343,6 +3344,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 		unmarkedValidChild := task2.body.CollectionSchema.StructArrayFields[0].Fields[0]
 		unmarkedValidChild.TypeParams = append(unmarkedValidChild.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		require.NoError(t, task2.prepareSchema(context.TODO()))
+		require.NoError(t, task2.admitCollectionAnalyzers(context.TODO(), task2.body.CollectionSchema))
 		require.False(t, typeutil.IsTextMatchEnabled(unmarkedValidChild))
 		require.False(t, typeutil.CreateFieldSchemaHelper(unmarkedValidChild).EnableAnalyzer())
 	})
@@ -3419,23 +3421,31 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrParameterInvalidMsg("file resource does not exist")).Build()
 		defer mockValidate.UnPatch()
 
-		err := task.prepareSchema(context.TODO())
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		err := task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		require.ErrorContains(t, err, "file resource does not exist")
 	})
-	t.Run("preserve_field_ids fails create when marked child uses multi_analyzer_params", func(t *testing.T) {
-		task := buildTask(common.EnableAnalyzerKey, true)
-		markedMulti := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
-		markedMulti.TypeParams = append(markedMulti.TypeParams,
-			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
-			&commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: `{"by_field":"id"}`})
-		schemautil.MarkStructSubFieldTextMatch(markedMulti)
-
+	t.Run("preserve_field_ids fails create when marked child has invalid analyzer params or match without analyzer", func(t *testing.T) {
+		task := buildTask(common.EnableMatchKey, true)
+		markedBadMatch := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedBadMatch.TypeParams = append(markedBadMatch.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		require.ErrorContains(t, err, "multi analyzer now only support for bm25")
+		require.ErrorContains(t, err, "requires enable_analyzer")
+
+		taskInvalidParams := buildTask(common.EnableAnalyzerKey, true)
+		markedInvalidParams := taskInvalidParams.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedInvalidParams.TypeParams = append(markedInvalidParams.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{invalid json`})
+		schemautil.MarkStructSubFieldTextMatch(markedInvalidParams)
+		require.NoError(t, taskInvalidParams.prepareSchema(context.TODO()))
+		err = taskInvalidParams.admitCollectionAnalyzers(context.TODO(), taskInvalidParams.body.CollectionSchema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "invalid analyzer parameters")
 	})
-	t.Run("preserve_field_ids propagates transient analyzer validation errors", func(t *testing.T) {
+	t.Run("preserve_field_ids propagates transient analyzer validation errors on marked child", func(t *testing.T) {
 		task := buildTask(common.EnableAnalyzerKey, true)
 		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
 		child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"standard"}`})
@@ -3443,7 +3453,8 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrServiceUnavailable("streamingnode down")).Build()
 		defer mockValidate.UnPatch()
 
-		err := task.prepareSchema(context.TODO())
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		err := task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		require.True(t, typeutil.CreateFieldSchemaHelper(child).EnableAnalyzer())
 	})
