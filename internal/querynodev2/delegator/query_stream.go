@@ -58,8 +58,8 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 			}
 			stream, err := task.worker.QuerySegmentsReduceStream(workerReadContext(ctx), task.req, req.GetStreamChunkBytes())
 			if err != nil {
-				if grpcclient.IsServerIDMismatchErr(err) {
-					sd.markSegmentOffline(task.req.GetSegmentIDs()...)
+				if grpcclient.IsServerIDMismatchErr(err) && task.req.GetScope() == querypb.DataScope_Historical {
+					sd.distribution.MarkOfflineSegments(task.req.GetReq().GetBase().GetTargetID(), task.req.GetSegmentIDs())
 				}
 				cancel(err)
 				return err

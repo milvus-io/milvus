@@ -365,3 +365,66 @@ func (s *DelegatorSuite) TestOrderedReduceStreamFirstChunk() {
 		})
 	}
 }
+
+func TestDelegatorStreamLateWorkerMismatchAfterSegmentMove(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+	}}}
+	schemaPatch := mockey.Mock((*segments.Collection).Schema).Return(schema).Build()
+	defer schemaPatch.UnPatch()
+
+	const oldWorker, newWorker int64 = 10, 20
+	const movedSegment, unmovedSegment int64 = 101, 102
+	for _, op := range []string{"search", "query"} {
+		for _, scope := range []querypb.DataScope{querypb.DataScope_Historical, querypb.DataScope_Streaming} {
+			t.Run(op+"_"+scope.String(), func(t *testing.T) {
+				dist := NewDistribution("channel", NewChannelQueryView(nil, nil, nil, initialTargetVersion))
+				dist.AddDistributions(
+					SegmentEntry{NodeID: oldWorker, SegmentID: movedSegment, Version: 1},
+					SegmentEntry{NodeID: oldWorker, SegmentID: unmovedSegment, Version: 1},
+				)
+				worker := cluster.NewMockWorker(t)
+				mismatch := merr.WrapErrNodeNotMatch(oldWorker, newWorker)
+				sd := &shardDelegator{collection: &segments.Collection{}, distribution: dist}
+				moveSegment := func() {
+					dist.AddDistributions(SegmentEntry{NodeID: newWorker, SegmentID: movedSegment, Version: 2})
+				}
+				var err error
+				if op == "search" {
+					taskReq := &querypb.SearchRequest{
+						Req:              &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
+						Scope:            scope,
+						SegmentIDs:       []int64{movedSegment, unmovedSegment},
+						StreamChunkBytes: 1,
+					}
+					worker.EXPECT().SearchSegmentsStream(mock.Anything, taskReq, int32(1)).
+						Run(func(context.Context, *querypb.SearchRequest, int32) { moveSegment() }).
+						Return(nil, mismatch).Once()
+					_, err = sd.reduceSearchStreams(context.Background(), taskReq, []subTask[*querypb.SearchRequest]{
+						{req: taskReq, targetID: oldWorker, worker: worker},
+					}, nil)
+				} else {
+					taskReq := &querypb.QueryRequest{
+						Req:              &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithTargetID(oldWorker))},
+						Scope:            scope,
+						SegmentIDs:       []int64{movedSegment, unmovedSegment},
+						StreamChunkBytes: 1,
+					}
+					worker.EXPECT().QuerySegmentsReduceStream(mock.Anything, taskReq, int32(1)).
+						Run(func(context.Context, *querypb.QueryRequest, int32) { moveSegment() }).
+						Return(nil, mismatch).Once()
+					_, err = sd.reduceQueryStreams(context.Background(), taskReq, []subTask[*querypb.QueryRequest]{
+						{req: taskReq, targetID: oldWorker, worker: worker},
+					}, nil)
+				}
+				require.ErrorIs(t, err, mismatch)
+				moved := dist.sealedSegments[movedSegment]
+				require.Equal(t, newWorker, moved.NodeID)
+				require.EqualValues(t, 2, moved.Version)
+				require.False(t, moved.Offline)
+				require.Equal(t, scope == querypb.DataScope_Historical, dist.sealedSegments[unmovedSegment].Offline)
+			})
+		}
+	}
+}
