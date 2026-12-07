@@ -163,6 +163,12 @@ func TestStreamingFlushGroupSortIndexAndHandoff(t *testing.T) {
 	collector := &gc.GarbageCollector{Meta: s.meta}
 	_, protected := collector.DataViewCompactionProtectionForTest(nil)[1]
 	require.True(t, protected)
+	// A late or repeated acknowledgment must use the committed receipt even
+	// after the latest view disappears.
+	s.dataViewManager = flushViewLookup{s.dataViewManager, func(context.Context, int64) (dataview.DataViewRef, error) {
+		t.Fatal("committed handoff looked up the latest view")
+		return nil, nil
+	}}
 	req.Base.Properties[dataview.FlushHandoffAck] = "wrong/version"
 	status, err = s.SaveBinlogPaths(ctx, proto.CloneOf(req))
 	require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrDataIntegrity)
@@ -178,6 +184,56 @@ func TestStreamingFlushGroupSortIndexAndHandoff(t *testing.T) {
 	require.NoError(t, s.dataViewManager.GarbageCollect(ctx, 1, 1))
 	_, protected = collector.DataViewCompactionProtectionForTest(nil)[1]
 	require.False(t, protected, "durable SN acknowledgment and version GC release the old source")
+}
+
+// Override only the snapshot lookup so DDL can run after the first group read.
+type flushViewLookup struct {
+	dataview.Manager
+	lookup func(context.Context, int64) (dataview.DataViewRef, error)
+}
+
+func (m flushViewLookup) Latest(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
+	return m.lookup(ctx, collectionID)
+}
+
+func TestStreamingFlushDuringDataViewDrop(t *testing.T) {
+	for _, transition := range []string{"live", "collection_drop", "partition_drop", "truncate"} {
+		t.Run(transition, func(t *testing.T) {
+			s, req := newStreamingFlushTest(t)
+			ctx := t.Context()
+			status, err := s.SaveBinlogPaths(ctx, proto.CloneOf(req))
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			manager := s.dataViewManager
+			called := false
+			s.dataViewManager = flushViewLookup{manager, func(ctx context.Context, id int64) (dataview.DataViewRef, error) {
+				called = true
+				switch transition {
+				case "collection_drop":
+					s.meta.DropCollection(id)
+				case "partition_drop":
+					require.NoError(t, s.NotifyDropPartition(ctx, req.Channel, id, []int64{req.PartitionID}))
+					return manager.Latest(ctx, id) // Other partitions still have a live view.
+				case "truncate":
+					require.NoError(t, s.meta.TruncateChannelByTime(ctx, req.Channel, 200))
+					return manager.Latest(ctx, id)
+				}
+				_, err := manager.OnDropCollection(ctx, id)
+				require.NoError(t, err)
+				return manager.Latest(ctx, id)
+			}}
+			status, err = s.SaveBinlogPaths(ctx, proto.CloneOf(req))
+			require.True(t, called)
+			if transition == "live" || transition == "truncate" {
+				require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrServiceUnavailable)
+				return
+			}
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			version, pending, err := dataview.ParseStagedFlushResult(status)
+			require.NoError(t, err)
+			require.Nil(t, version)
+			require.False(t, pending)
+		})
+	}
 }
 
 func TestStreamingFlushNotifiesSortWithoutPeriodicSweep(t *testing.T) {

@@ -174,6 +174,7 @@ func (s *Server) stageImportGroups(ctx context.Context, job bulkimport.ImportJob
 		}
 		groups = append(groups, g)
 		meta.NotifySegmentIndexBuild(batch...)
+		meta.NotifySegmentStatsBuild(batch...)
 	}
 	for i, g := range groups {
 		if commitTS > 0 && g.CommitTS == 0 {

@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -77,60 +78,33 @@ func (s *Server) streamingFlushResult(ctx context.Context, req *datapb.SaveBinlo
 	if g.CollectionID != req.GetCollectionID() || g.PartitionID != req.GetPartitionID() || g.VChannel != req.GetChannel() {
 		return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d retry changed its producer identity", segmentID)), true
 	}
-	if g.StreamingDataRetired || s.meta.GetCollection(g.CollectionID) == nil {
-		if g.StreamingRetirementNeedsVersion && g.StreamingDataVersion == nil && s.meta.GetCollection(g.CollectionID) != nil {
-			return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush %d is waiting for its Truncate retirement version", segmentID)), true
-		}
-		if g.StreamingDataVersion != nil {
-			if token := req.GetBase().GetProperties()[dataview.FlushHandoffAck]; token != "" {
-				if token != dataview.FlushHandoffToken(g.StreamingDataVersion) {
-					return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d retirement acknowledgment has the wrong version", segmentID)), true
-				}
-				if err := s.meta.AcknowledgeStreamingFlush(ctx, g.GroupID, g.StreamingDataVersion); err != nil {
-					return merr.Status(err), true
-				}
-			}
-		}
-		return dataview.FlushResultStatus(g.StreamingDataVersion), true
+	if status := s.finalStreamingFlushResult(ctx, req, g); status != nil {
+		return status, true
 	}
-	if !g.IsTerminal() {
-		source := s.meta.GetSegment(ctx, g.StreamingSegmentID)
-		if source != nil && !meta.IsFlushState(source.GetState()) {
-			return nil, false // Replay an interrupted registration from SN meta.
-		}
+	source := s.meta.GetSegment(ctx, g.StreamingSegmentID)
+	if source != nil && !meta.IsFlushState(source.GetState()) {
+		return nil, false // Replay an interrupted registration from SN meta.
 	}
 	ref, err := s.dataViewManager.Latest(ctx, g.CollectionID)
 	if err != nil {
 		return merr.Status(err), true
 	}
-	through := ref.Version()
-	ref.Deref()
+	var through *viewpb.DataVersion
+	if ref != nil {
+		through = ref.Version()
+		ref.Deref()
+	}
 	// Read group state after the snapshot. An alive group proves that its
 	// growing source still serves through this immutable DataView version.
 	g = s.meta.GetSegmentChangeGroup(ctx, 0, segmentID)
 	if g == nil {
 		return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush group %d disappeared", segmentID)), true
 	}
-	if g.State == model.SegmentChangeStateCommitted {
-		if g.StreamingDataVersion == nil {
-			return merr.Status(merr.WrapErrDataIntegrityMsg("published streaming group %d has no handoff version", g.GroupID)), true
-		}
-		if token := req.GetBase().GetProperties()[dataview.FlushHandoffAck]; token != "" {
-			if token != dataview.FlushHandoffToken(g.StreamingDataVersion) {
-				return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d handoff acknowledgment has the wrong version", segmentID)), true
-			}
-			if err := s.meta.AcknowledgeStreamingFlush(ctx, g.GroupID, g.StreamingDataVersion); err != nil {
-				return merr.Status(err), true
-			}
-		}
-		return dataview.FlushResultStatus(g.StreamingDataVersion), true
+	if status := s.finalStreamingFlushResult(ctx, req, g); status != nil {
+		return status, true
 	}
-	if g.IsTerminal() {
-		// Accepted WAL rows can retire only after an explicit collection drop.
-		if s.meta.GetCollection(g.CollectionID) == nil {
-			return dataview.FlushResultStatus(nil), true
-		}
-		return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d ended before publication", segmentID)), true
+	if through == nil {
+		return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush %d has no current DataView", segmentID)), true
 	}
 	// Old writers interpret a successful version response as a final seal.
 	// Never send them a pending-through proof during a rolling replacement.
@@ -138,6 +112,37 @@ func (s *Server) streamingFlushResult(ctx context.Context, req *datapb.SaveBinlo
 		return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush %d is waiting for query publication", segmentID)), true
 	}
 	return dataview.PendingFlushResultStatus(through), true
+}
+
+// A committed or retired group can answer a retry from its durable receipt
+// even after a collection drop removes the latest DataView. A nil status
+// means the source still needs a pending-through proof from a live DataView.
+func (s *Server) finalStreamingFlushResult(ctx context.Context, req *datapb.SaveBinlogPathsRequest, g *model.SegmentChangeGroup) *commonpb.Status {
+	collectionGone := s.meta.GetCollection(g.CollectionID) == nil
+	version := g.StreamingDataVersion
+	switch {
+	case g.StreamingDataRetired || collectionGone:
+		if g.StreamingRetirementNeedsVersion && version == nil && !collectionGone {
+			return merr.Status(merr.WrapErrServiceUnavailableMsg("streaming flush %d is waiting for its Truncate retirement version", g.GroupID))
+		}
+	case g.State == model.SegmentChangeStateCommitted:
+		if version == nil {
+			return merr.Status(merr.WrapErrDataIntegrityMsg("published streaming group %d has no handoff version", g.GroupID))
+		}
+	case g.IsTerminal():
+		return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d ended before publication", g.GroupID))
+	default:
+		return nil
+	}
+	if token := req.GetBase().GetProperties()[dataview.FlushHandoffAck]; version != nil && token != "" {
+		if token != dataview.FlushHandoffToken(version) {
+			return merr.Status(merr.WrapErrDataIntegrityMsg("streaming flush %d handoff acknowledgment has the wrong version", g.GroupID))
+		}
+		if err := s.meta.AcknowledgeStreamingFlush(ctx, g.GroupID, version); err != nil {
+			return merr.Status(err)
+		}
+	}
+	return dataview.FlushResultStatus(version)
 }
 
 func (s *Server) stageStreamingFlush(ctx context.Context, req *datapb.SaveBinlogPathsRequest, operators []meta.UpdateOperator) (*commonpb.Status, error) {

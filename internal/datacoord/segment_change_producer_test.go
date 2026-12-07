@@ -122,10 +122,13 @@ func TestSegmentChangeImportSubgroupsWaitForFence(t *testing.T) {
 	}
 	s := &Server{meta: m}
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 8000, CollectionID: 10, Vchannels: []string{"ch-1"}}}
+	meta.DrainStatsBuildChForTest()
+	t.Cleanup(func() { meta.DrainStatsBuildChForTest() })
 	groups, handled, err := s.stageImportGroups(t.Context(), job, "ch-1", []int64{1001, 1002}, 0, model.SegmentChangeSourceImportJob)
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.Len(t, groups, 2)
+	require.ElementsMatch(t, []int64{1001, 1002}, meta.DrainStatsBuildChForTest())
 	require.Equal(t, groups[0].GroupID, groups[1].PreviousGroupID)
 	sortTask := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID: 9001, CollectionID: 10, PartitionID: 100, Channel: "ch-1", Type: datapb.CompactionType_SortCompaction,
