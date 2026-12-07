@@ -538,6 +538,8 @@ func TestSearchStreamMidStreamRetry(t *testing.T) {
 		mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Once()
 		lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Twice()
 		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			require.True(t, w.OverloadRetryable)
+			require.False(t, w.Hedgeable)
 			return w.Exec(ctx, 1, qn, "ch")
 		}).Twice()
 
@@ -555,6 +557,7 @@ func TestSearchStreamMidStreamRetry(t *testing.T) {
 			err    error
 		}{
 			{"non_retryable_mid_stream", true, merr.WrapErrParameterInvalidMsg("bad query")},
+			{"overload_mid_stream", true, merr.WrapErrTooManyRequests(200)},
 			{"open_failure", false, status.Error(codes.Unavailable, "all leaders failed open")},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -648,6 +651,8 @@ func TestQueryStreamMidStreamRetry(t *testing.T) {
 	mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Once()
 	lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Twice()
 	lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+		require.True(t, w.OverloadRetryable)
+		require.False(t, w.Hedgeable)
 		return w.Exec(ctx, 1, qn, "ch")
 	}).Twice()
 
@@ -656,4 +661,87 @@ func TestQueryStreamMidStreamRetry(t *testing.T) {
 	collected := task.resultBuf.Collect()
 	require.Len(t, collected, 1)
 	require.Equal(t, []int64{1, 2}, collected[0].GetIds().GetIntId().GetData())
+}
+
+func TestStreamSerialOverloadFailover(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.ProxyCfg.EnableReduceStream.Key, "true")
+	params.Save(params.ProxyCfg.ReduceStreamChunkBytes.Key, "1")
+	t.Cleanup(func() {
+		params.Reset(params.ProxyCfg.EnableReduceStream.Key)
+		params.Reset(params.ProxyCfg.ReduceStreamChunkBytes.Key)
+	})
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, "test"))
+	overload := merr.Status(merr.WrapErrTooManyRequests(200))
+
+	t.Run("search", func(t *testing.T) {
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		okChunk := &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "L2", NumQueries: 1, TopK: 1,
+			ResultData: genSearchResultData(1, 1, []int64{9}, []float32{0.5}),
+		}
+		okChunk.ResultData.Topks = []int64{1}
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			return &testLeaderSearchStream{ctx: rpcCtx, chunks: []*internalpb.SearchResults{{Status: overload}}}, nil
+		}).Once()
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			return &testLeaderSearchStream{ctx: rpcCtx, chunks: []*internalpb.SearchResults{okChunk}}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(2), mock.Anything).Once()
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 1,
+				SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			require.True(t, w.OverloadRetryable)
+			require.False(t, w.Hedgeable)
+			require.ErrorIs(t, w.Exec(ctx, 1, qn, "ch"), merr.ErrServiceTooManyRequests)
+			_, published := task.queryChannelsNode.Get("ch")
+			require.False(t, published)
+			return w.Exec(ctx, 2, qn, "ch")
+		}).Once()
+		require.NoError(t, task.Execute(t.Context()))
+		collected := task.resultBuf.Collect()
+		require.Len(t, collected, 1)
+		require.Equal(t, []int64{9}, collected[0].GetResultData().GetIds().GetIntId().GetData())
+	})
+
+	t.Run("query", func(t *testing.T) {
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		okChunk := &internalpb.RetrieveResults{
+			Status:     merr.Success(),
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{9}}}},
+			FieldsData: []*schemapb.FieldData{getFieldData("int64", 100, schemapb.DataType_Int64, []int64{90}, 1)},
+		}
+		qn.EXPECT().QueryReduceStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_QueryReduceStreamClient, error) {
+			return &testLeaderQueryStream{ctx: rpcCtx, chunks: []*internalpb.RetrieveResults{{Status: overload}}}, nil
+		}).Once()
+		qn.EXPECT().QueryReduceStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_QueryReduceStreamClient, error) {
+			return &testLeaderQueryStream{ctx: rpcCtx, chunks: []*internalpb.RetrieveResults{okChunk}}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(2), mock.Anything).Once()
+		task := &QueryTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardclientMgr: mgr,
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7, Limit: 10},
+			request:         &milvuspb.QueryRequest{},
+			resultBuf:       typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			require.True(t, w.OverloadRetryable)
+			require.False(t, w.Hedgeable)
+			require.ErrorIs(t, w.Exec(ctx, 1, qn, "ch"), merr.ErrServiceTooManyRequests)
+			return w.Exec(ctx, 2, qn, "ch")
+		}).Once()
+		require.NoError(t, task.Execute(t.Context()))
+		collected := task.resultBuf.Collect()
+		require.Len(t, collected, 1)
+		require.Equal(t, []int64{9}, collected[0].GetIds().GetIntId().GetData())
+	})
 }

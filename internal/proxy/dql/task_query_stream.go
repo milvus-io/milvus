@@ -56,6 +56,8 @@ func (t *QueryTask) executeQueryStreamAttempt(ctx context.Context, workload shar
 	var mu sync.Mutex
 	var streams []queryutil.ReduceStream
 	workload.CancelOnFailure = cancel
+	// Serial overload failover only; Query stream open does not publish via CommitAttempt.
+	workload.OverloadRetryable = true
 	workload.Exec = func(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
 		req := t.shardQueryRequest(nodeID, channel)
 		if req == nil {

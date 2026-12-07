@@ -57,6 +57,8 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 	var mu sync.Mutex
 	var streams []searchreducestream.ReduceStream
 	workload.CancelOnFailure = cancel
+	// Serial overload failover only; openSearchStream does not publish via CommitAttempt.
+	workload.OverloadRetryable = true
 	workload.Exec = func(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
 		stream, err := t.openSearchStream(ctx, qn, nodeID, channel, int32(min(chunkBytes, math.MaxInt32)))
 		if err != nil {
@@ -146,7 +148,7 @@ func runReduceStreamWithRetry(ctx context.Context, invalidate func(), attempt fu
 }
 
 func isStreamRetryableErr(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
+	if err == nil || ctx.Err() != nil || errors.Is(err, merr.ErrServiceTooManyRequests) {
 		return false
 	}
 	if merr.IsRetryableErr(err) {
