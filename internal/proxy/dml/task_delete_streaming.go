@@ -59,7 +59,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				header.SplitTargetOrdinal = &ord
 				header.SplitTargetVchannel = target.LogicalVChannel
 			}
-			deleteMsg.DeleteRequest.ShardName = target.PhysicalWriteVChannel
+			deleteMsg.ShardName = target.PhysicalWriteVChannel
 			msg, err := message.NewDeleteMessageBuilderV1().
 				WithHeader(header).
 				WithBody(deleteMsg.DeleteRequest).

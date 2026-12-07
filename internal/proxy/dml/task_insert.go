@@ -230,10 +230,12 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {
