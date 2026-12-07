@@ -72,7 +72,7 @@ ReduceHelper::Initialize() {
 }
 
 void
-ReduceHelper::PreReduce() {
+ReduceHelper::PreReduce(bool fill_primary_key) {
     tracer::AutoSpan span =
         trace_ctx_ != nullptr
             ? tracer::AutoSpan("ReduceHelper::PreReduce", trace_ctx_, true)
@@ -116,7 +116,9 @@ ReduceHelper::FinishRefineSegment() {
             "refine requires selected candidates for every query");
         RefineDistances();
     }
-    FillPrimaryKey();
+    if (fill_primary_key) {
+        FillPrimaryKey();
+    }
 }
 
 bool

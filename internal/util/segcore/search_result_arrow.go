@@ -20,9 +20,29 @@ package segcore
 #cgo pkg-config: milvus_core
 
 #include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include "common/arrow_c_data_c.h"
 #include "segcore/search_result_export_c.h"
+
+static inline int systemSchemaIndex(const struct ArrowSchema* s) {
+    if (!s || !s->release || !s->format || strcmp(s->format, "+s") ||
+        s->metadata || s->dictionary || !s->children ||
+        (s->n_children != 3 && s->n_children != 4)) return -1;
+
+    const char* names[] = {"$id", "$score", "$seg_offset", "$element_indices"};
+    const char* formats[] = {"l", "f", "l", "i"};
+    int index = s->n_children == 4 ? 2 : 0;
+    for (int i = 0; i < s->n_children; ++i) {
+        const struct ArrowSchema* child = s->children[i];
+        if (!child || !child->format || !child->name || child->flags != 2 ||
+            child->metadata || child->dictionary || child->n_children ||
+            strcmp(child->name, names[i])) return -1;
+        if (i == 0 && !strcmp(child->format, "u")) ++index;
+        else if (strcmp(child->format, formats[i])) return -1;
+    }
+    return index;
+}
 */
 import "C"
 
@@ -86,6 +106,32 @@ func classifyFunctionChainProjectionError(err error) error {
 	return err
 }
 
+func systemColumnSchema(pk arrow.DataType, elements bool) *arrow.Schema {
+	fields := []arrow.Field{
+		{Name: "$id", Type: pk, Nullable: true},
+		{Name: "$score", Type: arrow.PrimitiveTypes.Float32, Nullable: true},
+		{Name: "$seg_offset", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}
+	if elements {
+		fields = append(fields, arrow.Field{Name: "$element_indices", Type: arrow.PrimitiveTypes.Int32, Nullable: true})
+	}
+	return arrow.NewSchema(fields, nil)
+}
+
+var systemColumnSchemas = [...]*arrow.Schema{
+	systemColumnSchema(arrow.PrimitiveTypes.Int64, false),
+	systemColumnSchema(arrow.BinaryTypes.String, false),
+	systemColumnSchema(arrow.PrimitiveTypes.Int64, true),
+	systemColumnSchema(arrow.BinaryTypes.String, true),
+}
+
+func importSearchResultSchema(schema *cdata.CArrowSchema) (*arrow.Schema, error) {
+	if idx := C.systemSchemaIndex((*C.struct_ArrowSchema)(unsafe.Pointer(schema))); idx >= 0 {
+		return systemColumnSchemas[idx], nil
+	}
+	return cdata.ImportCArrowSchema(schema)
+}
+
 // consumeArrowRecordBatch takes ownership of both C Data structs, including on
 // export/import failure. A successful import moves array ownership to the record.
 func consumeArrowRecordBatch(cSchema *C.struct_ArrowSchema, cArray *C.struct_ArrowArray, exportErr error) (arrow.Record, error) {
@@ -94,7 +140,7 @@ func consumeArrowRecordBatch(cSchema *C.struct_ArrowSchema, cArray *C.struct_Arr
 	if exportErr != nil {
 		return nil, exportErr
 	}
-	schema, err := cdata.ImportCArrowSchema((*cdata.CArrowSchema)(unsafe.Pointer(cSchema)))
+	schema, err := importSearchResultSchema((*cdata.CArrowSchema)(unsafe.Pointer(cSchema)))
 	if err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to import Arrow schema")
 	}
