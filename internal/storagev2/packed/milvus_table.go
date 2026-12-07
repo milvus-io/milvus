@@ -262,7 +262,7 @@ func buildMilvusTableFileInfosFromSnapshotMetadata(
 		}
 	}
 
-	if getSegmentDescription == nil {
+	if len(metadata.GetManifestList()) > 0 && getSegmentDescription == nil {
 		return nil, merr.WrapErrServiceInternalMsg("milvus-table requires source segment manifests to read source segment row counts")
 	}
 
@@ -276,15 +276,22 @@ func buildMilvusTableFileInfosFromSnapshotMetadata(
 		if segment == nil {
 			return nil, merr.WrapErrServiceInternalMsg("read source segment manifest %s: empty segment", manifestPath)
 		}
-		if segment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
-			l0Deltalogs = append(l0Deltalogs, segment.GetDeltalogs()...)
-			continue
+		if _, exists := sourceSegments[segment.GetSegmentId()]; exists {
+			return nil, merr.WrapErrDataIntegrityMsg("duplicate snapshot segment %d", segment.GetSegmentId())
 		}
 		sourceSegments[segment.GetSegmentId()] = segment
+		if segment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+			l0Deltalogs = append(l0Deltalogs, segment.GetDeltalogs()...)
+		}
 	}
 
 	fileInfos := make([]FileInfo, 0, len(manifestList))
+	seen := make(map[int64]struct{}, len(manifestList))
 	for _, manifest := range manifestList {
+		if _, duplicate := seen[manifest.GetSegmentId()]; duplicate {
+			return nil, merr.WrapErrDataIntegrityMsg("duplicate storage manifest for snapshot segment %d", manifest.GetSegmentId())
+		}
+		seen[manifest.GetSegmentId()] = struct{}{}
 		if manifest.GetManifest() == "" {
 			return nil, merr.WrapErrServiceInternalMsg("milvus-table snapshot segment %d has empty storagev2 manifest", manifest.GetSegmentId())
 		}
@@ -293,10 +300,19 @@ func buildMilvusTableFileInfosFromSnapshotMetadata(
 			return nil, merr.Wrapf(err, "resolve source segment manifest %s", manifest.GetManifest())
 		}
 		sourceSegment, ok := sourceSegments[manifest.GetSegmentId()]
-		if !ok {
-			return nil, merr.WrapErrServiceInternalMsg("milvus-table snapshot segment %d has storagev2 manifest but no source segment manifest", manifest.GetSegmentId())
+		var rowCount int64
+		if inline := manifest.GetSegmentMeta(); inline != nil {
+			base, version, parseErr := UnmarshalManifestPath(manifest.GetManifest())
+			if parseErr != nil || strings.TrimSpace(base) == "" || version <= ManifestEarliest || ok || inline.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid or duplicate inline snapshot segment %d", manifest.GetSegmentId())
+			}
+			rowCount = inline.GetNumOfRows()
+		} else {
+			if !ok || sourceSegment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+				return nil, merr.WrapErrServiceInternalMsg("milvus-table snapshot segment %d has storagev2 manifest but no source segment manifest", manifest.GetSegmentId())
+			}
+			rowCount = sourceSegment.GetNumOfRows()
 		}
-		rowCount := sourceSegment.GetNumOfRows()
 		if rowCount <= 0 {
 			return nil, merr.WrapErrServiceInternalMsg("source segment %d has non-positive row count %d", manifest.GetSegmentId(), rowCount)
 		}

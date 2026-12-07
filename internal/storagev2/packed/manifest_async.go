@@ -40,6 +40,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -341,6 +342,42 @@ func (io *ManifestIOContext) open(ctx context.Context, manifest ManifestJSON, co
 // rejected read returns an error without calling complete. The callback must not
 // block, submit more work, or close its own IO context. Close drains callbacks.
 func SubmitManifestIndexInfos(ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func([]ManifestIndexInfo, error)) error {
+	return submitManifestProjection(ctx, io, manifestPath, config, manifestIndexInfos, complete)
+}
+
+// ManifestSnapshotMeta contains the file inventories omitted by an inline snapshot.
+type ManifestSnapshotMeta struct {
+	Indexes        []ManifestIndexInfo
+	TextIndexStats map[int64]*datapb.TextIndexStats
+	JSONKeyStats   map[int64]*datapb.JsonKeyStats
+}
+
+// SubmitManifestSnapshotMeta reads the pinned revision once for both projections.
+func SubmitManifestSnapshotMeta(ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func(ManifestSnapshotMeta, error)) error {
+	return submitManifestProjection(ctx, io, manifestPath, config, snapshotManifestMeta, complete)
+}
+
+func snapshotManifestMeta(manifest *C.LoonManifest, manifestPath string) (ManifestSnapshotMeta, error) {
+	indexes, err := manifestIndexInfos(manifest, manifestPath)
+	if err != nil {
+		return ManifestSnapshotMeta{}, err
+	}
+	stats, err := decodeManifestStats(manifest, manifestPath)
+	if err != nil {
+		return ManifestSnapshotMeta{}, err
+	}
+	text, json := resolveManifestStatsPlaceholders(manifestPath, stats)
+	// The copy worker maps complete text object keys to the target segment.
+	// Query-side basenames lose the attempt directory of unified text files.
+	for field, info := range text {
+		info.Files = stats["text_index."+strconv.FormatInt(field, 10)].Paths
+	}
+	return ManifestSnapshotMeta{Indexes: indexes, TextIndexStats: text, JSONKeyStats: json}, nil
+}
+
+func submitManifestProjection[T any](ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig,
+	project func(*C.LoonManifest, string) (T, error), complete func(T, error),
+) error {
 	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return err
@@ -351,11 +388,19 @@ func SubmitManifestIndexInfos(ctx context.Context, io *ManifestIOContext, manife
 	err = io.submitOpen(ctx, manifest, config, C.LOON_TRANSACTION_RESOLVE_FAIL, func(result manifestOpenResult) {
 		defer io.release()
 		if result.err != nil {
-			complete(nil, result.err)
+			var zero T
+			complete(zero, result.err)
 			return
 		}
 		defer C.loon_transaction_destroy(result.transaction)
-		entries, err := transactionIndexInfos(result.transaction, manifestPath)
+		native, err := transactionManifest(result.transaction)
+		if err != nil {
+			var zero T
+			complete(zero, err)
+			return
+		}
+		defer C.loon_manifest_destroy(native)
+		entries, err := project(native, manifestPath)
 		complete(entries, err)
 	})
 	if err != nil {
@@ -424,6 +469,17 @@ func GetManifestIndexInfosAsync(ctx context.Context, io *ManifestIOContext, mani
 	return manifestIndexInfos(manifest, manifestPath)
 }
 
+// GetManifestSnapshotMetaAsync loads the exact manifest revision once and
+// returns both its index inventory and inline text/JSON stats metadata.
+func GetManifestSnapshotMetaAsync(ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) (ManifestSnapshotMeta, error) {
+	manifest, err := getManifestAsync(ctx, io, manifestPath, config)
+	if err != nil {
+		return ManifestSnapshotMeta{}, err
+	}
+	defer C.loon_manifest_destroy(manifest)
+	return snapshotManifestMeta(manifest, manifestPath)
+}
+
 func GetManifestLobFilesAsync(ctx context.Context, io *ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) ([]LobFileInfo, error) {
 	manifest, err := getManifestAsync(ctx, io, manifestPath, config)
 	if err != nil {
@@ -450,19 +506,13 @@ func getManifestAsync(ctx context.Context, io *ManifestIOContext, manifestPath s
 	return transactionManifest(txn)
 }
 
-func transactionIndexInfos(txn C.LoonTransactionHandle, manifestPath string) ([]ManifestIndexInfo, error) {
-	manifest, err := transactionManifest(txn)
-	if err != nil {
-		return nil, err
-	}
-	defer C.loon_manifest_destroy(manifest)
-	return manifestIndexInfos(manifest, manifestPath)
-}
-
 func transactionManifest(txn C.LoonTransactionHandle) (*C.LoonManifest, error) {
 	var manifest *C.LoonManifest
 	if err := HandleLoonFFIResult(C.loon_transaction_get_manifest(txn, &manifest)); err != nil {
 		return nil, merr.WrapErrStorage(err, "get loaded manifest")
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("loaded transaction returned a nil manifest")
 	}
 	return manifest, nil
 }

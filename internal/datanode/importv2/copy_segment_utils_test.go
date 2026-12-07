@@ -322,10 +322,11 @@ func TestCollectSegmentFiles_UsesSourceStorageConfigForV3(t *testing.T) {
 		t.Run(prefix, func(t *testing.T) {
 			cfg := &indexpb.StorageConfig{BucketName: "foreign-source", RootPath: "foreign-root"}
 			manifest := packed.MarshalManifestPath(prefix+"foreign-root/files/insert_log/100/1/10", 2)
+			wantManifest := packed.MarshalManifestPath("foreign-root/files/insert_log/100/1/10", 2)
 			calls := 0
 			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 				calls++
-				require.Equal(t, manifest, got)
+				require.Equal(t, wantManifest, got)
 				require.Same(t, cfg, gotCfg)
 				return manifestInventoryForTest([]string{"foreign-root/files/insert_log/100/1/10/_data/0"}, []packed.LobFileInfo{{Path: "foreign-root/files/insert_log/100/1/lobs/101/_data/0", FieldID: 101}}), nil
 			}).Build().UnPatch()
@@ -4177,4 +4178,18 @@ func TestCopySegmentAndIndexFiles_V3ManifestStats(t *testing.T) {
 	assert.Equal(t, int64(1200), result.GetStats().GetLoadResource().GetColumnGroups()[0].GetMemorySize())
 	assert.Equal(t, []int64{101}, result.GetStats().GetLoadResource().GetColumnGroups()[1].GetFieldIds())
 	assert.Equal(t, int64(3800), result.GetStats().GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+}
+
+func TestRestoredV3TextStatsKeepTargetFileAndBuild(t *testing.T) {
+	const oldPath = "files/insert_log/1/2/3/_stats/text_index.101/8/1/text.v3"
+	const newPath = "files/insert_log/4/5/6/_stats/text_index.101/8/1/text.v3"
+	source := &datapb.CopySegmentSource{StorageVersion: storage.StorageV3, TextIndexFiles: map[int64]*datapb.TextIndexStats{
+		101: {FieldID: 101, Files: []string{oldPath}, BuildID: 21},
+	}}
+	target := &datapb.CopySegmentTarget{NewBuildIds: map[int64]int64{21: 31}}
+	_, text, _, err := buildIndexInfoFromSource(source, target, map[string]string{oldPath: newPath})
+	require.NoError(t, err)
+	require.EqualValues(t, 31, text[101].BuildID)
+	require.Equal(t, []string{newPath}, text[101].Files)
+	require.Equal(t, []string{oldPath}, source.TextIndexFiles[101].Files)
 }

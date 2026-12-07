@@ -808,3 +808,30 @@ func TestAsyncManifestDropColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, fields, int64(100))
 }
+
+func TestSubmitManifestSnapshotMeta(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(1)
+	defer io.Close()
+	base := path.Join(cfg.RootPath, "snapshot")
+	manifest, err := CommitManifestUpdates(MarshalManifestPath(base, 0), cfg, &ManifestUpdates{
+		Indexes: []ManifestIndexInfo{{FieldID: 100, IndexID: 13, BuildID: 14, ColumnName: "100", IndexName: "vec", IndexType: "FLAT", Path: "14/1"}},
+		Stats: []StatEntry{
+			{Key: "text_index.101", Files: []string{path.Join(base, "_stats/text_index.101/7/1/file.v3")}, Metadata: map[string]string{"build_id": "15"}},
+			{Key: "json_stats.102", Files: []string{path.Join(base, "_stats/json_stats.102/entry")}, Metadata: map[string]string{"build_id": "16"}},
+		},
+	})
+	require.NoError(t, err)
+	var result ManifestSnapshotMeta
+	done := make(chan error, 1)
+	require.NoError(t, SubmitManifestSnapshotMeta(t.Context(), io, manifest, cfg, func(meta ManifestSnapshotMeta, err error) {
+		result = meta
+		done <- err
+	}))
+	require.NoError(t, <-done)
+	require.Len(t, result.Indexes, 1)
+	require.EqualValues(t, 14, result.Indexes[0].BuildID)
+	require.EqualValues(t, 15, result.TextIndexStats[101].GetBuildID())
+	require.Equal(t, []string{path.Join(base, "_stats/text_index.101/7/1/file.v3")}, result.TextIndexStats[101].Files)
+	require.EqualValues(t, 16, result.JSONKeyStats[102].GetBuildID())
+}

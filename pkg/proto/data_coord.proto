@@ -1496,7 +1496,13 @@ enum CopySegmentTaskState {
   CopySegmentTaskFailed = 4;       // Task failed, requires manual handling
 }
 
-// SnapshotState defines the state for snapshot 2PC commit
+// SnapshotStorageMode selects the authoritative metadata storage route.
+enum SnapshotStorageMode {
+  SnapshotStorageModeObjectStorage = 0; // Zero value preserves the existing object-storage route.
+  SnapshotStorageModeMetaKV = 1;        // Snapshot metadata payload stored in MetaKV.
+}
+
+// SnapshotState defines the state for snapshot 2PC commit.
 enum SnapshotState {
   SnapshotStateUnknown = 0;    // Default/unknown state
   SnapshotStatePending = 1;    // S3 files are being written
@@ -2204,13 +2210,55 @@ message SnapshotInfo {
   // Per-channel snapshot boundaries. Each position records the seek point used
   // to decide which segments from that channel are included in the snapshot.
   repeated msg.MsgPosition channel_seek_positions = 13;
+  SnapshotStorageMode storage_mode = 14;
+  int64 metakv_payload_bytes = 15; // Serialized payload size used for budget accounting.
+  bool s3_materialized = 16; // Set once before writing a read-only S3 copy so DropSnapshot cleans deterministic S3 paths.
 }
 
-// StorageV2SegmentManifest maps a segment ID to its plain manifest object path.
-// Unlike StorageV3, this path is not a packed manifest descriptor.
+message SnapshotMetaKVSegmentManifest {
+  int64 segment_id = 1;
+  bytes avro_bytes = 2;
+}
+
+message SnapshotMetaKVPayload {
+  int32 format_version = 1;
+  bytes metadata_json = 2;
+  repeated SnapshotMetaKVSegmentManifest manifests = 3;
+  repeated int64 segment_ids = 4;
+  repeated int64 build_ids = 5;
+}
+
+// The segment supplies the channel name for these positions.
+message SnapshotMsgPosition {
+  bytes msg_id = 1;
+  string msg_group = 2;
+  uint64 timestamp = 3;
+  common.WALName wal_name = 4;
+}
+
+// Coordinator-owned segment metadata absent from a pinned StorageV3 manifest.
+message SnapshotSegmentMeta {
+  int64 partition_id = 1;
+  SegmentLevel segment_level = 2;
+  optional int32 channel_index = 3; // Index in collection.virtual_channel_names.
+  string channel_name = 4; // Used when channel_index is absent.
+  int64 num_of_rows = 5;
+  bool is_sorted = 6;
+  SnapshotMsgPosition start_position = 7;
+  SnapshotMsgPosition dml_position = 8;
+  uint64 commit_timestamp = 9;
+  bool manifest_has_index = 10;
+  // Restore can remap catalog build IDs without rewriting native stat entries.
+  map<int64, int64> text_index_build_ids = 11;
+  map<int64, int64> json_key_index_build_ids = 12;
+  FieldLogicalSizes field_logical_sizes = 13;
+  Statistics stats = 14;
+}
+
 message StorageV2SegmentManifest {
   int64 segment_id = 1;
-  string manifest = 2; // Plain StorageV2 manifest object path.
+  string manifest = 2; // StorageV2 object path or packed StorageV3 descriptor.
+  SnapshotSegmentMeta segment_meta = 3; // Present instead of a per-segment Avro.
 }
 
 enum SnapshotLayout {

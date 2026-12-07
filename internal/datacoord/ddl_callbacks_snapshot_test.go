@@ -107,6 +107,47 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 	assert.True(t, createSnapshotCalled)
 }
 
+func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *testing.T) {
+	ctx := context.Background()
+
+	var gotSnapshotID int64
+	mockCreateWithID := mockey.Mock((*snapshot.Manager).CreateSnapshotWithID).To(func(
+		sm *snapshot.Manager,
+		ctx context.Context,
+		snapshotID int64,
+		collectionID int64,
+		name, description string,
+		compactionProtectionSeconds int64,
+		positions []*msgpb.MsgPosition,
+	) (int64, error) {
+		gotSnapshotID = snapshotID
+		assert.Equal(t, int64(100), collectionID)
+		assert.Equal(t, "test_snapshot_id", name)
+		return snapshotID, nil
+	}).Build()
+	defer mockCreateWithID.UnPatch()
+
+	server := &Server{snapshotManager: &snapshot.Manager{}}
+	callbacks := newDDLCallbacks(server)
+
+	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
+		WithHeader(&message.CreateSnapshotMessageHeader{
+			CollectionId: 100,
+			Name:         "test_snapshot_id",
+			SnapshotId:   4242,
+		}).
+		WithBody(&message.CreateSnapshotMessageBody{}).
+		WithBroadcast([]string{"control_channel"}).
+		MustBuildBroadcast()
+
+	result := message.BroadcastResultCreateSnapshotMessageV2{
+		Message: message.MustAsBroadcastCreateSnapshotMessageV2(broadcastMsg),
+	}
+
+	assert.NoError(t, callbacks.CreateSnapshotV2AckCallback(ctx, result))
+	assert.Equal(t, int64(4242), gotSnapshotID)
+}
+
 func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
 	ctx := context.Background()
 

@@ -29,8 +29,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -890,4 +892,38 @@ func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
 
 func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
 	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
+}
+
+func TestSnapshotExportInlineRange(t *testing.T) {
+	first := &datapb.StorageV2SegmentManifest{SegmentId: 3, Manifest: "c", SegmentMeta: &datapb.SnapshotSegmentMeta{}}
+	second := &datapb.StorageV2SegmentManifest{SegmentId: 4, Manifest: "d", SegmentMeta: &datapb.SnapshotSegmentMeta{}}
+	legacy := &datapb.StorageV2SegmentManifest{SegmentId: 2, Manifest: "b"}
+	snapshot := &SnapshotData{ManifestPaths: []string{"1.avro", "2.avro"}, StorageManifests: []*datapb.StorageV2SegmentManifest{first, legacy, second}}
+	require.EqualValues(t, 4, ExportSegmentCount(snapshot))
+	paths, mappings := snapshotformat.SliceSnapshotExportRange(snapshot.ManifestPaths, snapshot.StorageManifests, 1, 3)
+	require.Equal(t, []string{"2.avro"}, paths)
+	require.ElementsMatch(t, []*datapb.StorageV2SegmentManifest{legacy, first}, mappings)
+}
+
+func TestSnapshotExportInlineRejectsEmptyResult(t *testing.T) {
+	req := &datapb.SnapshotExportCopyRequest{TaskId: 17, SegmentEnd: 1}
+	result := &datapb.SnapshotExportCopyResponse{TaskId: 17, State: datapb.ImportTaskStateV2_Completed}
+	require.ErrorIs(t, ValidateSnapshotExportResult(req, result), merr.ErrDataIntegrity)
+	result.TotalFiles, result.CopiedFiles = 1, 1
+	require.NoError(t, ValidateSnapshotExportResult(req, result))
+}
+
+func TestSnapshotRebaseManifestPathKeepsFingerprintCompatibility(t *testing.T) {
+	source := packed.CommittedManifestPath("source/files/segment", 3, 117, "remote")
+	relocated := &datapb.SnapshotMetadata{
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: source}},
+	}
+	require.NoError(t, RebaseSelfContainedSnapshotMetadata(relocated, "source", "dest"))
+	require.Equal(t, packed.MarshalManifestPath("dest/files/segment", 3), relocated.GetStoragev2ManifestList()[0].GetManifest())
+
+	sameRoot := &datapb.SnapshotMetadata{
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: source}},
+	}
+	require.NoError(t, RebaseSelfContainedSnapshotMetadata(sameRoot, "source", "source"))
+	require.Equal(t, source, sameRoot.GetStoragev2ManifestList()[0].GetManifest())
 }

@@ -487,6 +487,17 @@ func getManifestHandle(
 // stage-aware Talon properties, recorded manifest size, and read metrics) and
 // projects its paths into Go-owned inventory before freeing the native handle.
 func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	return readManifestFiles(ctx, manifestPath, config, false)
+}
+
+// ReadManifestFilesWithStats reads the pinned StorageV3 manifest revision once
+// and additionally decodes inline Text/JSON stats metadata for portable V6
+// snapshot export.
+func ReadManifestFilesWithStats(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	return readManifestFiles(ctx, manifestPath, config, true)
+}
+
+func readManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig, includeStats bool) (*snapshotformat.NativeManifestFiles, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -511,6 +522,14 @@ func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb
 	files, err := sharedsnapshot.ProjectNativeManifestFiles(unsafe.Pointer(manifest), manifestPath)
 	if err != nil {
 		return nil, err
+	}
+	if includeStats {
+		meta, err := snapshotManifestMeta(manifest, manifestPath)
+		if err != nil {
+			return nil, err
+		}
+		files.TextIndexStats = meta.TextIndexStats
+		files.JSONKeyStats = meta.JSONKeyStats
 	}
 	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
 	return files, nil

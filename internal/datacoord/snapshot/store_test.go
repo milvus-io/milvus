@@ -1,0 +1,1918 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package snapshot
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+type memSnapshotCatalog struct {
+	metastore.DataCoordCatalog
+	mu               sync.Mutex
+	infos            map[string]*datapb.SnapshotInfo
+	payloads         map[string][]byte
+	saveErrOnce      error
+	saveCommit       bool // simulate ambiguous error where backend actually committed
+	onSavePayload    func()
+	dropErrOnce      error
+	dropCommit       bool // simulate ambiguous delete error where backend actually deleted
+	walkErrOnce      error
+	loadErrRemaining int
+	loadPayloadCnt   int
+	saveSnapshotCnt  int
+	onLoadPayload    func(ctx context.Context) error
+	onWalkItem       func(ctx context.Context, idx int) error
+	onSaveCAS        func(ctx context.Context, expected, updated *datapb.SnapshotInfo) error
+	walkCount        int
+}
+
+func newMemSnapshotCatalog() *memSnapshotCatalog {
+	return &memSnapshotCatalog{
+		infos:    make(map[string]*datapb.SnapshotInfo),
+		payloads: make(map[string][]byte),
+	}
+}
+
+func memKey(collectionID, snapshotID int64) string {
+	return fmt.Sprintf("%d/%d", collectionID, snapshotID)
+}
+
+func (c *memSnapshotCatalog) SaveSnapshot(_ context.Context, snapshot *datapb.SnapshotInfo) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.saveSnapshotCnt++
+	c.infos[memKey(snapshot.GetCollectionId(), snapshot.GetId())] = proto.Clone(snapshot).(*datapb.SnapshotInfo)
+	return nil
+}
+
+func (c *memSnapshotCatalog) SaveSnapshotIfNotExists(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.saveSnapshotCnt++
+	key := memKey(snapshot.GetCollectionId(), snapshot.GetId())
+	if _, exists := c.infos[key]; exists {
+		return errors.Mark(merr.WrapErrIoFailedReason("key already exists"), predicates.ErrNotMet)
+	}
+	c.infos[key] = proto.Clone(snapshot).(*datapb.SnapshotInfo)
+	return nil
+}
+
+func (c *memSnapshotCatalog) DropSnapshot(_ context.Context, collectionID, snapshotID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.infos, memKey(collectionID, snapshotID))
+	return nil
+}
+
+func (c *memSnapshotCatalog) DropSnapshotCAS(ctx context.Context, expected *datapb.SnapshotInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := memKey(expected.GetCollectionId(), expected.GetId())
+	current, ok := c.infos[key]
+	if !ok || !proto.Equal(current, expected) {
+		return errors.Mark(merr.WrapErrIoFailedReason("snapshot CAS mismatch"), predicates.ErrNotMet)
+	}
+	delete(c.infos, key)
+	return nil
+}
+
+func (c *memSnapshotCatalog) ListSnapshots(_ context.Context) ([]*datapb.SnapshotInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*datapb.SnapshotInfo, 0, len(c.infos))
+	for _, info := range c.infos {
+		out = append(out, proto.Clone(info).(*datapb.SnapshotInfo))
+	}
+	return out, nil
+}
+
+func (c *memSnapshotCatalog) LoadSnapshot(ctx context.Context, collectionID, snapshotID int64) (*datapb.SnapshotInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.loadErrRemaining > 0 {
+		c.loadErrRemaining--
+		return nil, false, errors.New("tikv read unavailable")
+	}
+	info, ok := c.infos[memKey(collectionID, snapshotID)]
+	if !ok {
+		return nil, false, nil
+	}
+	return proto.Clone(info).(*datapb.SnapshotInfo), true, nil
+}
+
+func (c *memSnapshotCatalog) SaveSnapshotWithPayload(ctx context.Context, snapshot *datapb.SnapshotInfo, payload []byte) error {
+	c.mu.Lock()
+	hook := c.onSavePayload
+	c.onSavePayload = nil
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := memKey(snapshot.GetCollectionId(), snapshot.GetId())
+	if c.saveErrOnce != nil {
+		err := c.saveErrOnce
+		c.saveErrOnce = nil
+		if c.saveCommit {
+			c.infos[key] = proto.Clone(snapshot).(*datapb.SnapshotInfo)
+			c.payloads[key] = append([]byte(nil), payload...)
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, exists := c.infos[key]; exists {
+		return errors.Mark(merr.WrapErrIoFailedReason("key already exists"), predicates.ErrNotMet)
+	}
+	c.infos[key] = proto.Clone(snapshot).(*datapb.SnapshotInfo)
+	c.payloads[key] = append([]byte(nil), payload...)
+	return nil
+}
+
+func (c *memSnapshotCatalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datapb.SnapshotInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	hook := c.onSaveCAS
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, expected, updated); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := memKey(updated.GetCollectionId(), updated.GetId())
+	cur, ok := c.infos[key]
+	if !ok || !proto.Equal(cur, expected) {
+		return errors.Mark(merr.WrapErrIoFailedReason("failed to execute transaction"), predicates.ErrNotMet)
+	}
+	c.saveSnapshotCnt++
+	c.infos[key] = proto.Clone(updated).(*datapb.SnapshotInfo)
+	return nil
+}
+
+func (c *memSnapshotCatalog) LoadSnapshotPayload(ctx context.Context, collectionID, snapshotID int64) ([]byte, bool, error) {
+	c.mu.Lock()
+	hook := c.onLoadPayload
+	c.loadPayloadCnt++
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.payloads[memKey(collectionID, snapshotID)]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), p...), true, nil
+}
+
+func (c *memSnapshotCatalog) WalkSnapshotPayloads(ctx context.Context, fn func(collectionID, snapshotID int64, value []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.walkCount++
+	if c.walkErrOnce != nil {
+		err := c.walkErrOnce
+		c.walkErrOnce = nil
+		c.mu.Unlock()
+		return err
+	}
+	type item struct {
+		collID, snapID int64
+		val            []byte
+	}
+	items := make([]item, 0, len(c.payloads))
+	for k, v := range c.payloads {
+		var cid, sid int64
+		_, _ = fmt.Sscanf(k, "%d/%d", &cid, &sid)
+		items = append(items, item{cid, sid, append([]byte(nil), v...)})
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if a.collID != b.collID {
+			if a.collID < b.collID {
+				return -1
+			}
+			return 1
+		}
+		if a.snapID < b.snapID {
+			return -1
+		}
+		if a.snapID > b.snapID {
+			return 1
+		}
+		return 0
+	})
+	onWalkItem := c.onWalkItem
+	c.mu.Unlock()
+	for i, it := range items {
+		if onWalkItem != nil {
+			if err := onWalkItem(ctx, i); err != nil {
+				return err
+			}
+		}
+		if err := fn(it.collID, it.snapID, it.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *memSnapshotCatalog) DropSnapshotWithPayloadCAS(_ context.Context, expected *datapb.SnapshotInfo) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := memKey(expected.GetCollectionId(), expected.GetId())
+	cur, ok := c.infos[key]
+	if !ok || !proto.Equal(cur, expected) {
+		return merr.WrapErrIoFailedReason("failed to execute transaction")
+	}
+	if c.dropErrOnce != nil {
+		err := c.dropErrOnce
+		c.dropErrOnce = nil
+		if c.dropCommit {
+			delete(c.infos, key)
+			delete(c.payloads, key)
+		}
+		return err
+	}
+	delete(c.infos, key)
+	delete(c.payloads, key)
+	return nil
+}
+
+func (c *memSnapshotCatalog) DropSnapshotWithPayload(_ context.Context, collectionID, snapshotID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := memKey(collectionID, snapshotID)
+	if c.dropErrOnce != nil {
+		err := c.dropErrOnce
+		c.dropErrOnce = nil
+		if c.dropCommit {
+			delete(c.infos, key)
+			delete(c.payloads, key)
+		}
+		return err
+	}
+	delete(c.infos, key)
+	delete(c.payloads, key)
+	return nil
+}
+
+func (c *memSnapshotCatalog) DropSnapshotPayload(_ context.Context, collectionID, snapshotID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.payloads, memKey(collectionID, snapshotID))
+	return nil
+}
+
+func newTestSmallSnapshotData(collectionID, snapshotID int64, name string) *snapshotstorage.SnapshotData {
+	return &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{
+			Id:           snapshotID,
+			CollectionId: collectionID,
+			Name:         name,
+			Description:  "small",
+		},
+		Collection: &datapb.CollectionDescription{
+			NumShards: 1,
+		},
+		Segments: []*datapb.SegmentDescription{
+			{
+				SegmentId:      1000 + snapshotID,
+				PartitionId:    1,
+				NumOfRows:      10,
+				StorageVersion: storage.StorageV2,
+			},
+		},
+	}
+}
+
+func TestHybridSnapshotStore_SaveLoadDropZeroS3(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+	oldMax := paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue("524288")
+	defer paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue(oldMax)
+	oldTotal := paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue("0")
+	defer paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue(oldTotal)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	data := newTestSmallSnapshotData(100, 1, "snap1")
+	require.NoError(t, sm.SaveSnapshot(ctx, data))
+
+	info, err := sm.GetSnapshot(ctx, 100, "snap1")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, info.GetStorageMode())
+	require.Empty(t, info.GetS3Location())
+	require.Greater(t, info.GetMetakvPayloadBytes(), int64(0))
+	require.False(t, info.GetS3Materialized())
+
+	// Zero S3 files written.
+	_, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 1)
+	exist, err := cm.Exist(ctx, metaPath)
+	require.NoError(t, err)
+	require.False(t, exist)
+
+	// Load directly from MetaKV.
+	loaded, err := sm.ReadSnapshotData(ctx, 100, "snap1", true)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), loaded.SnapshotInfo.GetId())
+	require.Len(t, loaded.Segments, 1)
+	require.Equal(t, int64(1001), loaded.Segments[0].GetSegmentId())
+
+	// Drop unmaterialized MetaKV snapshot removes both keys with zero S3 I/O.
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap1"))
+	_, ok, err := cat.LoadSnapshot(ctx, 100, 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, ok, err = cat.LoadSnapshotPayload(ctx, 100, 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, sm.getStore().used)
+}
+
+func TestHybridSnapshotStore_EnsureS3LocationMaterializesReadOnlyCopyAndPreservesMetaKV(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 2, "snap2")))
+	pinID, _, err := sm.PinSnapshot(ctx, 100, "snap2", 3600)
+	require.NoError(t, err)
+
+	info, err := sm.GetSnapshot(ctx, 100, "snap2")
+	require.NoError(t, err)
+	loc, err := sm.EnsureSnapshotS3Location(ctx, info)
+	require.NoError(t, err)
+	require.NotEmpty(t, loc)
+
+	// S3 copy exists, while MetaKV remains the fixed authoritative backend with payload and pin intact.
+	exist, err := cm.Exist(ctx, loc)
+	require.NoError(t, err)
+	require.True(t, exist)
+
+	materialized, err := sm.GetSnapshot(ctx, 100, "snap2")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, materialized.GetStorageMode())
+	require.Empty(t, materialized.GetS3Location())
+	require.True(t, materialized.GetS3Materialized())
+	require.Contains(t, materialized.GetPinIds(), pinID)
+
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 2)
+	require.NoError(t, err)
+	require.True(t, payloadExists)
+
+	// Second call hits deterministic metadata.json existence fast-path without re-reading payload.
+	cat.mu.Lock()
+	readsBefore := cat.loadPayloadCnt
+	cat.mu.Unlock()
+	loc2, err := sm.EnsureSnapshotS3Location(ctx, materialized)
+	require.NoError(t, err)
+	require.Equal(t, loc, loc2)
+	cat.mu.Lock()
+	require.Equal(t, readsBefore, cat.loadPayloadCnt)
+	cat.mu.Unlock()
+
+	// Unpin and drop cleans up both S3 copy and MetaKV keys and releases budget.
+	_, _, active, err := sm.UnpinSnapshot(ctx, pinID)
+	require.NoError(t, err)
+	require.Equal(t, 0, active)
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap2"))
+
+	exist, err = cm.Exist(ctx, loc)
+	require.NoError(t, err)
+	require.False(t, exist)
+	_, ok, err := cat.LoadSnapshot(ctx, 100, 2)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, ok, err = cat.LoadSnapshotPayload(ctx, 100, 2)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, sm.getStore().used)
+}
+
+func TestHybridSnapshotStore_OversizeAndTxnCeilingFallback(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Payload oversize falls back to S3.
+	oldMax := paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue("16")
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 3, "big")))
+	paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue(oldMax)
+
+	bigInfo, err := sm.GetSnapshot(ctx, 100, "big")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage, bigInfo.GetStorageMode())
+	require.NotEmpty(t, bigInfo.GetS3Location())
+
+	// Combined transaction size exceeding the 1 MiB backend-safe ceiling falls back to S3
+	// even if smallSnapshotMaxBytes is misconfigured above the ceiling.
+	oldMax = paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue("2097152")
+	defer paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue(oldMax)
+	hugeInfoData := newTestSmallSnapshotData(100, 4, "huge-info")
+	hugeInfoData.SnapshotInfo.Description = strings.Repeat("x", maxMetaKVSnapshotTxnBytes/2+4096)
+	require.NoError(t, sm.SaveSnapshot(ctx, hugeInfoData))
+
+	hugeInfo, err := sm.GetSnapshot(ctx, 100, "huge-info")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage, hugeInfo.GetStorageMode())
+	require.NotEmpty(t, hugeInfo.GetS3Location())
+}
+
+func TestHybridSnapshotStore_SaveAmbiguousCommitReconcilesWithCanceledCtxAndPreventsDuplicates(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Case 1: Backend committed while caller ctx cancels in flight during
+	// SaveSnapshotWithPayload. Reconciliation uses WithoutCancel(ctx) and succeeds
+	// immediately without leaking budget.
+	saveCtx, cancel := context.WithCancel(ctx)
+	cat.onSavePayload = cancel
+	cat.saveErrOnce = context.Canceled
+	cat.saveCommit = true
+	require.NoError(t, sm.SaveSnapshot(saveCtx, newTestSmallSnapshotData(100, 5, "reconciled")))
+	recInfo, err := sm.GetSnapshot(ctx, 100, "reconciled")
+	require.NoError(t, err)
+	require.Equal(t, int64(5), recInfo.GetId())
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, recInfo.GetStorageMode())
+
+	// Case 2: Backend committed, AND immediate reconcile read fails. Budget AND
+	// GC segment/buildID protection stay held BEFORE retry arrives; retry on the
+	// same pre-allocated snapshotID with different segment/build sets and payload
+	// size adopts the committed snapshot's exact refs and exact byte budget.
+	cat.saveErrOnce = errors.New("tikv undetermined commit")
+	cat.saveCommit = true
+	cat.loadErrRemaining = 1
+	unresolvedData := newTestSmallSnapshotData(100, 6, "dedup")
+	unresolvedData.SnapshotInfo.CompactionExpireTime = uint64(time.Now().Add(time.Hour).Unix())
+	unresolvedData.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  6001,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 6002}},
+	}}
+	unresolvedData.SegmentIDs = []int64{6001}
+	unresolvedData.BuildIDs = []int64{6002}
+	err = sm.SaveSnapshot(ctx, unresolvedData)
+	require.Error(t, err)
+	require.Greater(t, sm.getStore().used, int64(0))
+	require.True(t, sm.IsSegmentGCBlocked(100, 6001), "pending protection must keep candidate segment protected from GC")
+	require.True(t, sm.IsBuildIDGCBlocked(100, 6002), "pending protection must keep candidate buildID protected from GC")
+	require.True(t, sm.IsSegmentCompactionProtected(6001), "pending protection must preserve compaction protection TTL")
+	// Even a concurrent protection rebuild must preserve pending GC and compaction protection.
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 6001))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 6002))
+	require.True(t, sm.IsSegmentCompactionProtected(6001))
+
+	retryData := newTestSmallSnapshotData(100, 6, "dedup")
+	retryData.SnapshotInfo.Description = "longer description producing different payload byte size on retry"
+	retryData.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  6099,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 6098}},
+	}}
+	retryData.SegmentIDs = []int64{6099}
+	retryData.BuildIDs = []int64{6098}
+	require.NoError(t, sm.SaveSnapshot(ctx, retryData))
+	require.Equal(t, int64(6), retryData.SnapshotInfo.GetId())
+	require.Equal(t, []int64{6001}, retryData.SegmentIDs, "CAS adoption must populate committed SegmentIDs")
+	require.Equal(t, []int64{6002}, retryData.BuildIDs, "CAS adoption must populate committed BuildIDs")
+
+	adopted, err := sm.GetSnapshot(ctx, 100, "dedup")
+	require.NoError(t, err)
+	require.Equal(t, int64(6), adopted.GetId())
+	require.Equal(t, recInfo.GetMetakvPayloadBytes()+adopted.GetMetakvPayloadBytes(), sm.getStore().used, "CAS adoption must calibrate MetaKV budget to persisted payload size")
+
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 6001))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 6002))
+	require.False(t, sm.IsSegmentGCBlocked(100, 6099), "retry attempt's uncommitted segment must not replace committed refs")
+	require.False(t, sm.IsBuildIDGCBlocked(100, 6098), "retry attempt's uncommitted build must not replace committed refs")
+}
+
+func TestHybridSnapshotStore_FastDropAmbiguousErrorCannotBeResurrectedByUnpin(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 8, "snap8")))
+	pinID, _, err := sm.PinSnapshot(ctx, 100, "snap8", 3600)
+	require.NoError(t, err)
+
+	// Mark the pin expired so DropSnapshot is allowed to proceed while pinID is
+	// still present in SnapshotInfo (matching the concurrent Unpin/GC race window).
+	info, err := sm.GetSnapshot(ctx, 100, "snap8")
+	require.NoError(t, err)
+	expired := cloneSnapshotInfo(info)
+	expired.PinExpireAtMs[pinID] = time.Now().Add(-time.Minute).UnixMilli()
+	require.NoError(t, cat.SaveSnapshot(ctx, expired))
+	sm.pinMu.Lock()
+	sm.swapSnapshotInfoLocked(info, expired)
+	sm.pinMu.Unlock()
+
+	// Fast-drop commits (deleting both info and payload) while returning timeout,
+	// and the immediate reconcile LoadSnapshot also fails so memory stays stale.
+	cat.dropErrOnce = errors.New("tikv undetermined delete")
+	cat.dropCommit = true
+	cat.loadErrRemaining = 1
+
+	require.Error(t, sm.DropSnapshot(ctx, 100, "snap8"))
+
+	// Subsequent UnpinSnapshot uses SaveSnapshotCAS, which must be rejected by
+	// ValueEqual, reconcile absence, evict memory, release budget, and NEVER resurrect.
+	_, _, active, err := sm.UnpinSnapshot(ctx, pinID)
+	require.NoError(t, err)
+	require.Equal(t, 0, active)
+
+	_, infoExists, err := cat.LoadSnapshot(ctx, 100, 8)
+	require.NoError(t, err)
+	require.False(t, infoExists, "dropped snapshot must never be resurrected by stale Unpin")
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 8)
+	require.NoError(t, err)
+	require.False(t, payloadExists)
+	require.Zero(t, sm.getStore().used)
+}
+
+func TestHybridSnapshotStore_DeletingCleanupAmbiguousErrorReleasesBudget(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 9, "snap9")))
+	info, err := sm.GetSnapshot(ctx, 100, "snap9")
+	require.NoError(t, err)
+	_, err = sm.EnsureSnapshotS3Location(ctx, info)
+	require.NoError(t, err)
+	require.Greater(t, sm.getStore().used, int64(0))
+
+	// Simulate DropSnapshotWithPayload committing on backend while returning a timeout.
+	cat.dropErrOnce = errors.New("rpc timeout")
+	cat.dropCommit = true
+
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap9"))
+	require.Zero(t, sm.getStore().used, "reconciled committed delete must release MetaKV budget")
+}
+
+func TestHybridSnapshotStore_RestartWalkRetryAndOrphanCleanup(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+	oldInterval := paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue("20ms")
+	defer paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue(oldInterval)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm1, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	require.NoError(t, sm1.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 10, "snap10")))
+	sm1.Close()
+
+	// Inject an orphan payload with no matching SnapshotInfo, plus a live
+	// catalog-committed MetaKV snapshot not yet in SnapshotID2Info.
+	cat.payloads[memKey(100, 999)] = []byte("orphan")
+	cat.infos[memKey(100, 888)] = &datapb.SnapshotInfo{
+		Id: 888, CollectionId: 100, Name: "concurrent-new",
+		State:       datapb.SnapshotState_SnapshotStateCommitted,
+		StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+	}
+	cat.payloads[memKey(100, 888)] = []byte("live-concurrent")
+
+	// First WalkSnapshotPayloads fails transiently; scanned must stay false so the
+	// next tick retries batch walk and runs orphan cleanup instead of falling back forever.
+	cat.walkErrOnce = errors.New("transient etcd scan timeout")
+
+	sm2, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+
+	require.Eventually(t, func() bool {
+		ref, ok := sm2.SnapshotID2RefIndex.Get(10)
+		return ok && ref.IsLoaded() && ref.ContainsSegment(1010)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	cat.mu.Lock()
+	walkCount := cat.walkCount
+	cat.mu.Unlock()
+	require.GreaterOrEqual(t, walkCount, 2, "batch walk must retry after transient startup failure")
+	require.True(t, sm2.getStore().scanned.Load())
+
+	_, orphanExists, err := cat.LoadSnapshotPayload(ctx, 100, 999)
+	require.NoError(t, err)
+	require.False(t, orphanExists)
+
+	_, liveExists, err := cat.LoadSnapshotPayload(ctx, 100, 888)
+	require.NoError(t, err)
+	require.True(t, liveExists)
+}
+
+func TestHybridSnapshotStore_ConcurrentMaterializeAndDrop_NoPinBlockAndNoOrphanS3Objects(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 12, "snap12")))
+	info, err := sm.GetSnapshot(ctx, 100, "snap12")
+	require.NoError(t, err)
+
+	// Pause Materialize right after Step 1 (S3Materialized persisted, pinLock released).
+	inMaterialize := make(chan struct{})
+	releaseMaterialize := make(chan struct{})
+	var hookOnce sync.Once
+	cat.onLoadPayload = func(opCtx context.Context) error {
+		hookOnce.Do(func() {
+			close(inMaterialize)
+		})
+		select {
+		case <-releaseMaterialize:
+			return nil
+		case <-opCtx.Done():
+			return opCtx.Err()
+		}
+	}
+
+	materializeDone := make(chan error, 1)
+	go func() {
+		_, mErr := sm.EnsureSnapshotS3Location(ctx, info)
+		materializeDone <- mErr
+	}()
+
+	<-inMaterialize
+
+	// 1. Pin and Unpin on the same snapshot must NOT be blocked by in-flight S3 I/O.
+	pinID, active, err := sm.PinSnapshot(ctx, 100, "snap12", 3600)
+	require.NoError(t, err)
+	require.Equal(t, 1, active)
+	_, _, active, err = sm.UnpinSnapshot(ctx, pinID)
+	require.NoError(t, err)
+	require.Equal(t, 0, active)
+
+	// 2. A concurrent caller whose ctx expires must return immediately instead of waiting 60s.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer shortCancel()
+	_, err = sm.EnsureSnapshotS3Location(shortCtx, info)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// 3. Concurrent unpinned DropSnapshot cancels the in-flight Materialize, waits
+	// for it to exit, and leaves zero catalog records and zero orphan S3 objects.
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap12"))
+	require.ErrorIs(t, <-materializeDone, context.Canceled)
+	cat.mu.Lock()
+	cat.onLoadPayload = nil
+	cat.mu.Unlock()
+
+	_, infoExists, err := cat.LoadSnapshot(ctx, 100, 12)
+	require.NoError(t, err)
+	require.False(t, infoExists)
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 12)
+	require.NoError(t, err)
+	require.False(t, payloadExists)
+	require.Zero(t, sm.getStore().used)
+
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 12)
+	metaExist, err := cm.Exist(ctx, metadataPath)
+	require.NoError(t, err)
+	require.False(t, metaExist, "metadata.json must not be leaked after concurrent Materialize+Drop")
+	var files []string
+	err = cm.WalkWithPrefix(ctx, manifestDir+"/", true, func(obj *storage.ChunkObjectInfo) bool {
+		files = append(files, obj.FilePath)
+		return true
+	})
+	require.NoError(t, err)
+	require.Empty(t, files, "segment manifests must not be leaked after concurrent Materialize+Drop")
+}
+
+func TestHybridSnapshotStore_CleanupDeletingDeferredWhileMaterializing(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 13, "snap13")))
+	info, err := sm.GetSnapshot(ctx, 100, "snap13")
+	require.NoError(t, err)
+
+	// Hold Materialize active even after cancel until explicitly released, simulating
+	// an in-flight S3 PUT that has not yet unwound when GC ticks.
+	inMaterialize := make(chan struct{})
+	releaseMaterialize := make(chan struct{})
+	var hookOnce sync.Once
+	cat.onLoadPayload = func(opCtx context.Context) error {
+		hookOnce.Do(func() {
+			close(inMaterialize)
+		})
+		<-releaseMaterialize
+		return opCtx.Err()
+	}
+
+	materializeDone := make(chan error, 1)
+	go func() {
+		_, mErr := sm.EnsureSnapshotS3Location(ctx, info)
+		materializeDone <- mErr
+	}()
+
+	<-inMaterialize
+
+	// Mark DELETING in catalog as DropSnapshot would before waiting on the gate.
+	deletingInfo := cloneSnapshotInfo(info)
+	deletingInfo.State = datapb.SnapshotState_SnapshotStateDeleting
+	deletingInfo.S3Materialized = true
+	require.NoError(t, cat.SaveSnapshot(ctx, deletingInfo))
+
+	// GC CleanupDeletingSnapshot must defer while Materialize is still active,
+	// retaining the DELETING record, payload, and budget reservation.
+	err = sm.CleanupDeletingSnapshot(ctx, deletingInfo)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.True(t, sm.CancelAndCheckMaterializing(13))
+	_, infoExists, err := cat.LoadSnapshot(ctx, 100, 13)
+	require.NoError(t, err)
+	require.True(t, infoExists, "DELETING record must stay durable while materialization is active")
+	require.Greater(t, sm.getStore().used, int64(0))
+
+	// Release Materialize; once the writer exits, GC cleanup succeeds and releases budget + gate.
+	close(releaseMaterialize)
+	require.ErrorIs(t, <-materializeDone, context.Canceled)
+	cat.mu.Lock()
+	cat.onLoadPayload = nil
+	cat.mu.Unlock()
+
+	require.False(t, sm.CancelAndCheckMaterializing(13))
+	require.NoError(t, sm.CleanupDeletingSnapshot(ctx, deletingInfo))
+	_, infoExists, err = cat.LoadSnapshot(ctx, 100, 13)
+	require.NoError(t, err)
+	require.False(t, infoExists)
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 13)
+	require.NoError(t, err)
+	require.False(t, payloadExists)
+	require.Zero(t, sm.getStore().used)
+}
+
+type notFoundRemoveChunkManager struct {
+	storage.ChunkManager
+}
+
+func (m *notFoundRemoveChunkManager) Remove(_ context.Context, filePath string) error {
+	return merr.WrapErrIoKeyNotFound(filePath, "BlobNotFound")
+}
+
+func (m *notFoundRemoveChunkManager) RemoveWithPrefix(_ context.Context, prefix string) error {
+	return merr.WrapErrIoKeyNotFound(prefix, "BlobNotFound")
+}
+
+func TestHybridSnapshotStore_DeleteMaterializedIgnoresNotFound(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	baseCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	cm := &notFoundRemoveChunkManager{ChunkManager: baseCM}
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 14, "snap14")))
+	info, err := sm.GetSnapshot(ctx, 100, "snap14")
+	require.NoError(t, err)
+
+	// Mark S3Materialized=true without any S3 objects (e.g., materialize crashed after Step 1).
+	marked := cloneSnapshotInfo(info)
+	marked.S3Materialized = true
+	require.NoError(t, cat.SaveSnapshot(ctx, marked))
+	sm.SnapshotID2Info.Insert(14, marked)
+
+	// Azure BlobNotFound (merr.ErrIoKeyNotFound) on Remove/RemoveWithPrefix must NOT leak MetaKV records or budget.
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap14"))
+	_, infoExists, err := cat.LoadSnapshot(ctx, 100, 14)
+	require.NoError(t, err)
+	require.False(t, infoExists)
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 14)
+	require.NoError(t, err)
+	require.False(t, payloadExists)
+	require.Zero(t, sm.getStore().used)
+}
+
+func TestHybridSnapshotStore_LoadMetadataBatch_WalkTimeoutFallsBackPerKey(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+	oldTimeout := paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadTimeout.SwapTempValue("50ms")
+	defer paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadTimeout.SwapTempValue(oldTimeout)
+	oldMinWalk := payloadWalkMinTimeout
+	payloadWalkMinTimeout = 50 * time.Millisecond
+	defer func() { payloadWalkMinTimeout = oldMinWalk }()
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm1, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	require.NoError(t, sm1.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 20, "snap20")))
+	require.NoError(t, sm1.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 21, "snap21")))
+	sm1.Close()
+
+	// Plant an orphan payload sorted before (100, 20) so it is observed before the
+	// walk times out and must be enqueued for background orphan cleanup.
+	cat.mu.Lock()
+	cat.payloads[memKey(100, 1)] = []byte("orphan")
+	cat.mu.Unlock()
+
+	// Stall on the second walked item until walkCtx expires so WalkSnapshotPayloads
+	// times out partway through. LoadMetadataBatch must enqueue observed orphans,
+	// fall back to per-key loads for the remainder, and mark scanned=true.
+	cat.onWalkItem = func(walkCtx context.Context, idx int) error {
+		if idx == 1 {
+			<-walkCtx.Done()
+			return walkCtx.Err()
+		}
+		return nil
+	}
+
+	oldInterval := paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue("20ms")
+	defer paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue(oldInterval)
+
+	sm2, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+
+	require.Eventually(t, func() bool {
+		ref20, ok20 := sm2.SnapshotID2RefIndex.Get(20)
+		ref21, ok21 := sm2.SnapshotID2RefIndex.Get(21)
+		_, orphanExists, loadErr := cat.LoadSnapshotPayload(ctx, 100, 1)
+		return ok20 && ref20.IsLoaded() && ref20.ContainsSegment(1020) &&
+			ok21 && ref21.IsLoaded() && ref21.ContainsSegment(1021) &&
+			loadErr == nil && !orphanExists
+	}, 5*time.Second, 10*time.Millisecond)
+
+	cat.mu.Lock()
+	walkCount := cat.walkCount
+	loadPayloadCnt := cat.loadPayloadCnt
+	cat.mu.Unlock()
+	require.Equal(t, 1, walkCount, "walk timeout must disable prefix restarts from key 0")
+	require.GreaterOrEqual(t, loadPayloadCnt, 1, "remaining snapshot must load via per-key fallback")
+	require.True(t, sm2.getStore().scanned.Load())
+}
+
+func TestHybridSnapshotStore_CASReconcileDeletingNeverCachesDeleting(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Case 1: Non-drop writer (PinSnapshot) reconciles against a durable Deleting record.
+	// It must evict the snapshot from live memory without releasing MetaKV budget yet.
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 30, "snap30")))
+	info30, err := sm.GetSnapshot(ctx, 100, "snap30")
+	require.NoError(t, err)
+	deleting30 := cloneSnapshotInfo(info30)
+	deleting30.State = datapb.SnapshotState_SnapshotStateDeleting
+	deleting30.S3Materialized = true
+	require.NoError(t, cat.SaveSnapshot(ctx, deleting30))
+
+	_, _, err = sm.PinSnapshot(ctx, 100, "snap30", 3600)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	_, cached := sm.SnapshotID2Info.Get(30)
+	require.False(t, cached, "Deleting snapshot must never be swapped back into SnapshotID2Info")
+	_, err = sm.GetSnapshot(ctx, 100, "snap30")
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	require.Equal(t, info30.GetMetakvPayloadBytes(), sm.getStore().used, "budget must remain reserved until Deleting record is removed from MetaKV")
+
+	// GC cleanup later removes the Deleting record and releases budget.
+	require.NoError(t, sm.CleanupDeletingSnapshot(ctx, deleting30))
+	require.Zero(t, sm.getStore().used)
+
+	// Case 2: DropSnapshot fast-path CAS reconciles against a durable Deleting record
+	// (with S3Materialized=true from a prior attempt). It must finish eviction & cleanup.
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 31, "snap31")))
+	info31, err := sm.GetSnapshot(ctx, 100, "snap31")
+	require.NoError(t, err)
+	deleting31 := cloneSnapshotInfo(info31)
+	deleting31.State = datapb.SnapshotState_SnapshotStateDeleting
+	deleting31.S3Materialized = true
+	require.NoError(t, cat.SaveSnapshot(ctx, deleting31))
+
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap31"))
+	_, cached = sm.SnapshotID2Info.Get(31)
+	require.False(t, cached)
+	_, infoExists, err := cat.LoadSnapshot(ctx, 100, 31)
+	require.NoError(t, err)
+	require.False(t, infoExists)
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 31)
+	require.NoError(t, err)
+	require.False(t, payloadExists)
+	require.Zero(t, sm.getStore().used)
+}
+
+func TestHybridSnapshotStore_ReconcileUnresolvedSave_RejectsMissingOrCorruptPayload(t *testing.T) {
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	ctx := context.Background()
+
+	t.Run("missing payload", func(t *testing.T) {
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm.Close()
+
+		cat.saveErrOnce = errors.New("ambiguous commit")
+		cat.saveCommit = true
+		cat.loadErrRemaining = 1
+		require.Error(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 40, "snap40")))
+
+		// Remove payload so durable state has SnapshotInfo without payload.
+		require.NoError(t, cat.DropSnapshotPayload(ctx, 100, 40))
+
+		err = sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 40, "snap40"))
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		_, cached := sm.SnapshotID2Info.Get(40)
+		require.False(t, cached)
+	})
+
+	t.Run("corrupt payload", func(t *testing.T) {
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm.Close()
+
+		cat.saveErrOnce = errors.New("ambiguous commit")
+		cat.saveCommit = true
+		cat.loadErrRemaining = 1
+		require.Error(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 42, "snap42")))
+
+		// Corrupt payload bytes in catalog.
+		cat.mu.Lock()
+		cat.payloads[memKey(100, 42)] = []byte("not-a-valid-proto")
+		cat.mu.Unlock()
+
+		err = sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 42, "snap42"))
+		require.Error(t, err)
+		_, cached := sm.SnapshotID2Info.Get(42)
+		require.False(t, cached)
+	})
+}
+
+func TestDropSnapshotReconcilesOrphanMetaKVPayload(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 50, "orphan_drop")))
+
+	// Simulate an externally deleted SnapshotInfo record with a lingering MetaKV payload.
+	cat.mu.Lock()
+	delete(cat.infos, memKey(100, 50))
+	cat.mu.Unlock()
+
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "orphan_drop"))
+	_, cached := sm.SnapshotID2Info.Get(50)
+	require.False(t, cached, "cached info must be evicted after reconciling orphan payload")
+	_, payloadExists, err := cat.LoadSnapshotPayload(ctx, 100, 50)
+	require.NoError(t, err)
+	require.False(t, payloadExists, "orphan MetaKV payload must be deleted instead of looping ErrNotMet")
+}
+
+func TestHybridSnapshotStore_MaterializeRejectsMismatchedPayloadIdentity(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 1, "snap1")))
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 2, "snap2")))
+
+	// Corrupt snap1's payload slot with snap2's valid payload bytes and matching size.
+	cat.mu.Lock()
+	snap2Payload := append([]byte(nil), cat.payloads[memKey(100, 2)]...)
+	cat.payloads[memKey(100, 1)] = snap2Payload
+	cat.infos[memKey(100, 1)].MetakvPayloadBytes = int64(len(snap2Payload))
+	cat.mu.Unlock()
+	cached, ok := sm.SnapshotID2Info.Get(1)
+	require.True(t, ok)
+	updated := cloneSnapshotInfo(cached)
+	updated.MetakvPayloadBytes = int64(len(snap2Payload))
+	sm.SnapshotID2Info.Insert(1, updated)
+
+	_, err = sm.EnsureSnapshotS3Location(ctx, updated)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	_, snap1Meta := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 1)
+	_, snap2Meta := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 2)
+	exist1, err := cm.Exist(ctx, snap1Meta)
+	require.NoError(t, err)
+	require.False(t, exist1)
+	exist2, err := cm.Exist(ctx, snap2Meta)
+	require.NoError(t, err)
+	require.False(t, exist2, "mismatched payload must never be published to another snapshot's S3 path")
+}
+
+func TestHybridSnapshotStore_OrphanCleanupRetriesAfterLiveSnapshotsLoaded(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+	oldInterval := paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue("20ms")
+	defer paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadInterval.SwapTempValue(oldInterval)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm1, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	require.NoError(t, sm1.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 1, "live")))
+	sm1.Close()
+
+	// Inject an orphan payload and fail its first catalog verification transiently
+	// while the live snapshot loads cleanly on tick 1.
+	cat.mu.Lock()
+	cat.payloads[memKey(100, 999)] = []byte("orphan")
+	cat.loadErrRemaining = 1
+	cat.mu.Unlock()
+
+	sm2, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+
+	require.Eventually(t, func() bool {
+		ref, ok := sm2.SnapshotID2RefIndex.Get(1)
+		if !ok || !ref.IsLoaded() {
+			return false
+		}
+		_, orphanExists, loadErr := cat.LoadSnapshotPayload(ctx, 100, 999)
+		return loadErr == nil && !orphanExists
+	}, 5*time.Second, 10*time.Millisecond, "failed orphan cleanup must be retried on subsequent loader tick after live snapshots finish loading")
+
+	require.True(t, sm2.getStore().scanned.Load())
+	cat.mu.Lock()
+	walkCount := cat.walkCount
+	cat.mu.Unlock()
+	require.Equal(t, 1, walkCount, "orphan retry must not re-walk the full MetaKV prefix")
+}
+
+func TestHybridSnapshotStore_ObjectStorageFallbackKeyNotExistAdoptsCommittedMetaKV(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Attempt 1 commits MetaKV on snapshotID=50, returns ambiguous error, and immediate load fails.
+	cat.saveErrOnce = errors.New("etcd timeout")
+	cat.saveCommit = true
+	cat.loadErrRemaining = 1
+	first := newTestSmallSnapshotData(100, 50, "fallback_cas")
+	first.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  7101,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 7102}},
+	}}
+	first.SegmentIDs = []int64{7101}
+	first.BuildIDs = []int64{7102}
+	require.Error(t, sm.SaveSnapshot(ctx, first))
+
+	// Operator disables small-snapshot optimization before retry, forcing Attempt 2
+	// onto the ObjectStorage 2PC path with the same pre-allocated snapshotID=50.
+	paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+
+	retry := newTestSmallSnapshotData(100, 50, "fallback_cas")
+	retry.Segments = []*datapb.SegmentDescription{{SegmentId: 7999}}
+	retry.SegmentIDs = []int64{7999}
+	require.NoError(t, sm.SaveSnapshot(ctx, retry))
+
+	// Phase 1 KeyNotExist CAS must NOT overwrite COMMITTED MetaKV with PENDING ObjectStorage.
+	persisted, exists, err := cat.LoadSnapshot(ctx, 100, 50)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, persisted.GetState())
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, persisted.GetStorageMode())
+	require.Equal(t, persisted.GetMetakvPayloadBytes(), sm.getStore().used)
+
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 7101))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 7102))
+	require.False(t, sm.IsSegmentGCBlocked(100, 7999))
+}
+
+func TestHybridSnapshotStore_PendingObjectStorageResumesIdempotently(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Simulate prior Phase 1 leaving PENDING in catalog on snapshotID=51.
+	require.NoError(t, cat.SaveSnapshotIfNotExists(ctx, &datapb.SnapshotInfo{
+		Id:               51,
+		CollectionId:     100,
+		Name:             "resume_pending",
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		StorageMode:      datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage,
+		PendingStartTime: time.Now().UnixMilli(),
+	}))
+
+	// Retry on the same snapshotID=51 sees existing PENDING under KeyNotExist CAS
+	// and resumes idempotently into S3 write + Phase 2 commit.
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 51, "resume_pending")))
+	committed, err := sm.GetSnapshot(ctx, 100, "resume_pending")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, committed.GetState())
+	require.NotEmpty(t, committed.GetS3Location())
+}
+
+func TestHybridSnapshotStore_RefIndexRejectsMismatchedPayloadSegments(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm1, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+
+	snap := newTestSmallSnapshotData(100, 70, "corrupt_refs")
+	snap.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  9001,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 9002}},
+	}}
+	snap.SegmentIDs = []int64{9001}
+	snap.BuildIDs = []int64{9002}
+	require.NoError(t, sm1.SaveSnapshot(ctx, snap))
+	sm1.Close()
+
+	// Tamper with payload.SegmentIds while keeping metadata_json unchanged so the
+	// wrapper summary disagrees with the authoritative metadata JSON.
+	cat.mu.Lock()
+	raw := cat.payloads[memKey(100, 70)]
+	var payload datapb.SnapshotMetaKVPayload
+	require.NoError(t, proto.Unmarshal(raw, &payload))
+	payload.SegmentIds = []int64{9999}
+	tampered, err := proto.Marshal(&payload)
+	require.NoError(t, err)
+	cat.payloads[memKey(100, 70)] = tampered
+	cat.infos[memKey(100, 70)].MetakvPayloadBytes = int64(len(tampered))
+	cat.mu.Unlock()
+
+	sm2, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+
+	info, err := sm2.GetSnapshot(ctx, 100, "corrupt_refs")
+	require.NoError(t, err)
+	_, err = sm2.getStore().loadRefMetadata(ctx, info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// LoadMetadataBatch must also reject the tampered payload rather than marking
+	// RefIndex loaded with forged SegmentIDs.
+	var batchCalls int
+	var batchData *snapshotstorage.SnapshotData
+	var batchErr error
+	sm2.getStore().LoadMetadataBatch(ctx, []*datapb.SnapshotInfo{info}, func(snapshotID int64, data *snapshotstorage.SnapshotData, err error) {
+		batchCalls++
+		batchData = data
+		batchErr = err
+	})
+	require.Equal(t, 1, batchCalls)
+	require.Nil(t, batchData)
+	require.ErrorIs(t, batchErr, merr.ErrDataIntegrity)
+
+	// Also verify format version mismatch between payload wrapper and metadata JSON is rejected.
+	cat.mu.Lock()
+	var verPayload datapb.SnapshotMetaKVPayload
+	require.NoError(t, proto.Unmarshal(raw, &verPayload))
+	verPayload.FormatVersion = int32(snapshotstorage.SnapshotFormatVersion) - 1
+	tamperedVer, err := proto.Marshal(&verPayload)
+	require.NoError(t, err)
+	cat.payloads[memKey(100, 70)] = tamperedVer
+	cat.infos[memKey(100, 70)].MetakvPayloadBytes = int64(len(tamperedVer))
+	cat.mu.Unlock()
+
+	infoVer := cloneSnapshotInfo(info)
+	infoVer.MetakvPayloadBytes = int64(len(tamperedVer))
+	_, err = sm2.getStore().loadRefMetadata(ctx, infoVer)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestHybridSnapshotStore_PendingGCCannotDeleteConcurrentlyCommittedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Seed a stale PENDING record listed by GC before WAL replay arrives.
+	stalePending := &datapb.SnapshotInfo{
+		Id:               81,
+		CollectionId:     100,
+		Name:             "gc_vs_replay",
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		StorageMode:      datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage,
+		PendingStartTime: time.Now().Add(-2 * time.Hour).UnixMilli(),
+	}
+	require.NoError(t, cat.SaveSnapshot(ctx, stalePending))
+
+	listed, err := sm.GetPendingSnapshots(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+
+	// WAL replays the same pre-allocated snapshotID=81 and commits to S3 + catalog.
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 81, "gc_vs_replay")))
+	committed, err := sm.GetSnapshot(ctx, 100, "gc_vs_replay")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, committed.GetState())
+
+	// GC runs TryCleanupPendingSnapshot with its previously listed stale PENDING entry;
+	// it must re-check catalog under opLocks, skip S3 deletion, and preserve catalog.
+	s3Deleted := false
+	cleaned, err := sm.TryCleanupPendingSnapshot(ctx, listed[0], time.Hour, func(context.Context) error {
+		s3Deleted = true
+		return nil
+	})
+	require.NoError(t, err)
+	require.False(t, cleaned)
+	require.False(t, s3Deleted, "GC must not delete S3 files of a concurrently committed snapshot")
+
+	stillCommitted, exists, err := cat.LoadSnapshot(ctx, 100, 81)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, stillCommitted.GetState())
+	metaExists, err := cm.Exist(ctx, stillCommitted.GetS3Location())
+	require.NoError(t, err)
+	require.True(t, metaExists)
+}
+
+func TestHybridSnapshotStore_MetaKVTimeoutNotExistsRetainsProtectionAndBudget(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Case 1: Timeout error with immediate LoadSnapshot returning !exists (in-flight Raft
+	// proposal not yet applied). Budget and GC/compaction protection must be retained.
+	cat.saveErrOnce = context.DeadlineExceeded
+	cat.saveCommit = false
+	first := newTestSmallSnapshotData(100, 82, "timeout_inflight")
+	first.SnapshotInfo.CompactionExpireTime = uint64(time.Now().Add(time.Hour).Unix())
+	first.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  8201,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 8202}},
+	}}
+	first.SegmentIDs = []int64{8201}
+	first.BuildIDs = []int64{8202}
+	require.Error(t, sm.SaveSnapshot(ctx, first))
+	require.Greater(t, sm.getStore().used, int64(0), "unknown timeout outcome must retain reserved MetaKV budget")
+	require.True(t, sm.IsSegmentGCBlocked(100, 8201))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 8202))
+	require.True(t, sm.IsSegmentCompactionProtected(8201))
+
+	// Case 2: Definite predicates.ErrNotMet with !exists confirms non-commit and
+	// releases budget and protection cleanly.
+	cat.saveErrOnce = errors.Mark(merr.WrapErrIoFailedReason("cas not met"), predicates.ErrNotMet)
+	cat.saveCommit = false
+	second := newTestSmallSnapshotData(100, 83, "definite_not_met")
+	second.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  8301,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 8302}},
+	}}
+	second.SegmentIDs = []int64{8301}
+	second.BuildIDs = []int64{8302}
+	budgetBefore := sm.getStore().used
+	require.Error(t, sm.SaveSnapshot(ctx, second))
+	require.Equal(t, budgetBefore, sm.getStore().used, "definite ErrNotMet + !exists must release budget")
+	require.False(t, sm.IsSegmentGCBlocked(100, 8301))
+	require.False(t, sm.IsBuildIDGCBlocked(100, 8302))
+}
+
+func TestHybridSnapshotStore_GCDeletingBlocksConcurrentRematerialization(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 20, "mat_drop")))
+	info, err := sm.GetSnapshot(ctx, 100, "mat_drop")
+	require.NoError(t, err)
+
+	// Materialize the snapshot to S3 first so S3Materialized=true.
+	metadataPath, err := sm.EnsureSnapshotS3Location(ctx, info)
+	require.NoError(t, err)
+	exist, err := cm.Exist(ctx, metadataPath)
+	require.NoError(t, err)
+	require.True(t, exist)
+
+	// Simulate DropSnapshot's CAS persisting Deleting in catalog while returning
+	// an ambiguous error + failed reconcile, leaving stale Committed in memory.
+	staleCommitted, err := sm.GetSnapshot(ctx, 100, "mat_drop")
+	require.NoError(t, err)
+	require.True(t, staleCommitted.GetS3Materialized())
+	deletingInCatalog := cloneSnapshotInfo(staleCommitted)
+	deletingInCatalog.State = datapb.SnapshotState_SnapshotStateDeleting
+	require.NoError(t, cat.SaveSnapshot(ctx, deletingInCatalog))
+
+	// GC observes Deleting in catalog, installs persistent drop gate and evicts stale cache.
+	require.False(t, sm.CancelAndCheckMaterializing(20))
+
+	// GC deletes S3 files before calling CleanupDeletingSnapshot.
+	manifestDir, _ := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 20)
+	require.NoError(t, cm.RemoveWithPrefix(ctx, manifestDir+"/"))
+	require.NoError(t, cm.Remove(ctx, metadataPath))
+
+	// Concurrent DescribeSnapshot holding the pre-eviction SnapshotInfo must NOT
+	// re-publish S3 files between GC's S3 delete and MetaKV cleanup.
+	_, err = sm.EnsureSnapshotS3Location(ctx, staleCommitted)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	exist, err = cm.Exist(ctx, metadataPath)
+	require.NoError(t, err)
+	require.False(t, exist, "deleted snapshot must not be re-published to S3 during GC cleanup")
+
+	// GC completes MetaKV cleanup and releases the drop gate cleanly.
+	require.NoError(t, sm.CleanupDeletingSnapshot(ctx, deletingInCatalog))
+	sm.getStore().gateMu.Lock()
+	_, gateRemains := sm.getStore().gates[20]
+	sm.getStore().gateMu.Unlock()
+	require.False(t, gateRemains, "drop gate must be cleaned up after MetaKV records are deleted")
+}
+
+func TestSnapshotManager_CreateSnapshotWithID_IdempotentReplayAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm1, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	require.NoError(t, sm1.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 55, "replay_after_restart")))
+	sm1.Close()
+
+	// Fresh SnapshotMeta + Manager simulates a DataCoord restart with empty in-memory maps.
+	sm2, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+	mgr := NewSnapshotManager(nil, sm2, nil, nil, nil, nil, nil, nil)
+
+	// Replaying the same WAL message (same pre-allocated snapshotID=55) succeeds idempotently.
+	gotID, err := mgr.CreateSnapshotWithID(ctx, 55, 100, "replay_after_restart", "", 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(55), gotID)
+
+	// An independent request with a different snapshotID for the same name must still fail.
+	_, err = mgr.CreateSnapshotWithID(ctx, 56, 100, "replay_after_restart", "", 0, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestHybridSnapshotStore_DeleteReturnsCleanupError(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Object-storage catalog drop failure must be returned by Delete (not swallowed).
+	cat.dropErrOnce = errors.New("etcd drop failed")
+	_, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 60)
+	info := &datapb.SnapshotInfo{
+		Id:           60,
+		CollectionId: 100,
+		Name:         "drop_err",
+		StorageMode:  datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage,
+		S3Location:   metadataPath,
+	}
+	err = sm.getStore().Delete(ctx, info)
+	require.Error(t, err)
+}
+
+func TestHybridSnapshotStore_ObjectStorageCommittedSaveReconcilesOnAmbiguousError(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Wrap SaveSnapshot so the Pending write succeeds, while the final Committed
+	// write persists Committed in catalog but returns ErrIoFailed (timeout).
+	origCat := cat
+	saveCount := 0
+	committedCat := &ambiguousObjectStoreCatalog{
+		memSnapshotCatalog: origCat,
+		onSaveSnapshot: func(ctx context.Context, info *datapb.SnapshotInfo) error {
+			saveCount++
+			if err := origCat.SaveSnapshot(ctx, info); err != nil {
+				return err
+			}
+			if info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+				return merr.ErrIoFailed
+			}
+			return nil
+		},
+	}
+	sm2, err := NewSnapshotMeta(ctx, committedCat, cm)
+	require.NoError(t, err)
+	defer sm2.Close()
+
+	data := newTestSmallSnapshotData(100, 30, "obj_reconcile")
+	require.NoError(t, sm2.SaveSnapshot(ctx, data))
+	require.Equal(t, 1, saveCount)
+	require.Equal(t, 2, origCat.saveSnapshotCnt)
+	got, err := sm2.GetSnapshot(ctx, 100, "obj_reconcile")
+	require.NoError(t, err)
+	require.Equal(t, int64(30), got.GetId())
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, got.GetState())
+
+	// Subcase 2: Object-storage Committed write AND immediate LoadSnapshot both fail.
+	// Compaction + GC protection stay active before retry; retry on the same
+	// pre-allocated snapshotID=31 with different generated buildIDs adopts
+	// snapshot 31 with its ORIGINAL committed references.
+	origCat.loadErrRemaining = 1
+	data1 := newTestSmallSnapshotData(100, 31, "obj_unresolved_retry")
+	data1.SnapshotInfo.CompactionExpireTime = uint64(time.Now().Add(time.Hour).Unix())
+	data1.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  9101,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 9102}},
+	}}
+	data1.SegmentIDs = []int64{9101}
+	data1.BuildIDs = []int64{9102}
+	require.Error(t, sm2.SaveSnapshot(ctx, data1))
+	require.True(t, sm2.IsSegmentGCBlocked(100, 9101))
+	require.True(t, sm2.IsBuildIDGCBlocked(100, 9102))
+	require.True(t, sm2.IsSegmentCompactionProtected(9101))
+
+	retryData := newTestSmallSnapshotData(100, 31, "obj_unresolved_retry")
+	retryData.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  9201,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 9202}},
+	}}
+	retryData.SegmentIDs = []int64{9201}
+	retryData.BuildIDs = []int64{9202}
+	require.NoError(t, sm2.SaveSnapshot(ctx, retryData))
+	require.Equal(t, int64(31), retryData.SnapshotInfo.GetId())
+	// Retry cleared pending protection and rebuilt global protection automatically.
+	require.True(t, sm2.IsSegmentGCBlocked(100, 9101), "adopted object-storage snapshot must retain original committed segment GC protection")
+	require.True(t, sm2.IsBuildIDGCBlocked(100, 9102), "adopted object-storage snapshot must retain original committed buildID GC protection")
+	require.False(t, sm2.IsBuildIDGCBlocked(100, 9202), "discarded retry buildID must not replace committed snapshot references")
+}
+
+type ambiguousObjectStoreCatalog struct {
+	*memSnapshotCatalog
+	onSaveSnapshot func(ctx context.Context, info *datapb.SnapshotInfo) error
+}
+
+func (c *ambiguousObjectStoreCatalog) SaveSnapshot(ctx context.Context, info *datapb.SnapshotInfo) error {
+	return c.onSaveSnapshot(ctx, info)
+}
+
+func (c *ambiguousObjectStoreCatalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datapb.SnapshotInfo) error {
+	if err := c.memSnapshotCatalog.SaveSnapshotCAS(ctx, expected, updated); err != nil {
+		return err
+	}
+	if updated.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+		// Delegate to onSaveSnapshot for counting / ambiguous error injection,
+		// rolling back the double-increment on saveSnapshotCnt first.
+		c.mu.Lock()
+		c.saveSnapshotCnt--
+		c.mu.Unlock()
+		return c.onSaveSnapshot(ctx, updated)
+	}
+	return nil
+}
+
+func TestHybridSnapshotStore_PendingGCUsesCASBeforeDeleteS3(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	t.Run("delayed Phase 2 commit wins CAS and GC never deletes S3", func(t *testing.T) {
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(100, 71, "pending_cas_commit_wins")
+		metadataPath, err := sm.writer.Save(ctx, data)
+		require.NoError(t, err)
+		pending := cloneSnapshotInfo(data.SnapshotInfo)
+		pending.State = datapb.SnapshotState_SnapshotStatePending
+		pending.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+		pending.PendingStartTime = time.Now().Add(-time.Hour).UnixMilli()
+		require.NoError(t, cat.SaveSnapshot(ctx, pending))
+
+		// Simulate a delayed Phase 2 commit landing in etcd right before GC's
+		// PENDING -> DELETING CAS executes.
+		var committedOnce sync.Once
+		cat.onSaveCAS = func(_ context.Context, expected, updated *datapb.SnapshotInfo) error {
+			if updated.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+				committedOnce.Do(func() {
+					committed := cloneSnapshotInfo(expected)
+					committed.State = datapb.SnapshotState_SnapshotStateCommitted
+					committed.S3Location = metadataPath
+					cat.mu.Lock()
+					cat.infos[memKey(100, 71)] = committed
+					cat.mu.Unlock()
+				})
+			}
+			return nil
+		}
+
+		deleteCalled := false
+		cleaned, err := sm.TryCleanupPendingSnapshot(ctx, pending, time.Minute, func(context.Context) error {
+			deleteCalled = true
+			return nil
+		})
+		require.NoError(t, err)
+		require.False(t, cleaned)
+		require.False(t, deleteCalled, "GC must not delete S3 files when PENDING -> DELETING CAS loses to delayed commit")
+
+		got, exists, err := cat.LoadSnapshot(ctx, 100, 71)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, got.GetState())
+		metaExists, err := cm.Exist(ctx, metadataPath)
+		require.NoError(t, err)
+		require.True(t, metaExists)
+	})
+
+	t.Run("GC claims DELETING before deleting S3 and blocks delayed Phase 2 commit", func(t *testing.T) {
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(100, 72, "pending_cas_gc_wins")
+		metadataPath, err := sm.writer.Save(ctx, data)
+		require.NoError(t, err)
+		pending := cloneSnapshotInfo(data.SnapshotInfo)
+		pending.State = datapb.SnapshotState_SnapshotStatePending
+		pending.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+		pending.PendingStartTime = time.Now().Add(-time.Hour).UnixMilli()
+		require.NoError(t, cat.SaveSnapshot(ctx, pending))
+
+		deleteCalled := false
+		cleaned, err := sm.TryCleanupPendingSnapshot(ctx, pending, time.Minute, func(opCtx context.Context) error {
+			deleteCalled = true
+			// Before S3 deletion begins, catalog must already be in DELETING state.
+			cur, exists, loadErr := cat.LoadSnapshot(opCtx, 100, 72)
+			require.NoError(t, loadErr)
+			require.True(t, exists)
+			require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, cur.GetState())
+
+			// A delayed Phase 2 CAS from the original PENDING record must fail.
+			delayedCommit := cloneSnapshotInfo(pending)
+			delayedCommit.State = datapb.SnapshotState_SnapshotStateCommitted
+			delayedCommit.S3Location = metadataPath
+			casErr := cat.SaveSnapshotCAS(opCtx, pending, delayedCommit)
+			require.True(t, errors.Is(casErr, predicates.ErrNotMet), "%v", casErr)
+			return nil
+		})
+		require.NoError(t, err)
+		require.True(t, cleaned)
+		require.True(t, deleteCalled)
+
+		_, exists, err := cat.LoadSnapshot(ctx, 100, 72)
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+}
+
+func TestHybridSnapshotStore_RetryClearsSupersededCandidateProtection(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Attempt 1 fails ambiguously without committing; candidate A segments/builds stay protected.
+	cat.saveErrOnce = merr.ErrIoFailed
+	cat.saveCommit = false
+	candA := newTestSmallSnapshotData(100, 73, "superseded_retry")
+	candA.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  7101,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 7102}},
+	}}
+	candA.SegmentIDs = []int64{7101}
+	candA.BuildIDs = []int64{7102}
+	require.Error(t, sm.SaveSnapshot(ctx, candA))
+	require.True(t, sm.IsSegmentGCBlocked(100, 7101))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 7102))
+
+	// Attempt 2 retries same snapshotID with candidate B (post-compaction segments) and commits.
+	// Superseded candidate A protection must be removed automatically without manual rebuild.
+	candB := newTestSmallSnapshotData(100, 73, "superseded_retry")
+	candB.Segments = []*datapb.SegmentDescription{{
+		SegmentId:  7201,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 7202}},
+	}}
+	candB.SegmentIDs = []int64{7201}
+	candB.BuildIDs = []int64{7202}
+	require.NoError(t, sm.SaveSnapshot(ctx, candB))
+	require.True(t, sm.IsSegmentGCBlocked(100, 7201))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 7202))
+	require.False(t, sm.IsSegmentGCBlocked(100, 7101), "superseded candidate A segment must not remain GC-blocked")
+	require.False(t, sm.IsBuildIDGCBlocked(100, 7102), "superseded candidate A buildID must not remain GC-blocked")
+}
+
+func TestHybridSnapshotStore_RetrySmallerCandidateRetainsLargerReservation(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	// Build a larger candidate A and a smaller candidate B for snapshotID=74.
+	large := newTestSmallSnapshotData(100, 74, "budget_retry")
+	large.SnapshotInfo.Description = strings.Repeat("x", 1024)
+	small := newTestSmallSnapshotData(100, 74, "budget_retry")
+
+	// Attempt 1 commits large payload in catalog, but returns an ambiguous error and fails readback.
+	cat.saveErrOnce = merr.ErrIoFailed
+	cat.saveCommit = true
+	cat.loadErrRemaining = 1
+	require.Error(t, sm.SaveSnapshot(ctx, large))
+	largeBytes := sm.getStore().used
+	require.Greater(t, largeBytes, int64(1024))
+
+	// Set total budget equal to largeBytes + 100 so no second snapshot can steal
+	// budget unless snapshot 74 prematurely shrinks its reservation.
+	limit := largeBytes + 100
+	oldBudget := paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue(fmt.Sprintf("%d", limit))
+	defer paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue(oldBudget)
+
+	// Attempt 2 retries with smaller candidate B: before catalog confirms outcome,
+	// reservation must stay at largeBytes (cannot be stolen by another snapshot).
+	observedDuringRetry := int64(0)
+	otherReserved := true
+	cat.onSavePayload = func() {
+		observedDuringRetry = sm.getStore().used
+		otherReserved = sm.getStore().reserve(999, 200)
+	}
+	require.NoError(t, sm.SaveSnapshot(ctx, small))
+	require.Equal(t, largeBytes, observedDuringRetry, "smaller retry must not shrink pending reservation before confirmation")
+	require.False(t, otherReserved, "another snapshot must not claim unconfirmed reservation diff")
+	require.Equal(t, largeBytes, sm.getStore().used, "adopted larger snapshot must retain exact committed byte count")
+
+	// Subcase 2: When Attempt 1 did NOT commit, a smaller Attempt 2 retains largeBytes
+	// during the write and settles down to exact smaller bytes once committed.
+	oldBudget2 := paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue("0")
+	defer paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue(oldBudget2)
+	large2 := newTestSmallSnapshotData(100, 75, "budget_settle")
+	large2.SnapshotInfo.Description = strings.Repeat("y", 1024)
+	small2 := newTestSmallSnapshotData(100, 75, "budget_settle")
+	cat.saveErrOnce = merr.ErrIoFailed
+	cat.saveCommit = false
+	require.Error(t, sm.SaveSnapshot(ctx, large2))
+	large2Reserved := sm.getStore().charged[75]
+	require.Greater(t, large2Reserved, int64(1024))
+
+	var duringWrite int64
+	cat.onSavePayload = func() {
+		duringWrite = sm.getStore().charged[75]
+	}
+	require.NoError(t, sm.SaveSnapshot(ctx, small2))
+	require.Equal(t, large2Reserved, duringWrite)
+	require.Less(t, sm.getStore().charged[75], large2Reserved, "confirmed smaller commit must settle exact bytes")
+}
+
+type stubSnapshotAllocator struct {
+	allocator.Allocator
+	mu    sync.Mutex
+	next  int64
+	calls int
+}
+
+func (a *stubSnapshotAllocator) AllocID(_ context.Context) (int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	id := a.next
+	a.next++
+	return id, nil
+}
+
+type stubGenSnapshotHandler struct {
+	meta.Handler
+	gen func(ctx context.Context, collectionID int64) (*snapshotstorage.SnapshotData, error)
+}
+
+func (h *stubGenSnapshotHandler) GenSnapshot(ctx context.Context, collectionID int64, _ []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+	return h.gen(ctx, collectionID)
+}
+
+func TestSnapshotManager_LegacyCreateSnapshotReusesIDOnRetry(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	alloc := &stubSnapshotAllocator{next: 500}
+	handler := &stubGenSnapshotHandler{
+		gen: func(_ context.Context, collectionID int64) (*snapshotstorage.SnapshotData, error) {
+			return newTestSmallSnapshotData(collectionID, 0, ""), nil
+		},
+	}
+	mgr := NewSnapshotManager(nil, sm, nil, alloc, handler, nil, nil, nil)
+
+	// Attempt 1 (legacy CreateSnapshot without pre-allocated header snapshot_id):
+	// MetaKV write times out without committing, leaving budget + pending protection on ID 500.
+	cat.saveErrOnce = merr.ErrIoFailed
+	cat.saveCommit = false
+	_, err = mgr.CreateSnapshot(ctx, 100, "legacy_snap", "", 0, nil)
+	require.Error(t, err)
+	require.Equal(t, 1, alloc.calls)
+	require.Greater(t, sm.getStore().charged[500], int64(0))
+
+	// Attempt 2 retries the legacy WAL message: must reuse ID 500 without allocating a new ID,
+	// leaving zero orphaned budget or pending protection.
+	gotID, err := mgr.CreateSnapshot(ctx, 100, "legacy_snap", "", 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(500), gotID)
+	require.Equal(t, 1, alloc.calls, "legacy retry must reuse previously allocated snapshotID")
+	require.Len(t, sm.getStore().charged, 1)
+	require.Empty(t, sm.getStore().pendingProtectionEntries())
+	_, hasPending := mgr.getLegacyPendingID(100, "legacy_snap")
+	require.False(t, hasPending)
+}

@@ -4072,3 +4072,25 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 		})
 	}
 }
+
+func TestMilvusTableInlineV3RowsAndDeletes(t *testing.T) {
+	metadata := &datapb.SnapshotMetadata{FormatVersion: 6, Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+		{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+	}}
+	raw, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []FileInfo{{SourceSegmentID: 3, NumRows: 42, FilePath: metadata.Storagev2ManifestList[0].Manifest}}, files)
+	metadata.ManifestList = []string{"delete.avro"}
+	raw, err = protojson.Marshal(metadata)
+	require.NoError(t, err)
+	l0 := &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{{FieldID: 1}}}
+	read := func(string, int32) (*datapb.SegmentDescription, error) { return l0, nil }
+	files, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.NoError(t, err)
+	require.Equal(t, l0.Deltalogs, files[0].Deltalogs)
+	l0.SegmentId = 3
+	_, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}

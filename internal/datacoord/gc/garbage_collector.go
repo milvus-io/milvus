@@ -3248,24 +3248,27 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("manifestDir", manifestDir),
 				mlog.String("metadataPath", metadataPath))
 
-			// Delete manifest directory using RemoveWithPrefix (no list needed)
-			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
+			cleaned, err := snapshotMeta.TryCleanupPendingSnapshot(ctx, snap, pendingTimeout, func(cleanCtx context.Context) error {
+				// Delete manifest directory using RemoveWithPrefix (no list needed)
+				// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
+				if err := gc.Option.Cli.RemoveWithPrefix(cleanCtx, manifestDir+"/"); err != nil {
+					snapshotLog.Warn(cleanCtx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
+					return err
+				}
+
+				// Delete metadata file
+				if err := gc.Option.Cli.Remove(cleanCtx, metadataPath); err != nil {
+					snapshotLog.Warn(cleanCtx, "failed to remove pending snapshot metadata file", mlog.Err(err))
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to clean up pending snapshot", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot metadata file", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
-				continue
-			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupPendingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop pending snapshot from catalog", mlog.Err(err))
+			if !cleaned {
+				snapshotLog.Info(ctx, "skipped pending snapshot cleanup because state changed concurrently")
 				continue
 			}
 
@@ -3296,6 +3299,12 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			gc.ackSignal(signal)
 
+			isMetaKV := snap.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV
+			if isMetaKV && snapshotMeta.CancelAndCheckMaterializing(snap.GetId()) {
+				snapshotLog.Info(ctx, "deferring deleting MetaKV snapshot cleanup while S3 materialization is still active")
+				continue
+			}
+
 			// Compute paths from collection_id + snapshot_id
 			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
 				gc.Option.Cli.RootPath(),
@@ -3307,16 +3316,18 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("manifestDir", manifestDir),
 				mlog.String("metadataPath", metadataPath))
 
-			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				continue
-			}
+			if !isMetaKV || snap.GetS3Materialized() {
+				// Delete manifest directory
+				if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+					snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
+					continue
+				}
 
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
-				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				continue
+				// Delete metadata file
+				if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+					snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
+					continue
+				}
 			}
 
 			// Delete etcd record

@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1386,18 +1387,231 @@ func (kc *Catalog) SaveExternalCollectionRefreshTask(ctx context.Context, task *
 	return kc.MetaKv.Save(ctx, key, string(value))
 }
 
+const (
+	snapshotPayloadWalkTargetPageBytes = 4 * 1024 * 1024
+	snapshotPayloadHardMaxBytes        = 1024 * 1024 // Fixed 1 MiB ceiling matching hybridSnapshotStore.
+	snapshotPayloadWalkPageSize        = snapshotPayloadWalkTargetPageBytes / snapshotPayloadHardMaxBytes
+)
+
+func marshalSnapshotInfo(snapshot *datapb.SnapshotInfo) ([]byte, error) {
+	return proto.MarshalOptions{Deterministic: true}.Marshal(snapshot)
+}
+
 func (kc *Catalog) SaveSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 	key := buildSnapshotKey(snapshot.GetCollectionId(), snapshot.GetId())
-	value, err := proto.Marshal(snapshot)
+	value, err := marshalSnapshotInfo(snapshot)
 	if err != nil {
 		return err
 	}
 	return kc.MetaKv.Save(ctx, key, string(value))
 }
 
+func (kc *Catalog) SaveSnapshotIfNotExists(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	if kc == nil {
+		return merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "catalog metaKV is not initialized")
+	}
+	if kc.MetaKv == nil {
+		return kc.SaveSnapshot(ctx, snapshot)
+	}
+	key := buildSnapshotKey(snapshot.GetCollectionId(), snapshot.GetId())
+	value, err := marshalSnapshotInfo(snapshot)
+	if err != nil {
+		return err
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(
+		ctx,
+		map[string]string{key: string(value)},
+		nil,
+		predicates.KeyNotExist(key),
+	)
+	if err != nil && errors.Is(err, merr.ErrServiceUnavailable) && strings.Contains(err.Error(), "predicates not supported") {
+		// Embedded/single-process KV backends (RocksDB, MemoryKV) do not support
+		// transaction predicates; fall back to check-then-save while still
+		// refusing to overwrite an existing snapshot record.
+		if _, exists, loadErr := kc.LoadSnapshot(ctx, snapshot.GetCollectionId(), snapshot.GetId()); loadErr != nil {
+			return loadErr
+		} else if exists {
+			return errors.Mark(merr.WrapErrIoFailedReason("snapshot key %s already exists", key), predicates.ErrNotMet)
+		}
+		return kc.SaveSnapshot(ctx, snapshot)
+	}
+	return err
+}
+
 func (kc *Catalog) DropSnapshot(ctx context.Context, collectionID int64, snapshotID int64) error {
 	key := buildSnapshotKey(collectionID, snapshotID)
 	return kc.MetaKv.Remove(ctx, key)
+}
+
+func (kc *Catalog) DropSnapshotCAS(ctx context.Context, expected *datapb.SnapshotInfo) error {
+	if kc == nil {
+		return merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "catalog metaKV is not initialized")
+	}
+	if kc.MetaKv == nil {
+		return kc.DropSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
+	}
+	key := buildSnapshotKey(expected.GetCollectionId(), expected.GetId())
+	expectedBytes, err := marshalSnapshotInfo(expected)
+	if err != nil {
+		return err
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(
+		ctx,
+		nil,
+		[]string{key},
+		predicates.ValueEqual(key, string(expectedBytes)),
+	)
+	if err != nil && errors.Is(err, merr.ErrServiceUnavailable) && strings.Contains(err.Error(), "predicates not supported") {
+		current, exists, loadErr := kc.LoadSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
+		if loadErr != nil {
+			return loadErr
+		}
+		if !exists || !proto.Equal(current, expected) {
+			return errors.Mark(merr.WrapErrIoFailedReason("snapshot key %s changed concurrently", key), predicates.ErrNotMet)
+		}
+		return kc.DropSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
+	}
+	return err
+}
+
+func (kc *Catalog) LoadSnapshot(ctx context.Context, collectionID int64, snapshotID int64) (*datapb.SnapshotInfo, bool, error) {
+	if kc == nil || kc.MetaKv == nil {
+		return nil, false, merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "catalog metaKV is not initialized")
+	}
+	key := buildSnapshotKey(collectionID, snapshotID)
+	value, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	snapshot := &datapb.SnapshotInfo{}
+	if err := proto.Unmarshal([]byte(value), snapshot); err != nil {
+		return nil, false, err
+	}
+	return snapshot, true, nil
+}
+
+func (kc *Catalog) SaveSnapshotWithPayload(ctx context.Context, snapshot *datapb.SnapshotInfo, payload []byte) error {
+	infoKey := buildSnapshotKey(snapshot.GetCollectionId(), snapshot.GetId())
+	payloadKey := buildSnapshotPayloadKey(snapshot.GetCollectionId(), snapshot.GetId())
+	infoBytes, err := marshalSnapshotInfo(snapshot)
+	if err != nil {
+		return err
+	}
+	return kc.MetaKv.MultiSaveAndRemove(
+		ctx,
+		map[string]string{
+			infoKey:    string(infoBytes),
+			payloadKey: string(payload),
+		},
+		nil,
+		predicates.KeyNotExist(infoKey),
+	)
+}
+
+func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datapb.SnapshotInfo) error {
+	if kc == nil {
+		return merr.WrapErrServiceNotReady(paramtable.GetRole(), paramtable.GetNodeID(), "catalog metaKV is not initialized")
+	}
+	if kc.MetaKv == nil {
+		return kc.SaveSnapshot(ctx, updated)
+	}
+	infoKey := buildSnapshotKey(updated.GetCollectionId(), updated.GetId())
+	expectedBytes, err := marshalSnapshotInfo(expected)
+	if err != nil {
+		return err
+	}
+	updatedBytes, err := marshalSnapshotInfo(updated)
+	if err != nil {
+		return err
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(
+		ctx,
+		map[string]string{infoKey: string(updatedBytes)},
+		nil,
+		predicates.ValueEqual(infoKey, string(expectedBytes)),
+	)
+	if err != nil && errors.Is(err, merr.ErrServiceUnavailable) && strings.Contains(err.Error(), "predicates not supported") {
+		current, exists, loadErr := kc.LoadSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
+		if loadErr != nil {
+			return loadErr
+		}
+		if !exists || !proto.Equal(current, expected) {
+			return errors.Mark(merr.WrapErrIoFailedReason("snapshot key %s changed concurrently", infoKey), predicates.ErrNotMet)
+		}
+		return kc.SaveSnapshot(ctx, updated)
+	}
+	return err
+}
+
+func (kc *Catalog) LoadSnapshotPayload(ctx context.Context, collectionID int64, snapshotID int64) ([]byte, bool, error) {
+	key := buildSnapshotPayloadKey(collectionID, snapshotID)
+	value, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return []byte(value), true, nil
+}
+
+func (kc *Catalog) WalkSnapshotPayloads(ctx context.Context, fn func(collectionID, snapshotID int64, value []byte) error) error {
+	prefix := SnapshotPayloadPrefix + "/"
+	// Bound page size by the fixed 1 MiB payload ceiling rather than the dynamic
+	// write threshold so lowering smallSnapshotMaxBytes never inflates historical scans.
+	pageSize := snapshotPayloadWalkPageSize
+	if kc.paginationSize > 0 && pageSize > kc.paginationSize {
+		pageSize = kc.paginationSize
+	}
+	return kc.MetaKv.WalkWithPrefix(ctx, prefix, pageSize, func(key, value []byte) error {
+		keyStr := string(key)
+		idx := strings.LastIndex(keyStr, prefix)
+		if idx < 0 {
+			return nil
+		}
+		parts := strings.Split(keyStr[idx+len(prefix):], "/")
+		if len(parts) != 2 {
+			return nil
+		}
+		collectionID, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			return nil
+		}
+		snapshotID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return nil
+		}
+		return fn(collectionID, snapshotID, value)
+	})
+}
+
+func (kc *Catalog) DropSnapshotWithPayloadCAS(ctx context.Context, expected *datapb.SnapshotInfo) error {
+	infoKey := buildSnapshotKey(expected.GetCollectionId(), expected.GetId())
+	payloadKey := buildSnapshotPayloadKey(expected.GetCollectionId(), expected.GetId())
+	expectedBytes, err := marshalSnapshotInfo(expected)
+	if err != nil {
+		return err
+	}
+	return kc.MetaKv.MultiSaveAndRemove(
+		ctx,
+		nil,
+		[]string{infoKey, payloadKey},
+		predicates.ValueEqual(infoKey, string(expectedBytes)),
+	)
+}
+
+func (kc *Catalog) DropSnapshotWithPayload(ctx context.Context, collectionID int64, snapshotID int64) error {
+	return kc.MetaKv.MultiRemove(ctx, []string{
+		buildSnapshotKey(collectionID, snapshotID),
+		buildSnapshotPayloadKey(collectionID, snapshotID),
+	})
+}
+
+func (kc *Catalog) DropSnapshotPayload(ctx context.Context, collectionID int64, snapshotID int64) error {
+	return kc.MetaKv.Remove(ctx, buildSnapshotPayloadKey(collectionID, snapshotID))
 }
 
 func (kc *Catalog) ListSnapshots(ctx context.Context) ([]*datapb.SnapshotInfo, error) {

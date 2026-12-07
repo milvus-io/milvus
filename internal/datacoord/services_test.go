@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -3399,7 +3400,78 @@ func TestServer_DropSnapshot(t *testing.T) {
 
 // --- Test DescribeSnapshot ---
 
+func TestServerDescribeSnapshotInfoOnlyDoesNotReadPayload(t *testing.T) {
+	paramtable.Init()
+	const objectKey = "files/snapshots/100/metadata/1.json"
+	info := &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "small", S3Location: objectKey}
+	get := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(info, nil).Build()
+	defer get.UnPatch()
+	read := mockey.Mock((*snapshot.Manager).DescribeSnapshot).
+		Return(nil, merr.WrapErrServiceInternalMsg("snapshot payload read is unavailable")).Build()
+	defer read.UnPatch()
+	uri := mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).Return("https://example.test/"+objectKey, nil).Build()
+	defer uri.UnPatch()
+	server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	response, err := server.DescribeSnapshot(context.Background(), &datapb.DescribeSnapshotRequest{
+		CollectionId: 100, Name: "small", IncludeCollectionInfo: false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(response.GetStatus()))
+	require.Equal(t, int64(1), response.GetSnapshotInfo().GetId())
+	require.Nil(t, response.GetCollectionInfo())
+	require.Empty(t, response.GetIndexInfos())
+	require.Equal(t, objectKey, info.GetS3Location(), "API URI formatting must not mutate cached info")
+}
+
+func TestServerDescribeMetaKVDoesNotExposeFrozenLocation(t *testing.T) {
+	paramtable.Init()
+	flag := &paramtable.Get().DataCoordCfg.SnapshotMaterializeOnDescribe
+	require.NoError(t, paramtable.Get().Save(flag.Key, "false"))
+	t.Cleanup(func() { _ = paramtable.Get().Reset(flag.Key) })
+	for _, includeCollection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("include_collection_%v", includeCollection), func(t *testing.T) {
+			info := &datapb.SnapshotInfo{
+				Id: 1, CollectionId: 100, Name: "small",
+				StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+			}
+			defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(info, nil).Build().UnPatch()
+			frozen := proto.Clone(info).(*datapb.SnapshotInfo)
+			frozen.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+			frozen.S3Location = "files/snapshots/100/metadata/1.json"
+			data := &snapshotstorage.SnapshotData{SnapshotInfo: frozen, Collection: &datapb.CollectionDescription{}}
+			defer mockey.Mock((*snapshot.Manager).DescribeSnapshot).Return(data, nil).Build().UnPatch()
+			formatCalls := 0
+			defer mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).To(func(*objectstorage.Config, string) (string, error) {
+				formatCalls++
+				return "unpublished", nil
+			}).Build().UnPatch()
+			server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			response, err := server.DescribeSnapshot(t.Context(), &datapb.DescribeSnapshotRequest{
+				CollectionId: 100, Name: "small", IncludeCollectionInfo: includeCollection,
+			})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(response.GetStatus()))
+			require.Empty(t, response.GetSnapshotInfo().GetS3Location())
+			require.Zero(t, formatCalls, "an internal frozen key is not a published object URI")
+			require.Equal(t, "files/snapshots/100/metadata/1.json", frozen.GetS3Location())
+		})
+	}
+}
+
 func TestServer_DescribeSnapshot(t *testing.T) {
+	catalogInfo := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, name string) (*datapb.SnapshotInfo, error) {
+		if name == "non_existent_snapshot" {
+			return nil, merr.WrapErrSnapshotNotFound(name)
+		}
+		if name == "invalid_snapshot" {
+			return nil, nil
+		}
+		return &datapb.SnapshotInfo{Name: name, CollectionId: 100, S3Location: "files/snapshots/100/metadata/1.json"}, nil
+	}).Build()
+	defer catalogInfo.UnPatch()
+
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -3407,7 +3479,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Abnormal)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "test_snapshot",
+			Name: "test_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3430,7 +3502,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "non_existent_snapshot",
+			Name: "non_existent_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3467,7 +3539,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "test_snapshot",
+			Name: "test_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3537,7 +3609,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
-		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{Name: "invalid_snapshot"})
+		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{Name: "invalid_snapshot", IncludeCollectionInfo: true})
 
 		require.NoError(t, err)
 		assert.Error(t, merr.Error(resp.GetStatus()))
@@ -8123,6 +8195,71 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
 			require.Positive(t, sample.GetHistogram().GetSampleSum())
 			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
+		})
+	}
+}
+
+func TestServerDescribeMaterializationBoundaries(t *testing.T) {
+	paramtable.Init()
+	flag := &paramtable.Get().DataCoordCfg.SnapshotMaterializeOnDescribe
+	old := flag.SwapTempValue("true")
+	defer flag.SwapTempValue(old)
+	for _, tc := range []struct {
+		name                                              string
+		nilInfo, include, nilData, nilIdentity, changedID bool
+		describeErr, materializeErr, formatErr, want      error
+	}{
+		{name: "materialized"},
+		{name: "with collection", include: true},
+		{name: "payload read failed", include: true, describeErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "missing info", nilInfo: true, want: merr.ErrDataIntegrity},
+		{name: "missing content", include: true, nilData: true, want: merr.ErrDataIntegrity},
+		{name: "missing content identity", include: true, nilIdentity: true, want: merr.ErrDataIntegrity},
+		{name: "name reused", include: true, changedID: true, want: merr.ErrServiceUnavailable},
+		{name: "publication failed", materializeErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "URI formatting failed", formatErr: merr.ErrServiceNotReady, want: merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "small", StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, MetakvPayloadBytes: 128}
+			catalogInfo := info
+			if tc.nilInfo {
+				catalogInfo = nil
+			}
+			defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(catalogInfo, nil).Build().UnPatch()
+			data := &snapshotstorage.SnapshotData{SnapshotInfo: proto.Clone(info).(*datapb.SnapshotInfo), Collection: &datapb.CollectionDescription{}}
+			if tc.nilData {
+				data = nil
+			} else if tc.nilIdentity {
+				data.SnapshotInfo = nil
+			} else if tc.changedID {
+				data.SnapshotInfo.Id = 2
+			}
+			defer mockey.Mock((*snapshot.Manager).DescribeSnapshot).Return(data, tc.describeErr).Build().UnPatch()
+			defer mockey.Mock((*snapshot.Manager).MaterializeSnapshot).To(func(_ context.Context, source *datapb.SnapshotInfo) (string, error) {
+				require.Same(t, info, source)
+				return "files/snapshots/100/metadata/1.json", tc.materializeErr
+			}).Build().UnPatch()
+			defer mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).To(func(_ *objectstorage.Config, key string) (string, error) {
+				require.Equal(t, "files/snapshots/100/metadata/1.json", key)
+				return "https://example.test/published.json", tc.formatErr
+			}).Build().UnPatch()
+			manager := snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)
+			server := &Server{snapshotManager: manager}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			response, err := server.DescribeSnapshot(t.Context(), &datapb.DescribeSnapshotRequest{CollectionId: 100, Name: "small", IncludeCollectionInfo: tc.include})
+			require.NoError(t, err)
+			if tc.want != nil {
+				require.ErrorIs(t, merr.Error(response.GetStatus()), tc.want)
+				return
+			}
+			require.NoError(t, merr.Error(response.GetStatus()))
+			require.Equal(t, "https://example.test/published.json", response.GetSnapshotInfo().GetS3Location())
+			require.True(t, response.GetSnapshotInfo().GetS3Materialized())
+			require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, response.GetSnapshotInfo().GetStorageMode())
+			require.Equal(t, int64(128), response.GetSnapshotInfo().GetMetakvPayloadBytes())
+			require.Empty(t, info.GetS3Location(), "API projection must not mutate catalog state")
+			require.False(t, info.GetS3Materialized(), "API projection must not mutate catalog state")
+			require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, info.GetStorageMode())
 		})
 	}
 }
