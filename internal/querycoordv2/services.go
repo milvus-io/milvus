@@ -648,6 +648,7 @@ func (s *Server) LoadBalance(ctx context.Context, req *querypb.LoadBalanceReques
 			dstNodeSet.Insert(dstNode)
 		}
 	}
+	dstNodeSet.Remove(srcNode)
 
 	// check whether dstNode is healthy
 	for dstNode := range dstNodeSet {
