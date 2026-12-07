@@ -4426,6 +4426,59 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		}
 	})
 
+	t.Run("v3_prepared_revision_does_not_read_manifests", func(t *testing.T) {
+		ctx := t.Context()
+		mt, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		const summarizedBase = "/seg/1001"
+		const markerOnlyBase = "/seg/1002"
+		summary := &datapb.SegmentIndexSummary{IndexId: 1, FieldId: 2, BuildId: 3, HasArtifact: true}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1001, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(summarizedBase, 1),
+			ManifestHasIndex: true, IndexSummaries: []*datapb.SegmentIndexSummary{summary},
+		})))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1002, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(markerOnlyBase, 1),
+			ManifestHasIndex: true,
+		})))
+
+		var reads atomic.Int32
+		defer mockey.Mock(packed.GetManifestIndexInfosAsync).To(
+			func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+		defer mockey.Mock(packed.ReadManifestColumnGroups).To(
+			func(string, *indexpb.StorageConfig) ([]packed.ColumnGroupEntry, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+
+		// One result carries a source fence. The other uses the original unfenced form.
+		const resultJSON = `{"success":true,"collectionId":100,"segments":{
+			"1001":{"sourceVersion":1,"version":2,"outputPath":"x"},
+			"1002":{"version":3,"outputPath":"x"}
+		}}`
+		server := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"})
+		require.NoError(t, err)
+		require.Zero(t, reads.Load())
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.EqualValues(t, 2, resp.GetCommittedSegments())
+		require.Zero(t, resp.GetFailedSegments())
+		summarized := mt.GetSegment(ctx, 1001)
+		require.Equal(t, packed.MarshalManifestPath(summarizedBase, 2), summarized.GetManifestPath())
+		require.True(t, summarized.GetManifestHasIndex())
+		require.Len(t, summarized.GetIndexSummaries(), 1)
+		require.True(t, proto.Equal(summary, summarized.GetIndexSummaries()[0]))
+		markerOnly := mt.GetSegment(ctx, 1002)
+		require.Equal(t, packed.MarshalManifestPath(markerOnlyBase, 3), markerOnly.GetManifestPath())
+		require.True(t, markerOnly.GetManifestHasIndex())
+		require.Empty(t, markerOnly.GetIndexSummaries())
+	})
+
 	// Unhealthy state: reject without reading anything.
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
@@ -5154,7 +5207,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 	// V3 delta happy path: ops (add) generate a ManifestMutationCommitUpdates
 	// commit carrying the column-group descriptor, with no source-version pin.
 	testDeltaAdd := func(t *testing.T, summaries bool) {
-		setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentIndexSummariesEnabled, strconv.FormatBool(summaries))
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.WriteSegmentIndexToManifest, strconv.FormatBool(summaries))
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)

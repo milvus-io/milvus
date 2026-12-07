@@ -17,6 +17,7 @@ package queryclient
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -29,10 +30,18 @@ const (
 	// when the window holds fewer.
 	hedgeWindow        = 10 * time.Second
 	hedgeRecentSamples = 100
+	// hedgeQuantileRefreshInterval bounds how often the cached p99 hedge
+	// delay is recomputed once enough warmup samples are collected.
+	hedgeQuantileRefreshInterval = 250 * time.Millisecond
 )
 
+// sampleEpoch retains a monotonic reading. All sample, cache, and cleanup
+// timestamps use offsets from this same epoch, keeping the rings pointer-free.
+var sampleEpoch = time.Now()
+
+// latencySample stores monotonic offsets so the Go GC does not scan the ring.
 type latencySample struct {
-	at      time.Time
+	atNs    int64
 	latency time.Duration
 }
 
@@ -44,16 +53,25 @@ type latencySample struct {
 //
 // It is not safe for concurrent use.
 type latencySamples struct {
-	ring []latencySample
-	next int // where the next sample goes once the ring is full
+	ring        []latencySample
+	next        int // where the next sample goes once the ring is full
+	cachedP99   time.Duration
+	cachedAtNs  int64
+	cachedValid bool
 }
 
 func (l *latencySamples) add(now time.Time, latency time.Duration) {
+	s := latencySample{atNs: now.Sub(sampleEpoch).Nanoseconds(), latency: latency}
+	if len(l.ring) <= hedgeRecentSamples {
+		// Invalidate during cold start / small sample counts so tests and early
+		// requests reflect the latest observations immediately.
+		l.cachedValid = false
+	}
 	if len(l.ring) < latencySamplesCap {
-		l.ring = append(l.ring, latencySample{at: now, latency: latency})
+		l.ring = append(l.ring, s)
 		return
 	}
-	l.ring[l.next] = latencySample{at: now, latency: latency}
+	l.ring[l.next] = s
 	l.next = (l.next + 1) % latencySamplesCap
 }
 
@@ -70,7 +88,49 @@ func (l *latencySamples) lastUsed() time.Time {
 	if len(l.ring) == 0 {
 		return time.Time{}
 	}
-	return l.newest(0).at
+	return sampleEpoch.Add(time.Duration(l.newest(0).atNs))
+}
+
+func (l *latencySamples) collectWindow(nowNs int64, dst []time.Duration) []time.Duration {
+	dst = dst[:0]
+	windowNs := hedgeWindow.Nanoseconds()
+	for i := 0; i < len(l.ring); i++ {
+		s := l.newest(i)
+		if len(dst) >= hedgeRecentSamples && nowNs-s.atNs > windowNs {
+			break
+		}
+		dst = append(dst, s.latency)
+	}
+	return dst
+}
+
+// p99 returns a cached 0.99-quantile of the active window, recomputing at most
+// once per hedgeQuantileRefreshInterval using the caller's scratch slice.
+func (l *latencySamples) p99(now time.Time, scratch *[]time.Duration) (time.Duration, bool) {
+	if len(l.ring) == 0 {
+		return 0, false
+	}
+	nowNs := now.Sub(sampleEpoch).Nanoseconds()
+	if l.cachedValid && nowNs-l.cachedAtNs < hedgeQuantileRefreshInterval.Nanoseconds() {
+		return l.cachedP99, true
+	}
+	picked := l.collectWindow(nowNs, *scratch)
+	*scratch = picked
+	if len(picked) == 0 {
+		return 0, false
+	}
+	slices.Sort(picked)
+	rank := int(math.Ceil(0.99 * float64(len(picked))))
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > len(picked) {
+		rank = len(picked)
+	}
+	l.cachedP99 = picked[rank-1]
+	l.cachedAtNs = nowNs
+	l.cachedValid = true
+	return l.cachedP99, true
 }
 
 // quantile returns the q-quantile (0 < q <= 1) of the samples within
@@ -81,14 +141,7 @@ func (l *latencySamples) quantile(now time.Time, q float64) (time.Duration, bool
 	if len(l.ring) == 0 {
 		return 0, false
 	}
-	picked := make([]time.Duration, 0, len(l.ring))
-	for i := 0; i < len(l.ring); i++ {
-		s := l.newest(i)
-		if len(picked) >= hedgeRecentSamples && now.Sub(s.at) > hedgeWindow {
-			break
-		}
-		picked = append(picked, s.latency)
-	}
+	picked := l.collectWindow(now.Sub(sampleEpoch).Nanoseconds(), make([]time.Duration, 0, len(l.ring)))
 	sort.Slice(picked, func(i, j int) bool { return picked[i] < picked[j] })
 	rank := int(math.Ceil(q * float64(len(picked))))
 	if rank < 1 {

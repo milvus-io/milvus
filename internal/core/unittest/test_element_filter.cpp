@@ -5631,10 +5631,14 @@ CreateElementNullableSealed(const ElementNullableSchema& s,
     // Keep one file per cell; the default target merges them into one chunk.
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 
@@ -6119,10 +6123,14 @@ CreateElementNullableFilterSealed(const ElementNullableFilterSchema& s,
     segment->SetLoadInfo(load_info);
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 

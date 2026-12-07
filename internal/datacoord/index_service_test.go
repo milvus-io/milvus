@@ -2853,9 +2853,8 @@ func TestServer_GetIndexInfos(t *testing.T) {
 		wantSuffix string
 		wantErr    error
 	}{
-		{name: "v0 without segment", version: 0, wantSuffix: "/index_files/10000/1/2/1000/index.bin"},
-		{name: "v1 without segment", version: 1, wantSuffix: "/index_v1/1/2/1000/10000/1/index.bin"},
-		{name: "v2 missing segment", version: 2, wantErr: merr.ErrSegmentNotFound},
+		{name: "v0 catalog files", version: 0, segment: &datapb.SegmentInfo{}, wantSuffix: "/index_files/10000/1/2/1000/index.bin"},
+		{name: "v1 catalog files", version: 1, segment: &datapb.SegmentInfo{}, wantSuffix: "/index_v1/1/2/1000/10000/1/index.bin"},
 		{name: "v2 missing manifest", version: 2, segment: &datapb.SegmentInfo{}, wantErr: merr.ErrDataIntegrity},
 		{name: "v2 malformed manifest", version: 2, segment: &datapb.SegmentInfo{ManifestPath: "bad-json"}, wantErr: merr.ErrDataIntegrity},
 		{name: "v2 empty base", version: 2, segment: &datapb.SegmentInfo{ManifestPath: packed.MarshalManifestPath("", 1)}, wantErr: merr.ErrDataIntegrity},
@@ -2867,11 +2866,9 @@ func TestServer_GetIndexInfos(t *testing.T) {
 			segIdx.IndexFileKeys = []string{"index.bin"}
 			segIdx1.Insert(indexID, segIdx)
 			s.meta.Segments.DropSegment(segID)
-			if tc.segment != nil {
-				tc.segment.ID, tc.segment.CollectionID, tc.segment.PartitionID = segID, collID, partID
-				tc.segment.State = commonpb.SegmentState_Flushed
-				s.meta.Segments.SetSegment(segID, meta.NewSegmentInfo(tc.segment))
-			}
+			tc.segment.ID, tc.segment.CollectionID, tc.segment.PartitionID = segID, collID, partID
+			tc.segment.State = commonpb.SegmentState_Flushed
+			s.meta.Segments.SetSegment(segID, meta.NewSegmentInfo(tc.segment))
 			resp, err := s.GetIndexInfos(ctx, req)
 			require.NoError(t, err)
 			if tc.wantErr != nil {

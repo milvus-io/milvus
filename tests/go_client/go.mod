@@ -106,3 +106,5 @@ require (
 )
 
 replace github.com/milvus-io/milvus/pkg/v3 => ../../pkg
+
+replace github.com/apache/pulsar-client-go => github.com/xiaofan-luan/pulsar-client-go v0.19.1-0.20261130001708-384b9b5429ed

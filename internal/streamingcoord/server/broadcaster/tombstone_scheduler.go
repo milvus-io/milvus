@@ -195,7 +195,11 @@ func (s *tombstoneScheduler) loadCheckpoints(ctx context.Context) (map[string]*s
 		if err != nil {
 			return nil, merr.Wrapf(err, "read WAL checkpoint for tombstone GC on %s", name)
 		}
-		checkpoints[name] = checkpoint
+		// A V1 checkpoint can rewind during migration. Only a published V2
+		// TimeTick proves that replay has completed the broadcast.
+		if checkpoint.GetRecoveryMagic() == streamingpb.RecoveryMagicRecoveryStorageV2 {
+			checkpoints[name] = checkpoint
+		}
 	}
 	return checkpoints, nil
 }

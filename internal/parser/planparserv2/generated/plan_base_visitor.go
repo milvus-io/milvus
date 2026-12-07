@@ -230,3 +230,7 @@ func (v *BasePlanVisitor) VisitFieldReference(ctx *FieldReferenceContext) interf
 func (v *BasePlanVisitor) VisitTextMatchOption(ctx *TextMatchOptionContext) interface{} {
 	return v.VisitChildren(ctx)
 }
+
+func (v *BasePlanVisitor) VisitEntry(ctx *EntryContext) interface{} {
+	return v.VisitChildren(ctx)
+}
