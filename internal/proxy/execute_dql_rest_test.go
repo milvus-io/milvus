@@ -33,6 +33,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -63,6 +64,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const executeDQLRESTPath = "/v2/vectordb/entities/execute_dql"
@@ -257,6 +259,59 @@ func TestExecuteDQLRESTPromotesSearchRenderingErrorsAndPanics(t *testing.T) {
 	}
 	require.JSONEq(t, "0", string(body.Data[2]["code"]))
 	require.Contains(t, body.Data[2], "search")
+}
+
+func TestExecuteDQLRESTIsolatesFormattingFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		field *schemapb.FieldData
+	}{
+		{"short IDs", merr.ErrInvalidSearchResult, &schemapb.FieldData{
+			Type: schemapb.DataType_Int64, FieldName: "count",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2}}}}},
+		}},
+		{"formatter panic", merr.ErrServiceInternal, &schemapb.FieldData{
+			Type: schemapb.DataType_SparseFloatVector, FieldName: "sparse",
+			Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Contents: [][]byte{{}}}}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.err == merr.ErrServiceInternal {
+				render := mockey.Mock(typeutil.SparseFloatBytesToMap).To(func([]byte) map[uint32]float32 {
+					panic("formatter failed")
+				}).Build()
+				defer render.UnPatch()
+			}
+			p := newExecuteDQLHTTPProxy(t, nil, func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+				result := successfulSearchResult()
+				if req.GetCollectionName() == "middle" {
+					result.Results.FieldsData = []*schemapb.FieldData{tc.field}
+				} else if req.GetCollectionName() == "last" {
+					result.Results.Ids.GetIntId().Data[0] = 3
+				}
+				return result, nil
+			})
+			payload := `{"requests":[` + readySearch + `,
+				{"search":{"collectionName":"middle","data":[[1,0]]}},
+				{"search":{"collectionName":"last","data":[[1,0]]}}]}`
+			status, body := recordExecuteDQL(t, newExecuteDQLRESTHandler(p), strings.NewReader(payload), "")
+			require.Equal(t, http.StatusOK, status)
+			require.Zero(t, body.Code)
+			require.Len(t, body.Data, 3)
+			for i, id := range map[int]string{0: "9007199254740993", 2: "3"} {
+				require.Zero(t, body.Data[i].Code)
+				require.NotNil(t, body.Data[i].Search)
+				require.Len(t, body.Data[i].Search.Data, 1)
+				require.Equal(t, id, body.Data[i].Search.Data[0]["id"])
+			}
+			require.Equal(t, merr.Code(tc.err), body.Data[1].Code)
+			require.Nil(t, body.Data[1].Search)
+			if tc.err == merr.ErrInvalidSearchResult {
+				require.Equal(t, merr.ErrInvalidSearchResult.Error(), body.Data[1].Message)
+			}
+		})
+	}
 }
 
 func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
@@ -544,7 +599,7 @@ func TestExecuteDQLRESTBudgetStartsBeforeDecode(t *testing.T) {
 		}{
 			{readDelay: 10 * time.Millisecond, wantHTTP: http.StatusOK},
 			{timeout: `"timeoutMs":5,`, readDelay: 10 * time.Millisecond, wantHTTP: http.StatusOK},
-			{header: "1", readDelay: 2 * time.Second, wantHTTP: http.StatusOK},
+			{header: "1", readDelay: 2 * time.Second, wantHTTP: http.StatusRequestTimeout},
 			{timeout: `"timeoutMs":5000,`, header: "1", readDelay: 2 * time.Second, wantHTTP: http.StatusRequestTimeout},
 		} {
 			payload := `{` + tc.timeout + `"requests":[` + readySearch + `]}`
@@ -698,7 +753,7 @@ func TestExecuteDQLRESTHeaderTimeoutValues(t *testing.T) {
 		status                int
 		code                  int32
 	}{
-		{name: "zero execution budget", header: "0", status: http.StatusOK},
+		{name: "zero header without body budget", header: "0", status: http.StatusRequestTimeout, code: merr.TimeoutCode},
 		{name: "zero transport deadline", header: "0", timeout: `"timeoutMs":5000,`, status: http.StatusRequestTimeout, code: merr.TimeoutCode},
 		{name: "negative", header: "-1", status: http.StatusOK, code: merr.Code(merr.ErrParameterInvalid)},
 		{name: "invalid", header: "1.5", status: http.StatusOK, code: merr.Code(merr.ErrParameterInvalid)},
@@ -715,16 +770,7 @@ func TestExecuteDQLRESTHeaderTimeoutValues(t *testing.T) {
 			var body executeDQLRESTResponse
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
 			require.Equal(t, tc.code, body.Code)
-			if tc.code != 0 {
-				require.Empty(t, body.Data)
-				return
-			}
-			require.Len(t, body.Data, 2)
-			for _, item := range body.Data {
-				require.Equal(t, merr.TimeoutCode, item.Code)
-				require.NotEmpty(t, item.Message)
-				require.Nil(t, item.Search)
-			}
+			require.Empty(t, body.Data)
 		})
 	}
 }

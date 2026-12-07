@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -34,6 +35,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -41,12 +43,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -1311,6 +1315,79 @@ func TestExecuteDQLTaskIDAllocation(t *testing.T) {
 				require.Equal(t, outcome == "success", prepared)
 				require.NoError(t, p.CheckExecuteDQLAdmission())
 			})
+		})
+	}
+}
+
+func TestExecuteDQLDeadlineDuringIDRefill(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		otherCaller bool
+	}{
+		{"waiting for another caller's refill", true},
+		{"own refill returns wrapped gRPC deadline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewExecuteDQLTestProxy(t, 1, 1)
+			coord := mocks.NewMockMixCoordClient(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			finishRefill := sync.OnceFunc(func() { close(release) })
+			defer finishRefill()
+			coord.EXPECT().AllocID(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *rootcoordpb.AllocIDRequest, _ ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
+				if tc.otherCaller {
+					close(entered)
+					<-release
+					return &rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 42, Count: 10}, nil
+				}
+				<-ctx.Done()
+				return nil, errors.Wrapf(status.Error(codes.DeadlineExceeded, "context deadline exceeded"), "stack trace: %s", "AllocID")
+			}).Once()
+			cache, err := NewMetaCache(coord)
+			require.NoError(t, err)
+			p.setMetaCache(cache)
+			type allocation struct {
+				id  int64
+				err error
+			}
+			owner := make(chan allocation, 1)
+			if tc.otherCaller {
+				go func() {
+					id, err := cache.AllocID(t.Context())
+					owner <- allocation{id, err}
+				}()
+				<-entered
+			}
+
+			var searches atomic.Int32
+			type batch struct {
+				results []*milvuspb.DQLResult
+				err     error
+			}
+			done := make(chan batch, 1)
+			ctx := t.Context()
+			go func() {
+				results, err := p.RunExecuteDQL(ctx, ExecuteDQLOptions{ExecutionDeadline: time.Now().Add(30 * time.Millisecond)},
+					[]ExecuteDQLPrepare{executeDQLTestPrepare("a"), executeDQLTestPrepare("b")},
+					func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+						searches.Add(1)
+						return &milvuspb.SearchResults{Status: merr.Success()}, nil
+					})
+				done <- batch{results, err}
+			}()
+			got := awaitAutoLoadSchedulerResult(t, done)
+			require.NoError(t, ctx.Err())
+			require.NoError(t, got.err)
+			require.Len(t, got.results, 2)
+			for _, item := range got.results {
+				require.Equal(t, merr.TimeoutCode, item.GetStatus().GetCode())
+			}
+			require.Zero(t, searches.Load())
+			if tc.otherCaller {
+				finishRefill()
+				res := awaitAutoLoadSchedulerResult(t, owner)
+				require.NoError(t, res.err)
+				require.EqualValues(t, 42, res.id)
+			}
 		})
 	}
 }

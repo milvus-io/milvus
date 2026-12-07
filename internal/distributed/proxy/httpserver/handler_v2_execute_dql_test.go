@@ -17,9 +17,12 @@
 package httpserver
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -30,6 +33,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/gzip"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -49,6 +53,8 @@ import (
 	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
@@ -142,6 +148,7 @@ func TestExecuteDQLTransportDeadlineInterruptsEncoding(t *testing.T) {
 type executeDQLRESTProxy struct {
 	executeDQLAdmissionProxy
 	cache   proxy.Cache
+	runner  *proxy.Proxy
 	limiter types.Limiter
 	search  func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error)
 }
@@ -152,7 +159,10 @@ func (p *executeDQLRESTProxy) GetMetaCache() proxy.Cache { return p.cache }
 
 func (p *executeDQLRESTProxy) GetRateLimiter() (types.Limiter, error) { return p.limiter, nil }
 
-func (p *executeDQLRESTProxy) RunExecuteDQL(ctx context.Context, _ proxy.ExecuteDQLOptions, items []proxy.ExecuteDQLPrepare, execute proxy.ExecuteDQLExecute) ([]*milvuspb.DQLResult, error) {
+func (p *executeDQLRESTProxy) RunExecuteDQL(ctx context.Context, options proxy.ExecuteDQLOptions, items []proxy.ExecuteDQLPrepare, execute proxy.ExecuteDQLExecute) ([]*milvuspb.DQLResult, error) {
+	if p.runner != nil {
+		return p.runner.RunExecuteDQL(ctx, options, items, execute)
+	}
 	results := make([]*milvuspb.DQLResult, len(items))
 	for i, prepare := range items {
 		req, err := prepare(ctx)
@@ -335,6 +345,16 @@ func TestExecuteDQLSearchWithoutVectorField(t *testing.T) {
 	}
 }
 
+type executeDQLSchemaReads struct {
+	proxy.Cache
+	databases []string
+}
+
+func (c *executeDQLSchemaReads) GetCollectionSchema(ctx context.Context, db, collection string) (*metacache.SchemaInfo, error) {
+	c.databases = append(c.databases, db)
+	return c.Cache.GetCollectionSchema(ctx, db, collection)
+}
+
 func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 	metrics.ProxyFunctionCall.Reset()
 	t.Cleanup(metrics.ProxyFunctionCall.Reset)
@@ -377,11 +397,11 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 			{Name: "ready", PartitionID: target.partID},
 		}, false)
 		if target.role != "" {
-			require.NoError(t, policy.RefreshPolicyInfo(typeutil.CacheOp{
+			require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
 				OpType: typeutil.CacheGrantPrivilege,
 				OpKey:  funcutil.PolicyForPrivilege(target.role, commonpb.ObjectType_Collection.String(), target.collection, commonpb.ObjectPrivilege_PrivilegeSearch.String(), target.db),
 			}))
-			require.NoError(t, policy.RefreshPolicyInfo(typeutil.CacheOp{
+			require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
 				OpType: typeutil.CacheAddUserToRole,
 				OpKey:  funcutil.EncodeUserRoleCache(username, target.role),
 			}))
@@ -395,8 +415,16 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		nq          int
 	}
 	var charges []quotaCharge
-	server := newRESTV2ServerForRBACTest(t, &executeDQLRESTProxy{
-		cache: cache,
+	schemaReads := &executeDQLSchemaReads{Cache: cache}
+	var deniedLogs []string
+	logWrite := mockey.Mock(accesslog.Write).To(func(entry info.AccessInfo) {
+		if entry.MethodName() == "Search" && entry.MethodStatus() == "GrpcPermissionDenied" {
+			deniedLogs = append(deniedLogs, entry.DbName()+"/"+entry.CollectionName())
+		}
+	}).Build()
+	defer logWrite.UnPatch()
+	component := &executeDQLRESTProxy{
+		cache: schemaReads,
 		limiter: executeDQLRESTLimiter{check: func(db int64, collections map[int64][]int64, kind internalpb.RateType, nq int) error {
 			require.Equal(t, internalpb.RateType_DQLSearch, kind)
 			charges = append(charges, quotaCharge{db, collections, nq})
@@ -420,9 +448,10 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 				},
 			}, nil
 		},
-	})
+	}
+	server := newRESTV2ServerForRBACTest(t, component)
 	recorder := recordActions(t)
-	post := func(headerDB, bodyDB, items string) executeDQLRESTResponse {
+	post := func(t *testing.T, headerDB, bodyDB, items string) executeDQLRESTResponse {
 		t.Helper()
 		parent := metadata.NewIncomingContext(trace.ContextWithSpanContext(t.Context(), span), metadata.Pairs(
 			util.HeaderDBName, "upstream_db", "request-marker", "batch",
@@ -446,11 +475,11 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		return body
 	}
 
-	body := post("catalog", "", `
+	body := post(t, "catalog", "", `
 		{"search":{"dbName":"default","collectionName":"current","partitionNames":["ready"],"data":[[1,0],[0,1]]}},
 		{"search":{"collectionName":"current","partitionNames":["ready"],"data":[[1,0,0]]}},
 		{"search":{"dbName":"","collectionName":"current","partitionNames":["ready"],"data":[[1,0,0]]}},
-		{"search":{"dbName":"archive","collectionName":"papers","data":[[1,0]]}},
+		{"search":{"dbName":"archive","collectionName":"papers","data":[[1,2,3,4]]}},
 		{"search":{"dbName":"archive","collectionName":"current","data":[[1,0]]}}`)
 	require.Len(t, body.Data, 5)
 	for i, id := range []string{"101", "102", "102"} {
@@ -463,12 +492,15 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		require.Contains(t, item.Message, "`archive` database")
 		require.Nil(t, item.Search)
 	}
+	require.Equal(t, []string{DefaultDbName, "catalog", "catalog"}, schemaReads.databases)
+	require.ElementsMatch(t, []string{"archive/papers", "archive/current"}, deniedLogs)
 	reports := recorder.authorizeActions()
 	require.Len(t, reports, 2)
 	for _, report := range reports {
 		caller, ok := report.ctx.Value(hook.GinParamsKey).(*gin.Context)
 		require.True(t, ok)
 		require.Equal(t, username, caller.GetString(ContextUsername))
+		require.Equal(t, []string{"archive"}, metadata.ValueFromIncomingContext(report.ctx, util.HeaderDBName))
 		require.Equal(t, versionalV2(EntityCategory, ExecuteDQLAction), caller.Request.URL.Path)
 		require.Equal(t, milvuspb.MilvusService_Search_FullMethodName, report.fullMethod)
 	}
@@ -479,19 +511,19 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		{12, map[int64][]int64{102: {202}}, 1},
 	}, charges)
 
-	body = post("unused_header_database", "unused_body_database", `
+	body = post(t, "unused_header_database", "unused_body_database", `
 		{"search":{"dbName":"default","collectionName":"current","data":[[1,0]]}},
 		{"search":{"dbName":"catalog","collectionName":"current","data":[[1,0,0]]}}`)
 	require.Len(t, body.Data, 2)
 	require.Zero(t, body.Data[0].Search.Code, body.Data[0].Search.Message)
 	require.Zero(t, body.Data[1].Search.Code, body.Data[1].Search.Message)
-	body = post("", "", `{"search":{"collectionName":"current","data":[[1,0]]}}`)
+	body = post(t, "", "", `{"search":{"collectionName":"current","data":[[1,0]]}}`)
 	require.Len(t, body.Data, 1)
 	require.Zero(t, body.Data[0].Search.Code, body.Data[0].Search.Message)
-	body = post("", "catalog", `{"search":{"collectionName":"current","data":[[1,0,0]]}}`)
+	body = post(t, "", "catalog", `{"search":{"collectionName":"current","data":[[1,0,0]]}}`)
 	require.Len(t, body.Data, 1)
 	require.Equal(t, "102", body.Data[0].Search.Data[0]["id"])
-	body = post("default", "catalog", `
+	body = post(t, "default", "catalog", `
 		{"search":{"collectionName":"current","data":[[1,0,0]]}},
 		{"search":{"dbName":"default","collectionName":"current","data":[[1,0]]}}`)
 	require.Len(t, body.Data, 2)
@@ -513,6 +545,32 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		}
 	}
 	require.Equal(t, 10, testutil.CollectAndCount(metrics.ProxyFunctionCall))
+
+	t.Run("retry rechecks a revoked grant", func(t *testing.T) {
+		component.runner = proxy.NewExecuteDQLTestProxy(t, 1, 1)
+		var searches atomic.Int32
+		component.search = func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			searches.Add(1)
+			err := policy.RefreshPolicyInfo(ctx, typeutil.CacheOp{
+				OpType: typeutil.CacheRevokePrivilege,
+				OpKey:  funcutil.PolicyForPrivilege("default_reader", commonpb.ObjectType_Collection.String(), "papers", commonpb.ObjectPrivilege_PrivilegeSearch.String(), DefaultDbName),
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &milvuspb.SearchResults{Status: merr.Status(merr.ErrServiceRateLimit)}, nil
+		}
+		result := post(t, "", "", `{"search":{"collectionName":"papers","data":[[1,0]]}}`)
+		require.Len(t, result.Data, 1)
+		require.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), result.Data[0].Code, result.Data[0].Message)
+		require.EqualValues(t, 1, searches.Load())
+		reports := recorder.authorizeActions()
+		require.Len(t, reports, 3)
+		require.Equal(t, milvuspb.MilvusService_Search_FullMethodName, reports[2].fullMethod)
+		require.Equal(t, username, reports[2].ctx.Value(hook.GinParamsKey).(*gin.Context).GetString(ContextUsername))
+		require.Len(t, deniedLogs, 3)
+		require.Equal(t, "default/papers", deniedLogs[2])
+	})
 }
 
 func TestExecuteDQLStructuralFailureStopsWholeBatch(t *testing.T) {
@@ -644,6 +702,75 @@ func TestExecuteDQLCompressionAdmissionBeforeDecompress(t *testing.T) {
 			require.Equal(t, rejectedBefore+1, testutil.ToFloat64(rejected))
 			require.Equal(t, receiveBefore, testutil.ToFloat64(receiveBytes))
 		})
+	}
+}
+
+func TestExecuteDQLReadDeadlineInterruptsStalledUploads(t *testing.T) {
+	engine := gin.New()
+	NewHandlersV2(&executeDQLAdmissionProxy{}).RegisterRoutesToV2(
+		engine.Group("/v2/vectordb"), httpcompress.RequestBodyMiddleware(AbortHTTPResponse))
+	handler := httpcompress.Handler(DQLStreamingHTTPHandler(engine))
+	payload := []byte(`{"timeoutMs":5000,"requests":[{"search":{}}]}`)
+	for _, tc := range []struct {
+		name, encoding, header string
+		body                   []byte
+		serverReadTimeout      time.Duration
+	}{
+		{"plain", "identity", "1", payload, 0},
+		{"gzip", "gzip", "1", gzipEncode(t, payload), 0},
+		{"zstd", "zstd", "1", zstdEncode(t, payload), 0},
+		{"shorter server deadline", "identity", "10", payload, 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(handler)
+			server.Config.ReadTimeout = tc.serverReadTimeout
+			server.Start()
+			defer server.Close()
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
+			// Leave the final byte outstanding while reading the server's response.
+			_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Encoding: %s\r\nRequest-Timeout: %s\r\nContent-Length: %d\r\n\r\n",
+				versionalV2(EntityCategory, ExecuteDQLAction), server.Listener.Addr(), tc.encoding, tc.header, len(tc.body))
+			require.NoError(t, err)
+			_, err = conn.Write(tc.body[:len(tc.body)-1])
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
+			var body ReturnErrMsg
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+			require.Equal(t, merr.TimeoutCode, body.Code)
+		})
+	}
+}
+
+func TestExecuteDQLRejectsTimeoutHeaderBeforeDecompression(t *testing.T) {
+	engine := gin.New()
+	NewHandlersV2(&executeDQLAdmissionProxy{}).RegisterRoutesToV2(
+		engine.Group("/v2/vectordb"), httpcompress.RequestBodyMiddleware(AbortHTTPResponse))
+	for _, tc := range []struct {
+		header string
+		status int
+		code   int32
+	}{
+		{"-1", http.StatusOK, merr.Code(merr.ErrParameterInvalid)},
+		{"0", http.StatusRequestTimeout, merr.TimeoutCode},
+	} {
+		req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, ExecuteDQLAction), strings.NewReader("corrupt gzip"))
+		req.Header.Set("Content-Encoding", "gzip")
+		req.Header.Set(mhttp.HTTPHeaderRequestTimeout, tc.header)
+		var reads atomic.Int64
+		req.Body = &countingBody{ReadCloser: req.Body, reads: &reads}
+		rec := httptest.NewRecorder()
+		DQLStreamingHTTPHandler(engine).ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code)
+		var body ReturnErrMsg
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, tc.code, body.Code)
+		require.Zero(t, reads.Load())
 	}
 }
 

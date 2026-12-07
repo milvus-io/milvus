@@ -192,10 +192,12 @@ type MetaCache struct {
 	sfGlobal conc.Singleflight[*CollectionInfo]
 	sfDB     conc.Singleflight[*DatabaseInfo]
 
-	idStart int64
-	idCount int64
-	idIndex int64
-	idLock  sync.RWMutex
+	idStart      int64
+	idCount      int64
+	idIndex      int64
+	idLock       sync.Mutex
+	idRefilling  bool
+	idRefillDone chan struct{}
 
 	// testHookRemoveDatabaseMidWindow, when non-nil (tests only), runs between
 	// RemoveDatabase's bucket drop (fill lock released) and its batched primary
@@ -1390,27 +1392,60 @@ func (m *MetaCache) safeGetDBInfo(database string) *DatabaseInfo {
 }
 
 func (m *MetaCache) AllocID(ctx context.Context) (int64, error) {
-	m.idLock.Lock()
-	defer m.idLock.Unlock()
-
-	if m.idIndex == m.idCount {
-		resp, err := m.mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{
-			Count: 1000000,
-		})
-		if err != nil {
-			mlog.Warn(context.TODO(), "Refreshing ID cache from rootcoord failed", mlog.Err(err))
+	for {
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if resp.GetStatus().GetCode() != 0 {
-			mlog.Warn(context.TODO(), "Refreshing ID cache from rootcoord failed", mlog.String("failed detail", resp.GetStatus().GetDetail()))
-			return 0, merr.Error(resp.GetStatus())
+		m.idLock.Lock()
+		if m.idIndex < m.idCount {
+			id := m.idStart + m.idIndex
+			m.idIndex++
+			m.idLock.Unlock()
+			return id, nil
 		}
-		m.idStart, m.idCount = resp.GetID(), int64(resp.GetCount())
-		m.idIndex = 0
+		if m.idRefilling {
+			done := m.idRefillDone
+			m.idLock.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		m.idRefilling, m.idRefillDone = true, done
+		m.idLock.Unlock()
+		if err := m.refillIDs(ctx, done); err != nil {
+			return 0, err
+		}
+		// Even if the caller expired during a successful RPC, its allocation
+		// is now cached. Recheck ctx before consuming an ID.
 	}
-	id := m.idStart + m.idIndex
-	m.idIndex++
-	return id, nil
+}
+
+func (m *MetaCache) refillIDs(ctx context.Context, done chan struct{}) error {
+	var allocated *rootcoordpb.AllocIDResponse
+	defer func() {
+		m.idLock.Lock()
+		if allocated != nil {
+			m.idStart, m.idCount, m.idIndex = allocated.GetID(), int64(allocated.GetCount()), 0
+		}
+		m.idRefilling, m.idRefillDone = false, nil
+		close(done)
+		m.idLock.Unlock()
+	}()
+
+	resp, err := m.mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{Count: 1000000})
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		mlog.Warn(ctx, "Refreshing ID cache from rootcoord failed", mlog.Err(err))
+		return err
+	}
+	if resp.GetCount() == 0 {
+		return merr.WrapErrServiceInternalMsg("RootCoord returned an empty ID allocation")
+	}
+	allocated = resp
+	return nil
 }
 
 func (m *MetaCache) RemovePartition(ctx context.Context, database string, collectionID typeutil.UniqueID, collectionName string, partitionName string) {

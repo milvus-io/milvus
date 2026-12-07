@@ -179,8 +179,8 @@ func Handler(next http.Handler) http.Handler {
 // The body is decoded in full before the route handlers run, so an oversized
 // or corrupt body is answered with 413 or 400 instead of a generic parse
 // error, and Content-Length reports the decoded size that the payload metrics
-// read. DQL admission runs before this middleware; the route's Request-Timeout
-// clock starts after it. The decoded bytes are also cached under
+// read. DQL admission runs before this middleware. ExecuteDQL also arms its
+// request read deadline before decompression. The decoded bytes are cached under
 // gin.BodyBytesKey, where ShouldBindBodyWith and the v2 insert binder look
 // first, so they do not read the body out of the request a second time.
 func RequestBodyMiddleware(abortResponse gin.HandlerFunc) gin.HandlerFunc {

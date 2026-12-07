@@ -188,7 +188,7 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 		results:           make([]*milvuspb.DQLResult, len(items)),
 	}
 	err = s.ExecuteDQLQueue.Enqueue(batch)
-	if err != nil && !errors.Is(err, executionCtx.Err()) {
+	if ctxErr := executionCtx.Err(); err != nil && (ctxErr == nil || !errors.Is(NormalizeExecuteDQLError(err), ctxErr)) {
 		return nil, err
 	}
 	if err == nil {

@@ -107,16 +107,21 @@ func prepareExecuteDQLSearch(ctx context.Context, search *milvuspb.SearchRequest
 	return request, nil
 }
 
+// Return a native Search failure to Hook.After even when quota or Search panics.
+func recoverExecuteDQLSearchInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := merr.WrapErrServiceInternalMsg("ExecuteDQL Search panicked")
+			mlog.Error(ctx, "ExecuteDQL Search panicked", mlog.Err(panicErr), mlog.Any("panic", r), mlog.ByteString("stack", debug.Stack()))
+			resp, err = &milvuspb.SearchResults{Status: merr.Status(panicErr)}, nil
+		}
+	}()
+	return handler(ctx, req)
+}
+
 func newExecuteDQLExecutor(component types.ProxyComponent, entry grpc.UnaryServerInterceptor) proxy.ExecuteDQLExecute {
 	info := &grpc.UnaryServerInfo{Server: component, FullMethod: milvuspb.MilvusService_Search_FullMethodName}
-	search := func(ctx context.Context, req any) (resp any, err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				panicErr := merr.WrapErrServiceInternalMsg("ExecuteDQL Search panicked")
-				mlog.Error(ctx, "ExecuteDQL Search panicked", mlog.Err(panicErr), mlog.Any("panic", r), mlog.ByteString("stack", debug.Stack()))
-				resp, err = &milvuspb.SearchResults{Status: merr.Status(panicErr)}, nil
-			}
-		}()
+	search := func(ctx context.Context, req any) (any, error) {
 		return component.Search(ctx, req.(*milvuspb.SearchRequest))
 	}
 	return func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {

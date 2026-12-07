@@ -386,6 +386,7 @@ func (s *Server) startExternalGrpc(errChan chan error) {
 		grpc.StatsHandler(metrics.NewGRPCSizeStatsHandler().
 			// both inbound and outbound
 			WithTargetMethods(
+				milvuspb.MilvusService_ExecuteDQL_FullMethodName,
 				milvuspb.MilvusService_Search_FullMethodName,
 				milvuspb.MilvusService_HybridSearch_FullMethodName,
 				milvuspb.MilvusService_Query_FullMethodName,
@@ -495,12 +496,14 @@ func newExternalUnaryInterceptor(component types.ProxyComponent, getMetaCache fu
 		accesslog.UnaryAccessLogInterceptor,
 		authorize,
 		hook,
+		recoverExecuteDQLSearchInterceptor,
 		proxy.ExecuteDQLRateLimitInterceptor(getMetaCache, limiter),
 		accesslog.UnaryUpdateAccessInfoInterceptor,
 		proxy.TraceLogInterceptor,
 	)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if info.FullMethod == milvuspb.MilvusService_ExecuteDQL_FullMethodName {
+			metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel("ExecuteDQL")
 			ctx = context.WithValue(ctx, executeDQLReceivedAtKey{}, time.Now())
 			return batch(ctx, req, info, handler)
 		}

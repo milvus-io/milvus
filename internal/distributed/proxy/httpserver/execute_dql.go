@@ -22,9 +22,12 @@ import (
 	stdjson "encoding/json"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -98,26 +101,89 @@ func (h *HandlersV2) executeDQLAdmission(c *gin.Context) {
 	}
 }
 
+const executeDQLReadTimeoutKey = "executeDQLReadTimeout"
+
+type executeDQLBodyDeadline struct {
+	timeout  *time.Duration
+	deadline time.Time
+	disarm   func() bool // reports whether the read deadline expired
+}
+
+func abortExecuteDQLRead(c *gin.Context, status int, code int32, message string) {
+	// Otherwise net/http tries to drain an unread HTTP/1 upload before
+	// writing the response, which can block on a stalled client.
+	if c.Request.ProtoMajor == 1 {
+		c.Header("Connection", "close")
+	}
+	HTTPAbortReturn(c, status, gin.H{HTTPReturnCode: code, HTTPReturnMessage: message})
+}
+
+func (h *HandlersV2) executeDQLReadTimeout(c *gin.Context) {
+	timeout, err := executeDQLHeaderTimeout(c.Request.Header)
+	if err != nil {
+		abortExecuteDQLRead(c, http.StatusOK, merr.Code(err), err.Error())
+		return
+	}
+	if timeout == nil {
+		return
+	}
+	ctx := c.Request.Context()
+	state := ctx.Value(dqlStreamKey{}).(*dqlStreamState)
+	deadline := state.receivedAt.Add(*timeout)
+	if !time.Now().Before(deadline) {
+		abortExecuteDQLRead(c, http.StatusRequestTimeout, merr.TimeoutCode, "request timeout")
+		return
+	}
+
+	// Leave the server's own read deadline in place until this one fires.
+	// Capture the transport here, while the handler owns its Gin writer.
+	var transport http.ResponseWriter = c.Writer
+	if unwrapper, ok := transport.(interface{ Unwrap() http.ResponseWriter }); ok {
+		transport = unwrapper.Unwrap()
+	}
+	controller := http.NewResponseController(transport)
+	readCtx, cancel := context.WithDeadline(ctx, deadline)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(readCtx, func() {
+		defer close(interrupted)
+		if readCtx.Err() == context.DeadlineExceeded {
+			_ = controller.SetReadDeadline(time.Now())
+		}
+	})
+	disarm := sync.OnceValue(func() bool {
+		if !stop() {
+			<-interrupted
+		}
+		expired := contextutil.ErrOrDeadlineExceeded(readCtx) == context.DeadlineExceeded
+		cancel()
+		return expired
+	})
+	defer disarm()
+	c.Set(executeDQLReadTimeoutKey, &executeDQLBodyDeadline{timeout: timeout, deadline: deadline, disarm: disarm})
+	c.Next()
+}
+
 func (h *HandlersV2) executeDQLRoute() gin.HandlerFunc {
 	respond := newDQLResponseMiddleware(dqlExplicitTransportTimeout)
 	handle := wrapperTraceLog(h.executeDQL)
 	return restfulSizeMiddleware(func(c *gin.Context) {
 		metrics.GetStats(c.Request.Context()).SetNodeID(paramtable.GetNodeID()).SetInboundLabel("ExecuteDQL")
-		timeout, err := executeDQLHeaderTimeout(c.Request.Header)
-		if err != nil {
-			respond(c, func(c *gin.Context) {
-				HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			}, time.Time{})
+		value, _ := c.Get(executeDQLReadTimeoutKey)
+		readDeadline, _ := value.(*executeDQLBodyDeadline)
+		req := &ExecuteDQLReqV2{}
+		bindErr := bindExecuteDQLRequest(c, req)
+		expired := readDeadline != nil && readDeadline.disarm()
+		var netErr net.Error
+		if expired || errors.Is(bindErr, os.ErrDeadlineExceeded) || errors.Is(bindErr, context.DeadlineExceeded) || (errors.As(bindErr, &netErr) && netErr.Timeout()) {
+			abortExecuteDQLRead(c, http.StatusRequestTimeout, merr.TimeoutCode, "request timeout")
 			return
 		}
-		// Only an explicit body budget makes the header a transport deadline.
-		// Read the body once before choosing the role of the header.
-		req := &ExecuteDQLReqV2{headerTimeout: timeout}
-		bindErr := bindExecuteDQLRequest(c, req)
 		var transportDeadline time.Time
-		if timeout != nil && req.TimeoutMs != nil {
-			state := c.Request.Context().Value(dqlStreamKey{}).(*dqlStreamState)
-			transportDeadline = state.receivedAt.Add(*timeout)
+		if readDeadline != nil {
+			req.headerTimeout = readDeadline.timeout
+			if req.TimeoutMs != nil {
+				transportDeadline = readDeadline.deadline
+			}
 		}
 		respond(c, func(c *gin.Context) {
 			if bindErr != nil {
@@ -195,6 +261,9 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
 	token := c.GetString(ContextToken)
 
+	// Preparers and attempts can outlive the response. Copy the caller before
+	// starting workers and give every authorization hook its own Gin context.
+	caller := c.Copy()
 	preparers := make([]proxy.ExecuteDQLPrepare, len(req.Requests))
 	schemas := make([]*schemapb.CollectionSchema, len(req.Requests))
 	for i, item := range req.Requests {
@@ -207,16 +276,13 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 			return fail(merr.WrapErrParameterInvalidMsg("requests[%d] must contain a search object", i))
 		}
 		preparers[i] = func(ctx context.Context) (*milvuspb.SearchRequest, error) {
-			request, schema, err := h.prepareExecuteDQLItem(ctx, search, dbName)
+			request, schema, err := h.prepareExecuteDQLItem(ContextWithGin(ctx, caller.Copy()), search, dbName)
 			schemas[i] = schema
 			return request, err
 		}
 	}
 
 	options := proxy.ExecuteDQLOptions{MaxConcurrency: req.MaxConcurrency, ExecutionDeadline: deadline}
-	// Attempts can outlive the HTTP response. Give each hook its own Gin
-	// context with the original caller, independent of the request pool.
-	caller := c.Copy()
 	results, err := p.RunExecuteDQL(ctx, options, preparers, func(ctx context.Context, search *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
 		db, collection := search.GetDbName(), search.GetCollectionName()
 		ctx = ContextWithGin(ctx, caller.Copy())
@@ -236,7 +302,7 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 		// Publishing a successful result also publishes its preparer's
 		// schema. Failed slots may still have a preparer unwinding.
 		if merr.Ok(result.GetStatus()) && result.GetSearch() != nil {
-			data[i] = renderExecuteDQLSearch(ctx, result.GetSearch(), allowJS, schemas[i], vectorEncoding)
+			data[i] = renderExecuteDQLSearch(ctx, i, result.GetSearch(), allowJS, schemas[i], vectorEncoding)
 		} else {
 			data[i] = renderExecuteDQLItemFailure(result.GetStatus())
 		}
@@ -245,7 +311,14 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	return merr.Success(), nil
 }
 
-func renderExecuteDQLSearch(ctx context.Context, result *milvuspb.SearchResults, allowJS bool, schema *schemapb.CollectionSchema, encoding floatVectorEncoding) gin.H {
+func renderExecuteDQLSearch(ctx context.Context, index int, result *milvuspb.SearchResults, allowJS bool, schema *schemapb.CollectionSchema, encoding floatVectorEncoding) (item gin.H) {
+	defer func() {
+		if r := recover(); r != nil {
+			mlog.Error(ctx, "ExecuteDQL Search result formatting panicked", mlog.Int("itemIndex", index),
+				mlog.Err(merr.ErrServiceInternal), mlog.Any("panic", r), mlog.ByteString("stack", debug.Stack()))
+			item = renderExecuteDQLItemFailure(merr.Status(merr.ErrServiceInternal))
+		}
+	}()
 	search, _ := buildRESTSearchResponse(ctx, result, allowJS, schema, encoding)
 	if search[HTTPReturnCode] != merr.Code(nil) {
 		return gin.H{HTTPReturnCode: search[HTTPReturnCode], HTTPReturnMessage: search[HTTPReturnMessage]}
@@ -285,6 +358,17 @@ func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fal
 	if err != nil {
 		return nil, nil, err
 	}
+	if h.checkAuth {
+		authCtx, requestMetrics := proxy.WithRequestMetrics(ctx)
+		accessInfo := info.NewGrpcAccessInfo(authCtx, &grpc.UnaryServerInfo{FullMethod: milvuspb.MilvusService_Search_FullMethodName}, req)
+		authCtx = context.WithValue(authCtx, accesslog.AccessKey{}, accessInfo)
+		if _, err := h.authorizeExecuteDQLSearch(authCtx, req); err != nil {
+			accessInfo.SetResult(nil, err)
+			accesslog.Write(accessInfo)
+			requestMetrics.Record("Search", dbName, req.GetCollectionName(), nil, err)
+			return nil, nil, err
+		}
+	}
 	schema, err := proxy.GetCachedCollectionSchema(ctx, h.metaCache(), dbName, httpReq.CollectionName)
 	if err != nil {
 		return nil, nil, err
@@ -318,9 +402,8 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 		accesslog.Write(accessInfo)
 	}()
 	if h.checkAuth {
-		ctx, err = proxy.PrivilegeInterceptorWithMetaCache(h.metaCache)(ctx, req)
+		ctx, err = h.authorizeExecuteDQLSearch(ctx, req)
 		if err != nil {
-			hookutil.GetExtension().ReportAction(ctx, req, WrapErrorToResponse(err), nil, searchMethod, hookutil.ActionAuthorize)
 			return nil, err
 		}
 	}
@@ -349,6 +432,14 @@ func (h *HandlersV2) executeExecuteDQLItem(ctx context.Context, req *milvuspb.Se
 		return nil, merr.WrapErrServiceInternalMsg("Search returned an invalid response")
 	}
 	return result, nil
+}
+
+func (h *HandlersV2) authorizeExecuteDQLSearch(ctx context.Context, req *milvuspb.SearchRequest) (context.Context, error) {
+	ctx, err := proxy.PrivilegeInterceptorWithMetaCache(h.metaCache)(ctx, req)
+	if err != nil {
+		hookutil.GetExtension().ReportAction(ctx, req, WrapErrorToResponse(err), nil, milvuspb.MilvusService_Search_FullMethodName, hookutil.ActionAuthorize)
+	}
+	return ctx, err
 }
 
 func (h *HandlersV2) checkExecuteDQLQuota(ctx context.Context, req *milvuspb.SearchRequest) error {

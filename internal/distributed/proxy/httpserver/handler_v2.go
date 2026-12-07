@@ -262,7 +262,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	// queue admission before middleware that reads or decompresses the request body.
 	dql := group.Group("", h.dqlAdmission)
 	dql.Use(bodyMiddleware...)
-	executeDQL := group.Group("", h.executeDQLAdmission)
+	executeDQL := group.Group("", h.executeDQLAdmission, h.executeDQLReadTimeout)
 	executeDQL.Use(bodyMiddleware...)
 	router := group.Group("", bodyMiddleware...)
 

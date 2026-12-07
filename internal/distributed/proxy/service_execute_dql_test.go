@@ -328,7 +328,7 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 	apiKey := rand.Text()
 	cache := proxy.InitEmptyMetaCacheForTest()
 	policy := privilege.GetPrivilegeCache()
-	require.NoError(t, policy.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -340,7 +340,7 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 			{Name: "other", PartitionID: int64(i + 2001)},
 		}, false)
 		if db != "denied_db" {
-			require.NoError(t, policy.RefreshPolicyInfo(typeutil.CacheOp{
+			require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
 				OpType: typeutil.CacheGrantPrivilege,
 				OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), collection, commonpb.ObjectPrivilege_PrivilegeSearch.String(), db),
 			}))
@@ -708,14 +708,89 @@ func TestExecuteDQLGRPCNormalizesQuotaLookupErrors(t *testing.T) {
 	}
 }
 
+func TestExecuteDQLGRPCRecordsOuterPayloadBytesOnce(t *testing.T) {
+	params := paramtable.Get()
+	for key, value := range map[string]string{
+		params.CommonCfg.AuthorizationEnabled.Key:    "false",
+		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "true",
+	} {
+		previous := params.GetWithDefault(key, "")
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	}
+	previousNode := paramtable.GetNodeID()
+	paramtable.SetNodeID(42)
+	t.Cleanup(func() { paramtable.SetNodeID(previousNode) })
+	metrics.ProxyReceiveBytes.Reset()
+	metrics.ProxyReadReqSendBytes.Reset()
+	t.Cleanup(metrics.ProxyReceiveBytes.Reset)
+	t.Cleanup(metrics.ProxyReadReqSendBytes.Reset)
+
+	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+	cache := proxy.InitEmptyMetaCacheForTest()
+	cache.SeedDBInfoForTest("catalog", &metacache.DatabaseInfo{DBID: 1})
+	cache.SeedCollectionForTest("catalog", "papers", 11)
+	cache.SeedDBInfoForTest("archive", &metacache.DatabaseInfo{DBID: 2})
+	cache.SeedCollectionForTest("archive", "reports", 22)
+	var checks atomic.Int32
+	component := &executeDQLTestProxy{
+		cache: cache, run: runner.RunExecuteDQL,
+		limiter: executeDQLTestLimiter{check: func(int64, map[int64][]int64, internalpb.RateType, int) error {
+			if checks.Add(1) == 1 {
+				return merr.ErrServiceRateLimit
+			}
+			return nil
+		}},
+		search: func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			// Ordinary Proxy.Search labels its own request using these setters.
+			metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel(metrics.SearchLabel).
+				SetDatabaseName(req.GetDbName()).SetCollectionName(req.GetCollectionName())
+			return &milvuspb.SearchResults{Status: merr.Success(), CollectionName: req.GetCollectionName()}, nil
+		},
+	}
+	client := startExecuteDQLTestProxy(t, component)
+	input := &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}}
+	req := &milvuspb.ExecuteDQLRequest{
+		MaxConcurrency: 1,
+		Requests: executeDQLSearchRequests(
+			&milvuspb.SearchRequest{DbName: "catalog", CollectionName: "papers", SearchInput: input},
+			&milvuspb.SearchRequest{DbName: "archive", CollectionName: "reports", SearchInput: input}),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resp, err := client.ExecuteDQL(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Len(t, resp.GetResults(), 2)
+	for _, item := range resp.GetResults() {
+		require.NoError(t, merr.Error(item.GetStatus()))
+	}
+	require.EqualValues(t, 3, checks.Load())
+	require.EqualValues(t, 2, component.searchCalls.Load())
+	in := metrics.ProxyReceiveBytes.WithLabelValues(paramtable.GetStringNodeID(), "ExecuteDQL", "", "")
+	out := metrics.ProxyReadReqSendBytes.WithLabelValues(paramtable.GetStringNodeID())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.EqualValues(c, proto.Size(req), testutil.ToFloat64(in))
+		assert.EqualValues(c, proto.Size(resp), testutil.ToFloat64(out))
+	}, time.Second, time.Millisecond)
+	require.Equal(t, 1, testutil.CollectAndCount(metrics.ProxyReceiveBytes))
+	require.Equal(t, 1, testutil.CollectAndCount(metrics.ProxyReadReqSendBytes))
+}
+
 func TestExecuteDQLGRPCSearchPanicRunsAfterAndRecordsFailure(t *testing.T) {
+	t.Run("component Search", func(t *testing.T) { testExecuteDQLGRPCSearchPanic(t, false) })
+	t.Run("quota limiter", func(t *testing.T) { testExecuteDQLGRPCSearchPanic(t, true) })
+}
+
+func testExecuteDQLGRPCSearchPanic(t *testing.T, panicInQuota bool) {
+	t.Helper()
 	const filename = "execute-dql-panic-access.log"
 	logDir := t.TempDir()
 	params := paramtable.Get()
 	cfg := &params.ProxyCfg.AccessLog
 	for key, value := range map[string]string{
 		params.CommonCfg.AuthorizationEnabled.Key:    "false",
-		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "false",
+		params.QuotaConfig.QuotaAndLimitsEnabled.Key: strconv.FormatBool(panicInQuota),
 		cfg.LocalPath.Key:                            logDir,
 		cfg.Filename.Key:                             filename,
 		cfg.Enable.Key:                               "true",
@@ -753,9 +828,14 @@ func TestExecuteDQLGRPCSearchPanicRunsAfterAndRecordsFailure(t *testing.T) {
 	cache.SeedCollectionForTest(util.DefaultDBName, "panic", 2)
 	cache.SeedCollectionForTest(util.DefaultDBName, "ready", 3)
 	component := &executeDQLTestProxy{
-		cache:   cache,
-		limiter: executeDQLTestLimiter{check: func(int64, map[int64][]int64, internalpb.RateType, int) error { return nil }},
-		run:     runner.RunExecuteDQL,
+		cache: cache,
+		limiter: executeDQLTestLimiter{check: func(_ int64, collections map[int64][]int64, _ internalpb.RateType, _ int) error {
+			if _, isPanicItem := collections[2]; panicInQuota && isPanicItem {
+				panic("quota limiter panicked")
+			}
+			return nil
+		}},
+		run: runner.RunExecuteDQL,
 		search: func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
 			if req.GetCollectionName() == "panic" {
 				panic("Search panicked")
@@ -782,7 +862,11 @@ func TestExecuteDQLGRPCSearchPanicRunsAfterAndRecordsFailure(t *testing.T) {
 	require.NotNil(t, response.GetResults()[1].GetSearch())
 	require.EqualValues(t, 1, allocated.Load())
 	require.EqualValues(t, 1, released.Load())
-	require.EqualValues(t, 2, component.searchCalls.Load())
+	if panicInQuota {
+		require.EqualValues(t, 1, component.searchCalls.Load(), "only the sibling reached Search")
+	} else {
+		require.EqualValues(t, 2, component.searchCalls.Load())
+	}
 	for _, labels := range [][2]string{{metrics.TotalLabel, metrics.CauseNA}, {metrics.FailLabel, metrics.CauseSystem}} {
 		require.EqualValues(t, 1, testutil.ToFloat64(metrics.ProxyFunctionCall.WithLabelValues(
 			paramtable.GetStringNodeID(), "Search", labels[0], labels[1], util.DefaultDBName, "panic", "")))
