@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -565,6 +566,9 @@ func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 }
 
 func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) error {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+		return err
+	}
 	// validate field name
 	var err error
 	if err := validateFieldName(field.Name); err != nil {

@@ -927,6 +927,10 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (!new_info.HasFieldInSchema(fid)) {
             continue;
         }
+        const auto& field_meta = (*new_info.schema_)[fid];
+        if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
+            continue;
+        }
         auto it = new_text_indexed.find(fid);
         if (it == new_text_indexed.end() ||
             stats.version() > it->second->version()) {

@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <stdint.h>
+#include <algorithm>
 #include <boost/filesystem.hpp>
 #include <chrono>
 #include <initializer_list>
@@ -34,10 +35,12 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/FieldData.h"
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
 #include "common/Slice.h"
 #include "common/Types.h"
+#include "common/VectorArray.h"
 #include "common/common_type_c.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/ExprCache.h"
@@ -48,6 +51,7 @@
 #include "index/Meta.h"
 #include "index/TextMatchIndex.h"
 #include "index/Utils.h"
+#include "indexbuilder/ScalarIndexCreator.h"
 #include "knowhere/comp/index_param.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
@@ -67,9 +71,12 @@
 #include "segcore/segment_c.h"
 #include "segcore/storagev1translator/TextMatchIndexTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/InsertData.h"
+#include "storage/PayloadReader.h"
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/storage_test_utils.h"
 
@@ -416,6 +423,459 @@ TEST(TextMatch, FuzzyIndex) {
     }
 }
 
+TEST(TextMatch, MissingStructTextBuildsOrdinaryIndexFromShape) {
+    for (const bool manifest : {false, true}) {
+        for (const bool has_sibling : {false, true}) {
+            SCOPED_TRACE(manifest);
+            SCOPED_TRACE(has_sibling);
+            const auto build_id = 40001 + 2 * manifest + has_sibling;
+            auto ctx = CreateTextMatchTestFileManagerContext(
+                build_id, proto::schema::DataType::Array);
+            const auto path = TestRemotePath + "/missing-struct-text-" +
+                              std::to_string(build_id);
+            boost::filesystem::remove_all(path);
+            boost::filesystem::create_directories(path);
+            ctx.set_stats_base_path(path + "/text");
+            auto& field = ctx.fieldDataMeta.field_schema;
+            field.set_fieldid(101);
+            field.set_name("reviews[body]");
+            field.set_element_type(proto::schema::DataType::VarChar);
+            field.set_nullable(true);
+            // An absent whole struct also supports the legacy Array layout.
+            field.set_element_nullable(has_sibling);
+            for (const auto* key :
+                 {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+                auto* param = field.add_type_params();
+                param->set_key(key);
+                param->set_value("true");
+            }
+            ctx.struct_text_source.emplace();
+            proto::schema::FieldSchema sibling;
+            sibling.set_fieldid(102);
+            sibling.set_name("reviews[score]");
+            sibling.set_data_type(proto::schema::DataType::Array);
+            sibling.set_element_type(proto::schema::DataType::Int32);
+            sibling.set_nullable(true);
+            const auto insert_path = path + "/insert/1";
+            if (has_sibling) {
+                ctx.struct_text_source->sibling_field_schema = sibling;
+                ctx.struct_text_source->sibling_insert_files = {insert_path};
+            }
+            arrow::BinaryBuilder sibling_builder;
+            std::vector<Array> sibling_rows;
+            for (const int length : {2, 0, -1, 1}) {
+                proto::schema::ScalarField row;
+                row.mutable_int_data()->mutable_data()->Resize(
+                    std::max(0, length), 7);
+                sibling_rows.emplace_back(row);
+                ASSERT_TRUE((length < 0 ? sibling_builder.AppendNull()
+                                        : sibling_builder.Append(
+                                              row.SerializeAsString()))
+                                .ok());
+            }
+            Config config{{INSERT_FILES_KEY, std::vector<std::string>{}},
+                          {INDEX_NUM_ROWS_KEY, 4},
+                          {DATA_TYPE_KEY, DataType::ARRAY},
+                          {ELEMENT_TYPE_KEY, DataType::VARCHAR},
+                          {DIM_KEY, 1},
+                          {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+                          {index::SCALAR_INDEX_ENGINE_VERSION, 2},
+                          {index::TANTIVY_INDEX_VERSION,
+                           index::TANTIVY_INDEX_LATEST_VERSION},
+                          {"is_text_match", true}};
+            if (manifest) {
+                auto physical_schema = std::make_shared<Schema>();
+                physical_schema->AddField(FieldMeta(FieldName("id"),
+                                                    FieldId(100),
+                                                    DataType::INT64,
+                                                    false,
+                                                    std::nullopt));
+                if (has_sibling) {
+                    physical_schema->AddField(FieldMeta::ParseFrom(sibling));
+                }
+                arrow::Int64Builder ids;
+                ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3}).ok());
+                auto id_column = ids.Finish().ValueOrDie();
+                auto sibling_column = sibling_builder.Finish().ValueOrDie();
+                arrow::ArrayVector columns;
+                for (const auto id : physical_schema->get_field_ids()) {
+                    columns.push_back(id == FieldId(100) ? id_column
+                                                         : sibling_column);
+                }
+                auto batch = arrow::RecordBatch::Make(
+                    physical_schema->ConvertToLoonArrowSchema(),
+                    4,
+                    std::move(columns));
+                const auto version = test::WriteRecordBatchesToV3(
+                    physical_schema,
+                    path + "/source",
+                    {batch},
+                    test::GenerateColumnGroupPattern(physical_schema));
+                config[STORAGE_VERSION_KEY] = STORAGE_V3;
+                config[SEGMENT_MANIFEST_KEY] = nlohmann::json{
+                    {"base_path", path + "/source"},
+                    {"ver", version}}.dump();
+                auto props =
+                    std::make_shared<milvus_storage::api::Properties>();
+                milvus_storage::api::SetValue(
+                    *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+                milvus_storage::api::SetValue(
+                    *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+                ctx.set_loon_ffi_properties(props);
+            } else if (has_sibling) {
+                auto data =
+                    std::make_shared<FieldData<Array>>(DataType::ARRAY, true);
+                const uint8_t validity = 0x0b;
+                data->FillFieldData(sibling_rows.data(), &validity, 4, 0);
+                auto payload = std::make_shared<storage::PayloadReader>(data);
+                storage::InsertData insert(payload);
+                auto meta = ctx.fieldDataMeta;
+                meta.field_id = sibling.fieldid();
+                meta.field_schema = sibling;
+                insert.SetFieldDataMeta(meta);
+                insert.SetTimestamps(0, 100);
+                auto bytes = insert.Serialize(storage::StorageType::Remote);
+                ctx.chunkManagerPtr->Write(
+                    insert_path, bytes.data(), bytes.size());
+            }
+            index::TextMatchIndex builder(ctx,
+                                          index::TANTIVY_INDEX_LATEST_VERSION,
+                                          "milvus_tokenizer",
+                                          "{}",
+                                          "");
+            ASSERT_NO_THROW(builder.Build(config));
+            auto stats = builder.Upload(config);
+            ASSERT_FALSE(stats->GetSerializedIndexFileInfo().empty());
+            std::vector<std::string> files;
+            for (const auto& file : stats->GetSerializedIndexFileInfo()) {
+                files.push_back(file.file_name);
+            }
+            Config load_config{{index::INDEX_FILES, files},
+                               {STATS_BASE_PATH_KEY, ctx.stats_base_path}};
+            index::TextMatchIndex loaded(ctx);
+            loaded.Load(load_config);
+            loaded.RegisterAnalyzer("milvus_tokenizer", "{}");
+            const auto documents = has_sibling ? 3 : 0;
+            EXPECT_EQ(loaded.Count(), documents);
+            EXPECT_TRUE(loaded.MatchQuery("missing", 1).none());
+            EXPECT_EQ(loaded.IsNull().count(), documents);
+            EXPECT_TRUE(loaded.IsNotNull().none());
+            if (has_sibling) {
+                config[INDEX_NUM_ROWS_KEY] = 5;
+                index::TextMatchIndex incomplete(
+                    ctx,
+                    index::TANTIVY_INDEX_LATEST_VERSION,
+                    "milvus_tokenizer",
+                    "{}",
+                    "");
+                EXPECT_THROW(incomplete.Build(config), SegcoreError);
+                if (!manifest) {
+                    config[INDEX_NUM_ROWS_KEY] = 4;
+                    ctx.struct_text_source->sibling_insert_files = {
+                        path + "/missing/9"};
+                    index::TextMatchIndex unreadable(
+                        ctx,
+                        index::TANTIVY_INDEX_LATEST_VERSION,
+                        "milvus_tokenizer",
+                        "{}",
+                        "");
+                    EXPECT_THROW(unreadable.Build(config), SegcoreError);
+                }
+            }
+            boost::filesystem::remove_all(path);
+        }
+    }
+}
+
+TEST(TextMatch, MissingStructTextUsesNullableVectorArraySiblingShape) {
+    const auto build_id = 40011;
+    auto ctx = CreateTextMatchTestFileManagerContext(
+        build_id, proto::schema::DataType::Array);
+    const auto path =
+        TestRemotePath + "/missing-struct-text-" + std::to_string(build_id);
+    boost::filesystem::remove_all(path);
+    boost::filesystem::create_directories(path);
+    ctx.set_stats_base_path(path + "/text");
+    auto& field = ctx.fieldDataMeta.field_schema;
+    field.set_fieldid(101);
+    field.set_name("reviews[body]");
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_nullable(true);
+    field.set_element_nullable(true);
+    for (const auto* key :
+         {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+
+    proto::schema::FieldSchema sibling;
+    sibling.set_fieldid(102);
+    sibling.set_name("reviews[vec]");
+    sibling.set_data_type(proto::schema::DataType::ArrayOfVector);
+    sibling.set_element_type(proto::schema::DataType::FloatVector);
+    sibling.set_nullable(true);
+    auto* dim_param = sibling.add_type_params();
+    dim_param->set_key(knowhere::meta::DIM);
+    dim_param->set_value("2");
+
+    const auto insert_path = path + "/insert/1";
+    ctx.struct_text_source.emplace();
+    ctx.struct_text_source->sibling_field_schema = sibling;
+    ctx.struct_text_source->sibling_insert_files = {insert_path};
+
+    // 5 logical rows: [2 elements, null, 0 elements, null, 3 elements].
+    // FieldData<milvus::VectorArray> stores only valid rows compactly.
+    std::vector<milvus::VectorArray> valid_rows;
+    for (const int len : {2, 0, 3}) {
+        std::unique_ptr<char[]> bytes;
+        if (len > 0) {
+            const size_t nbytes = static_cast<size_t>(len) * 2 * sizeof(float);
+            bytes = std::make_unique<char[]>(nbytes);
+            std::memset(bytes.get(), 0, nbytes);
+        }
+        valid_rows.emplace_back(
+            std::move(bytes), len, 2, DataType::VECTOR_FLOAT);
+    }
+    auto data = std::make_shared<FieldData<milvus::VectorArray>>(
+        2, DataType::VECTOR_FLOAT, true);
+    const uint8_t validity = 0x15;
+    data->FillFieldData(valid_rows.data(), &validity, 5, 0);
+    auto payload = std::make_shared<storage::PayloadReader>(data);
+    storage::InsertData insert(payload);
+    auto meta = ctx.fieldDataMeta;
+    meta.field_id = sibling.fieldid();
+    meta.field_schema = sibling;
+    insert.SetFieldDataMeta(meta);
+    insert.SetTimestamps(0, 100);
+    auto bytes = insert.Serialize(storage::StorageType::Remote);
+    ctx.chunkManagerPtr->Write(insert_path, bytes.data(), bytes.size());
+
+    Config config{
+        {INSERT_FILES_KEY, std::vector<std::string>{}},
+        {INDEX_NUM_ROWS_KEY, 5},
+        {DATA_TYPE_KEY, DataType::ARRAY},
+        {ELEMENT_TYPE_KEY, DataType::VARCHAR},
+        {DIM_KEY, 1},
+        {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+        {index::SCALAR_INDEX_ENGINE_VERSION, 2},
+        {index::TANTIVY_INDEX_VERSION, index::TANTIVY_INDEX_LATEST_VERSION},
+        {"is_text_match", true}};
+    index::TextMatchIndex builder(
+        ctx, index::TANTIVY_INDEX_LATEST_VERSION, "milvus_tokenizer", "{}", "");
+    ASSERT_NO_THROW(builder.Build(config));
+    auto stats = builder.Upload(config);
+    ASSERT_FALSE(stats->GetSerializedIndexFileInfo().empty());
+    std::vector<std::string> files;
+    for (const auto& file : stats->GetSerializedIndexFileInfo()) {
+        files.push_back(file.file_name);
+    }
+    Config load_config{{index::INDEX_FILES, files},
+                       {STATS_BASE_PATH_KEY, ctx.stats_base_path}};
+    index::TextMatchIndex loaded(ctx);
+    loaded.Load(load_config);
+    loaded.RegisterAnalyzer("milvus_tokenizer", "{}");
+    EXPECT_EQ(loaded.Count(), 5);
+    EXPECT_EQ(loaded.IsNull().count(), 5);
+    EXPECT_TRUE(loaded.IsNotNull().none());
+    boost::filesystem::remove_all(path);
+}
+
+TEST(TextMatch, MissingStructTextManifestCandidateSiblings) {
+    enum class Mode {
+        PrimaryPresent,
+        FallbackSecondCandidate,
+        WholeStructAbsent
+    };
+    for (const auto mode : {Mode::PrimaryPresent,
+                            Mode::FallbackSecondCandidate,
+                            Mode::WholeStructAbsent}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        const auto build_id = 40020 + static_cast<int>(mode);
+        auto ctx = CreateTextMatchTestFileManagerContext(
+            build_id, proto::schema::DataType::Array);
+        const auto path = TestRemotePath + "/candidate-struct-text-" +
+                          std::to_string(build_id);
+        boost::filesystem::remove_all(path);
+        boost::filesystem::create_directories(path);
+        ctx.set_stats_base_path(path + "/text");
+        auto& field = ctx.fieldDataMeta.field_schema;
+        field.set_fieldid(101);
+        field.set_name("reviews[body]");
+        field.set_element_type(proto::schema::DataType::VarChar);
+        field.set_nullable(true);
+        field.set_element_nullable(true);
+        for (const auto* key :
+             {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+            auto* param = field.add_type_params();
+            param->set_key(key);
+            param->set_value("true");
+        }
+
+        proto::schema::FieldSchema first_candidate;
+        first_candidate.set_fieldid(102);
+        first_candidate.set_name("reviews[tag]");
+        first_candidate.set_data_type(proto::schema::DataType::Array);
+        first_candidate.set_element_type(proto::schema::DataType::Int32);
+        first_candidate.set_nullable(true);
+        first_candidate.set_element_nullable(true);
+
+        proto::schema::FieldSchema second_candidate;
+        second_candidate.set_fieldid(103);
+        second_candidate.set_name("reviews[score]");
+        second_candidate.set_data_type(proto::schema::DataType::Array);
+        second_candidate.set_element_type(proto::schema::DataType::Int32);
+        second_candidate.set_nullable(true);
+
+        ctx.struct_text_source.emplace();
+        ctx.struct_text_source->candidate_sibling_schemas = {first_candidate,
+                                                             second_candidate};
+
+        auto physical_schema = std::make_shared<Schema>();
+        physical_schema->AddField(FieldMeta(FieldName("id"),
+                                            FieldId(100),
+                                            DataType::INT64,
+                                            false,
+                                            std::nullopt));
+        arrow::Int64Builder ids;
+        ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3}).ok());
+        auto id_column = ids.Finish().ValueOrDie();
+        arrow::ArrayVector columns{id_column};
+
+        if (mode == Mode::PrimaryPresent) {
+            physical_schema->AddField(FieldMeta::ParseFrom(field));
+            auto str_builder = std::make_shared<arrow::StringBuilder>();
+            arrow::ListBuilder list_builder(
+                arrow::default_memory_pool(),
+                str_builder,
+                GetArrowDataType(FieldMeta::ParseFrom(field)));
+            ASSERT_TRUE(list_builder.Append().ok());
+            ASSERT_TRUE(str_builder->Append("hello").ok());
+            ASSERT_TRUE(str_builder->AppendNull().ok());
+            ASSERT_TRUE(list_builder.AppendNull().ok());
+            ASSERT_TRUE(list_builder.Append().ok());
+            ASSERT_TRUE(str_builder->Append("world").ok());
+            ASSERT_TRUE(list_builder.Append().ok());
+            columns.push_back(list_builder.Finish().ValueOrDie());
+        } else if (mode == Mode::FallbackSecondCandidate) {
+            physical_schema->AddField(FieldMeta::ParseFrom(second_candidate));
+            arrow::BinaryBuilder sibling_builder;
+            for (const int length : {2, 0, -1, 1}) {
+                proto::schema::ScalarField row;
+                row.mutable_int_data()->mutable_data()->Resize(
+                    std::max(0, length), 7);
+                ASSERT_TRUE((length < 0 ? sibling_builder.AppendNull()
+                                        : sibling_builder.Append(
+                                              row.SerializeAsString()))
+                                .ok());
+            }
+            columns.push_back(sibling_builder.Finish().ValueOrDie());
+        }
+
+        auto batch = arrow::RecordBatch::Make(
+            physical_schema->ConvertToLoonArrowSchema(), 4, std::move(columns));
+        const auto version = test::WriteRecordBatchesToV3(
+            physical_schema,
+            path + "/source",
+            {batch},
+            test::GenerateColumnGroupPattern(physical_schema));
+        Config config{
+            {INSERT_FILES_KEY, std::vector<std::string>{}},
+            {INDEX_NUM_ROWS_KEY, 4},
+            {DATA_TYPE_KEY, DataType::ARRAY},
+            {ELEMENT_TYPE_KEY, DataType::VARCHAR},
+            {DIM_KEY, 1},
+            {STORAGE_VERSION_KEY, STORAGE_V3},
+            {SEGMENT_MANIFEST_KEY,
+             nlohmann::json{{"base_path", path + "/source"}, {"ver", version}}
+                 .dump()},
+            {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+            {index::SCALAR_INDEX_ENGINE_VERSION, 2},
+            {index::TANTIVY_INDEX_VERSION, index::TANTIVY_INDEX_LATEST_VERSION},
+            {"is_text_match", true}};
+        auto props = std::make_shared<milvus_storage::api::Properties>();
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        ctx.set_loon_ffi_properties(props);
+
+        index::TextMatchIndex builder(ctx,
+                                      index::TANTIVY_INDEX_LATEST_VERSION,
+                                      "milvus_tokenizer",
+                                      "{}",
+                                      "");
+        ASSERT_NO_THROW(builder.Build(config));
+        auto stats = builder.Upload(config);
+        ASSERT_FALSE(stats->GetSerializedIndexFileInfo().empty());
+        std::vector<std::string> files;
+        for (const auto& file : stats->GetSerializedIndexFileInfo()) {
+            files.push_back(file.file_name);
+        }
+        Config load_config{{index::INDEX_FILES, files},
+                           {STATS_BASE_PATH_KEY, ctx.stats_base_path}};
+        index::TextMatchIndex loaded(ctx);
+        loaded.Load(load_config);
+        loaded.RegisterAnalyzer("milvus_tokenizer", "{}");
+        if (mode == Mode::PrimaryPresent) {
+            ASSERT_EQ(loaded.Count(), 3);
+            EXPECT_EQ(loaded.MatchQuery("hello", 1).count(), 1);
+            EXPECT_EQ(loaded.MatchQuery("world", 1).count(), 1);
+            EXPECT_EQ(loaded.IsNull().count(), 1);
+        } else if (mode == Mode::FallbackSecondCandidate) {
+            ASSERT_EQ(loaded.Count(), 3);
+            EXPECT_EQ(loaded.IsNull().count(), 3);
+            EXPECT_TRUE(loaded.IsNotNull().none());
+        } else {
+            ASSERT_EQ(loaded.Count(), 0);
+            EXPECT_TRUE(loaded.IsNull().none());
+        }
+        boost::filesystem::remove_all(path);
+    }
+}
+
+TEST(TextMatch, StructSourceRejectsUnknownMissingRowPositions) {
+    auto ctx = CreateTextMatchTestFileManagerContext(
+        1007, proto::schema::DataType::Array);
+    auto& field = ctx.fieldDataMeta.field_schema;
+    field.set_fieldid(101);
+    field.set_name("reviews[body]");
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_nullable(true);
+    ctx.struct_text_source.emplace();
+    std::vector<Array> rows;
+    for (const auto* value : {"first", "last"}) {
+        proto::schema::ScalarField array;
+        array.mutable_string_data()->add_data(value);
+        rows.emplace_back(array);
+    }
+    auto data = std::make_shared<FieldData<Array>>(DataType::ARRAY, false);
+    data->FillFieldData(rows.data(), rows.size());
+    auto payload = std::make_shared<storage::PayloadReader>(data);
+    storage::InsertData insert(payload);
+    insert.SetFieldDataMeta(ctx.fieldDataMeta);
+    auto bytes = insert.Serialize(storage::StorageType::Remote);
+    const auto path = TestRemotePath + "/partial_struct_text/1007/1";
+    ctx.chunkManagerPtr->Write(path, bytes.data(), bytes.size());
+    auto manager = std::make_shared<storage::MemFileManagerImpl>(ctx);
+    Config config{{INSERT_FILES_KEY, std::vector<std::string>{path}},
+                  {INDEX_NUM_ROWS_KEY, 4},
+                  {DATA_TYPE_KEY, proto::schema::DataType::Array},
+                  {ELEMENT_TYPE_KEY, proto::schema::DataType::VarChar},
+                  {DIM_KEY, 1},
+                  {"is_text_match", true}};
+    try {
+        storage::CacheRawDataAndFillMissing(manager, config);
+        FAIL() << "partial struct text input must not be prefix padded";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+    config[INDEX_NUM_ROWS_KEY] = 2;
+    const auto complete = storage::CacheRawDataAndFillMissing(manager, config);
+    ASSERT_EQ(complete.size(), 1);
+    EXPECT_EQ(complete.front()->get_num_rows(), 2);
+}
+
 TEST(TextMatch, UploadReturnsRelativeTextLogPaths) {
     auto ctx = CreateTextMatchTestFileManagerContext(1000);
     auto index = BuildTextMatchIndexForUpload(ctx);
@@ -484,6 +944,82 @@ TEST(TextMatch, RawSealedFinalizationMaterializesOnlyWhenNeeded) {
     EXPECT_TRUE(valid[1]);
     auto no_nulls = all_valid->IsNull();
     EXPECT_EQ(no_nulls.count(), 0);
+}
+
+TEST(TextMatch, ArrayElementDocumentsSurviveUploadAndLoad) {
+    for (bool native : {false, true}) {
+        SCOPED_TRACE(native);
+        auto ctx = CreateTextMatchTestFileManagerContext(
+            native ? 1032 : 1031, proto::schema::DataType::Array);
+        auto& field = ctx.fieldDataMeta.field_schema;
+        field.set_name("reviews[body]");
+        field.set_element_type(proto::schema::DataType::VarChar);
+        field.set_element_nullable(true);
+        field.set_nullable(true);
+        proto::schema::TypeSchema type;
+        type.mutable_array_element()->set_leaf_type(
+            proto::schema::DataType::VarChar);
+        type.mutable_array_element()->set_nullable(true);
+        auto make_batch = [&](const std::vector<ScalarFieldProto>& rows,
+                              uint8_t validity) -> FieldDataPtr {
+            if (native) {
+                auto batch = std::make_shared<FieldData<ArrayValue>>(
+                    type, true, rows.size());
+                std::vector<ArrayValue> values;
+                for (const auto& row : rows) {
+                    values.emplace_back(row, type);
+                }
+                batch->FillFieldData(values.data(), &validity, rows.size(), 0);
+                return batch;
+            }
+            auto batch = storage::CreateFieldData(
+                DataType::ARRAY, DataType::VARCHAR, true, 1, rows.size());
+            std::vector<Array> values;
+            for (const auto& row : rows) {
+                values.emplace_back(row, true);
+            }
+            batch->FillFieldData(values.data(), &validity, rows.size(), 0);
+            return batch;
+        };
+        ScalarFieldProto split, empty, phrase;
+        empty.mutable_string_data();
+        for (const auto* word : {"new", "york"}) {
+            split.mutable_string_data()->add_data(word);
+            split.add_valid_data(true);
+        }
+        for (const auto* word : {"new york", ""}) {
+            phrase.mutable_string_data()->add_data(word);
+        }
+        phrase.add_valid_data(true);
+        phrase.add_valid_data(false);
+        index::TextMatchIndex builder(ctx,
+                                      index::TANTIVY_INDEX_LATEST_VERSION,
+                                      "milvus_tokenizer",
+                                      "{}",
+                                      "");
+        builder.BuildWithFieldData({make_batch({split, empty}, 0b01),
+                                    make_batch({empty, phrase}, 0b11)});
+        auto stats = builder.Upload({});
+        std::vector<std::string> files;
+        for (const auto& file : stats->GetSerializedIndexFileInfo()) {
+            files.push_back(file.file_name);
+        }
+        storage::DiskFileManagerImpl manager(ctx);
+        Config config;
+        config[index::INDEX_FILES] = files;
+        config[STATS_BASE_PATH_KEY] = manager.GetRemoteTextLogPrefix();
+        index::TextMatchIndex loaded(ctx);
+        loaded.Load(config);
+        loaded.RegisterAnalyzer("milvus_tokenizer", "{}");
+        const auto hits = loaded.PhraseMatchQuery("new york", 99);
+        const auto valid = loaded.IsNotNull();
+        ASSERT_EQ(hits.size(), 4);
+        ASSERT_EQ(valid.size(), 4);
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[2]);
+        EXPECT_EQ(valid.count(), 3);
+        EXPECT_FALSE(valid[3]);
+    }
 }
 
 TEST(TextMatch, V2LoadFinalizesValidityBitmap) {
@@ -1072,6 +1608,42 @@ TEST(TextMatch, BuildIndexFromFieldDataSingleBatchNullable) {
     ASSERT_FALSE(res2[1]);
     ASSERT_TRUE(res2[2]);
     ASSERT_FALSE(res2[3]);
+}
+
+TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
+    using Index = index::TextMatchIndex;
+    auto index = std::make_unique<Index>(60000,
+                                         "growing_first_batch_visible",
+                                         "milvus_tokenizer",
+                                         "{}",
+                                         /*enable_background_merge=*/true);
+    index->Commit();
+    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->RegisterAnalyzer("milvus_tokenizer", "{}");
+
+    const std::vector<std::string> batch1 = {"new york", "paris"};
+    const std::array<bool, 2> valid1 = {true, true};
+    index->AddTextsGrowing(batch1.size(), batch1.data(), valid1.data(), 0);
+
+    auto match_res = index->MatchQuery("york", 1);
+    ASSERT_EQ(match_res.size(), 2);
+    ASSERT_TRUE(match_res[0]);
+    ASSERT_FALSE(match_res[1]);
+
+    auto phrase_res = index->PhraseMatchQuery("new york", 0);
+    ASSERT_EQ(phrase_res.size(), 2);
+    ASSERT_TRUE(phrase_res[0]);
+    ASSERT_FALSE(phrase_res[1]);
+
+    const std::vector<std::string> batch2 = {"tokyo"};
+    const std::array<bool, 1> valid2 = {true};
+    index->AddTextsGrowing(batch2.size(), batch2.data(), valid2.data(), 2);
+
+    // Steady-state commits remain governed by commit_interval_in_ms_.
+    auto second_res = index->MatchQuery("tokyo", 1);
+    ASSERT_EQ(second_res.size(), 2);
+    ASSERT_FALSE(second_res[0]);
+    ASSERT_FALSE(second_res[1]);
 }
 
 TEST(TextMatch, GrowingNaive) {

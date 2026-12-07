@@ -1454,6 +1454,16 @@ IndexFactory::CreateScalarIndex(
 
     if (IsStructSubField(create_index_info.field_name)) {
         assert(data_type == DataType::ARRAY);
+        if (create_index_info.is_text_match) {
+            auto element_type = static_cast<DataType>(
+                file_manager_context.fieldDataMeta.field_schema.element_type());
+            AssertInfo(create_index_info.index_type == INVERTED_INDEX_TYPE &&
+                           element_type == DataType::VARCHAR,
+                       "array text index requires a VarChar struct sub-field "
+                       "with INVERTED index type");
+            return CreatePrimitiveScalarIndex<std::string>(
+                create_index_info, file_manager_context);
+        }
         return CreateNestedIndex(create_index_info.index_type,
                                  create_index_info.tantivy_index_version,
                                  file_manager_context);

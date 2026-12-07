@@ -7786,6 +7786,7 @@ func TestMilvusTableStructOriginMarkerIdentity(t *testing.T) {
 				selected := target.StructArrayFields[0].Fields[0]
 				selected.ExternalField = selected.Name
 				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
 				switch change {
 				case "type":
 					selected.ElementType = schemapb.DataType_Float16Vector
