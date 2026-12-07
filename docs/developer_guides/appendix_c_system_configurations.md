@@ -95,6 +95,7 @@ $ MILVUS_CONFIG_FILE=/path/to/milvus/configs/milvus.yaml milvus run rootcoord
 | minio.port                        | minio 服务端口                                                                                              | 9000                   |
 | pulsar.address                    | pulsar 服务地址                                                                                             | "localhost"            |
 | pulsar.port                       | pulsar 服务端口                                                                                             | 6650                   |
+| tls.allowedPath                   | 执行内联请求或校验 analyzer 定义时，gRPC tokenizer 只能从此目录读取 TLS 证书和私钥，每个文件上限为 1 MiB。 | `<localStorage.path>/tls` |
 | log.level                         | 指定日志的输出级别。当前支持 `debug`，`info`，`warning`，`error`                                            | "info"                 |
 | log.format                        | 指定日志的输出格式。当前支持 `text` 和 `json`                                                               | "text"                 |
 | log.file.rootPath                 | 指定日志的存储路径                                                                                          | "/var/lib/milvus/logs" |
