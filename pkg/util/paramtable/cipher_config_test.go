@@ -20,23 +20,28 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/milvus-io/milvus/pkg/v2/config"
 )
 
 func TestCipherConfigUpdatePeriodKey(t *testing.T) {
-	Init()
-	params := GetCipherParams()
+	var params cipherConfig
+	params.init(&BaseTable{mgr: config.NewManager()})
 
 	assert.Equal(t, "cipherPlugin.updatePeriodInMinutes", params.UpdatePeriodInMinutes.Key)
 	assert.Equal(t, "60", params.UpdatePeriodInMinutes.GetValue())
+	assert.NotContains(t, params.GetAll(), params.UpdatePeriodInMinutes.Key)
 
 	// The key shipped misspelled in 2.6.1; an override written under the old
 	// spelling must still be read through the fallback key.
 	assert.NoError(t, params.Save("cipherPlugin.updatePerieldInMinutes", "30"))
 	assert.Equal(t, "30", params.UpdatePeriodInMinutes.GetValue())
+	assert.Equal(t, "30", params.GetAll()[params.UpdatePeriodInMinutes.Key])
 
 	// The correctly spelled key wins once it is set.
 	assert.NoError(t, params.Save("cipherPlugin.updatePeriodInMinutes", "45"))
 	assert.Equal(t, "45", params.UpdatePeriodInMinutes.GetValue())
+	assert.Equal(t, "45", params.GetAll()[params.UpdatePeriodInMinutes.Key])
 
 	assert.Equal(t, "cipherPlugin.enableDiskEncryption", params.EnableDiskEncryption.Key)
 	assert.Equal(t, "false", params.EnableDiskEncryption.GetValue())

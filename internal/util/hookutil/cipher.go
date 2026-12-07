@@ -63,9 +63,13 @@ type ImportEZResolver interface {
 	ResolveImportEZ(artifact string) (int64, []byte, error)
 }
 
-// GetCipher returns singleton hook.Cipher instance.
-// If Milvus is not built with cipher plugin, it will return nil
-// If Milvus is built with cipher plugin, it will return hook.Cipher
+// GetCipher returns the singleton hook.Cipher instance, lazily loading the
+// cipher plugin on first call via InitOnceCipher.
+//
+// Because cold-loading the plugin accesses etcd and KMS (and starts background
+// key rotation/polling loops on coordinator roles), do not call GetCipher on a
+// standby server before it becomes active.
+// If Milvus is not configured with a cipher plugin, it returns nil.
 func GetCipher() hook.Cipher {
 	InitOnceCipher()
 	return Cipher.Load().(cipherContainer).cipher
@@ -84,6 +88,10 @@ func GetCipherWithState() CipherWithState {
 	return cipherWithState
 }
 
+// IsClusterEncryptionEnabled reports whether cluster encryption is active.
+// Calling it triggers lazy cipher plugin initialization via GetCipher (which
+// accesses etcd and KMS), so standby servers must not call it before becoming
+// active.
 func IsClusterEncryptionEnabled() bool {
 	return GetCipher() != nil
 }
@@ -449,6 +457,12 @@ func initCipher() error {
 	return nil
 }
 
+// InitOnceCipher lazily loads and initializes the cipher plugin once.
+//
+// Cold-loading the plugin has external side effects: it connects to etcd to
+// load encryption zone metadata, calls KMS to verify/unwrap keys, and on
+// coordinator roles starts background EZK rotation and KMS state polling loops.
+// Do not trigger this on a standby server before it becomes active.
 func InitOnceCipher() {
 	initCipherOnce.Do(func() {
 		err := initCipher()
