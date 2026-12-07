@@ -2,6 +2,7 @@ package planparserv2
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"sync"
@@ -1708,6 +1709,42 @@ func TestExpr_BinaryArith(t *testing.T) {
 	}
 	for _, exprStr := range unsupported {
 		assertInvalidExpr(t, helper, exprStr)
+	}
+}
+
+// TestExpr_DivModByMinusOne covers integer division/modulo by -1: folding
+// MinInt64 / -1 overflows and is rejected (Go would silently wrap it back to
+// MinInt64), x % -1 folds to 0, and a field divided by -1 is left to the
+// QueryNode, which rejects only the MinInt64 row.
+func TestExpr_DivModByMinusOne(t *testing.T) {
+	schema := newTestSchema(true)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	assert.NoError(t, err)
+
+	assertInvalidExpr(t, helper, `Int64Field == (-9223372036854775808 / -1)`)
+	assertInvalidExpr(t, helper, `(-9223372036854775808 / -1) == Int64Field`)
+
+	for _, exprStr := range []string{
+		`Int64Field == (-9223372036854775808 % -1)`,
+		`Int64Field == (7 % -1)`,
+	} {
+		expr, err := ParseExpr(helper, exprStr, nil)
+		assert.NoError(t, err, exprStr)
+		assert.Equal(t, int64(0), expr.GetUnaryRangeExpr().GetValue().GetInt64Val(), exprStr)
+	}
+
+	expr, err := ParseExpr(helper, `Int64Field == (-9223372036854775807 / -1)`, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), expr.GetUnaryRangeExpr().GetValue().GetInt64Val())
+
+	for _, exprStr := range []string{
+		`Int64Field / -1 == 0`,
+		`Int64Field % -1 == 0`,
+		`Int8Field / -1 == 0`,
+		`JSONField["A"] / -1 == 0`,
+		`ArrayField[0] % -1 == 0`,
+	} {
+		assertValidExpr(t, helper, exprStr)
 	}
 }
 
