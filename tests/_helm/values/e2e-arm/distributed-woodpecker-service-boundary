@@ -106,6 +106,10 @@ extraConfigFiles:
         missingTolerance: 1800
         dropTolerance: 1800
     queryNode:
+      scheduler:
+        # Single-replica 1-CPU CI QueryNodes run high-concurrency E2E tests (e.g. go-sdk t.Parallel);
+        # disable queue-wait refusal so transient queueing does not fail unrelated E2E tests (#56443).
+        maxQueueWaitRatio: 0
       segcore:
         exprEvalBatchSize: 511
         storageV2:
