@@ -69,7 +69,7 @@ func TestValidateAnalyzerCompatibility(t *testing.T) {
 		server.UpdateStateCode(commonpb.StateCode_Initializing)
 		resp, err = server.ValidateAnalyzer(context.Background(), req)
 		require.NoError(t, err)
-		require.Error(t, merr.Error(resp.Status))
+		require.ErrorIs(t, merr.Error(resp.Status), merr.ErrServiceNotReady)
 		require.Equal(t, 2, call.Times())
 	})
 }
