@@ -307,52 +307,170 @@ func (s *DelegatorDataSuite) allocFunctionRunnersForTest() {
 	s.Require().NoError(function.GetManager().Update(s.collectionID, delegatorFunctionRunnerKey(s.vchannelName), s.delegator.collection.Schema()))
 }
 
-func (s *DelegatorDataSuite) TestProcessInsert() {
-	validInsertData := func() *InsertData {
-		return &InsertData{
-			RowIDs:        []int64{0, 1},
-			PrimaryKeys:   []storage.PrimaryKey{storage.NewInt64PrimaryKey(1), storage.NewInt64PrimaryKey(2)},
-			Timestamps:    []uint64{10, 10},
-			PartitionID:   500,
-			StartPosition: &msgpb.MsgPosition{},
-			InsertRecord: &segcorepb.InsertRecord{
-				FieldsData: []*schemapb.FieldData{
-					{
-						Type:      schemapb.DataType_Int64,
-						FieldName: "id",
-						Field: &schemapb.FieldData_Scalars{
-							Scalars: &schemapb.ScalarField{
-								Data: &schemapb.ScalarField_LongData{
-									LongData: &schemapb.LongArray{
-										Data: []int64{1, 2},
-									},
-								},
-							},
-						},
-						FieldId: 100,
-					},
-					{
-						Type:      schemapb.DataType_FloatVector,
-						FieldName: "vector",
-						Field: &schemapb.FieldData_Vectors{
-							Vectors: &schemapb.VectorField{
-								Dim: 128,
-								Data: &schemapb.VectorField_FloatVector{
-									FloatVector: &schemapb.FloatArray{Data: make([]float32, 128*2)},
-								},
-							},
-						},
-						FieldId: 101,
-					},
-				},
-				NumRows: 2,
-			},
-		}
+func newDelegatorInsertData(rows int, ts uint64) *InsertData {
+	ids := make([]int64, rows)
+	pks := make([]storage.PrimaryKey, rows)
+	timestamps := make([]uint64, rows)
+	for i := range rows {
+		ids[i] = int64(i + 1)
+		pks[i] = storage.NewInt64PrimaryKey(ids[i])
+		timestamps[i] = ts
 	}
+	return &InsertData{
+		RowIDs:        ids,
+		PrimaryKeys:   pks,
+		Timestamps:    timestamps,
+		PartitionID:   500,
+		StartPosition: &msgpb.MsgPosition{},
+		InsertRecord: &segcorepb.InsertRecord{
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{
+								LongData: &schemapb.LongArray{
+									Data: ids,
+								},
+							},
+						},
+					},
+					FieldId: 100,
+				},
+				{
+					Type:      schemapb.DataType_BinaryVector,
+					FieldName: "vector",
+					Field: &schemapb.FieldData_Vectors{
+						Vectors: &schemapb.VectorField{
+							Dim: 128,
+							Data: &schemapb.VectorField_BinaryVector{
+								BinaryVector: make([]byte, 16*rows),
+							},
+						},
+					},
+					FieldId: 101,
+				},
+			},
+			NumRows: int64(rows),
+		},
+	}
+}
 
+func (s *DelegatorDataSuite) TestWatchGrowingTombstones() {
+	sd := s.delegator
+	WithGrowingTombstones(context.Background(), func(context.Context) (uint64, error) { return 10001, nil }, []int64{1}, []int64{2})(sd)
+	defer sd.Close()
+	// Recovered growing segments can replay beyond their persisted prefix.
+	sd.AddExcludedSegments(map[int64]uint64{3: 10000})
+	s.False(sd.VerifyExcludedSegments(3, 10000))
+	s.True(sd.VerifyExcludedSegments(3, 10001))
+	sd.TryCleanExcludedSegments(10020)
+	s.False(sd.VerifyExcludedSegments(1, 10020))
+	s.False(sd.VerifyExcludedSegments(2, 10020))
+}
+
+func (s *DelegatorDataSuite) TestRetiredGrowingReplay() {
+	const source, sorted, active = int64(701), int64(702), int64(703)
+	sd := s.delegator
+	// The filter admits a pack before QueryCoord publishes the sorted result.
+	s.Require().True(sd.VerifyExcludedSegments(source, 10010))
+	queued := newDelegatorInsertData(23, 10010)
+	sd.distribution.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: sorted, PartitionID: 500, Version: 1})
+	sd.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion: 5, DroppedInTarget: []int64{source}, SealedInTarget: []int64{sorted},
+		SealedSegmentRowCount: map[int64]int64{sorted: 23}, Checkpoint: &msgpb.MsgPosition{Timestamp: 10001},
+	}, []int64{500})
+	sd.TryCleanExcludedSegments(10020)
+	s.Require().False(sd.VerifyExcludedSegments(source, 10010))
+	s.Require().NoError(sd.tombstones.maintain(context.Background(), sd.GetTSafe(), func(context.Context) (uint64, error) {
+		// While allocation is in flight, a queued insert reaches publication and a query pins its snapshot.
+		sd.ProcessInsert(map[int64]*InsertData{source: queued})
+		s.Nil(s.manager.Segment.GetGrowing(source))
+		sealed, growing, rows, version, err := sd.distribution.PinReadableSegments(1, 500)
+		s.Require().NoError(err)
+		defer sd.distribution.Unpin(version)
+		s.Require().Len(sealed, 1)
+		s.Require().Len(sealed[0].Segments, 1)
+		s.Equal(sorted, sealed[0].Segments[0].SegmentID)
+		s.Equal(int64(23), rows[sorted])
+		s.Empty(growing)
+		return 10030, nil
+	}))
+	// Moving a sealed replica alone cannot retire a growing segment.
+	s.Require().NoError(sd.ReleaseSegments(context.Background(), &querypb.ReleaseSegmentsRequest{
+		SegmentIDs: []int64{active}, Scope: querypb.DataScope_Historical,
+	}, true))
+	sd.ProcessInsert(map[int64]*InsertData{active: newDelegatorInsertData(2, 10020)})
+	s.NotNil(s.manager.Segment.GetGrowing(active))
+	s.Require().NoError(sd.ReleaseSegments(context.Background(), &querypb.ReleaseSegmentsRequest{
+		SegmentIDs: []int64{active}, Scope: querypb.DataScope_Streaming,
+	}, true))
+	s.False(sd.VerifyExcludedSegments(active, 10040))
+}
+
+func (s *DelegatorDataSuite) TestSyncTargetVersionRetirementOrder() {
+	sd := s.delegator
+	const source1, sorted1, source2, sorted2 = int64(801), int64(802), int64(803), int64(804)
+
+	// Hold distribution.mut so SyncTargetVersion pauses before publishing the new view.
+	// While the old view is still active, tombstones must not yet drop pending inserts for source1.
+	sd.distribution.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: sorted1, PartitionID: 500, Version: 1})
+	sd.distribution.mut.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sd.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion: 6, DroppedInTarget: []int64{source1}, SealedInTarget: []int64{sorted1},
+			SealedSegmentRowCount: map[int64]int64{sorted1: 10}, Checkpoint: &msgpb.MsgPosition{Timestamp: 10001},
+		}, []int64{500})
+	}()
+	s.Require().Eventually(func() bool {
+		if sd.growingSegmentLock.TryLock() {
+			sd.growingSegmentLock.Unlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+	s.True(sd.VerifyExcludedSegments(source1, 10010), "tombstone must not activate before distribution publishes new target")
+	sd.distribution.mut.Unlock()
+	<-done
+	s.False(sd.VerifyExcludedSegments(source1, 10010))
+
+	// Hold growingSegmentLock while SyncTargetVersion waits: a growing segment registered
+	// before SyncTargetVersion completes must be marked redundant and tombstoned atomically.
+	sd.distribution.AddDistributions(SegmentEntry{NodeID: 1, SegmentID: sorted2, PartitionID: 500, Version: 1})
+	sd.growingSegmentLock.Lock()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		sd.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion: 7, DroppedInTarget: []int64{source2}, SealedInTarget: []int64{sorted1, sorted2},
+			SealedSegmentRowCount: map[int64]int64{sorted1: 10, sorted2: 12}, Checkpoint: &msgpb.MsgPosition{Timestamp: 10002},
+		}, []int64{500})
+	}()
+	sd.addGrowing(SegmentEntry{
+		NodeID:        paramtable.GetNodeID(),
+		SegmentID:     source2,
+		PartitionID:   500,
+		Version:       0,
+		TargetVersion: initialTargetVersion,
+	})
+	sd.growingSegmentLock.Unlock()
+	<-done2
+
+	s.False(sd.VerifyExcludedSegments(source2, 10020))
+	sealed, growing, _, version, err := sd.distribution.PinReadableSegments(1, 500)
+	s.Require().NoError(err)
+	defer sd.distribution.Unpin(version)
+	s.Require().Len(sealed, 1)
+	s.Empty(growing)
+}
+
+func (s *DelegatorDataSuite) TestProcessInsert() {
 	s.Run("normal_insert", func() {
 		s.delegator.ProcessInsert(map[int64]*InsertData{
-			100: validInsertData(),
+			100: newDelegatorInsertData(2, 10),
 		})
 
 		s.NotNil(s.manager.Segment.GetGrowing(100))
@@ -369,7 +487,7 @@ func (s *DelegatorDataSuite) TestProcessInsert() {
 
 		insert := func() {
 			sd.ProcessInsert(map[int64]*InsertData{
-				101: validInsertData(),
+				101: newDelegatorInsertData(2, 10),
 			})
 		}
 

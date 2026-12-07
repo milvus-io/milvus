@@ -3622,6 +3622,57 @@ func (m *gatedChannelPipelineManager) Add(collectionID int64, channel string) (p
 	return m.Manager.Add(collectionID, channel)
 }
 
+func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
+	interval := &paramtable.Get().QueryNodeCfg.CleanExcludeSegInterval
+	previous := interval.SwapTempValue("1")
+	defer interval.SwapTempValue(previous)
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return 0, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := suite.node.pipelineManager
+	suite.node.pipelineManager = &gatedChannelPipelineManager{
+		Manager: manager,
+		beforeAdd: func() error {
+			select {
+			case <-started:
+				cancel()
+			case <-time.After(10 * time.Second):
+				suite.T().Fatal("watch did not start tombstone maintenance")
+			}
+			return nil
+		},
+	}
+	const retiredID = int64(901)
+	first := suite.channelWatchRequest(100)
+	first.Infos[0].DroppedSegmentIds = []int64{retiredID}
+	status, err := suite.node.WatchDmChannels(ctx, first)
+	suite.Require().Error(merr.CheckRPCCall(status, err))
+	select {
+	case <-stopped:
+	default:
+		suite.T().Fatal("watch returned before stopping its tombstone worker")
+	}
+
+	suite.node.pipelineManager = manager
+	suite.node.SetTimestampAllocator(func(context.Context) (uint64, error) { return 1000, nil })
+	status, err = suite.node.WatchDmChannels(context.Background(), suite.channelWatchRequest(200))
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	current, found := suite.node.delegators.Get(suite.vchannel)
+	suite.Require().True(found)
+	suite.True(current.VerifyExcludedSegments(retiredID, 2000))
+}
+
 func (suite *ServiceSuite) TestWatchWaitsForInitialWatchSuccess() {
 	suite.testWatchWaitsForInitialization(false)
 }
