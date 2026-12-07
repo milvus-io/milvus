@@ -432,9 +432,6 @@ type commonConfig struct {
 	CollectionLevelMetricsMode ParamItem `refreshable:"false"`
 
 	// lock related params
-	EnableLockMetrics           ParamItem `refreshable:"false"`
-	LockSlowLogInfoThreshold    ParamItem `refreshable:"true"`
-	LockSlowLogWarnThreshold    ParamItem `refreshable:"true"`
 	MaxWLockConditionalWaitTime ParamItem `refreshable:"true"`
 
 	// storage v2
@@ -1461,33 +1458,6 @@ Upgrade every node, and every cluster in a CDC topology, before selecting pbkdf2
 		Export:       true,
 	}
 	p.CollectionLevelMetricsMode.Init(base.mgr)
-
-	p.EnableLockMetrics = ParamItem{
-		Key:          "common.locks.metrics.enable",
-		Version:      "2.0.0",
-		DefaultValue: "false",
-		Doc:          "whether gather statistics for metrics locks",
-		Export:       true,
-	}
-	p.EnableLockMetrics.Init(base.mgr)
-
-	p.LockSlowLogInfoThreshold = ParamItem{
-		Key:          "common.locks.threshold.info",
-		Version:      "2.0.0",
-		DefaultValue: "500",
-		Doc:          "minimum milliseconds for printing durations in info level",
-		Export:       true,
-	}
-	p.LockSlowLogInfoThreshold.Init(base.mgr)
-
-	p.LockSlowLogWarnThreshold = ParamItem{
-		Key:          "common.locks.threshold.warn",
-		Version:      "2.0.0",
-		DefaultValue: "1000",
-		Doc:          "minimum milliseconds for printing durations in warn level",
-		Export:       true,
-	}
-	p.LockSlowLogWarnThreshold.Init(base.mgr)
 
 	p.MaxWLockConditionalWaitTime = ParamItem{
 		Key:          "common.locks.maxWLockConditionalWaitTime",
