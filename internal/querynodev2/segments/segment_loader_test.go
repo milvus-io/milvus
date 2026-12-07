@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v2/common"
+	"github.com/milvus-io/milvus/pkg/v2/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
@@ -50,6 +51,62 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/syncutil"
 )
+
+func TestDeltaReplayAdmission(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldTiered := cfg.TieredEvictionEnabled.SwapTempValue("false")
+	defer cfg.TieredEvictionEnabled.SwapTempValue(oldTiered)
+	oldMmap := cfg.MmapScalarField.SwapTempValue("true")
+	defer cfg.MmapScalarField.SwapTempValue(oldMmap)
+	oldCapacity := cfg.DiskCapacityLimit.SwapTempValue("1073741824") // 1 GiB
+	defer cfg.DiskCapacityLimit.SwapTempValue(oldCapacity)
+
+	const mib = 1 << 20
+	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 * mib)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build().UnPatch()
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collections := NewMockCollectionManager(t)
+	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	loader := &segmentLoader{
+		manager:                     &Manager{Collection: collections},
+		cm:                          cm,
+		duf:                         NewDiskUsageFetcher(ctx),
+		committedResourceNotifier:   syncutil.NewVersionedNotifier(),
+		pendingDiskReservationBytes: mib,
+	}
+	// The previous full load has consumed the last of the disk admission budget.
+	limit := uint64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	loader.duf.usage.Store(int64(limit - loader.pendingDiskReservationBytes))
+
+	deltas, err := mock_segcore.SaveDeltaLog(1, 2, 3, cm)
+	require.NoError(t, err)
+	deltas[0].Binlogs[0].MemorySize = mib
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		SegmentID:    3,
+		Deltalogs:    deltas,
+		BinlogPaths:  []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: mib}}}},
+	}
+	seg := NewMockSegment(t)
+	seg.EXPECT().ID().Return(info.SegmentID)
+	seg.EXPECT().Collection().Return(info.CollectionID)
+	seg.EXPECT().LoadInfo().Return(info).Maybe()
+	seg.EXPECT().LastDeltaTimestamp().Return(uint64(0))
+	seg.EXPECT().LoadDeltaData(mock.Anything, mock.MatchedBy(func(data *storage.DeltaData) bool {
+		return data.DeleteRowCount() == 2
+	})).Return(nil).Once()
+	require.NoError(t, loader.LoadDeltaLogs(ctx, seg, info.GetDeltalogs()))
+	require.EqualValues(t, mib, loader.pendingDiskReservationBytes)
+
+	deltas[0].Binlogs[0].MemorySize = 1024 * mib
+	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info.GetDeltalogs()), merr.ErrSegmentRequestResourceFailed)
+}
 
 func TestDiskReservationUntilSample(t *testing.T) {
 	ctx := context.Background()
