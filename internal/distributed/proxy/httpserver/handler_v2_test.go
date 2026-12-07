@@ -4929,6 +4929,39 @@ func TestMethodDelete(t *testing.T) {
 	}
 }
 
+func TestDropRoleForce(t *testing.T) {
+	paramtable.Init()
+	// disable rate limit
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	testCases := []struct {
+		name      string
+		body      string
+		forceDrop bool
+	}{
+		{name: "default", body: `{"roleName": "r1"}`, forceDrop: false},
+		{name: "force false", body: `{"roleName": "r1", "force": false}`, forceDrop: false},
+		{name: "force true", body: `{"roleName": "r1", "force": true}`, forceDrop: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DropRole(mock.Anything, mock.MatchedBy(func(req *milvuspb.DropRoleRequest) bool {
+				return req.GetRoleName() == "r1" && req.GetForceDrop() == tc.forceDrop
+			})).Return(commonSuccessStatus, nil).Once()
+			testEngine := initHTTPServerV2(mp, false)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(RoleCategory, DropAction), bytes.NewReader([]byte(tc.body)))
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			returnBody := &ReturnErrMsg{}
+			assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody))
+			assert.EqualValues(t, 0, returnBody.Code)
+		})
+	}
+}
+
 func TestMethodPost(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
