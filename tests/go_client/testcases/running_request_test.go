@@ -548,7 +548,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 	defer stop()
 	finished := make(chan error, 1)
 	go func() { finished <- call(callCtx) }()
-	list := func() []*entity.RunningRequest {
+	list := func() *client.ListRunningRequestsResult {
 		result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 		require.NoError(t, err)
 		require.NotEmpty(t, result.NodeResults)
@@ -556,7 +556,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 			require.NoError(t, node.Err)
 			require.False(t, node.Unimplemented)
 		}
-		return result.Requests
+		return result
 	}
 	var row *entity.RunningRequest
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
@@ -565,7 +565,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 			t.Fatalf("%s completed before List captured it: %v", kind, err)
 		default:
 		}
-		records := list()
+		records := list().Requests
 		if len(records) > 0 {
 			require.Len(t, records, 1)
 			row = records[0]
@@ -622,7 +622,9 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 	case <-time.After(60 * time.Second):
 		t.Fatalf("%s did not exit after cancellation", kind)
 	}
-	require.Empty(t, list())
+	listed := list()
+	requireRunningRequestOwnerAnswer(t, listed, row.ProxyID)
+	require.Empty(t, listed.Requests)
 }
 
 func TestCancelGoExternalSearchAndQuery(t *testing.T) {
@@ -679,22 +681,27 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			return app.Search(ctx, client.NewSearchOption(name, 1, inputs).WithANNSField("embedding").
 				WithFilter(expr).WithOutputFields("id"))
 		}
-		verify := func() {
+		verify := func() int64 {
 			results, err := search(ctx, input[:1])
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			require.Equal(t, 1, results[0].ResultCount)
+			require.NotNil(t, results[0].IDs)
+			require.Equal(t, 1, results[0].IDs.Len())
+			virtualID, err := results[0].IDs.GetAsInt64(0)
+			require.NoError(t, err)
 			id, err := results[0].GetColumn("id").GetAsInt64(0)
 			require.NoError(t, err)
 			require.Zero(t, id)
 			require.InDelta(t, 0.0, results[0].Scores[0], 1e-5)
+			return virtualID
 		}
-		verify()
+		baselineID := verify()
 		cancelGoDQL(t, ctx, operator.Client, name, "Search", expr, nq, 1, func(ctx context.Context) error {
 			_, err := search(ctx, input)
 			return err
 		})
-		verify()
+		require.Equal(t, baselineID, verify(), "virtual primary key changed after cancellation")
 	})
 
 	t.Run("Query", func(t *testing.T) {

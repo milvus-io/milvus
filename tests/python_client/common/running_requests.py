@@ -105,14 +105,18 @@ def search_for_management(client, collection, vectors, expr):
     )
 
 
+def assert_running_request_owner_answer(result, owning_proxy_id):
+    owner_answers = [node for node in result.node_results if node.node_id == owning_proxy_id]
+    assert len(owner_answers) == 1, f"Expected one List outcome for owning Proxy {owning_proxy_id}: {result}"
+    (owner_answer,) = owner_answers
+    assert owner_answer.answered and not owner_answer.unimplemented, owner_answer
+
+
 def management_records(operator, *, owning_proxy_id=None, **filters):
     result = operator.list_running_requests(timeout=10, **filters)
     assert result.complete and result.node_results, result
     if owning_proxy_id is not None:
-        owner_answers = [node for node in result.node_results if node.node_id == owning_proxy_id]
-        assert len(owner_answers) == 1, f"Expected one List outcome for owning Proxy {owning_proxy_id}: {result}"
-        (owner_answer,) = owner_answers
-        assert owner_answer.answered and not owner_answer.unimplemented, owner_answer
+        assert_running_request_owner_answer(result, owning_proxy_id)
     return result.requests
 
 

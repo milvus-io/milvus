@@ -1,6 +1,5 @@
 """Standard CI coverage for viewing and canceling running requests."""
 
-from common.running_requests_rpc_attempts import dql_rpc_attempts
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
@@ -18,6 +17,7 @@ from common.running_requests import (
     NQ,
     ROWS,
     TOPK,
+    assert_running_request_owner_answer,
     management_records,
     search_collection,
     search_for_management,
@@ -38,6 +38,7 @@ from common.running_requests_indexes import indexed_searches as indexed_searches
 from common.running_requests_iterator import (
     check_cancel_iterator_batch_preserves_independent_iterator as check_cancel_iterator_batch_preserves_independent_iterator,
 )
+from common.running_requests_rpc_attempts import dql_rpc_attempts
 from common.running_requests_schema import (
     check_cancel_search_on_evolved_or_mapped_schema as check_cancel_search_on_evolved_or_mapped_schema,
 )
@@ -345,9 +346,11 @@ class TestRunningRequestsAsync:
 
                 monkeypatch.setattr(search_stub, "Search", counted_search)
 
-                async def records():
+                async def records(*, owning_proxy_id=None):
                     result = await operator.list_running_requests(collection_name=collection, timeout=10)
                     assert result.complete and result.node_results, result
+                    if owning_proxy_id is not None:
+                        assert_running_request_owner_answer(result, owning_proxy_id)
                     return result.requests
 
                 search = asyncio.create_task(
@@ -374,6 +377,7 @@ class TestRunningRequestsAsync:
                     else:
                         pytest.fail("Async List did not capture the Search")
 
+                    owning_proxy_id = rows[0].proxy_id
                     row = rows[0].to_dict()
                     request_id = row["request_id"]
                     assert isinstance(request_id, str) and request_id
@@ -387,7 +391,8 @@ class TestRunningRequestsAsync:
                         await search
                     assert error.value.code == 3002 and reason in error.value.message
                     assert len(attempts) == 1
-                    assert all(item.request_id != request_id for item in await records())
+                    remaining = await records(owning_proxy_id=owning_proxy_id)
+                    assert all(item.request_id != request_id for item in remaining)
                     control = await caller.search(collection, vectors[:1], timeout=90, **options)
                     assert len(control) == len(baseline) == 1
                     for actual, expected in zip(control, baseline):
