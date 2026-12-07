@@ -66,6 +66,8 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.DataCoordCfg.SingleCompactionDeltalogMaxNum.Key, "99999")
 	s.WithMilvusConfig(p.DataCoordCfg.SingleCompactionDeltaLogMaxSize.Key, "999999999999")
 	s.WithMilvusConfig(p.DataCoordCfg.SegmentMaxSize.Key, "1")
+	// Let each 5,000-row insert fit in a growing segment before the explicit flush.
+	s.WithMilvusConfig(p.DataCoordCfg.SegmentSealProportion.Key, "1")
 	s.WithMilvusConfig(p.RootCoordCfg.DmlChannelNum.Key, "1")
 	s.MiniClusterSuite.SetupSuite()
 }
