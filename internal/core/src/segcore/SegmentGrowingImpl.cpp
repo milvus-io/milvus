@@ -4262,6 +4262,8 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
+    const auto load_priority =
+        ResolveLoadPriority(op_ctx, load_info_.priority());
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
@@ -4275,13 +4277,10 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
             continue;
         }
         // Keep each bound executor alive until its group's callbacks finish.
-        auto pool =
-            ThreadPools::GetMiddleLoadExecutor(op_ctx, load_info_.priority());
-        auto async_pool =
-            enable_async_load
-                ? storage::ResolveLoadExecutor(
-                      {}, op_ctx, proto::common::LoadPriority::HIGH)
-                : folly::Executor::KeepAlive<>{};
+        auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, load_priority);
+        auto async_pool = enable_async_load ? storage::ResolveLoadExecutor(
+                                                  {}, op_ctx, load_priority)
+                                            : folly::Executor::KeepAlive<>{};
         auto future =
             folly::via(
                 std::move(pool),
@@ -4291,12 +4290,14 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                  i,
                  num_rows,
                  enable_async_load,
+                 load_priority,
                  async_pool = std::move(async_pool)] {
                     auto task = LoadColumnGroup(column_groups,
                                                 properties,
                                                 i,
                                                 num_rows,
                                                 enable_async_load,
+                                                load_priority,
                                                 async_pool.copy());
                     if (!enable_async_load) {
                         return folly::coro::blockingWait(std::move(task));
@@ -4392,6 +4393,7 @@ SegmentGrowingImpl::LoadColumnGroup(
     int64_t index,
     int64_t row_limit,
     bool enable_async_load,
+    proto::common::LoadPriority load_priority,
     folly::Executor::KeepAlive<> load_executor) {
     AssertInfo(index < column_groups->size(),
                "load column group index out of range");
@@ -4531,6 +4533,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         // Avoid duplicate KeepAlive destruction in a co_await aggregate temporary.
         storagev2translator::AsyncLoadPipelineOptions options;
         options.read_window_bytes = window_bytes;
+        options.load_priority = load_priority;
         options.executor = std::move(load_executor);
         co_await storagev2translator::ReadCellsAsync(nullptr,
                                                      id_,

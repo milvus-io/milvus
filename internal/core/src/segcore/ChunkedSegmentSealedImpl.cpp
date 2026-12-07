@@ -10301,7 +10301,14 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadIndexesBatch);
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
-    load_index_futures.reserve(field_id_to_index_info.size());
+    size_t index_count = 0;
+    for (const auto& [field_id, indexes] : field_id_to_index_info) {
+        index_count += indexes.size();
+    }
+    load_index_futures.reserve(index_count);
+    // Submitted tasks borrow batch metadata and the caller's committer.
+    auto futures_guard = folly::makeGuard(
+        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
     for (auto& pair : field_id_to_index_info) {
         auto field_id = pair.first;

@@ -360,6 +360,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     load_info.set_partitionid(2);
     load_info.set_segmentid(3);
     load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
     load_info.set_num_of_rows(checkpoint_rows);
     load_info.set_manifest_path(test_data.ManifestPathJson());
     load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
@@ -386,7 +387,27 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
             {0, 1}, storage::LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
+        auto release_lease = folly::makeGuard([&] { lease.Release(); });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        double pending_low = 0;
+        double pending_high = 0;
+        do {
+            admission.UpdateMetrics();
+            pending_low =
+                milvus::monitor::internal_load_admission_pending_requests_low
+                    .Value();
+            pending_high =
+                milvus::monitor::internal_load_admission_pending_requests_high
+                    .Value();
+            if (pending_low + pending_high > 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_GT(pending_low, 0);
+        EXPECT_EQ(pending_high, 0);
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         lease.Release();
         load.get();
