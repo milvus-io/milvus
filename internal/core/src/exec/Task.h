@@ -43,7 +43,7 @@ class Task : public std::enable_shared_from_this<Task> {
  public:
     static std::shared_ptr<Task>
     Create(const std::string& task_id,
-           plan::PlanFragment plan_fragment,
+           ::milvus::plan::PlanFragment plan_fragment,
            int destination,
            std::shared_ptr<QueryContext> query_context,
            Consumer consumer = nullptr,
@@ -51,14 +51,14 @@ class Task : public std::enable_shared_from_this<Task> {
 
     static std::shared_ptr<Task>
     Create(const std::string& task_id,
-           plan::PlanFragment plan_fragment,
+           ::milvus::plan::PlanFragment plan_fragment,
            int destination,
            std::shared_ptr<QueryContext> query_ctx,
            ConsumerSupplier supplier,
            std::function<void(std::exception_ptr)> on_error = nullptr);
 
     Task(const std::string& task_id,
-         plan::PlanFragment plan_fragment,
+         ::milvus::plan::PlanFragment plan_fragment,
          int destination,
          std::shared_ptr<QueryContext> query_ctx,
          ConsumerSupplier consumer_supplier,
@@ -139,7 +139,7 @@ class Task : public std::enable_shared_from_this<Task> {
 
     std::string taskid_;
 
-    plan::PlanFragment plan_fragment_;
+    ::milvus::plan::PlanFragment plan_fragment_;
 
     int destination_;
 

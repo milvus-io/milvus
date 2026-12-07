@@ -50,7 +50,7 @@ MakeUuid() {
 
 std::shared_ptr<Task>
 Task::Create(const std::string& task_id,
-             plan::PlanFragment plan_fragment,
+             ::milvus::plan::PlanFragment plan_fragment,
              int destination,
              std::shared_ptr<QueryContext> query_context,
              Consumer consumer,
@@ -66,7 +66,7 @@ Task::Create(const std::string& task_id,
 
 std::shared_ptr<Task>
 Task::Create(const std::string& task_id,
-             plan::PlanFragment plan_fragment,
+             ::milvus::plan::PlanFragment plan_fragment,
              int destination,
              std::shared_ptr<QueryContext> query_ctx,
              ConsumerSupplier supplier,
@@ -161,7 +161,7 @@ RowVectorPtr
 Task::Next(ContinueFuture* future) {
     // NOTE: Task::Next is single-threaded execution
     AssertInfo(plan_fragment_.execution_strategy_ ==
-                   plan::ExecutionStrategy::kUngrouped,
+                   ::milvus::plan::ExecutionStrategy::kUngrouped,
                "Single-threaded execution supports only ungrouped execution");
 
     AssertInfo(state_ == TaskState::kRunning,

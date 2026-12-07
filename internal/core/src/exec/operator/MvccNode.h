@@ -33,9 +33,10 @@ namespace exec {
 
 class PhyMvccNode : public Operator {
  public:
-    PhyMvccNode(int32_t operator_id,
-                DriverContext* ctx,
-                const std::shared_ptr<const plan::MvccNode>& mvcc_node);
+    PhyMvccNode(
+        int32_t operator_id,
+        DriverContext* ctx,
+        const std::shared_ptr<const ::milvus::plan::MvccNode>& mvcc_node);
 
     bool
     IsFilter() const override {

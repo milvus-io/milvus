@@ -50,7 +50,7 @@ namespace milvus::exec {
 PhyRescoresNode::PhyRescoresNode(
     int32_t operator_id,
     DriverContext* ctx,
-    const std::shared_ptr<const plan::RescoresNode>& scorer)
+    const std::shared_ptr<const ::milvus::plan::RescoresNode>& scorer)
     : Operator(ctx,
                scorer->output_type(),
                operator_id,

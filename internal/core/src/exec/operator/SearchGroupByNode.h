@@ -38,7 +38,7 @@ class PhySearchGroupByNode : public Operator {
     PhySearchGroupByNode(
         int32_t operator_id,
         DriverContext* ctx,
-        const std::shared_ptr<const plan::SearchGroupByNode>& node);
+        const std::shared_ptr<const ::milvus::plan::SearchGroupByNode>& node);
 
     bool
     IsFilter() const override {

@@ -104,6 +104,10 @@ class IVectorReader {
     virtual bool
     HasValidData() const = 0;
 
+    // Number of logical rows, including NULLs; Count() counts physical vectors.
+    virtual int64_t
+    LogicalCount() const = 0;
+
     virtual int64_t
     ValidCount() const = 0;
 

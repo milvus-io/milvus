@@ -57,7 +57,7 @@ empty_search_result(int64_t num_queries, bool element_level = false) {
 PhyVectorSearchNode::PhyVectorSearchNode(
     int32_t operator_id,
     DriverContext* driverctx,
-    const std::shared_ptr<const plan::VectorSearchNode>& search_node)
+    const std::shared_ptr<const ::milvus::plan::VectorSearchNode>& search_node)
     : Operator(driverctx,
                search_node->output_type(),
                operator_id,
