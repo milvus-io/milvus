@@ -409,7 +409,7 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 
 	for _, segment := range []*meta.SegmentInfo{
 		newSegment(10, datapb.SegmentLevel_L1, true, false, false),
-		newSegment(11, datapb.SegmentLevel_L1, false, true, false),
+		newSegment(11, datapb.SegmentLevel_L1, true, false, false),
 		newSegment(12, datapb.SegmentLevel_L1, false, false, false),
 		newSegment(13, datapb.SegmentLevel_L2, true, false, false),
 		newSegment(14, datapb.SegmentLevel_L1, true, false, true),

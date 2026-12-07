@@ -325,8 +325,15 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	t.schema.AutoID = false
 	t.schema.DbName = t.GetDbName()
 
-	// With preserve_field_ids the schema may carry the dynamic and namespace
-	// fields, only for their source field IDs. They are not user fields.
+	if t.schema.GetEnableNamespace() {
+		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
+	}
+	if err := common.RejectNamespaceProperties(t.GetProperties()); err != nil {
+		return err
+	}
+
+	// With preserve_field_ids the schema may carry the dynamic field only for
+	// its source field ID. It is not a user field.
 	preserveFieldIDs := isPreserveFieldIDs(t.GetProperties())
 	var preservedSystemFields []*schemapb.FieldSchema
 	if preserveFieldIDs {
@@ -437,35 +444,17 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	// RootCoord recreates a preserved namespace field as a partition key.
-	// Validate that role using the canonicalized stub from takePreservedSystemFields
-	// without exposing the hidden field to user-field checks.
-	partitionKeySchema := t.schema
-	for _, field := range preservedSystemFields {
-		if field.GetName() == common.NamespaceFieldName {
-			partitionKeySchema = &schemapb.CollectionSchema{
-				Fields:            append(append([]*schemapb.FieldSchema{}, t.schema.GetFields()...), field),
-				StructArrayFields: t.schema.GetStructArrayFields(),
-			}
-			break
-		}
-	}
-	if err := t.validatePartitionKey(ctx, partitionKeySchema); err != nil {
+	if err := t.validatePartitionKey(ctx, t.schema); err != nil {
 		return err
 	}
 
-	hasPartitionKey := hasPartitionKeyModeField(partitionKeySchema)
+	hasPartitionKey := hasPartitionKeyModeField(t.schema)
 	if _, err := validatePartitionKeyIsolation(ctx, t.CollectionName, hasPartitionKey, t.GetProperties()...); err != nil {
 		return err
 	}
 
 	// validate query mode
 	if err := common.ValidateQueryMode(t.GetProperties()...); err != nil {
-		return err
-	}
-
-	// validate namespace sharding
-	if err := common.ValidateNamespaceShardingEnabled(t.GetProperties()...); err != nil {
 		return err
 	}
 
@@ -2251,7 +2240,7 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 				key)
 		}
 	}
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(t.GetProperties(), t.GetDeleteKeys()); err != nil {
+	if err := common.RejectNamespaceProperties(t.GetProperties(), t.GetDeleteKeys()...); err != nil {
 		return err
 	}
 

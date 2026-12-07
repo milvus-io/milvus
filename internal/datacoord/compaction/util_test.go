@@ -124,16 +124,6 @@ func TestCompactionCandidateAndSelectability(t *testing.T) {
 			},
 			wantShared: true,
 		},
-		{
-			name: "namespace sorted segment is executable",
-			mutate: func(_ *meta.Meta, segment *meta.SegmentInfo) {
-				segment.IsSorted = false
-				segment.IsSortedByNamespace = true
-			},
-			wantCandidate: true,
-			wantShared:    true,
-			wantMix:       true,
-		},
 	}
 
 	for _, test := range tests {

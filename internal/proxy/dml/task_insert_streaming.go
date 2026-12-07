@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -50,7 +51,12 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
 	}
 
-	if err := validateUpsertNamespace(it.insertMsg.Namespace, it.schema); err != nil {
+	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {
+		mlog.Warn(ctx, "Insert WAL namespace validation failed", mlog.Err(err))
+		it.result.Status = merr.Status(err)
+		return err
+	}
+	if err := common.CheckLegacyNamespaceReadOnly(it.schema); err != nil {
 		mlog.Warn(ctx, "Insert WAL namespace validation failed", mlog.Err(err))
 		it.result.Status = merr.Status(err)
 		return err

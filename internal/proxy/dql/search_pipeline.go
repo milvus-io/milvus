@@ -1282,8 +1282,6 @@ type requeryOperator struct {
 	queryChannelsNode  map[string]int64
 	consistencyLevel   commonpb.ConsistencyLevel
 	guaranteeTimestamp uint64
-	namespace          *string
-	planNamespace      *string
 
 	node taskmodel.TaskNode
 }
@@ -1351,8 +1349,6 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		partitionNames:     t.request.GetPartitionNames(),
 		partitionIDs:       t.GetPartitionIDs(),
 		node:               t.node,
-		namespace:          t.request.Namespace,
-		planNamespace:      NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace),
 	}, nil
 }
 
@@ -1392,10 +1388,8 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 		PartitionNames:        op.partitionNames,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    op.guaranteeTimestamp,
-		Namespace:             op.namespace,
 	}
 	plan := planparserv2.CreateRequeryPlan(op.primaryFieldSchema, ids)
-	plan.Namespace = op.planNamespace
 	channelsMvcc := make(map[string]Timestamp)
 	for k, v := range op.queryChannelsTs {
 		channelsMvcc[k] = v

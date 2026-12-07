@@ -284,20 +284,12 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
 		}
-		if common.UsesNamespacePartitionKey(req.GetSchema()) {
-			sortFields, err := importutilv2.SortFieldIDs(req.GetSchema())
-			if err != nil {
-				return merr.Status(err), err
-			}
-			task = compactor.NewNamespaceCompactor(taskCtx, req, binlogIO, cm, compactionParams, sortFields)
-		} else {
-			task = compactor.NewClusteringCompactionTask(
-				taskCtx,
-				binlogIO,
-				req,
-				compactionParams,
-			)
-		}
+		task = compactor.NewClusteringCompactionTask(
+			taskCtx,
+			binlogIO,
+			req,
+			compactionParams,
+		)
 	case datapb.CompactionType_SortCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil

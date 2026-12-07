@@ -3237,6 +3237,9 @@ func copySearchRequestForAttempt(request *milvuspb.SearchRequest) *milvuspb.Sear
 }
 
 func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.SearchRequest) (*searchByPKPreflight, error) {
+	if err := common.CheckNamespaceUnsupported(request.Namespace); err != nil {
+		return nil, err
+	}
 	ids := request.GetIds()
 	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
 		return nil, nil
@@ -3377,7 +3380,6 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 		GuaranteeTimestamp:    request.GuaranteeTimestamp,
 		ConsistencyLevel:      request.ConsistencyLevel,
 		UseDefaultConsistency: request.UseDefaultConsistency,
-		Namespace:             request.Namespace,
 	}
 
 	// Create queryTask to execute the retrieval

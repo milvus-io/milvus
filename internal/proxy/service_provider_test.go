@@ -137,7 +137,7 @@ func TestCachedProxyServiceProvider_DescribeCollection_ByIDFillsNameAndUsesReque
 	assert.Equal(t, collectionID, request.GetCollectionID())
 }
 
-func TestCachedProxyServiceProvider_DescribeCollection_FilterNamespaceField(t *testing.T) {
+func TestCachedProxyServiceProvider_DescribeCollection_LegacyNamespacePassthrough(t *testing.T) {
 	ctx := context.Background()
 
 	dbName := "test_db"
@@ -190,7 +190,7 @@ func TestCachedProxyServiceProvider_DescribeCollection_FilterNamespaceField(t *t
 		fieldNames[f.GetName()] = struct{}{}
 	}
 	_, hasNamespace := fieldNames[common.NamespaceFieldName]
-	assert.False(t, hasNamespace)
+	assert.True(t, hasNamespace)
 	_, hasMeta := fieldNames[common.MetaFieldName]
 	assert.False(t, hasMeta)
 	_, hasID := fieldNames["id"]
@@ -372,7 +372,6 @@ func TestProjectDescribeCollectionSchema_CopyOnWriteAndFinalization(t *testing.T
 			ordinaryField,
 			timestamptzField,
 			{FieldID: common.StartOfUserFieldID + 2, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true},
-			{FieldID: common.StartOfUserFieldID + 3, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar},
 		},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
 			FieldID: common.StartOfUserFieldID + 4,

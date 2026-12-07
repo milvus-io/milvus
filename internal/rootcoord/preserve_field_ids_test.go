@@ -186,20 +186,12 @@ func TestPrepareSchemaRejectsInvalidPreservedSchema(t *testing.T) {
 		{"duplicate dynamic field", func(s *schemapb.CollectionSchema) {
 			s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 120, Name: MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true})
 		}, nil, "more than one $meta field"},
-		{"duplicate namespace field", func(s *schemapb.CollectionSchema) {
+		{"namespace enabled rejected", func(s *schemapb.CollectionSchema) {
 			s.EnableNamespace = true
-			s.Fields = append(s.Fields,
-				&schemapb.FieldSchema{FieldID: 120, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar},
-				&schemapb.FieldSchema{FieldID: 121, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar},
-			)
-		}, nil, "more than one $namespace_id field"},
-		{"namespace field unexpected when disabled", func(s *schemapb.CollectionSchema) {
+		}, nil, "enable_namespace is not supported"},
+		{"namespace field rejected as system field", func(s *schemapb.CollectionSchema) {
 			s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 111, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar})
-		}, nil, "the collection does not get a namespace field"},
-		{"namespace field unexpected in partition mode", func(s *schemapb.CollectionSchema) {
-			s.EnableNamespace = true
-			s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 111, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar})
-		}, []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}}, "the collection does not get a namespace field"},
+		}, nil, "schema contains system field"},
 		{"function id missing", func(s *schemapb.CollectionSchema) { s.Functions[0].Id = 0 }, nil, "function embed has ID 0"},
 		{"duplicate function id", func(s *schemapb.CollectionSchema) {
 			s.Functions = append(s.Functions, &schemapb.FunctionSchema{
@@ -241,47 +233,6 @@ func TestPrepareSchemaRejectsInvalidPreservedSchema(t *testing.T) {
 			require.ErrorContains(t, err, tc.errText)
 		})
 	}
-}
-
-func TestPrepareSchemaPreservedNamespaceField(t *testing.T) {
-	withNamespace := func() *schemapb.CollectionSchema {
-		schema := preservedSchema("restored")
-		schema.EnableNamespace = true
-		return schema
-	}
-	t.Run("kept without duplicating isolation property", func(t *testing.T) {
-		schema := withNamespace()
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 115, Name: NamespaceFieldName, DataType: schemapb.DataType_VarChar})
-		task := preservedTask(
-			schema,
-			&commonpb.KeyValuePair{Key: util.PreserveFieldIdsKey, Value: "true"},
-			&commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"},
-		)
-		require.NoError(t, task.prepareSchema(context.TODO()))
-		found := false
-		for _, field := range task.body.CollectionSchema.GetFields() {
-			if field.GetName() == NamespaceFieldName {
-				found = true
-				require.Equal(t, int64(115), field.GetFieldID())
-				require.True(t, field.GetIsPartitionKey())
-			}
-		}
-		require.True(t, found)
-
-		isolationCount := 0
-		for _, kv := range task.body.CollectionSchema.GetProperties() {
-			if kv.GetKey() == common.PartitionKeyIsolationKey {
-				isolationCount++
-			}
-			require.NotEqual(t, util.PreserveFieldIdsKey, kv.GetKey())
-		}
-		require.Equal(t, 1, isolationCount, "partitionkey.isolation must not be duplicated")
-	})
-	t.Run("missing", func(t *testing.T) {
-		err := preservedTask(withNamespace()).prepareSchema(context.TODO())
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		require.ErrorContains(t, err, "must include it: name $namespace_id, data type VarChar, and the source field ID. Only its field ID is used")
-	})
 }
 
 func TestPrepareSchemaRejectsStructSubFieldOriginMarkerOnCreateCollection(t *testing.T) {
@@ -536,88 +487,57 @@ func TestValidateIfCollectionExistsPreservedFieldIDsIdempotency(t *testing.T) {
 	})
 }
 
-func TestBroadcastCreateCollectionV1PreservedNamespacePartitions(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		enableNamespace    bool
-		namespaceFlagOnFld bool
-		metaFlagOnFld      bool
-		reqPartitions      int64
-		wantPartitions     int64
-	}{
-		{name: "minimal namespace stub keeps explicit partition count", enableNamespace: true, namespaceFlagOnFld: false, reqPartitions: 32, wantPartitions: 32},
-		{name: "canonical namespace stub keeps explicit partition count", enableNamespace: true, namespaceFlagOnFld: true, reqPartitions: 32, wantPartitions: 32},
-		{name: "minimal namespace stub defaults partition count", enableNamespace: true, namespaceFlagOnFld: false, reqPartitions: 0, wantPartitions: common.DefaultPartitionsWithPartitionKey},
-		{name: "bogus partition-key flag on $meta is ignored", enableNamespace: false, metaFlagOnFld: true, reqPartitions: 32, wantPartitions: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mockey.PatchConvey(tc.name, t, func() {
-				schema := preservedSchema("ns_restored")
-				schema.EnableNamespace = tc.enableNamespace
-				if tc.metaFlagOnFld {
-					for _, f := range schema.Fields {
-						if f.GetName() == MetaFieldName {
-							f.IsPartitionKey = true
-						}
-					}
-				}
-				if tc.enableNamespace {
-					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-						FieldID:        115,
-						Name:           NamespaceFieldName,
-						DataType:       schemapb.DataType_VarChar,
-						IsPartitionKey: tc.namespaceFlagOnFld,
-					})
-				}
-				schemaBytes, err := proto.Marshal(schema)
-				require.NoError(t, err)
+func TestBroadcastCreateCollectionV1PreservedMetaFlagIgnored(t *testing.T) {
+	mockey.PatchConvey("bogus partition-key flag on $meta is ignored", t, func() {
+		schema := preservedSchema("meta_restored")
+		for _, f := range schema.Fields {
+			if f.GetName() == MetaFieldName {
+				f.IsPartitionKey = true
+			}
+		}
+		schemaBytes, err := proto.Marshal(schema)
+		require.NoError(t, err)
 
-				meta := mockrootcoord.NewIMetaTable(t)
-				core := newTestCore(withMeta(meta))
+		meta := mockrootcoord.NewIMetaTable(t)
+		core := newTestCore(withMeta(meta))
 
-				broadcastAPI := mock_broadcaster.NewMockBroadcastAPI(t)
-				var broadcastedMsg message.BroadcastMutableMessage
-				broadcastAPI.EXPECT().Broadcast(mock.Anything, mock.Anything).
-					Run(func(_ context.Context, msg message.BroadcastMutableMessage) {
-						broadcastedMsg = msg
-					}).
-					Return(nil, nil).Once()
-				broadcastAPI.EXPECT().Close().Return().Once()
+		broadcastAPI := mock_broadcaster.NewMockBroadcastAPI(t)
+		var broadcastedMsg message.BroadcastMutableMessage
+		broadcastAPI.EXPECT().Broadcast(mock.Anything, mock.Anything).
+			Run(func(_ context.Context, msg message.BroadcastMutableMessage) {
+				broadcastedMsg = msg
+			}).
+			Return(nil, nil).Once()
+		broadcastAPI.EXPECT().Close().Return().Once()
 
-				mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(broadcastAPI, nil).Build()
-				var preparedPartitions int64
-				mockey.Mock((*createCollectionTask).Prepare).To(func(task *createCollectionTask, ctx context.Context) error {
-					preparedPartitions = task.Req.GetNumPartitions()
-					require.NoError(t, task.prepareSchema(ctx))
-					task.header.CollectionId = 1
-					task.body.CollectionID = 1
-					task.body.VirtualChannelNames = []string{"by-dev-rootcoord-dml_0_1v0"}
-					task.body.PhysicalChannelNames = []string{"by-dev-rootcoord-dml_0"}
-					task.body.PartitionIDs = make([]int64, task.Req.GetNumPartitions())
-					task.body.PartitionNames = make([]string, task.Req.GetNumPartitions())
-					return nil
-				}).Build()
+		mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(broadcastAPI, nil).Build()
+		var preparedPartitions int64
+		mockey.Mock((*createCollectionTask).Prepare).To(func(task *createCollectionTask, ctx context.Context) error {
+			preparedPartitions = task.Req.GetNumPartitions()
+			require.NoError(t, task.prepareSchema(ctx))
+			task.header.CollectionId = 1
+			task.body.CollectionID = 1
+			task.body.VirtualChannelNames = []string{"by-dev-rootcoord-dml_0_1v0"}
+			task.body.PhysicalChannelNames = []string{"by-dev-rootcoord-dml_0"}
+			task.body.PartitionIDs = make([]int64, task.Req.GetNumPartitions())
+			task.body.PartitionNames = make([]string, task.Req.GetNumPartitions())
+			return nil
+		}).Build()
 
-				props := []*commonpb.KeyValuePair{
-					{Key: util.PreserveFieldIdsKey, Value: "true"},
-				}
-				if tc.enableNamespace {
-					props = append(props, &commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"})
-				}
-				err = core.broadcastCreateCollectionV1(context.Background(), &milvuspb.CreateCollectionRequest{
-					DbName:         "default",
-					CollectionName: schema.GetName(),
-					ShardsNum:      1,
-					NumPartitions:  tc.reqPartitions,
-					Schema:         schemaBytes,
-					Properties:     props,
-				})
-				require.NoError(t, err)
-				require.Equal(t, tc.wantPartitions, preparedPartitions)
-				require.NotNil(t, broadcastedMsg)
-			})
+		err = core.broadcastCreateCollectionV1(context.Background(), &milvuspb.CreateCollectionRequest{
+			DbName:         "default",
+			CollectionName: schema.GetName(),
+			ShardsNum:      1,
+			NumPartitions:  32,
+			Schema:         schemaBytes,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: util.PreserveFieldIdsKey, Value: "true"},
+			},
 		})
-	}
+		require.NoError(t, err)
+		require.Equal(t, int64(1), preparedPartitions)
+		require.NotNil(t, broadcastedMsg)
+	})
 }
 
 func TestConvertModelToDescStripsLegacyPreserveFieldIDs(t *testing.T) {

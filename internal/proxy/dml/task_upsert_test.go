@@ -4027,15 +4027,13 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
 	t.Skip("TODO: end-to-end query channel assertion needs rework in dml package")
 	for _, scenario := range []struct {
-		name      string
-		namespace bool
-		missing   bool
-		zero      bool
+		name    string
+		missing bool
+		zero    bool
 	}{
 		{name: "empty_destination"},
 		{name: "missing_destination_snapshot", missing: true},
 		{name: "zero_destination_snapshot", zero: true},
-		{name: "fixed_namespace_channel", namespace: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -4058,29 +4056,6 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			task.upsertMsg.InsertMsg.NumRows = 1
 			task.req.FieldsData[0].GetScalars().GetLongData().Data = []int64{originalID}
 			task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{100}
-			if scenario.namespace {
-				// Fix routing to the source channel even though the new PK hashes elsewhere.
-				namespace := "tenant"
-				for vchannels[typeutil.HashNamespace2Channels(namespace, vchannels)] != source {
-					namespace += "x"
-				}
-				schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
-				schema.EnableNamespace = true
-				schema.Properties = []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}}
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-					IsPartitionKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "100"}},
-				})
-				task.schema = mustNewSchemaInfo(schema)
-				task.partitionKeyMode = true
-				task.upsertMsg.InsertMsg.PartitionName = ""
-				task.upsertMsg.DeleteMsg.PartitionName = ""
-				task.req.Namespace = &namespace
-				task.upsertMsg.InsertMsg.Namespace = &namespace
-				require.NoError(t, addNamespaceData(schema, task.upsertMsg.InsertMsg))
-				task.req.FieldsData = task.upsertMsg.InsertMsg.FieldsData
-				destination = source
-			}
 			task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
 			patch := func(target any, values ...any) {
 				m := mockey.Mock(target).Return(values...).Build()
@@ -4163,9 +4138,6 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 
 			err := task.prepareUpsert(ctx)
 			wantChannels := channels
-			if scenario.namespace {
-				wantChannels = []string{destination}
-			}
 			require.ElementsMatch(t, wantChannels, queriedChannels)
 			require.Equal(t, 1, queryCalls)
 			if scenario.missing || scenario.zero {
@@ -4186,11 +4158,6 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			require.Contains(t, task.partialUpdateCASGroups, destination)
 			require.NoError(t, task.insertPreExecute(ctx))
 			require.NoError(t, task.deletePreExecute(ctx))
-			if scenario.namespace {
-				require.ErrorContains(t, task.Execute(ctx), "namespace")
-				require.Zero(t, fakeWAL.appendCalls)
-				return
-			}
 			require.NoError(t, task.Execute(ctx))
 			require.Equal(t, 1, queryCalls)
 			require.Equal(t, 1, fakeWAL.appendCalls)
@@ -7416,7 +7383,7 @@ func TestPartialUpdateRetryPreparationErrorsDoNotAppend(t *testing.T) {
 // Rejected request preparation must not reach the new Strong read or publish DML.
 func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
-	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "field_ops", "namespace", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial_namespace"} {
+	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "field_ops", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial"} {
 		t.Run(stage, func(t *testing.T) {
 			task := createTestUpdateTask()
 			task.req.PartialUpdate = true
@@ -7438,12 +7405,11 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			patch((*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: task.schema}, failure("collection_info"))
 			patch((*metacache.MetaCache).GetCollectionSchema, task.schema, failure("schema"))
 			patch(dql.ValidateTextStorageV3Enabled, failure("text_storage"))
-			implicit := stage == "implicit_partial_namespace"
+			implicit := stage == "implicit_partial"
 			if implicit {
 				task.req.PartialUpdate = false
 			}
 			patch(resolveFieldPartialUpdateOps, map[string]*fieldPartialUpdatePlan(nil), implicit, failure("field_ops"))
-			patch(resolveNamespacePartitionName, "namespace_partition", implicit, failure("namespace"))
 			patch(dql.IsPartitionKeyMode, false, failure("partition_mode"))
 			if stage == "partition_info" {
 				task.req.PartitionName = ""
@@ -7472,7 +7438,6 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			if implicit {
 				require.NoError(t, err)
 				require.True(t, task.req.GetPartialUpdate())
-				require.Equal(t, "namespace_partition", task.req.GetPartitionName())
 			} else {
 				require.Error(t, err)
 			}
@@ -8900,7 +8865,7 @@ func TestUpsertNamespaceRejectedBeforeConditionalSelection(t *testing.T) {
 						require.Empty(t, task.partialState.writeRows)
 						require.NoError(t, task.Execute(t.Context()))
 					} else {
-						require.ErrorContains(t, err, "Upsert WAL does not support namespace")
+						require.ErrorContains(t, err, "namespace")
 						require.ErrorIs(t, err, merr.ErrParameterInvalid)
 						require.Equal(t, merr.InputError, merr.GetErrorType(err))
 						require.Zero(t, prepare.Times(), "reject before querying or filtering rows")

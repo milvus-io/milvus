@@ -155,10 +155,6 @@ func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
 	// Unsorted inputs take mergeSplit: only the largest map, segment 10's.
 	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(false, false), taskresource.FixtureSchema(), inputs))
-	// A namespace collection merges on IsSortedByNamespace, not IsSorted.
-	namespace := &schemapb.CollectionSchema{EnableNamespace: true, Fields: taskresource.FixtureSchema().GetFields()}
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), namespace, inputs))
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(false, true), namespace, inputs))
 
 	// More inputs than MaxSegmentMergeSort: mergeSplit.
 	paramtable.Get().Save(paramtable.Get().DataNodeCfg.MaxSegmentMergeSort.Key, "2")

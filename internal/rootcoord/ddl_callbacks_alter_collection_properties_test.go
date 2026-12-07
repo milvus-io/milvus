@@ -103,19 +103,19 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-	// namespace.sharding.enabled is immutable after collection creation.
+	// namespace.sharding.enabled is not supported.
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
 		CollectionName: collectionName,
-		Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}},
+		Properties:     []*commonpb.KeyValuePair{{Key: "namespace.sharding.enabled", Value: "true"}},
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-	// namespace.sharding.enabled cannot be deleted after collection creation.
+	// deleting namespace.sharding.enabled is not supported.
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
 		CollectionName: collectionName,
-		DeleteKeys:     []string{common.NamespaceShardingEnabledKey},
+		DeleteKeys:     []string{"namespace.sharding.enabled"},
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
@@ -150,11 +150,11 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	}{
 		{
 			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
+			properties: []*commonpb.KeyValuePair{{Key: "namespace.mode", Value: "partition"}},
 		},
 		{
 			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
+			deleteKeys: []string{"namespace.mode"},
 		},
 	} {
 		t.Run("reject "+tc.name, func(t *testing.T) {
@@ -166,7 +166,7 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 			})
 			alterErr := merr.CheckRPCCall(resp, err)
 			require.ErrorIs(t, alterErr, merr.ErrParameterInvalid)
-			require.ErrorContains(t, alterErr, common.NamespaceModeKey)
+			require.ErrorContains(t, alterErr, "namespace.mode")
 		})
 	}
 
@@ -350,46 +350,6 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 			require.ErrorContains(t, err, common.MaxFieldIDKey)
 		})
 	}
-}
-
-func TestValidateNamespaceModeImmutable(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "set namespace mode with wrong case",
-			properties: []*commonpb.KeyValuePair{{Key: "Namespace.Mode", Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
-		},
-		{
-			name:       "delete namespace mode with wrong case",
-			deleteKeys: []string{"Namespace.Mode"},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			err := validateNamespaceModeImmutable(tc.properties, tc.deleteKeys)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, common.NamespaceModeKey)
-		})
-	}
-
-	require.NoError(t, validateNamespaceModeImmutable(
-		[]*commonpb.KeyValuePair{{Key: common.CollectionReplicaNumber, Value: "2"}},
-		nil,
-	))
-	require.NoError(t, validateNamespaceModeImmutable(
-		nil,
-		[]string{common.CollectionReplicaNumber},
-	))
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testing.T) {

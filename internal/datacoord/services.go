@@ -1118,16 +1118,15 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 		}
 
 		segmentInfos = append(segmentInfos, &datapb.SegmentInfo{
-			ID:                  seg.ID,
-			PartitionID:         seg.PartitionID,
-			CollectionID:        seg.CollectionID,
-			InsertChannel:       seg.InsertChannel,
-			NumOfRows:           rowCount,
-			Level:               seg.GetLevel(),
-			IsSorted:            seg.GetIsSorted(),
-			IsSortedByNamespace: seg.GetIsSortedByNamespace(),
-			ManifestPath:        seg.GetManifestPath(),
-			DataVersion:         seg.GetDataVersion(),
+			ID:            seg.ID,
+			PartitionID:   seg.PartitionID,
+			CollectionID:  seg.CollectionID,
+			InsertChannel: seg.InsertChannel,
+			NumOfRows:     rowCount,
+			Level:         seg.GetLevel(),
+			IsSorted:      seg.GetIsSorted(),
+			ManifestPath:  seg.GetManifestPath(),
+			DataVersion:   seg.GetDataVersion(),
 		})
 	}
 

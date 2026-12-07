@@ -2850,7 +2850,6 @@ func (m *Meta) completeMixCompactionMutation(
 			DmlPosition:                 dmlPos,
 			IsSorted:                    compactToSegment.GetIsSorted(),
 			ManifestPath:                compactToSegment.GetManifest(),
-			IsSortedByNamespace:         compactToSegment.GetIsSortedByNamespace(),
 			ExpirQuantiles:              compactToSegment.GetExpirQuantiles(),
 			SchemaVersion:               outputSchemaVersion,
 			CommitTimestamp:             0, // Normalized: row timestamps already rewritten
@@ -3397,7 +3396,6 @@ func (m *Meta) CompleteSortCompactionMutation(
 		IsSorted:                    resultSegment.GetIsSorted(),
 		ManifestPath:                resultSegment.GetManifest(),
 		ExpirQuantiles:              resultSegment.GetExpirQuantiles(),
-		IsSortedByNamespace:         resultSegment.GetIsSortedByNamespace(),
 		SchemaVersion:               outputSchemaVersion,
 		CommitTimestamp:             0, // Normalized: row timestamps already rewritten
 	}
@@ -3677,7 +3675,6 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		IsSorted:                    oldSegment.GetIsSorted(),
 		ManifestPath:                resultSegment.GetManifest(),
 		ExpirQuantiles:              resultSegment.GetExpirQuantiles(),
-		IsSortedByNamespace:         oldSegment.GetIsSortedByNamespace(),
 		SchemaVersion:               schemaVersion,
 	}
 	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {

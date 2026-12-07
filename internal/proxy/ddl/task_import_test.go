@@ -221,6 +221,37 @@ func TestImportTaskPreExecuteTargetPartitions(t *testing.T) {
 	}
 }
 
+func TestImportTaskPreExecuteRejectsLegacyNamespaceCollection(t *testing.T) {
+	paramtable.Init()
+	textValidation := mockey.Mock(validateTextStorageV3Enabled).Return(nil).Build()
+	defer textValidation.UnPatch()
+
+	schema := &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{
+		Name:            "legacy_ns",
+		EnableNamespace: true,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	}}
+	cache := &MetaCache{}
+	idPatch := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(100), nil).Build()
+	defer idPatch.UnPatch()
+	infoPatch := mockey.Mock((*MetaCache).GetCollectionInfo).Return(&collectionInfo{
+		CollID: 100, DBName: "default", Schema: schema,
+	}, nil).Build()
+	defer infoPatch.UnPatch()
+
+	req := &internalpb.ImportRequest{
+		DbName: "default", CollectionName: "legacy_ns",
+		Files: []*internalpb.ImportFile{{Paths: []string{"data.json"}}},
+	}
+	task := &ImportTask{req: req, node: &mockTaskNode{metaCache: cache}}
+	task.MetaCache = cache
+	err := task.PreExecute(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.ErrorContains(t, err, "read-only")
+}
+
 // ================================
 // ImportTask Test Suite
 // ================================

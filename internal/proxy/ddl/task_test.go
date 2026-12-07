@@ -2364,99 +2364,6 @@ func TestDescribeCollectionTask_EnableDynamicSchema(t *testing.T) {
 	assert.Equal(t, 2, len(task.result.Schema.Fields))
 }
 
-func TestDescribeCollectionTask_FilterNamespaceField(t *testing.T) {
-	metacache.MockPublishedSchemaForTest(t)
-	mix := NewMixCoordMock()
-	ctx := context.Background()
-	cache, err := initMetaCache(ctx, mix)
-	assert.NoError(t, err)
-	_ = cache
-
-	dbName := ""
-	collectionName := "TestDescribeCollectionTask_FilterNamespaceField"
-
-	schema := &schemapb.CollectionSchema{
-		Name:               collectionName,
-		EnableDynamicField: true,
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:      common.StartOfUserFieldID,
-				Name:         "id",
-				IsPrimaryKey: true,
-				AutoID:       true,
-				DataType:     schemapb.DataType_Int64,
-			},
-			{
-				FieldID:  common.StartOfUserFieldID + 1,
-				Name:     "fvec",
-				DataType: schemapb.DataType_FloatVector,
-				TypeParams: []*commonpb.KeyValuePair{
-					{
-						Key:   common.DimKey,
-						Value: strconv.Itoa(8),
-					},
-				},
-			},
-			{
-				FieldID:         common.StartOfUserFieldID + 2,
-				Name:            common.NamespaceFieldName,
-				IsPartitionKey:  true,
-				DataType:        schemapb.DataType_VarChar,
-				TypeParams:      []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}},
-				IsClusteringKey: false,
-			},
-			{
-				FieldID:   common.StartOfUserFieldID + 3,
-				Name:      common.MetaFieldName,
-				DataType:  schemapb.DataType_JSON,
-				IsDynamic: true,
-			},
-		},
-	}
-
-	mix.SetDescribeCollectionFunc(func(ctx context.Context, request *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-		return &milvuspb.DescribeCollectionResponse{
-			Status:       merr.Success(),
-			Schema:       schema,
-			CollectionID: 1,
-		}, nil
-	})
-
-	task := &DescribeCollectionTask{
-		Condition: NewTaskCondition(ctx),
-		DescribeCollectionRequest: &milvuspb.DescribeCollectionRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_DescribeCollection,
-				MsgID:     100,
-				Timestamp: 100,
-			},
-			DbName:         dbName,
-			CollectionName: collectionName,
-		},
-		ctx:      ctx,
-		mixCoord: mix,
-	}
-
-	err = task.PreExecute(ctx)
-	assert.NoError(t, err)
-
-	err = task.Execute(ctx)
-	assert.NoError(t, err)
-	assert.Equal(t, commonpb.ErrorCode_Success, task.result.GetStatus().GetErrorCode())
-
-	fieldNames := make(map[string]struct{})
-	for _, f := range task.result.Schema.Fields {
-		fieldNames[f.GetName()] = struct{}{}
-	}
-	_, hasNamespace := fieldNames[common.NamespaceFieldName]
-	assert.False(t, hasNamespace)
-	_, hasMeta := fieldNames[common.MetaFieldName]
-	assert.False(t, hasMeta)
-
-	assert.Equal(t, 2, len(task.result.Schema.Fields))
-	assert.Equal(t, collectionName, task.result.GetCollectionName())
-}
-
 func TestDescribeCollectionTask_FillsNameFromResultWhenQueriedByID(t *testing.T) {
 	ctx := context.Background()
 	mix := NewMixCoordMock()
@@ -6709,8 +6616,16 @@ func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
 		return marshaledSchema
 	}
 
-	t.Run("create rejects invalid namespace.sharding.enabled", func(t *testing.T) {
+	t.Run("create rejects enable_namespace", func(t *testing.T) {
 		colName := prefix + funcutil.GenRandomStr()
+		fieldName2Type := map[string]schemapb.DataType{
+			"fvec_field":  schemapb.DataType_FloatVector,
+			"int64_field": schemapb.DataType_Int64,
+		}
+		schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
+		schema.EnableNamespace = true
+		marshaledSchema, err := proto.Marshal(schema)
+		require.NoError(t, err)
 		createTask := &CreateCollectionTask{
 			Condition: NewTaskCondition(ctx),
 			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
@@ -6720,21 +6635,44 @@ func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
 				},
 				DbName:         "",
 				CollectionName: colName,
-				Schema:         getSchemaBytes(colName),
+				Schema:         marshaledSchema,
 				ShardsNum:      1,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "invalid"}},
 			},
 			ctx:      ctx,
 			mixCoord: qc,
-			result:   nil,
-			schema:   nil,
 		}
-		err := createTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid namespace.sharding.enabled")
+		err = createTask.PreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
-	t.Run("alter rejects namespace.sharding.enabled", func(t *testing.T) {
+	t.Run("create rejects namespace properties", func(t *testing.T) {
+		for _, prop := range []*commonpb.KeyValuePair{
+			{Key: "namespace.sharding.enabled", Value: "true"},
+			{Key: "namespace.mode", Value: "partition"},
+		} {
+			colName := prefix + funcutil.GenRandomStr()
+			createTask := &CreateCollectionTask{
+				Condition: NewTaskCondition(ctx),
+				CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
+					Base: &commonpb.MsgBase{
+						MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+						Timestamp: Timestamp(time.Now().UnixNano()),
+					},
+					DbName:         "",
+					CollectionName: colName,
+					Schema:         getSchemaBytes(colName),
+					ShardsNum:      1,
+					Properties:     []*commonpb.KeyValuePair{prop},
+				},
+				ctx:      ctx,
+				mixCoord: qc,
+			}
+			err := createTask.PreExecute(ctx)
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	})
+
+	t.Run("alter rejects namespace properties", func(t *testing.T) {
 		colName := prefix + funcutil.GenRandomStr()
 		createColReq := &milvuspb.CreateCollectionRequest{
 			Base: &commonpb.MsgBase{
@@ -6755,16 +6693,15 @@ func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
 			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
 				Base:           &commonpb.MsgBase{},
 				CollectionName: colName,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}},
+				Properties:     []*commonpb.KeyValuePair{{Key: "namespace.sharding.enabled", Value: "true"}},
 			},
 			mixCoord: qc,
 		}
 		err = alterTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot alter namespace.sharding.enabled")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
-	t.Run("alter rejects deleting namespace.sharding.enabled", func(t *testing.T) {
+	t.Run("alter rejects deleting namespace properties", func(t *testing.T) {
 		colName := prefix + funcutil.GenRandomStr()
 		createColReq := &milvuspb.CreateCollectionRequest{
 			Base: &commonpb.MsgBase{
@@ -6785,13 +6722,12 @@ func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
 			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
 				Base:           &commonpb.MsgBase{},
 				CollectionName: colName,
-				DeleteKeys:     []string{common.NamespaceShardingEnabledKey},
+				DeleteKeys:     []string{"namespace.sharding.enabled"},
 			},
 			mixCoord: qc,
 		}
 		err = alterTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot delete namespace.sharding.enabled")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 }
 
@@ -7522,41 +7458,6 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		}
 	})
 
-	for _, mode := range []string{"", common.NamespaceModePartitionKey} {
-		for _, numPartitions := range []int64{0, 8} {
-			t.Run(fmt.Sprintf("namespace mode %q partitions %d", mode, numPartitions), func(t *testing.T) {
-				schema := baseSchema()
-				schema.EnableNamespace = true
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-				})
-				properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-					&commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"},
-					&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
-				task := newTask(t, schema, properties)
-				task.NumPartitions = numPartitions
-				require.NoError(t, task.PreExecute(ctx))
-				if numPartitions == 0 {
-					require.Equal(t, common.DefaultPartitionsWithPartitionKey, task.NumPartitions)
-				} else {
-					require.Equal(t, numPartitions, task.NumPartitions)
-				}
-				forwarded := &schemapb.CollectionSchema{}
-				require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
-				var forwardedNamespace *schemapb.FieldSchema
-				for _, field := range forwarded.GetFields() {
-					if field.GetName() == common.NamespaceFieldName {
-						forwardedNamespace = field
-					}
-				}
-				require.NotNil(t, forwardedNamespace)
-				require.Equal(t, int64(901), forwardedNamespace.GetFieldID())
-				require.True(t, forwardedNamespace.GetIsPartitionKey(),
-					"forwarded $namespace_id must carry IsPartitionKey=true so RootCoord preserves NumPartitions")
-			})
-		}
-	}
-
 	t.Run("system field stubs ignore extraneous caller role flags", func(t *testing.T) {
 		schema := baseSchema()
 		// A caller-supplied IsPartitionKey=true on $meta must not fool partition-key validation.
@@ -7568,64 +7469,12 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		require.ErrorContains(t, err, "num_partitions should only be specified with partition key field enabled")
 	})
 
-	for _, tc := range []struct {
-		name             string
-		enableNamespace  bool
-		omitNamespaceFld bool
-		mode             string
-		numPartitions    int64
-		userPartitionKey bool
-		wantError        string
-	}{
-		{name: "namespace disabled", wantError: "does not get a namespace field"},
-		{name: "partition namespace mode", enableNamespace: true, mode: common.NamespaceModePartition, wantError: "does not get a namespace field"},
-		{name: "missing namespace field in partition_key mode", enableNamespace: true, omitNamespaceFld: true, numPartitions: 8, wantError: "must include it: name $namespace_id"},
-		{name: "invalid namespace mode", enableNamespace: true, mode: "invalid", wantError: "invalid namespace.mode"},
-		{name: "negative partition count", enableNamespace: true, numPartitions: -1, wantError: "partitions should be greater than 0"},
-		{name: "excess partition count", enableNamespace: true, numPartitions: paramtable.Get().RootCoordCfg.MaxPartitionNum.GetAsInt64() + 1, wantError: "exceeds max configuration"},
-		{name: "explicit partition key conflicts", enableNamespace: true, userPartitionKey: true, wantError: "more than one partition key"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			schema := baseSchema()
-			schema.EnableNamespace = tc.enableNamespace
-			if !tc.omitNamespaceFld {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-				})
-			}
-			if tc.userPartitionKey {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
-				})
-			}
-			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: tc.mode})
-			task := newTask(t, schema, properties)
-			task.NumPartitions = tc.numPartitions
-			err := task.PreExecute(ctx)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, tc.wantError)
-		})
-	}
-
-	for _, mode := range []string{"", common.NamespaceModePartition} {
-		t.Run("without hidden namespace field "+mode, func(t *testing.T) {
-			schema := baseSchema()
-			schema.EnableNamespace = mode == common.NamespaceModePartition
-			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
-			require.NoError(t, newTask(t, schema, properties).PreExecute(ctx))
-			if !schema.EnableNamespace {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
-				})
-				properties = append(properties, &commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"})
-				task := newTask(t, schema, properties)
-				task.NumPartitions = 8
-				require.NoError(t, task.PreExecute(ctx))
-			}
-		})
-	}
+	t.Run("preserve_field_ids rejects enable_namespace", func(t *testing.T) {
+		schema := baseSchema()
+		schema.EnableNamespace = true
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
 
 	t.Run("dynamic field rejected without the property", func(t *testing.T) {
 		err := newTask(t, baseSchema(), nil).PreExecute(ctx)

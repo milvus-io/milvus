@@ -86,7 +86,7 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 	}
 
 	for _, field := range source.GetFields() {
-		if field.GetIsDynamic() || field.GetName() == common.NamespaceFieldName ||
+		if field.GetIsDynamic() ||
 			field.GetFieldID() < common.StartOfUserFieldID {
 			continue
 		}

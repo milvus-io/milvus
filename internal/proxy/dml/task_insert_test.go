@@ -858,7 +858,7 @@ func TestInsertTask_Namespace(t *testing.T) {
 		},
 	}
 
-	t.Run("test insert with namespace enabled", func(t *testing.T) {
+	t.Run("test insert rejected on legacy namespace collection", func(t *testing.T) {
 		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
 		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Unset()
 		cache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
@@ -866,12 +866,6 @@ func TestInsertTask_Namespace(t *testing.T) {
 			Schema: mustNewSchemaInfo(schemaWithNamespaceEnabled),
 		}, nil).Maybe()
 		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(mustNewSchemaInfo(schemaWithNamespaceEnabled), nil).Maybe()
-		cache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&partitionInfo{
-			Name:                "p1",
-			PartitionID:         10,
-			CreatedTimestamp:    10001,
-			CreatedUtcTimestamp: 10002,
-		}, nil).Maybe()
 		namespace := "test"
 		it := InsertTask{
 			ctx: context.Background(),
@@ -888,13 +882,11 @@ func TestInsertTask_Namespace(t *testing.T) {
 			schema:      schemaWithNamespaceEnabled,
 			idAllocator: idAllocator,
 		}
-		require.NoError(t, it.PreExecute(context.Background()))
-		require.NotEmpty(t, it.insertMsg.FieldsData)
-		it.vChannels = []string{"p_0v0"}
-		err := it.Execute(context.Background())
+		err := it.PreExecute(context.Background())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		require.ErrorContains(t, err, "namespace")
 
-		// namespace data is not set
+		// namespace data is not set, but collection is a legacy namespace collection (read-only)
 		it = InsertTask{
 			ctx: context.Background(),
 			insertMsg: &msgstream.InsertMsg{
@@ -908,7 +900,8 @@ func TestInsertTask_Namespace(t *testing.T) {
 			baseTask:    baseTask{MetaCache: cache},
 		}
 		err = it.PreExecute(context.Background())
-		assert.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "read-only")
 	})
 
 	t.Run("test insert with namespace disabled", func(t *testing.T) {

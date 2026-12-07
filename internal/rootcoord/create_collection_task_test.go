@@ -1143,14 +1143,9 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		}
 		err := task.prepareSchema(context.TODO())
 		assert.NoError(t, err)
-		properties := common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()
-		assert.Equal(t, "false", properties[common.NamespaceShardingEnabledKey])
-		enabled, err := common.IsNamespaceShardingEnabled(task.Req.Properties...)
-		assert.NoError(t, err)
-		assert.False(t, enabled)
 	})
 
-	t.Run("keeps explicit namespace sharding setting", func(t *testing.T) {
+	t.Run("rejects namespace sharding property", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 		schema := &schemapb.CollectionSchema{
@@ -1169,7 +1164,7 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection},
 				CollectionName: collectionName,
 				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceShardingEnabledKey, Value: "true"},
+					{Key: "namespace.sharding.enabled", Value: "true"},
 				},
 			},
 			body: &message.CreateCollectionRequest{
@@ -1177,21 +1172,15 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 			},
 		}
 		err := task.prepareSchema(context.TODO())
-		assert.NoError(t, err)
-		properties := common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()
-		assert.Equal(t, "true", properties[common.NamespaceShardingEnabledKey])
-		enabled, err := common.IsNamespaceShardingEnabled(task.Req.Properties...)
-		assert.NoError(t, err)
-		assert.True(t, enabled)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
-	t.Run("rejects invalid namespace sharding setting", func(t *testing.T) {
+	t.Run("rejects enable_namespace schema", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 		schema := &schemapb.CollectionSchema{
-			Name:        collectionName,
-			Description: "",
-			AutoID:      false,
+			Name:            collectionName,
+			EnableNamespace: true,
 			Fields: []*schemapb.FieldSchema{
 				{
 					Name:     field1,
@@ -1203,17 +1192,13 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 			Req: &milvuspb.CreateCollectionRequest{
 				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection},
 				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceShardingEnabledKey, Value: "invalid"},
-				},
 			},
 			body: &message.CreateCollectionRequest{
 				CollectionSchema: schema,
 			},
 		}
 		err := task.prepareSchema(context.TODO())
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid namespace.sharding.enabled")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
 	t.Run("invalid data type", func(t *testing.T) {
@@ -1283,14 +1268,12 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
 		preservedDynamicFieldID := int64(101)
-		preservedNamespaceFieldID := int64(102)
 
 		schema := &schemapb.CollectionSchema{
 			Name:               collectionName,
 			Description:        "",
 			AutoID:             false,
 			EnableDynamicField: true,
-			EnableNamespace:    true,
 			Fields: []*schemapb.FieldSchema{
 				{
 					Name:         field1,
@@ -1302,11 +1285,6 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 					Name:     MetaFieldName,
 					FieldID:  preservedDynamicFieldID,
 					DataType: schemapb.DataType_JSON,
-				},
-				{
-					Name:     NamespaceFieldName,
-					FieldID:  preservedNamespaceFieldID,
-					DataType: schemapb.DataType_VarChar,
 				},
 				{
 					Name:     TimeStampFieldName,
@@ -1346,10 +1324,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		hasTimestamp := false
 		hasRowID := false
 		hasMeta := false
-		hasNamespace := false
 		hasUserField := false
 		var metaFieldID int64
-		var namespaceFieldID int64
 
 		for _, field := range resultSchema.Fields {
 			if field.Name == TimeStampFieldName {
@@ -1362,10 +1338,6 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 				hasMeta = true
 				metaFieldID = field.FieldID
 			}
-			if field.Name == NamespaceFieldName {
-				hasNamespace = true
-				namespaceFieldID = field.FieldID
-			}
 			if field.Name == field1 {
 				hasUserField = true
 			}
@@ -1374,10 +1346,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		assert.True(t, hasTimestamp, "TimeStampFieldName should be re-added by appendSysFields")
 		assert.True(t, hasRowID, "RowIDFieldName should be re-added by appendSysFields")
 		assert.True(t, hasMeta, "MetaFieldName should be preserved")
-		assert.True(t, hasNamespace, "NamespaceFieldName should be preserved")
 		assert.True(t, hasUserField, "User field should be present")
 		assert.Equal(t, preservedDynamicFieldID, metaFieldID, "Dynamic field ID should be preserved")
-		assert.Equal(t, preservedNamespaceFieldID, namespaceFieldID, "Namespace field ID should be preserved")
 	})
 
 	t.Run("preserve field IDs without system fields", func(t *testing.T) {
@@ -2644,13 +2614,12 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		task.Req.ShardsNum = common.DefaultShardsNum
 		err := task.Prepare(context.Background())
 		require.NoError(t, err)
-		assert.Len(t, task.body.CollectionSchema.Properties, 4)
+		assert.Len(t, task.body.CollectionSchema.Properties, 3)
 		assert.Equal(t, "100", common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()[common.MaxFieldIDKey])
-		assert.Equal(t, "false", common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()[common.NamespaceShardingEnabledKey])
-		assert.Len(t, task.Req.Properties, 3)
+		assert.Len(t, task.Req.Properties, 2)
 	})
 
-	t.Run("reject invalid namespace mode", func(t *testing.T) {
+	t.Run("reject namespace mode", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetDatabaseByName(mock.Anything, mock.Anything, mock.Anything).Return(&model.Database{
 			Name: "foo",
@@ -2678,7 +2647,7 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 				CollectionName: collectionName,
 				ShardsNum:      common.DefaultShardsNum,
 				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: "invalid"},
+					{Key: "namespace.mode", Value: "partition"},
 				},
 			},
 			header: &message.CreateCollectionMessageHeader{},
@@ -2688,58 +2657,7 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		}
 
 		err := task.Prepare(context.Background())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid namespace.mode")
-	})
-
-	t.Run("persist valid namespace mode", func(t *testing.T) {
-		meta := mockrootcoord.NewIMetaTable(t)
-		meta.EXPECT().GetDatabaseByName(mock.Anything, mock.Anything, mock.Anything).Return(&model.Database{
-			Name: "foo",
-			ID:   1,
-		}, nil).Twice()
-		meta.EXPECT().GetAvailableCollectionCount(mock.Anything, util.DefaultDBID).Return(2, 2, true).Once()
-		meta.EXPECT().GetGeneralCount(mock.Anything).Return(0).Once()
-		meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
-		meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
-
-		collectionName := funcutil.GenRandomStr()
-		field1 := funcutil.GenRandomStr()
-
-		core := newTestCore(withValidIDAllocator(), withMeta(meta))
-
-		schema := &schemapb.CollectionSchema{
-			Name:            collectionName,
-			EnableNamespace: true,
-			Fields: []*schemapb.FieldSchema{
-				{Name: field1, DataType: schemapb.DataType_Int64},
-			},
-		}
-
-		task := createCollectionTask{
-			Core: core,
-			Req: &milvuspb.CreateCollectionRequest{
-				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection},
-				CollectionName: collectionName,
-				ShardsNum:      common.DefaultShardsNum,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.Prepare(context.Background())
-		require.NoError(t, err)
-		props := common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()
-		assert.Equal(t, common.NamespaceModePartition, props[common.NamespaceModeKey])
-		assert.NotContains(t, props, common.PartitionKeyIsolationKey)
-		for _, field := range task.body.CollectionSchema.GetFields() {
-			assert.NotEqual(t, common.NamespaceFieldName, field.GetName())
-		}
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 }
 
@@ -2821,227 +2739,6 @@ func Test_createCollectionTask_PartitionKey(t *testing.T) {
 	t.Run("normal case", func(t *testing.T) {
 		err := task.Prepare(context.Background())
 		assert.NoError(t, err)
-	})
-}
-
-func TestNamespaceProperty(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-	prefix := "TestNamespaceProperty"
-	collectionName := prefix + funcutil.GenRandomStr()
-
-	initSchema := func() *schemapb.CollectionSchema {
-		return &schemapb.CollectionSchema{
-			Name: collectionName,
-			Fields: []*schemapb.FieldSchema{
-				{
-					FieldID:      100,
-					Name:         "field1",
-					DataType:     schemapb.DataType_Int64,
-					IsPrimaryKey: true,
-				},
-				{
-					FieldID:  101,
-					Name:     "vector",
-					DataType: schemapb.DataType_FloatVector,
-					TypeParams: []*commonpb.KeyValuePair{
-						{
-							Key:   common.DimKey,
-							Value: strconv.Itoa(1024),
-						},
-					},
-				},
-			},
-			EnableNamespace: true,
-		}
-	}
-	hasNamespaceField := func(schema *schemapb.CollectionSchema) bool {
-		for _, f := range schema.Fields {
-			if f.Name == common.NamespaceFieldName {
-				return true
-			}
-		}
-		return false
-	}
-
-	t.Run("test namespace enabled", func(t *testing.T) {
-		schema := initSchema()
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.NoError(t, err)
-		assert.True(t, hasNamespaceField(schema))
-	})
-
-	t.Run("test namespace partition mode", func(t *testing.T) {
-		schema := initSchema()
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.NoError(t, err)
-		assert.False(t, hasNamespaceField(schema))
-		assert.False(t, hasIsolationProperty(task.Req.Properties...))
-	})
-
-	t.Run("test namespace disabled with isolation and partition key", func(t *testing.T) {
-		schema := initSchema()
-		schema.EnableNamespace = false
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-			FieldID:        102,
-			Name:           "field2",
-			DataType:       schemapb.DataType_Int64,
-			IsPartitionKey: true,
-		})
-
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{
-						Key:   common.PartitionKeyIsolationKey,
-						Value: "true",
-					},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.NoError(t, err)
-		assert.False(t, hasNamespaceField(schema))
-	})
-
-	t.Run("test namespace enabled with isolation", func(t *testing.T) {
-		schema := initSchema()
-
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{
-						Key:   common.PartitionKeyIsolationKey,
-						Value: "true",
-					},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.NoError(t, err)
-		assert.True(t, hasNamespaceField(schema))
-	})
-
-	t.Run("test namespace enabled with partition key", func(t *testing.T) {
-		schema := initSchema()
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-			FieldID:        102,
-			Name:           "field2",
-			DataType:       schemapb.DataType_Int64,
-			IsPartitionKey: true,
-		})
-
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.Error(t, err)
-	})
-
-	t.Run("test namespace partition mode", func(t *testing.T) {
-		schema := initSchema()
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.NoError(t, err)
-		assert.False(t, hasNamespaceField(schema))
-		assert.False(t, hasIsolationProperty(task.Req.Properties...))
-	})
-
-	t.Run("test namespace enabled with external collection", func(t *testing.T) {
-		// ExternalField mapping is enough to mark this fixture as external.
-		schema := &schemapb.CollectionSchema{
-			Name:            collectionName,
-			ExternalSource:  "s3://bucket/path",
-			ExternalSpec:    `{"format":"parquet"}`,
-			EnableNamespace: true,
-			Fields: []*schemapb.FieldSchema{
-				{
-					FieldID:       100,
-					Name:          "text",
-					DataType:      schemapb.DataType_VarChar,
-					ExternalField: "text_col",
-					TypeParams: []*commonpb.KeyValuePair{
-						{Key: common.MaxLengthKey, Value: "256"},
-					},
-				},
-				{
-					FieldID:       101,
-					Name:          "vector",
-					DataType:      schemapb.DataType_FloatVector,
-					ExternalField: "vector_col",
-					TypeParams: []*commonpb.KeyValuePair{
-						{Key: common.DimKey, Value: "1024"},
-					},
-				},
-			},
-		}
-
-		task := &createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				CollectionName: collectionName,
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.handleNamespaceField(ctx, schema)
-		assert.Error(t, err)
 	})
 }
 

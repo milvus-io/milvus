@@ -433,87 +433,6 @@ func (t *createCollectionTask) appendConsistecyLevel() {
 	})
 }
 
-func (t *createCollectionTask) appendNamespaceShardingEnabled() error {
-	if err := common.ValidateNamespaceShardingEnabled(t.Req.Properties...); err != nil {
-		return err
-	}
-	if common.IsNamespaceShardingEnabledKeyExists(t.Req.Properties...) {
-		return nil
-	}
-	t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
-		Key:   common.NamespaceShardingEnabledKey,
-		Value: "false",
-	})
-	return nil
-}
-
-func (t *createCollectionTask) handleNamespaceField(ctx context.Context, schema *schemapb.CollectionSchema) error {
-	hasIsolation := hasIsolationProperty(t.Req.Properties...)
-	_, err := typeutil.GetPartitionKeyFieldSchema(schema)
-	hasPartitionKey := err == nil
-	if !schema.GetEnableNamespace() {
-		return nil
-	}
-
-	if common.IsNamespaceModePartition(t.Req.GetProperties()...) {
-		if hasPartitionKey {
-			return merr.WrapErrParameterInvalidMsg("namespace is not supported with partition key mode")
-		}
-		return nil
-	}
-
-	if typeutil.IsExternalCollection(schema) {
-		return merr.WrapErrParameterInvalidMsg("external collection does not support namespace field")
-	}
-
-	if hasIsolation {
-		iso, err := common.IsPartitionKeyIsolationKvEnabled(t.Req.Properties...)
-		if err != nil {
-			return err
-		}
-		if !iso {
-			return merr.WrapErrCollectionIllegalSchema(t.Req.CollectionName,
-				"isolation property is false when namespace enabled")
-		}
-	}
-
-	if hasPartitionKey {
-		return merr.WrapErrParameterInvalidMsg("namespace is not supported with partition key mode")
-	}
-
-	if common.IsNamespaceModePartition(t.Req.GetProperties()...) {
-		return nil
-	}
-
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-		Name:           common.NamespaceFieldName,
-		IsPartitionKey: true,
-		DataType:       schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.MaxLengthKey, Value: fmt.Sprintf("%d", paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt())},
-		},
-	})
-	if !hasIsolation {
-		t.Req.Properties = append(t.Req.Properties, &commonpb.KeyValuePair{
-			Key:   common.PartitionKeyIsolationKey,
-			Value: "true",
-		})
-	}
-	mlog.Info(ctx, "added namespace field",
-		mlog.String("collectionName", t.Req.CollectionName),
-		mlog.String("fieldName", common.NamespaceFieldName))
-	return nil
-}
-
-func hasIsolationProperty(props ...*commonpb.KeyValuePair) bool {
-	for _, p := range props {
-		if p.GetKey() == common.PartitionKeyIsolationKey {
-			return true
-		}
-	}
-	return false
-}
-
 func (t *createCollectionTask) appendSysFields(schema *schemapb.CollectionSchema) {
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
 		FieldID:      int64(RowIDField),
@@ -661,7 +580,12 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	// if schema comes from restore snapshot or preserve_field_ids=true
 	preservedDynamicFieldID := int64(-1)
 	var preservedMilvusTableDynamicField *schemapb.FieldSchema
-	preservedNamespaceFieldID := int64(-1)
+	if t.body.CollectionSchema.GetEnableNamespace() {
+		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
+	}
+	if err := common.RejectNamespaceProperties(t.Req.GetProperties()); err != nil {
+		return err
+	}
 	if !t.preserveFieldID && typeutil.NewStorageColumnResolver(t.body.CollectionSchema).IsMilvusTable() {
 		fields := make([]*schemapb.FieldSchema, 0, len(t.body.CollectionSchema.Fields))
 		for _, field := range t.body.CollectionSchema.Fields {
@@ -691,10 +615,6 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 				}
 				continue
 			}
-			if field.GetName() == NamespaceFieldName {
-				preservedNamespaceFieldID = field.GetFieldID()
-				continue
-			}
 			if field.GetName() == TimeStampFieldName || field.GetName() == RowIDFieldName {
 				continue
 			}
@@ -708,38 +628,20 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	}
 
 	t.appendConsistecyLevel()
-	if err := t.appendNamespaceShardingEnabled(); err != nil {
-		return err
-	}
 	if preservedMilvusTableDynamicField != nil && t.body.CollectionSchema.GetEnableDynamicField() {
 		// Refresh compares the full source definition, including field parameters.
 		t.body.CollectionSchema.Fields = append(t.body.CollectionSchema.Fields, preservedMilvusTableDynamicField)
 	} else {
 		t.appendDynamicField(ctx, t.body.CollectionSchema)
 	}
-	if err := common.ValidateNamespaceMode(t.Req.GetProperties()...); err != nil {
-		return err
-	}
-	if err := t.handleNamespaceField(ctx, t.body.CollectionSchema); err != nil {
-		return err
-	}
 
 	if t.preserveFieldID {
 		// cause dynamic field is system field without internal id allocation
 		// we need to restore its field id here
-		namespaceCreated := false
 		for _, field := range t.body.CollectionSchema.Fields {
 			if field.GetName() == MetaFieldName {
 				field.FieldID = preservedDynamicFieldID
 			}
-
-			if field.GetName() == NamespaceFieldName {
-				namespaceCreated = true
-				field.FieldID = preservedNamespaceFieldID
-			}
-		}
-		if err := checkPreservedNamespaceFieldID(namespaceCreated, preservedNamespaceFieldID); err != nil {
-			return err
 		}
 		if err := resolvePreservedFunctionFieldIDs(t.body.CollectionSchema); err != nil {
 			return err
