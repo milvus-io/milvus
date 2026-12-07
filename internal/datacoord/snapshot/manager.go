@@ -834,7 +834,6 @@ func (sm *Manager) RestoreExternalSnapshot(
 	snapshotData, err := sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 		ctx,
 		resolved.ForeignCM,
-		resolved.ForeignStorageConfig,
 		snapshotS3Location,
 		true,
 	)
@@ -1331,7 +1330,6 @@ func (sm *Manager) restoreData(
 		snapshotData, err = sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 			ctx,
 			resolved.ForeignCM,
-			resolved.ForeignStorageConfig,
 			snapshotS3Location,
 			true,
 		)

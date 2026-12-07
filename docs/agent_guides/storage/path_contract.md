@@ -172,11 +172,10 @@ owns bundle layouts, credentials and relocation.
   entry points. Relocating self-contained bundles rebases their root; referenced
   snapshots retain original paths.
 - Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
-  PB delta/stats/BM25 supplements, never a segment-directory walk. Export
-  selects vector/scalar index artifacts from Avro IndexFiles alone (including an
-  empty inventory); non-external Restore retains manifest index fallback when
-  Avro IndexFiles is empty and ManifestHasIndex is not false. Missing
-  references/read failures fail closed; they do not enable LIST fallback.
+  PB delta/stats/BM25 supplements, never a segment-directory walk. Export and
+  Restore select vector/scalar index artifacts from Avro IndexFiles alone
+  (including an empty inventory). Missing references/read failures fail closed;
+  they do not enable LIST fallback.
 - Validate raw external URI ownership before key deduplication. Destination
   keys remain literal. Per-segment source/destination conflicts fail before that
   segment writes; there is no task/job-wide preparation barrier.

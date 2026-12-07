@@ -21,7 +21,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -975,7 +974,6 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 	ctx context.Context,
 	cm storage.ChunkManager,
-	storageConfig *indexpb.StorageConfig,
 	snapshotS3Location string,
 	includeSegments bool,
 ) (*snapshotstorage.SnapshotData, error) {

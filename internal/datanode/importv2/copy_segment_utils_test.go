@@ -3342,12 +3342,12 @@ func TestCopySegmentTask_NativeReferenceValidationBeforeWrites(t *testing.T) {
 				}
 				return files, nil
 			}).Build().UnPatch()
-			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, error) {
 				commits.Add(1)
 				if source.SegmentId == 444 {
 					invalidCommits.Add(1)
 				}
-				return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil, nil
+				return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil
 			}).Build().UnPatch()
 			targetStore := newCopySegmentCopierMock(t, func(_ context.Context, _, source, _, _ string) error {
 				copies.Add(1)

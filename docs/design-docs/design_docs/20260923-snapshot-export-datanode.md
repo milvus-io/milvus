@@ -116,11 +116,8 @@ Neither directory objects nor other native revisions are discovered by LIST;
 read failures never fall back to LIST.
 
 Avro `IndexFiles` is the complete vector/scalar index inventory for Export and
-Restore, including an empty list. `ManifestHasIndex` does not authorize native
-index discovery. Legacy external snapshots with native-only index artifacts
-receive no fallback. Native manifests may retain unselected historical index
-records whose artifacts are absent from the bundle; Restore retracts them before
-publishing selected target indexes. The bundle is a Restore input, not a native
+Restore, including an empty list. Legacy external snapshots with native-only
+index artifacts receive no fallback. The bundle is a Restore input, not a native
 manifest containing every historical index artifact.
 
 V1/V2 retain their enumeration. External Collection Restore retains enumeration
@@ -323,10 +320,8 @@ deduplicated per target segment. Copy task grouping uses
 `dataCoord.snapshot.taskSlotUsage`, and the shared
 `dataCoord.taskResource.copySegmentMemory` budget.
 
-DataNode executes segment copies using the shared node-wide copy permit channel
-and republishes copied manifest index entries via
-`republishCopiedManifestIndexes`. DataCoord retains its baseline segment
-registration, target-manifest readback verification, index installation, and
+DataNode executes segment copies using the shared node-wide copy permit channel.
+DataCoord retains its baseline segment registration, index installation, and
 metadata publication flow.
 
 ## Cleanup and verification limits
@@ -353,10 +348,8 @@ Key implementation entry points:
 - `internal/datacoord/copysegment/{task,job}.go`
 
 
-Summary-mode snapshots store selected BuildIDs globally. Each copy task reads
-only its assigned segment range, resolves deferred manifest indexes per segment
-via `ResolveSnapshotShardIndexFiles`, and reports the accounted BuildIDs in
-`SnapshotExportCopyResponse.resolved_build_ids`. DataCoord verifies in
-`FinalizeSnapshotExport` that the union across all shards has no duplicates and
-covers every global BuildID before publishing `metadata.json`. This preserves
-strict O(N) metadata I/O and memory across shards.
+Each copy task reads only its assigned segment range, excludes retired physical
+JSON flat index artifacts without mutating the source snapshot, and reports
+excluded BuildIDs in `SnapshotExportCopyResponse.retired_build_ids` so DataCoord
+omits them from exported `metadata.json`. This preserves strict O(N) metadata
+I/O and memory across shards.

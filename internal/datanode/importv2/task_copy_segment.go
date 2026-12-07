@@ -349,8 +349,7 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
-		result, created, err := completeSegmentCopy(ctx, source, targets[i], plan)
-		createdFiles[i] = append(createdFiles[i], created...)
+		result, err := completeSegmentCopy(ctx, source, targets[i], plan)
 		if err == nil {
 			results[i] = result
 		}
@@ -358,7 +357,7 @@ func (t *CopySegmentTask) copySegments() error {
 	})
 	// Publish once after draining: TaskManager clones the whole task, including
 	// its file list. Updating per segment would repeatedly clone the whole plan's
-	// cleanup list. Failed completion still publishes every confirmed new manifest.
+	// cleanup list.
 	actions := make([]UpdateAction, 0, len(sources)+1)
 	var created []string
 	for i, result := range results {

@@ -330,11 +330,11 @@ func TestCopySegmentTask_CopySegmentsAllowsManifestOnlyStorageV3(t *testing.T) {
 	req := &datapb.CopySegmentRequest{TaskID: 1, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target}}
 	defer mockey.Mock(prepareSegmentCopy).Return(&segmentCopyPlan{mappings: map[string]string{}}, nil).Build().UnPatch()
 	var called bool
-	defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, gotSource *datapb.CopySegmentSource, gotTarget *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+	defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, gotSource *datapb.CopySegmentSource, gotTarget *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, error) {
 		called = true
 		assert.Same(t, source, gotSource)
 		assert.Same(t, target, gotTarget)
-		return &datapb.CopySegmentResult{SegmentId: 2}, nil, nil
+		return &datapb.CopySegmentResult{SegmentId: 2}, nil
 	}).Build().UnPatch()
 	task := NewCopySegmentTask(context.Background(), make(chan struct{}, 2), req, manager, nil, nil, nil, newCopySegmentCopierMock(t, nil), "", "", taskcommon.Resource{})
 	manager.Add(task)
@@ -454,11 +454,11 @@ func TestCopySegmentTaskExecute_FailureWaitsForAllWorkers(t *testing.T) {
 				return nil
 			})
 			if phase == "finalization" {
-				defer mockey.Mock(completeSegmentCopy).To(func(ctx context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+				defer mockey.Mock(completeSegmentCopy).To(func(ctx context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, error) {
 					if err := finish(ctx, source.SegmentId == 333); err != nil {
-						return nil, nil, err
+						return nil, err
 					}
-					return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, []string{"late/manifest"}, nil
+					return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil
 				}).Build().UnPatch()
 			}
 			task, current := newRunningCopyTaskFixture(t, ctx, make(chan struct{}, 2), copyBatchRequestForTest(), targetStore)
@@ -475,7 +475,7 @@ func TestCopySegmentTaskExecute_FailureWaitsForAllWorkers(t *testing.T) {
 			assert.Equal(t, datapb.ImportTaskStateV2_Failed, latest.GetState())
 			expected := []string{"files/insert_log/200/20/777/1/10002"}
 			if phase == "finalization" {
-				expected = append(expected, "files/insert_log/200/20/666/1/10001", "late/manifest")
+				expected = append(expected, "files/insert_log/200/20/666/1/10001")
 			}
 			assert.ElementsMatch(t, expected, latest.copiedFiles)
 		})
@@ -891,11 +891,11 @@ func TestCopySegmentTask_SegmentPipeline(t *testing.T) {
 			}).Build().UnPatch()
 			var copies atomic.Int64
 			targetStore := newCopySegmentCopierMock(t, func(context.Context, string, string, string, string) error { copies.Add(1); return nil })
-			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, error) {
 				if source.SegmentId == 333 {
 					close(firstCompleted)
 				}
-				return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil, nil
+				return &datapb.CopySegmentResult{SegmentId: target.SegmentId}, nil
 			}).Build().UnPatch()
 			permits := make(chan struct{}, 1)
 			task, current := newRunningCopyTaskFixture(t, ctx, permits, copyBatchRequestForTest(), targetStore)

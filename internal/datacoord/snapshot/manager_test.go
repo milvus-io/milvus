@@ -5760,14 +5760,12 @@ func TestRestoreExternalSnapshot_BroadcastCarriesExternalSpec(t *testing.T) {
 			_ *SnapshotMeta,
 			_ context.Context,
 			gotCM storage.ChunkManager,
-			gotStorageConfig *indexpb.StorageConfig,
 			gotURI string,
 			includeSegments bool,
 		) (*snapshotstorage.SnapshotData, error) {
 			assert.Same(t, sourceCM, gotCM)
 			assert.Equal(t, snapshotURI, gotURI)
 			assert.True(t, includeSegments)
-			assert.Same(t, foreignStorageConfig, gotStorageConfig)
 			return snapshotData, nil
 		}).Build()
 	defer mockReadExternal.UnPatch()
@@ -5877,7 +5875,6 @@ func TestRestoreExternalSnapshot_RejectsExistingTargetUnderNameLock(t *testing.T
 			_ *SnapshotMeta,
 			_ context.Context,
 			_ storage.ChunkManager,
-			_ *indexpb.StorageConfig,
 			_ string,
 			_ bool,
 		) (*snapshotstorage.SnapshotData, error) {

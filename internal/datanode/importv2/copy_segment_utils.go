@@ -267,8 +267,8 @@ func collectSegmentFiles(
 				files.InsertBinlogs = append(files.InsertBinlogs, ref.Path)
 			}
 		}
-		// The request carries the authoritative Avro index list. Native entries
-		// are retained only for retraction, never added to the copy inventory.
+		// The request carries the authoritative Avro index list; native manifest
+		// entries are not added to the copy inventory.
 		files.VectorScalarIndex = extractIndexFiles(source.GetIndexFiles())
 		return files, nil
 	}
@@ -303,7 +303,7 @@ func collectSegmentFiles(
 
 		// Empty file list is OK for V3 — segment may have only deltas and no insert binlogs
 		files.InsertBinlogs = allFiles
-		mlog.Info(context.TODO(), "collected InsertBinlogs from manifest",
+		mlog.Info(ctx, "collected InsertBinlogs from manifest",
 			mlog.String("basePath", basePath),
 			mlog.Int("fileCount", len(allFiles)),
 			mlog.Int64("storageVersion", source.GetStorageVersion()))
@@ -318,14 +318,14 @@ func collectSegmentFiles(
 			// Manifest::ToAbsolutePaths expands entries against the manifest
 			// base, which is already the complete ChunkManager key.
 			files.LobFiles = lobFileInfosToPaths(lobFileInfos)
-			mlog.Info(context.TODO(), "collected LOB files from segment manifest",
+			mlog.Info(ctx, "collected LOB files from segment manifest",
 				mlog.String("manifestPath", manifestPath),
 				mlog.Int("lobFileCount", len(files.LobFiles)))
 		}
 	} else {
 		// StorageV1/V2: use pb paths (traditional non-packed format)
 		files.InsertBinlogs = extractFromPb(source.GetInsertBinlogs())
-		mlog.Info(context.TODO(), "using InsertBinlogs from pb",
+		mlog.Info(ctx, "using InsertBinlogs from pb",
 			mlog.Int("fileCount", len(files.InsertBinlogs)),
 			mlog.Int64("storageVersion", source.GetStorageVersion()))
 	}
@@ -496,16 +496,14 @@ func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapsh
 }
 
 // completeSegmentCopy builds Restore metadata only after all physical copies finish.
-// Newly committed manifest revisions are returned separately for failure cleanup.
 func completeSegmentCopy(ctx context.Context,
 	source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, plan *segmentCopyPlan,
-) (*datapb.CopySegmentResult, []string, error) {
+) (*datapb.CopySegmentResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	mappings := plan.mappings
 	useManifest := source.GetStorageVersion() >= storage.StorageV3
-	var createdFiles []string
 	// Step 1: When manifest is used (StorageV3+), physical paths were
 	// collected from the manifest, but generateSegmentInfoFromSource still
 	// needs mappings for the protobuf paths (which for V3 are summaries whose
@@ -524,7 +522,7 @@ func completeSegmentCopy(ctx context.Context,
 			for _, srcPath := range logicalPaths {
 				dstPath, pathErr := generateTargetPath(srcPath, source, target)
 				if pathErr != nil {
-					return nil, createdFiles, merr.Wrapf(pathErr, "failed to generate target path for protobuf binlog %s", srcPath)
+					return nil, merr.Wrapf(pathErr, "failed to generate target path for protobuf binlog %s", srcPath)
 				}
 				mappings[srcPath] = dstPath
 			}
@@ -536,20 +534,20 @@ func completeSegmentCopy(ctx context.Context,
 	// Step 2: Build index metadata from source
 	indexInfos, textIndexInfos, jsonKeyIndexInfos, err := buildIndexInfoFromSource(source, target, mappings)
 	if err != nil {
-		return nil, createdFiles, merr.Wrap(err, "failed to build index info")
+		return nil, merr.Wrap(err, "failed to build index info")
 	}
 
 	// Step 3: Generate segment metadata with path mappings
 	segmentInfo, err := generateSegmentInfoFromSource(source, target, mappings)
 	if err != nil {
-		return nil, createdFiles, merr.Wrap(err, "failed to generate segment info")
+		return nil, merr.Wrap(err, "failed to generate segment info")
 	}
 
 	// Step 4: Compress paths
 	err = binlog.CompressBinLogs(segmentInfo.GetBinlogs(), segmentInfo.GetStatslogs(),
 		segmentInfo.GetDeltalogs(), segmentInfo.GetBm25Logs())
 	if err != nil {
-		return nil, createdFiles, merr.Wrap(err, "failed to compress binlog paths")
+		return nil, merr.Wrap(err, "failed to compress binlog paths")
 	}
 
 	// Step 5: Shorten index and JSON stats paths for the DataCoord-facing result.
@@ -581,13 +579,13 @@ func completeSegmentCopy(ctx context.Context,
 	if useManifest {
 		targetManifestPath, err := transformManifestPath(source.GetManifestPath(), source, target)
 		if err != nil {
-			return nil, createdFiles, merr.Wrap(err, "failed to transform manifest path")
+			return nil, merr.Wrap(err, "failed to transform manifest path")
 		}
 		result.ManifestPath = targetManifestPath
 	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
 		targetManifestPath, ok := mappings[source.GetManifestPath()]
 		if !ok {
-			return nil, createdFiles, merr.WrapErrDataIntegrityMsg(
+			return nil, merr.WrapErrDataIntegrityMsg(
 				"missing copied StorageV2 manifest mapping for segment %d",
 				source.GetSegmentId(),
 			)
@@ -598,7 +596,7 @@ func completeSegmentCopy(ctx context.Context,
 	mlog.Info(ctx, "copy segment and index files completed successfully",
 		mlog.Int64("importedRows", result.ImportedRows))
 
-	return result, createdFiles, nil
+	return result, nil
 }
 
 // transformFieldBinlogs transforms source FieldBinlog list to destination by replacing paths
@@ -1314,6 +1312,6 @@ func CopySegmentAndIndexFiles(
 	if err != nil {
 		return nil, copied, err
 	}
-	result, created, err := completeSegmentCopy(ctx, source, target, plan)
-	return result, append(copied, created...), err
+	result, err := completeSegmentCopy(ctx, source, target, plan)
+	return result, copied, err
 }

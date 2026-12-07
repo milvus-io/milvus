@@ -2286,8 +2286,8 @@ message SnapshotExportCopyResponse {
   int64 copied_files = 5;
   int64 copied_bytes = 6;
   int64 total_files = 7;
-  // BuildIDs accounted for by this shard when exporting a summary-mode snapshot.
-  repeated int64 resolved_build_ids = 8;
+  // Master uses tag 8 for summary-mode snapshot resolved_build_ids.
+  reserved 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
 }
