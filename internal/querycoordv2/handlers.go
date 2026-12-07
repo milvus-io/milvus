@@ -130,7 +130,7 @@ func (s *Server) balanceSegments(ctx context.Context,
 	balancer := balance.GetGlobalBalancerFactory().GetBalancer()
 	policy := balancer.GetAssignPolicy()
 	plans := policy.AssignSegment(ctx, collectionID, segments, dstNodes, true)
-	if len(segments) > 0 && len(dstNodes) > 0 && len(plans) == 0 {
+	if len(segments) > 0 && len(plans) == 0 {
 		return merr.WrapErrServiceUnavailableMsg("no available destination node to balance segments, dstNodes=%v", dstNodes)
 	}
 	for i := range plans {
@@ -225,7 +225,7 @@ func (s *Server) balanceChannels(ctx context.Context,
 	balancer := balance.GetGlobalBalancerFactory().GetBalancer()
 	policy := balancer.GetAssignPolicy()
 	plans := policy.AssignChannel(ctx, collectionID, channels, dstNodes, true)
-	if len(channels) > 0 && len(dstNodes) > 0 && len(plans) == 0 {
+	if len(channels) > 0 && len(plans) == 0 {
 		return merr.WrapErrServiceUnavailableMsg("no available destination node to balance channels, dstNodes=%v", dstNodes)
 	}
 	for i := range plans {

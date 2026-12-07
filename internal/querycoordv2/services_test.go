@@ -1447,7 +1447,9 @@ func (suite *ServiceSuite) TestLoadBalanceRejectsPenalizedDestination() {
 	segmentID := suite.getAllSegments(collectionID)[0]
 	suite.Require().NotNil(suite.targetMgr.GetSealedSegment(ctx, collectionID, segmentID, meta.CurrentTarget))
 
-	suite.nodeMgr.MarkResourceExhaustion(dstNode, time.Minute)
+	for _, node := range nodes[1:] {
+		suite.nodeMgr.MarkResourceExhaustion(node, time.Minute)
+	}
 	policyFactory := assign.NewAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
 	policyFactoryMock := mockey.Mock(assign.GetGlobalAssignPolicyFactory).Return(policyFactory).Build()
 	defer policyFactoryMock.UnPatch()
@@ -1459,6 +1461,25 @@ func (suite *ServiceSuite) TestLoadBalanceRejectsPenalizedDestination() {
 		CollectionID:     collectionID,
 		SourceNodeIDs:    []int64{srcNode},
 		DstNodeIDs:       []int64{dstNode},
+		SealedSegmentIDs: []int64{segmentID},
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.LoadBalance(ctx, &querypb.LoadBalanceRequest{
+		CollectionID:     collectionID,
+		SourceNodeIDs:    []int64{srcNode},
+		SealedSegmentIDs: []int64{segmentID},
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.LoadBalance(ctx, &querypb.LoadBalanceRequest{
+		CollectionID:     collectionID,
+		SourceNodeIDs:    []int64{srcNode},
+		DstNodeIDs:       []int64{srcNode},
 		SealedSegmentIDs: []int64{segmentID},
 	})
 	suite.Require().NoError(err)
@@ -1502,6 +1523,7 @@ func (suite *ServiceSuite) TestLoadBalanceWithNoDstNode() {
 			suite.Len(actions, 2)
 			growAction, reduceAction := actions[0], actions[1]
 			suite.Contains(nodes, growAction.Node())
+			suite.NotEqual(srcNode, growAction.Node())
 			suite.Equal(srcNode, reduceAction.Node())
 			task.Cancel(nil)
 		}).Return(nil)
