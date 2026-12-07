@@ -74,19 +74,18 @@ func (m *fakeQVSegmentManager) Remove(_ context.Context, segmentID int64, scope 
 type fakeQVLoader struct {
 	// mu guards the recorded calls: the PK candidate load runs concurrently
 	// with the segment load.
-	mu              sync.Mutex
-	collectionID    int64
-	version         int64
-	infos           []*querypb.SegmentLoadInfo
-	segment         qvLoadedSegment
-	newCalled       bool
-	loadCalled      bool
-	reopenCalled    bool
-	loadIndexCalled bool
-	deltaCalled     bool
-	pkCalled        bool
-	finalized       bool
-	err             error
+	mu           sync.Mutex
+	collectionID int64
+	version      int64
+	infos        []*querypb.SegmentLoadInfo
+	segment      qvLoadedSegment
+	newCalled    bool
+	loadCalled   bool
+	reopenCalled bool
+	deltaCalled  bool
+	pkCalled     bool
+	finalized    bool
+	err          error
 	// Optional hooks that replace err for their call; invoked without mu held.
 	loadSegmentHook func(context.Context) error
 	pkCandidateHook func(context.Context) error

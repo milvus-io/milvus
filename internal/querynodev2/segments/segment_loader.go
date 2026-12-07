@@ -29,7 +29,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +39,6 @@ import (
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -69,11 +67,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
-)
-
-const (
-	UsedDiskMemoryRatio      = 4
-	UsedDiskMemoryRatioAisaq = 64
 )
 
 var errRetryTimerNotified = errors.New("retry timer notified")
@@ -159,7 +152,6 @@ func (r *LoadResource) IsZero() bool {
 
 type resourceEstimateFactor struct {
 	memoryUsageFactor               float64
-	memoryIndexUsageFactor          float64
 	EnableInterminSegmentIndex      bool
 	tempSegmentIndexFactor          float64
 	deltaDataExpansionFactor        float64
@@ -1192,29 +1184,6 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	return nil
 }
 
-func loadSealedSegmentFields(ctx context.Context, collection *Collection, segment *LocalSegment, fields []*datapb.FieldBinlog, rowCount int64) error {
-	runningGroup, _ := errgroup.WithContext(ctx)
-	for _, field := range fields {
-		fieldBinLog := field
-		fieldID := field.FieldID
-		runningGroup.Go(func() error {
-			return segment.LoadFieldData(ctx, fieldID, rowCount, fieldBinLog)
-		})
-	}
-	err := runningGroup.Wait()
-	if err != nil {
-		return err
-	}
-
-	mlog.Info(ctx, "load field binlogs done for sealed segment",
-		mlog.Int64("collection", segment.Collection()),
-		mlog.Int64("segment", segment.ID()),
-		mlog.Int("len(field)", len(fields)),
-		mlog.String("segmentType", segment.Type().String()))
-
-	return nil
-}
-
 func (loader *segmentLoader) loadBm25Stats(ctx context.Context, segmentID int64, stats map[int64]*storage.BM25Stats, binlogPaths map[int64][]string) error {
 	if len(binlogPaths) == 0 {
 		mlog.Info(context.TODO(), "there are no bm25 stats logs saved with segment")
@@ -1820,15 +1789,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 	return err
 }
 
-// JoinIDPath joins ids to path format.
-func JoinIDPath(ids ...int64) string {
-	idStr := make([]string, 0, len(ids))
-	for _, id := range ids {
-		idStr = append(idStr, strconv.FormatInt(id, 10))
-	}
-	return path.Join(idStr...)
-}
-
 // After introducing the caching layer's lazy loading and eviction mechanisms, most parts of a segment won't be
 // loaded into memory or disk immediately, even if the segment is marked as LOADED. This means physical resource
 // usage may be very low.
@@ -1928,7 +1888,6 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsageWithSchema(ctx c
 
 	maxFactor := resourceEstimateFactor{
 		memoryUsageFactor:           paramtable.Get().QueryNodeCfg.LoadMemoryUsageFactor.GetAsFloat(),
-		memoryIndexUsageFactor:      paramtable.Get().QueryNodeCfg.MemoryIndexLoadPredictMemoryUsageFactor.GetAsFloat(),
 		EnableInterminSegmentIndex:  paramtable.Get().QueryNodeCfg.EnableInterminSegmentIndex.GetAsBool(),
 		tempSegmentIndexFactor:      paramtable.Get().QueryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
 		deltaDataExpansionFactor:    paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
@@ -2228,15 +2187,6 @@ func deltaSourceUnchanged(current, incoming *querypb.SegmentLoadInfo) bool {
 		return result
 	}
 	return maps.Equal(sources(current), sources(incoming))
-}
-
-func getBinlogDataDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.Binlogs {
-		fieldSize += binlog.GetLogSize()
-	}
-
-	return fieldSize
 }
 
 func getBinlogDataMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
