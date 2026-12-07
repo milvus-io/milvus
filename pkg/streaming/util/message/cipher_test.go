@@ -3,13 +3,16 @@ package message
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // mockCipher is a simple mock implementation for testing
@@ -60,10 +63,84 @@ func (m *mockDecryptor) Decrypt(data []byte) ([]byte, error) {
 	return data, nil
 }
 
-func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
-	origCipher := cipher
-	t.Cleanup(func() { cipher = origCipher })
+func TestCipherProviderDecryptsOnFirstUse(t *testing.T) {
+	resetCipher(t)
+	calls := 0
+	RegisterCipherProvider(func() hook.Cipher {
+		calls++
+		return &mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+			return &mockDecryptor{decryptFunc: func([]byte) ([]byte, error) {
+				return []byte("plaintext"), nil
+			}}, nil
+		}}
+	})
+	require.Zero(t, calls)
 
+	plain := &messageImpl{payload: []byte("plain payload")}
+	payload, err := plain.decodePayload(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, plain.payload, payload)
+	require.Zero(t, calls)
+
+	header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10})
+	require.NoError(t, err)
+	encrypted := &messageImpl{payload: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
+	payload, err = encrypted.decodePayload(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("plaintext"), payload)
+	require.Equal(t, 1, calls)
+}
+
+func resetCipher(t *testing.T) {
+	t.Helper()
+	previous := cipherProvider.Swap(nil)
+	t.Cleanup(func() { cipherProvider.Store(previous) })
+}
+
+func TestCipherRegistration(t *testing.T) {
+	t.Run("concurrent first lookup", func(t *testing.T) {
+		resetCipher(t)
+		c := &mockCipher{}
+		calls := 0
+		RegisterCipherProvider(func() hook.Cipher {
+			calls++
+			return c
+		})
+		RegisterCipher(&mockCipher{})
+		require.Zero(t, calls)
+
+		var readers sync.WaitGroup
+		for range 16 {
+			readers.Go(func() {
+				assert.Same(t, c, mustGetCipher())
+			})
+		}
+		readers.Wait()
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("nil cipher", func(t *testing.T) {
+		resetCipher(t)
+		RegisterCipherProvider(func() hook.Cipher { return nil })
+		c, err := getCipher()
+		require.Nil(t, c)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "cipher not registered")
+		require.PanicsWithValue(t, "cipher not registered", func() { mustGetCipher() })
+	})
+
+	t.Run("direct registration", func(t *testing.T) {
+		resetCipher(t)
+		c := &mockCipher{}
+		RegisterCipher(c)
+		RegisterCipherProvider(func() hook.Cipher { return nil })
+		got, err := getCipher()
+		require.NoError(t, err)
+		require.Same(t, c, got)
+	})
+}
+
+func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 	encodedHeader, err := EncodeProto(&messagespb.CipherHeader{
 		EzId:         1,
 		CollectionId: 10,
@@ -78,25 +155,27 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 	}
 
 	t.Run("cipher unavailable", func(t *testing.T) {
-		cipher = nil
+		resetCipher(t)
 		_, err := msg.decodePayload(context.Background())
 		assert.ErrorContains(t, err, "cipher not registered")
 	})
 
 	t.Run("get decryptor", func(t *testing.T) {
+		resetCipher(t)
 		expected := errors.New("decryptor unavailable")
-		cipher = &mockCipher{
+		RegisterCipher(&mockCipher{
 			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
 				return nil, expected
 			},
-		}
+		})
 		_, err := msg.decodePayload(context.Background())
 		assert.ErrorIs(t, err, expected)
 	})
 
 	t.Run("decrypt", func(t *testing.T) {
+		resetCipher(t)
 		expected := errors.New("decrypt failed")
-		cipher = &mockCipher{
+		RegisterCipher(&mockCipher{
 			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
 				return &mockDecryptor{
 					decryptFunc: func([]byte) ([]byte, error) {
@@ -104,19 +183,20 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 					},
 				}, nil
 			},
-		}
+		})
 		_, err := msg.decodePayload(context.Background())
 		assert.ErrorIs(t, err, expected)
 	})
 
 	t.Run("context canceled during retry", func(t *testing.T) {
+		resetCipher(t)
 		ctx, cancel := context.WithCancel(context.Background())
-		cipher = &mockCipher{
+		RegisterCipher(&mockCipher{
 			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
 				cancel()
 				return nil, ErrKmsKeyInvalid
 			},
-		}
+		})
 		_, err := msg.decodePayload(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
