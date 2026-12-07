@@ -92,13 +92,25 @@ func (c *cipherConfig) Reset(key string) error {
 
 func (c *cipherConfig) GetAll() map[string]string {
 	configs := c.cipherBase.mgr.GetConfigs()
-	// Runtime overrides are stored without dots. Give the plugin its public
-	// key for either configured spelling, leaving its default alone when unset.
-	period := &c.UpdatePeriodInMinutes
-	for _, key := range append([]string{period.Key}, period.FallbackKeys...) {
-		if value, err := c.cipherBase.Load(key); err == nil {
-			configs[period.Key] = value
-			break
+	// Runtime overrides are stored without dots, and some keys have legacy
+	// fallback spellings. Project every explicitly configured cipher param
+	// under its canonical dotted key while leaving unset items omitted.
+	items := []*ParamItem{
+		&c.SoPathGo,
+		&c.SoPathCpp,
+		&c.DefaultRootKey,
+		&c.KmsAwsRoleARN,
+		&c.KmsAwsExternalID,
+		&c.RotationPeriodInHours,
+		&c.UpdatePeriodInMinutes,
+		&c.EnableDiskEncryption,
+	}
+	for _, item := range items {
+		for _, key := range append([]string{item.Key}, item.FallbackKeys...) {
+			if value, err := c.cipherBase.Load(key); err == nil {
+				configs[item.Key] = value
+				break
+			}
 		}
 	}
 	return configs

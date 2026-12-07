@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/http/healthz"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	internalmetrics "github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -213,6 +214,10 @@ func (mr *MilvusRoles) runDataNode(ctx context.Context, localMsg bool) *conc.Fut
 
 func (mr *MilvusRoles) runCDC(ctx context.Context, localMsg bool) *conc.Future[component] {
 	return runComponent(ctx, localMsg, components.NewCDC, metrics.RegisterCDC)
+}
+
+func (mr *MilvusRoles) shouldInitCipherAtStartup() bool {
+	return mr.Local || mr.EnableQueryNode || mr.EnableStreamingNode || mr.EnableProxy || mr.EnableDataNode
 }
 
 // waitForAllComponentsReady waits for all components to be ready.
@@ -481,6 +486,13 @@ func (mr *MilvusRoles) Run() error {
 				log.Warn("release streaming service failed", zap.Error(err))
 			}
 		}()
+	}
+
+	if mr.shouldInitCipherAtStartup() {
+		// Initialize cipher before starting any component so disk encryption
+		// mounts localStorage.path ahead of component I/O and Proxy fails fast
+		// on invalid cipher config, while pure standby MixCoord stays lazy.
+		hookutil.InitOnceCipher()
 	}
 
 	local := mr.Local
