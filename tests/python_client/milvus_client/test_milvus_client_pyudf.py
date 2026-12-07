@@ -1272,7 +1272,6 @@ def create_udf(context):
             segments = client.list_loaded_segments(name)
             assert segments and all(s.state == SegmentState.Sealed for s in segments), segments
             assert sum(s.num_rows for s in segments) == 1, segments
-            persistent_ids = {s.segment_id for s in client.list_persistent_segments(name)}
             chain = self._pyudf_chain(resource)
             control = self._search_with_synced_resource(client, name, chain)
             assert [h["id"] for h in control[0]] == [1]
@@ -1286,7 +1285,6 @@ def create_udf(context):
             assert [h["id"] for h in control[0]] == [2, 1]
             assert [h["distance"] for h in control[0]] == pytest.approx([40, 20])
             assert [self._hit_field(h, "ts") for h in control[0]] == [20, 10]
-            assert {s.segment_id for s in client.list_persistent_segments(name)} == persistent_ids
             plain, _ = self.search(
                 client,
                 name,
@@ -1301,6 +1299,8 @@ def create_udf(context):
             # Scalar-only output preserves the reduction path that loses PK metadata.
             empty = self._search_with_synced_resource(client, name, chain, filter="ts % 10 == 1")
             assert len(empty) == 1 and len(empty[0]) == 0
+            sealed = self._search_with_synced_resource(client, name, chain, ignore_growing=True)
+            assert [h["id"] for h in sealed[0]] == [1]
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("output", ["$id", "$group_size"], ids=["id", "group_size"])
