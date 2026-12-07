@@ -33,8 +33,8 @@
 #include "milvus-storage/common/extend_status.h"
 #include "segcore/Utils.h"
 #include "segcore/storagev2translator/AsyncLoadException.h"
-#include "storage/AsyncLoadExecutor.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadScheduling.h"
+#include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadAdmissionController.h"
 
@@ -92,14 +92,6 @@ class WindowFailureState {
     folly::CancellationSource cancellation_source_;
 };
 
-// Maps load priority to the load admission class.
-[[nodiscard]] constexpr storage::LoadAdmissionPriority
-AdmissionPriority(const milvus::proto::common::LoadPriority priority) noexcept {
-    return priority == milvus::proto::common::LoadPriority::LOW
-               ? storage::LoadAdmissionPriority::Low
-               : storage::LoadAdmissionPriority::High;
-}
-
 // Throws FollyCancel when a pipeline phase observes cancellation.
 void
 CheckCancellationToken(const folly::CancellationToken& cancellation_token,
@@ -147,13 +139,14 @@ FinalizeWindow(const int64_t segment_id,
 // transient-memory lease until all Arrow-backed buffers are released.
 folly::coro::Task<void>
 FinalizeWindowAsync(const int64_t segment_id,
-                    folly::CancellationToken cancellation_token,
                     AsyncReadWindow window,
                     std::shared_ptr<const CellReadCallback> consume_cell,
                     storage::LoadAdmissionLease lease,
                     RecordBatches batches,
                     std::shared_ptr<WindowFailureState> failure_state) {
     try {
+        const auto& cancellation_token =
+            co_await folly::coro::co_current_cancellation_token;
         (void)lease;
         FinalizeWindow(segment_id,
                        cancellation_token,
@@ -179,9 +172,10 @@ LoadWindowAsync(const int64_t segment_id,
                 std::function<folly::Executor::KeepAlive<>()>
                     finalization_executor_provider,
                 const milvus::proto::common::LoadPriority load_priority,
-                folly::CancellationToken cancellation_token,
                 std::shared_ptr<WindowFailureState> failure_state) {
     try {
+        const auto& cancellation_token =
+            co_await folly::coro::co_current_cancellation_token;
         CheckCancellationToken(
             cancellation_token, segment_id, "AsyncLoadPipeline::admission");
 
@@ -212,10 +206,13 @@ LoadWindowAsync(const int64_t segment_id,
         }
 
         co_await folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(std::move(finalization_executor),
-                                              load_priority),
+            storage::ResolveLoadExecutor(
+                std::move(finalization_executor),
+                storage::ResolveLoadSchedulingPriority(
+                    co_await folly::coro::co_current_executor, load_priority),
+                storage::GetLoadSequence(
+                    co_await folly::coro::co_current_executor)),
             FinalizeWindowAsync(segment_id,
-                                cancellation_token,
                                 std::move(window),
                                 std::move(consume_cell),
                                 std::move(lease),
@@ -242,7 +239,7 @@ ReadCellsAsyncImpl(
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
     const milvus::proto::common::LoadPriority load_priority,
-    const storage::LoadAdmissionPriority admission_priority,
+    const storage::LoadSchedulingPriority admission_priority,
     folly::CancellationToken context_cancellation_token) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -267,24 +264,27 @@ ReadCellsAsyncImpl(
                    cell.file_idx);
     }
 
-    const auto effective_read_window_bytes = read_window_bytes.value_or(
-        static_cast<size_t>(StorageV2AsyncLoadReadWindowSizeBytes()));
+    const auto effective_read_window_bytes =
+        read_window_bytes.value_or(static_cast<size_t>(
+            milvus::storage::LoadFieldDataReadWindowSizeBytes()));
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
     auto& admission = storage::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
-        admission_priority == storage::LoadAdmissionPriority::High ? "high"
-                                                                   : "low";
+        admission_priority == storage::LoadSchedulingPriority::Urgent ? "urgent"
+        : admission_priority == storage::LoadSchedulingPriority::High ? "high"
+                                                                      : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "
-        "priority={})",
+        "priority={}, sequence_id={})",
         segment_id,
         cells.size(),
         windows.size(),
         effective_read_window_bytes >> 20,
         admission.CapacityBytes() >> 20,
         admission.CapacitySlots(),
-        priority_name);
+        priority_name,
+        storage::GetLoadSequence(work_executor.get()));
     const auto shared_consumer =
         std::make_shared<CellReadCallback>(std::move(consume_cell));
     const auto window_failure_state = std::make_shared<WindowFailureState>();
@@ -305,10 +305,11 @@ ReadCellsAsyncImpl(
                     windows[i].budget_bytes,
                     priority_name);
             }
-            auto lease =
-                co_await admission.AcquireAsync({windows[i].budget_bytes, 1},
-                                                admission_priority,
-                                                window_cancellation_token);
+            auto lease = co_await admission.AcquireAsync(
+                {windows[i].budget_bytes, 1},
+                admission_priority,
+                window_cancellation_token,
+                storage::GetLoadSequence(work_executor.get()));
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -336,7 +337,6 @@ ReadCellsAsyncImpl(
                                     std::move(lease),
                                     finalization_executor_provider,
                                     load_priority,
-                                    window_cancellation_token,
                                     window_failure_state))));
         }
     } catch (...) {
@@ -446,12 +446,12 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                CellReadCallback consume_cell,
                AsyncLoadPipelineOptions options) {
     try {
-        auto executor_keep_alive = storage::ResolveAsyncLoadExecutor(
-            std::move(options.executor), options.load_priority);
+        auto executor_keep_alive = storage::ResolveLoadExecutor(
+            std::move(options.executor), ctx, options.load_priority);
         auto finalization_executor_provider =
             std::move(options.finalization_executor_provider);
-        const auto admission_priority =
-            AdmissionPriority(options.load_priority);
+        const auto admission_priority = storage::ResolveLoadSchedulingPriority(
+            executor_keep_alive.get(), options.load_priority);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
 

@@ -60,6 +60,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -577,7 +578,7 @@ func (f *legacyLocalPackedFixture) AssertReadable(t *testing.T, manifest, expect
 	}
 	require.Equal(t, f.pks, gotPKs)
 
-	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(100)
+	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)
 	require.Equal(t, []string{filepath.Join(base, "_stats/bloom_filter.100/42")}, statsPaths)
 	statsBytes, err := f.Cm.Read(context.Background(), statsPaths[0])
@@ -1740,7 +1741,7 @@ func NewTestGroup() *model.SegmentChangeGroup {
 	}
 }
 
-func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64, componenttypes.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	panic("patch GetQueryViewSegmentLoadInfos with mockey")
 }
 
@@ -1924,4 +1925,8 @@ func NewMetaWithDatabases(dbs ...*metacache.DatabaseInfo) *Meta {
 		metacachetest.Collections(m.MetaStore).PutDatabase(db)
 	}
 	return m
+}
+
+func (*MockMixCoord) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
 }

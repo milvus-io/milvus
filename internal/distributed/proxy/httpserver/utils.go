@@ -507,6 +507,9 @@ func printStructArrayFieldsV2(structFields []*schemapb.StructArrayFieldSchema) [
 		if len(sf.GetTypeParams()) > 0 {
 			entry[Params] = sf.GetTypeParams()
 		}
+		if sf.GetExternalField() != "" {
+			entry["externalField"] = sf.GetExternalField()
+		}
 		res = append(res, entry)
 	}
 	return res
@@ -1310,7 +1313,19 @@ func checkAndSetData(body []byte, collSchema *schemapb.CollectionSchema, partial
 					}
 					reallyData[fieldName] = result
 				case schemapb.DataType_Array:
-					// A null element has nowhere to go: an array has no
+					if field.GetElementNullable() {
+						array := gjson.Parse(dataString)
+						if !array.IsArray() {
+							return reallyDataArray, validDataMap, merr.WrapErrParameterInvalidMsg("field %s requires an array", fieldName)
+						}
+						scalar, err := parseStructSubScalars(field, field.GetElementType(), array.Array(), true, compatibilityMode)
+						if err != nil {
+							return reallyDataArray, validDataMap, err
+						}
+						reallyData[fieldName] = scalar
+						break
+					}
+					// An array without element nullability has no
 					// element-level validity, so it can only be dropped into the
 					// element's zero value. sonic already refuses one for an
 					// integer or string element, but accepts it for a boolean or
@@ -1616,6 +1631,9 @@ func schemaForPathReplaceOperands(body []byte, collSchema *schemapb.CollectionSc
 			return nil, merr.WrapErrParameterInvalidMsg("data[%d] must be a JSON object", rowIndex)
 		}
 		for _, field := range arrayFields {
+			if field.GetElementNullable() {
+				continue
+			}
 			rawValue := gjson.Get(row.Raw, field.GetName())
 			if !rawValue.Exists() || rawValue.Type == gjson.Null {
 				continue
@@ -3407,10 +3425,6 @@ func anyToColumns(rows []map[string]interface{}, validDataMap map[string][]bool,
 			IsDynamic: field.IsDynamic,
 		}
 	}
-	if len(typeutil.GetVectorFieldSchemas(sch)) == 0 && len(sch.Functions) == 0 && !partialUpdate {
-		return nil, merr.WrapErrParameterInvalidMsg("collection: %s has no vector field or functions", sch.Name)
-	}
-
 	dynamicCol := make([][]byte, 0, rowsLen)
 	fieldLen := make(map[string]int)
 	// Escape hatch for clients that relied on the previous value handling.
@@ -4353,7 +4367,11 @@ func legacyArrayValue(row *schemapb.ScalarField, enableInt64 bool) any {
 		if values := data.LongData.GetData(); len(values) > 0 {
 			inner["data"] = formatInt64(values)
 		}
-		return map[string]any{"Data": map[string]any{"LongData": inner}}
+		wrapper := map[string]any{"Data": map[string]any{"LongData": inner}}
+		if valid := typeutil.GetArrayElementValidData(row); len(valid) > 0 {
+			wrapper["valid_data"] = valid
+		}
+		return wrapper
 	case *schemapb.ScalarField_ArrayData:
 		inner := map[string]any{}
 		if elements := data.ArrayData.GetData(); len(elements) > 0 {
@@ -4402,6 +4420,10 @@ func scalarFieldToRESTAny(field *schemapb.ScalarField, enableInt64 bool) (any, e
 	// failure would widen this change beyond the serialization format it fixes.
 	if field == nil {
 		return nil, nil
+	}
+
+	if valid := typeutil.GetArrayElementValidData(field); len(valid) > 0 {
+		return expandElementValidity(scalarArrayToInterfaces(field, enableInt64), valid)
 	}
 
 	switch data := field.GetData().(type) {
@@ -5024,7 +5046,13 @@ func CheckLimiter(ctx context.Context, req interface{}, pxy types.ProxyComponent
 	metaCache := getProxyMetaCache(pxy)
 	dbID, collectionIDToPartIDs, rt, n, err := proxy.GetRequestInfo(ctx, metaCache(), request)
 	if err != nil {
-		return nil, err
+		// Failing to resolve the names in the request is not a rate limit
+		// decision. Let the request through, as the gRPC rate limit
+		// interceptor does, so that the Proxy method reports the real error
+		// (for example partition not found) instead of the caller reporting
+		// a rate limit rejection.
+		mlog.Warn(ctx, "failed to get request info when check limiter", mlog.Err(err))
+		return nil, nil
 	}
 	if n == 0 {
 		return nil, nil

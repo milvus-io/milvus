@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -28,6 +29,9 @@ type Client interface {
 // LegacyClient returns batch results or the final ReduceStream.
 // Errors are business merr errors; ViewError and StreamingError remain internal.
 type LegacyClient interface {
+	// HasAvailableReplicas waits for replica discovery and checks that every VChannel has a candidate.
+	HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error)
+
 	// Statistics uses the outer BarrierMVCC; zero selects ordinary Strong sampling.
 	Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error)
 
@@ -127,6 +131,20 @@ type legacyClient struct {
 	shardResolver resolver.ShardResolver
 }
 
+func (c *legacyClient) HasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
+	for _, channel := range vchannels {
+		route, err := c.shardClient.replicas.route(channel)
+		if err != nil {
+			return false, ToMilvusError(err)
+		}
+		available, err := route.hasAvailableReplica(ctx)
+		if err != nil || !available {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func NewLegacyViewQueryClient(
 	cfg ViewQueryClientConfig,
 	queryPlanClient QueryPlanClient,
@@ -149,6 +167,7 @@ func newLegacyClient(
 	}
 	shardClient := newShardViewQueryClient(cfg.MaxRetries, queryPlanClient, queryServiceClient)
 	shardClient.queryHook = cfg.QueryHook
+	shardClient.selectionConfig = cfg.ReplicaSelection
 	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
 	return &legacyClient{
 		shardClient:   shardClient,
@@ -163,6 +182,7 @@ func (c *legacyClient) MaxRetries() int {
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
+		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 
@@ -324,6 +344,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return c.queryRetainedPlans(ctx, req)
 	}
 	if req.AllowStreaming {
+		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)

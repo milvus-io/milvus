@@ -581,7 +581,9 @@ func (m *blockingQueryRuntimeModule) Prepare(ctx context.Context, _ walview.VCha
 	return ctx.Err()
 }
 
-func (*blockingQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
+func (*blockingQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
 
 func (*blockingQueryRuntimeModule) Advance(qviews.DataVersion) {}
 
@@ -611,7 +613,9 @@ func (m *gatedQueryRuntimeModule) Prepare(ctx context.Context, _ walview.VChanne
 	}
 }
 
-func (*gatedQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
+func (*gatedQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
 
 func (*gatedQueryRuntimeModule) Advance(qviews.DataVersion) {}
 
@@ -635,7 +639,9 @@ func (*versionedQueryRuntimeModule) Prepare(context.Context, walview.VChannelWAL
 	return nil
 }
 
-func (*versionedQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
+func (*versionedQueryRuntimeModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
 
 func (*versionedQueryRuntimeModule) Advance(qviews.DataVersion) {}
 

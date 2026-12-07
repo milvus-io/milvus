@@ -11,12 +11,14 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // SaveRecoverySnapshot fences every component batch and checkpoint publication
-// with the captured checkpoint value, including component-only progress.
+// with the claimed writer term, including component-only progress.
 func (rs *recoveryStorageImpl) backgroundTask() {
 	ticker := time.NewTicker(rs.cfg.persistInterval)
 	defer func() {
@@ -38,19 +40,6 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 			}
 			return
 		}
-		rs.gcSummaryStore(rs.backgroundTaskNotifier.Context())
-	}
-}
-
-// gcSummaryStore runs the WALSummary retention sweep. The sweep is cheap when
-// there is nothing to release; a failure here (e.g. object storage outage)
-// must not stall checkpoint persistence, so errors only log.
-func (rs *recoveryStorageImpl) gcSummaryStore(ctx context.Context) {
-	if rs.summaryManager == nil {
-		return
-	}
-	if err := rs.summaryManager.GCOnce(ctx); err != nil {
-		rs.Logger().Warn(context.TODO(), "failed to gc summary store", mlog.Err(err))
 	}
 }
 
@@ -87,10 +76,8 @@ func (rs *recoveryStorageImpl) persistDirtySnapshot(ctx context.Context, lvl mlo
 	if err := rs.saveRecoverySnapshot(ctx, recoverySnapshot); err != nil {
 		return err
 	}
-	// The vchannel metas are durable now: advance the summary GC positions to
-	// their materialization frontiers. Only persisted frontiers may release
-	// summary records — a crash-recovery must observe them (see
-	// VChannelRecoveryModule.markL0Materialized).
+	// Report durable materialization for backlog accounting. Summary retirement
+	// is governed independently by retained DataView frontiers.
 	if rs.summaryManager != nil {
 		for vchannel, meta := range recoverySnapshot.VChannels {
 			if frontier := meta.GetTransformMaterializedTimeTick(); frontier > 0 {
@@ -231,14 +218,15 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 	if snapshot.SalvageCheckpoint != nil {
 		recoverySnapshot.SalvageCheckpoint = snapshot.SalvageCheckpoint.IntoProto()
 	}
-	// Even component-only progress belongs to this publisher's term.
-	recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+	if snapshot.CheckpointDirty {
+		recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+	}
 	return recoverySnapshot, nil
 }
 
 func (rs *recoveryStorageImpl) saveRecoverySnapshot(ctx context.Context, snapshot *metastore.WALRecoverySnapshot) error {
 	return retryOperationWithBackoff(ctx, rs.Logger().With(mlog.String("op", "persistRecoverySnapshot")), func(ctx context.Context) error {
-		return resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+		return rs.writerCatalog.SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
 	})
 }
 
@@ -276,6 +264,9 @@ func retryOperationWithBackoff(ctx context.Context, logger *mlog.Logger, op func
 }
 
 func isRetryableRecoveryPersistError(err error) bool {
+	if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+		return false
+	}
 	if merr.IsRetryableErr(err) {
 		return true
 	}
@@ -300,4 +291,28 @@ func newBackoff() *backoff.ExponentialBackOff {
 	backoff.MaxElapsedTime = 0
 	backoff.Reset()
 	return backoff
+}
+
+// fetchDataViewRetention bounds each GC round's Coord call. An unavailable
+// frontier postpones retirement and never releases a DataView pin.
+func (rs *recoveryStorageImpl) fetchDataViewRetention(ctx context.Context) (map[string]uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	coord, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := coord.GetDataViewRetention(ctx, &datapb.GetDataViewRetentionRequest{Pchannel: rs.channel.Name})
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		return nil, err
+	}
+	if len(resp.CollectionIds) != len(resp.VchannelIndices) || len(resp.CollectionIds) != len(resp.TransformStartAfterTimeticks) {
+		return nil, merr.WrapErrServiceInternalMsg("misaligned DataView retention arrays: collections=%d, indices=%d, timeticks=%d", len(resp.CollectionIds), len(resp.VchannelIndices), len(resp.TransformStartAfterTimeticks))
+	}
+	frontiers := make(map[string]uint64, len(resp.CollectionIds))
+	for i, collectionID := range resp.CollectionIds {
+		channel := funcutil.GetVirtualChannel(rs.channel.Name, collectionID, int(resp.VchannelIndices[i]))
+		frontiers[channel] = resp.TransformStartAfterTimeticks[i]
+	}
+	return frontiers, nil
 }

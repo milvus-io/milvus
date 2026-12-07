@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/text/TextIndexLoader.h"
@@ -41,6 +41,7 @@
 #include "index/scalar/PackedDirectoryLoad.h"
 #include <array>
 #include "common/EasyAssert.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSourceUtils.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "storage/artifact/LocalFileUtils.h"
@@ -55,20 +56,11 @@
 namespace milvus::index {
 namespace {
 
-// Require an explicit row domain; text readers cannot address array elements.
-bool
-ReadRequiredRowDomain(const Config& params) {
-    if (ReadRequiredNestedParam(params, "text loader")) {
-        ThrowInfo(DataTypeInvalid,
-                  "text indexes support only the row coordinate domain");
-    }
-    return false;
-}
-
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
 struct RuntimeParams {
+    bool nested{false};
     DataType value_type{DataType::NONE};
     std::string analyzer_name;
     std::string analyzer_params;
@@ -83,7 +75,6 @@ ParseRuntimeParams(const Config& params) {
         ThrowInfo(DataTypeInvalid, "text load parameters must be an object");
     }
 
-    static_cast<void>(ReadRequiredRowDomain(params));
     const auto field_type =
         ReadDataTypeParam(params, "field_type").value_or(DataType::NONE);
     const auto value_type =
@@ -97,6 +88,7 @@ ParseRuntimeParams(const Config& params) {
                   static_cast<int>(value_type));
     }
     RuntimeParams result;
+    result.nested = ReadRequiredNestedParam(params, "text loader");
     result.value_type = field_type != DataType::NONE ? field_type : value_type;
     if (!IsStringDataType(result.value_type)) {
         ThrowInfo(DataTypeInvalid,
@@ -207,10 +199,7 @@ ReadNullOffsets(bool use_async,
     if (!has_null) {
         co_return std::make_shared<const std::vector<size_t>>();
     }
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<storage::LocalDirectory> directory;
     std::string path;
     auto read = [&]() -> std::shared_ptr<const std::vector<size_t>> {
@@ -322,10 +311,7 @@ LoadState(bool use_async,
           const storage::LoadOptions& opts,
           RuntimeParams params,
           TextLoadState& result) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto effective = ResolveLoadOptions(opts);
     const auto entries = ReadPersistedEntries(source);
 
@@ -476,7 +462,10 @@ TextIndexLoader::Load(milvus::OpContext* context,
         count = *rows;
     const auto runtime = ParseRuntimeParams(options_.params);
     const IndexMetadata metadata{
-        DeriveCaps(options_.params), Domain::Row, runtime.value_type, count};
+        ReaderCaps{.text_match = true, .nested = runtime.nested},
+        runtime.nested ? Domain::Element : Domain::Row,
+        runtime.value_type,
+        count};
     const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
     const bool use_async =
         legacy ? legacy->use_async
@@ -515,8 +504,8 @@ TextIndexLoader::LoadStorage(OpenedIndexSource& source,
 
 ReaderCaps
 TextIndexLoader::DeriveCaps(const Config& index_meta) {
-    static_cast<void>(ParseRuntimeParams(index_meta));
-    return ReaderCaps{.text_match = true};
+    const auto runtime = ParseRuntimeParams(index_meta);
+    return ReaderCaps{.text_match = true, .nested = runtime.nested};
 }
 
 folly::coro::Task<std::unique_ptr<TextIndexStorage>>
@@ -530,10 +519,7 @@ TextIndexLoader::LoadLegacyStorage(storage::FileSource& source,
         co_return MakeStorage(state, opts);
     };
     auto result = co_await folly::coro::co_awaitTry(load());
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto cleanup = [&] {
         state.engine.reset();
         state.directory.reset();
@@ -575,10 +561,7 @@ TextIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
         plan.load_context);
     AssertInfo(state != nullptr, "Text packed load context is null");
     const auto& directory = state->targets.directory;
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     size_t file_bytes = 0;
     auto local_io = [&] {

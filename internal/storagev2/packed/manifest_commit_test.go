@@ -274,7 +274,7 @@ func TestColumnGroupEntriesFromCValidatesNativeArrays(t *testing.T) {
 
 func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 	oldManifest := MarshalManifestPath("files/refresh_errors/seg1", 1)
-	for _, stage := range []string{"invalid path", "canceled", "columns", "stats", "indexes", "index path", "transaction"} {
+	for _, stage := range []string{"invalid path", "canceled", "stats", "indexes", "index path", "transaction"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -286,12 +286,6 @@ func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 				cancel()
 			}
 			failure := merr.WrapErrStorageMsg("injected %s failure", stage)
-			var columns []string
-			if stage == "columns" {
-				columns = []string{"101"}
-				patch := mockey.Mock(readManifestColumnGroupEntries).Return(nil, failure).Build()
-				defer patch.UnPatch()
-			}
 			readPatch := mockey.Mock(GetManifestStats).
 				To(func(_ string, _ *indexpb.StorageConfig, _ ...uint32) (map[string]ManifestStat, error) {
 					if stage == "stats" {
@@ -324,7 +318,7 @@ func TestRefreshMilvusTableManifestErrorsReturnEmptyResult(t *testing.T) {
 					return "", failure
 				}).Build()
 			defer commitPatch.UnPatch()
-			result, err := RefreshMilvusTableManifest(ctx, manifest, nil, nil, nil, ExternalSpecContext{}, columns, nil)
+			result, err := RefreshMilvusTableManifest(ctx, manifest, nil, nil, nil, ExternalSpecContext{}, nil)
 			switch stage {
 			case "invalid path":
 				require.ErrorIs(t, err, merr.ErrDataIntegrity)
@@ -399,7 +393,7 @@ func TestRefreshMilvusTableManifestSingleCommit(t *testing.T) {
 				newDelta := path.Join(base, "_delta/new")
 				result, err := RefreshMilvusTableManifest(context.Background(), oldManifest, []string{"pk", "ts"},
 					[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg,
-					ExternalSpecContext{MilvusTablePKMode: mode}, nil, []DeltaLogEntry{{Path: newDelta, NumEntries: 3}})
+					ExternalSpecContext{MilvusTablePKMode: mode}, []DeltaLogEntry{{Path: newDelta, NumEntries: 3}})
 				require.NoError(t, err)
 				require.Equal(t, 1, reads)
 				readPatch.UnPatch()
@@ -488,7 +482,7 @@ func TestRefreshMilvusTableManifestRetainsRemoteIndexPaths(t *testing.T) {
 			defer commitPatch.UnPatch()
 			// Keep path validation real: invalid retained entries must fail before
 			// opening a transaction, rather than escaping _index through "..".
-			result, err := RefreshMilvusTableManifest(context.Background(), oldManifest, nil, nil, nil, ExternalSpecContext{}, nil, nil)
+			result, err := RefreshMilvusTableManifest(context.Background(), oldManifest, nil, nil, nil, ExternalSpecContext{}, nil)
 			if tc.wantErr {
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 				require.ErrorContains(t, err, "outside segment index directory")
@@ -549,7 +543,7 @@ func TestRefreshMilvusTableManifestPreparationFailureDoesNotCommit(t *testing.T)
 				defer readPatch.UnPatch()
 			}
 			result, err := RefreshMilvusTableManifest(ctx, oldManifest, []string{"pk", "ts"},
-				[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg, ExternalSpecContext{}, nil, nil)
+				[]Fragment{{FilePath: source, EndRow: 1, RowCount: 1}}, cfg, ExternalSpecContext{}, nil)
 			require.Error(t, err)
 			require.Equal(t, MilvusTableRefreshResult{}, result)
 			_, oldVersion, err := UnmarshalManifestPath(oldManifest)
@@ -702,6 +696,14 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), version,
 		"inserts + delta + stats together must bump version exactly once")
+	inventory, err := ReadManifestFiles(got, cfg)
+	require.NoError(t, err)
+	require.NotEmpty(t, inventory.ColumnFiles)
+	require.Equal(t, []string{deltaPath}, inventory.DeltaFiles)
+	require.Equal(t, []string{statPath}, inventory.StatsFiles)
+	manifestFile, err := ManifestFilePath(got)
+	require.NoError(t, err)
+	require.Equal(t, manifestFile, inventory.ManifestFile)
 }
 
 // TestCommitManifestUpdates_AddNewColumnGroups exercises the
@@ -1065,4 +1067,39 @@ func TestReadManifestColumnGroups(t *testing.T) {
 	require.Equal(t, dataPath, groups[0].Files[0].Path)
 	require.Equal(t, int64(0), groups[0].Files[0].StartIndex)
 	require.Equal(t, int64(5), groups[0].Files[0].EndIndex)
+}
+
+func TestReadManifestFilesPinnedRevision(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "insert_log/1/2/3")
+	firstStat := path.Join(base, "_stats/text/first")
+	index := indexEntry(t, base, path.Join(base, "_index/500/1"), 10, 500)
+	first, err := CommitManifestUpdates(MarshalManifestPath(base, 0), cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{firstStat}}}, Indexes: []ManifestIndexInfo{index},
+	})
+	require.NoError(t, err)
+	_, version, err := UnmarshalManifestPath(first)
+	require.NoError(t, err)
+	_, err = CommitManifestUpdates(MarshalManifestPath(base, version), cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{path.Join(base, "_stats/text/second")}}},
+	})
+	require.NoError(t, err)
+	files, err := ReadManifestFiles(first, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{firstStat}, files.StatsFiles)
+	require.Len(t, files.Indexes, 1)
+	require.Equal(t, path.Join(base, "_index/500/1"), files.Indexes[0].Path)
+	for _, descriptor := range []string{"invalid", MarshalManifestPath("", 1), MarshalManifestPath(base, ManifestLatest), MarshalManifestPath(base, 999)} {
+		_, err := ReadManifestFiles(descriptor, cfg)
+		require.Error(t, err)
+	}
+	corruptPath, err := ManifestFilePath(MarshalManifestPath(base, 99))
+	require.NoError(t, err)
+	require.NoError(t, WriteFile(cfg, corruptPath, []byte("invalid avro")))
+	_, err = ReadManifestFiles(MarshalManifestPath(base, 99), cfg)
+	require.Error(t, err)
+	empty, err := ReadManifestFiles(MarshalManifestPath(base, ManifestEarliest), cfg)
+	require.NoError(t, err)
+	require.Empty(t, empty.ManifestFile)
+	require.Empty(t, empty.ColumnFiles)
 }

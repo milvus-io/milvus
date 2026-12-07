@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
 #include <gtest/gtest.h>
 #include "monitor/Monitor.h"
@@ -68,7 +69,7 @@
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "storage/LoadAdmissionController.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/Util.h"
@@ -110,6 +111,105 @@ ManifestHasField(const milvus::test::V3SegmentTestData& test_data,
 }
 
 }  // namespace
+
+TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
+    auto schema = std::make_shared<Schema>();
+    auto field = schema->AddDebugField("value", DataType::INT64, true);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    InsertRecordGrowing record(*schema, 2);
+    auto column = record.get_column(field);
+    ASSERT_NE(column, nullptr);
+    const std::array<int64_t, 6> values{10, 11, 12, 13, 14, 15};
+    const std::array<bool, 6> valid{true, false, true, true, false, true};
+    const auto data = CreateDataArrayFrom(
+        values.data(), valid.data(), values.size(), (*schema)[field]);
+    column->WriteRange(0, values.size(), *data);
+    record.ack_responder_->AddSegment(0, 5);
+    auto cursor =
+        column->Scan(nullptr, ScanOptions::ForData(1, TargetType::Int64));
+    ASSERT_TRUE(cursor);
+    record.ack_responder_->AddSegment(5, 6);
+    ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_EQ(batch.row_id_start, 1);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_FALSE(batch.validity[0]);
+    cursor->Seek(3);
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_EQ(batch.row_id_start, 3);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_EQ(batch.values.data_as<int64_t>()[0], 13);
+    ASSERT_TRUE(cursor->Next(4, ScanReadMode::ValidityOnly, &batch));
+    EXPECT_EQ(batch.row_id_start, 4);
+    EXPECT_EQ(batch.size, 1);
+    EXPECT_TRUE(batch.values.empty());
+    EXPECT_FALSE(batch.validity[0]);
+    EXPECT_FALSE(cursor->Next(1, ScanReadMode::DataAndValidity, &batch));
+    EXPECT_THROW(cursor->Seek(6), SegcoreError);
+
+    const std::array<int32_t, 5> offsets{5, -77, 0, 1, 5};
+    TargetBitmap candidates(offsets.size(), true);
+    candidates[1] = false;
+    auto mask = candidates.view();
+    auto result =
+        column->Take(nullptr,
+                     {OffsetView::From(offsets.data(), offsets.size()),
+                      TargetType::Int64,
+                      nullptr,
+                      TakePinPolicy::Batch,
+                      &mask});
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->Get<int64_t>(0).value, 15);
+    EXPECT_EQ(result->Get<int64_t>(2).value, 10);
+    EXPECT_FALSE(result->IsValid(3));
+    EXPECT_EQ(result->Get<int64_t>(4).value, 15);
+    auto owned = result->GetOwn();
+    result.reset();
+    EXPECT_EQ(owned.values.data_as<int64_t>()[4], 15);
+    ASSERT_TRUE(owned.data_skipped);
+    EXPECT_TRUE(owned.data_skipped[1]);
+    EXPECT_FALSE(owned.validity[3]);
+
+    auto getter = column->OpenGetter<int64_t>(nullptr);
+    EXPECT_EQ(getter.Get(5), 15);
+    EXPECT_FALSE(getter.Get(1).has_value());
+}
+
+TEST(Growing, TextColumnOnlyExposesValidity) {
+    Schema schema;
+    const auto field = schema.AddDebugField("body", DataType::TEXT, true);
+    schema.set_primary_field_id(schema.AddDebugField("pk", DataType::INT64));
+    InsertRecordGrowing record(schema, 2);
+    const auto column = record.get_column(field);
+    ASSERT_TRUE(column);
+
+    // Validity reads must not dereference TEXT slots: body access belongs to LOB.
+    DataArray data;
+    auto* valid = data.mutable_scalars()->mutable_valid_data();
+    valid->Add(true);
+    valid->Add(false);
+    column->Validity()->set_data_raw(0, 2, &data, schema[field]);
+    record.ack_responder_->AddSegment(0, 2);
+
+    auto cursor =
+        column->Scan(nullptr, ScanOptions::ForData(0, TargetType::None));
+    ASSERT_TRUE(cursor);
+    ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(2, ScanReadMode::ValidityOnly, &batch));
+    EXPECT_TRUE(batch.values.empty());
+    EXPECT_TRUE(batch.validity[0]);
+    EXPECT_FALSE(batch.validity[1]);
+    const std::array<int32_t, 2> offsets{1, 0};
+    const auto rows = OffsetView::From(offsets.data(), offsets.size());
+    auto take = column->Take(nullptr, {rows, TargetType::None});
+    ASSERT_TRUE(take);
+    EXPECT_FALSE(take->IsValid(0));
+    EXPECT_TRUE(take->IsValid(1));
+    EXPECT_FALSE(
+        column->Scan(nullptr, ScanOptions::ForData(0, TargetType::StringView)));
+    EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
+}
 
 TEST(Growing, DeleteCount) {
     auto schema = std::make_shared<Schema>();
@@ -187,18 +287,18 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
  protected:
     void
     SetUp() override {
-        async_enabled_ = storagev2translator::StorageV2AsyncLoadEnabled();
+        async_enabled_ = storage::LoadAsyncReadEnabled();
         auto& admission = storage::LoadAdmissionController::GetInstance();
         bytes_ = admission.CapacityBytes();
         slots_ = admission.CapacitySlots();
-        storagev2translator::SetStorageV2AsyncLoadEnabled(GetParam());
+        storage::SetLoadAsyncReadEnabled(GetParam());
         admission.SetCapacityBytes(0);
         admission.SetCapacitySlots(0);
     }
 
     void
     TearDown() override {
-        storagev2translator::SetStorageV2AsyncLoadEnabled(async_enabled_);
+        storage::SetLoadAsyncReadEnabled(async_enabled_);
         auto& admission = storage::LoadAdmissionController::GetInstance();
         admission.SetCapacityBytes(bytes_);
         admission.SetCapacitySlots(slots_);
@@ -260,6 +360,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     load_info.set_partitionid(2);
     load_info.set_segmentid(3);
     load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
     load_info.set_num_of_rows(checkpoint_rows);
     load_info.set_manifest_path(test_data.ManifestPathJson());
     load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
@@ -270,13 +371,10 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     milvus::tracer::TraceContext trace_ctx;
     // Force multiple async windows; synchronous recovery uses the sealed batch
     // target and should merge the small groups, including the checkpoint tail.
-    const auto window_bytes =
-        storagev2translator::StorageV2AsyncLoadReadWindowSizeBytes();
-    storagev2translator::SetStorageV2AsyncLoadReadWindowSizeBytes(1);
-    auto restore_window = folly::makeGuard([&] {
-        storagev2translator::SetStorageV2AsyncLoadReadWindowSizeBytes(
-            window_bytes);
-    });
+    const auto window_bytes = storage::LoadFieldDataReadWindowSizeBytes();
+    storage::SetLoadFieldDataReadWindowSizeBytes(1);
+    auto restore_window = folly::makeGuard(
+        [&] { storage::SetLoadFieldDataReadWindowSizeBytes(window_bytes); });
     const auto high_tasks =
         milvus::monitor::internal_storage_pool_task_submitted_total_high
             .Value();
@@ -286,10 +384,30 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadAdmissionPriority::High));
+            {0, 1}, storage::LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
-        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),
+        auto release_lease = folly::makeGuard([&] { lease.Release(); });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        double pending_low = 0;
+        double pending_high = 0;
+        do {
+            admission.UpdateMetrics();
+            pending_low =
+                milvus::monitor::internal_load_admission_pending_requests_low
+                    .Value();
+            pending_high =
+                milvus::monitor::internal_load_admission_pending_requests_high
+                    .Value();
+            if (pending_low + pending_high > 0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_GT(pending_low, 0);
+        EXPECT_EQ(pending_high, 0);
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         lease.Release();
         load.get();
@@ -4026,5 +4144,102 @@ TEST(Growing, InsertRejectsShortValidDataForNullableVarchar) {
         FAIL() << "expected short valid_data to be rejected";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
+    }
+}
+
+TEST(Growing, SearchIteratorV2TiePkOpContextPropagation) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto data = segcore::DataGen(schema, 5);
+    const std::array<int64_t, 5> pks = {40, 10, 30, 20, 99};
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() == pk.get()) {
+            auto* longs = fd.mutable_scalars()->mutable_long_data();
+            longs->Clear();
+            longs->mutable_data()->Add(pks.begin(), pks.end());
+        } else if (fd.field_id() == vec.get()) {
+            auto* floats = fd.mutable_vectors()->mutable_float_vector();
+            floats->clear_data();
+            for (int i = 0; i < 4; ++i) {
+                floats->add_data(1.0f);
+                floats->add_data(0.0f);
+            }
+            floats->add_data(2.0f);
+            floats->add_data(0.0f);
+        }
+    }
+
+    auto growing_base = CreateGrowingSegment(schema, empty_index_meta);
+    auto* growing = dynamic_cast<SegmentGrowingImpl*>(growing_base.get());
+    ASSERT_NE(growing, nullptr);
+    auto reserved = growing->PreInsert(5);
+    growing->Insert(reserved,
+                    5,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.SharedRaw());
+
+    auto encode_i64_pk = [](int64_t v) {
+        std::string s(8, '\0');
+        uint64_t u = static_cast<uint64_t>(v);
+        for (int i = 7; i >= 0; --i) {
+            s[i] = static_cast<char>(u & 0xff);
+            u >>= 8;
+        }
+        return s;
+    };
+
+    const std::array<float, 2> query_vec = {1.0f, 0.0f};
+    folly::CancellationSource cancel_source;
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    auto run_page = [&](int64_t batch_size,
+                        std::optional<float> last_bound,
+                        std::optional<int64_t> last_pk) {
+        SearchInfo info;
+        info.field_id_ = vec;
+        info.metric_type_ = knowhere::metric::L2;
+        info.topk_ = batch_size;
+        info.round_decimal_ = -1;
+        info.active_count_ = 5;
+        info.search_params_ =
+            knowhere::Json{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2}};
+        SearchIteratorV2Info v2{"", static_cast<uint32_t>(batch_size)};
+        v2.last_bound = last_bound;
+        if (last_pk.has_value()) {
+            v2.last_primary_key = encode_i64_pk(*last_pk);
+            v2.primary_key_type = DataType::INT64;
+        }
+        info.iterator_v2_info_ = v2;
+        SearchResult result;
+        query::SearchOnGrowing(*growing,
+                               info,
+                               query_vec.data(),
+                               nullptr,
+                               1,
+                               MAX_TIMESTAMP,
+                               BitsetView{},
+                               &op_ctx,
+                               result);
+        return result;
+    };
+
+    EXPECT_EQ(run_page(2, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(run_page(2, 0.0f, 20).seg_offsets_, (std::vector<int64_t>{2, 0}));
+    EXPECT_EQ(run_page(2, 0.0f, 40).seg_offsets_,
+              (std::vector<int64_t>{4, INVALID_SEG_OFFSET}));
+    EXPECT_EQ(run_page(6, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3, 2, 0, 4, INVALID_SEG_OFFSET}));
+
+    cancel_source.requestCancellation();
+    try {
+        run_page(2, std::nullopt, std::nullopt);
+        FAIL() << "Expected SegcoreError when OpContext is cancelled";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
     }
 }

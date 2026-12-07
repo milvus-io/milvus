@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"go.uber.org/multierr"
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/quota"
+	"github.com/milvus-io/milvus/internal/util/quotasync"
 	rlinternal "github.com/milvus-io/milvus/internal/util/ratelimitutil"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -137,8 +139,11 @@ type LimiterRange struct {
 //
 // If necessary, user can also manually force to deny RW requests.
 type QuotaCenter struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	publishedRules quotasync.Publisher
+	versionedRates bool
+	localQuota     *localQuotaState
+	ctx            context.Context
+	cancel         context.CancelFunc
 
 	// clients
 	proxies  proxyutil.ProxyClientManagerInterface
@@ -150,7 +155,6 @@ type QuotaCenter struct {
 	// metrics
 	queryNodeMetrics map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics
 	dataNodeMetrics  map[UniqueID]*metricsinfo.DataNodeQuotaMetrics
-	proxyMetrics     map[UniqueID]*metricsinfo.ProxyQuotaMetrics
 	dataCoordMetrics *metricsinfo.DataCoordQuotaMetrics
 	diskMu           sync.Mutex // guards dataCoordMetrics and totalBinlogSize
 	totalBinlogSize  int64
@@ -190,6 +194,7 @@ func NewQuotaCenter(proxies proxyutil.ProxyClientManagerInterface, mixCoord type
 
 	q := &QuotaCenter{
 		ctx:                  ctx,
+		versionedRates:       Params.QuotaConfig.VersionedRatesEnabled.GetAsBool(),
 		cancel:               cancel,
 		proxies:              proxies,
 		lock:                 sync.RWMutex{},
@@ -352,11 +357,13 @@ func (q *QuotaCenter) run() {
 			err := q.collectMetrics()
 			if err != nil {
 				mlog.Warn(q.ctx, "quotaCenter collect metrics failed", mlog.Err(err))
+				q.retryPublishedRates()
 				break
 			}
 			err = q.calculateRates()
 			if err != nil {
 				mlog.Warn(q.ctx, "quotaCenter calculate rates failed", mlog.Err(err))
+				q.retryPublishedRates()
 				break
 			}
 			err = q.sendRatesToProxy()
@@ -383,11 +390,12 @@ func (q *QuotaCenter) stop() {
 func (q *QuotaCenter) clearMetrics() {
 	q.dataNodeMetrics = make(map[UniqueID]*metricsinfo.DataNodeQuotaMetrics, 0)
 	q.queryNodeMetrics = make(map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics, 0)
-	q.proxyMetrics = make(map[UniqueID]*metricsinfo.ProxyQuotaMetrics, 0)
-	q.collectionIDToDBID = typeutil.NewConcurrentMap[int64, int64]()
-	q.collections = typeutil.NewConcurrentMap[string, int64]()
 	q.dbs = typeutil.NewConcurrentMap[string, int64]()
-	q.collectionProps = make(map[int64]map[string]string)
+	if q.localQuota == nil {
+		q.collectionIDToDBID = typeutil.NewConcurrentMap[int64, int64]()
+		q.collections = typeutil.NewConcurrentMap[string, int64]()
+		q.collectionProps = make(map[int64]map[string]string)
+	}
 }
 
 func updateNumEntitiesLoaded(current map[int64]int64, qn *metricsinfo.QueryNodeCollectionMetrics) map[int64]int64 {
@@ -443,6 +451,7 @@ func (q *QuotaCenter) collectMetrics() error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
+	q.prepareLocalQuota()
 	oldDataNodes := typeutil.NewSet(lo.Keys(q.dataNodeMetrics)...)
 	oldQueryNodes := typeutil.NewSet(lo.Keys(q.queryNodeMetrics)...)
 	q.clearMetrics()
@@ -493,7 +502,7 @@ func (q *QuotaCenter) collectMetrics() error {
 		q.readableCollections = make(map[int64]map[int64][]int64, 0)
 		var rangeErr error
 		collections.Range(func(collectionID int64) bool {
-			coll, getErr := q.meta.GetCollectionByIDWithMaxTs(context.TODO(), collectionID)
+			coll, getErr := q.quotaCollection(ctx, collectionID)
 			if getErr != nil {
 				// skip limit check if the collection meta has been removed from rootcoord meta
 				return true
@@ -520,6 +529,9 @@ func (q *QuotaCenter) collectMetrics() error {
 	})
 	// get Data cluster metrics
 	group.Go(func() error {
+		if q.localQuota != nil {
+			return q.collectLocalQuotaData(ctx, oldDataNodes, numEntitiesTotalByDB, aggregateCollectionMetrics)
+		}
 		dataCoordTopology, err := getDataCoordTopology(ctx, q.mixCoord)
 		if err != nil {
 			return err
@@ -552,7 +564,7 @@ func (q *QuotaCenter) collectMetrics() error {
 		}
 
 		collections.Range(func(collectionID int64) bool {
-			coll, getErr := q.meta.GetCollectionByIDWithMaxTs(context.TODO(), collectionID)
+			coll, getErr := q.quotaCollection(ctx, collectionID)
 			if getErr != nil {
 				// skip limit check if the collection meta has been removed from rootcoord meta
 				return true
@@ -605,7 +617,7 @@ func (q *QuotaCenter) collectMetrics() error {
 			if collections.Contain(collectionID) {
 				continue
 			}
-			coll, getErr := q.meta.GetCollectionByIDWithMaxTs(context.TODO(), collectionID)
+			coll, getErr := q.quotaCollection(ctx, collectionID)
 			if getErr != nil {
 				// skip limit check if the collection meta has been removed from rootcoord meta
 				continue
@@ -613,19 +625,6 @@ func (q *QuotaCenter) collectMetrics() error {
 			q.collections.Insert(FormatCollectionKey(coll.DBID, coll.Name), collectionID)
 		}
 
-		return nil
-	})
-	// get Proxies metrics
-	group.Go(func() error {
-		ret, err := getProxyMetrics(ctx, q.proxies)
-		if err != nil {
-			return err
-		}
-		for _, proxyMetric := range ret {
-			if proxyMetric.QuotaMetrics != nil {
-				q.proxyMetrics[proxyMetric.ID] = proxyMetric.QuotaMetrics
-			}
-		}
 		return nil
 	})
 	group.Go(func() error {
@@ -757,6 +756,7 @@ func (q *QuotaCenter) forceDenyWriting(errorCode commonpb.ErrorCode, cluster boo
 				mlog.FieldCollectionID(collectionID))
 			continue
 		}
+		q.recordLocalQuotaEffect(collectionID)
 		updateLimiter(collectionLimiter, GetEarliestLimiter(), &LimiterRange{
 			RateScope:        internalpb.RateScope_Collection,
 			OpType:           dml,
@@ -783,6 +783,7 @@ func (q *QuotaCenter) forceDenyWriting(errorCode commonpb.ErrorCode, cluster boo
 					mlog.FieldPartitionID(partitionID))
 				continue
 			}
+			q.recordLocalQuotaEffect(collectionID)
 			updateLimiter(partitionLimiter, GetEarliestLimiter(), &LimiterRange{
 				RateScope:        internalpb.RateScope_Partition,
 				OpType:           dml,
@@ -799,7 +800,7 @@ func (q *QuotaCenter) forceDenyWriting(errorCode commonpb.ErrorCode, cluster boo
 		mlog.RatedWarn(q.ctx, rate.Limit(30), "QuotaCenter force to deny writing",
 			mlog.Bool("cluster", cluster),
 			mlog.Int64s("dbIDs", dbIDs),
-			mlog.Int64s("collectionIDs", collectionIDs),
+			q.quotaCollectionLogField("collectionIDs", collectionIDs),
 			mlog.Any("partitionIDs", col2partitionIDs),
 			mlog.String("errorCode", errorCode.String()),
 			mlog.String("denyReason", denyReason))
@@ -808,13 +809,23 @@ func (q *QuotaCenter) forceDenyWriting(errorCode commonpb.ErrorCode, cluster boo
 	return nil
 }
 
+// The local path can cover a large catalog in one protection event.
+func (q *QuotaCenter) quotaCollectionLogField(label string, ids []int64) mlog.Field {
+	if q.localQuota != nil {
+		return mlog.Int("collectionNum", len(ids))
+	}
+	return mlog.Int64s(label, ids)
+}
+
 // forceDenyReading sets dql rates to 0 to reject all dql requests.
 func (q *QuotaCenter) forceDenyReading(errorCode commonpb.ErrorCode, cluster bool, dbIDs []int64, denyReason string) {
 	if cluster {
 		var collectionIDs []int64
+		denied := 0
 		for dbID, collectionIDToPartIDs := range q.readableCollections {
 			for collectionID := range collectionIDToPartIDs {
 				collectionLimiter := q.rateLimiter.GetCollectionLimiters(dbID, collectionID)
+				q.recordLocalQuotaEffect(collectionID)
 				updateLimiter(collectionLimiter, GetEarliestLimiter(), &LimiterRange{
 					RateScope: internalpb.RateScope_Collection,
 					OpType:    dql,
@@ -823,12 +834,18 @@ func (q *QuotaCenter) forceDenyReading(errorCode commonpb.ErrorCode, cluster boo
 					ErrorCode: errorCode,
 					Reason:    denyReason,
 				})
-				collectionIDs = append(collectionIDs, collectionID)
+				denied++
+				if q.localQuota == nil {
+					collectionIDs = append(collectionIDs, collectionID)
+				}
 			}
 		}
-
+		collections := mlog.Int("collectionNum", denied)
+		if q.localQuota == nil {
+			collections = mlog.Int64s("collectionIDs", collectionIDs)
+		}
 		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter force to deny reading",
-			mlog.Int64s("collectionIDs", collectionIDs),
+			collections,
 			mlog.String("errorCode", errorCode.String()),
 			mlog.String("denyReason", denyReason))
 	}
@@ -856,31 +873,20 @@ func (q *QuotaCenter) forceDenyReading(errorCode commonpb.ErrorCode, cluster boo
 	}
 }
 
-// getRealTimeRate return real time rate in Proxy.
-func (q *QuotaCenter) getRealTimeRate(label string) float64 {
-	var rate float64
-	for _, metric := range q.proxyMetrics {
-		for _, r := range metric.Rms {
-			if r.Label == label {
-				rate += r.Rate
-				break
-			}
-		}
-	}
-	return rate
-}
-
-// guaranteeMinRate make sure the rate will not be less than the min rate.
-func (q *QuotaCenter) guaranteeMinRate(minRate float64, rt internalpb.RateType, rln *rlinternal.RateLimiterNode) {
+// guaranteeMinRate make sure the rate will not be less than the min rate,
+// and reports whether it raised the rate.
+func (q *QuotaCenter) guaranteeMinRate(minRate float64, rt internalpb.RateType, rln *rlinternal.RateLimiterNode) bool {
 	v, ok := rln.GetLimiters().Get(rt)
 	if ok && minRate > 0 && v.Limit() < Limit(minRate) {
 		v.SetLimit(Limit(minRate))
+		return true
 	}
+	return false
 }
 
 func (q *QuotaCenter) getDenyReadingDBs() map[int64]struct{} {
 	dbIDs := make(map[int64]struct{})
-	for _, dbID := range lo.Uniq(q.collectionIDToDBID.Values()) {
+	for _, dbID := range q.quotaDatabaseIDs() {
 		if db, err := q.meta.GetDatabaseByID(q.ctx, dbID, typeutil.MaxTimestamp); err == nil {
 			if v := db.GetProperty(common.DatabaseForceDenyReadingKey); v != "" {
 				if dbForceDenyReadingEnabled, err := strconv.ParseBool(v); err == nil {
@@ -914,7 +920,7 @@ func (q *QuotaCenter) calculateReadRates() error {
 
 func (q *QuotaCenter) getDenyWritingDBs() map[int64]struct{} {
 	dbIDs := make(map[int64]struct{})
-	for _, dbID := range lo.Uniq(q.collectionIDToDBID.Values()) {
+	for _, dbID := range q.quotaDatabaseIDs() {
 		if db, err := q.meta.GetDatabaseByID(q.ctx, dbID, typeutil.MaxTimestamp); err == nil {
 			if v := db.GetProperty(common.DatabaseForceDenyWritingKey); v != "" {
 				if dbForceDenyWritingEnabled, err := strconv.ParseBool(v); err == nil {
@@ -1015,6 +1021,7 @@ func (q *QuotaCenter) calculateWriteRates() error {
 		}
 		q.prevFactors[collection] = factor
 
+		changed := false
 		limiter := collectionLimiter.GetLimiters()
 		for _, rt := range []internalpb.RateType{
 			internalpb.RateType_DMLInsert,
@@ -1024,14 +1031,21 @@ func (q *QuotaCenter) calculateWriteRates() error {
 			if !ok || v.Limit() == Inf {
 				continue
 			}
-			v.SetLimit(v.Limit() * Limit(factor))
+			newRate := v.Limit() * Limit(factor)
+			changed = changed || newRate != v.Limit()
+			v.SetLimit(newRate)
 		}
 
 		collectionProps := q.getCollectionLimitProperties(collection)
-		q.guaranteeMinRate(getCollectionRateLimitConfig(collectionProps, common.CollectionInsertRateMinKey),
+		insertRaised := q.guaranteeMinRate(getCollectionRateLimitConfig(collectionProps, common.CollectionInsertRateMinKey),
 			internalpb.RateType_DMLInsert, collectionLimiter)
-		q.guaranteeMinRate(getCollectionRateLimitConfig(collectionProps, common.CollectionDeleteRateMinKey),
+		deleteRaised := q.guaranteeMinRate(getCollectionRateLimitConfig(collectionProps, common.CollectionDeleteRateMinKey),
 			internalpb.RateType_DMLDelete, collectionLimiter)
+		// A neutral factor, such as a short time tick delay, leaves the
+		// limiters at their baseline, so the next round need not reset them.
+		if changed || insertRaised || deleteRaised {
+			q.recordLocalQuotaEffect(collection)
+		}
 		if factor < 1.0 {
 			mlog.RatedDebug(q.ctx, rate.Limit(10), "QuotaCenter cool write rates off done",
 				mlog.FieldCollectionID(collection),
@@ -1145,6 +1159,8 @@ func (q *QuotaCenter) getTimeTickDelayFactor(ts Timestamp) map[int64]float64 {
 
 // getMemoryFactor checks whether any node has memory resource issue,
 // and return the factor according to max memory water level.
+// For QueryNodes it also checks the average memory water level over the
+// nodes that serve each collection, and returns the smaller factor.
 func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 	if !Params.QuotaConfig.MemProtectionEnabled.GetAsBool() {
 		return make(map[int64]float64)
@@ -1154,6 +1170,8 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 	dataNodeMemoryHighWaterLevel := Params.QuotaConfig.DataNodeMemoryHighWaterLevel.GetAsFloat()
 	queryNodeMemoryLowWaterLevel := Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.GetAsFloat()
 	queryNodeMemoryHighWaterLevel := Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat()
+	queryNodeMemoryAvgLowWaterLevel := Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.GetAsFloat()
+	queryNodeMemoryAvgHighWaterLevel := Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat()
 
 	collectionFactor := make(map[int64]float64)
 	updateCollectionFactor := func(factor float64, collections []int64) {
@@ -1164,6 +1182,46 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 			}
 		}
 	}
+	// Memory usage summed over the QueryNodes that serve each collection,
+	// used for the average water level check.
+	type memoryUsage struct {
+		used  uint64
+		total uint64
+	}
+	collectionMemory := make(map[int64]memoryUsage)
+	for _, metric := range q.queryNodeMetrics {
+		for _, collection := range metric.Effect.CollectionIDs {
+			usage := collectionMemory[collection]
+			usage.used += metric.Hms.MemoryUsage
+			usage.total += metric.Hms.Memory
+			collectionMemory[collection] = usage
+		}
+	}
+	for collection, usage := range collectionMemory {
+		if usage.total == 0 {
+			continue
+		}
+		avgWaterLevel := float64(usage.used) / float64(usage.total)
+		if avgWaterLevel <= queryNodeMemoryAvgLowWaterLevel {
+			continue
+		}
+		factor := float64(0)
+		if avgWaterLevel < queryNodeMemoryAvgHighWaterLevel {
+			factor = (queryNodeMemoryAvgHighWaterLevel - avgWaterLevel) / (queryNodeMemoryAvgHighWaterLevel - queryNodeMemoryAvgLowWaterLevel)
+		}
+		if current, ok := collectionFactor[collection]; !ok || current > factor {
+			collectionFactor[collection] = factor
+		}
+		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: QueryNode average memory exceeds water level, limit writing rate",
+			mlog.FieldCollectionID(collection),
+			mlog.Uint64("UsedMem", usage.used),
+			mlog.Uint64("TotalMem", usage.total),
+			mlog.Float64("avgWatermark", avgWaterLevel),
+			mlog.Float64("lowWatermark", queryNodeMemoryAvgLowWaterLevel),
+			mlog.Float64("highWatermark", queryNodeMemoryAvgHighWaterLevel),
+			mlog.Float64("factor", factor))
+	}
+
 	for nodeID, metric := range q.queryNodeMetrics {
 		memoryWaterLevel := float64(metric.Hms.MemoryUsage) / float64(metric.Hms.Memory)
 		if memoryWaterLevel <= queryNodeMemoryLowWaterLevel {
@@ -1172,7 +1230,7 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 		if memoryWaterLevel >= queryNodeMemoryHighWaterLevel {
 			mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: QueryNode memory to high water level",
 				mlog.String("Node", fmt.Sprintf("%s-%d", typeutil.QueryNodeRole, nodeID)),
-				mlog.Int64s("collections", metric.Effect.CollectionIDs),
+				q.quotaCollectionLogField("collections", metric.Effect.CollectionIDs),
 				mlog.Uint64("UsedMem", metric.Hms.MemoryUsage),
 				mlog.Uint64("TotalMem", metric.Hms.Memory),
 				mlog.Float64("curWatermark", memoryWaterLevel),
@@ -1185,7 +1243,7 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 		updateCollectionFactor(factor, metric.Effect.CollectionIDs)
 		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: QueryNode memory to low water level, limit writing rate",
 			mlog.String("Node", fmt.Sprintf("%s-%d", typeutil.QueryNodeRole, nodeID)),
-			mlog.Int64s("collections", metric.Effect.CollectionIDs),
+			q.quotaCollectionLogField("collections", metric.Effect.CollectionIDs),
 			mlog.Uint64("UsedMem", metric.Hms.MemoryUsage),
 			mlog.Uint64("TotalMem", metric.Hms.Memory),
 			mlog.Float64("curWatermark", memoryWaterLevel),
@@ -1200,7 +1258,7 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 		if memoryWaterLevel >= dataNodeMemoryHighWaterLevel {
 			mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: DataNode memory to high water level",
 				mlog.String("Node", fmt.Sprintf("%s-%d", typeutil.DataNodeRole, nodeID)),
-				mlog.Int64s("collections", metric.Effect.CollectionIDs),
+				q.quotaCollectionLogField("collections", metric.Effect.CollectionIDs),
 				mlog.Uint64("UsedMem", metric.Hms.MemoryUsage),
 				mlog.Uint64("TotalMem", metric.Hms.Memory),
 				mlog.Float64("curWatermark", memoryWaterLevel),
@@ -1212,7 +1270,7 @@ func (q *QuotaCenter) getMemoryFactor() map[int64]float64 {
 		factor := (dataNodeMemoryHighWaterLevel - memoryWaterLevel) / (dataNodeMemoryHighWaterLevel - dataNodeMemoryLowWaterLevel)
 		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: DataNode memory to low water level, limit writing rate",
 			mlog.String("Node", fmt.Sprintf("%s-%d", typeutil.DataNodeRole, nodeID)),
-			mlog.Int64s("collections", metric.Effect.CollectionIDs),
+			q.quotaCollectionLogField("collections", metric.Effect.CollectionIDs),
 			mlog.Uint64("UsedMem", metric.Hms.MemoryUsage),
 			mlog.Uint64("TotalMem", metric.Hms.Memory),
 			mlog.Float64("curWatermark", memoryWaterLevel),
@@ -1252,7 +1310,7 @@ func (q *QuotaCenter) getGrowingSegmentsSizeFactor() map[int64]float64 {
 		updateCollectionFactor(factor, metric.Effect.CollectionIDs)
 		mlog.RatedWarn(q.ctx, rate.Limit(10), "QuotaCenter: QueryNode growing segments size exceeds watermark, limit writing rate",
 			mlog.String("Node", fmt.Sprintf("%s-%d", typeutil.QueryNodeRole, nodeID)),
-			mlog.Int64s("collections", metric.Effect.CollectionIDs),
+			q.quotaCollectionLogField("collections", metric.Effect.CollectionIDs),
 			mlog.Int64("segmentsSize", metric.GrowingSegmentsSize),
 			mlog.Uint64("TotalMem", metric.Hms.Memory),
 			mlog.Float64("highWatermark", high),
@@ -1381,7 +1439,7 @@ func (q *QuotaCenter) calculateRates() error {
 	q.calculateDBDDLRates()
 
 	// log.Debug("QuotaCenter calculates rate done", mlog.Any("rates", q.currentRates))
-	return nil
+	return q.finishLocalQuotaCalculation()
 }
 
 func (q *QuotaCenter) calculateEzStates() error {
@@ -1405,6 +1463,9 @@ func (q *QuotaCenter) calculateEzStates() error {
 }
 
 func (q *QuotaCenter) resetAllCurrentRates() error {
+	if q.localQuota != nil {
+		return q.resetLocalQuotaRates()
+	}
 	clusterRates := quotaRateValues(internalpb.RateScope_Cluster)
 	databaseRates := quotaRateValues(internalpb.RateScope_Database)
 	collectionRates := quotaRateValues(internalpb.RateScope_Collection)
@@ -1542,7 +1603,7 @@ func (q *QuotaCenter) getCollectionMaxLimit(rt internalpb.RateType, collectionID
 }
 
 func (q *QuotaCenter) getCollectionLimitProperties(collection int64) map[string]string {
-	if props, ok := q.collectionProps[collection]; ok {
+	if props, ok := q.collectionProps[collection]; ok || q.localQuota != nil {
 		return props
 	}
 
@@ -1590,6 +1651,9 @@ func (q *QuotaCenter) quotaPartitionSnapshot(includePartitions bool) map[int64]m
 
 // checkDiskQuota checks if disk quota exceeded.
 func (q *QuotaCenter) checkDiskQuota(denyWritingDBs map[int64]struct{}) error {
+	if q.localQuota != nil {
+		return q.checkLocalDiskQuota(denyWritingDBs)
+	}
 	q.diskMu.Lock()
 	defer q.diskMu.Unlock()
 	if !Params.QuotaConfig.DiskProtectionEnabled.GetAsBool() {
@@ -1759,8 +1823,11 @@ func (q *QuotaCenter) toRequestLimiterForProxyCount(limiter *rlinternal.RateLimi
 }
 
 func (q *QuotaCenter) toRatesRequest() *proxypb.SetRatesRequest {
+	return q.toRatesRequestForProxyCount(q.proxies.GetProxyCount())
+}
+
+func (q *QuotaCenter) toRatesRequestForProxyCount(proxyNum int) *proxypb.SetRatesRequest {
 	clusterRateLimiter := q.rateLimiter.GetRootLimiters()
-	proxyNum := q.proxies.GetProxyCount()
 	toLimiter := func(node *rlinternal.RateLimiterNode) *proxypb.Limiter {
 		return q.toRequestLimiterForProxyCount(node, proxyNum)
 	}
@@ -1820,13 +1887,35 @@ func (q *QuotaCenter) toRatesRequest() *proxypb.SetRatesRequest {
 
 // sendRatesToProxy notifies Proxies to set rates for different rate types.
 func (q *QuotaCenter) sendRatesToProxy() error {
+	if q.versionedRates {
+		publishErr := q.publishQuotaRules()
+		return multierr.Append(publishErr, q.reconcilePublishedRates())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), SetRatesTimeout)
 	defer cancel()
-	return q.proxies.SetRates(ctx, q.toRatesRequest())
+	local := q.localQuota
+	if local == nil {
+		return q.proxies.SetRates(ctx, q.toRatesRequest())
+	}
+	req := q.toRatesRequestForProxyCount(local.calculationProxyCount)
+	if err := q.validateLocalQuotaInputs(); err != nil {
+		return err
+	}
+	err := q.proxies.SetRates(ctx, req)
+	// Full requests are rebuilt every round. Transport failure requires
+	// another send, but does not invalidate completed calculations.
+	local.proxyCount = local.calculationProxyCount
+	local.dirty = make(map[int64]bool)
+	local.deleted = make(map[quotasync.Key]bool)
+	return err
 }
 
 // recordMetrics records metrics of quota states.
 func (q *QuotaCenter) recordMetrics() {
+	if q.localQuota != nil {
+		q.recordLocalQuotaMetrics()
+		return
+	}
 	metrics.RootCoordQuotaStates.Reset()
 	dbIDs := make(map[int64]string, q.dbs.Len())
 	collectionIDs := make(map[int64]string, q.collections.Len())
@@ -1893,14 +1982,28 @@ func (q *QuotaCenter) GetDatabaseLimiters(dbID int64) *rlinternal.RateLimiterNod
 	return q.rateLimiter.GetDatabaseLimiters(dbID)
 }
 
-func (q *QuotaCenter) getQuotaMetrics() *internalpb.GetQuotaMetricsResponse {
+func (q *QuotaCenter) getQuotaMetrics(ctx context.Context) *internalpb.GetQuotaMetricsResponse {
+	// Proxy throughput and queue metrics are only used by this diagnostic API.
+	proxyCtx, cancel := context.WithTimeout(ctx, GetMetricsTimeout)
+	proxies, err := getProxyMetrics(proxyCtx, q.proxies)
+	cancel()
+	if err != nil {
+		mlog.Warn(ctx, "failed to collect Proxy quota metrics", mlog.Err(err))
+	}
+	proxyMetrics := make(map[UniqueID]*metricsinfo.ProxyQuotaMetrics, len(proxies))
+	for _, proxy := range proxies {
+		if proxy.QuotaMetrics != nil {
+			proxyMetrics[proxy.ID] = proxy.QuotaMetrics
+		}
+	}
+
 	q.lock.RLock()
 	defer q.lock.RUnlock()
 
 	quotaCenterMetrics := &metricsinfo.QuotaCenterMetrics{
 		QueryNodeMetrics: q.queryNodeMetrics,
 		DataNodeMetrics:  q.dataNodeMetrics,
-		ProxyMetrics:     q.proxyMetrics,
+		ProxyMetrics:     proxyMetrics,
 		DataCoordMetrics: q.dataCoordMetrics,
 	}
 

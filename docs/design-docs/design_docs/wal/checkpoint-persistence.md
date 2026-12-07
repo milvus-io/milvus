@@ -20,7 +20,7 @@ type WALCheckpoint struct {
     MessageID message.MessageID
     TimeTick  uint64
     Magic     int64  // recovery format marker (hint)
-    Term      int64  // owning publisher term (fencing metadata)
+    Term      int64  // term of the writer that published this position
 }
 ```
 
@@ -188,22 +188,25 @@ exactly-once object creation. Orphan object collection belongs to GC/Defrag.
 
 ### 5.1 Checkpoint publication is fenced by term
 
-Recovery claims the consume checkpoint with the assignment term before reading
-component state or probing summary storage. Initial ownership is established
-with a checkpoint-only version-zero CAS before component publication.
+Each PChannel has a durable `streamingnode-meta/wal/<pchannel>/recovery-writer-term`.
+The granted writer creates this key by absence CAS during initialization or
+format-1 migration. A successor replaces the observed lower term by CAS before
+reading its recovery baseline. Repeating a claim for the current term is
+idempotent. Closing the writer leaves this key in place.
 
-Every dirty snapshot carries its frozen checkpoint, including component-only
-progress that does not advance the global TimeTick. Catalog publication rejects
-an older publisher and compares the captured checkpoint value in every component
-transaction, including each chunk and deletion of an oversized snapshot. The
-checkpoint remains the last write; an old owner cannot modify components after
-a successor has claimed ownership.
+Every catalog transaction checks the claimed term, including each chunk of a
+split snapshot, migration writes, QueryView publication and tombstone cleanup.
+An ownership conflict stops
+catalog persistence for that handle. WAL and S3 retain their own admission and
+fencing rules. Component-only writes leave the checkpoint in place. A change
+in position or embedded control publishes the checkpoint last. Its term identifies
+the writer that published it.
 
-If a transaction returns an uncertain error and the checkpoint changed, read-back
-of the new checkpoint can prove the final commit landed. An unchanged checkpoint
-cannot prove its accompanying component writes landed: retain the dirty snapshot
-and retry under the ownership guard. Only confirmed persistence permits
-MarkPersisted callbacks or WAL truncation.
+An uncertain write retains its frozen batch for idempotent retry. After a
+takeover, previously committed batches are visible to the new writer and late
+batches from the old grant fail their predicate. WAL replay from the last
+published checkpoint covers partial progress. Confirmed persistence permits
+MarkPersisted callbacks and WAL truncation.
 
 ## 6. Dirty Snapshot Stability
 
@@ -233,7 +236,7 @@ message WALCheckpoint {
     int64 recovery_magic = 3;
     common.ReplicateConfiguration replicate_config = 4;
     common.ReplicateCheckpoint replicate_checkpoint = 5;
-    AlterWALState alter_wal_state = 6;
+    AlterWALState alter_wal_state = 6 [deprecated = true];
     int64 term = 7;
     uint64 control_checkpoint_time_tick = 8;
 }
@@ -252,8 +255,13 @@ applied frontier is likewise component metadata, not a second global scanner
 or truncation checkpoint. The latest state and its frontier are stored together
 in `WALCheckpoint.control_checkpoint_time_tick`, allowing old control effects
 to be skipped while data components still replay.
-Already-covered AlterWAL events may still advance their persisted stage, after
-the required data checkpoint has been published.
+The legacy AlterWAL stage machine is deprecated and no longer runs. Finish old
+switches before upgrade; the retained proto field does not participate in current
+checkpoint publication. The [hot-switch protocol](alter-wal.md) uses the durable
+log chain to recover the writer and never resets a checkpoint to the target's
+earliest ID.
+Its old-prefix flush is asynchronous and remains gated by this document's
+continuous-prefix publication rules.
 
 `ApplyControl`, proto conversion and cloning preserve the Control frontier.
 Recovery initializes its applied boundary to the maximum of the saved Control

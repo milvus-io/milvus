@@ -10,8 +10,9 @@ import (
 )
 
 type messageImpl struct {
-	payload    []byte
-	properties propertiesImpl
+	insertOrUpsertProjectionCache *bodyCacheSlot
+	payload                       []byte
+	properties                    propertiesImpl
 }
 
 // MessageType returns the type of message.
@@ -151,6 +152,12 @@ func (m *messageImpl) WithReplicateHeader(rh *ReplicateHeader) MutableMessage {
 		panic("should not happen on replicate header proto")
 	}
 	m.properties.Set(messageReplicateMesssageHeader, rhProto)
+	return m
+}
+
+// WithoutIdempotencyKey removes the idempotency key of current message.
+func (m *messageImpl) WithoutIdempotencyKey() MutableMessage {
+	m.properties.Delete(messageIdempotencyKey)
 	return m
 }
 

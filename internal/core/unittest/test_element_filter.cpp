@@ -2834,20 +2834,20 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
             return prefetch_count_;
         }
 
-        size_t
-        prefetch_start_chunk() const {
-            return prefetch_start_chunk_;
+        int64_t
+        prefetch_start_row() const {
+            return prefetch_start_row_;
         }
 
      private:
         void
         PrefetchRawData() override {
-            prefetch_start_chunk_ = RawDataPrefetchStartChunk();
+            prefetch_start_row_ = raw_data_prefetch_start_;
             ++prefetch_count_;
         }
 
         int prefetch_count_{0};
-        size_t prefetch_start_chunk_{0};
+        int64_t prefetch_start_row_{0};
     };
 
     auto assert_leaf_batches_to_eof = [&](bool expect_nested_index) {
@@ -2900,10 +2900,7 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
         }
         EXPECT_EQ(physical->prefetch_count(), expect_nested_index ? 0 : 1);
         if (!expect_nested_index) {
-            const auto [target_chunk, _] =
-                internal_segment->get_chunk_by_offset(int_array_fid,
-                                                      kTargetRow);
-            EXPECT_EQ(physical->prefetch_start_chunk(), target_chunk);
+            EXPECT_EQ(physical->prefetch_start_row(), kTargetRow);
         }
 
         physical->Eval(eval_context, result);
@@ -3117,6 +3114,70 @@ TEST(ElementFilter, GrowingNullableArrayTailChunkUsesActiveRows) {
     EXPECT_EQ(retrieve_results->offset(1), 2);
     ASSERT_EQ(retrieve_results->element_indices(1).indices_size(), 1);
     EXPECT_EQ(retrieve_results->element_indices(1).indices(0), 0);
+}
+
+TEST_P(ElementFilterEmptyDocHit, OrdinaryQueryPreservesEmptyElementMode) {
+    auto schema = std::make_shared<Schema>();
+    auto array_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT32, false);
+    auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    proto::plan::PlanNode plan_node;
+    auto* query = plan_node.mutable_query();
+    query->set_is_count(false);
+    query->set_limit(2);
+    auto* filter = query->mutable_predicates()->mutable_element_filter_expr();
+    filter->set_struct_name("structA");
+    auto* range = filter->mutable_element_expr()->mutable_unary_range_expr();
+    auto* column = range->mutable_column_info();
+    column->set_field_id(array_fid.get());
+    column->set_data_type(proto::schema::DataType::Int32);
+    column->set_element_type(proto::schema::DataType::Int32);
+    column->set_is_element_level(true);
+    range->set_op(proto::plan::OpType::GreaterEqual);
+    range->mutable_value()->set_int64_val(0);
+    plan_node.add_output_field_ids(pk_fid.get());
+    plan_node.add_output_field_ids(array_fid.get());
+    auto plan = ProtoParser(schema).CreateRetrievePlan(plan_node);
+
+    // No candidate mode: exercise ordinary Query, including the zero-element
+    // bitmap path and a genuinely empty growing segment's null result path.
+    for (size_t rows : {size_t{0}, size_t{4}}) {
+        if (GetParam() && rows == 0) {
+            continue;  // Sealed field loading requires nonempty data.
+        }
+        SCOPED_TRACE(rows);
+        auto data = DataGen(schema, rows, 42, 0, 1, 0);
+        std::shared_ptr<SegmentInterface> segment;
+        if (GetParam()) {
+            segment = CreateSealedWithFieldDataLoaded(schema, data);
+        } else {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            if (rows > 0) {
+                growing->PreInsert(rows);
+                growing->Insert(0,
+                                rows,
+                                data.row_ids_.data(),
+                                data.timestamps_.data(),
+                                data.SharedRaw());
+            }
+            segment = std::move(growing);
+        }
+        auto result = segment->Retrieve(nullptr,
+                                        plan.get(),
+                                        1L << 63,
+                                        INT64_MAX,
+                                        false,
+                                        folly::CancellationToken(),
+                                        0,
+                                        0);
+        ASSERT_NE(result, nullptr);
+        EXPECT_TRUE(result->element_level());
+        EXPECT_EQ(result->offset_size(), 0);
+        EXPECT_EQ(result->element_indices_size(), 0);
+        EXPECT_EQ(result->ids().int_id().data_size(), 0);
+    }
 }
 
 TEST_P(ElementFilterEmptyDocHit, ElementLevelSearchWithZeroElements) {
@@ -4545,7 +4606,7 @@ CreateNullableSealedSegment(const NullableElementSearchFixture& f) {
                               0);
 
     auto storage_config = gen_local_storage_config(TestLocalPath);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto field_data_info = PrepareSingleFieldInsertBinlog(kCollectionID,
                                                           kPartitionID,
                                                           kSegmentID,
@@ -5570,10 +5631,14 @@ CreateElementNullableSealed(const ElementNullableSchema& s,
     // Keep one file per cell; the default target merges them into one chunk.
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 
@@ -6058,10 +6123,14 @@ CreateElementNullableFilterSealed(const ElementNullableFilterSchema& s,
     segment->SetLoadInfo(load_info);
     const auto cell_target =
         segcore::storagev2translator::GetCellTargetSizeBytes();
+    auto restore_cell_target = folly::makeGuard([cell_target] {
+        segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    });
     segcore::storagev2translator::SetCellTargetSizeBytes(1);
     milvus::tracer::TraceContext trace_ctx;
     segment->Load(trace_ctx, nullptr);
-    segcore::storagev2translator::SetCellTargetSizeBytes(cell_target);
+    // Lazy columns must pick their cell size before restoring the test setting.
+    segment->num_chunk(s.vec);
     return segment;
 }
 
@@ -6257,6 +6326,68 @@ CheckElementNullableFilteredSearches(SegmentInterface* segment,
 
 }  // namespace
 
+// Exercise segment-row Take independently of ANN: null rows, empty/all-null
+// arrays, repeated offsets and compact element payloads must stay distinct.
+static void
+CheckVectorArrayTake(const ColumnInterface& column,
+                     const ElementNullableLayout& layout) {
+    // Row 35 has a payload in both layouts; 6 may be NULL, 3 is all-NULL, 4 empty.
+    const int64_t offsets[]{35, 6, 3, 4, 35};
+    for (auto policy : {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        auto result =
+            column.Take(nullptr,
+                        {OffsetView::From(offsets, std::size(offsets)),
+                         TargetType::VectorArrayView,
+                         nullptr,
+                         policy});
+        ASSERT_TRUE(result);
+        size_t seen = 0;
+        TakeBatch batch;
+        while (result->NextBatch(&batch)) {
+            ASSERT_GT(batch.size, 0);
+            ASSERT_LE(seen + batch.size, std::size(offsets));
+            const auto* views = batch.values.data_as<VectorArrayView>();
+            for (int64_t j = 0; j < batch.size; ++j, ++seen) {
+                const auto row = offsets[seen];
+                ASSERT_EQ(!batch.validity || batch.validity[j],
+                          layout.row_valid[row]);
+                if (layout.row_valid[row]) {
+                    EXPECT_EQ(views[j].length(),
+                              layout.element_valid[row].size());
+                }
+            }
+        }
+        ASSERT_EQ(seen, std::size(offsets));
+        const auto first = result->Get<VectorArrayView>(0);
+        ASSERT_TRUE(first.value);
+        ASSERT_GT(first.value->byte_size(), 0);
+        const auto* source = first.value->data();
+        auto owned = result->GetOwn();
+        result.reset();
+        const auto* rows = owned.values.data_as<VectorArrayView>();
+        EXPECT_NE(rows[0].data(), source);
+        for (size_t i = 0; i < std::size(offsets); ++i) {
+            const auto row = offsets[i];
+            ASSERT_EQ(!owned.validity || owned.validity[i],
+                      layout.row_valid[row]);
+            if (!layout.row_valid[row])
+                continue;
+            ASSERT_EQ(rows[i].length(), layout.element_valid[row].size());
+            const auto payload = reinterpret_cast<const float*>(rows[i].data());
+            int physical = 0;
+            for (int j = 0; j < rows[i].length(); ++j) {
+                ASSERT_EQ(rows[i].element_validity_view()[j],
+                          layout.element_valid[row][j]);
+                if (layout.element_valid[row][j]) {
+                    EXPECT_FLOAT_EQ(payload[physical * kEnDim],
+                                    layout.vectors[row][j][0]);
+                    ++physical;
+                }
+            }
+        }
+    }
+}
+
 TEST(ElementNullableVectorSearch, SealedElementFilterOnElementNullableFields) {
     auto layout = MakeElementNullableLayout(/*with_null_rows=*/false);
     auto s = MakeElementNullableFilterSchema(false);
@@ -6270,6 +6401,7 @@ TEST(ElementNullableVectorSearch, SealedElementFilterOnElementNullableFields) {
         [&segment_path] { std::filesystem::remove_all(segment_path); });
     auto segment = CreateElementNullableFilterSealed(s, layout, segment_path);
     ASSERT_GT(segment->num_chunk(s.vec), 1);
+    CheckVectorArrayTake(*segment->GetColumn(s.vec), layout);
     CheckElementNullableFilteredSearches(segment.get(), s, layout, "sealed");
 }
 
@@ -6277,6 +6409,7 @@ TEST(ElementNullableVectorSearch, GrowingElementFilterOnElementNullableFields) {
     auto layout = MakeElementNullableLayout(/*with_null_rows=*/true);
     auto s = MakeElementNullableFilterSchema(true);
     auto segment = CreateElementNullableFilterGrowing(s, layout);
+    CheckVectorArrayTake(*segment->GetColumn(s.vec), layout);
     CheckElementNullableFilteredSearches(segment.get(), s, layout, "growing");
 }
 

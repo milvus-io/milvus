@@ -1,6 +1,7 @@
 package shards
 
 import (
+	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -12,14 +13,12 @@ import (
 
 // AssignSegmentRequest is a request to allocate segment.
 type AssignSegmentRequest struct {
-	CollectionID      int64
-	PartitionID       int64
-	ModifiedMetrics   stats.ModifiedMetrics
-	RuntimeFlushSize  uint64
-	TimeTick          uint64
-	TxnSession        TxnSession
-	SchemaVersion     int32
-	RequiresStorageV3 bool
+	CollectionID     int64
+	PartitionID      int64
+	ModifiedMetrics  stats.ModifiedMetrics
+	RuntimeFlushSize uint64
+	TimeTick         uint64
+	TxnSession       TxnSession
 }
 
 // AssignSegmentResult is a result of segment allocation.
@@ -127,43 +126,20 @@ func (m *shardManagerImpl) FlushSegment(msg message.ImmutableFlushMessageV2) {
 }
 
 // AssignSegment assigns a segment for a assign segment request.
-// It uses the latest schema version from collection info.
 func (m *shardManagerImpl) AssignSegment(req *AssignSegmentRequest) (*AssignSegmentResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	uniqueKey := PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID}
-	pm, ok := m.partitionManagers[uniqueKey]
-	if !ok {
-		return nil, ErrPartitionNotFound
+	results, err := m.AssignSegments([]*AssignSegmentRequest{req}, nil)
+	if err != nil {
+		return nil, err
 	}
-
-	// Populate SchemaVersion from the current collection info into req.
-	// Callers construct req without knowing the schema version; this is the
-	// single place that resolves and stamps it before forwarding to partitionManager.
-	if info := m.collections[req.CollectionID]; info != nil {
-		req.SchemaVersion = info.SchemaVersion()
-		req.RequiresStorageV3 = info.RequiresStorageV3()
-		req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
-	}
-
-	result, err := pm.AssignSegment(req)
-	if err == nil {
-		m.metrics.ObserveInsert(req.ModifiedMetrics.Rows, req.ModifiedMetrics.BinarySize)
-		return result, nil
-	}
-	return nil, err
+	return results[0], nil
 }
 
-// ApplyDelete: TODO move the L0 flush operation here.
-func (m *shardManagerImpl) ApplyDelete(msg message.MutableDeleteMessageV1) error {
+// RecordDelete accounts only the delete portion of a logical write.
+func (m *shardManagerImpl) RecordDelete(vchannel string, timeTick, rows, binarySize uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	rows := msg.Header().GetRows()
 	m.metrics.ObserveDelete(rows)
-	resource.Resource().SegmentStatsManager().RecordDelete(m.pchannel.Name, msg.VChannel(), msg.TimeTick(), rows, uint64(msg.EstimateSize()))
-	return nil
+	resource.Resource().SegmentStatsManager().RecordDelete(m.pchannel.Name, vchannel, timeTick, rows, binarySize)
 }
 
 // WaitUntilGrowingSegmentReady waits until the growing segment is ready.
@@ -250,4 +226,63 @@ func (m *shardManagerImpl) AsyncFlushSegment(signal utils.SealSegmentSignal) {
 	if err := pm.AsyncFlushSegment(signal); err != nil {
 		logger.Warn(m.ctx, "segment not found when AsyncMustSeal, may be already sealed", mlog.Err(err))
 	}
+}
+
+// AssignSegments assigns one receiving-cluster segment per target partition.
+// No rows or bytes are charged until all targets pass admission and beforeCommit.
+func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest, beforeCommit func([]int64) error) ([]*AssignSegmentResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	selected := make([]*segmentAllocManager, len(requests))
+	allocations := make([]stats.Allocation, len(requests))
+	waiting := false
+	for index, req := range requests {
+		pm := m.partitionManagers[PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID}]
+		if pm == nil {
+			return nil, ErrPartitionNotFound
+		}
+		if info := m.collections[req.CollectionID]; info != nil {
+			req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
+		}
+		segment, err := pm.prepareAssignment(req)
+		if errors.Is(err, ErrWaitForNewSegment) {
+			// Start every missing partition's allocation in this admission round.
+			waiting = true
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		selected[index] = segment
+		allocations[index] = stats.Allocation{SegmentID: selected[index].GetSegmentID(), Modified: req.ModifiedMetrics, RuntimeFlushSize: req.RuntimeFlushSize}
+	}
+	if waiting {
+		return nil, ErrWaitForNewSegment
+	}
+	if beforeCommit != nil {
+		segmentIDs := make([]int64, len(selected))
+		for index, segment := range selected {
+			segmentIDs[index] = segment.GetSegmentID()
+		}
+		if err := beforeCommit(segmentIDs); err != nil {
+			return nil, err
+		}
+	}
+	// A capacity crossing can trigger sealing inside accounting. Hold every
+	// Ack before that notification; failed accounting releases the entire set.
+	results := make([]*AssignSegmentResult, len(requests))
+	for index, segment := range selected {
+		results[index] = segment.acquireAck()
+	}
+	if err := resource.Resource().SegmentStatsManager().AllocRowsBatch(allocations); err != nil {
+		for _, result := range results {
+			result.Ack()
+		}
+		return nil, ErrWaitForNewSegment
+	}
+	for index, req := range requests {
+		selected[index].registerTxnCleanup(req)
+		m.metrics.ObserveInsert(req.ModifiedMetrics.Rows, req.ModifiedMetrics.BinarySize)
+	}
+	return results, nil
 }

@@ -1849,7 +1849,9 @@ type endOperator struct {
 
 func newEndOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	roundDecimal := int64(-1)
-	if !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+	// Iterator tasks defer score rounding until PostExecute builds SearchIteratorV2Results
+	// from the unrounded boundary score so Cursor / LastBound match Knowhere distances.
+	if !t.GetIsAdvanced() && !t.isIterator && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
 		roundDecimal = t.queryInfos[0].GetRoundDecimal()
 	}
 	return &endOperator{
@@ -2109,9 +2111,14 @@ func buildJSONValueCache(fieldMap map[string]*schemapb.FieldData, orderByFields 
 		}
 		cacheKey := orderBy.FieldName + "\x00" + orderBy.JSONPath
 		jsonData := field.GetScalars().GetJsonData().GetData()
+		validData := typeutil.GetFieldDataValidData(field)
 		// Use a map for sparse storage - only cache values for indices we need
 		values := make(map[int]gjson.Result, len(indices))
 		for _, idx := range indices {
+			// A NULL document has a NULL sort key for every path.
+			if idx < len(validData) && !validData[idx] {
+				continue
+			}
 			if idx < len(jsonData) {
 				values[idx] = extractJSONValue(jsonData[idx], orderBy.JSONPath)
 			}
@@ -2279,9 +2286,6 @@ func compareNulls(validData []bool, i, j int, nullsFirst bool) (int, bool) {
 // It returns the final order comparison after applying ASC/DESC to non-null values.
 func compareOrderByField(field *schemapb.FieldData, orderBy OrderByField, idxI, idxJ int, cache jsonValueCache) (int, error) {
 	if orderBy.JSONPath != "" && field.GetType() == schemapb.DataType_JSON {
-		if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), idxI, idxJ, orderBy.NullsFirst); handled {
-			return cmp, nil
-		}
 		valI := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxI)
 		valJ := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxJ)
 		cmp := compareJSONValues(valI, valJ, orderBy.NullsFirst)
@@ -2446,6 +2450,11 @@ func (op *orderByOperator) sortGroupsByOrderByFields(result *milvuspb.SearchResu
 // Note: Float/Double types are not supported for group_by due to floating-point
 // precision issues that make equality comparison unreliable.
 func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
+	// Group discovery must distinguish NULLs from their zero-value placeholders.
+	if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), i, j, false); handled {
+		return cmp == 0
+	}
+
 	switch field.GetType() {
 	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
 		data := field.GetScalars().GetIntData().GetData()
@@ -2455,6 +2464,12 @@ func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
 		return data[i] == data[j]
 	case schemapb.DataType_Int64:
 		data := field.GetScalars().GetLongData().GetData()
+		if i >= len(data) || j >= len(data) {
+			return false
+		}
+		return data[i] == data[j]
+	case schemapb.DataType_Timestamptz:
+		data := field.GetScalars().GetTimestamptzData().GetData()
 		if i >= len(data) || j >= len(data) {
 			return false
 		}
@@ -2818,7 +2833,42 @@ func reorderFieldData(field *schemapb.FieldData, indices []int) error {
 			}
 			data.Data = newData
 		}
-	case schemapb.DataType_VarChar, schemapb.DataType_String:
+	case schemapb.DataType_Timestamptz:
+		// order_by runs before PostExecute formats TIMESTAMPTZ as ISO strings,
+		// so the column is still the internal int64 payload here.
+		if data := field.GetScalars().GetTimestamptzData(); data != nil && len(data.Data) > 0 {
+			newData := make([]int64, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Timestamptz field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		}
+	case schemapb.DataType_Geometry:
+		// A geometry column is WKB until PostExecute converts it to WKT; handle
+		// whichever payload is set.
+		if data := field.GetScalars().GetGeometryData(); data != nil && len(data.Data) > 0 {
+			newData := make([][]byte, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Geometry field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		} else if data := field.GetScalars().GetGeometryWktData(); data != nil && len(data.Data) > 0 {
+			newData := make([]string, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Geometry field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		}
+	case schemapb.DataType_VarChar, schemapb.DataType_String, schemapb.DataType_Text:
 		if data := field.GetScalars().GetStringData(); data != nil && len(data.Data) > 0 {
 			newData := make([]string, n)
 			for newIdx, oldIdx := range indices {

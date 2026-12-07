@@ -51,9 +51,10 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 		}
 		cleaned := false
 		mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
-		mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).To(func(_ *rootcoord.Core, _ context.Context, request *milvuspb.CreateCollectionRequest, partitions []string) (*messagespb.RestoreSnapshotMessageBody, func(), error) {
+		mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).To(func(_ *rootcoord.Core, _ context.Context, request *milvuspb.CreateCollectionRequest, partitions []string, external bool) (*messagespb.RestoreSnapshotMessageBody, func(), error) {
 			require.Equal(t, "target", request.GetCollectionName())
 			require.ElementsMatch(t, []string{"_default", "p1"}, partitions)
+			require.False(t, external)
 			return body, func() { cleaned = true }, nil
 		}).Build()
 		mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(77), nil).Build()
@@ -74,7 +75,7 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 		sm := &Manager{CollectionRestorer: &rootcoord.Core{}, Allocator: &restoreAllocatorTarget{}}
 		job, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
 			Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}, Partitions: map[string]int64{"_default": 1, "p1": 2}},
-		}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil)
+		}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, int64(77), job)
 		require.Equal(t, 1, calls)

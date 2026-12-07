@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include <gtest/gtest.h>
@@ -332,7 +333,7 @@ TEST(MarisaIndexArtifactTest,
                         std::shared_ptr<storage::AsyncIndexEntryReader>(
                             folly::coro::blockingWait(
                                 folly::coro::co_withExecutor(
-                                    storage::ResolveAsyncLoadExecutor(
+                                    storage::ResolveLoadExecutor(
                                         {}, proto::common::LoadPriority::HIGH),
                                     storage::AsyncIndexEntryReader::Open(
                                         input,
@@ -414,7 +415,7 @@ TEST(MarisaIndexArtifactTest, AsyncCancellationRemovesPlannedFiles) {
         cancellation);
     const auto priority = proto::common::LoadPriority::HIGH;
     auto source = folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({}, priority),
+        storage::ResolveLoadExecutor({}, priority),
         storage::AsyncIndexEntryReader::Open(input, 0, priority)));
     storage::LoadOptions options;
     options.enable_mmap = true;

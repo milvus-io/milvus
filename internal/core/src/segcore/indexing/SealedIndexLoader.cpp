@@ -12,6 +12,7 @@
 #include "common/resource_c.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
+
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/LoadResource.h"
@@ -19,8 +20,9 @@
 #include "index/LegacyIndexLoad.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
-#include "storage/AsyncLoadExecutor.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "folly/coro/WithCancellation.h"
+#include "storage/LoadScheduling.h"
+#include "storage/LoadConfig.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
 #include "index/Utils.h"
@@ -58,7 +60,6 @@ UsesV1DiskLayout(const index::IndexFamily& family) {
            family == index::families::kInverted ||
            family == index::families::kNgram ||
            family == index::families::kRTree ||
-           family == index::families::kJsonFlat ||
            family == index::families::kHybrid;
 }
 
@@ -72,7 +73,7 @@ MakeRemoteSource(const index::IndexFamily& requested_family,
                             : storage::V1SourceLayout::MemoryEntries;
     // Inspect metadata before the concrete family can be selected.
     if (!context.use_async_load.value_or(
-            storagev2translator::StorageV2AsyncLoadEnabled())) {
+            milvus::storage::LoadAsyncReadEnabled())) {
         return std::make_unique<storage::V1RemoteSource>(
             context,
             remote_paths,
@@ -80,12 +81,9 @@ MakeRemoteSource(const index::IndexFamily& requested_family,
             storage::ArtifactStorageNamespace::Index,
             layout);
     }
-    const auto priority =
-        options.op_ctx && options.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
     return folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({}, priority),
+        storage::ResolveLoadExecutor({}, options.op_ctx, priority),
         storage::V1RemoteSource::OpenAsync(
             context,
             remote_paths,
@@ -153,18 +151,19 @@ SealedIndexLoader::SealedIndexLoader(
             .value_or(0));
     const auto& token = metadata_ctx.ctx.cancellation_token;
     storage::ThrowIfCancelled(token, "inspect sealed index metadata");
-    const auto priority =
-        metadata_ctx.ctx.runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(&metadata_ctx.ctx);
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     config_[milvus::index::INDEX_FILES] = index_load_info_.index_files;
     config_[DIM_KEY] = index_load_info_.dim;
     config_[INDEX_NUM_ROWS_KEY] = index_load_info_.num_rows;
     const auto nested =
         milvus::index::ReadNestedConfigParam(config_, "sealed index translator")
+            .value_or(false);
+    const bool legacy_row_domain =
+        milvus::index::GetValueFromConfig<bool>(
+            config_, milvus::index::LEGACY_ROW_DOMAIN_KEY)
             .value_or(false);
     auto adapted = milvus::index::AdaptIndexType({
         .index_type = index_type_,
@@ -179,6 +178,22 @@ SealedIndexLoader::SealedIndexLoader(
     const auto value_type = adapted.value_type;
     source_family_ = adapted.family;
     config_ = std::move(adapted.params);
+
+    if (nested && !IsVectorDataType(index_load_info_.field_type) &&
+        legacy_row_domain) {
+        skipped_incompatible_nested_ = true;
+        family_ = adapted.family;
+        value_type_ = value_type;
+        caps_ = {};
+        LOG_WARN(
+            "skip legacy row-domain StructArray scalar index: segment={}, "
+            "field={}, index_id={}, family={}",
+            index_load_info_.segment_id,
+            index_load_info_.field_id,
+            index_load_info_.index_id,
+            family_);
+        return;
+    }
 
     const auto scalar_version =
         milvus::index::GetValueFromConfig<int32_t>(
@@ -207,12 +222,10 @@ SealedIndexLoader::SealedIndexLoader(
             &metadata_ctx.ctx);
         resolved_family = index::ResolvePackedLoadFamily(
             adapted.family, packed_source->Metadata(), config_);
-        if (adapted.family != index::families::kJsonFlat) {
-            config_ = index::AnnotateJsonProjectionCompleteness(
-                std::move(config_),
-                packed_source->Directory(),
-                packed_source->Metadata());
-        }
+        config_ = index::AnnotateJsonProjectionCompleteness(
+            std::move(config_),
+            packed_source->Directory(),
+            packed_source->Metadata());
     } else {
         prepared_legacy_source_ = MakeRemoteSource(adapted.family,
                                                    file_manager_context_,
@@ -222,23 +235,57 @@ SealedIndexLoader::SealedIndexLoader(
         if (*file_manager_context_.use_async_load) {
             resolved_family =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor({}, priority),
+                    storage::ResolveLoadExecutor(
+                        {}, &metadata_ctx.ctx, priority),
                     index::ResolveLoadFamilyAsync(
                         adapted.family, *source, config_)));
         } else {
             resolved_family =
                 index::ResolveLoadFamily(adapted.family, *source, config_);
         }
-        if (adapted.family != index::families::kJsonFlat) {
-            config_ = index::AnnotateJsonProjectionCompleteness(
-                std::move(config_), *source);
-        }
+        config_ = index::AnnotateJsonProjectionCompleteness(std::move(config_),
+                                                            *source);
     }
     const auto loader_entry =
         index::LoaderRegistry::Instance().Lookup(resolved_family);
     AssertInfo(static_cast<bool>(loader_entry),
                "no index loader is registered for family {}",
                resolved_family);
+    if (nested && !IsVectorDataType(index_load_info_.field_type) &&
+        loader_entry.check_nested_compatible != nullptr) {
+        const index::OpenedIndexSource opened_source =
+            packed_source ? index::OpenedIndexSource{*packed_source}
+                          : index::OpenedIndexSource{index::LegacyIndexSource{
+                                prepared_legacy_source_,
+                                *file_manager_context_.use_async_load}};
+        auto check =
+            loader_entry.check_nested_compatible(opened_source, config_);
+        const bool is_compatible_nested =
+            *file_manager_context_.use_async_load
+                ? folly::coro::blockingWait(folly::coro::co_withExecutor(
+                      storage::ResolveLoadExecutor(
+                          {}, &metadata_ctx.ctx, priority),
+                      folly::coro::co_withCancellation(token,
+                                                       std::move(check))))
+                : folly::coro::blockingWait(std::move(check));
+        if (!is_compatible_nested) {
+            skipped_incompatible_nested_ = true;
+            family_ = std::move(resolved_family);
+            value_type_ = value_type;
+            caps_ = {};
+            prepared_legacy_source_.reset();
+            LOG_WARN(
+                "skip incompatible legacy nested scalar index: segment={}, "
+                "field={}, index_id={}, family={}, scalar_version={}",
+                index_load_info_.segment_id,
+                index_load_info_.field_id,
+                index_load_info_.index_id,
+                family_,
+                scalar_version);
+            return;
+        }
+    }
+
     family_ = std::move(resolved_family);
     value_type_ = value_type;
     caps_ = loader_entry.derive_caps(config_);
@@ -261,8 +308,9 @@ SealedIndexLoader::SealedIndexLoader(
                    !index_load_info_.index_files.empty()) {
             resources.request =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         storage::LocalFileIOPool::GetInstance().GetExecutor(),
+                        &metadata_ctx.ctx,
                         priority),
                     index::LegacyScalarIndexLoadResourceAsync(
                         index_load_info_.field_type,
@@ -303,8 +351,9 @@ SealedIndexLoader::SealedIndexLoader(
         metadata_options.enable_mmap = index_load_info_.enable_mmap;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     storage::LocalFileIOPool::GetInstance().GetExecutor(),
+                    &metadata_ctx.ctx,
                     priority),
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,
@@ -346,6 +395,9 @@ SealedIndexLoader::EstimatedResources() const {
 
 index::IndexPtr
 SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
+    if (skipped_incompatible_nested_) {
+        return nullptr;
+    }
     // Release preparation metadata after this attempt, including early failure.
     auto prepared_source = std::move(prepared_legacy_source_);
     int64_t segment_id = std::stoll(index_load_info_.segment_id);

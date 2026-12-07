@@ -20,6 +20,8 @@
 #include "common/Utils.h"
 #include "test_utils/DataGen.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "test_utils/storage_test_utils.h"
@@ -266,6 +268,74 @@ TEST_P(QueryAggTest, GroupFixedLengthType) {
         }
         EXPECT_EQ(set.size(), result_size);
     }
+}
+
+TEST_P(QueryAggTest, ProjectIndexOnlyGroupBy) {
+    auto field = field_map_[int64_field];
+    auto data = DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    auto values = data.get_col<int64_t>(field);
+    auto validity =
+        GetParam() ? data.get_col_valid(field) : FixedVector<bool>();
+    auto opened = test::consumer::BuildScalarReader(
+        field,
+        DataType::INT64,
+        "STL_SORT",
+        num_rows_,
+        values.data(),
+        GetParam() ? validity.data() : nullptr);
+    auto info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, field.get());
+    info.load_resource_request.reset();
+    segment_->LoadIndex(info);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment_.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_TRUE(sealed->IndexHasRawData(field));
+    segment_->DropFieldData(field);
+    ASSERT_FALSE(segment_->HasFieldData(field));
+
+    auto mvcc = std::make_shared<MvccNode>(GetNextPlanNodeId(),
+                                           std::vector<PlanNodePtr>{});
+    auto project =
+        std::make_shared<ProjectNode>(GetNextPlanNodeId(),
+                                      std::vector<FieldId>{field},
+                                      std::vector<std::string>{int64_field},
+                                      std::vector<DataType>{DataType::INT64},
+                                      std::vector<PlanNodePtr>{mvcc});
+    auto count = std::make_shared<const expr::CallExpr>(
+        "count", std::vector<expr::TypedExprPtr>{}, nullptr);
+    std::vector<AggregationNode::Aggregate> aggregates{{count}};
+    aggregates.back().resultType_ = DataType::INT64;
+    auto aggregate = std::make_shared<AggregationNode>(
+        GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{
+            std::make_shared<const expr::FieldAccessTypeExpr>(
+                DataType::INT64, int64_field, field)},
+        std::vector<std::string>{"count"},
+        std::move(aggregates),
+        std::vector<PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, aggregate, num_rows_);
+    auto result = segment_->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->fields_data_size(), 2);
+    std::map<std::optional<int64_t>, int64_t> expected, actual;
+    for (int64_t i = 0; i < num_rows_; ++i) {
+        auto key = !GetParam() || validity[i]
+                       ? std::optional<int64_t>(values[i])
+                       : std::nullopt;
+        ++expected[key];
+    }
+    const auto& keys = result->fields_data(0);
+    const auto key_validity = GetFieldDataRowValidData(keys);
+    const auto& counts = result->fields_data(1).scalars().long_data();
+    for (int64_t i = 0; i < keys.scalars().long_data().data_size(); ++i) {
+        auto key =
+            !GetParam() || key_validity[i]
+                ? std::optional<int64_t>(keys.scalars().long_data().data(i))
+                : std::nullopt;
+        ASSERT_EQ(actual.count(key), 0);
+        actual[key] = counts.data(i);
+    }
+    EXPECT_EQ(actual, expected);
 }
 
 TEST_P(QueryAggTest, GroupFixedLengthMultipleColumn) {

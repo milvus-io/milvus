@@ -31,6 +31,9 @@
 
 #include "arrow/filesystem/filesystem.h"
 #include "arrow/io/interfaces.h"
+#include "common/ArrayValue.h"
+#include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "folly/ScopeGuard.h"
 #include "milvus-storage/common/constants.h"
@@ -158,9 +161,9 @@ class StorageV2FieldDataVisitorTest : public ::testing::Test {
             std::filesystem::temp_directory_path().string(),
             "milvus-storage-v2-visitor-XXXXXX",
             "storage-v2 visitor test");
-        StorageConfig config;
-        config.storage_type = "local";
-        config.root_path = directory_->Path();
+        auto config = std::make_shared<milvus_storage::api::Properties>();
+        (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*config)[PROPERTY_FS_ROOT_PATH] = std::string(directory_->Path());
         fs_ = InitArrowFileSystem(config);
         auto schema = std::make_shared<Schema>();
         field_id_ = schema->AddDebugField("value", DataType::INT64).get();
@@ -419,6 +422,114 @@ TEST_F(StorageV2FieldDataVisitorTest, SliceLargerThanBudgetKeepsOneWorker) {
     EXPECT_EQ(Values(full), Sequence(0, kRowsPerFile));
     ASSERT_EQ(full.size(), 1);
     // TearDown restores FILE_SLICE_SIZE even after a failed assertion.
+}
+
+TEST_F(StorageV2FieldDataVisitorTest, ElementNullableArrayRequiresArrayType) {
+    constexpr int64_t array_field_id = 102;
+    proto::schema::FieldSchema field_pb;
+    field_pb.set_fieldid(array_field_id);
+    field_pb.set_name("reviews[body]");
+    field_pb.set_data_type(proto::schema::DataType::Array);
+    field_pb.set_element_type(proto::schema::DataType::VarChar);
+    field_pb.set_nullable(true);
+    field_pb.set_element_nullable(true);
+    const auto meta = FieldMeta::ParseFrom(field_pb);
+
+    const auto parent =
+        directory_->Path() + "/" + std::to_string(array_field_id);
+    ASSERT_TRUE(fs_->CreateDir(parent).ok());
+    const auto path = parent + "/1";
+    auto sink_result = fs_->OpenOutputStream(path);
+    ASSERT_TRUE(sink_result.ok()) << sink_result.status().ToString();
+    auto sink = sink_result.ValueOrDie();
+
+    auto strings = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder list_builder(
+        arrow::default_memory_pool(), strings, GetArrowDataType(meta));
+    ASSERT_TRUE(list_builder.Append().ok());
+    ASSERT_TRUE(strings->Append("new york").ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(list_builder.Append().ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(list_builder.Append().ok());
+    ASSERT_TRUE(list_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> array_col;
+    ASSERT_TRUE(list_builder.Finish(&array_col).ok());
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddField(FieldMeta::ParseFrom(field_pb));
+    auto arrow_schema = schema->ConvertToArrowSchema();
+    auto writer_result = ::parquet::arrow::FileWriter::Open(
+        *arrow_schema, arrow::default_memory_pool(), sink);
+    ASSERT_TRUE(writer_result.ok()) << writer_result.status().ToString();
+    auto writer = std::move(writer_result).ValueOrDie();
+    ASSERT_TRUE(writer->NewBufferedRowGroup().ok());
+    ASSERT_TRUE(writer
+                    ->WriteRecordBatch(
+                        *arrow::RecordBatch::Make(arrow_schema, 4, {array_col}))
+                    .ok());
+
+    milvus_storage::RowGroupMetadataVector row_groups;
+    row_groups.Add(milvus_storage::RowGroupMetadata(64, 4, 0));
+    milvus_storage::GroupFieldIDList groups;
+    groups.AddFieldIDList(milvus_storage::FieldIDList({array_field_id}));
+    ASSERT_TRUE(writer
+                    ->AddKeyValueMetadata(arrow::key_value_metadata(
+                        {milvus_storage::GROUP_FIELD_ID_LIST_META_KEY,
+                         milvus_storage::ROW_GROUP_META_KEY,
+                         milvus_storage::STORAGE_VERSION_KEY},
+                        {groups.Serialize(), row_groups.Serialize(), "1.0.0"}))
+                    .ok());
+    ASSERT_TRUE(writer->Close().ok());
+    ASSERT_TRUE(sink->Close().ok());
+
+    const std::vector<std::vector<std::string>> v2_files{{path}};
+    try {
+        VisitFieldDataFromStorageV2(
+            v2_files,
+            array_field_id,
+            DataType::ARRAY,
+            DataType::VARCHAR,
+            1,
+            fs_,
+            [](FieldDataPtr) { return VisitControl::Continue; });
+        FAIL() << "expected NotImplemented without array_type";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), NotImplemented);
+    }
+
+    std::vector<FieldDataPtr> batches;
+    EXPECT_EQ(VisitFieldDataFromStorageV2(
+                  v2_files,
+                  array_field_id,
+                  DataType::ARRAY,
+                  DataType::VARCHAR,
+                  1,
+                  fs_,
+                  [&](FieldDataPtr batch) {
+                      batches.push_back(std::move(batch));
+                      return VisitControl::Continue;
+                  },
+                  meta.get_array_type_schema()),
+              VisitOutcome::Exhausted);
+    ASSERT_EQ(batches.size(), 1);
+    auto typed = std::dynamic_pointer_cast<FieldData<ArrayValue>>(batches[0]);
+    ASSERT_NE(typed, nullptr);
+    ASSERT_EQ(typed->Length(), 4);
+    auto row_view = [&](ssize_t row) {
+        return static_cast<const ArrayValue*>(typed->RawValue(row))->View();
+    };
+    EXPECT_TRUE(typed->is_valid(0));
+    EXPECT_EQ(row_view(0).size(), 2);
+    EXPECT_TRUE(row_view(0).is_valid(0));
+    EXPECT_EQ(row_view(0).get_data_unchecked<std::string_view>(0), "new york");
+    EXPECT_FALSE(row_view(0).is_valid(1));
+    EXPECT_TRUE(typed->is_valid(1));
+    EXPECT_EQ(row_view(1).size(), 1);
+    EXPECT_FALSE(row_view(1).is_valid(0));
+    EXPECT_TRUE(typed->is_valid(2));
+    EXPECT_EQ(row_view(2).size(), 0);
+    EXPECT_FALSE(typed->is_valid(3));
 }
 
 }  // namespace

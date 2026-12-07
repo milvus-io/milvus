@@ -20,8 +20,10 @@ package index
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -1132,23 +1134,23 @@ func TestIndexDDLDoesNotHoldFieldIndexLockAcrossCatalogIO(t *testing.T) {
 	assert.False(t, m.IsIndexExist(1, 10))
 }
 
-func TestMeta_GetSegmentIndexes(t *testing.T) {
+func TestMeta_GetSegmentIndexSummaries(t *testing.T) {
 	catalog := &datacoord.Catalog{MetaKv: mockkv.NewMetaKv(t)}
 	im := createIndexMeta(catalog)
 
 	t.Run("success", func(t *testing.T) {
-		segIndexes := im.GetSegmentIndexes(meta.CollID, meta.SegID)
+		segIndexes := im.GetSegmentIndexSummaries(meta.CollID, meta.SegID)
 		assert.Equal(t, 1, len(segIndexes))
 	})
 
 	t.Run("segment not exist", func(t *testing.T) {
-		segIndexes := im.GetSegmentIndexes(meta.CollID, meta.SegID+100)
+		segIndexes := im.GetSegmentIndexSummaries(meta.CollID, meta.SegID+100)
 		assert.Equal(t, 0, len(segIndexes))
 	})
 
 	t.Run("no index exist- segment index empty", func(t *testing.T) {
 		m := NewSegmentIndexMeta(nil)
-		segIndexes := m.GetSegmentIndexes(meta.CollID, meta.SegID)
+		segIndexes := m.GetSegmentIndexSummaries(meta.CollID, meta.SegID)
 		assert.Equal(t, 0, len(segIndexes))
 	})
 
@@ -1158,7 +1160,7 @@ func TestMeta_GetSegmentIndexes(t *testing.T) {
 		segIdxes.Insert(meta.IndexID, &model.SegmentIndex{})
 		m.SegmentIndexes.Insert(meta.SegID, segIdxes)
 
-		segIndexes := m.GetSegmentIndexes(meta.CollID, 1)
+		segIndexes := m.GetSegmentIndexSummaries(meta.CollID, 1)
 		assert.Equal(t, 0, len(segIndexes))
 	})
 
@@ -1191,7 +1193,7 @@ func TestMeta_GetSegmentIndexes(t *testing.T) {
 			IndexState:   commonpb.IndexState_Finished,
 		})
 		m.SegmentIndexes.Insert(meta.SegID, segIdxes)
-		segIndexes := m.GetSegmentIndexes(meta.CollID, meta.SegID)
+		segIndexes := m.GetSegmentIndexSummaries(meta.CollID, meta.SegID)
 		assert.Equal(t, 1, len(segIndexes))
 
 		segIdx, ok := segIndexes[meta.IndexID]
@@ -1235,10 +1237,10 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 
 	firstSegmentRead := make(chan struct{})
 	continueSnapshot := make(chan struct{})
-	var getSegmentIndexesOrigin func(*IndexMeta, UniqueID, UniqueID) map[UniqueID]*model.SegmentIndex
-	getSegmentIndexesMock := mockey.Mock((*IndexMeta).GetSegmentIndexesUnsafe).To(
-		func(meta *IndexMeta, collectionID, segmentID UniqueID) map[UniqueID]*model.SegmentIndex {
-			indexes := getSegmentIndexesOrigin(meta, collectionID, segmentID)
+	var getSegmentIndexesOrigin func(*IndexMeta, UniqueID, UniqueID, func(*model.Index) indexKind) map[UniqueID]*model.SegmentIndex
+	getSegmentIndexesMock := mockey.Mock((*IndexMeta).getSegmentIndexTasksLocked).To(
+		func(meta *IndexMeta, collectionID, segmentID UniqueID, classify func(*model.Index) indexKind) map[UniqueID]*model.SegmentIndex {
+			indexes := getSegmentIndexesOrigin(meta, collectionID, segmentID, classify)
 			if segmentID == segment1ID {
 				close(firstSegmentRead)
 				<-continueSnapshot
@@ -1250,7 +1252,7 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 
 	snapshotDone := make(chan map[int64]map[UniqueID]*model.SegmentIndex, 1)
 	go func() {
-		_, segmentIndexes := meta.GetQueryViewIndexSnapshot(collectionID, []UniqueID{segment1ID, segment2ID})
+		_, segmentIndexes := meta.GetQueryViewIndexSnapshot(collectionID, []UniqueID{segment1ID, segment2ID}, nil)
 		snapshotDone <- segmentIndexes
 	}()
 	<-firstSegmentRead
@@ -1294,8 +1296,8 @@ func TestIndexMeta_QueryViewIndexSnapshotDoesNotObservePartialSegmentIndexBatch(
 	assert.Equal(t, int64(1), snapshot[segment2ID][indexID].IndexVersion)
 }
 
-func TestMeta_GetAllSegmentIndexes(t *testing.T) {
-	assert.Nil(t, (&IndexMeta{}).GetAllSegmentIndexes(meta.SegID))
+func TestMeta_GetAllSegmentIndexSummaries(t *testing.T) {
+	assert.Nil(t, (&IndexMeta{}).GetAllSegmentIndexSummaries(meta.SegID))
 
 	m := &IndexMeta{
 		SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
@@ -1321,13 +1323,14 @@ func TestMeta_GetAllSegmentIndexes(t *testing.T) {
 	})
 	m.SegmentIndexes.Insert(meta.SegID, segIdxes)
 
-	assert.Empty(t, m.GetSegmentIndexes(meta.CollID, meta.SegID))
-	segIndexes := m.GetAllSegmentIndexes(meta.SegID)
+	assert.Empty(t, m.GetSegmentIndexSummaries(meta.CollID, meta.SegID))
+	segIndexes := m.GetAllSegmentIndexSummaries(meta.SegID)
 	require.Len(t, segIndexes, 1)
 	assert.Equal(t, meta.BuildID, segIndexes[0].BuildID)
 	origin, ok := segIdxes.Get(meta.IndexID)
 	require.True(t, ok)
-	assert.False(t, origin == segIndexes[0])
+	segIndexes[0].IsDeleted = true
+	assert.False(t, origin.IsDeleted)
 }
 
 func TestMeta_GetFieldIDByIndexID(t *testing.T) {
@@ -1778,6 +1781,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 			BuildID:               meta.BuildID,
 			State:                 commonpb.IndexState_Finished,
 			IndexFileKeys:         []string{"file1", "file2"},
+			EncryptionState:       indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN,
 			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
 		})
 		assert.NoError(t, err)
@@ -1786,6 +1790,7 @@ func TestMeta_FinishTaskIndexStorePathVersion(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED, segIdx.IndexStorePathVersion)
 		assert.Equal(t, []string{"file1", "file2"}, segIdx.IndexFileKeys)
+		assert.Equal(t, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN, segIdx.EncryptionState)
 	})
 
 	t.Run("actual higher than requested returns error and leaves metadata unchanged", func(t *testing.T) {
@@ -2087,7 +2092,7 @@ func TestRemoveSegmentIndexConcurrentCreateDifferentIndex(t *testing.T) {
 	assert.False(t, exists)
 	_, exists = m.GetIndexJob(created.BuildID)
 	assert.True(t, exists)
-	current := m.GetSegmentIndexes(created.CollectionID, created.SegmentID)
+	current := m.GetSegmentIndexSummaries(created.CollectionID, created.SegmentID)
 	require.Contains(t, current, created.IndexID, "GC must not discard the new index's segment mapping")
 	assert.Equal(t, created.BuildID, current[created.IndexID].BuildID)
 }
@@ -2116,7 +2121,9 @@ func TestSegmentIndexMapUpdatesDoNotBlockOtherSegments(t *testing.T) {
 						return
 					}
 					m.KeyLock.Lock(other.BuildID)
-					m.updateSegmentIndexManifestPublished(other, true)
+					other = model.CloneSegmentIndex(other)
+					other.ManifestPublished = true
+					m.updateSegmentIndex(other)
 					m.KeyLock.Unlock(other.BuildID)
 					record, ok := m.GetIndexJob(other.BuildID)
 					published = ok && record.ManifestPublished
@@ -2824,6 +2831,10 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}},
 		}
 	}
+	deleted := func(index *model.Index) *model.Index {
+		index.IsDeleted = true
+		return index
+	}
 	newIndexMeta := func(indexes ...*model.Index) *IndexMeta {
 		m := &IndexMeta{Indexes: map[UniqueID]map[UniqueID]*model.Index{collectionID: {}}}
 		for _, index := range indexes {
@@ -2835,6 +2846,7 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 	pk := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
 	scalar := &schemapb.FieldSchema{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_VarChar}
 	topVector := &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: dimParams}
+	topVector2 := &schemapb.FieldSchema{FieldID: 104, Name: "vec2", DataType: schemapb.DataType_FloatVector, TypeParams: dimParams}
 	sparseVector := &schemapb.FieldSchema{FieldID: 103, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector}
 	subVector := &schemapb.FieldSchema{
 		FieldID:     202,
@@ -2857,6 +2869,8 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 		}
 		return schema
 	}
+	deletedDiskIndex := newIndex(1, topVector.FieldID, "DISKANN")
+	deletedDiskIndex.IsDeleted = true
 
 	tests := []struct {
 		name    string
@@ -2865,9 +2879,11 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 		want    bool
 	}{
 		{
+			// A collection without a vector field has no DiskANN index and keeps
+			// the default segment size; 0 == 0 must not select the DiskANN size.
 			name:   "no vector field",
 			schema: newSchema(false, scalar),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:    "top-level DISKANN",
@@ -2885,6 +2901,12 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 			name:   "top-level vector without index",
 			schema: newSchema(false, topVector),
 			want:   false,
+		},
+		{
+			name:    "top-level vector with only a deleted DISKANN",
+			schema:  newSchema(false, topVector),
+			indexes: []*model.Index{deletedDiskIndex},
+			want:    false,
 		},
 		{
 			name:    "sparse vector is ignored",
@@ -2933,6 +2955,54 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 			indexes: []*model.Index{newIndex(1, topVector.FieldID, "DISKANN"), newIndex(3, subVector.FieldID, "DISKANN")},
 			want:    true,
 		},
+		{
+			name:   "two dense fields, one DISKANN one HNSW",
+			schema: newSchema(false, topVector, topVector2),
+			indexes: []*model.Index{
+				newIndex(1, topVector.FieldID, "DISKANN"),
+				newIndex(4, topVector2.FieldID, "HNSW"),
+			},
+			want: false,
+		},
+		{
+			name:   "two dense fields, both DISKANN",
+			schema: newSchema(false, topVector, topVector2),
+			indexes: []*model.Index{
+				newIndex(1, topVector.FieldID, "DISKANN"),
+				newIndex(4, topVector2.FieldID, "DISKANN"),
+			},
+			want: true,
+		},
+		{
+			name:    "only DISKANN index is deleted",
+			schema:  newSchema(false, topVector),
+			indexes: []*model.Index{deleted(newIndex(1, topVector.FieldID, "DISKANN"))},
+			want:    false,
+		},
+		{
+			name:   "deleted HNSW alongside live DISKANN",
+			schema: newSchema(false, topVector),
+			indexes: []*model.Index{
+				newIndex(1, topVector.FieldID, "DISKANN"),
+				deleted(newIndex(5, topVector.FieldID, "HNSW")),
+			},
+			want: true,
+		},
+		{
+			name:   "two live indexes on one field, DISKANN and HNSW",
+			schema: newSchema(false, topVector),
+			indexes: []*model.Index{
+				newIndex(1, topVector.FieldID, "DISKANN"),
+				newIndex(5, topVector.FieldID, "HNSW"),
+			},
+			want: false,
+		},
+		{
+			name:    "index of another field only",
+			schema:  newSchema(false, topVector),
+			indexes: []*model.Index{newIndex(4, topVector2.FieldID, "DISKANN")},
+			want:    false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2940,4 +3010,297 @@ func TestIndexMeta_AllDenseWithDiskIndex(t *testing.T) {
 			assert.Equal(t, tt.want, m.AllDenseWithDiskIndex(collectionID, tt.schema))
 		})
 	}
+}
+
+func TestIndexMeta_AllDenseWithDiskIndex_Concurrent(t *testing.T) {
+	const collectionID = int64(100)
+	const fieldID = int64(102)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID:    fieldID,
+		Name:       "vec",
+		DataType:   schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+	}}}
+	newIndex := func(indexID int64, indexType string, isDeleted bool) *model.Index {
+		return &model.Index{
+			CollectionID: collectionID,
+			FieldID:      fieldID,
+			IndexID:      indexID,
+			IsDeleted:    isDeleted,
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}},
+		}
+	}
+
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	m := &IndexMeta{
+		ctx:     context.TODO(),
+		Catalog: catalog,
+		Indexes: map[UniqueID]map[UniqueID]*model.Index{collectionID: {}},
+	}
+	require.NoError(t, m.CreateIndex(context.TODO(), newIndex(1, "DISKANN", false)))
+
+	stop := make(chan struct{})
+	var readers, writers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					m.AllDenseWithDiskIndex(collectionID, schema)
+				}
+			}
+		}()
+	}
+	writers.Add(3)
+	go func() {
+		defer writers.Done()
+		for i := 0; i < 200; i++ {
+			assert.NoError(t, m.CreateIndex(context.TODO(), newIndex(int64(1000+i), "HNSW", false)))
+		}
+	}()
+	go func() {
+		defer writers.Done()
+		for i := 0; i < 200; i++ {
+			typ := "DISKANN"
+			if i%2 == 0 {
+				typ = "HNSW"
+			}
+			assert.NoError(t, m.AlterIndex(context.TODO(), newIndex(1, typ, false)))
+		}
+	}()
+	go func() {
+		defer writers.Done()
+		for i := 0; i < 200; i++ {
+			assert.NoError(t, m.MarkIndexAsDeleted(context.TODO(), collectionID, []UniqueID{int64(1000 + i)}))
+		}
+	}()
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+}
+
+func newSharedTestIndex(collID, fieldID, indexID int64, name string) *model.Index {
+	return &model.Index{
+		CollectionID:    collID,
+		FieldID:         fieldID,
+		IndexID:         indexID,
+		IndexName:       name,
+		TypeParams:      []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		IndexParams:     []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "AUTOINDEX"}},
+	}
+}
+
+func TestIndexMeta_GettersShareStoredIndexes(t *testing.T) {
+	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
+	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
+	deleted := newSharedTestIndex(collID, fieldID+1, indexID+1, "deleted")
+	deleted.IsDeleted = true
+	m.updateCollectionIndex(deleted)
+	stored := m.Indexes[collID][indexID]
+
+	only := func(t *testing.T, got []*model.Index, want *model.Index) {
+		require.Len(t, got, 1)
+		assert.Same(t, want, got[0])
+	}
+	tests := []struct {
+		name  string
+		check func(t *testing.T)
+	}{
+		{"GetIndexesForCollection", func(t *testing.T) { only(t, m.GetIndexesForCollection(collID, ""), stored) }},
+		{"GetIndexesByID", func(t *testing.T) { only(t, m.GetIndexesByID(collID, []int64{indexID}), stored) }},
+		{"ListAllIndexes", func(t *testing.T) { only(t, m.ListAllIndexes(), stored) }},
+		{"GetFieldIndexes", func(t *testing.T) { only(t, m.GetFieldIndexes(collID, fieldID, ""), stored) }},
+		{"GetQueryViewIndexSnapshot", func(t *testing.T) {
+			indexes, _ := m.GetQueryViewIndexSnapshot(collID, nil, nil)
+			only(t, indexes, stored)
+		}},
+		{"GetDeletedIndexes", func(t *testing.T) { only(t, m.GetDeletedIndexes(), m.Indexes[collID][indexID+1]) }},
+		{"GetIndexParams", func(t *testing.T) {
+			got := m.GetIndexParams(collID, indexID)
+			require.Len(t, got, 1)
+			assert.Same(t, &stored.IndexParams[0], &got[0])
+		}},
+		{"GetTypeParams", func(t *testing.T) {
+			got := m.GetTypeParams(collID, indexID)
+			require.Len(t, got, 1)
+			assert.Same(t, &stored.TypeParams[0], &got[0])
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, tt.check)
+	}
+}
+
+func TestIndexMeta_StoredParamsAreClipped(t *testing.T) {
+	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	index := newSharedTestIndex(1, 101, 11, "idx")
+	index.IndexParams = append(make([]*commonpb.KeyValuePair, 0, 8), index.IndexParams...)
+	m.updateCollectionIndex(index)
+
+	params := m.GetIndexParams(1, 11)
+	assert.Equal(t, len(params), cap(params))
+	extended := append(params, &commonpb.KeyValuePair{Key: "k", Value: "v"})
+	assert.NotSame(t, &params[0], &extended[0])
+}
+
+func TestIndexMeta_WritersAreCopyOnWrite(t *testing.T) {
+	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
+	ctx := context.Background()
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	m := NewSegmentIndexMeta(catalog)
+	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
+
+	before := m.GetIndexesForCollection(collID, "")[0]
+	params := m.GetIndexParams(collID, indexID)
+
+	altered := newSharedTestIndex(collID, fieldID, indexID, "idx")
+	altered.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}
+	require.NoError(t, m.AlterIndex(ctx, altered))
+	require.NoError(t, m.MarkIndexAsDeleted(ctx, collID, []int64{indexID}))
+
+	assert.False(t, before.IsDeleted)
+	assert.Equal(t, "HNSW", before.IndexParams[0].GetValue())
+	assert.Equal(t, "HNSW", params[0].GetValue())
+	assert.True(t, m.Indexes[collID][indexID].IsDeleted)
+	assert.Equal(t, "DISKANN", m.Indexes[collID][indexID].IndexParams[0].GetValue())
+	assert.Empty(t, m.GetIndexesForCollection(collID, ""))
+}
+
+func TestIndexMeta_MarkIndexAsDeletedSharesParams(t *testing.T) {
+	const collID, fieldID, indexID = int64(1), int64(101), int64(11)
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	m := NewSegmentIndexMeta(catalog)
+	m.updateCollectionIndex(newSharedTestIndex(collID, fieldID, indexID, "idx"))
+	before := m.Indexes[collID][indexID]
+
+	require.NoError(t, m.MarkIndexAsDeleted(context.Background(), collID, []int64{indexID}))
+
+	after := m.Indexes[collID][indexID]
+	assert.NotSame(t, before, after)
+	assert.False(t, before.IsDeleted)
+	assert.True(t, after.IsDeleted)
+	for _, tt := range []struct {
+		name          string
+		before, after []*commonpb.KeyValuePair
+	}{
+		{"type params", before.TypeParams, after.TypeParams},
+		{"index params", before.IndexParams, after.IndexParams},
+		{"user index params", before.UserIndexParams, after.UserIndexParams},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotEmpty(t, tt.after)
+			assert.Same(t, &tt.before[0], &tt.after[0])
+		})
+	}
+}
+
+func newInternTestIndex(collID, indexID int64, mmap string) *model.Index {
+	return &model.Index{
+		CollectionID: collID,
+		IndexID:      indexID,
+		TypeParams:   []*commonpb.KeyValuePair{{Key: "dim", Value: "c3-dim-128"}},
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: "index_type", Value: "c3-HNSW"},
+			{Key: common.MmapEnabledKey, Value: mmap},
+		},
+		UserIndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "c3-HNSW"}},
+	}
+}
+
+func TestUpdateCollectionIndex_SharesParams(t *testing.T) {
+	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-share"))
+	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-share"))
+	a, b := m.Indexes[1][10], m.Indexes[2][20]
+	assert.Same(t, a.IndexParams[0], b.IndexParams[0])
+	assert.Same(t, a.IndexParams[1], b.IndexParams[1])
+	assert.Same(t, a.TypeParams[0], b.TypeParams[0])
+	assert.Same(t, a.UserIndexParams[0], b.UserIndexParams[0])
+	assert.Equal(t, "c3-share", a.IndexParams[1].Value)
+}
+
+func TestAlterIndex_DoesNotLeakAcrossCollections(t *testing.T) {
+	ctx := context.Background()
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil)
+	m := NewSegmentIndexMeta(catalog)
+	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-alter-old"))
+	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-alter-old"))
+
+	require.NoError(t, m.AlterIndex(ctx, newInternTestIndex(1, 10, "c3-alter-new")))
+
+	mmapOf := func(kvs []*commonpb.KeyValuePair) string {
+		for _, kv := range kvs {
+			if kv.Key == common.MmapEnabledKey {
+				return kv.Value
+			}
+		}
+		return ""
+	}
+	assert.Equal(t, "c3-alter-new", mmapOf(m.GetIndexParams(1, 10)))
+	assert.Equal(t, "c3-alter-old", mmapOf(m.GetIndexParams(2, 20)))
+}
+
+func TestGetIndexesForCollection_SharesCanonicalParams(t *testing.T) {
+	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m.updateCollectionIndex(newInternTestIndex(1, 10, "c3-private"))
+	m.updateCollectionIndex(newInternTestIndex(2, 20, "c3-private"))
+
+	a := m.GetIndexesForCollection(1, "")
+	b := m.GetIndexesForCollection(2, "")
+	require.Len(t, a, 1)
+	require.Len(t, b, 1)
+	// Equal params of different collections share one read-only list.
+	assert.Same(t, unsafe.SliceData(a[0].IndexParams), unsafe.SliceData(b[0].IndexParams))
+	assert.Same(t, unsafe.SliceData(a[0].TypeParams), unsafe.SliceData(b[0].TypeParams))
+	assert.Equal(t, len(a[0].IndexParams), cap(a[0].IndexParams))
+}
+
+// TestCanCreateIndex_AutoIndexRewriteDoesNotAlias pins that when checkParams
+// rewrites an auto-index request's IndexParams from the stored (shared,
+// read-only) list, the request gets its own elements: writing them leaves the
+// stored params untouched.
+func TestCanCreateIndex_AutoIndexRewriteDoesNotAlias(t *testing.T) {
+	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	m.updateCollectionIndex(&model.Index{
+		CollectionID:    1,
+		FieldID:         100,
+		IndexID:         10,
+		IndexName:       "c3-rewrite",
+		IsAutoIndex:     true,
+		IndexParams:     []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
+		UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.AutoIndexName}},
+	})
+	stored := m.Indexes[1][10]
+
+	req := &indexpb.CreateIndexRequest{
+		CollectionID:    1,
+		FieldID:         100,
+		IndexName:       "c3-rewrite",
+		IsAutoIndex:     true,
+		IndexParams:     []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+		UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.AutoIndexName}},
+	}
+	// A request that matches the stored index is reported as ignored.
+	_, err := m.CanCreateIndex(req, false)
+	require.ErrorIs(t, err, ErrIndexOperationIgnored)
+	require.Len(t, req.GetIndexParams(), 1)
+	assert.Equal(t, "INVERTED", req.GetIndexParams()[0].GetValue(), "the request takes the stored params")
+	assert.NotSame(t, stored.IndexParams[0], req.GetIndexParams()[0])
+
+	for i := range req.IndexParams {
+		req.IndexParams[i].Value = "c3-mutated"
+	}
+	assert.Equal(t, "INVERTED", stored.IndexParams[0].GetValue())
+	assert.Equal(t, "INVERTED", m.GetIndexParams(1, 10)[0].GetValue())
 }

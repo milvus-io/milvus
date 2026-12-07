@@ -969,7 +969,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     bool
     SupportOffsetInput() override {
         if (IsTextIndexOpType(expr_->op_type_)) {
-            return false;
+            return expr_->column_.element_level_;
         }
         return true;
     }
@@ -992,6 +992,17 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     bool
     IsSource() const override {
         return true;
+    }
+
+    int64_t
+    GrowingTextCoveredRowEnd() const override {
+        if (IsTextIndexOpType(expr_->op_type_) &&
+            segment_->type() == SegmentType::Growing &&
+            exec_path_ready_.load(std::memory_order_acquire) &&
+            text_reader_ != nullptr) {
+            return selected_covered_row_end_;
+        }
+        return std::numeric_limits<int64_t>::max();
     }
 
     std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr>
@@ -1085,7 +1096,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     CanUseIndexForArray();
 
     VectorPtr
-    ExecTextMatch();
+    ExecTextMatch(const OffsetVector* offsets);
 
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
@@ -1115,9 +1126,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     // candidates using canonical LIKE/RE2 on sealed VARCHAR field data.
     std::optional<VectorPtr>
     ExecFMPatternCandidates(EvalCtx& context);
-
-    static std::pair<std::string, std::string>
-    SplitAtFirstSlashDigit(std::string input);
 
     void
     PrefetchRawData() override;

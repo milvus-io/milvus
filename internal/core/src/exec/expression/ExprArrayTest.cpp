@@ -419,6 +419,18 @@ AssertSegmentFieldValidDataByOffsets(
             << "segment type " << segment->type() << ", offset index " << i
             << ", offset " << offsets[i];
     }
+    // Applying field validity must not resurrect an existing false bit.
+    for (size_t i = 0; i < offsets.size(); i += 2) {
+        valid_res[i] = false;
+    }
+    segment->ApplyFieldValidDataByOffsets(nullptr,
+                                          field_id,
+                                          offsets.data(),
+                                          offsets.size(),
+                                          TargetBitmapView(valid_res));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(valid_res[i], i % 2 != 0 && expected_valid_data[i]);
+    }
 }
 
 // Keep the real sealed loading and expression paths, but count the legacy
@@ -429,7 +441,7 @@ class ArrayEqualityCountingSegment : public ChunkedSegmentSealedImpl {
     mutable int64_t materialized_array_rows = 0;
     mutable int64_t data_resource_reads = 0;
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override {
         ++data_resource_reads;
         return ChunkedSegmentSealedImpl::GetDataScanResources(field_id);
@@ -5248,13 +5260,31 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         CheckElementNullExpr(segment, c.expr, c.expected, c.name);
     }
 
-    // Operators outside this scope stay rejected.
+    // "1 in b" requests the legacy ArrayView on both Scan and Take.
+    plan::FilterBitsNode legacy_view_plan(
+        DEFAULT_PLANNODE_ID,
+        std::make_shared<expr::TermFilterExpr>(
+            b,
+            std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
+            true));
+    exec::OffsetVector offsets = {0};
+    for (bool use_offsets : {false, true}) {
+        SCOPED_TRACE(use_offsets ? "1 in b (Take)" : "1 in b (Scan)");
+        try {
+            milvus::test::gen_filter_res(&legacy_view_plan,
+                                         segment,
+                                         kElementNullRows,
+                                         MAX_TIMESTAMP,
+                                         use_offsets ? &offsets : nullptr);
+            ADD_FAILURE() << "expected element-nullable ArrayView rejection";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::NotImplemented)
+                << error.what();
+        }
+    }
+
+    // Other operators outside this scope stay rejected.
     const std::vector<std::pair<std::string, expr::TypedExprPtr>> rejected = {
-        {"1 in b (is_in_field)",
-         std::make_shared<expr::TermFilterExpr>(
-             b,
-             std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
-             true)},
         {"contains(tags, 1)",
          contains(column(data.tags, DataType::INT64),
                   kContains,
@@ -7007,6 +7037,60 @@ RunElementLevelMatrix(const ElementLevelFixture& f,
 }
 
 }  // namespace
+
+TEST(Expr, QueryScanElementCandidates) {
+    auto f = BuildElementLevelMatrixFixture();
+    auto predicate = ElementLevelExprs::Unary(
+        ElementLevelExprs::Scalar(f.a, DataType::INT64),
+        proto::plan::GreaterThan,
+        ElementLevelExprs::Int(-1000));
+    RunElementLevelMatrix(
+        f,
+        [&](SegmentInternalInterface* segment, bool, const std::string& kind) {
+            SCOPED_TRACE(kind);
+            auto plan = std::make_unique<query::RetrievePlan>(
+                segment->get_schema_snapshot());
+            plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+            auto mvcc = std::make_shared<plan::MvccNode>("candidate_mvcc");
+            plan->plan_node_->plannodes_ =
+                std::make_shared<plan::ElementFilterBitsNode>(
+                    "element_candidates",
+                    predicate,
+                    "s",
+                    std::vector<plan::PlanNodePtr>{mvcc});
+            plan->plan_node_->limit_ = segcore::Unlimited;
+            auto expected = segment->Retrieve(nullptr,
+                                              plan.get(),
+                                              MAX_TIMESTAMP,
+                                              DEFAULT_MAX_OUTPUT_SIZE,
+                                              false);
+            ASSERT_GT(expected->offset_size(), 1);
+            plan->plan_node_->limit_ = 1;
+            plan->mode_ = query::RetrieveMode::Candidates;
+            auto actual = segment->Retrieve(nullptr,
+                                            plan.get(),
+                                            MAX_TIMESTAMP,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            false);
+            ASSERT_TRUE(actual->element_level());
+            ASSERT_EQ(actual->offset_size(), expected->offset_size());
+            ASSERT_EQ(actual->element_indices_size(), actual->offset_size());
+            for (int i = 0; i < actual->offset_size(); ++i) {
+                EXPECT_EQ(actual->offset(i), expected->offset(i));
+                EXPECT_EQ(actual->element_indices(i).SerializeAsString(),
+                          expected->element_indices(i).SerializeAsString());
+            }
+            EXPECT_TRUE(actual->fields_data().empty());
+            EXPECT_FALSE(actual->has_ids());
+            EXPECT_FALSE(actual->has_more_result());
+            try {
+                segment->Retrieve(nullptr, plan.get(), MAX_TIMESTAMP, 8, false);
+                FAIL() << "expected candidate byte-budget failure";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), InvalidParameter);
+            }
+        });
+}
 
 TEST(Expr, ElementLevelFilterOnElementNullableSubFields) {
     auto f = BuildElementLevelMatrixFixture();

@@ -40,8 +40,9 @@
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadAdmissionController.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/PluginLoader.h"
@@ -49,7 +50,7 @@
 #include "index/IndexLoadUtils.h"
 #include "index/PackedIndexLoad.h"
 #include "index/IndexTypeAdapter.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "storage/AsyncIndexEntryReader.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/FileWriter.h"
@@ -266,10 +267,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         return {};
     }
     try {
-        const auto priority =
-            op_ctx && op_ctx->runtime_load_priority.value_or(0) != 0
-                ? proto::common::LoadPriority::LOW
-                : proto::common::LoadPriority::HIGH;
+        const auto priority = milvus::ResolveLoadPriority(op_ctx);
         auto read_type = [&]() -> folly::coro::Task<std::vector<uint8_t>> {
             storage::LoadOptions options;
             options.op_ctx = op_ctx;
@@ -284,7 +282,8 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         };
         const auto type =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority), read_type()));
+                storage::ResolveLoadExecutor({}, op_ctx, priority),
+                read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         if (type.size() != sizeof(uint8_t)) {
             LOG_WARN(
@@ -495,7 +494,8 @@ IndexLoadResource(DataType field_type,
                   const std::map<std::string, std::string>& index_params,
                   bool mmap_enable,
                   int64_t num_rows,
-                  int64_t dim) {
+                  int64_t dim,
+                  std::optional<bool> encrypted) {
     return IsVectorDataType(field_type)
                ? VecIndexLoadResource(field_type,
                                       element_type,
@@ -510,7 +510,8 @@ IndexLoadResource(DataType field_type,
                                          index_size_in_bytes,
                                          index_params,
                                          mmap_enable,
-                                         num_rows);
+                                         num_rows,
+                                         encrypted);
 }
 
 LoadResourceRequest
@@ -519,7 +520,8 @@ ScalarIndexLoadResource(DataType field_type,
                         uint64_t index_size_in_bytes,
                         const std::map<std::string, std::string>& index_params,
                         bool mmap_enable,
-                        int64_t num_rows) {
+                        int64_t num_rows,
+                        std::optional<bool> encrypted) {
     auto config = milvus::index::ParseConfigFromIndexParams(index_params);
 
     auto index_type_it = index_params.find("index_type");
@@ -533,8 +535,10 @@ ScalarIndexLoadResource(DataType field_type,
     // Without file metadata, plugin state provides the compatibility fallback.
     auto encrypted_stream =
         scalar_version >= 3 &&
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin() !=
-            nullptr;
+        (encrypted.has_value()
+             ? *encrypted
+             : milvus::storage::PluginLoader::GetInstance().getCipherPlugin() !=
+                   nullptr);
     auto file_stream = index_type == milvus::index::INVERTED_INDEX_TYPE ||
                        index_type == milvus::index::NGRAM_INDEX_TYPE ||
                        index_type == milvus::index::RTREE_INDEX_TYPE;
@@ -741,7 +745,7 @@ ScalarIndexFileLoadResource(
                                     SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool use_async_load = context.use_async_load.value_or(
-        segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+        milvus::storage::LoadAsyncReadEnabled());
     if (version < 3 && index_params.at(INDEX_TYPE) != FMINDEX_INDEX_TYPE) {
         // Legacy async callers estimate their prepared source directly.
         auto resolved_params = index_params;

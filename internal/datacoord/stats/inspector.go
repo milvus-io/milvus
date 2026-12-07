@@ -304,15 +304,11 @@ type statsFields struct {
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
 	fields := statsFields{external: collection.IsExternal()}
 	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
-	for _, field := range collection.Schema.GetFields() {
-		if !typeutil.IsStringType(field.GetDataType()) && !typeutil.IsJSONType(field.GetDataType()) {
-			continue
-		}
-		h := typeutil.CreateFieldSchemaHelper(field)
-		if h.EnableMatch() {
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+		switch {
+		case typeutil.IsTextMatchEnabled(field):
 			fields.text = append(fields.text, field.GetFieldID())
-		}
-		if jsonEnabled && h.EnableJSONKeyStatsIndex() {
+		case jsonEnabled && typeutil.IsJSONType(field.GetDataType()):
 			fields.json = append(fields.json, field.GetFieldID())
 		}
 	}
@@ -603,18 +599,16 @@ func statsTaskFieldIDs(schema *schemapb.CollectionSchema, subJobType indexpb.Sta
 	switch subJobType {
 	case indexpb.StatsSubJob_JsonKeyIndexJob:
 		predicate = func(field *schemapb.FieldSchema) bool {
-			return typeutil.CreateFieldSchemaHelper(field).EnableJSONKeyStatsIndex()
+			return typeutil.IsJSONType(field.GetDataType())
 		}
 	case indexpb.StatsSubJob_TextIndexJob:
-		predicate = func(field *schemapb.FieldSchema) bool {
-			return typeutil.CreateFieldSchemaHelper(field).EnableMatch()
-		}
+		predicate = typeutil.IsTextMatchEnabled
 	default:
 		return nil
 	}
 
 	fieldIDs := make([]int64, 0)
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if predicate(field) {
 			fieldIDs = append(fieldIDs, field.GetFieldID())
 		}
