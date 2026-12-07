@@ -137,6 +137,12 @@ type SessionRaw struct {
 
 	HostName     string            `json:"HostName,omitempty"`
 	ServerLabels map[string]string `json:"ServerLabels,omitempty"`
+	// WAL is present on StreamingNodes that publish their own writer routes, even when idle.
+	WAL *WALRoutes `json:"WAL,omitempty"`
+}
+
+type WALRoutes struct {
+	WriterTerms map[string]int64 `json:"WriterTerms,omitempty"`
 }
 
 func (s *SessionRaw) GetAddress() string {
@@ -185,6 +191,8 @@ type Session struct {
 
 	registered         atomic.Value
 	registeredRevision atomic.Int64
+	walSessionMu       sync.Mutex
+	walSessionRevision int64 // Last known session key ModRevision, protected by walSessionMu.
 	disconnected       atomic.Value
 
 	isStandby           atomic.Value
@@ -820,6 +828,61 @@ func sessionRequestContext(parent context.Context) (context.Context, context.Can
 	return context.WithTimeout(parent, timeout)
 }
 
+// PublishWALRoutes serializes writer announcements with the local stopping
+// transition. Only this StreamingNode writes its session.
+func (s *Session) PublishWALRoutes(ctx context.Context, terms map[string]int64) error {
+	s.walSessionMu.Lock()
+	defer s.walSessionMu.Unlock()
+	if !s.Registered() {
+		return merr.WrapErrServiceUnavailable("StreamingNode session is not registered")
+	}
+	if s.Stopping {
+		return nil
+	}
+	record := s.SessionRaw
+	record.WAL = &WALRoutes{WriterTerms: terms}
+	ctx, cancel := sessionRequestContext(ctx)
+	defer cancel()
+	return s.putWALSession(ctx, record)
+}
+
+// Guard the registration identity even if the lease expires or the key is
+// replaced while the process is still alive. Never recreate a missing key.
+func (s *Session) putWALSession(ctx context.Context, record SessionRaw) error {
+	value, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	key := s.getCompleteKey()
+	lease := int64(*s.LeaseID)
+	// A timed-out request may still commit after the local mutex is released.
+	// Only one publication based on a given key revision may take effect.
+	revision := max(s.registeredRevision.Load(), s.walSessionRevision)
+	for {
+		resp, err := s.etcdCli.Txn(ctx).If(
+			clientv3.Compare(clientv3.LeaseValue(key), "=", lease),
+			clientv3.Compare(clientv3.ModRevision(key), "=", revision),
+		).Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).
+			Else(clientv3.OpGet(key)).Commit()
+		if err != nil {
+			return err
+		}
+		if resp.Succeeded {
+			s.walSessionRevision = resp.Header.Revision
+			return nil
+		}
+		kvs := resp.Responses[0].GetResponseRange().GetKvs()
+		if len(kvs) == 0 && record.Stopping {
+			return nil // An expired session is already out of discovery.
+		}
+		if len(kvs) == 0 || kvs[0].Lease != lease {
+			return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
+		}
+		// An earlier publication committed without a reply. Retry our snapshot.
+		revision = kvs[0].ModRevision
+	}
+}
+
 func (s *Session) GoingStop() error {
 	if s == nil || s.etcdCli == nil || s.LeaseID == nil {
 		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
@@ -829,12 +892,22 @@ func (s *Session) GoingStop() error {
 		return merr.WrapErrServiceUnavailable("this session has disconnected")
 	}
 
-	completeKey := s.getCompleteKey()
-	ctx, cancel := sessionRequestContext(s.ctx)
-	defer cancel()
+	if s.WAL != nil {
+		s.walSessionMu.Lock()
+		defer s.walSessionMu.Unlock()
+		ctx, cancel := sessionRequestContext(s.ctx)
+		defer cancel()
+		s.Stopping = true
+		return retry.Do(ctx, func() error { return s.putWALSession(ctx, s.SessionRaw) },
+			retry.AttemptAlways(), retry.RetryErr(etcd.IsRetriableEtcdErr))
+	}
+
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot
 	// wait indefinitely for etcd to recover.
+	completeKey := s.getCompleteKey()
+	ctx, cancel := sessionRequestContext(s.ctx)
+	defer cancel()
 	err := retry.Do(ctx, func() error {
 		resp, err := s.etcdCli.Get(ctx, completeKey, clientv3.WithCountOnly())
 		if err != nil {
@@ -1007,6 +1080,10 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 				continue
 			}
 			if !w.validate(session) {
+				continue
+			}
+			if ev.IsModify() && session.WAL != nil && !session.Stopping {
+				// WAL ownership changes do not change node membership.
 				continue
 			}
 			if session.Stopping {

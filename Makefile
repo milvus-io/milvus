@@ -754,6 +754,7 @@ generate-mockery-pkg:
 
 generate-mockery-internal: getdeps
 	$(INSTALL_PATH)/mockery --config $(PWD)/internal/.mockery.yaml
+	go run ./scripts/mockery_adapter_filter internal/mocks/mock_metastore/legacy_replay_anchor.go internal/mocks/mock_metastore
 
 generate-mockery-client:
 	$(MAKE) -C client generate-mockery

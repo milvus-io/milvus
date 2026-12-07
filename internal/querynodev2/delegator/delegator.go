@@ -482,8 +482,8 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Search", log)
@@ -829,8 +829,8 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
+		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return nil, err
 	}, "QueryStream", log)
@@ -961,8 +961,8 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		results, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.QuerySegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Query", log)
@@ -997,8 +997,8 @@ func (sd *shardDelegator) Materialize(ctx context.Context, req *querypb.QueryReq
 		results, err = executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.MaterializeResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.MaterializeSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			if resp != nil {
 				receivedMu.Lock()

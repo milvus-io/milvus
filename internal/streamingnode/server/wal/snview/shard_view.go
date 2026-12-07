@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
@@ -47,8 +49,8 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
-	leaseDisabled bool // Explicit Down control permanently closes this View's lease.
-	advertisedUp  bool
+	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
+	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
 	preparing     bool
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
@@ -236,11 +238,11 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 	// Existing view: replace callback and deliver coord push.
 	entry.ApplyView = *av
 	entry.sm.UpdateView(av.View.IntoProto())
+	if pushedState == qviews.QueryViewStateDown && entry.servingView != nil && av.View.IntoProto().GetMeta().GetControl().GetPreemptServingLease() {
+		entry.disableServingLease()
+		s.publishReplicaLocked(entry)
+	}
 	if pushedState == qviews.QueryViewStateDown && entry.sm.State() == qviews.QueryViewStateUp {
-		if av.View.IntoProto().GetMeta().GetControl().GetPreemptServingLease() {
-			entry.disableServingLease()
-			s.publishReplicaLocked(entry)
-		}
 		entry.pendingDown = true
 		s.advancePendingDownLocked(key.QueryViewVersion, entry)
 		return
@@ -409,7 +411,7 @@ func (s *snShardView) detachIfEmptyLocked() {
 // The catalog handles save vs delete based on the view's state.
 // Caller must hold s.mu.
 func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
-	persist := entry.sm.ConsumePersist()
+	persist := entry.sm.pendingPersist
 	if persist == nil {
 		return true
 	}
@@ -418,11 +420,13 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, []*viewpb.QueryViewOfShard{persist})
 	persistTimer.End(persistErr)
 	if err := persistErr; err != nil {
-		if s.ctx.Err() != nil {
+		if s.ctx.Err() != nil || errors.Is(err, metastore.ErrRecoveryWriterFenced) {
 			return false
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))
 	}
+	// A re-push must pass the same persistence gate before it can report or release.
+	entry.sm.ConsumePersist()
 	return true
 }
 
@@ -485,13 +489,10 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	recovering := false
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
-		if schema != nil && entry.sm.Meta().GetSchemaVersion() != *schema {
-			continue
-		}
-		if entry.sm.IsRecovering() {
+		if entry.sm.IsRecovering() && (schema == nil || entry.sm.meta.GetSchemaVersion() == *schema) {
 			recovering = true
 		}
-		if entry.leaseDisabled || entry.sm.State() != qviews.QueryViewStateUp {
+		if entry.servingView == nil || (schema != nil && entry.servingView.Meta.GetSchemaVersion() != *schema) {
 			continue
 		}
 		if selected == nil || version.GT(selectedVersion) {
@@ -578,13 +579,15 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		entry.preparing = preparing
 	}
 	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
-	if entry.advertisedUp == up && !preparingChanged {
+	wasUp := entry.servingView != nil
+	if wasUp == up && !preparingChanged {
 		return
 	}
-	if entry.advertisedUp != up {
-		entry.advertisedUp = up
+	if wasUp != up {
+		entry.servingView = nil
 		version := entry.View.QueryViewKey().QueryViewVersion
 		if up {
+			entry.servingView = entry.sm.buildReport()
 			if s.maxUpVersion == nil || version.GT(*s.maxUpVersion) {
 				s.maxUpVersion = &version
 			}
@@ -592,7 +595,7 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 			s.maxUpVersion = nil
 			// Only retirement of the advertised maximum scans retained versions.
 			for candidate, other := range s.views {
-				if other.advertisedUp && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
+				if other.servingView != nil && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
 					v := candidate
 					s.maxUpVersion = &v
 				}
