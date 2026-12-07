@@ -18,7 +18,6 @@ package shardsplit
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -53,7 +53,7 @@ func startDedicatedStandalone(t *testing.T, binary string) (start, crash, waitHe
 	port, err := strconv.ParseUint(os.Getenv("METRICS_PORT"), 10, 16)
 	require.NoError(t, err)
 	health := "http://" + net.JoinHostPort(uri.Hostname(), strconv.FormatUint(port, 10)) + "/healthz"
-	conn, err := net.DialTimeout("tcp", uri.Host, 200*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", uri.Host, 200*time.Millisecond) //nolint:gosec //uri.Hostname() verified loopback above
 	if err == nil {
 		conn.Close()
 		t.Fatal("dedicated standalone port is already in use")
@@ -62,7 +62,7 @@ func startDedicatedStandalone(t *testing.T, binary string) (start, crash, waitHe
 	if logs == "" {
 		logs = t.TempDir()
 	} else {
-		require.NoError(t, os.MkdirAll(logs, 0o700))
+		require.NoError(t, os.MkdirAll(logs, 0o700)) //nolint:gosec // test log dir from test harness env
 	}
 	var cmd *exec.Cmd
 	var log *os.File
@@ -71,9 +71,9 @@ func startDedicatedStandalone(t *testing.T, binary string) (start, crash, waitHe
 		t.Helper()
 		boot++
 		var err error
-		log, err = os.Create(filepath.Join(logs, fmt.Sprintf("boot-%d.log", boot)))
+		log, err = os.Create(filepath.Join(logs, fmt.Sprintf("boot-%d.log", boot))) //nolint:gosec // test log file under test log dir
 		require.NoError(t, err)
-		cmd = exec.Command(binary, "run", "standalone", "-alias", fmt.Sprintf("split-recovery-%d", os.Getpid()))
+		cmd = exec.Command(binary, "run", "standalone", "-alias", fmt.Sprintf("split-recovery-%d", os.Getpid())) //nolint:gosec // test launches local standalone binary
 		cmd.Stdout = log
 		cmd.Stderr = log
 		require.NoError(t, cmd.Start())
@@ -95,7 +95,7 @@ func startDedicatedStandalone(t *testing.T, binary string) (start, crash, waitHe
 		t.Helper()
 		client := http.Client{Timeout: 2 * time.Second}
 		require.Eventually(t, func() bool {
-			resp, err := client.Get(health)
+			resp, err := client.Get(health) //nolint:gosec // health URL uses verified loopback host and numeric port
 			if err != nil {
 				return false
 			}

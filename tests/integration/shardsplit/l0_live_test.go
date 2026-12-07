@@ -57,35 +57,38 @@ func startSplitL0Relay(t *testing.T) (*atomic.Int64, <-chan string, func()) {
 	require.NotEmpty(t, upstream.Host)
 	listener, err := net.Listen("tcp", listen)
 	require.NoError(t, err)
-	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	proxy := httputil.NewSingleHostReverseProxy(upstream) //nolint:gosec // test S3 relay targets dedicated local test endpoint
 	var collection atomic.Int64
 	blocked := make(chan string, 1)
 	released := make(chan struct{})
 	release := sync.OnceFunc(func() { close(released) })
-	relay := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		object := r.URL.Path
-		id := collection.Load()
-		if id != 0 && r.Method == http.MethodPut && strings.Contains(object, "/"+strconv.FormatInt(id, 10)+"/") &&
-			(strings.Contains(object, "/delta_log/") || strings.Contains(object, "/_delta/")) {
-			select {
-			case blocked <- object:
-			default:
+	relay := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			object := r.URL.Path
+			id := collection.Load()
+			if id != 0 && r.Method == http.MethodPut && strings.Contains(object, "/"+strconv.FormatInt(id, 10)+"/") &&
+				(strings.Contains(object, "/delta_log/") || strings.Contains(object, "/_delta/")) {
+				select {
+				case blocked <- object:
+				default:
+				}
+				select {
+				case <-released:
+				case <-r.Context().Done():
+					return
+				}
 			}
-			select {
-			case <-released:
-			case <-r.Context().Done():
-				return
-			}
-		}
-		proxy.ServeHTTP(w, r)
-	})}
+			proxy.ServeHTTP(w, r)
+		}),
+	}
 	go func() { _ = relay.Serve(listener) }()
 	t.Cleanup(func() { release(); _ = relay.Close() })
 	t.Logf("S3 relay listening on %s", listen)
 	uri := os.Getenv("MILVUS_SPLIT_URI")
 	require.Eventually(t, func() bool {
 		cl := http.Client{Timeout: time.Second}
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, uri+"/v2/vectordb/collections/list", strings.NewReader("{}"))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, uri+"/v2/vectordb/collections/list", strings.NewReader("{}")) //nolint:gosec // test probes dedicated local Milvus endpoint
 		if err != nil {
 			return false
 		}
@@ -93,7 +96,7 @@ func startSplitL0Relay(t *testing.T) (*atomic.Int64, <-chan string, func()) {
 		if token := os.Getenv("MILVUS_SPLIT_TOKEN"); token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		resp, err := cl.Do(req)
+		resp, err := cl.Do(req) //nolint:gosec // test probes dedicated local Milvus endpoint
 		if err != nil {
 			return false
 		}

@@ -18,6 +18,7 @@ package metautil
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"

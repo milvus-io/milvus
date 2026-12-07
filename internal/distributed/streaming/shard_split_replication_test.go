@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	pulsarwal "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/pulsar"
@@ -47,7 +46,7 @@ func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing
 	service := replicateService{walAccesserImpl: &walAccesserImpl{clusterID: "sec"}}
 	src := "pri_0_1v0"
 	targets := []string{"pri_1_1v1", "pri_2_1v2"}
-	image := &messagespb.SplitRoutingImage{VirtualChannelNames: []string{src, targets[0], targets[1]}, PhysicalChannelNames: []string{"pri_0", "pri_1", "pri_2"}, ShardInfos: []*etcdpb.CollectionShardInfo{{}, {PhysicalWriteVchannel: src}, {PhysicalWriteVchannel: src}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{src}}}
+	image := &etcdpb.SplitRoutingImage{VirtualChannelNames: []string{src, targets[0], targets[1]}, PhysicalChannelNames: []string{"pri_0", "pri_1", "pri_2"}, ShardInfos: []*etcdpb.CollectionShardInfo{{}, {PhysicalWriteVchannel: src}, {PhysicalWriteVchannel: src}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{src}}}
 	msgs := []message.MutableMessage{
 		message.NewImportMessageBuilderV1().WithHeader(&message.ImportMessageHeader{CommitByCoordinator: true, ShardRouting: &internalpb.ImportShardRouting{LogicalVchannels: targets, PhysicalVchannels: []string{src, src}, ResidueToLogical: []uint32{1, 0}}}).WithBody(&msgpb.ImportMsg{}).WithVChannel(src).MustBuildMutable(),
 		message.NewPrepareSplitMessageBuilderV2().WithHeader(&message.PrepareSplitMessageHeader{SourceVchannel: src, TargetVchannels: targets, SealedSegmentIds: []int64{9}}).WithBody(&message.PrepareSplitMessageBody{BaseRoutingImage: proto.CloneOf(image), RoutingPostImage: proto.CloneOf(image)}).WithVChannel(src).MustBuildMutable(),
@@ -55,7 +54,7 @@ func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing
 		message.NewFenceSplitMessageBuilderV2().WithHeader(&message.FenceSplitMessageHeader{SourceVchannel: src, TargetVchannels: targets, SealedSegmentIds: []int64{9}}).WithBody(&message.FenceSplitMessageBody{}).WithVChannel(src).MustBuildMutable(),
 		message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{SourceVchannel: src, TargetVchannels: targets, FenceTimeTick: 123}).WithBody(&message.ActivateSplitMessageBody{RoutingPostImage: proto.CloneOf(image)}).WithVChannel(src).MustBuildMutable(),
 	}
-	checkImage := func(t *testing.T, im *messagespb.SplitRoutingImage) {
+	checkImage := func(t *testing.T, im *etcdpb.SplitRoutingImage) {
 		require.Equal(t, []string{"sec_0_1v0", "sec_1_1v1", "sec_2_1v2"}, im.VirtualChannelNames)
 		require.Equal(t, []string{"sec_0", "sec_1", "sec_2"}, im.PhysicalChannelNames)
 		require.Equal(t, "sec_0_1v0", im.ShardInfos[1].GetPhysicalWriteVchannel())
@@ -99,10 +98,18 @@ func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing
 		return n, nil
 	})
 	require.Error(t, m.image(nil))
-	require.Error(t, m.image(&messagespb.SplitRoutingImage{VirtualChannelNames: []string{"s"}}))
+	require.Error(t, m.image(&etcdpb.SplitRoutingImage{VirtualChannelNames: []string{"s"}}))
 	bad := proto.CloneOf(image)
 	bad.ShardInfos[1].PhysicalWriteVchannel = "bad"
 	require.ErrorIs(t, m.image(bad), context.Canceled)
+	badRead := proto.CloneOf(image)
+	badRead.PublishedShardTopology.ReadVchannels = []string{"bad"}
+	require.ErrorIs(t, m.image(badRead), context.Canceled)
+	badPch := proto.CloneOf(image)
+	badPch.PhysicalChannelNames[0] = "bad"
+	require.ErrorIs(t, m.image(badPch), context.Canceled)
+	badSrc := "bad"
+	require.ErrorIs(t, m.header(&badSrc, []string{"a", "b"}), context.Canceled)
 	require.Error(t, m.header(&src, []string{"a"}))
 	require.Error(t, m.header(&src, []string{"a", "bad"}))
 }
@@ -113,7 +120,7 @@ func TestReplicateAppendRejectsUnmappedChannelInsideSplitMessage(t *testing.T) {
 	source := "pri_0_9v0"
 	targets := []string{"pri_1_9v1", "pri_2_9v2"}
 	unmapped := "pri_3_9v3"
-	image := &messagespb.SplitRoutingImage{
+	image := &etcdpb.SplitRoutingImage{
 		VirtualChannelNames:  []string{source, targets[0], targets[1], unmapped},
 		PhysicalChannelNames: []string{"pri_0", "pri_1", "pri_2", "pri_3"},
 	}

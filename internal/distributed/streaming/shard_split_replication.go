@@ -17,7 +17,7 @@
 package streaming
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -50,7 +50,7 @@ func (m splitChannelMapper) header(source *string, targets []string) error {
 
 // Replication translates every local address, including aliases in the route
 // image. Ordinals, residues and index suffixes are cluster independent.
-func (m splitChannelMapper) image(im *messagespb.SplitRoutingImage) error {
+func (m splitChannelMapper) image(im *etcdpb.SplitRoutingImage) error {
 	if im == nil {
 		return merr.WrapErrDataIntegrityMsg("replicated split is missing a routing image")
 	}

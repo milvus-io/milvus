@@ -134,7 +134,6 @@ func updateTopology(ctx context.Context, config *commonpb.ReplicateConfiguration
 			}
 			defer sdk.Close(context.Background())
 			return sdk.UpdateReplicateConfiguration(ctx, &milvuspb.UpdateReplicateConfigurationRequest{ReplicateConfiguration: config})
-
 		})
 	}
 	return group.Wait()

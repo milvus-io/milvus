@@ -21,7 +21,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -34,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -65,6 +65,7 @@ func connect(t *testing.T, auto, loaded bool) *cluster {
 	t.Helper()
 	return connectWithShards(t, auto, loaded, 1)
 }
+
 func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
 	t.Helper()
 	uri := os.Getenv("MILVUS_SPLIT_URI")
@@ -118,6 +119,7 @@ func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
 	t.Logf("collection %s id %d", c.collection, c.id)
 	return c
 }
+
 func indexParams() object {
 	return object{"fieldName": "vector", "indexName": "vec", "indexType": "FLAT", "metricType": "L2"}
 }
@@ -168,6 +170,7 @@ func row(pk, version int, auto bool) object {
 	}
 	return r
 }
+
 func (c *cluster) write(t *testing.T, start, end int, auto bool) {
 	t.Helper()
 	for first := start; first < end; first += 128 {
@@ -179,6 +182,7 @@ func (c *cluster) write(t *testing.T, start, end int, auto bool) {
 		require.NoError(t, err)
 	}
 }
+
 func (c *cluster) flush(t *testing.T) {
 	t.Helper()
 	_, err := c.do(t.Context(), "collections/flush", object{}, "")
