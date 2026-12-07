@@ -159,52 +159,52 @@ func TestWaitForAllComponentsReadyLogsBeforeCancel(t *testing.T) {
 func TestShouldInitCipherAtStartup(t *testing.T) {
 	testCases := []struct {
 		name  string
-		roles MilvusRoles
+		roles *MilvusRoles
 		want  bool
 	}{
 		{
 			name:  "standalone local",
-			roles: MilvusRoles{Local: true, EnableMixCoord: true},
+			roles: &MilvusRoles{Local: true, EnableMixCoord: true},
 			want:  true,
 		},
 		{
 			name:  "querynode",
-			roles: MilvusRoles{EnableQueryNode: true},
+			roles: &MilvusRoles{EnableQueryNode: true},
 			want:  true,
 		},
 		{
 			name:  "streamingnode",
-			roles: MilvusRoles{EnableStreamingNode: true},
+			roles: &MilvusRoles{EnableStreamingNode: true},
 			want:  true,
 		},
 		{
 			name:  "proxy",
-			roles: MilvusRoles{EnableProxy: true},
+			roles: &MilvusRoles{EnableProxy: true},
 			want:  true,
 		},
 		{
 			name:  "datanode",
-			roles: MilvusRoles{EnableDataNode: true},
+			roles: &MilvusRoles{EnableDataNode: true},
 			want:  true,
 		},
 		{
 			name:  "pure mixcoord stays lazy for standby",
-			roles: MilvusRoles{EnableMixCoord: true},
+			roles: &MilvusRoles{EnableMixCoord: true},
 			want:  false,
 		},
 		{
 			name:  "coords only mixture stays lazy",
-			roles: MilvusRoles{EnableRootCoord: true, EnableDataCoord: true, EnableQueryCoord: true},
+			roles: &MilvusRoles{EnableRootCoord: true, EnableDataCoord: true, EnableQueryCoord: true},
 			want:  false,
 		},
 		{
 			name:  "cdc only stays lazy",
-			roles: MilvusRoles{EnableCDC: true},
+			roles: &MilvusRoles{EnableCDC: true},
 			want:  false,
 		},
 		{
 			name:  "mixcoord with proxy initializes eagerly",
-			roles: MilvusRoles{EnableMixCoord: true, EnableProxy: true},
+			roles: &MilvusRoles{EnableMixCoord: true, EnableProxy: true},
 			want:  true,
 		},
 	}
