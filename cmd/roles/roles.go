@@ -57,9 +57,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/gc"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	_ "github.com/milvus-io/milvus/pkg/v3/util/symbolizer" // support symbolizer and crash dump
@@ -443,6 +446,13 @@ func (mr *MilvusRoles) componentNum() int {
 	}, func(enabled bool) bool { return enabled })
 }
 
+func checkStartupPasswordHashAlgorithm(algorithm string) error {
+	if fips.Enabled && algorithm != crypto.PasswordHashPBKDF2SHA512 {
+		return merr.WrapErrParameterInvalidMsg("MILVUS_FIPS_ENABLED=ON requires common.security.passwordHashAlgorithm=%s", crypto.PasswordHashPBKDF2SHA512)
+	}
+	return nil
+}
+
 // Run Milvus components.
 func (mr *MilvusRoles) Run() error {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -482,6 +492,10 @@ func (mr *MilvusRoles) Run() error {
 			return nil
 		}
 		mlog.Error(ctx, "failed to initialize etcd configuration", mlog.String("errorCategory", etcd.StartupErrorCategory(err)))
+		return err
+	}
+	if err := checkStartupPasswordHashAlgorithm(paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue()); err != nil {
+		mlog.Error(ctx, "invalid startup configuration", mlog.Err(err))
 		return err
 	}
 	if mr.Local {
