@@ -80,7 +80,7 @@ func BenchmarkInsertOrUpsertAdmission(b *testing.B) {
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						msg := message.NewMutableMessageBeforeAppend(wire.Payload, maps.Clone(wire.Properties)).WithTimeTick(10)
+						msg := message.NewMutableMessageBeforeAppend(wire.Payload[:len(wire.Payload):len(wire.Payload)], maps.Clone(wire.Properties)).WithTimeTick(10)
 						if _, err := impl.handleInsertOrUpsert(context.Background(), msg, appendOp); err != nil {
 							b.Fatal(err)
 						}
