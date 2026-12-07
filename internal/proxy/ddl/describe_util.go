@@ -82,7 +82,6 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 		Version:            source.GetVersion(),
 		ExternalSource:     source.GetExternalSource(),
 		ExternalSpec:       source.GetExternalSpec(),
-		EnableNamespace:    source.GetEnableNamespace(),
 	}
 
 	for _, field := range source.GetFields() {

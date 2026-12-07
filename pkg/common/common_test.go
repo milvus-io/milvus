@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -222,37 +221,12 @@ func TestCommonPartitionKeyIsolation(t *testing.T) {
 	})
 }
 
-func TestNamespaceCompatHelpers(t *testing.T) {
-	t.Run("RejectNamespaceProperties rejects mode and sharding keys case-insensitively", func(t *testing.T) {
-		for _, key := range []string{
-			"namespace.mode", "NAMESPACE.MODE", "Namespace.Mode",
-			"namespace.sharding.enabled", "NAMESPACE.SHARDING.ENABLED", "Namespace.Sharding.Enabled",
-		} {
-			err := RejectNamespaceProperties([]*commonpb.KeyValuePair{{Key: key, Value: "true"}})
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-			err = RejectNamespaceProperties(nil, key)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		}
-		assert.NoError(t, RejectNamespaceProperties(
-			[]*commonpb.KeyValuePair{{Key: "other.key", Value: "true"}},
-			"other.deleted.key",
-		))
-	})
-
-	t.Run("CheckNamespaceUnsupported rejects non-nil namespace", func(t *testing.T) {
-		assert.NoError(t, CheckNamespaceUnsupported(nil))
-		empty := ""
-		assert.ErrorIs(t, CheckNamespaceUnsupported(&empty), merr.ErrParameterInvalid)
-		ns := "tenant-a"
-		assert.ErrorIs(t, CheckNamespaceUnsupported(&ns), merr.ErrParameterInvalid)
-	})
-
-	t.Run("CheckLegacyNamespaceReadOnly rejects enable_namespace collections", func(t *testing.T) {
-		assert.NoError(t, CheckLegacyNamespaceReadOnly(nil))
-		assert.NoError(t, CheckLegacyNamespaceReadOnly(&schemapb.CollectionSchema{Name: "ordinary"}))
-		assert.ErrorIs(t, CheckLegacyNamespaceReadOnly(&schemapb.CollectionSchema{Name: "legacy", EnableNamespace: true}), merr.ErrParameterInvalid)
-	})
+func TestCheckNamespaceUnsupported(t *testing.T) {
+	assert.NoError(t, CheckNamespaceUnsupported(nil))
+	empty := ""
+	assert.ErrorIs(t, CheckNamespaceUnsupported(&empty), merr.ErrParameterInvalid)
+	ns := "tenant-a"
+	assert.ErrorIs(t, CheckNamespaceUnsupported(&ns), merr.ErrParameterInvalid)
 }
 
 func TestShouldFieldBeLoaded(t *testing.T) {

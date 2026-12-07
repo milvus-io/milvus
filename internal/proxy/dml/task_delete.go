@@ -124,11 +124,6 @@ func (dt *DeleteTask) PreExecute(ctx context.Context) error {
 	if err := common.CheckNamespaceUnsupported(dt.req.Namespace); err != nil {
 		return err
 	}
-	if dt.schema != nil {
-		if err := common.CheckLegacyNamespaceReadOnly(dt.schema.CollectionSchema); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -269,9 +264,6 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 
 	dr.schema = colInfo.Schema
 	if err := common.CheckNamespaceUnsupported(dr.req.Namespace); err != nil {
-		return err
-	}
-	if err := common.CheckLegacyNamespaceReadOnly(dr.schema.CollectionSchema); err != nil {
 		return err
 	}
 	if err := dql.ValidateTextStorageV3Enabled(dr.schema.CollectionSchema); err != nil {

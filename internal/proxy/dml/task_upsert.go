@@ -287,7 +287,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		OutputFields:          outputFields,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    0,
-		Namespace:             t.req.Namespace,
 	}
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema)
 	if err != nil {
@@ -2136,9 +2135,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	it.schema = schema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {
-		return err
-	}
-	if err := common.CheckLegacyNamespaceReadOnly(schema.CollectionSchema); err != nil {
 		return err
 	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {

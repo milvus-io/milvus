@@ -137,66 +137,6 @@ func TestCachedProxyServiceProvider_DescribeCollection_ByIDFillsNameAndUsesReque
 	assert.Equal(t, collectionID, request.GetCollectionID())
 }
 
-func TestCachedProxyServiceProvider_DescribeCollection_LegacyNamespacePassthrough(t *testing.T) {
-	ctx := context.Background()
-
-	dbName := "test_db"
-	collectionName := "test_collection"
-	collectionID := int64(1000)
-
-	schema := &schemapb.CollectionSchema{
-		Name:               collectionName,
-		EnableDynamicField: true,
-		EnableNamespace:    true,
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:      common.StartOfUserFieldID,
-				Name:         "id",
-				IsPrimaryKey: true,
-				DataType:     schemapb.DataType_Int64,
-			},
-			{
-				FieldID:  common.StartOfUserFieldID + 1,
-				Name:     common.NamespaceFieldName,
-				DataType: schemapb.DataType_VarChar,
-			},
-			{
-				FieldID:   common.StartOfUserFieldID + 2,
-				Name:      common.MetaFieldName,
-				DataType:  schemapb.DataType_JSON,
-				IsDynamic: true,
-			},
-		},
-	}
-
-	mockCache := &MockCache{}
-	mockCache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil)
-	mockCache.EXPECT().GetCollectionInfo(mock.Anything, dbName, collectionName, collectionID).Return(&collectionInfo{
-		CollID:    collectionID,
-		Schema:    mustNewSchemaInfo(schema),
-		ShardsNum: common.DefaultShardsNum,
-	}, nil)
-	provider := &CachedProxyServiceProvider{Proxy: &Proxy{metaCache: mockCache}}
-	resp, err := provider.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-	})
-	assert.NoError(t, err)
-	assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-	assert.True(t, resp.GetSchema().GetEnableNamespace())
-
-	fieldNames := make(map[string]struct{})
-	for _, f := range resp.GetSchema().GetFields() {
-		fieldNames[f.GetName()] = struct{}{}
-	}
-	_, hasNamespace := fieldNames[common.NamespaceFieldName]
-	assert.True(t, hasNamespace)
-	_, hasMeta := fieldNames[common.MetaFieldName]
-	assert.False(t, hasMeta)
-	_, hasID := fieldNames["id"]
-	assert.True(t, hasID)
-}
-
 func TestCachedProxyServiceProvider_DescribeCollection_ByIDReturnsActualDbName(t *testing.T) {
 	ctx := context.Background()
 
@@ -481,7 +421,6 @@ func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {
 			DbName:             database,
 			Version:            9,
 			EnableDynamicField: true,
-			EnableNamespace:    true,
 			Properties:         []*commonpb.KeyValuePair{{Key: common.TimezoneKey, Value: "UTC"}},
 			ExternalSource:     "s3://bucket/path",
 			ExternalSpec:       `{"format":"parquet","extfs":{"access_key_id":"AKIA","access_key_value":"SECRET"}}`,
@@ -490,7 +429,6 @@ func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {
 				{FieldID: common.StartOfUserFieldID, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, State: schemapb.FieldState_FieldDropping, ExternalField: "external_id"},
 				{FieldID: common.StartOfUserFieldID + 1, Name: "created_at", DataType: schemapb.DataType_Timestamptz, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_TimestamptzData{TimestamptzData: 1_700_000_000_000_000}}},
 				{FieldID: common.StartOfUserFieldID + 2, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true},
-				{FieldID: common.StartOfUserFieldID + 3, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar},
 			},
 			StructArrayFields: []*schemapb.StructArrayFieldSchema{{
 				FieldID: common.StartOfUserFieldID + 4,

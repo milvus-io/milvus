@@ -583,9 +583,6 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 	if t.body.CollectionSchema.GetEnableNamespace() {
 		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
 	}
-	if err := common.RejectNamespaceProperties(t.Req.GetProperties()); err != nil {
-		return err
-	}
 	if !t.preserveFieldID && typeutil.NewStorageColumnResolver(t.body.CollectionSchema).IsMilvusTable() {
 		fields := make([]*schemapb.FieldSchema, 0, len(t.body.CollectionSchema.Fields))
 		for _, field := range t.body.CollectionSchema.Fields {

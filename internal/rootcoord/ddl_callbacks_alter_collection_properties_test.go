@@ -103,22 +103,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-	// namespace.sharding.enabled is not supported.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		Properties:     []*commonpb.KeyValuePair{{Key: "namespace.sharding.enabled", Value: "true"}},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
-	// deleting namespace.sharding.enabled is not supported.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		DeleteKeys:     []string{"namespace.sharding.enabled"},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
 	// Alter a database that does not exist should return error.
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
@@ -142,33 +126,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	// atler a property of a collection.
 	createCollectionAndAliasForTest(t, ctx, core, dbName, collectionName)
 	assertReplicaNumber(t, ctx, core, dbName, collectionName, 1)
-
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: "namespace.mode", Value: "partition"}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{"namespace.mode"},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName,
-				CollectionName: collectionName,
-				Properties:     tc.properties,
-				DeleteKeys:     tc.deleteKeys,
-			})
-			alterErr := merr.CheckRPCCall(resp, err)
-			require.ErrorIs(t, alterErr, merr.ErrParameterInvalid)
-			require.ErrorContains(t, alterErr, "namespace.mode")
-		})
-	}
 
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,

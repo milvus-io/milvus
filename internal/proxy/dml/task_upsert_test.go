@@ -8813,7 +8813,7 @@ func TestUpsertNamespaceRejectedBeforeConditionalSelection(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
 	for _, op := range []milvuspb.WriteCondition_Op{milvuspb.WriteCondition_GT, milvuspb.WriteCondition_GTE} {
 		for _, selection := range []string{"missing", "version", "write"} {
-			for _, namespaceKind := range []string{"request", "collection", "both", "none"} {
+			for _, namespaceKind := range []string{"request", "none"} {
 				if selection == "write" && namespaceKind == "none" {
 					continue // Ordinary successful writes have separate execution coverage.
 				}
@@ -8824,11 +8824,10 @@ func TestUpsertNamespaceRejectedBeforeConditionalSelection(t *testing.T) {
 					}
 					schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
 					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "version", DataType: schemapb.DataType_Int64})
-					schema.EnableNamespace = namespaceKind == "collection" || namespaceKind == "both"
 					var err error
 					task.schema, err = newSchemaInfo(schema)
 					require.NoError(t, err)
-					if namespaceKind == "request" || namespaceKind == "both" {
+					if namespaceKind == "request" {
 						namespace := "tenant"
 						task.req.Namespace = &namespace
 						task.req.PartitionName = "tenant"

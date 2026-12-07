@@ -476,35 +476,6 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 		s.Error(dr.Init(context.Background()))
 	})
 
-	s.Run("legacy namespace collection rejected as read-only", func() {
-		dr := DeleteRunner{
-			req: &milvuspb.DeleteRequest{
-				CollectionName: s.collectionName,
-				Expr:           "pk == 1",
-			},
-		}
-		schema := &schemapb.CollectionSchema{
-			Name:            s.collectionName,
-			EnableNamespace: true,
-			Fields: []*schemapb.FieldSchema{
-				{
-					FieldID:      common.StartOfUserFieldID,
-					Name:         "pk",
-					IsPrimaryKey: true,
-					DataType:     schemapb.DataType_Int64,
-				},
-			},
-		}
-		s.schema = mustNewSchemaInfo(schema)
-		s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
-		s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil)
-		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(s.schema), nil)
-		dr.metaCache = s.mockCache
-		err := dr.Init(context.Background())
-		s.ErrorIs(err, merr.ErrParameterInvalid)
-		s.ErrorContains(err, "read-only")
-	})
-
 	s.Run("namespace disabled", func() {
 		namespace := "ns-1"
 		dr := DeleteRunner{

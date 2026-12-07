@@ -840,69 +840,12 @@ func TestInsertTask_Namespace(t *testing.T) {
 	defer idAllocator.Close()
 	assert.NoError(t, err)
 
-	schemaWithNamespaceEnabled := &schemapb.CollectionSchema{
-		Name: "test",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true, TypeParams: []*commonpb.KeyValuePair{
-				{Key: common.MaxLengthKey, Value: "100"},
-			}},
-		},
-		EnableNamespace: true,
-	}
-
 	schemaWithNamespaceDisabled := &schemapb.CollectionSchema{
 		Name: "test",
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
 		},
 	}
-
-	t.Run("test insert rejected on legacy namespace collection", func(t *testing.T) {
-		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
-		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{
-			Schema: mustNewSchemaInfo(schemaWithNamespaceEnabled),
-		}, nil).Maybe()
-		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(mustNewSchemaInfo(schemaWithNamespaceEnabled), nil).Maybe()
-		namespace := "test"
-		it := InsertTask{
-			ctx: context.Background(),
-			insertMsg: &msgstream.InsertMsg{
-				InsertRequest: &msgpb.InsertRequest{
-					Base:           &commonpb.MsgBase{},
-					CollectionName: "test",
-					Namespace:      &namespace,
-					NumRows:        100,
-					Version:        msgpb.InsertDataVersion_ColumnBased,
-				},
-			},
-			baseTask:    baseTask{MetaCache: cache},
-			schema:      schemaWithNamespaceEnabled,
-			idAllocator: idAllocator,
-		}
-		err := it.PreExecute(context.Background())
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		require.ErrorContains(t, err, "namespace")
-
-		// namespace data is not set, but collection is a legacy namespace collection (read-only)
-		it = InsertTask{
-			ctx: context.Background(),
-			insertMsg: &msgstream.InsertMsg{
-				InsertRequest: &msgpb.InsertRequest{
-					CollectionName: "test",
-					NumRows:        100,
-					Version:        msgpb.InsertDataVersion_ColumnBased,
-				},
-			},
-			idAllocator: idAllocator,
-			baseTask:    baseTask{MetaCache: cache},
-		}
-		err = it.PreExecute(context.Background())
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		require.ErrorContains(t, err, "read-only")
-	})
 
 	t.Run("test insert with namespace disabled", func(t *testing.T) {
 		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Unset()
@@ -980,25 +923,17 @@ func TestInsertExecuteProducesV2(t *testing.T) {
 }
 
 func TestInsertNamespaceRejectedBeforePacking(t *testing.T) {
-	for _, kind := range []string{"request", "collection"} {
-		t.Run(kind, func(t *testing.T) {
-			source, result := newIdempotentRepackInsertMsg(1)
-			schema := upsertPackingSchema()
-			namespace := "tenant"
-			if kind == "request" {
-				source.Namespace = &namespace
-			} else {
-				schema.EnableNamespace = true
-			}
-			task := &InsertTask{ctx: t.Context(), insertMsg: source, result: result, schema: schema, collectionID: 100, vChannels: []string{"p_100v0"}}
-			calls := 0
-			patch := mockey.Mock(repackInsertMessages).To(func(context.Context, Cache, []string, *msgstream.InsertMsg, *schemapb.IDs, *schemapb.FieldData, *schemapb.CollectionSchema, int32, *message.CipherConfig, message.IdempotencyKey) ([]message.MutableMessage, error) {
-				calls++
-				return nil, nil
-			}).Build()
-			defer patch.UnPatch()
-			require.ErrorContains(t, task.Execute(t.Context()), "namespace")
-			require.Zero(t, calls)
-		})
-	}
+	source, result := newIdempotentRepackInsertMsg(1)
+	schema := upsertPackingSchema()
+	namespace := "tenant"
+	source.Namespace = &namespace
+	task := &InsertTask{ctx: t.Context(), insertMsg: source, result: result, schema: schema, collectionID: 100, vChannels: []string{"p_100v0"}}
+	calls := 0
+	patch := mockey.Mock(repackInsertMessages).To(func(context.Context, Cache, []string, *msgstream.InsertMsg, *schemapb.IDs, *schemapb.FieldData, *schemapb.CollectionSchema, int32, *message.CipherConfig, message.IdempotencyKey) ([]message.MutableMessage, error) {
+		calls++
+		return nil, nil
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorContains(t, task.Execute(t.Context()), "namespace")
+	require.Zero(t, calls)
 }

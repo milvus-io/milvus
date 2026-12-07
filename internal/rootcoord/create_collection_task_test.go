@@ -1145,36 +1145,6 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("rejects namespace sharding property", func(t *testing.T) {
-		collectionName := funcutil.GenRandomStr()
-		field1 := funcutil.GenRandomStr()
-		schema := &schemapb.CollectionSchema{
-			Name:        collectionName,
-			Description: "",
-			AutoID:      false,
-			Fields: []*schemapb.FieldSchema{
-				{
-					Name:     field1,
-					DataType: schemapb.DataType_Int64,
-				},
-			},
-		}
-		task := createCollectionTask{
-			Req: &milvuspb.CreateCollectionRequest{
-				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection},
-				CollectionName: collectionName,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "namespace.sharding.enabled", Value: "true"},
-				},
-			},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-		err := task.prepareSchema(context.TODO())
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
 	t.Run("rejects enable_namespace schema", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
 		field1 := funcutil.GenRandomStr()
@@ -2617,47 +2587,6 @@ func TestCreateCollectionTask_Prepare_WithProperty(t *testing.T) {
 		assert.Len(t, task.body.CollectionSchema.Properties, 3)
 		assert.Equal(t, "100", common.CloneKeyValuePairs(task.body.CollectionSchema.Properties).ToMap()[common.MaxFieldIDKey])
 		assert.Len(t, task.Req.Properties, 2)
-	})
-
-	t.Run("reject namespace mode", func(t *testing.T) {
-		meta := mockrootcoord.NewIMetaTable(t)
-		meta.EXPECT().GetDatabaseByName(mock.Anything, mock.Anything, mock.Anything).Return(&model.Database{
-			Name: "foo",
-			ID:   1,
-		}, nil).Twice()
-		meta.EXPECT().GetAvailableCollectionCount(mock.Anything, util.DefaultDBID).Return(2, 2, true).Once()
-		meta.EXPECT().GetGeneralCount(mock.Anything).Return(0).Once()
-
-		collectionName := funcutil.GenRandomStr()
-		field1 := funcutil.GenRandomStr()
-
-		core := newTestCore(withValidIDAllocator(), withMeta(meta))
-
-		schema := &schemapb.CollectionSchema{
-			Name: collectionName,
-			Fields: []*schemapb.FieldSchema{
-				{Name: field1, DataType: schemapb.DataType_Int64},
-			},
-		}
-
-		task := createCollectionTask{
-			Core: core,
-			Req: &milvuspb.CreateCollectionRequest{
-				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection},
-				CollectionName: collectionName,
-				ShardsNum:      common.DefaultShardsNum,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "namespace.mode", Value: "partition"},
-				},
-			},
-			header: &message.CreateCollectionMessageHeader{},
-			body: &message.CreateCollectionRequest{
-				CollectionSchema: schema,
-			},
-		}
-
-		err := task.Prepare(context.Background())
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 }
 

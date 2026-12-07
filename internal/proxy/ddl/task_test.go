@@ -6597,138 +6597,38 @@ func TestAlterCollectionQueryMode(t *testing.T) {
 	})
 }
 
-func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
+func TestCreateCollectionRejectsEnableNamespace(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	qc := NewMixCoordMock()
 	ctx := context.Background()
 	_, err := initMetaCache(ctx, qc)
 	assert.NoError(t, err)
-	prefix := "TestNamespaceShardingEnabled"
-
-	getSchemaBytes := func(colName string) []byte {
-		fieldName2Type := map[string]schemapb.DataType{
-			"fvec_field":  schemapb.DataType_FloatVector,
-			"int64_field": schemapb.DataType_Int64,
-		}
-		schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
-		marshaledSchema, err := proto.Marshal(schema)
-		assert.NoError(t, err)
-		return marshaledSchema
+	colName := "TestRejectEnableNamespace" + funcutil.GenRandomStr()
+	fieldName2Type := map[string]schemapb.DataType{
+		"fvec_field":  schemapb.DataType_FloatVector,
+		"int64_field": schemapb.DataType_Int64,
 	}
-
-	t.Run("create rejects enable_namespace", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		fieldName2Type := map[string]schemapb.DataType{
-			"fvec_field":  schemapb.DataType_FloatVector,
-			"int64_field": schemapb.DataType_Int64,
-		}
-		schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
-		schema.EnableNamespace = true
-		marshaledSchema, err := proto.Marshal(schema)
-		require.NoError(t, err)
-		createTask := &CreateCollectionTask{
-			Condition: NewTaskCondition(ctx),
-			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
-				Base: &commonpb.MsgBase{
-					MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
-					Timestamp: Timestamp(time.Now().UnixNano()),
-				},
-				DbName:         "",
-				CollectionName: colName,
-				Schema:         marshaledSchema,
-				ShardsNum:      1,
-			},
-			ctx:      ctx,
-			mixCoord: qc,
-		}
-		err = createTask.PreExecute(ctx)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("create rejects namespace properties", func(t *testing.T) {
-		for _, prop := range []*commonpb.KeyValuePair{
-			{Key: "namespace.sharding.enabled", Value: "true"},
-			{Key: "namespace.mode", Value: "partition"},
-		} {
-			colName := prefix + funcutil.GenRandomStr()
-			createTask := &CreateCollectionTask{
-				Condition: NewTaskCondition(ctx),
-				CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
-					Base: &commonpb.MsgBase{
-						MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
-						Timestamp: Timestamp(time.Now().UnixNano()),
-					},
-					DbName:         "",
-					CollectionName: colName,
-					Schema:         getSchemaBytes(colName),
-					ShardsNum:      1,
-					Properties:     []*commonpb.KeyValuePair{prop},
-				},
-				ctx:      ctx,
-				mixCoord: qc,
-			}
-			err := createTask.PreExecute(ctx)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		}
-	})
-
-	t.Run("alter rejects namespace properties", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		createColReq := &milvuspb.CreateCollectionRequest{
+	schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
+	schema.EnableNamespace = true
+	marshaledSchema, err := proto.Marshal(schema)
+	require.NoError(t, err)
+	createTask := &CreateCollectionTask{
+		Condition: NewTaskCondition(ctx),
+		CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
 			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_CreateCollection,
-				MsgID:     100,
-				Timestamp: 100,
+				MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+				Timestamp: Timestamp(time.Now().UnixNano()),
 			},
-			DbName:         dbName,
+			DbName:         "",
 			CollectionName: colName,
-			Schema:         getSchemaBytes(colName),
+			Schema:         marshaledSchema,
 			ShardsNum:      1,
-		}
-		stats, err := qc.CreateCollection(ctx, createColReq)
-		assert.NoError(t, err)
-		assert.Equal(t, commonpb.ErrorCode_Success, stats.ErrorCode)
-
-		alterTask := &AlterCollectionTask{
-			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
-				Base:           &commonpb.MsgBase{},
-				CollectionName: colName,
-				Properties:     []*commonpb.KeyValuePair{{Key: "namespace.sharding.enabled", Value: "true"}},
-			},
-			mixCoord: qc,
-		}
-		err = alterTask.PreExecute(ctx)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("alter rejects deleting namespace properties", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		createColReq := &milvuspb.CreateCollectionRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_CreateCollection,
-				MsgID:     101,
-				Timestamp: 101,
-			},
-			DbName:         dbName,
-			CollectionName: colName,
-			Schema:         getSchemaBytes(colName),
-			ShardsNum:      1,
-		}
-		stats, err := qc.CreateCollection(ctx, createColReq)
-		assert.NoError(t, err)
-		assert.Equal(t, commonpb.ErrorCode_Success, stats.ErrorCode)
-
-		alterTask := &AlterCollectionTask{
-			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
-				Base:           &commonpb.MsgBase{},
-				CollectionName: colName,
-				DeleteKeys:     []string{"namespace.sharding.enabled"},
-			},
-			mixCoord: qc,
-		}
-		err = alterTask.PreExecute(ctx)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
+		},
+		ctx:      ctx,
+		mixCoord: qc,
+	}
+	err = createTask.PreExecute(ctx)
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
 func TestAlterCollectionFieldCheckLoaded(t *testing.T) {

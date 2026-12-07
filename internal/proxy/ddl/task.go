@@ -328,9 +328,6 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	if t.schema.GetEnableNamespace() {
 		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
 	}
-	if err := common.RejectNamespaceProperties(t.GetProperties()); err != nil {
-		return err
-	}
 
 	// With preserve_field_ids the schema may carry the dynamic field only for
 	// its source field ID. It is not a user field.
@@ -2239,9 +2236,6 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 				"cannot delete %s; external source/spec are immutable post-create except via RefreshExternalCollection",
 				key)
 		}
-	}
-	if err := common.RejectNamespaceProperties(t.GetProperties(), t.GetDeleteKeys()...); err != nil {
-		return err
 	}
 
 	if err := resolveCollectionInfo(); err != nil {

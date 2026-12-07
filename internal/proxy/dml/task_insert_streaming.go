@@ -56,11 +56,6 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		it.result.Status = merr.Status(err)
 		return err
 	}
-	if err := common.CheckLegacyNamespaceReadOnly(it.schema); err != nil {
-		mlog.Warn(ctx, "Insert WAL namespace validation failed", mlog.Err(err))
-		it.result.Status = merr.Status(err)
-		return err
-	}
 	msgs, err := repackInsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, message.IdempotencyKey(it.idempotencyKey))
 	if err != nil {
 		mlog.Warn(ctx, "failed to pack Insert WAL messages", mlog.Err(err))

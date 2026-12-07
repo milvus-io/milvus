@@ -125,7 +125,7 @@ func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 	assert.Positive(t, perSegment)
 	maxSegment := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * mib
 
-	segments := func(sorted, sortedByNamespace bool) *MockCompactionMeta {
+	segments := func(sorted bool) *MockCompactionMeta {
 		mt := NewDefaultMockCompactionMeta(t)
 		mt.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, id int64) *meta.SegmentInfo {
 			// Segment 10 has twice the deletes of the others.
@@ -134,7 +134,7 @@ func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 				n = 2 * deletes
 			}
 			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: id, NumOfRows: 100, IsSorted: sorted, IsSortedByNamespace: sortedByNamespace,
+				ID: id, NumOfRows: 100, IsSorted: sorted,
 				Stats: &datapb.Statistics{InsertBinlogSize: 900 * mib, DeleteNumRows: n},
 			}}
 		}).Maybe()
@@ -152,18 +152,18 @@ func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 
 	// Merge sort keeps all reader windows (whole-input fallback without chunk metadata),
 	// the output writer, and 4 x perSegment of delete maps.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 5400*mib + 4*perSegment}, mix(segments(true), taskresource.FixtureSchema(), inputs))
 	// Unsorted inputs take mergeSplit: only the largest map, segment 10's.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(false, false), taskresource.FixtureSchema(), inputs))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(false), taskresource.FixtureSchema(), inputs))
 
 	// More inputs than MaxSegmentMergeSort: mergeSplit.
 	paramtable.Get().Save(paramtable.Get().DataNodeCfg.MaxSegmentMergeSort.Key, "2")
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true), taskresource.FixtureSchema(), inputs))
 	paramtable.Get().Reset(paramtable.Get().DataNodeCfg.MaxSegmentMergeSort.Key)
 
 	// Merge sort disabled: mergeSplit.
 	paramtable.Get().Save(paramtable.Get().DataNodeCfg.UseMergeSort.Key, "false")
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true, false), taskresource.FixtureSchema(), inputs))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: maxSegment + 2*perSegment}, mix(segments(true), taskresource.FixtureSchema(), inputs))
 	paramtable.Get().Save(paramtable.Get().DataNodeCfg.UseMergeSort.Key, "true")
 
 	// A VarChar primary key: its maps also keep the strings.

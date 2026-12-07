@@ -802,36 +802,10 @@ func IsQueryModeLargeTopK(kvs ...*commonpb.KeyValuePair) bool {
 	return GetQueryMode(kvs...) == QueryModeLargeTopK
 }
 
-// RejectNamespaceProperties rejects namespace.mode and namespace.sharding.enabled
-// (case-insensitive) in collection create/alter properties and delete keys.
-func RejectNamespaceProperties(properties []*commonpb.KeyValuePair, deleteKeys ...string) error {
-	for _, kv := range properties {
-		key := kv.GetKey()
-		if strings.EqualFold(key, "namespace.mode") || strings.EqualFold(key, "namespace.sharding.enabled") {
-			return merr.WrapErrParameterInvalidMsg("namespace is not supported: property %q is not allowed", key)
-		}
-	}
-	for _, key := range deleteKeys {
-		if strings.EqualFold(key, "namespace.mode") || strings.EqualFold(key, "namespace.sharding.enabled") {
-			return merr.WrapErrParameterInvalidMsg("namespace is not supported: property %q is not allowed", key)
-		}
-	}
-	return nil
-}
-
 // CheckNamespaceUnsupported rejects any request that specifies the removed namespace parameter.
 func CheckNamespaceUnsupported(namespace *string) error {
 	if namespace != nil {
 		return merr.WrapErrParameterInvalidMsg("namespace is not supported")
-	}
-	return nil
-}
-
-// CheckLegacyNamespaceReadOnly rejects writes to legacy collections created with
-// enable_namespace=true while leaving read and drop paths available for migration.
-func CheckLegacyNamespaceReadOnly(schema *schemapb.CollectionSchema) error {
-	if schema.GetEnableNamespace() {
-		return merr.WrapErrParameterInvalidMsg("collection %q uses the removed namespace feature and is read-only; export data and recreate or drop it", schema.GetName())
 	}
 	return nil
 }

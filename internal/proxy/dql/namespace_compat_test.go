@@ -37,15 +37,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
-func legacyNamespaceTestSchema() *schemapb.CollectionSchema {
+func namespaceRejectionTestSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{
-		Name:            "legacy_ns_coll",
-		EnableNamespace: true,
+		Name: "ns_reject_coll",
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
 			{
-				FieldID:    102,
+				FieldID:    101,
 				Name:       "vec",
 				DataType:   schemapb.DataType_FloatVector,
 				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
@@ -54,10 +52,10 @@ func legacyNamespaceTestSchema() *schemapb.CollectionSchema {
 	}
 }
 
-func TestQueryTaskPreExecuteNamespaceCompatibility(t *testing.T) {
+func TestQueryTaskPreExecuteRejectsNamespace(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
-	schema := legacyNamespaceTestSchema()
+	schema := namespaceRejectionTestSchema()
 	info := &metacache.CollectionInfo{
 		CollID: 100,
 		DBName: "default",
@@ -68,50 +66,35 @@ func TestQueryTaskPreExecuteNamespaceCompatibility(t *testing.T) {
 	defer idPatch.UnPatch()
 	infoPatch := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(info, nil).Build()
 	defer infoPatch.UnPatch()
-	partPatch := mockey.Mock(GetPartitionIDs).Return([]int64{1}, nil).Build()
-	defer partPatch.UnPatch()
-	partsIdxPatch := mockey.Mock((*metacache.MetaCache).GetPartitionsIndex).Return([]string{"_default_0"}, nil).Build()
-	defer partsIdxPatch.UnPatch()
-	partIDPatch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(1), nil).Build()
-	defer partIDPatch.UnPatch()
-
-	newTask := func(ns *string) *QueryTask {
-		return &QueryTask{
-			baseTask: baseTask{MetaCache: newTestCache()},
-			ctx:      ctx,
-			RetrieveRequest: &internalpb.RetrieveRequest{
-				Base: &commonpb.MsgBase{Timestamp: 200},
-			},
-			request: &milvuspb.QueryRequest{
-				DbName:         "default",
-				CollectionName: schema.Name,
-				Expr:           "pk > 0",
-				OutputFields:   []string{"pk"},
-				Namespace:      ns,
-			},
-		}
-	}
 
 	for _, ns := range []string{"", "tenant_a"} {
 		t.Run("rejects namespace="+ns, func(t *testing.T) {
 			nsVal := ns
-			err := newTask(&nsVal).PreExecute(ctx)
+			task := &QueryTask{
+				baseTask: baseTask{MetaCache: newTestCache()},
+				ctx:      ctx,
+				RetrieveRequest: &internalpb.RetrieveRequest{
+					Base: &commonpb.MsgBase{Timestamp: 200},
+				},
+				request: &milvuspb.QueryRequest{
+					DbName:         "default",
+					CollectionName: schema.Name,
+					Expr:           "pk > 0",
+					OutputFields:   []string{"pk"},
+					Namespace:      &nsVal,
+				},
+			}
+			err := task.PreExecute(ctx)
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			assert.ErrorContains(t, err, "namespace")
 		})
 	}
-
-	t.Run("allows legacy namespace collection without namespace parameter", func(t *testing.T) {
-		task := newTask(nil)
-		err := task.PreExecute(ctx)
-		require.NoError(t, err)
-	})
 }
 
-func TestSearchTaskPreExecuteNamespaceCompatibility(t *testing.T) {
+func TestSearchTaskPreExecuteRejectsNamespace(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
-	schema := legacyNamespaceTestSchema()
+	schema := namespaceRejectionTestSchema()
 	info := &metacache.CollectionInfo{
 		CollID: 100,
 		DBName: "default",
@@ -130,10 +113,6 @@ func TestSearchTaskPreExecuteNamespaceCompatibility(t *testing.T) {
 	defer idPatch.UnPatch()
 	infoPatch := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(info, nil).Build()
 	defer infoPatch.UnPatch()
-	partsIdxPatch := mockey.Mock((*metacache.MetaCache).GetPartitionsIndex).Return([]string{"_default_0"}, nil).Build()
-	defer partsIdxPatch.UnPatch()
-	partIDPatch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(1), nil).Build()
-	defer partIDPatch.UnPatch()
 
 	newSearchTask := func(req *milvuspb.SearchRequest) *SearchTask {
 		return &SearchTask{
@@ -143,7 +122,7 @@ func TestSearchTaskPreExecuteNamespaceCompatibility(t *testing.T) {
 				Base: &commonpb.MsgBase{Timestamp: 200},
 			},
 			request: req,
-			tr:      timerecord.NewTimeRecorder("ns-compat-test"),
+			tr:      timerecord.NewTimeRecorder("ns-reject-test"),
 		}
 	}
 
@@ -205,17 +184,5 @@ func TestSearchTaskPreExecuteNamespaceCompatibility(t *testing.T) {
 		err := newSearchTask(req).PreExecute(ctx)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorContains(t, err, "namespace")
-	})
-
-	t.Run("allows legacy namespace collection without namespace parameter", func(t *testing.T) {
-		task := newSearchTask(&milvuspb.SearchRequest{
-			DbName:         "default",
-			CollectionName: schema.Name,
-			Nq:             1,
-			SearchInput:    &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
-			SearchParams:   baseSearchParams,
-		})
-		err := task.PreExecute(ctx)
-		require.NoError(t, err)
 	})
 }

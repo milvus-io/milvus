@@ -240,9 +240,6 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {
 		return err
 	}
-	if err := common.CheckLegacyNamespaceReadOnly(it.schema); err != nil {
-		return err
-	}
 	if err := dql.ValidateTextStorageV3Enabled(it.schema); err != nil {
 		return err
 	}
