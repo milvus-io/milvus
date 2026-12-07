@@ -27,7 +27,7 @@
 
 #include "index/IndexTypeAdapter.h"
 #include "index/PackedIndexLoad.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/RemoteInputStream.h"
@@ -165,7 +165,7 @@ OpenV3(const ReaderBackend& backend,
         const auto priority = proto::common::LoadPriority::HIGH;
         auto async_source =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority),
+                storage::ResolveLoadExecutor({}, priority),
                 storage::AsyncIndexEntryReader::Open(input, 0, priority)));
         reader = loader_entry
                      .Load({OpenedIndexSource{PackedIndexSource{

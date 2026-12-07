@@ -90,7 +90,7 @@ std::unique_ptr<BitSlicedIndexInt32> loaded = folly::coro::blockingWait(
 
 // With an AsyncIndexEntryReader, open the reader and run the load on the
 // async load executor, as RunPackedIndexLoad requires.
-auto executor = storage::ResolveAsyncLoadExecutor({}, priority);
+auto executor = storage::ResolveLoadExecutor({}, priority);
 PackedIndexSource async_source{std::shared_ptr<storage::AsyncIndexEntryReader>(
     folly::coro::blockingWait(folly::coro::co_withExecutor(
         executor, storage::AsyncIndexEntryReader::Open(input, 0, priority))))};

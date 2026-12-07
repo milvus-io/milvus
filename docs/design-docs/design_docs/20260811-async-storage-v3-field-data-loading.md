@@ -673,10 +673,10 @@ disabling the local-file pool therefore does not wait for unrelated remote
 reads. Once finalization has been queued, pool shutdown drains that work before
 retiring the executor.
 
-`FileWriter` remains synchronous. A global `WritePermit` limits concurrent
-blocking writes to the configured local-file worker count across `FileWriter`
-callers, and the existing disk write rate limiter and load priority remain in
-effect.
+`FileWriter` remains synchronous and executes on its calling thread. The local
+file pool limits concurrency only for tasks submitted to it; synchronous callers
+outside the pool have no additional global write-concurrency limit. The existing
+disk write rate limiter and load priority remain in effect.
 
 If `common.diskWriteNumThreads` is explicitly `0`, no dedicated local-file
 executor exists and mmap finalization falls back to the async load executor.

@@ -1130,10 +1130,10 @@ Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will b
 		DefaultValue: strconv.Itoa(hardware.GetCPUNum()),
 		Doc: `This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
 Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-The same value also limits concurrent synchronous FileWriter disk operations in legacy and index-loading paths.
-For example, set this parameter to 1 to serialize these local file writes.
+Synchronous FileWriter callers execute on their own threads and are not limited by this parameter.
+For example, set this parameter to 1 to serialize tasks in the dedicated local file I/O pool.
 When unset, defaults to the CPU count reported by Milvus at initialization.
-Explicit 0 disables the dedicated pool and the concurrency limit; callers perform local file work directly.`,
+Explicit 0 disables the dedicated pool; async local file work falls back to the async load executor.`,
 		Export: false,
 	}
 	p.DiskWriteNumThreads.Init(base.mgr)
@@ -4937,6 +4937,8 @@ type queryNodeConfig struct {
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
 	LoadFieldDataReadWindowSizeBytes ParamItem `refreshable:"true"`
+	LoadSequenceQueueEnabled         ParamItem `refreshable:"false"`
+	LoadSchedulingWeights            ParamItem `refreshable:"true"`
 
 	EnableWorkerSQCostMetrics ParamItem `refreshable:"true"`
 
@@ -6481,6 +6483,41 @@ user-task-polling:
 		},
 	}
 	p.LoadExecutorThreads.Init(base.mgr)
+
+	p.LoadSequenceQueueEnabled = ParamItem{
+		Key:          "queryNode.segcore.load.useSequenceQueue",
+		Version:      "3.0.1",
+		DefaultValue: "true",
+		Doc:          "Use weighted sequence CPU queues for ASYNC_LOAD, MIDDLE and LocalFileIOPool. False uses Folly default queues (two priorities for ASYNC_LOAD/LocalFileIOPool, FIFO for MIDDLE). Admission scheduling is unchanged. Restart required.",
+		Export:       false,
+	}
+	p.LoadSequenceQueueEnabled.Init(base.mgr)
+
+	p.LoadSchedulingWeights = ParamItem{
+		Key:          "queryNode.segcore.load.schedulingWeights",
+		FallbackKeys: []string{"queryNode.segcore.storageV2.asyncLoadSchedulingWeights"},
+		Version:      "3.0.1",
+		DefaultValue: "32,8,1",
+		Doc:          "CPU task-count and admission request-count weights in URGENT,HIGH,LOW order. Three positive int32 values; dynamically applied to existing pools and admission.",
+		Export:       false,
+		Formatter: func(v string) string {
+			parts := strings.Split(v, ",")
+			valid := len(parts) == 3
+			for i, part := range parts {
+				parts[i] = strings.TrimSpace(part)
+				n, err := strconv.ParseInt(parts[i], 10, 32)
+				if err != nil || n <= 0 {
+					valid = false
+				}
+			}
+			if !valid {
+				mlog.Warn(context.TODO(), "Invalid async load scheduling weights, using 32,8,1", mlog.String("configured", v))
+				return "32,8,1"
+			}
+			return strings.Join(parts, ",")
+		},
+	}
+	p.LoadSchedulingWeights.Init(base.mgr)
 
 	p.LoadFieldDataReadWindowSizeBytes = ParamItem{
 		Key:          "queryNode.segcore.load.fieldData.readWindowSizeBytes",

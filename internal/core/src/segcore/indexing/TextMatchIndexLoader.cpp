@@ -24,7 +24,7 @@
 #include <utility>
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -42,6 +42,7 @@
 #include "log/Log.h"
 #include "segcore/CacheMetricAttribution.h"
 #include "segcore/Utils.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -176,11 +177,10 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         };
         file_load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     {},
-                    metadata_ctx.ctx.runtime_load_priority.value_or(0) != 0
-                        ? proto::common::LoadPriority::LOW
-                        : proto::common::LoadPriority::HIGH),
+                    &metadata_ctx.ctx,
+                    milvus::ResolveLoadPriority(&metadata_ctx.ctx)),
                 inspect()));
         if (meta_.cache_warmup_policy ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable) {

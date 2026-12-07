@@ -35,6 +35,7 @@
 #include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "segcore/memory_planner.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/LoadConfig.h"
@@ -279,6 +280,16 @@ SetLoadExecutorThreads(const int threads) {
         return milvus::FailureCStatus(
             milvus::UnexpectedError, "Failed to configure async load executor");
     }
+}
+
+void
+SetLoadSequenceQueueEnabled(bool enabled) {
+    milvus::storage::SetLoadSequenceQueueEnabled(enabled);
+}
+
+void
+SetLoadSchedulingWeights(int urgent, int high, int low) {
+    milvus::storage::SetLoadSchedulingWeights(urgent, high, low);
 }
 
 int

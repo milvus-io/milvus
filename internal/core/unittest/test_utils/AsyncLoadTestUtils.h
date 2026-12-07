@@ -32,7 +32,7 @@
 #include "storage/FileManager.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/AsyncIndexEntryReader.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/RemoteInputStream.h"
@@ -396,8 +396,7 @@ OpenAsyncIndexEntryReader(std::vector<uint8_t> bytes,
     auto input =
         std::make_shared<storage::RemoteInputStream>(std::move(arrow_file));
     auto reader = folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({},
-                                          proto::common::LoadPriority::HIGH),
+        storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
         storage::AsyncIndexEntryReader::Open(
             input, 0, proto::common::LoadPriority::HIGH, {})));
     tracking_file->ResetCounters();
@@ -415,8 +414,7 @@ OpenDirectIndexEntryReader(std::vector<uint8_t> bytes,
     auto input =
         std::make_shared<storage::RemoteInputStream>(std::move(arrow_file));
     auto reader = folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor({},
-                                          proto::common::LoadPriority::HIGH),
+        storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
         storage::AsyncIndexEntryReader::Open(
             input, collection_id, proto::common::LoadPriority::HIGH, {})));
     direct_file->ResetCounters();
