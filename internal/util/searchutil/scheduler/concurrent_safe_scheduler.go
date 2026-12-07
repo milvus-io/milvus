@@ -81,6 +81,10 @@ type scheduler struct {
 	// goroutine.
 	head *queuedTask
 
+	// lastCleanupTime is the last time the expired tasks were cleaned up because the queue was full.
+	// It is only accessed by the schedule goroutine.
+	lastCleanupTime time.Time
+
 	schedulerCounter
 }
 
@@ -236,7 +240,8 @@ func (s *scheduler) consumeRecvChan(req addTaskReq, limit int, now time.Time) {
 // HandleAddTaskRequest handle a add task request.
 // Return true if the process can be continued.
 func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
-	if maxWaitTaskNum > 0 && s.GetWaitingTaskTotal() >= maxWaitTaskNum {
+	if maxWaitTaskNum > 0 && s.GetWaitingTaskTotal() >= maxWaitTaskNum && s.shouldCleanupExpiredTasks(now) {
+		s.lastCleanupTime = now
 		s.cleanupExpiredTasks(now)
 	}
 
@@ -494,6 +499,14 @@ func queueOverloadedError(maxWait, waited time.Duration) error {
 			paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio.Key,
 			paramtable.Get().QueryNodeCfg.MaxQueueWait.Key),
 	)
+}
+
+// shouldCleanupExpiredTasks limits how often the full queue is scanned for expired tasks.
+// The scan is O(queue length) and runs on the schedule goroutine,
+// scanning on every incoming request starves task dispatching when the queue stays full.
+func (s *scheduler) shouldCleanupExpiredTasks(now time.Time) bool {
+	interval := paramtable.Get().QueryNodeCfg.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse()
+	return interval <= 0 || now.Sub(s.lastCleanupTime) >= interval
 }
 
 func (s *scheduler) cleanupExpiredTasks(now time.Time) {
