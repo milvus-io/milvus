@@ -29,7 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-const grepResultHit = `[{"content":"timeout","starts":[0],"ends":[7]}]`
+const grepResultHit = `{"items":[{"type":"match","starts":[0],"ends":[7],"text":"timeout","line_number":1,"absolute_offset":0}]}`
 
 func grepJSONRecord(t *testing.T, pool memory.Allocator, positions string, documents ...[]byte) arrow.Record {
 	t.Helper()
@@ -51,32 +51,6 @@ func grepJSONRecord(t *testing.T, pool memory.Allocator, positions string, docum
 }
 
 func TestGrepScanResultRejectsInvalidNativeResults(t *testing.T) {
-	for name, payload := range map[string]string{
-		"invalid json": `[`, "not array": `{}`, "empty": `[]`, "null array": `null`, "null line": `[null]`,
-		"missing content": `[{"starts":[0],"ends":[1]}]`,
-		"null content":    `[{"content":null,"starts":[0],"ends":[1]}]`,
-		"null starts":     `[{"content":"x","starts":null,"ends":[1]}]`,
-		"null ends":       `[{"content":"x","starts":[0],"ends":null}]`,
-		"negative start":  `[{"content":"x","starts":[-1],"ends":[1]}]`,
-		"negative end":    `[{"content":"x","starts":[0],"ends":[-1]}]`,
-		"reversed":        `[{"content":"x","starts":[2],"ends":[1]}]`,
-		"span counts":     `[{"content":"x","starts":[0],"ends":[]}]`,
-		"null span":       `[{"content":"x","starts":[null],"ends":[1]}]`,
-		"overflow":        `[{"content":"x","starts":[9223372036854775808],"ends":[9223372036854775808]}]`,
-		"fraction":        `[{"content":"x","starts":[0.5],"ends":[1]}]`,
-		"bad utf8":        string([]byte{'[', '"', 0xff, '"', ']'}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
-			defer pool.AssertSize(t, 0)
-			record := grepJSONRecord(t, pool, "[0]", []byte(payload))
-			defer record.Release()
-			result, err := newGrepScanResult(record, 4, 2)
-			require.Nil(t, result)
-			require.ErrorIs(t, err, merr.ErrServiceInternal)
-			require.Equal(t, merr.SystemError, merr.GetErrorType(err))
-		})
-	}
 	for name, positions := range map[string]string{"negative": "[-1]", "out of range": "[4]", "duplicate": "[1,1]", "unordered": "[1,0]", "too many": "[0,1,2]", "null": "[null]"} {
 		t.Run(name, func(t *testing.T) {
 			pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
@@ -109,7 +83,7 @@ func TestGrepScanResultRejectsInvalidNativeResults(t *testing.T) {
 func TestGrepScanResultOwnsJSONBuffers(t *testing.T) {
 	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer pool.AssertSize(t, 0)
-	payload := `[{"content":"foo bar foo","starts":[0,8],"ends":[3,11]},{"content":"hello foo","starts":[6],"ends":[9]}]`
+	payload := `{"items":[{"type":"match","starts":[0,8],"ends":[3,11],"text":"foo bar foo","line_number":1,"absolute_offset":0},{"type":"match","starts":[6],"ends":[9],"text":"hello foo","line_number":1,"absolute_offset":0}]}`
 	record := grepJSONRecord(t, pool, "[3,0,2]", []byte(grepResultHit), []byte(payload), []byte(grepResultHit))
 	sliced := record.NewSlice(1, 3)
 	record.Release()

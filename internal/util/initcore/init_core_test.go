@@ -306,15 +306,15 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	})
 	assert.Equal(t, fallbackRatio, fanoutCoefficient)
 
-	previousReadWindow := getStorageV2AsyncLoadReadWindowSizeBytes()
+	previousReadWindow := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
-		pt.Reset(pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes.Key)
-		updateStorageV2AsyncLoadReadWindowSizeBytes(previousReadWindow)
+		pt.Reset(pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.Key)
+		updateLoadFieldDataReadWindowSizeBytes(previousReadWindow)
 	})
-	assert.NoError(t, pt.Save(pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes.Key, "0"))
-	assert.EqualValues(t, paramtable.DefaultStorageV2AsyncLoadReadWindowSizeBytes, getStorageV2AsyncLoadReadWindowSizeBytes())
-	assert.NoError(t, pt.Save(pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes.Key, "1048576"))
-	assert.EqualValues(t, 1048576, getStorageV2AsyncLoadReadWindowSizeBytes())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.Key, "0"))
+	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.Key, "1048576"))
+	assert.EqualValues(t, 1048576, getLoadFieldDataReadWindowSizeBytes())
 }
 
 func TestRegisterConfigWatcherWithCatchUpSerializesInitialSyncAndUpdates(t *testing.T) {
@@ -375,46 +375,47 @@ func TestRegisterConfigWatcherWithCatchUpSerializesInitialSyncAndUpdates(t *test
 	assert.True(t, applied.Load(), "the concurrent update must be applied after the stale catch-up")
 }
 
-func TestRegisterStorageV2AsyncLoadReadWindowConfigCatchesUp(t *testing.T) {
+func TestRegisterLoadFieldDataReadWindowConfigCatchesUp(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes
-	previous := getStorageV2AsyncLoadReadWindowSizeBytes()
+	item := &pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes
+	previous := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
-		updateStorageV2AsyncLoadReadWindowSizeBytes(previous)
+		updateLoadFieldDataReadWindowSizeBytes(previous)
 	})
 
 	assert.NoError(t, pt.Save(item.Key, "1048576"))
-	updateStorageV2AsyncLoadReadWindowSizeBytes(32 * 1024 * 1024)
-	registerStorageV2AsyncLoadReadWindowConfig(pt)
+	updateLoadFieldDataReadWindowSizeBytes(32 * 1024 * 1024)
+	registerLoadFieldDataReadWindowConfig(pt)
 
-	assert.EqualValues(t, 1048576, getStorageV2AsyncLoadReadWindowSizeBytes())
+	assert.EqualValues(t, 1048576, getLoadFieldDataReadWindowSizeBytes())
 }
 
-func TestRegisterStorageV2AsyncLoadReadWindowConfigHandlesDelete(t *testing.T) {
+func TestRegisterLoadFieldDataReadWindowConfigHandlesDelete(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes
-	previous := getStorageV2AsyncLoadReadWindowSizeBytes()
+	item := &pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes
+	previous := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
-		updateStorageV2AsyncLoadReadWindowSizeBytes(previous)
+		updateLoadFieldDataReadWindowSizeBytes(previous)
 	})
 
 	assert.NoError(t, pt.Save(item.Key, "1048576"))
-	registerStorageV2AsyncLoadReadWindowConfig(pt)
-	assert.EqualValues(t, 1048576, getStorageV2AsyncLoadReadWindowSizeBytes())
+	registerLoadFieldDataReadWindowConfig(pt)
+	assert.EqualValues(t, 1048576, getLoadFieldDataReadWindowSizeBytes())
 
 	assert.NoError(t, pt.Remove(item.Key))
-	assert.EqualValues(t, paramtable.DefaultStorageV2AsyncLoadReadWindowSizeBytes, getStorageV2AsyncLoadReadWindowSizeBytes())
+	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
 }
 
 func TestRegisterQueryNodeLoadConfigCatchesUp(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.StorageV2EnableAsyncLoad
-	assert.NoError(t, pt.Save(item.Key, "true"))
+	item := &pt.QueryNodeCfg.LoadAsyncReadEnabled
+	assert.NoError(t, pt.Save(item.Key, "false"))
 
 	var applied atomic.Bool
+	applied.Store(true)
 	registerQueryNodeLoadConfig(t.Context(), pt, func(enabled bool, budgetBytes, slots int64) error {
 		applied.Store(enabled)
 		if enabled {
@@ -427,10 +428,10 @@ func TestRegisterQueryNodeLoadConfigCatchesUp(t *testing.T) {
 
 		return nil
 	})
-	assert.True(t, applied.Load())
-
-	assert.NoError(t, pt.Save(item.Key, "false"))
 	assert.False(t, applied.Load())
+
+	assert.NoError(t, pt.Reset(item.Key))
+	assert.True(t, applied.Load())
 }
 
 func TestLazyColumnGroupHotUpdate(t *testing.T) {
@@ -712,28 +713,46 @@ func TestUpdateLoadAdmissionSlots(t *testing.T) {
 	})
 }
 
-func TestUpdateStorageV2AsyncLoadReadWindowSizeBytes(t *testing.T) {
-	previous := getStorageV2AsyncLoadReadWindowSizeBytes()
+func TestUpdateLoadFieldDataReadWindowSizeBytes(t *testing.T) {
+	previous := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
-		updateStorageV2AsyncLoadReadWindowSizeBytes(previous)
+		updateLoadFieldDataReadWindowSizeBytes(previous)
 	})
 
-	updateStorageV2AsyncLoadReadWindowSizeBytes(0)
-	assert.EqualValues(t, paramtable.DefaultStorageV2AsyncLoadReadWindowSizeBytes, getStorageV2AsyncLoadReadWindowSizeBytes())
-	updateStorageV2AsyncLoadReadWindowSizeBytes(16 * 1024 * 1024)
-	assert.EqualValues(t, 16*1024*1024, getStorageV2AsyncLoadReadWindowSizeBytes())
+	updateLoadFieldDataReadWindowSizeBytes(0)
+	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
+	updateLoadFieldDataReadWindowSizeBytes(16 * 1024 * 1024)
+	assert.EqualValues(t, 16*1024*1024, getLoadFieldDataReadWindowSizeBytes())
 }
 
 func TestInitStorageV2FileSystemUsesProvidedLocalConfig(t *testing.T) {
-	params := &paramtable.ComponentParam{}
-	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	assert.NoError(t, params.Save(params.CommonCfg.StorageType.Key, "local"))
-	assert.NoError(t, params.Save(params.CommonCfg.StorageTalonMode.Key, "3"))
-	// Invalid values supplied by the caller must be rejected, even when the
-	// global configuration has a valid default. This fails before entering C++.
-	assert.PanicsWithValue(t, `invalid common.storage.talon.mode: "3"`, func() {
-		_ = InitStorageV2FileSystem(params)
-	})
+	for _, tc := range []struct {
+		key   string
+		value string
+	}{
+		{key: "common.storage.talon.mode", value: "3"},
+		{key: "common.storage.talon.enabledStages", value: "unknown"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			params := &paramtable.ComponentParam{}
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+			assert.NoError(t, params.Save(params.CommonCfg.StorageType.Key, "local"))
+			assert.NoError(t, params.Save(params.CommonCfg.StorageTalonMode.Key, "1"))
+			assert.NoError(t, params.Save(tc.key, tc.value))
+			// Invalid values supplied by the caller must be rejected, even when the
+			// global configuration has a valid default. This fails before entering C++.
+			want := "invalid " + tc.key + ": " + strconv.Quote(tc.value)
+			assert.PanicsWithValue(t, want, func() {
+				_ = InitStorageV2FileSystem(params)
+			})
+			assert.PanicsWithValue(t, want, func() {
+				_ = InitRemoteArrowFileSystem(params)
+			})
+			assert.PanicsWithValue(t, want, func() {
+				_ = InitRemoteChunkManager(params)
+			})
+		})
+	}
 }
 
 func TestInitStorageV2FileSystem(t *testing.T) {

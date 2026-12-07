@@ -8,6 +8,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel, CheckTasks
+from common.minio_comm import file_resource_path
 from pymilvus import (
     AnnSearchRequest,
     DataType,
@@ -517,7 +518,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
 
         client = self._client()
         resource_name = cf.gen_unique_str("xgboost_model")
-        remote_path = f"xgboost/{resource_name}.ubj"
+        remote_path = file_resource_path(f"xgboost/{resource_name}.ubj")
         collection_name = cf.gen_unique_str(prefix)
         model_path, feature_values, expected_scores = self._generate_xgboost_model(tmp_path)
 
@@ -639,7 +640,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         """
         client = self._client()
         resource_name = cf.gen_unique_str("xgboost_model")
-        remote_path = f"xgboost/{resource_name}.ubj"
+        remote_path = file_resource_path(f"xgboost/{resource_name}.ubj")
         model_path, feature_values, _ = self._generate_xgboost_model(tmp_path)
         bucket = file_resource_env["bucket"]
         model_bytes = model_path.read_bytes()
@@ -688,7 +689,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         """
         client = self._client()
         resource_name = cf.gen_unique_str("xgboost_model")
-        remote_path = f"xgboost/{resource_name}.ubj"
+        remote_path = file_resource_path(f"xgboost/{resource_name}.ubj")
         model_path, feature_values, _ = self._generate_xgboost_model(tmp_path)
         bucket = file_resource_env["bucket"]
         model_bytes = model_path.read_bytes()
@@ -740,7 +741,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         """
         client = self._client()
         resource_name = cf.gen_unique_str(f"xgboost_{case_name}")
-        remote_path = f"xgboost/{resource_name}.ubj"
+        remote_path = file_resource_path(f"xgboost/{resource_name}.ubj")
         if model_data is None:
             if case_name == "unsupported_objective":
                 model_path = self._generate_unsupported_xgboost_model(
@@ -2461,9 +2462,9 @@ class TestFunctionChain(TestMilvusClientV2Base):
 
         assert len(res[0]) == 2
 
-    def _create_hybrid_edge_collection(self, client, rows, string_pk=False, metrics=None, namespace=False):
+    def _create_hybrid_edge_collection(self, client, rows, string_pk=False, metrics=None):
         name = cf.gen_unique_str("hybrid_chain_edge")
-        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True, enable_namespace=namespace)[0]
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True)[0]
         if string_pk:
             schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
         else:
@@ -2474,8 +2475,6 @@ class TestFunctionChain(TestMilvusClientV2Base):
             schema.add_field(field, DataType.FLOAT_VECTOR, dim=2)
             indexes.add_index(field_name=field, index_type="FLAT", metric_type=metric)
         properties = {"collection.autocompaction.enabled": "false"}
-        if namespace:
-            properties["namespace.mode"] = "partition"
         self.create_collection(
             client,
             name,
@@ -2486,7 +2485,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         )
         if rows:
             # One sealed segment keeps worker-local L1 limits deterministic.
-            self.insert(client, name, rows, **({"namespace": "_default"} if namespace else {}))
+            self.insert(client, name, rows)
             self.flush(client, name)
             for field in metrics or {self.vector_field: "IP"}:
                 assert self.wait_for_index_ready(client, name, index_name=field)
@@ -3133,16 +3132,15 @@ class TestFunctionChain(TestMilvusClientV2Base):
             )
 
     @pytest.mark.tags(CaseLabel.L0)
-    @pytest.mark.skip(reason="Namespace-partition sealed preparation hits compaction: partition key field is not found")
-    def test_hybrid_search_dynamic_namespace_sealed(self):
+    def test_hybrid_search_dynamic_sealed(self):
+        """Exercise dynamic-field chains on sealed rows without unsupported namespace writes."""
         client = self._client()
         rows = self._hybrid_edge_rows()
-        name = self._create_hybrid_edge_collection(client, rows, namespace=True)
+        name = self._create_hybrid_edge_collection(client, rows)
         l0 = self._hybrid_typed_map(FunctionChainStage.L0_RERANK, 'metadata["rank"]')
         l1 = self._hybrid_typed_map(FunctionChainStage.L1_RERANK, '$meta["profile"]["rank"]')
         top = self._hybrid_typed_sort(FunctionChainStage.L2_RERANK, '$meta["profile"]["rank"]')
         request = self._hybrid_edge_request(name, [{"chains": [l0]}, {"chains": [l1]}], top, outputs=["title"])
-        request.namespace = "_default"
         result = client._get_connection()._execute_hybrid_search(request, timeout=60)
         assert [[hit["id"] for hit in hits] for hits in result] == [[2, 4, 1, 3], [2, 4, 1, 3]]
         for hits in result:
@@ -3152,7 +3150,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L0)
     @pytest.mark.parametrize(
-        "top_input, partition_mode",
+        "top_input, growing_only",
         [
             pytest.param("legacy", False, id="legacy-requery"),
             pytest.param("json", False, id="json-requery"),
@@ -3161,7 +3159,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         ],
     )
     @pytest.mark.parametrize("return_json_root", [False, True])
-    def test_hybrid_search_json_dynamic_chains(self, top_input, partition_mode, return_json_root):
+    def test_hybrid_search_json_dynamic_chains(self, top_input, growing_only, return_json_root):
         """Nested JSON L0 and dynamic L1 feed either legacy fusion or typed L2.
 
         Use the HybridSearch protobuf directly so this server regression also
@@ -3169,9 +3167,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
         """
         client = self._client()
         name = cf.gen_unique_str(prefix)
-        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True, enable_namespace=partition_mode)[
-            0
-        ]
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=True)[0]
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("metadata", DataType.JSON)
         schema.add_field(self.vector_field, DataType.FLOAT_VECTOR, dim=self.dim)
@@ -3192,12 +3188,11 @@ class TestFunctionChain(TestMilvusClientV2Base):
             name,
             schema=schema,
             index_params=index_params,
-            properties={"namespace.mode": "partition"} if partition_mode else {},
         )
-        if partition_mode:
-            # Exercise direct dynamic-field materialization on growing rows.
-            # Namespace-partition flush currently depends on separate compaction support.
-            self.insert(client, name, rows, namespace="_default")
+        if growing_only:
+            # Exercise direct dynamic-field materialization without namespace,
+            # which is not supported for writes in 3.1.
+            self.insert(client, name, rows)
         else:
             self.insert(client, name, rows[:1])
             self.flush(client, name)
@@ -3221,7 +3216,7 @@ class TestFunctionChain(TestMilvusClientV2Base):
             # L1 limits are worker-local. Keep all flushed candidates so
             # segment placement/handoff cannot change expected global recall;
             # the growing-only direct case exercises the smaller L1 budget.
-            .limit(2 if partition_mode else 3)
+            .limit(2 if growing_only else 3)
         )
         self._set_input_data_types(l1, 0, DataType.INT64, DataType.INT64)
         request = milvus_pb2.HybridSearchRequest(
@@ -3241,8 +3236,6 @@ class TestFunctionChain(TestMilvusClientV2Base):
                 for stage in [l0, l1]
             ],
         )
-        if partition_mode:
-            request.namespace = "_default"
         if top_input == "legacy":
             request.rank_params.extend(
                 [

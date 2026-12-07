@@ -3,15 +3,20 @@ package dql
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -29,11 +34,18 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/function/rerank"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/reduce"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -115,6 +127,11 @@ type SearchTask struct {
 	userDynamicFields      []string
 	highlighter            Highlighter
 	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
+	reducedResult          *milvuspb.SearchResults
+	reducedScoreInfo       searchScoreInfo
+	reducedSubResults      []*milvuspb.SearchResults
+	reducedSubScoreInfos   []searchScoreInfo
+	reducedFeatureBits     uint64
 
 	partitionIDsSet *typeutil.ConcurrentSet[UniqueID]
 
@@ -153,6 +170,10 @@ type SearchTask struct {
 
 	hybridSubSearchInfos []hybridSubSearchInfo
 	hybridElementLevel   bool
+	// hybridSubSearches carries each HybridSearch sub-request's function_score
+	// next to the converted sub-search. Nil for tasks not built from a
+	// HybridSearchRequest.
+	hybridSubSearches []hybridSubSearch
 
 	chMgr channelmgr.ChannelsMgr
 }
@@ -214,6 +235,72 @@ func NewSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *schedule
 		mustUsePartitionKey:    paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool(),
 		chMgr:                  node.ChMgr(),
 	}
+}
+
+// NewHybridSearchTask constructs a search task for a HybridSearchRequest. Unlike
+// ConvertHybridSearchToSearch followed by NewSearchTask, it keeps each
+// sub-request's function_score so the sub-search plan can apply it. It also
+// returns the converted SearchRequest the task runs.
+func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest, optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest) {
+	searchRequest, subSearches := convertHybridSearch(request)
+	task := NewSearchTask(ctx, node, sched, searchRequest, optimizedSearch, false, tr)
+	task.hybridSubSearches = subSearches
+	return task, searchRequest
+}
+
+// hybridSubFunctionScore returns the function_score of the HybridSearch
+// sub-request that sub-search[index] was converted from.
+func (t *SearchTask) hybridSubFunctionScore(index int, subReq *milvuspb.SubSearchRequest) (*schemapb.FunctionScore, error) {
+	if t.hybridSubSearches == nil {
+		return nil, nil
+	}
+	if len(t.hybridSubSearches) != len(t.request.GetSubReqs()) || t.hybridSubSearches[index].request != subReq {
+		// Both come from one pass over HybridSearchRequest.requests; a mismatch
+		// means something rebuilt SubReqs after conversion.
+		return nil, merr.WrapErrServiceInternalMsg(
+			"sub-search[%d] is not paired with its hybrid search sub-request", index)
+	}
+	functionScore := t.hybridSubSearches[index].functionScore
+	if len(functionScore.GetFunctions()) == 0 {
+		// An empty function_score was a no-op before sub-request boost was
+		// supported. Keep it a no-op so clients that send an empty message
+		// instead of omitting the field keep working.
+		return nil, nil
+	}
+	return functionScore, nil
+}
+
+// validateHybridSubFunctionScore checks the function_score set on one
+// HybridSearch sub-request. Only boost is supported there: it is applied to the
+// sub-search hits on the QueryNode before fusion. Other rerankers would be
+// dropped, because the proxy reranks with the top-level ranker only.
+func validateHybridSubFunctionScore(index int, functionScore *schemapb.FunctionScore, subReq *milvuspb.SubSearchRequest, topLevel *schemapb.FunctionScore) error {
+	for i, function := range functionScore.GetFunctions() {
+		if function == nil {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score function[%d] is nil", index, i)
+		}
+		if name := rerank.GetRerankName(function); name != rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score only supports the boost reranker, got %q; set fusion and other rerankers in the top-level function_score", index, name)
+		}
+	}
+	// QueryNode requires boost scorers and querynode_function_chains to be
+	// mutually exclusive within one plan.
+	if len(subReq.GetFunctionChains()) > 0 {
+		return merr.WrapErrParameterInvalidMsg(
+			"sub-search[%d] function_score cannot be used with function_chains", index)
+	}
+	// A boost in the top-level function_score is applied to every sub-search.
+	// There is no defined order for applying it together with a sub-request's
+	// own boost, so reject the combination.
+	for _, function := range topLevel.GetFunctions() {
+		if function != nil && rerank.GetRerankName(function) == rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score cannot be used when the top-level function_score contains a boost function", index)
+		}
+	}
+	return nil
 }
 
 // Result returns the search result after execution.
@@ -328,6 +415,9 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	}
 	t.schema = collectionInfo.Schema
 	t.SchemaVersion = t.schema.GetVersion()
+	if !typeutil.HasVectorField(t.schema.CollectionSchema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", collectionName)
+	}
 	if err := ValidateTextStorageV3Enabled(t.schema.CollectionSchema); err != nil {
 		return err
 	}
@@ -723,13 +813,28 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg(
 				"sub-search[%d] function chains only support L0 and L1 stages", index)
 		}
+		// The sub-search plan takes its boost scorers from the sub-request's
+		// own function_score when set, otherwise from the top-level one.
+		planFunctionScore := t.request.GetFunctionScore()
+		subFunctionScore, err := t.hybridSubFunctionScore(index, subReq)
+		if err != nil {
+			return err
+		}
+		if subFunctionScore != nil {
+			if err := validateHybridSubFunctionScore(index, subFunctionScore, subReq, t.request.GetFunctionScore()); err != nil {
+				return err
+			}
+			collectFunctionScoreFeatures(subFunctionScore, t.featureSink())
+			planFunctionScore = subFunctionScore
+		}
 		// For hybrid search, order_by_fields comes from main search params, not sub-search params
 		plan, queryInfo, offset, subIsIterator, _, searchType, err := t.tryGeneratePlan(
 			subReq.GetSearchParams(),
 			subReq.GetDsl(),
 			subReq.GetExprTemplateValues(),
 			membershipPreflightBudget,
-			t.request.GetFunctionScore() != nil || len(querynodeFunctionChains) > 0,
+			planFunctionScore,
+			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
 		)
 		if err != nil {
 			return err
@@ -814,7 +919,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			Offset:             offset,
 			MetricType:         queryInfo.GetMetricType(),
 			GroupByFieldId:     t.rankParams.GetGroupByFieldId(),
-			GroupSize:          t.rankParams.GetGroupSize(),
+			GroupSize:          max(queryInfo.GetGroupSize(), queryInfo.GetMaxGroupSize()),
 			IgnoreGrowing:      ignoreGrowing,
 			SearchType:         searchType,
 		}
@@ -1070,6 +1175,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		t.request.GetDsl(),
 		t.request.GetExprTemplateValues(),
 		nil,
+		t.request.GetFunctionScore(),
 		hasFunctionRerank(t.request),
 	)
 	if err != nil {
@@ -1372,6 +1478,7 @@ func (t *SearchTask) tryGeneratePlan(
 	dsl string,
 	exprTemplateValues map[string]*schemapb.TemplateValue,
 	membershipBudget *planparserv2.MembershipPreflightBudget,
+	functionScore *schemapb.FunctionScore,
 	functionRerank bool,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
 	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
@@ -1426,7 +1533,7 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 
 	start := time.Now()
-	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, t.request.GetFunctionScore(), visitorArgs)
+	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, functionScore, visitorArgs)
 	if planErr != nil {
 		mlog.Warn(t.ctx, "failed to create query plan", mlog.Err(planErr),
 			mlog.Int("dsl_bytes", len(dsl)),
@@ -1550,21 +1657,131 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 }
 
 func (t *SearchTask) executeByQueryView(ctx context.Context) error {
-	result, err := t.viewQueryClient.Legacy().Search(ctx, &queryclient.LegacySearchRequest{
-		Req:         t.SearchRequest,
-		BarrierMVCC: t.MvccTimestamp,
-	})
-	if err != nil {
-		return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
-	}
 	if t.resultBuf == nil {
 		t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
 	}
-	t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
-	for _, searchResult := range result.Results {
-		t.resultBuf.Insert(searchResult)
+
+	legacy := t.viewQueryClient.Legacy()
+	// Refresh applies to new requests, not retries or Hybrid sub-searches.
+	enableReduceStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	searchRequest := t.SearchRequest
+	if enableReduceStream && len(t.orderByFields) > 0 &&
+		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {
+		// Batch ORDER BY reduces with offset zero. The stream would otherwise skip
+		// groups in score order. Clone so final sorting still has the original offset.
+		searchRequest = proto.Clone(searchRequest).(*internalpb.SearchRequest)
+		searchRequest.Offset = 0
 	}
-	return nil
+	// Batch retries within each shard before returning. Streaming may fail after
+	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
+	maxAttempts := 1
+	if enableReduceStream {
+		maxAttempts = max(1, legacy.MaxRetries())
+	}
+
+	var lastErr error
+	var retryErrors []error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
+			Req:                    searchRequest,
+			BarrierMVCC:            t.MvccTimestamp,
+			AllowStreaming:         enableReduceStream,
+			ReduceStreamChunkBytes: reduceStreamChunkBytes,
+			RetryErrors:            retryErrors,
+		})
+		if err != nil {
+			if enableReduceStream && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
+				lastErr = err
+				continue
+			}
+			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
+		}
+		if result == nil {
+			return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
+		}
+		if result.Stream == nil && result.SubStreams == nil {
+			for _, searchResult := range result.Results {
+				t.resultBuf.Insert(searchResult)
+			}
+			t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
+			return nil
+		}
+
+		queryChannelsTs := make(map[string]uint64)
+		var relatedDataSize int64
+		var featureBits uint64
+		var isTopkReduce, isRecallEvaluation bool
+		storageCost := segcore.StorageCost{}
+		metricType := t.GetMetricType()
+		collectMetadata := func(r *internalpb.SearchResults) {
+			featureBits |= r.GetFeatureBits()
+			isTopkReduce = isTopkReduce || r.GetIsTopkReduce()
+			isRecallEvaluation = isRecallEvaluation || r.GetIsRecallEvaluation()
+			relatedDataSize += r.GetCostAggregation().GetTotalRelatedDataSize()
+			for channel, timestamp := range r.GetChannelsMvcc() {
+				queryChannelsTs[channel] = timestamp
+			}
+			storageCost.ScannedRemoteBytes += r.GetScannedRemoteBytes()
+			storageCost.ScannedTotalBytes += r.GetScannedTotalBytes()
+		}
+
+		var reducedResult *milvuspb.SearchResults
+		var reducedScoreInfo searchScoreInfo
+		var reducedSubResults []*milvuspb.SearchResults
+		var reducedSubScoreInfos []searchScoreInfo
+		var recvErr, closeErr error
+		if result.SubStreams != nil {
+			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
+		} else {
+			scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
+			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
+			closeErr = result.Stream.Close()
+		}
+		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
+		if recvErr != nil {
+			if closeErr != nil {
+				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if retryable {
+				// Emitted output, exhausted shard retries, or shared Hybrid plans require a whole-attempt retry.
+				retryErrors = append(retryErrors, recvErr)
+				lastErr = recvErr
+				continue
+			}
+			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), recvErr)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		// Plans can change during pre-output shard retries. Read them only after Close.
+		plans := result.GetPlans()
+		for _, plan := range plans {
+			featureBits |= queryclient.ExecutionSummaryFeatureBits(plan.ExecutionSummary)
+			if _, received := queryChannelsTs[plan.ShardID.VChannel]; !received {
+				queryChannelsTs[plan.ShardID.VChannel] = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
+			}
+		}
+
+		t.reducedResult = reducedResult
+		t.reducedScoreInfo = reducedScoreInfo
+		t.reducedSubResults, t.reducedSubScoreInfos = reducedSubResults, reducedSubScoreInfos
+		t.reducedFeatureBits = featureBits
+		t.queryChannelsTs = queryChannelsTs
+		t.relatedDataSize = relatedDataSize
+		t.isTopkReduce = isTopkReduce
+		t.isRecallEvaluation = isRecallEvaluation
+		t.storageCost = storageCost
+		t.queryViewPlans = append([]queryclient.ShardPlan{}, plans...)
+		return nil
+	}
+	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
 }
 
 // find the last bound based on reduced results and metric type
@@ -1583,6 +1800,351 @@ func getLastBound(result *milvuspb.SearchResults, incomingLastBound *float32, me
 		return math.MaxFloat32
 	}
 	return -math.MaxFloat32
+}
+
+// appendFinalSearchChunk appends one already-reduced, ordered CHUNK to the final unary Search response.
+// It does not rank or reduce hits. It applies offset and limit per query across CHUNK boundaries,
+// copies the selected result data and metadata, restores non-rewritten distances,
+// and returns appended field-data bytes for maxOutputSize accounting.
+func appendFinalSearchChunk(
+	output *schemapb.SearchResultData,
+	chunk *schemapb.SearchResultData,
+	seenPerQuery []int64,
+	offset int64,
+	limit int64,
+	scoreInfo searchScoreInfo,
+	preserveCandidates bool,
+) (int64, error) {
+	if chunk.GetNumQueries() != output.GetNumQueries() {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK nq %d does not match final result nq %d", chunk.GetNumQueries(), output.GetNumQueries())
+	}
+	chunkTopks := chunk.GetTopks()
+	if len(chunkTopks) != len(seenPerQuery) || len(chunkTopks) != len(output.Topks) {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK has %d per-query hit counts, expected %d counters and %d output counts", len(chunkTopks), len(seenPerQuery), len(output.Topks))
+	}
+
+	hitCount := typeutil.GetSizeOfIDs(chunk.GetIds())
+	if len(chunk.GetScores()) != hitCount {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK score count %d does not match hit count %d", len(chunk.GetScores()), hitCount)
+	}
+	if chunk.GetElementIndices() != nil && len(chunk.GetElementIndices().GetData()) != hitCount {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK element index count %d does not match hit count %d", len(chunk.GetElementIndices().GetData()), hitCount)
+	}
+
+	totalTopK := int64(0)
+	for _, count := range chunkTopks {
+		if count < 0 {
+			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK contains a negative per-query hit count %d", count)
+		}
+		totalTopK += count
+	}
+	if totalTopK != int64(hitCount) {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK Topks total %d does not match hit count %d", totalTopK, hitCount)
+	}
+
+	if len(output.GetOutputFields()) == 0 {
+		output.OutputFields = append([]string(nil), chunk.GetOutputFields()...)
+	}
+	if output.GetPrimaryFieldName() == "" {
+		output.PrimaryFieldName = chunk.GetPrimaryFieldName()
+	}
+	output.AllSearchCount += chunk.GetAllSearchCount()
+
+	var fieldIndexComputer *typeutil.FieldDataIdxComputer
+	if len(chunk.GetFieldsData()) > 0 {
+		if len(output.GetFieldsData()) == 0 {
+			output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), output.GetNumQueries()*limit)
+		}
+		if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
+			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK field count %d does not match final result field count %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
+		}
+		fieldIndexComputer = typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
+	} else if len(output.GetFieldsData()) > 0 && hitCount > 0 {
+		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK is missing fields present in earlier CHUNKs")
+	}
+	chunkGroups := chunk.GetGroupByFieldValues()
+	if len(chunkGroups) == 0 && chunk.GetGroupByFieldValue() != nil {
+		chunkGroups = []*schemapb.FieldData{chunk.GetGroupByFieldValue()}
+	}
+	var groupIndexComputer *typeutil.FieldDataIdxComputer
+	if len(chunkGroups) > 0 {
+		if len(output.GetGroupByFieldValues()) == 0 {
+			output.GroupByFieldValues = typeutil.PrepareResultFieldData(chunkGroups, output.GetNumQueries()*limit)
+		}
+		if len(output.GetGroupByFieldValues()) != len(chunkGroups) {
+			return 0, merr.WrapErrServiceInternalMsg("Search Chunk group-by field count changed")
+		}
+		groupIndexComputer = typeutil.NewFieldDataIdxComputer(chunkGroups)
+	} else if len(output.GetGroupByFieldValues()) > 0 && hitCount > 0 {
+		return 0, merr.WrapErrServiceInternalMsg("Search Chunk is missing group-by fields")
+	}
+
+	negateScore := shouldRestoreDistance(scoreInfo.MetricType, scoreInfo.Rewritten)
+	rowIndex := int64(0)
+	var appendedSize int64
+	for queryIndex := range seenPerQuery {
+		seen := &seenPerQuery[queryIndex]
+		count := chunkTopks[queryIndex]
+		for i := int64(0); i < count; i++ {
+			include := preserveCandidates || (*seen >= offset && output.Topks[queryIndex] < limit)
+			*seen++
+			if !include {
+				rowIndex++
+				continue
+			}
+
+			if fieldIndexComputer != nil {
+				fieldIndexes := fieldIndexComputer.Compute(rowIndex)
+				appendedSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
+			}
+			if groupIndexComputer != nil {
+				// A Chunk with no nulls may omit validity; keep it aligned across Chunks.
+				for i, field := range chunkGroups {
+					dst := output.GroupByFieldValues[i]
+					valid := typeutil.GetFieldDataValidData(dst)
+					if len(typeutil.GetFieldDataValidData(field)) == 0 {
+						if len(valid) > 0 {
+							typeutil.SetFieldDataValidData(dst, append(valid, true))
+						}
+					} else if len(valid) == 0 {
+						valid = make([]bool, typeutil.GetSizeOfIDs(output.Ids))
+						for j := range valid {
+							valid[j] = true
+						}
+						typeutil.SetFieldDataValidData(dst, valid)
+					}
+				}
+				fieldIndexes := groupIndexComputer.Compute(rowIndex)
+				appendedSize += typeutil.AppendFieldData(output.GroupByFieldValues, chunkGroups, rowIndex, fieldIndexes...)
+			}
+			typeutil.AppendPKs(output.Ids, typeutil.GetPK(chunk.GetIds(), rowIndex))
+			score := chunk.GetScores()[rowIndex]
+			if negateScore {
+				score *= -1
+			}
+			output.Scores = append(output.Scores, score)
+			if chunk.GetElementIndices() != nil {
+				if output.ElementIndices == nil {
+					output.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, output.GetNumQueries()*limit)}
+				}
+				output.ElementIndices.Data = append(output.ElementIndices.Data, chunk.GetElementIndices().GetData()[rowIndex])
+			}
+			output.Topks[queryIndex]++
+			rowIndex++
+		}
+	}
+	return appendedSize, nil
+}
+
+func (t *SearchTask) consumeSearchResultStream(
+	stream searchreducestream.ReduceStream,
+	request *internalpb.SearchRequest,
+	scoreInfo searchScoreInfo,
+	collectMetadata func(*internalpb.SearchResults),
+) (*milvuspb.SearchResults, searchScoreInfo, error) {
+	preserveCandidates := t.GetIsAdvanced() && (t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0)
+	offset := request.GetOffset()
+	limit := request.GetTopk() - offset
+	groupByFieldIDs := request.GetGroupByFieldIds()
+	if len(groupByFieldIDs) == 0 && request.GetGroupByFieldId() > 0 {
+		groupByFieldIDs = []int64{request.GetGroupByFieldId()}
+	}
+	if len(groupByFieldIDs) > 0 {
+		offset = 0 // The final ReduceStream applies group offset before emitting hits.
+		if len(t.orderByFields) > 0 {
+			limit = request.GetTopk()
+		}
+		limit *= max(1, request.GetGroupSize())
+	} else if len(t.orderByFields) > 0 {
+		offset = 0
+		limit = request.GetTopk()
+	}
+	if limit <= 0 {
+		return nil, scoreInfo, merr.WrapErrServiceInternalMsg("invalid final Search limit %d", limit)
+	}
+
+	data := &schemapb.SearchResultData{
+		NumQueries: request.GetNq(),
+		TopK:       limit,
+		Ids:        &schemapb.IDs{},
+		Scores:     make([]float32, 0, request.GetNq()*limit),
+		Topks:      make([]int64, request.GetNq()),
+	}
+	seenPerQuery := make([]int64, request.GetNq())
+	var resultSize int64
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			return nil, scoreInfo, recvErr
+		}
+		if chunk == nil || chunk.GetResultData() == nil {
+			return nil, scoreInfo, merr.WrapErrServiceInternalMsg("final ReduceStream returned a CHUNK without result data")
+		}
+
+		collectMetadata(chunk)
+		if chunk.GetMetricType() != "" {
+			scoreInfo = newSearchScoreInfo(chunk.GetMetricType(), scoreInfo.Rewritten)
+		}
+		appendedSize, appendErr := appendFinalSearchChunk(
+			data,
+			chunk.GetResultData(),
+			seenPerQuery,
+			offset,
+			limit,
+			scoreInfo,
+			preserveCandidates,
+		)
+		if appendErr != nil {
+			return nil, scoreInfo, appendErr
+		}
+		resultSize += appendedSize
+		if resultSize > paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64() {
+			return nil, scoreInfo, merr.WrapErrParameterInvalidMsg(
+				"search results exceed the maxOutputSize Limit %d", paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
+		}
+
+		// Hits arrive in query order: earlier vectors are complete even if they had fewer hits.
+		if !preserveCandidates && (len(data.Topks) == 0 || data.Topks[len(data.Topks)-1] == limit) {
+			break
+		}
+	}
+	if preserveCandidates {
+		data.TopK = request.GetTopk()
+	} else if len(data.GetTopks()) > 0 {
+		data.TopK = data.GetTopks()[len(data.GetTopks())-1]
+	}
+	// Composite-key aggregation preserves Batch's accepted-hit walk order.
+	if !preserveCandidates && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
+		var err error
+		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
+		if err != nil {
+			return nil, scoreInfo, err
+		}
+	}
+	return &milvuspb.SearchResults{
+		Status:  merr.Success(),
+		Results: data,
+	}, scoreInfo, nil
+}
+
+func (t *SearchTask) consumeHybridResultStreams(
+	streams []searchreducestream.ReduceStream,
+	collectMetadata func(*internalpb.SearchResults),
+) (results []*milvuspb.SearchResults, scoreInfos []searchScoreInfo, err error) {
+	var closeOnce, failOnce sync.Once
+	var closeErr, receiveErr error
+	closeStreams := func() {
+		closeOnce.Do(func() {
+			for _, stream := range streams {
+				if stream != nil {
+					closeErr = merr.Combine(closeErr, stream.Close())
+				}
+			}
+		})
+	}
+	defer func() {
+		closeStreams()
+		if err == nil {
+			err = closeErr
+		} else if closeErr != nil {
+			mlog.Warn(context.Background(), "failed to close Hybrid Search result streams", mlog.Err(closeErr))
+		}
+	}()
+	requests, err := viewquery.BuildSubSearchRequests(t.SearchRequest)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(streams) != len(requests) {
+		return nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result stream count does not match sub-search count")
+	}
+	for _, stream := range streams {
+		if stream == nil {
+			return nil, nil, merr.WrapErrServiceInternalMsg("Hybrid result contains a nil sub-search stream")
+		}
+	}
+	results = make([]*milvuspb.SearchResults, len(streams))
+	scoreInfos = make([]searchScoreInfo, len(streams))
+	rewritten := t.subSearchScoresRewritten()
+	var metadataMu sync.Mutex
+	var group errgroup.Group
+	for index, stream := range streams {
+		group.Go(func() error {
+			var recvErr error
+			scoreInfo := newSearchScoreInfo(requests[index].GetMetricType(), scoreRewrittenAt(rewritten, index))
+			results[index], scoreInfos[index], recvErr = t.consumeSearchResultStream(stream, requests[index], scoreInfo, func(chunk *internalpb.SearchResults) {
+				metadataMu.Lock()
+				defer metadataMu.Unlock()
+				collectMetadata(chunk)
+			})
+			if recvErr != nil {
+				failOnce.Do(func() {
+					receiveErr = recvErr
+					closeStreams()
+				})
+			}
+			return recvErr
+		})
+	}
+	if group.Wait() != nil {
+		return nil, nil, receiveErr
+	}
+	return results, scoreInfos, nil
+}
+
+// regroupFinalSearchResult arranges already-selected hits by group without ranking them again.
+func regroupFinalSearchResult(data *schemapb.SearchResultData, groupByFieldIDs []int64) (*schemapb.SearchResultData, error) {
+	if typeutil.GetSizeOfIDs(data.GetIds()) == 0 {
+		return data, nil
+	}
+	extractKey := buildMultiGroupKeyExtractor(data, groupByFieldIDs)
+	rows := make([]reduce.RowRef, 0, len(data.GetScores()))
+	var start int64
+	for _, count := range data.GetTopks() {
+		groups := make(map[uint64][]*multiGroupEntry)
+		var groupOrder []*multiGroupEntry
+		for row := start; row < start+count; row++ {
+			hash, values := extractKey(int(row))
+			group := findMultiGroupEntry(groups[hash], values)
+			if group == nil {
+				group = &multiGroupEntry{values: values}
+				groups[hash] = append(groups[hash], group)
+				groupOrder = append(groupOrder, group)
+			}
+			group.refs = append(group.refs, reduce.RowRef{RowIdx: row})
+		}
+		for _, group := range groupOrder {
+			rows = append(rows, group.refs...)
+		}
+		start += count
+	}
+	grouped := &schemapb.SearchResultData{
+		NumQueries: data.GetNumQueries(), TopK: data.GetTopK(), Topks: data.GetTopks(),
+		Ids: &schemapb.IDs{}, Scores: make([]float32, 0, len(rows)),
+		FieldsData:   typeutil.PrepareResultFieldData(data.GetFieldsData(), int64(len(rows))),
+		OutputFields: data.GetOutputFields(), PrimaryFieldName: data.GetPrimaryFieldName(),
+		AllSearchCount: data.GetAllSearchCount(),
+	}
+	computer := typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
+	for _, row := range rows {
+		typeutil.AppendPKs(grouped.Ids, typeutil.GetPK(data.GetIds(), row.RowIdx))
+		grouped.Scores = append(grouped.Scores, data.GetScores()[row.RowIdx])
+		if len(grouped.FieldsData) > 0 {
+			typeutil.AppendFieldData(grouped.FieldsData, data.GetFieldsData(), row.RowIdx, computer.Compute(row.RowIdx)...)
+		}
+		if data.GetElementIndices() != nil {
+			if grouped.ElementIndices == nil {
+				grouped.ElementIndices = &schemapb.LongArray{}
+			}
+			grouped.ElementIndices.Data = append(grouped.ElementIndices.Data, data.GetElementIndices().GetData()[row.RowIdx])
+		}
+	}
+	if err := reduce.WriteGroupByFieldValues(grouped, rows, []*schemapb.SearchResultData{data}, groupByFieldIDs); err != nil {
+		return nil, merr.Wrap(err, "assemble final Search Group By fields")
+	}
+	return grouped, nil
 }
 
 func isEmbeddingListPlaceholderType(pt commonpb.PlaceholderType) bool {
@@ -1643,19 +2205,15 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	}()
 	log := mlog.With(mlog.Int64("nq", t.GetNq()))
 
-	toReduceResults, err := t.collectSearchResults(ctx)
-	if err != nil {
-		log.Warn(ctx, "failed to collect search results", mlog.Err(err))
-		return err
+	execBits := t.reducedFeatureBits
+	isTopkReduce := t.isTopkReduce
+	isRecallEvaluation := t.isRecallEvaluation
+	storageCost := t.storageCost
+	metricType := t.reducedScoreInfo.MetricType
+	if metricType == "" {
+		metricType = t.GetMetricType()
 	}
-
-	t.queryChannelsTs = make(map[string]uint64)
-	t.relatedDataSize = 0
-	isTopkReduce := false
-	isRecallEvaluation := false
-	storageCost := segcore.StorageCost{}
-	var execBits uint64
-	for _, r := range toReduceResults {
+	collectMetadata := func(r *internalpb.SearchResults) {
 		execBits |= r.GetFeatureBits()
 		if r.GetIsTopkReduce() {
 			isTopkReduce = true
@@ -1669,6 +2227,31 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		}
 		storageCost.ScannedRemoteBytes += r.GetScannedRemoteBytes()
 		storageCost.ScannedTotalBytes += r.GetScannedTotalBytes()
+	}
+
+	var (
+		toReduceResults   []*internalpb.SearchResults
+		reducedResult     = t.reducedResult
+		reducedSubResults = t.reducedSubResults
+		err               error
+	)
+	t.reducedResult = nil
+	t.reducedSubResults = nil
+	if reducedResult == nil && reducedSubResults == nil {
+		t.queryChannelsTs = make(map[string]uint64)
+		t.relatedDataSize = 0
+		isTopkReduce = false
+		isRecallEvaluation = false
+		storageCost = segcore.StorageCost{}
+		toReduceResults, err = t.collectSearchResults(ctx)
+		if err != nil {
+			log.Warn(ctx, "failed to collect search results", mlog.Err(err))
+			return err
+		}
+		for _, r := range toReduceResults {
+			collectMetadata(r)
+		}
+		metricType = getMetricType(toReduceResults)
 	}
 
 	t.isTopkReduce = isTopkReduce
@@ -1694,7 +2277,18 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		recordExec(storageCost)
 		return err
 	}
-	if t.result, t.storageCost, err = pipeline.Run(ctx, sp, toReduceResults, storageCost); err != nil {
+	if reducedResult != nil {
+		fillFieldNames(t.schema.CollectionSchema, reducedResult.GetResults())
+		t.result, t.storageCost, err = pipeline.RunFromReduced(ctx, sp, []*milvuspb.SearchResults{reducedResult}, []searchScoreInfo{t.reducedScoreInfo}, storageCost)
+	} else if reducedSubResults != nil {
+		for _, result := range reducedSubResults {
+			fillFieldNames(t.schema.CollectionSchema, result.GetResults())
+		}
+		t.result, t.storageCost, err = pipeline.RunFromReduced(ctx, sp, reducedSubResults, t.reducedSubScoreInfos, storageCost)
+	} else {
+		t.result, t.storageCost, err = pipeline.Run(ctx, sp, toReduceResults, storageCost)
+	}
+	if err != nil {
 		recordExec(storageCost)
 		return err
 	}
@@ -1735,11 +2329,23 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
+			bound := getLastBound(t.result, iterInfo.LastBound, metricType)
+			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
-				LastBound: getLastBound(t.result, iterInfo.LastBound, getMetricType(toReduceResults)),
+				LastBound: bound,
+				Cursor: encodeSearchIterCursor(
+					bound,
+					primaryFieldSchema.GetDataType(),
+					hasPK,
+					pkBytes,
+					elemIdx,
+				),
 			}
 		}
+	}
+	if t.isIterator && !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+		roundSearchScores(t.result.GetResults(), t.queryInfos[0].GetRoundDecimal())
 	}
 
 	fieldsData := t.result.GetResults().GetFieldsData()
@@ -1808,7 +2414,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 }
 
 func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	ctx = grpcclient.WithFailFastOnOverload(retry.WithMaxAttemptsContext(ctx, 1))
 	searchReq := shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID)
 	req := &querypb.SearchRequest{
 		Req:             searchReq,

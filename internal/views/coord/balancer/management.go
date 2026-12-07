@@ -49,15 +49,13 @@ func (b *DefaultBalancer) placementLocked(collectionID int64) (*CollectionPlacem
 		return result, nil
 	}
 	result.Config, result.ConfigVersion = c.LoadConfig(), c.ConfigVersion()
-	policy, ok := b.policy.(*DefaultBalancePolicy)
+	_, ok := b.policy.(*DefaultBalancePolicy)
 	if !ok {
 		return nil, merr.Wrap(merr.ErrServiceUnimplemented, "balance policy does not expose replica placement")
 	}
-	policy.mu.Lock()
-	defer policy.mu.Unlock()
 	reader := newPlanningContext(b.cache)
 	for _, replica := range result.Config.Replicas {
-		layout := policy.layouts.domains[collectionID][replica.ResourceGroup]
+		layout := c.Planning().Layout(replica.ResourceGroup)
 		if layout == nil {
 			result.LayoutReady = false
 			continue
@@ -71,11 +69,11 @@ func (b *DefaultBalancer) placementLocked(collectionID int64) (*CollectionPlacem
 			}
 		}
 		slices.Sort(replicas)
-		if !slices.Equal(nodes, layout.nodes) || !slices.Equal(replicas, layout.replicas) {
+		if !slices.Equal(nodes, layout.Nodes) || !slices.Equal(replicas, layout.Replicas) {
 			result.LayoutReady = false
 			continue
 		}
-		result.Nodes[replica.ReplicaID] = slices.Clone(layout.targets[replica.ReplicaID])
+		result.Nodes[replica.ReplicaID] = slices.Clone(layout.Targets[replica.ReplicaID])
 	}
 	c.RangeShards(func(s *cache.ShardEntry) bool { result.Shards[s.ID()] = s.Stats(); return true })
 	return result, nil
@@ -190,6 +188,7 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 		}
 		rows[destination] += info.LogicalSize
 	}
+	priorities := b.preparationPriorities()
 	builders := make(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder, len(moves))
 	for id, move := range moves {
 		stat := pl.Shards[id]
@@ -208,7 +207,8 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 			assignments[node][info.PartitionID] = append(assignments[node][info.PartitionID], segment)
 		}
 		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(cfg, data.DataVersion, data.Shard(id.VChannel)), id.VChannel).
-			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion)
+			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
+			SetPreparationPriority(priorities.preparationPriority(id))
 	}
 	for id, builder := range builders {
 		// A concurrent data/schema change is handled by normal reconciliation;

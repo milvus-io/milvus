@@ -52,13 +52,11 @@ ifeq ($(USE_ASAN), ON)
 	use_asan = ${USE_ASAN}
 	CGO_LDFLAGS += -fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -fsanitize=address
 	CGO_CFLAGS += -fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -fsanitize=address
-	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS),use_asan
+	asan_go_tag := ,use_asan
 endif
 
 USE_TSAN ?= OFF
 export USE_TSAN
-# Preserve Go's default C++ flags when the caller did not provide an override.
-CGO_CXXFLAGS ?= $(shell $(GO) env CGO_CXXFLAGS)
 ifneq ($(USE_TSAN),ON)
 ifneq ($(USE_TSAN),OFF)
 $(error USE_TSAN must be ON or OFF)
@@ -76,6 +74,9 @@ endif
 ifneq ($(filter -race -race=true,$(GOFLAGS) $(shell $(GO) env GOFLAGS)),)
 $(error USE_TSAN cannot be combined with Go -race)
 endif
+# Preserve Go's default C++ flags before appending TSan flags so ordinary
+# builds do not stamp CGO_CXXFLAGS="-O2 -g" into Go buildinfo.
+	CGO_CXXFLAGS ?= $(shell $(GO) env CGO_CXXFLAGS)
 	override CGO_CFLAGS += -fsanitize=thread -g -fno-omit-frame-pointer
 	override CGO_CXXFLAGS += -fsanitize=thread -g -fno-omit-frame-pointer
 	override CGO_LDFLAGS += -fsanitize=thread -shared-libsan
@@ -105,7 +106,7 @@ ifdef TANTIVY_ANALYZER_REMOTE_TLS
 endif
 
 
-use_svs = OFF
+use_svs = AUTO
 ifdef USE_SVS
 	use_svs = ${USE_SVS}
 endif
@@ -115,11 +116,6 @@ ifdef WITH_CRT
 	with_crt = ${WITH_CRT}
 endif
 
-# FIPS: default OFF. Set MILVUS_FIPS_ENABLED=ON to enable BoringCrypto.
-GOEXPERIMENT_FLAG :=
-ifeq ($(MILVUS_FIPS_ENABLED),ON)
-	GOEXPERIMENT_FLAG := GOEXPERIMENT=boringcrypto
-endif
 # golangci-lint
 GOLANGCI_LINT_VERSION := 2.11.3
 GOLANGCI_LINT_OUTPUT := $(shell $(INSTALL_PATH)/golangci-lint --version 2>/dev/null)
@@ -158,14 +154,43 @@ ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
         $(error USE_TSAN does not support GPU builds)
     endif
     ifneq ($(index_engine),cardinal)
-        MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS),cuda
+        cuda_go_tag := ,cuda
     endif
 endif
 
+# All Go artifacts loaded into the same process must use the same snapshot.
+# Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
+override GO_FIPS_SNAPSHOT := v1.0.0
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+ifneq ($(filter rpm,$(MAKECMDGOALS)),)
+$(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
+endif
+ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
+$(error FIPS build tags must not contain literal quote characters)
+endif
+	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
+	export GOFIPS140
+	# Go accepts whitespace-separated or comma-separated tags. Normalize custom
+	# lists before adding a required tag so the Go tool sees it as its own tag.
+	empty :=
+	space := $(empty) $(empty)
+	comma := ,
+	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out milvus_fips,$(fips_go_tags)) milvus_fips))
+else
+	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
+endif
+
 # Ensure git works inside containers where .git is owned by a different user.
-# Must use git config --global because git's ownership check runs before
-# both -c options and GIT_CONFIG_COUNT env vars are processed.
-$(shell git config --global --add safe.directory '*' 2>/dev/null)
+# Must use git config --global: git without 2.38's protected config reads
+# safe.directory only from system/global config, ignoring -c and
+# GIT_CONFIG_COUNT. That includes Ubuntu focal's git and jammy's before
+# 2.34.1-1ubuntu1.16; #47916 hit it in the CI build container.
+# Every make run parses this line, so write only when `git rev-parse` fails and
+# '*' is not in the global config yet. An unconditional --add appended a
+# duplicate entry to ~/.gitconfig on each run and disabled git's ownership
+# check for all repos on developer machines that never needed it.
+$(shell git rev-parse --git-dir >/dev/null 2>&1 || git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' || git config --global --add safe.directory '*' 2>/dev/null)
 
 export GIT_BRANCH=$(shell git rev-parse --abbrev-ref HEAD 2>/dev/null | grep -v '^HEAD$$' || echo "$${GITHUB_REF_NAME:-$${BRANCH_NAME:-unknown}}")
 GIT_BRANCH_SAFE=$(shell echo "$(GIT_BRANCH)" | tr '/' '-')
@@ -175,12 +200,24 @@ ifeq (${ENABLE_AZURE}, false)
 endif
 
 milvus: build-cpp print-build-info build-go build-pyudf-runtime-wheel
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+milvus: build-fips-provider
+
+.PHONY: build-fips-provider
+build-fips-provider:
+	@bash "$(PWD)/scripts/build_fips_provider.sh" "$(PWD)/cmake_build/fips_provider/artifacts"
+endif
+
+# Expose the server's Go module selection to external packaging builds.
+.PHONY: print-fips-go-module
+print-fips-go-module:
+	@printf '%s\n' "$$GOFIPS140"
 
 build-go:
 	@echo "Building Milvus ..."
 	@source $(PWD)/scripts/setenv.sh && \
 		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-		$(GOEXPERIMENT_FLAG) CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
 		-tags "$(MILVUS_GO_BUILD_TAGS)" -o $(INSTALL_PATH)/milvus $(PWD)/cmd/main.go 1>/dev/null
 
 get-build-deps:
@@ -293,6 +330,10 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+ifeq ($(OS),Linux)
+	@echo "Compiling and linking the FIPS package tests"
+	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
+endif
 
 # Build various components locally.
 binlog:
@@ -597,7 +638,7 @@ install: export MILVUS_AUDIT_AWS_RUNTIME ?= ON
 
 install: milvus build-pyudf-runtime-wheel
 	@echo "Installing binary to './bin'"
-	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) bash $(PWD)/scripts/install_milvus.sh)
+	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
 	@echo "Installation successful."
 
 clean:
@@ -631,7 +672,7 @@ rpm: install
 	@cp -r lib ~/rpmbuild/BUILD/
 	@cp -r configs ~/rpmbuild/BUILD/
 	@cp -r build/rpm/services ~/rpmbuild/BUILD/
-	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild -ba ./build/rpm/milvus.spec
+	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild $(if $(wildcard $(LIBRARY_PATH)/libsvs_runtime.so),--with,--without) svs -ba ./build/rpm/milvus.spec
 
 generate-mockery-types: getdeps
 	# MixCoord
@@ -657,6 +698,7 @@ generate-mockery-types: getdeps
 	$(INSTALL_PATH)/mockery --name=QueryNodeClient --dir=$(PWD)/internal/types --output=$(PWD)/internal/mocks --filename=mock_querynode_client.go --with-expecter --structname=MockQueryNodeClient
 	$(INSTALL_PATH)/mockery --name=DataNodeClient --dir=$(PWD)/internal/types --output=$(PWD)/internal/mocks --filename=mock_datanode_client.go --with-expecter --structname=MockDataNodeClient
 	$(INSTALL_PATH)/mockery --name=ProxyClient --dir=$(PWD)/internal/types --output=$(PWD)/internal/mocks --filename=mock_proxy_client.go --with-expecter --structname=MockProxyClient
+	go run ./scripts/mockery_adapter_filter internal/mocks/dataview_retention_testonly.go internal/mocks
 
 generate-mockery-rootcoord: getdeps
 	$(INSTALL_PATH)/mockery --name=IMetaTable --dir=$(PWD)/internal/rootcoord --output=$(PWD)/internal/rootcoord/mocks --filename=meta_table.go --with-expecter --outpkg=mockrootcoord
@@ -727,6 +769,7 @@ generate-mockery-pkg:
 
 generate-mockery-internal: getdeps
 	$(INSTALL_PATH)/mockery --config $(PWD)/internal/.mockery.yaml
+	go run ./scripts/mockery_adapter_filter internal/mocks/mock_metastore/legacy_replay_anchor.go internal/mocks/mock_metastore
 
 generate-mockery-client:
 	$(MAKE) -C client generate-mockery

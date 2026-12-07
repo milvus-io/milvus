@@ -20,12 +20,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // A text-only WAL insert must use the same resource-backed runner both in live
 // consumption and recovery. No legacy global file inventory is installed here.
 func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	root := t.TempDir()
+	paramtable.Init()
+	previousRoot := paramtable.Get().CommonCfg.FileResourceAllowedPath.SwapTempValue(root)
+	t.Cleanup(func() { paramtable.Get().CommonCfg.FileResourceAllowedPath.SwapTempValue(previousRoot) })
 	require.NoError(t, analyzer.InitOptions())
 	cm := storage.NewLocalChunkManager()
 	file := filepath.Join(root, "synonyms.txt")
@@ -75,7 +79,7 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	body.FieldsData[0].GetScalars().GetStringData().Data = []string{"search"}
 	raw := message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(original.Header()).WithBody(body).
 		MustBuildMutable().WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(10))
-	second.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw})
+	require.NoError(t, second.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}))
 	stats := second.growingStore.segments[20].stats[102]
 	require.EqualValues(t, 1, stats.NumRow())
 	require.EqualValues(t, 2, stats.GetAvgdl(), "synonym expansion contributes both tokens")

@@ -28,13 +28,31 @@ var _ inspector.TimeTickSyncOperator = &timeTickSyncOperator{}
 // NewTimeTickSyncOperator creates a new time tick sync operator.
 func newTimeTickSyncOperator(param *interceptors.InterceptorBuildParam) *timeTickSyncOperator {
 	metrics := metricsutil.NewTimeTickMetrics(param.ChannelInfo.Name)
+	var recovered []*ack.AckDetail
+	if param.InitialRecoverSnapshot != nil && param.InitialRecoverSnapshot.TxnBuffer != nil {
+		for id, builder := range param.InitialRecoverSnapshot.TxnBuffer.GetUncommittedMessageBuilder() {
+			session, err := param.TxnManager.GetSessionOfTxn(id)
+			if err != nil {
+				panic(err) // The manager and ACK state are built from the same startup snapshot.
+			}
+			begin, bodies := builder.Messages()
+			for _, msg := range append([]message.ImmutableMessage{begin}, bodies...) {
+				recovered = append(recovered, &ack.AckDetail{
+					Message: msg, TxnSession: session,
+					// The barrier fences every old-writer append, including its
+					// transient concurrency boundary that is not recorded in WAL.
+					EndTimestamp: param.LastTimeTickMessage.TimeTick(),
+				})
+			}
+		}
+	}
 	return &timeTickSyncOperator{
 		logger: resource.Resource().Logger().With(
 			mlog.FieldComponent("timetick-sync"),
 			mlog.Any("pchannel", param.ChannelInfo),
 		),
 		interceptorBuildParam: param,
-		ackManager:            ack.NewAckManager(param.LastTimeTickMessage.TimeTick(), param.LastConfirmedMessageID, metrics),
+		ackManager:            ack.NewAckManager(param.LastTimeTickMessage.TimeTick(), param.LastConfirmedMessageID, metrics, recovered...),
 		ackDetails:            ack.NewAckDetails(),
 		sourceID:              paramtable.GetNodeID(),
 		metrics:               metrics,
@@ -76,6 +94,8 @@ func (impl *timeTickSyncOperator) Sync(ctx context.Context, persisted bool) {
 }
 
 func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, persisted bool, barriers map[string]uint64) (map[string]uint64, error) {
+	impl.interceptorBuildParam.TimeTickSyncMu.Lock()
+	defer impl.interceptorBuildParam.TimeTickSyncMu.Unlock()
 	if impl.walShutdownOrFenced.Load() {
 		// skip append tt msg to a shutdown or fenced wal
 		return nil, status.NewChannelFenced(impl.Channel().Name)
@@ -169,6 +189,8 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			channels = append(channels, channel)
 		}
 		slices.Sort(channels)
+		// All pending scopes share one confirmation. Its properties must fit one
+		// physical record; WAL admission/append panic if that invariant is broken.
 		builder := message.NewMVCCBarrierMessageBuilderV2().
 			WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: channels}).
 			WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel()

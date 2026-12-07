@@ -72,6 +72,10 @@ type mixCoordImpl struct {
 	tikvCli *txnkv.Client
 	address string
 
+	// stopTiKVGC stops the GC of a TiKV meta store, which runs on the active
+	// replica only; see startTiKVGCWorker.
+	stopTiKVGC func()
+
 	proxyCreator proxyutil.ProxyCreator
 	proxyWatcher *proxyutil.ProxyWatcher
 
@@ -140,7 +144,9 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 
 // Register register mixcoord at etcd
 func (s *mixCoordImpl) Register() error {
-	s.session.Register()
+	if err := s.session.Register(); err != nil {
+		return err
+	}
 	afterRegister := func() {
 		metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
 		mlog.Info(s.ctx, "MixCoord Register Finished")
@@ -314,6 +320,7 @@ func (s *mixCoordImpl) startAndUpdateHealthy() {
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
 	s.startPosixCleanupTask()
+	s.startTiKVGCWorker()
 	RegisterMgrRoute(s)
 
 	s.onActiveMu.Lock()
@@ -450,6 +457,18 @@ func (s *mixCoordImpl) stopPosixCleanupTask() {
 	})
 }
 
+// startTiKVGCWorker starts the GC of a TiKV meta store. Only the active
+// replica calls it, so one worker runs per Milvus cluster. The TiKV cluster
+// must not also serve a TiDB or another system with a GC worker of its own:
+// both register the gc_worker service safe point, so each would replace the
+// other's life time.
+func (s *mixCoordImpl) startTiKVGCWorker() {
+	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeTiKV || s.tikvCli == nil {
+		return
+	}
+	s.stopTiKVGC = tikv.StartGCWorker(s.ctx, s.tikvCli)
+}
+
 func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 	defer s.posixCleanupWg.Done()
 
@@ -482,6 +501,9 @@ func (s *mixCoordImpl) Stop() error {
 	}()
 
 	s.stopPosixCleanupTask()
+	if s.stopTiKVGC != nil {
+		s.stopTiKVGC()
+	}
 
 	s.GracefulStop()
 	mlog.Info(s.ctx, "graceful stop done")
@@ -532,7 +554,9 @@ func (s *mixCoordImpl) initStreamingCoord() {
 
 func (s *mixCoordImpl) initSession() error {
 	s.session = sessionutil.NewSession(s.ctx)
-	s.session.Init(typeutil.MixCoordRole, s.address, true)
+	if err := s.session.Init(typeutil.MixCoordRole, s.address, true); err != nil {
+		return err
+	}
 	s.session.SetEnableActiveStandBy(true)
 	// Mark session as MixCoord mode so individual coordinator Stop() calls won't cancel it.
 	// MixCoord owns the session lifecycle and stops it after all coordinators have stopped.
@@ -1645,8 +1669,8 @@ func (s *mixCoordImpl) DataViewProvider() balancer.DataViewProvider {
 	return s.datacoordServer.DataViewProvider()
 }
 
-func (s *mixCoordImpl) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
-	return s.datacoordServer.GetQueryViewSegmentLoadInfos(ctx, collectionID, segmentIDs)
+func (s *mixCoordImpl) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+	return s.datacoordServer.GetQueryViewSegmentLoadInfos(ctx, collectionID, segmentIDs, indexMode)
 }
 
 func (s *mixCoordImpl) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
@@ -1656,6 +1680,9 @@ func (s *mixCoordImpl) GetQueryViewSegmentLoadInfo(ctx context.Context, req *que
 func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	// Recover DataViews before QueryViews acquire their exact-version references.
 	// Neither coordinator starts background GC/balancing until both have recovered.
+	// QueryCoord's metadata reads need nothing DataCoord recovers: start them
+	// now so their cold etcd reads overlap DataCoord recovery.
+	s.queryCoordServer.StartMetaPrefetch()
 	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	if err := s.datacoordServer.Init(); err != nil {
 		return err
@@ -1685,4 +1712,17 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	}
 
 	return nil
+}
+
+// ReadQuotaSnapshot keeps large immutable control data on the in-process path.
+func (s *mixCoordImpl) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+	return s.datacoordServer.ReadQuotaSnapshot(ctx, full)
+}
+
+func (s *mixCoordImpl) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {
+	s.datacoordServer.AcknowledgeQuotaSnapshot(snapshot)
+}
+
+func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return s.datacoordServer.GetDataViewRetention(ctx, req)
 }

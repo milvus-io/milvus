@@ -259,7 +259,7 @@ func TestDrainDeleteReplayAcceptsSummaryLowerBound(t *testing.T) {
 func TestRecoveryBarrierAdvancesBothRuntimeFrontiers(t *testing.T) {
 	runtime := newRuntime()
 
-	runtime.applyLiveMessage(context.Background(), newTestRecoveryBarrierMessage(t, 30))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestRecoveryBarrierMessage(t, 30)}))
 
 	require.Equal(t, uint64(30), runtime.AppliedGrowingTimeTick())
 	require.Equal(t, uint64(30), runtime.AppliedTransformTimeTick())
@@ -269,7 +269,7 @@ func TestRuntimeSkipsInsertAtOrBelowGrowingFrontier(t *testing.T) {
 	runtime := newRuntime()
 	runtime.markGrowingTimeTick(30)
 
-	runtime.applyLiveMessage(context.Background(), newTestAssignedInsertMessage(t, "ch", 100, 20))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestAssignedInsertMessage(t, "ch", 100, 20)}))
 
 	require.Empty(t, runtime.SegmentIDs())
 	require.Equal(t, uint64(30), runtime.AppliedGrowingTimeTick())
@@ -280,7 +280,7 @@ func TestRuntimeSkipsFlushAtOrBelowGrowingFrontier(t *testing.T) {
 	runtime.addSegment(newGrowingSegment(nil, 100, 10))
 	runtime.markGrowingTimeTick(30)
 
-	runtime.applyLiveMessage(context.Background(), newTestFlushMessage(t, "ch", 100, 20))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestFlushMessage(t, "ch", 100, 20)}))
 
 	require.False(t, runtime.SegmentFlushed(100))
 	require.Equal(t, uint64(30), runtime.AppliedGrowingTimeTick())
@@ -291,7 +291,7 @@ func TestRuntimeTxnGatesGrowingAndTransformEffectsIndependently(t *testing.T) {
 	runtime.markGrowingTimeTick(50)
 	runtime.markTransformTimeTick(20)
 
-	runtime.applyLiveMessage(context.Background(), newTestInsertDeleteTxnMessage(t, "ch", 100, 40))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestInsertDeleteTxnMessage(t, "ch", 100, 40)}))
 
 	require.Empty(t, runtime.SegmentIDs())
 	require.Equal(t, uint64(50), runtime.AppliedGrowingTimeTick())
@@ -301,7 +301,7 @@ func TestRuntimeTxnGatesGrowingAndTransformEffectsIndependently(t *testing.T) {
 func TestRuntimeDeleteAdvancesBothFrontiers(t *testing.T) {
 	runtime := newRuntime()
 
-	runtime.applyLiveMessage(context.Background(), newTestTransformDeleteMessage(t, "ch", 40))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestTransformDeleteMessage(t, "ch", 40)}))
 
 	require.Equal(t, uint64(40), runtime.AppliedGrowingTimeTick())
 	require.Equal(t, uint64(40), runtime.AppliedTransformTimeTick())
@@ -310,11 +310,11 @@ func TestRuntimeDeleteAdvancesBothFrontiers(t *testing.T) {
 func TestTransformBarrierMessagesAdvanceRuntimeTransformFrontier(t *testing.T) {
 	runtime := newRuntime()
 
-	runtime.applyLiveMessage(context.Background(), newTestFlushMessage(t, "ch", 10, 40))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestFlushMessage(t, "ch", 10, 40)}))
 	require.Equal(t, uint64(40), runtime.AppliedGrowingTimeTick())
 	require.Equal(t, uint64(40), runtime.AppliedTransformTimeTick())
 
-	runtime.applyLiveMessage(context.Background(), newTestManualFlushMessage(t, "ch", 50))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestManualFlushMessage(t, "ch", 50)}))
 	require.Equal(t, uint64(50), runtime.AppliedGrowingTimeTick())
 	require.Equal(t, uint64(50), runtime.AppliedTransformTimeTick())
 }
@@ -335,11 +335,9 @@ func TestRuntimeRejectsLiveInsertAfterFlush(t *testing.T) {
 	defer runtime.Close()
 
 	segmentID := int64(21)
-	runtime.applyLiveMessage(context.Background(), newTestFlushMessage(t, "ch", segmentID, 40))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestFlushMessage(t, "ch", segmentID, 40)}))
 	require.True(t, runtime.SegmentFlushed(segmentID))
-	require.Panics(t, func() {
-		runtime.applyLiveMessage(context.Background(), newTestSegmentInsertMessage(t, "ch", segmentID, 2, 41, schema))
-	})
+	require.Error(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestSegmentInsertMessage(t, "ch", segmentID, 2, 41, schema)}))
 	_, ok := runtime.Segment(segmentID)
 	require.False(t, ok)
 }
@@ -374,13 +372,9 @@ func TestRuntimeFlushedSegmentSkipsReplayUntilSafeToRelease(t *testing.T) {
 	require.False(t, ok)
 	require.Equal(t, []int64{100}, runtime.SegmentIDs())
 
-	require.Panics(t, func() {
-		runtime.applyLiveMessage(context.Background(), newTestSegmentInsertMessage(t, "ch", 100, 2, 52, schema))
-	})
+	require.Error(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestSegmentInsertMessage(t, "ch", 100, 2, 52, schema)}))
 
-	require.NotPanics(t, func() {
-		runtime.applyLiveMessage(context.Background(), newTestSegmentInsertMessage(t, "ch", 100, 2, 40, schema))
-	})
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestSegmentInsertMessage(t, "ch", 100, 2, 40, schema)}))
 	_, ok = runtime.Segment(100)
 	require.False(t, ok)
 	require.Equal(t, []int64{100}, runtime.SegmentIDs())
@@ -388,7 +382,7 @@ func TestRuntimeFlushedSegmentSkipsReplayUntilSafeToRelease(t *testing.T) {
 	runtime.Truncate(qviews.DataVersion{StreamingVersion: 10, CompactVersion: 1})
 	require.Equal(t, []int64{100}, runtime.SegmentIDs())
 
-	runtime.applyLiveMessage(context.Background(), newTestRecoveryBarrierMessage(t, 51))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestRecoveryBarrierMessage(t, 51)}))
 	require.Empty(t, runtime.SegmentIDs())
 }
 
@@ -422,13 +416,11 @@ func TestRuntimeSkipsInsertCoveredBySegmentDataCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	defer runtime.Close()
 
-	require.NotPanics(t, func() {
-		runtime.applyLiveMessage(context.Background(), newTestSegmentInsertMessage(t, "ch", 100, 2, 80, schema))
-	})
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestSegmentInsertMessage(t, "ch", 100, 2, 80, schema)}))
 	_, ok := runtime.Segment(100)
 	require.False(t, ok)
 
-	runtime.applyLiveMessage(context.Background(), newTestSegmentInsertMessage(t, "ch", 100, 2, 120, schema))
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: newTestSegmentInsertMessage(t, "ch", 100, 2, 120, schema)}))
 	segment, ok := runtime.Segment(100)
 	require.True(t, ok)
 	require.Equal(t, int64(2), segment.RowNum())
@@ -458,12 +450,12 @@ func TestRuntimeTruncateWatermarkAppliesToLateSegmentSealed(t *testing.T) {
 	runtime.Truncate(qviews.DataVersion{StreamingVersion: 20, CompactVersion: 1})
 	require.Equal(t, []int64{10}, runtime.SegmentIDs())
 
-	runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{
+	require.NoError(t, runtime.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{
 		SegmentSealed: &walview.SegmentSealedEvent{
 			SegmentID:           10,
 			SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 10, CompactVersion: 1},
 		},
-	})
+	}))
 	require.False(t, runtime.SegmentFlushed(10))
 	require.Empty(t, runtime.SegmentIDs())
 }
@@ -474,32 +466,9 @@ func TestInsertTimestampsFromRequestUsesMessageTimeTick(t *testing.T) {
 		NumRows:    3,
 	}
 
-	require.Equal(t, []uint64{100, 100, 100}, insertTimestampsFromRequest(100, request))
-}
-
-func TestDeleteTimestampsFromRequestUsesMessageTimeTick(t *testing.T) {
-	request := &msgpb.DeleteRequest{
-		PrimaryKeys: &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}},
-			},
-		},
-		Timestamps: []uint64{11, 12, 13},
-	}
-
-	require.Equal(t, []uint64{100, 100, 100}, deleteTimestampsFromRequest(100, request))
-}
-
-func TestDeleteTimestampsFromRequestFallsBackToMessageTimeTick(t *testing.T) {
-	request := &msgpb.DeleteRequest{
-		PrimaryKeys: &schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{
-				IntId: &schemapb.LongArray{Data: []int64{1, 2}},
-			},
-		},
-	}
-
-	require.Equal(t, []uint64{100, 100}, deleteTimestampsFromRequest(100, request))
+	timestamps := insertTimestampsFromRequest(100, request)
+	require.Equal(t, []uint64{100, 100, 100}, timestamps)
+	require.Same(t, &request.Timestamps[0], &timestamps[0], "reuse owned execution metadata while applying the final TimeTick")
 }
 
 func TestDeleteTimestampsFromTransformLogBlockUsesEntryTimeTick(t *testing.T) {

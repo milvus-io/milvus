@@ -90,7 +90,7 @@ func (c *Checker) scheduleSnapshotPreparation(job ImportJob) {
 
 func (c *Checker) prepareSnapshotJob(ctx context.Context, job ImportJob) {
 	// Recovered jobs must validate the reference before doing source I/O.
-	err := importutilv2.ValidateSnapshotImportPlan(job.GetFiles(), job.GetOptions(), nil)
+	err := importutilv2.ValidateImportPlan(job.GetFiles(), job.GetOptions(), nil)
 	var files []*internalpb.ImportFile
 	var options importutilv2.Options
 	var sources []*internalpb.SnapshotImportL0Source
@@ -118,7 +118,7 @@ func (c *Checker) prepareSnapshotJob(ctx context.Context, job ImportJob) {
 		// Expansion can rebase paths and add external/routing descriptors after
 		// its intermediate checks. Validate the complete durable plan, including
 		// allocated IDs, before publishing any executable files to the checker.
-		err = importutilv2.ValidateSnapshotImportPlan(files, options, sources)
+		err = importutilv2.ValidateImportPlan(files, options, sources)
 	}
 	if ctx.Err() != nil {
 		return
@@ -176,7 +176,7 @@ func readSnapshotImportMetadata(ctx context.Context, cm milvusstorage.ChunkManag
 func PrepareSnapshotImportFiles(ctx context.Context, partitions []int64, cm milvusstorage.ChunkManager,
 	schema *schemapb.CollectionSchema, files []*internalpb.ImportFile, options importutilv2.Options,
 ) ([]*internalpb.ImportFile, importutilv2.Options, error) {
-	if err := importutilv2.ValidateSnapshotSourceOptions(options); err != nil {
+	if err := importutilv2.ValidateImportSourceOptions(options); err != nil {
 		return nil, nil, err
 	}
 	if !importutilv2.IsSnapshotSource(options) {
@@ -193,10 +193,11 @@ func PrepareSnapshotImportFiles(ctx context.Context, partitions []int64, cm milv
 	if err != nil {
 		return nil, nil, err
 	}
-	if bucket == "" {
-		return nil, nil, merr.WrapErrImportFailedMsg("snapshot-source import requires a complete metadata URI")
-	}
-	if !importutilv2.HasExternalSource(options) {
+	if importutilv2.HasExternalSource(options) {
+		if bucket == "" {
+			return nil, nil, merr.WrapErrImportFailedMsg("snapshot-source import with external_spec requires a complete metadata URI")
+		}
+	} else {
 		if err := storage.ValidateInstanceSnapshotImportURI(storage.InstanceConfigFromParamtable(paramtable.Get()), uri); err != nil {
 			return nil, nil, err
 		}
@@ -214,10 +215,13 @@ func PrepareSnapshotImportFiles(ctx context.Context, partitions []int64, cm milv
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := storage.RebaseBareImportSelfContainedSnapshot(uri, metadata.GetSnapshotInfo().GetS3Location(), snapshot); err != nil {
+		return nil, nil, err
+	}
 	if err := storage.ValidateSnapshotMetadataLocation(uri, snapshot.SnapshotInfo); err != nil {
 		return nil, nil, err
 	}
-	if err := storage.ValidateExternalSnapshotPaths(uri, snapshot, nil); err != nil {
+	if err := storage.ValidateSnapshotImportPaths(uri, snapshot, nil); err != nil {
 		return nil, nil, err
 	}
 	options, err = prepareSnapshotImportOptions(schema, snapshot.Collection.GetSchema(), options)
@@ -260,7 +264,7 @@ func expandSnapshotImportFiles(
 	options importutilv2.Options,
 	metadata *datapb.SnapshotMetadata,
 ) ([]*internalpb.ImportFile, importutilv2.Options, []*internalpb.SnapshotImportL0Source, error) {
-	if err := importutilv2.ValidateSnapshotSourceOptions(options); err != nil {
+	if err := importutilv2.ValidateImportSourceOptions(options); err != nil {
 		return nil, nil, nil, err
 	}
 	if cm == nil {
@@ -275,10 +279,11 @@ func expandSnapshotImportFiles(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if bucket == "" {
-		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("snapshot-source import requires a complete metadata URI; bare object keys are not supported")
-	}
-	if !importutilv2.HasExternalSource(options) {
+	if importutilv2.HasExternalSource(options) {
+		if bucket == "" {
+			return nil, nil, nil, merr.WrapErrParameterInvalidMsg("snapshot-source import with external_spec requires a complete metadata URI; bare object keys are not supported")
+		}
+	} else {
 		if err := storage.ValidateInstanceSnapshotImportURI(storage.InstanceConfigFromParamtable(paramtable.Get()), metadataPath); err != nil {
 			return nil, nil, nil, err
 		}
@@ -297,6 +302,9 @@ func expandSnapshotImportFiles(
 	}
 	if snapshot == nil {
 		return nil, nil, nil, merr.WrapErrImportSysFailed("snapshot reader returned no data")
+	}
+	if err := storage.RebaseBareImportSelfContainedSnapshot(metadataPath, metadata.GetSnapshotInfo().GetS3Location(), snapshot); err != nil {
+		return nil, nil, nil, err
 	}
 	if err := storage.ValidateSnapshotMetadataLocation(metadataPath, snapshot.SnapshotInfo); err != nil {
 		return nil, nil, nil, err
@@ -434,7 +442,7 @@ func expandSnapshotImportFiles(
 		}
 		refs = append(refs, storage.SnapshotFileRef{Path: base, NormalizedPath: storage.NormalizeSnapshotObjectPath(base)})
 	}
-	if err := storage.ValidateExternalSnapshotPaths(metadataPath, snapshot, refs); err != nil {
+	if err := storage.ValidateSnapshotImportPaths(metadataPath, snapshot, refs); err != nil {
 		return nil, nil, nil, err
 	}
 	needsSourceContext := hasV2 || len(applicable) != 0
@@ -631,7 +639,7 @@ func attachSnapshotImportSources(ctx context.Context, cm milvusstorage.ChunkMana
 			if err := storage.ValidateSnapshotObjectPathForBucket(cm, "snapshot L0", objectPath, ""); err != nil {
 				return nil, err
 			}
-			if err := storage.ValidateExternalSnapshotPaths(metadataPath, pathBoundary, []storage.SnapshotFileRef{{
+			if err := storage.ValidateSnapshotImportPaths(metadataPath, pathBoundary, []storage.SnapshotFileRef{{
 				Path: objectPath, NormalizedPath: storage.NormalizeSnapshotObjectPath(objectPath), Type: storage.SnapshotFileTypeDeltaBinlog,
 			}}); err != nil {
 				return nil, err

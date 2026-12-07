@@ -71,6 +71,40 @@ func TestMinioConfig_MultipartCopyThreshold(t *testing.T) {
 	assert.Equal(t, int64(1024*1024*1024), params.MultipartCopyThreshold.GetAsInt64())
 }
 
+func TestMinioConfig_MultipartCopyPartSize(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	var params MinioConfig
+	params.Init(base)
+	item := &params.MultipartCopyPartSize
+	require.Equal(t, "minio.multipartCopyPartSize", item.Key)
+	require.False(t, item.Export)
+	require.EqualValues(t, 10*1024*1024, item.GetAsInt64())
+	for _, tc := range []struct {
+		value string
+		want  int64
+	}{
+		{"10485760", 10 * 1024 * 1024},
+		{"134217728", 128 * 1024 * 1024},
+		{"5368709120", 5 * 1024 * 1024 * 1024},
+		{"0", 10 * 1024 * 1024},
+		{"-1", 10 * 1024 * 1024},
+		{"10485759", 10 * 1024 * 1024},
+		{"5368709121", 10 * 1024 * 1024},
+		{"", 10 * 1024 * 1024},
+		{"invalid", 10 * 1024 * 1024},
+		{"10MB", 10 * 1024 * 1024},
+		{"9223372036854775808", 10 * 1024 * 1024},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			require.NoError(t, base.Save(item.Key, tc.value))
+			require.Equal(t, tc.want, item.GetAsInt64())
+		})
+	}
+	require.NoError(t, base.Reset(item.Key))
+	require.EqualValues(t, 10*1024*1024, item.GetAsInt64())
+}
+
 // Every local storage key is a complete filesystem path that starts with
 // localStorage.path, and the loon local filesystem is rooted at "/", so the
 // configured value must never depend on the process working directory.
@@ -171,6 +205,7 @@ func TestLocalStorageConfig_PathDoesNotChangeAtRuntime(t *testing.T) {
 func TestServiceParam(t *testing.T) {
 	var SParams ServiceParam
 	bt := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	require.NoError(t, bt.Save("minio.address", "localhost"))
 	SParams.init(bt)
 
 	t.Run("test MQConfig", func(t *testing.T) {
@@ -254,6 +289,10 @@ func TestServiceParam(t *testing.T) {
 
 		assert.NotEqual(t, Params.KvRootPath, "")
 		t.Logf("kv root path = %s", Params.KvRootPath.GetValue())
+
+		assert.False(t, Params.GCEnabled.GetAsBool())
+		assert.Equal(t, 10*time.Minute, Params.GCLifeTime.GetAsDuration(time.Second))
+		assert.Equal(t, 10*time.Minute, Params.GCInterval.GetAsDuration(time.Second))
 
 		t.Setenv(metricsinfo.DeployModeEnvKey, metricsinfo.StandaloneDeployMode)
 		SParams.init(bt)
@@ -761,4 +800,40 @@ func TestWALMessageSizeMinimum(t *testing.T) {
 			assert.NoError(t, bt.Reset(test.item.Key))
 		}
 	})
+}
+
+func TestTLSAllowedPath(t *testing.T) {
+	for _, tc := range []struct{ name, storageRoot, configured, want string }{
+		{"default", "/var/lib/milvus/data", "", "/var/lib/milvus/data/tls"},
+		{"custom_storage", "/srv/milvus", "", "/srv/milvus/tls"},
+		{"explicit", "/srv/milvus", "/etc/milvus/certs", "/etc/milvus/certs"},
+		{"relative", "/srv/milvus", "certs", ""},
+		{"root", "/srv/milvus", "/", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+			t.Cleanup(base.mgr.Close)
+			require.NoError(t, base.Save("localStorage.path", tc.storageRoot))
+			require.NoError(t, base.Save("tls.allowedPath", tc.configured))
+			var params ServiceParam
+			if tc.want == "" {
+				require.Panics(t, func() { params.init(base) })
+				return
+			}
+			params.init(base)
+			require.Equal(t, tc.want, params.TLSAllowedPath.GetValue())
+		})
+	}
+}
+
+func TestReserveLeavesControlMessageBudget(t *testing.T) {
+	for _, limit := range []int{minWALMessageSize, 2 * 1024 * 1024} {
+		for _, remaining := range []int{1, 1024, MinWALRecordBudget - 1, MinWALRecordBudget} {
+			reserve := normalizePulsarMessageReserve(limit, limit-remaining)
+			assert.GreaterOrEqual(t, limit-reserve, MinWALRecordBudget)
+			if remaining == MinWALRecordBudget {
+				assert.Equal(t, limit-remaining, reserve)
+			}
+		}
+	}
 }

@@ -20,7 +20,7 @@ publication bridge, and reconnect the Summary consumer.
 
 ## 2. Observation and Ownership
 
-`ObserveMessage(RetainedImmutableMessage)` runs after Segment observation.
+`ObserveMessage(ctx, RetainedImmutableMessage)` runs after Segment observation.
 
 - Delete and committed Txn containing Delete retain one outer-message clone.
 - Pure Insert, ordinary TimeTick, RecoveryBarrier and generic DDL retain no L0
@@ -30,7 +30,15 @@ publication bridge, and reconnect the Summary consumer.
 - Ordinary single-Segment Flush only flushes that Segment, matching master.
 
 Each VChannel has an ordered pending buffer and at most one active serial task.
-The buffer holds immutable WAL handles, not another durable record store.
+The buffer holds immutable WAL handles and their admission byte charges, not
+another durable record store. Scheduling sums those charges without decoding
+messages again. Admission read errors poison and release queued clones and
+return to the recovery dispatcher, stopping startup or the live scanner. The
+failed message remains an incomplete checkpoint blocker. An earlier active
+batch retains its task ownership and may complete its preceding prefix.
+Admission projection/decryption uses the observation context. Cancellation
+returns that context error without advancing the observed position, setting a
+terminal error or poisoning pending handles; it is not payload corruption.
 Mixed transactions count only their Delete payloads for capacity admission;
 all Delete children use the outer commit TimeTick and complete together.
 
@@ -157,9 +165,11 @@ behind the global checkpoint in this runtime. There is no new persisted request
 position, physical cursor, or intermediate branch-format compatibility path.
 
 Both full and base-only VChannel snapshot callbacks continue to report their
-captured durable materialized position to Summary for GC. In-memory completion
-alone cannot authorize deletion. Tombstones remain until Summary has durably
-retired the relevant history.
+captured durable materialized position to Summary for backlog accounting.
+The active consumer uses retained WAL handles rather than Summary reads, so
+this position does not gate Summary GC. Summary uses Coord DataView retention.
+WAL checkpoint safety still requires durable metadata ordering. Tombstones
+remain until Summary has durably retired the relevant history.
 
 ## 6. Checkpoint And Flush Completion
 

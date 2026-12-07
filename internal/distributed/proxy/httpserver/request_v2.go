@@ -626,7 +626,7 @@ type SearchReqV2 struct {
 	GroupByField      string                     `json:"groupingField"`
 	GroupSize         *int32                     `json:"groupSize"`
 	StrictGroupSize   *bool                      `json:"strictGroupSize"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	OutputFields      []string                   `json:"outputFields"`
 	SearchParams      map[string]interface{}     `json:"searchParams"`
@@ -686,7 +686,7 @@ type SubSearchReq struct {
 	Filter            string                     `json:"filter"`
 	GroupByField      string                     `json:"groupingField"`
 	MetricType        string                     `json:"metricType"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	SearchParams      map[string]interface{}     `json:"params"`
 	ExprParams        map[string]json.RawMessage `json:"exprParams"`
@@ -700,7 +700,7 @@ type HybridSearchReq struct {
 	PartitionNames    []string              `json:"partitionNames"`
 	Search            []SubSearchReq        `json:"search"`
 	Rerank            Rand                  `json:"rerank"`
-	Limit             int32                 `json:"limit"`
+	Limit             *int32                `json:"limit"`
 	Offset            int32                 `json:"offset"`
 	GroupByField      string                `json:"groupingField"`
 	GroupSize         *int32                `json:"groupSize"`
@@ -795,6 +795,20 @@ func (req *RoleReq) GetRoleName() string {
 
 func (req *RoleReq) GetDescription() string {
 	return req.Description
+}
+
+// DropRoleReq is the body of roles/drop. Force mirrors DropRoleRequest.force_drop:
+// drop the role together with its privilege grants instead of rejecting it.
+type DropRoleReq struct {
+	DbName   string `json:"dbName"`
+	RoleName string `json:"roleName" binding:"required"`
+	Force    bool   `json:"force"`
+}
+
+func (req *DropRoleReq) GetDbName() string { return req.DbName }
+
+func (req *DropRoleReq) GetRoleName() string {
+	return req.RoleName
 }
 
 type PrivilegeGroupReq struct {
@@ -907,8 +921,7 @@ type FieldSchema struct {
 	Fields            []FieldSchema          `json:"fields"`
 	Nullable          bool                   `json:"nullable"`
 	DefaultValue      interface{}            `json:"defaultValue"`
-	// ElementNullable lets an element of an Array / ArrayOfVector struct
-	// sub-field be null. For an Array<Array<T>> sub-field it is the nullability
+	// ElementNullable lets an element of an Array or ArrayOfVector field be null. For an Array<Array<T>> sub-field it is the nullability
 	// of an inner array.
 	ElementNullable bool `json:"elementNullable"`
 	// TypeSchema describes an Array<Array<T>> struct sub-field, which is
@@ -1043,11 +1056,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 		typeParams[key] = param
 	}
 	return (&StructArrayFieldSchema{
-		FieldName:   field.FieldName,
-		Description: field.Description,
-		Fields:      field.Fields,
-		TypeParams:  typeParams,
-		Nullable:    field.Nullable,
+		FieldName:     field.FieldName,
+		Description:   field.Description,
+		ExternalField: field.ExternalField,
+		Fields:        field.Fields,
+		TypeParams:    typeParams,
+		Nullable:      field.Nullable,
 	}).GetProto(ctx)
 }
 
@@ -1057,11 +1071,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 // An Array<Array<T>> sub-field is an Array with elementDataType Array and a
 // typeSchema.
 type StructArrayFieldSchema struct {
-	FieldName   string                 `json:"fieldName" binding:"required"`
-	Description string                 `json:"description"`
-	Fields      []FieldSchema          `json:"fields" binding:"required"`
-	TypeParams  map[string]interface{} `json:"typeParams"`
-	Nullable    bool                   `json:"nullable"`
+	FieldName     string                 `json:"fieldName" binding:"required"`
+	Description   string                 `json:"description"`
+	ExternalField string                 `json:"externalField"`
+	Fields        []FieldSchema          `json:"fields" binding:"required"`
+	TypeParams    map[string]interface{} `json:"typeParams"`
+	Nullable      bool                   `json:"nullable"`
 }
 
 // GetProto converts the RESTful StructArrayFieldSchema to its proto counterpart.
@@ -1071,10 +1086,11 @@ func (sf *StructArrayFieldSchema) GetProto(ctx context.Context) (*schemapb.Struc
 		return nil, merr.WrapErrParameterInvalidMsg("struct field %s must contain at least one sub-field", sf.FieldName)
 	}
 	proto := &schemapb.StructArrayFieldSchema{
-		Name:        sf.FieldName,
-		Description: sf.Description,
-		TypeParams:  []*commonpb.KeyValuePair{},
-		Nullable:    sf.Nullable,
+		Name:          sf.FieldName,
+		Description:   sf.Description,
+		TypeParams:    []*commonpb.KeyValuePair{},
+		Nullable:      sf.Nullable,
+		ExternalField: sf.ExternalField,
 	}
 	parentTypeParams := make(map[string]string, len(sf.TypeParams))
 	for key, param := range sf.TypeParams {

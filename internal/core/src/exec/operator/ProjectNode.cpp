@@ -192,25 +192,16 @@ PhyProjectNode::GetOutput() {
             continue;
         }
 
-        if (!segment_->is_field_exist(field_id)) {
-            auto field_data =
-                InitScalarFieldDataWithLength(column_type, selected_count);
-            auto valid_map = TargetBitmap(selected_count, false);
-            auto col = std::make_shared<ColumnVector>(
-                std::move(field_data), std::move(valid_map), selected_count);
-            column_vectors.emplace_back(std::move(col));
-            continue;
-        }
-
         TargetBitmap valid_map(selected_count);
-        auto field_data = bulk_script_field_data(op_context_,
-                                                 field_id,
-                                                 column_type,
-                                                 selected_offsets.data(),
-                                                 selected_count,
-                                                 segment_,
-                                                 valid_map,
-                                                 true);
+        auto field_data =
+            bulk_script_field_data(op_context_,
+                                   field_id,
+                                   column_type,
+                                   selected_offsets.data(),
+                                   selected_count,
+                                   segment_,
+                                   valid_map,
+                                   query_context_->get_read_snapshot());
         auto null_count = selected_count - valid_map.count();
         auto column_vector = std::make_shared<ColumnVector>(
             std::move(field_data), std::move(valid_map), null_count);

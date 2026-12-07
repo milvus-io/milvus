@@ -20,14 +20,12 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"math"
 	"os"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
-	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -55,7 +53,7 @@ type Client struct {
 
 	metadataHeaders map[string]string
 
-	collCache *CollectionCache
+	collCache *collectionCache
 
 	// Telemetry manager for metrics collection and heartbeat
 	telemetry *ClientTelemetryManager
@@ -84,8 +82,8 @@ func New(ctx context.Context, config *ClientConfig) (*Client, error) {
 		return nil, err
 	}
 
-	c.collCache = NewCollectionCache(func(ctx context.Context, collName string) (*entity.Collection, error) {
-		return c.DescribeCollection(ctx, NewDescribeCollectionOption(collName))
+	c.collCache = newCollectionCache(func(ctx context.Context, dbName, collName string) (*entity.Collection, error) {
+		return c.DescribeCollection(ctx, NewDescribeCollectionOption(collName).withDBName(dbName))
 	})
 
 	// Initialize and start telemetry manager
@@ -112,16 +110,9 @@ func (c *Client) dialOptions() []grpc.DialOption {
 	options = append(options, DefaultGrpcOpts...)
 	options = append(options, c.config.DialOptions...)
 
-	options = append(options,
-		grpc.WithChainUnaryInterceptor(grpc_retry.UnaryClientInterceptor(
-			grpc_retry.WithMax(6),
-			grpc_retry.WithBackoff(func(attempt uint) time.Duration {
-				return 60 * time.Millisecond * time.Duration(math.Pow(3, float64(attempt)))
-			}),
-			grpc_retry.WithCodes(codes.Unavailable, codes.ResourceExhausted)),
-
-		// c.getRetryOnRateLimitInterceptor(),
-		))
+	options = append(options, grpc.WithChainUnaryInterceptor(
+		c.config.getRetryInterceptor(),
+	))
 
 	options = append(options, grpc.WithChainUnaryInterceptor(
 		c.MetadataUnaryInterceptor(),
@@ -247,9 +238,14 @@ func (c *Client) connectInternal(ctx context.Context) error {
 
 	c.config.setServerInfo(resp.GetServerInfo().GetBuildTags())
 	c.setIdentifier(strconv.FormatInt(resp.GetIdentifier(), 10))
-	if c.collCache != nil {
-		c.collCache.Reset()
-	}
+	// No collection-cache reset here. connectInternal runs on the initial
+	// connect (the cache is still empty) and on UseDatabase (database switch).
+	// Cache entries are keyed by (database, collection), so switching
+	// databases isolates entries naturally and does not require a full reset -
+	// this mirrors the java/cpp SDKs, whose process-wide caches are keyed by
+	// (endpoint, database, collection). A reset would only be needed when
+	// reconnecting to a different server/environment, which this client does
+	// not currently do.
 
 	return nil
 }

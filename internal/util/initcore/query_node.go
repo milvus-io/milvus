@@ -169,23 +169,32 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cEnableConfigParamTypeCheck := C.bool(paramtable.Get().CommonCfg.EnableConfigParamTypeCheck.GetAsBool())
 	C.SetDefaultConfigParamTypeCheck(cEnableConfigParamTypeCheck)
 
-	cExprResCacheEnabled := C.bool(paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool())
-	C.SetExprResCacheEnable(cExprResCacheEnabled)
-
 	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
+		// SetExprResCacheConfig enables the cache after successful setup.
 		UpdateExprResCacheConfig()
+	} else {
+		UpdateExprResCacheEnable(false)
+	}
+	if err := registerExprCacheFlightConfig(ctx, paramtable.Get(), applyExprCacheFlightConfig); err != nil {
+		return err
 	}
 
-	cStorageV2CellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.StorageV2CellTargetSizeBytes.GetAsInt64())
-	C.SetStorageV2CellTargetSizeBytes(cStorageV2CellTargetSizeBytes)
-	if err := registerQueryNodeAsyncLoadThreadPoolConfig(ctx, paramtable.Get(), updateStorageV2AsyncLoadThreadPoolSize); err != nil {
+	useSequenceQueue := paramtable.Get().QueryNodeCfg.LoadSequenceQueueEnabled.GetAsBool()
+	C.SetLoadSequenceQueueEnabled(C.bool(useSequenceQueue))
+	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
+	mlog.Info(ctx, "Load CPU queue configured (restart required)",
+		mlog.Bool("useSequenceQueue", useSequenceQueue))
+
+	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
+	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
+	if err := registerQueryNodeAsyncLoadThreadPoolConfig(ctx, paramtable.Get(), updateLoadExecutorThreads); err != nil {
 		return err
 	}
 	if err := registerQueryNodeLoadConfig(ctx, paramtable.Get(), applyQueryNodeLoadConfig); err != nil {
 		return err
 	}
-	cStorageV2AsyncLoadReadWindowSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes.GetAsInt64())
-	C.SetStorageV2AsyncLoadReadWindowSizeBytes(cStorageV2AsyncLoadReadWindowSizeBytes)
+	cLoadFieldDataReadWindowSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.GetAsInt64())
+	C.SetLoadFieldDataReadWindowSizeBytes(cLoadFieldDataReadWindowSizeBytes)
 	enableParquetStatsSkipIndex := paramtable.Get().CommonCfg.ParquetStatsSkipIndex.GetAsBool()
 	C.SetDefaultEnableParquetStatsSkipIndex(C.bool(enableParquetStatsSkipIndex))
 
@@ -206,7 +215,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	SetArrowFSChunkManagerEnabled(paramtable.Get())
 	err = InitRemoteChunkManager(paramtable.Get())
 	if err != nil {
 		return err
@@ -249,11 +257,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	}
 
 	err = InitGISSplitFusion(paramtable.Get())
-	if err != nil {
-		return err
-	}
-
-	err = InitScanPinPolicy(paramtable.Get())
 	if err != nil {
 		return err
 	}

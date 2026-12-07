@@ -38,7 +38,6 @@
 #include "exec/expression/ValueLookupSource.h"
 #include "expr/ITypeExpr.h"
 #include "index/contracts/query/IScalarValueReader.h"
-#include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentInterface.h"
 
 namespace milvus {
@@ -54,7 +53,8 @@ class PhyColumnExpr : public Expr {
                   int64_t active_count,
                   int64_t batch_size)
         : Expr(expr->type(), std::move(input), name, op_ctx),
-          segment_chunk_reader_(op_ctx, segment, active_count),
+          segment_(segment),
+          active_count_(active_count),
           batch_size_(batch_size),
           expr_(expr),
           value_lookup_(segment,
@@ -62,13 +62,6 @@ class PhyColumnExpr : public Expr {
                         expr->GetColumn().field_id_,
                         expr->GetColumn().data_type_,
                         active_count) {
-        if (segment->is_chunked()) {
-            num_chunk_ = segment_chunk_reader_.NumChunkData(
-                expr_->GetColumn().field_id_);
-        } else {
-            num_chunk_ = upper_div(segment_chunk_reader_.active_count_,
-                                   segment_chunk_reader_.SizePerChunk());
-        }
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -80,57 +73,21 @@ class PhyColumnExpr : public Expr {
 
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
-        segment_chunk_reader_.SetSnapshot(snapshot);
+        snapshot_ = snapshot;
     }
 
     void
     MoveCursor() override {
         if (!has_offset_input_) {
-            if (HasValueReader()) {
-                value_lookup_current_row_ =
-                    std::min(value_lookup_current_row_ + batch_size_,
-                             segment_chunk_reader_.active_count_);
-                return;
-            }
-            if (segment_chunk_reader_.segment_->is_chunked()) {
-                segment_chunk_reader_.MoveCursorForMultipleChunk(
-                    current_chunk_id_,
-                    current_chunk_pos_,
-                    expr_->GetColumn().field_id_,
-                    num_chunk_,
-                    batch_size_);
-            } else {
-                segment_chunk_reader_.MoveCursorForSingleChunk(
-                    current_chunk_id_,
-                    current_chunk_pos_,
-                    num_chunk_,
-                    batch_size_);
-            }
+            current_row_ += GetNextBatchSize();
         }
     }
 
  private:
     int64_t
-    GetCurrentRows() const {
-        if (HasValueReader()) {
-            return value_lookup_current_row_;
-        }
-        if (segment_chunk_reader_.segment_->is_chunked()) {
-            return segment_chunk_reader_.NumRowsUntilChunk(
-                       expr_->GetColumn().field_id_, current_chunk_id_) +
-                   current_chunk_pos_;
-        } else {
-            return segment_chunk_reader_.segment_->type() ==
-                           SegmentType::Growing
-                       ? current_chunk_id_ *
-                                 segment_chunk_reader_.SizePerChunk() +
-                             current_chunk_pos_
-                       : current_chunk_pos_;
-        }
+    GetNextBatchSize() const {
+        return std::min(batch_size_, active_count_ - current_row_);
     }
-
-    int64_t
-    GetNextBatchSize();
 
     template <typename T>
     VectorPtr
@@ -172,13 +129,12 @@ class PhyColumnExpr : public Expr {
         return false;
     }
 
-    int64_t num_chunk_{0};
-    int64_t current_chunk_id_{0};
-    int64_t current_chunk_pos_{0};
-    int64_t value_lookup_current_row_{0};
-
-    segcore::ColumnScanState column_scan_state_;
-    const segcore::SegmentChunkReader segment_chunk_reader_;
+    int64_t current_row_{0};
+    const segcore::SegmentInternalInterface* segment_;
+    const int64_t active_count_;
+    const segcore::SegmentReadSnapshot* snapshot_{nullptr};
+    std::shared_ptr<ColumnInterface> data_column_;
+    ScanResult scan_cursor_;
     int64_t batch_size_;
     std::shared_ptr<const milvus::expr::ColumnExpr> expr_;
     ValueLookupSource value_lookup_;

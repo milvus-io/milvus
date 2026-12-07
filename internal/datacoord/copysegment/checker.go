@@ -395,9 +395,19 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 
 	// Step 3: Split uncovered mappings into groups (max segments per task)
 	maxSegmentsPerTask := Params.DataCoordCfg.MaxSegmentsPerCopyTask.GetAsInt()
+	// lo.Chunk panics on non-positive sizes. Leave the job Pending so a
+	// corrected configuration can resume without allocating duplicate tasks.
+	if maxSegmentsPerTask <= 0 {
+		log.Error(c.Ctx, "copy task segment limit must be positive",
+			mlog.String("configKey", Params.DataCoordCfg.MaxSegmentsPerCopyTask.Key),
+			mlog.Int("value", maxSegmentsPerTask))
+		return
+	}
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
 		maxSegmentsPerTask = min(maxSegmentsPerTask, max(1, Params.DataCoordCfg.SegmentChangeGroupMaxMembers.GetAsInt()))
 	}
+	// TEXT segments can share partition-level LOBs across these groups.
+	// DataNode failure cleanup excludes them; reference-aware LOB GC owns them.
 	groups := lo.Chunk(pendingMappings, maxSegmentsPerTask)
 
 	// Step 4: Create task for each group
@@ -418,9 +428,9 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 			TaskId:       taskID,
 			JobId:        job.GetJobId(),
 			CollectionId: job.GetCollectionId(),
-			NodeId:       meta.NullNodeID,                                    // Not assigned yet
-			TaskVersion:  0,                                                  // Initial version
-			TaskSlot:     1,                                                  // Each copy task uses 1 slot
+			NodeId:       meta.NullNodeID, // Not assigned yet
+			TaskVersion:  0,               // Initial version
+			TaskSlot:     Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(),
 			State:        datapb.CopySegmentTaskState_CopySegmentTaskPending, // Initial state
 			Reason:       "",
 			IdMappings:   group, // Lightweight: only source→target segment IDs
@@ -660,8 +670,10 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 					continue
 				}
 				if c.Meta.IndexCatalog != nil {
-					for _, record := range c.Meta.IndexCatalog.GetAllSegmentIndexes(segID) {
-						c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
+					for _, summary := range c.Meta.IndexCatalog.GetAllSegmentIndexSummaries(segID) {
+						if record, ok := c.Meta.IndexCatalog.GetIndexJob(summary.BuildID); ok {
+							c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
+						}
 					}
 				}
 				meta.NotifySegmentIndexBuild(segID)
@@ -742,6 +754,10 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 
 	// Step 4: Record metrics
 	totalDuration := job.GetTR().ElapseSpan()
+	// The in-memory recorder restarts when a persisted job is reloaded.
+	if startTs := job.GetStartTs(); startTs > 0 && startTs <= completeTs {
+		totalDuration = time.Duration(completeTs - startTs)
+	}
 	metrics.CopySegmentJobLatency.Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.Ctx, "copy segment job completed",
 		mlog.Int64("totalRows", totalRows),

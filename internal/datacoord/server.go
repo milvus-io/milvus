@@ -192,7 +192,6 @@ type Server struct {
 	statsInspector                   *stats.Inspector
 	indexInspector                   *index.IndexInspector
 	manifestIndexBackfillInspector   *index.ManifestIndexBackfillInspector
-	manifestIndexRollbackInspector   *index.ManifestIndexRollbackInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
 	talonPrewarmInspector            *TalonPrewarmInspector
 	segmentChangeInspector           *segmentChangeInspector
@@ -412,7 +411,6 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.initIndexInspector(storageCli)
 	mlog.Info(s.ctx, "init task scheduler done")
 
-	s.manifestIndexRollbackInspector = index.NewManifestIndexRollbackInspector(s.ctx, s.meta, s.indexMeta)
 	s.initManifestIndexBackfillInspector()
 	mlog.Info(s.ctx, "init manifest index backfill inspector done")
 
@@ -493,7 +491,8 @@ func (s *Server) initDataCoord() (initErr error) {
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 
@@ -647,6 +646,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
+		CopyMeta:             s.copySegmentMeta,
 		ImportJobAlive: func(ctx context.Context, jobID int64) bool {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},
@@ -747,13 +747,16 @@ func (s *Server) initSegmentManager() error {
 func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
-
-		s.session.Init(typeutil.DataCoordRole, s.address, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil
@@ -885,6 +888,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
 	}
+	// List the persisted DataViews while the phases below recover SegmentMeta
+	// and Collections. No DataView key can change before RecoverManager: every
+	// writer goes through the DataViewManager it builds, the DDL callbacks that
+	// reach the manager are registered only after recovery, and external RPCs
+	// wait for the recovery barrier. A failed RecoverManager attempt may have
+	// dropped or written keys, so only the first attempt uses this listing.
+	listCtx, cancelList := context.WithCancel(s.ctx)
+	var (
+		listed      = make(chan struct{})
+		listedErr   error
+		listedViews []*viewpb.DataViewOfCollection
+	)
+	go func() {
+		defer close(listed)
+		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+	}()
+	defer func() {
+		cancelList()
+		<-listed
+	}()
 	var (
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
@@ -911,8 +934,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	// Retry each recovery phase independently: a later metadata error must
-	// not repeat newMeta's successful object-storage manifest scan.
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -939,7 +960,26 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return c.ID, c.VChannelNames
 	})
 	var manager dataview.Manager
+	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
+		options := []dataview.Option{
+			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
+				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
+			}),
+			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
+			}),
+		}
+		if firstAttempt {
+			firstAttempt = false
+			<-listed
+			if listedErr != nil {
+				return listedErr
+			}
+			options = append(options, dataview.WithListedDataViews(listedViews))
+			listedViews = nil
+		}
 		var err error
 		recoveryCtx, cancel := context.WithCancel(s.ctx)
 		recovered := false
@@ -955,12 +995,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
 			collectionVChannels,
-			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
-				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
-			}),
-			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
-				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
-			}),
+			options...,
 		)
 		if err != nil {
 			return err
@@ -979,6 +1014,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// Publish only fully recovered metadata. A failed later phase must not
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
+	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
@@ -1192,9 +1228,6 @@ func (s *Server) startTaskScheduler() {
 	s.indexInspector.Start()
 	if s.manifestIndexBackfillInspector != nil {
 		s.manifestIndexBackfillInspector.Start()
-	}
-	if s.manifestIndexRollbackInspector != nil {
-		s.manifestIndexRollbackInspector.Start()
 	}
 	s.analyzeInspector.Start()
 	s.segmentChangeInspector.Start()
@@ -1538,10 +1571,6 @@ func (s *Server) Stop() error {
 		s.manifestIndexBackfillInspector.Stop()
 	}
 	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
-	if s.manifestIndexRollbackInspector != nil {
-		s.manifestIndexRollbackInspector.Stop()
-	}
-	mlog.Info(s.ctx, "datacoord manifest index rollback inspector stopped")
 
 	s.analyzeInspector.Stop()
 	mlog.Info(s.ctx, "datacoord analyze inspector stopped")

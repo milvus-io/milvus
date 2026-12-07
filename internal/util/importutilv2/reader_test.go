@@ -132,7 +132,27 @@ func TestSnapshotDeferredPathBoundary(t *testing.T) {
 			for _, path := range []string{"s3://other/root/files/data", "other/files/data", "root/../outside", ""} {
 				require.Error(t, validate(path), path)
 			}
-			require.Error(t, ValidateSnapshotSourceRequest(options), "clients cannot forge deferred validation context")
+			require.Error(t, ValidateImportSourceRequest(options), "clients cannot forge deferred validation context")
+
+			bareOptions := Options{
+				{Key: BackupFlag, Value: "true"},
+				{Key: SourceType, Value: SourceTypeSnapshot},
+				{Key: SnapshotSourceURI, Value: "root/snapshots/1/metadata/2.json"},
+				{Key: SnapshotLayout, Value: layout},
+			}
+			bareValidate, err := SnapshotPathValidator(bareOptions, cm)
+			require.NoError(t, err)
+			require.NoError(t, bareValidate("root/files/data"))
+			for _, path := range []string{
+				"s3://source/root/files/data",
+				"s3://other/root/files/data",
+				"minio://other:9000/source/root/files/data",
+				"other/files/data",
+				"root/../outside",
+				"",
+			} {
+				require.Error(t, bareValidate(path), path)
+			}
 		})
 	}
 	validate, err := SnapshotPathValidator(nil, cm)
@@ -177,7 +197,7 @@ func TestSnapshotPreparationDescriptor(t *testing.T) {
 			case "pending_l0":
 				l0 = []*internalpb.SnapshotImportL0Source{{SourceChannel: "channel", SourcePartitionId: 1}}
 			}
-			err := ValidateSnapshotImportPlan(files, input, l0)
+			err := ValidateImportPlan(files, input, l0)
 			if mode == "valid" {
 				require.NoError(t, err)
 				require.ErrorIs(t, ValidateSnapshotImportTask(files, input, nil), merr.ErrServiceUnimplemented)
@@ -207,8 +227,6 @@ func TestSnapshotReaderFactoryConcurrentResolution(t *testing.T) {
 			plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 10}
 			parse := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(10), nil).Build()
 			defer parse.UnPatch()
-			key := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(plugin, nil).Build()
-			defer key.UnPatch()
 			file := &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{
 				Version: 2, ManifestPath: packed.MarshalManifestPath("root/data/1", 7),
 			}}
@@ -265,7 +283,7 @@ func TestSnapshotReaderFactoryConcurrentResolution(t *testing.T) {
 				return true
 			}).Return(shared, nil).Build()
 			defer load.UnPatch()
-			factory := NewReaderFactory(taskCtx, targetCM, target, options)
+			factory := NewReaderFactory(taskCtx, targetCM, target, options, plugin)
 			var workers sync.WaitGroup
 			for i := 0; i < 8; i++ {
 				workers.Add(1)
@@ -296,8 +314,7 @@ func TestSnapshotReaderFactoryConcurrentResolution(t *testing.T) {
 			workers.Wait()
 			require.EqualValues(t, 1, resolutions.Load())
 			require.EqualValues(t, 8, opens.Load())
-			require.EqualValues(t, 1, parse.Times())
-			require.EqualValues(t, 1, key.Times())
+			require.Zero(t, parse.Times())
 			require.True(t, proto.Equal(original, file), "validation/adaptation must not mutate persisted descriptors")
 			require.Equal(t, "target", target.BucketName)
 			require.NotEmpty(t, options[2].Value, "external_spec must remain available for descriptor validation")
@@ -307,83 +324,112 @@ func TestSnapshotReaderFactoryConcurrentResolution(t *testing.T) {
 
 func TestSnapshotReaderFactoryEncryption(t *testing.T) {
 	paramtable.Init()
-	for _, mode := range []string{"plaintext", "encrypted", "disabled_plugin", "parse_error", "key_error", "ordinary_backup"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			options := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}}
-			if mode != "plaintext" {
-				options = append(options, &commonpb.KeyValuePair{Key: "ezk", Value: "source-key"})
-			}
-			file := &internalpb.ImportFile{Paths: []string{packed.MarshalManifestPath("root/segment", 1)}}
-			var parseErr, keyErr error
-			if mode == "parse_error" {
-				parseErr = merr.ErrParameterInvalid
-			}
-			if mode == "key_error" {
-				keyErr = merr.ErrIoPermissionDenied
-			}
-			plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 10}
-			if mode == "disabled_plugin" || mode == "plaintext" {
-				plugin = nil
-			}
-			parse := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(10), parseErr).Build()
-			defer parse.UnPatch()
-			key := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(plugin, keyErr).Build()
-			defer key.UnPatch()
-			open := mockey.Mock(binlog.NewStorageV3ManifestReader).Return(nil, io.EOF).Build()
-			defer open.UnPatch()
-			legacy := mockey.Mock(binlog.NewReader).When(func(_ context.Context, _ storage.ChunkManager,
-				_ *schemapb.CollectionSchema, _ *indexpb.StorageConfig, _ int64, _ []string, _, _ uint64, _ int, ezk string,
-				_ *indexcgopb.StoragePluginContext,
-			) bool {
-				require.Equal(t, "source-key", ezk, "ordinary backup retains its reader's key resolution")
-				return true
-			}).Return(nil, io.EOF).Build()
-			defer legacy.UnPatch()
-			if mode == "ordinary_backup" {
-				options = Options{options[0], options[2]}
-			}
-			factory := NewReaderFactory(ctx, nil, nil, options)
-			for i := 0; i < 2; i++ {
-				_, err := factory.NewReader(ctx, nil, file, 1024, 0, nil)
-				switch mode {
-				case "parse_error":
-					require.ErrorIs(t, err, parseErr)
-				case "key_error":
-					require.ErrorIs(t, err, keyErr)
-				default:
-					require.ErrorIs(t, err, io.EOF)
-				}
-			}
-			if mode == "plaintext" || mode == "encrypted" || mode == "disabled_plugin" {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		artifact string
+		source   *indexcgopb.StoragePluginContext
+	}{
+		{"plaintext", "", nil},
+		{"encrypted", "backup", &indexcgopb.StoragePluginContext{EncryptionZoneId: 10}},
+		{"missing source", "backup", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}, {Key: EZK, Value: tc.artifact}}
+			factory := NewReaderFactory(ctx, nil, nil, options, tc.source)
+			for attempt := 0; attempt < 2; attempt++ {
 				resolved, err := factory.storage()
-				require.NoError(t, err)
-				require.Equal(t, mode != "plaintext", resolved.encryption.Encrypted)
-				require.Equal(t, plugin, resolved.encryption.PluginContext)
-			}
-			switch mode {
-			case "plaintext", "ordinary_backup":
-				require.Zero(t, parse.Times())
-				require.Zero(t, key.Times())
-			case "parse_error":
-				require.EqualValues(t, 1, parse.Times())
-				require.Zero(t, key.Times())
-				require.Zero(t, open.Times())
-			default:
-				require.EqualValues(t, 1, parse.Times())
-				require.EqualValues(t, 1, key.Times())
-				if mode == "key_error" {
-					require.Zero(t, open.Times())
+				if tc.artifact != "" && tc.source == nil {
+					require.ErrorIs(t, err, merr.ErrServiceInternal)
+					continue
 				}
+				require.NoError(t, err)
+				require.Equal(t, tc.source != nil, resolved.encryption.Encrypted)
+				require.Same(t, tc.source, resolved.encryption.PluginContext)
 			}
 		})
 	}
 }
 
+func TestTaskReaderOpensPackedBackupWithDispatchedSource(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	file := &internalpb.ImportFile{Paths: []string{root + "/segment"}}
+	path := root + "/segment/0/1"
+	require.NoError(t, cm.Write(ctx, path, []byte("packed")))
+	schema := &schemapb.CollectionSchema{
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+	}
+	var source *indexcgopb.StoragePluginContext
+	footer := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, got *indexcgopb.StoragePluginContext) ([][]int64, error) {
+		require.Equal(t, []string{path}, paths)
+		require.Equal(t, source, got)
+		return [][]int64{{0, 1, 100}}, nil
+	}).Build()
+	defer footer.UnPatch()
+	open := mockey.Mock(packed.NewPackedReaderWithExtfs).To(func(paths []string, _ *arrow.Schema, _ int64, _ *indexpb.StorageConfig,
+		got *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext, opts ...packed.ReaderOption,
+	) (*packed.PackedReader, error) {
+		require.Equal(t, []string{path}, paths)
+		require.Equal(t, source, got)
+
+		return nil, merr.ErrIoPermissionDenied
+	}).Build()
+	defer open.UnPatch()
+	for _, encrypted := range []bool{false, true} {
+		options := Options{{Key: BackupFlag, Value: "true"}, {Key: StorageVersion, Value: "2"}}
+		if encrypted {
+			options = append(options, &commonpb.KeyValuePair{Key: EZK, Value: "opaque on worker"})
+			source = &indexcgopb.StoragePluginContext{EncryptionZoneId: 17, EncryptionKey: "c291cmNl"}
+		}
+		factory := NewReaderFactory(ctx, cm, cfg, options, source)
+		r, err := factory.NewReader(ctx, schema, file, 1024, 0, nil)
+		require.NoError(t, err)
+		_, err = r.Read()
+		r.Close()
+		require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
+	}
+	require.EqualValues(t, 2, footer.Times())
+	require.EqualValues(t, 2, open.Times())
+}
+
+func TestTaskReaderRejectsMissingDispatchedSource(t *testing.T) {
+	options := Options{{Key: BackupFlag, Value: "true"}, {Key: EZK, Value: "backup artifact"}}
+	factory := NewReaderFactory(context.Background(), nil, nil, options, nil)
+	_, err := factory.NewReader(context.Background(), nil, &internalpb.ImportFile{Paths: []string{"backup/segment"}}, 1024, 0, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func TestTaskReaderOpensOrdinaryCSV(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	path := root + "/rows.csv"
+	require.NoError(t, cm.Write(ctx, path, []byte("pk\n42\n")))
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}
+	f := NewReaderFactory(ctx, cm, nil, nil, nil)
+	f.storage = func() (readerStorage, error) {
+		t.Fatal("ordinary CSV opened backup storage")
+		return readerStorage{}, nil
+	}
+	reader, err := f.NewReader(ctx, schema, &internalpb.ImportFile{Paths: []string{path}}, 1024, 0, nil)
+	require.NoError(t, err)
+	defer reader.Close()
+	rows, err := reader.Read()
+	require.NoError(t, err)
+	require.EqualValues(t, 42, rows.Data[100].GetRow(0))
+}
+
 func TestSnapshotReaderFactoryPathValidationError(t *testing.T) {
 	ctx := context.Background()
 	options := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}}
-	factory := NewReaderFactory(ctx, nil, nil, options)
+	factory := NewReaderFactory(ctx, nil, nil, options, nil)
 	validate := mockey.Mock(SnapshotPathValidator).Return(nil, merr.ErrParameterInvalid).Build()
 	defer validate.UnPatch()
 	file := &internalpb.ImportFile{Paths: []string{packed.MarshalManifestPath("root/segment", 1)}}
@@ -407,7 +453,7 @@ func TestSnapshotReaderFactoryFailureAndRetry(t *testing.T) {
 		return nil, merr.ErrIoPermissionDenied
 	}).Build()
 	defer resolve.UnPatch()
-	newFactory := func(taskCtx context.Context) *ReaderFactory { return NewReaderFactory(taskCtx, nil, nil, options) }
+	newFactory := func(taskCtx context.Context) *ReaderFactory { return NewReaderFactory(taskCtx, nil, nil, options, nil) }
 	factory := newFactory(ctx)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -477,7 +523,7 @@ func TestSnapshotReaderFactoryInstanceStorage(t *testing.T) {
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 	options := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
-	factory := NewReaderFactory(ctx, cm, cfg, options)
+	factory := NewReaderFactory(ctx, cm, cfg, options, nil)
 	file := &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{
 		Version: 5, ManifestPath: packed.MarshalManifestPath("root/data/1", 7), SourceChannel: "source", SourcePartitionId: 10,
 	}}
@@ -506,7 +552,7 @@ func TestSnapshotReaderFactoryInstanceStorage(t *testing.T) {
 	_, err = factory.NewReader(ctx, schema, file, 1024, 1024, shared)
 	require.ErrorIs(t, err, io.EOF)
 	// Ordinary imports keep the existing entry point and its validation errors.
-	_, err = NewReaderFactory(ctx, cm, cfg, nil).NewReader(ctx, schema, &internalpb.ImportFile{Paths: []string{"unsupported.txt"}}, 1024, 0, nil)
+	_, err = NewReaderFactory(ctx, cm, cfg, nil, nil).NewReader(ctx, schema, &internalpb.ImportFile{Paths: []string{"unsupported.txt"}}, 1024, 0, nil)
 	require.ErrorIs(t, err, merr.ErrImportFailed)
 }
 
@@ -563,7 +609,7 @@ func TestSnapshotReaderFactoryReaderIsolation(t *testing.T) {
 	deltas := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return([]string(nil), nil).Build()
 	defer deltas.UnPatch()
 	file := &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{Version: 2, ManifestPath: packed.MarshalManifestPath("root/data/1", 7)}}
-	factory := NewReaderFactory(ctx, nil, nil, options)
+	factory := NewReaderFactory(ctx, nil, nil, options, nil)
 	firstCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	first, err := factory.NewReader(firstCtx, schema, file, 1024, 1024, nil)
@@ -600,7 +646,7 @@ func TestSnapshotSharedL0StorageAndReader(t *testing.T) {
 	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: foreign}, nil).Build()
 	defer resolve.UnPatch()
 	input := &internalpb.SnapshotImportL0Source{SourceChannel: "source", SourcePartitionId: 10}
-	factory := NewReaderFactory(ctx, cm, target, options)
+	factory := NewReaderFactory(ctx, cm, target, options, nil)
 	file := &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{
 		Version: 6, ManifestPath: packed.MarshalManifestPath("root/data/1", 7), SourceChannel: "source", SourcePartitionId: 10,
 	}}
@@ -660,9 +706,9 @@ func TestSnapshotSharedL0StorageAndReader(t *testing.T) {
 	_, err = factory.PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, input, 1024, 1024)
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 	resolve.Return(nil, merr.ErrIoPermissionDenied)
-	_, err = NewReaderFactory(ctx, cm, target, options).PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, input, 1024, 1024)
+	_, err = NewReaderFactory(ctx, cm, target, options, nil).PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, input, 1024, 1024)
 	require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
-	_, err = NewReaderFactory(ctx, cm, target, append(options, &commonpb.KeyValuePair{Key: "start_ts", Value: "bad"})).PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, input, 1024, 1024)
+	_, err = NewReaderFactory(ctx, cm, target, append(options, &commonpb.KeyValuePair{Key: "start_ts", Value: "bad"}), nil).PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, input, 1024, 1024)
 	require.Error(t, err)
 	require.Equal(t, "target", target.BucketName)
 }
@@ -866,7 +912,7 @@ func TestImportNewReader_DependencyErrors(t *testing.T) {
 	t.Run("storage_version", func(t *testing.T) {
 		// Isolate the dispatch-time error forwarding from the earlier option
 		// validation, which currently also parses the storage version.
-		validationPatch := mockey.Mock(ValidateSnapshotSourceOptions).Return(nil).Build()
+		validationPatch := mockey.Mock(ValidateImportSourceOptions).Return(nil).Build()
 		defer validationPatch.UnPatch()
 		r, err := NewReader(context.Background(), nil, &schemapb.CollectionSchema{}, &internalpb.ImportFile{},
 			Options{{Key: BackupFlag, Value: "true"}, {Key: StorageVersion, Value: "invalid"}}, 1024, nil, 0)
@@ -1016,7 +1062,7 @@ func TestSnapshotImportRejectsInlineL0(t *testing.T) {
 				files := []*internalpb.ImportFile{recovered}
 				for _, err := range []error{
 					ValidateSnapshotImportFiles(files, options),
-					ValidateSnapshotImportPlan(files, options, nil),
+					ValidateImportPlan(files, options, nil),
 					ValidateSnapshotImportTask(files, options, nil),
 				} {
 					require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
@@ -1024,7 +1070,7 @@ func TestSnapshotImportRejectsInlineL0(t *testing.T) {
 				}
 				// No source client or schema is available. Rejection must precede
 				// source resolution, manifest IO and row/delete decoding.
-				r, err := NewReaderFactory(context.Background(), nil, nil, options).NewReader(context.Background(), nil, recovered, 1024, 1024, nil)
+				r, err := NewReaderFactory(context.Background(), nil, nil, options, nil).NewReader(context.Background(), nil, recovered, 1024, 1024, nil)
 				require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 				require.Nil(t, r)
 			})
@@ -1055,7 +1101,7 @@ func TestSnapshotSharedL0Contracts(t *testing.T) {
 				{SourceChannel: "a", SourcePartitionId: 10, LegacyL0Deltalogs: []string{"local", "duplicate"}},
 				{SourceChannel: "a", SourcePartitionId: common.AllPartitionsID, LegacyL0Deltalogs: []string{"all", "duplicate"}, ManifestL0Paths: []string{packed.MarshalManifestPath("packed", 1)}},
 			}
-			require.NoError(t, ValidateSnapshotImportPlan(files, opts, inventories))
+			require.NoError(t, ValidateImportPlan(files, opts, inventories))
 			shared, err := SnapshotTaskL0Source(files, inventories)
 			require.NoError(t, err)
 			require.Equal(t, []string{"all", "duplicate", "local"}, shared.LegacyL0Deltalogs)
@@ -1113,10 +1159,10 @@ func TestSnapshotSharedL0Contracts(t *testing.T) {
 				file.SnapshotSource.Version = 99
 			}
 			if name == "empty" {
-				require.NoError(t, ValidateSnapshotImportPlan(files, base, inventories))
+				require.NoError(t, ValidateImportPlan(files, base, inventories))
 				require.NoError(t, ValidateSnapshotImportTask(files, base, shared))
 			} else {
-				require.Error(t, ValidateSnapshotImportPlan(files, base, inventories))
+				require.Error(t, ValidateImportPlan(files, base, inventories))
 			}
 			if name == "missing" || name == "wrong_channel" || name == "wrong_partition" || name == "mixed_scope" || name == "mixed_version" || name == "decoder_conflict" {
 				_, err := SnapshotTaskL0Source(files, inventories)
@@ -1131,7 +1177,7 @@ func TestSnapshotSharedL0Contracts(t *testing.T) {
 	shared, err := SnapshotTaskL0Source(nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, shared)
-	require.NoError(t, ValidateSnapshotImportPlan([]*internalpb.ImportFile{{Paths: []string{strings.Repeat("x", SnapshotSourcePlanMaxBytes+1)}}}, nil, nil), "ordinary imports do not acquire a snapshot plan limit")
+	require.NoError(t, ValidateImportPlan([]*internalpb.ImportFile{{Paths: []string{strings.Repeat("x", SnapshotSourcePlanMaxBytes+1)}}}, nil, nil), "ordinary imports do not acquire a snapshot plan limit")
 }
 
 func TestSnapshotImportPlanLimitWithoutL0(t *testing.T) {
@@ -1150,13 +1196,13 @@ func TestSnapshotImportPlanLimitWithoutL0(t *testing.T) {
 			file := makeFile(SnapshotSourcePlanMaxBytes)
 			file = makeFile(2*SnapshotSourcePlanMaxBytes - proto.Size(file))
 			require.Equal(t, SnapshotSourcePlanMaxBytes, proto.Size(file))
-			require.NoError(t, ValidateSnapshotImportPlan([]*internalpb.ImportFile{file}, options, nil))
+			require.NoError(t, ValidateImportPlan([]*internalpb.ImportFile{file}, options, nil))
 			file.Id = 1 << 60
-			require.ErrorContains(t, ValidateSnapshotImportPlan([]*internalpb.ImportFile{file}, options, nil), "snapshot source plan exceeds 256 KiB")
+			require.ErrorContains(t, ValidateImportPlan([]*internalpb.ImportFile{file}, options, nil), "snapshot source plan exceeds 256 KiB")
 			// The limit covers the whole plan, not just individual files.
 			file = makeFile(SnapshotSourcePlanMaxBytes / 2)
-			require.NoError(t, ValidateSnapshotImportPlan([]*internalpb.ImportFile{file}, options, nil))
-			require.ErrorContains(t, ValidateSnapshotImportPlan([]*internalpb.ImportFile{file, file}, options, nil), "snapshot source plan exceeds 256 KiB")
+			require.NoError(t, ValidateImportPlan([]*internalpb.ImportFile{file}, options, nil))
+			require.ErrorContains(t, ValidateImportPlan([]*internalpb.ImportFile{file, file}, options, nil), "snapshot source plan exceeds 256 KiB")
 		})
 	}
 }
@@ -1416,7 +1462,7 @@ func TestSnapshotV2CrossBucketRebase(t *testing.T) {
 	cm := &sourceCM{}
 	bucket := mockey.Mock((*sourceCM).BucketName).Return("new-bucket").Build()
 	defer bucket.UnPatch()
-	for _, mode := range []string{"moved", "same_prefix", "bucket_root", "unmatched_prefix", "credentials", "referenced"} {
+	for _, mode := range []string{"moved", "same_prefix", "same_prefix_bare_source", "bucket_root", "unmatched_prefix", "credentials", "referenced", "referenced_bare_source_endpoint_escape"} {
 		t.Run(mode, func(t *testing.T) {
 			source := &internalpb.SnapshotImportSource{Version: 10, V2Reference: &internalpb.SnapshotImportV2Reference{SegmentId: 20, SnapshotManifestPath: "new/snapshots/1/manifests/20.avro", SnapshotFormatVersion: 6, OriginalKeyPrefix: proto.String("old")}}
 			opts := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}, {Key: SnapshotSourceURI, Value: "s3://new-bucket/new/snapshots/1/metadata/2.json"}, {Key: SnapshotLayout, Value: "self-contained"}}
@@ -1424,6 +1470,11 @@ func TestSnapshotV2CrossBucketRebase(t *testing.T) {
 			wantPath := "new/files/insert"
 			if mode == "same_prefix" {
 				source.V2Reference.OriginalKeyPrefix = proto.String("new")
+				path = "s3://old-bucket/new/files/insert"
+			}
+			if mode == "same_prefix_bare_source" {
+				source.V2Reference.OriginalKeyPrefix = proto.String("new")
+				opts[2].Value = "new/snapshots/1/metadata/2.json"
 				path = "s3://old-bucket/new/files/insert"
 			}
 			if mode == "bucket_root" {
@@ -1442,6 +1493,12 @@ func TestSnapshotV2CrossBucketRebase(t *testing.T) {
 				source.V2Reference.OriginalKeyPrefix = nil
 				opts[len(opts)-1].Value = "referenced"
 			}
+			if mode == "referenced_bare_source_endpoint_escape" {
+				source.V2Reference.OriginalKeyPrefix = nil
+				opts[2].Value = "new/snapshots/1/metadata/2.json"
+				opts[len(opts)-1].Value = "referenced"
+				path = "minio://evil:9000/new-bucket/new/files/insert"
+			}
 			data, err := snapshotio.MarshalSegmentManifest(&datapb.SegmentDescription{
 				SegmentId: 20, StorageVersion: storage.StorageV2, SegmentLevel: datapb.SegmentLevel_L1,
 				Binlogs: []*datapb.FieldBinlog{{FieldID: 7, Binlogs: []*datapb.Binlog{{LogPath: path}}}},
@@ -1458,7 +1515,7 @@ func TestSnapshotV2CrossBucketRebase(t *testing.T) {
 			validate, err := SnapshotPathValidator(opts, cm)
 			require.NoError(t, err)
 			err = validate(segment.Binlogs[0].Binlogs[0].LogPath)
-			if mode == "unmatched_prefix" {
+			if mode == "unmatched_prefix" || mode == "referenced_bare_source_endpoint_escape" {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
@@ -1533,7 +1590,7 @@ func TestSnapshotV2ReaderFactoryDispatch(t *testing.T) {
 				return true
 			}).Return(nil, merr.ErrIoKeyNotFound).Build()
 			defer v3.UnPatch()
-			_, err := NewReaderFactory(ctx, cm, cfg, opts).NewReader(ctx, nil, &internalpb.ImportFile{SnapshotSource: source}, 1024, 1024, shared)
+			_, err := NewReaderFactory(ctx, cm, cfg, opts, nil).NewReader(ctx, nil, &internalpb.ImportFile{SnapshotSource: source}, 1024, 1024, shared)
 			if mode == "avro_failure" {
 				require.ErrorIs(t, err, readErr)
 				require.Zero(t, v2.Times())
@@ -1596,7 +1653,7 @@ func TestSnapshotV2FactoryPreparesMixedDeletes(t *testing.T) {
 		return want, nil
 	}).Build()
 	defer build.UnPatch()
-	got, err := NewReaderFactory(ctx, cm, cfg, opts).PrepareSnapshotDeletes(ctx, nil, files, l0, 1024, 2048)
+	got, err := NewReaderFactory(ctx, cm, cfg, opts, nil).PrepareSnapshotDeletes(ctx, nil, files, l0, 1024, 2048)
 	require.NoError(t, err)
 	require.Same(t, want, got)
 	require.Equal(t, 1, avro.Times())

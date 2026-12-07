@@ -68,7 +68,7 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 				root := tracker.Track(msg)
 				roots = append(roots, root)
 				h := root.Clone()
-				m.ObserveMessage(h)
+				m.ObserveMessage(context.Background(), h)
 				h.Release()
 			}
 			require.Len(t, tasks, 1)
@@ -91,7 +91,7 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 				require.Nil(t, m.task)
 				future := tracker.Track(walDelete(140))
 				h := future.Clone()
-				m.ObserveMessage(h)
+				m.ObserveMessage(context.Background(), h)
 				h.Release()
 				require.True(t, future.IsPoisoned())
 				future.Release()

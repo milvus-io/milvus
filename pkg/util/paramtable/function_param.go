@@ -17,9 +17,12 @@
 package paramtable
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type functionConfig struct {
@@ -32,7 +35,8 @@ type functionConfig struct {
 	ModelRequestTimeout           ParamItem  `refreshable:"true"`
 	TextEmbeddingProviders        ParamGroup `refreshable:"true"`
 	RerankModelProviders          ParamGroup `refreshable:"true"`
-	LocalResourcePath             ParamItem  `refreshable:"true"`
+	LocalResourcePath             ParamItem  `refreshable:"false"`
+	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
@@ -73,7 +77,7 @@ type functionConfig struct {
 	PyUDFShutdownTimeout    ParamItem `refreshable:"false"`
 }
 
-func (p *functionConfig) init(base *BaseTable) {
+func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	p.GrepMaxArgumentBytes = ParamItem{
 		Key:          "function.grep.maxArgumentBytes",
 		Version:      "3.1.0",
@@ -143,7 +147,7 @@ func (p *functionConfig) init(base *BaseTable) {
 		Version:      "3.1.0",
 		DefaultValue: "0",
 		Export:       true,
-		Doc:          "Maximum candidate offsets returned per segment for Grep after filter and MVCC. 0 disables the row cap; invalid or negative configuration falls back to 0. A positive cap truncates candidate selection and logs a warning when more candidates may remain; Grep results may be incomplete. Changes apply to newly enabled candidate plans.",
+		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between batches, so scans may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
 		Formatter: func(value string) string {
 			parsed, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || parsed < 0 {
@@ -310,9 +314,37 @@ func (p *functionConfig) init(base *BaseTable) {
 		Key:          "function.analyzer.local_resource_path",
 		Version:      "2.5.16",
 		Export:       true,
-		DefaultValue: "/var/lib/milvus/analyzer",
+		DefaultValue: "",
+		Forbidden:    true,
+		Doc:          "Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "analyzer")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.local_resource_path must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
 	}
 	p.LocalResourcePath.Init(base.mgr)
+
+	p.AnalyzerMaxDictSize = ParamItem{
+		Key:          "function.analyzer.max_dict_size",
+		Version:      "3.0",
+		DefaultValue: "67108864",
+		Doc:          "Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.",
+		Export:       true,
+		Forbidden:    true,
+		Formatter: func(value string) string {
+			size, err := strconv.ParseUint(value, 10, 63)
+			if err != nil || size == 0 {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.max_dict_size must be a positive byte count"))
+			}
+			return value
+		},
+	}
+	p.AnalyzerMaxDictSize.Init(base.mgr)
 
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",

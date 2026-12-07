@@ -22,32 +22,50 @@ typedef struct {
     int64_t field_id;
     int64_t limit;
     int64_t batch_size;
+    // Soft text-row threshold checked between batches; zero disables it.
+    int64_t max_scan_rows;
     uint32_t pattern_kind, case_mode, boundary;
     uint32_t has_max_count;
     uint64_t max_regex_bytes, max_dfa_cache_bytes;
     uint64_t max_result_bytes;
     // Per-field matching-line cap, distinct from the Query document limit.
     uint64_t max_count;
+    uint64_t before_context, after_context;
+    uint32_t result_mode;  // 0: details, 1: count matching lines, 2: existence
 } CGrepScanOptions;
+// Borrowed only for ScanGrep. Go callers pin the pattern and length buffers
+// while this request (which contains pointers to them) is passed through cgo.
+typedef struct {
+    CGrepScanOptions options;
+    const uint8_t* patterns;
+    uint64_t pattern_bytes;
+    const uint64_t* lengths;
+    uint32_t pattern_count;
+} CGrepScanRequest;
+// Input is a RecordBatch with $seg_offset:Int64; other columns are retained
+// for this synchronous call and ignored unless consumed by the operator.
+// Import consumes the C descriptors; caller releases any unconsumed descriptors
+// on failure. No input buffers are retained after return.
 // Patterns are concatenated bytes with one length per pattern. Inputs and
 // segment are borrowed through return. Outputs own their Arrow buffers.
 // Record columns: positions:Int64 and details:Binary (milvus.data_type=JSON).
-// Each Binary row is one document's UTF-8 JSON array of matching-line objects:
-// [{"content":"...","line_number":1,"line_start_offset":0,
-//   "starts":[...],"ends":[...]}]. Line numbers are one-based; offsets are
-// zero-based UTF-8 bytes within the original field; spans remain line-relative.
+// Each Binary row is a UTF-8 JSON object. Summary modes return
+// {"count":N} or {} for existence.
+// Details mode returns matching/context items:
+// {"items":[{"type":"match","text":"...","line_number":1,"absolute_offset":0,
+//   "starts":[...],"ends":[...]}]}. Text retains its original line terminator.
+// Line numbers are one-based; absolute offsets are zero-based UTF-8 bytes within
+// the original field. Paired starts/ends are byte ranges relative to text.
+// Context items have type="context" and empty starts/ends arrays. Matching
+// spans are enumerated without terminal LF, including empty EOF matches.
 CStatus
-ScanGrepByOffsets(void* segment,
-                  const int64_t* offsets,
-                  int64_t size,
-                  const CGrepScanOptions* options,
-                  const uint8_t* patterns,
-                  uint64_t pattern_bytes,
-                  const uint64_t* lengths,
-                  uint32_t pattern_count,
-                  struct ArrowSchema* out_schema,
-                  struct ArrowArray* out_array,
-                  void* cancellation_source);
+ScanGrep(void* segment,
+         struct ArrowSchema* input_schema,
+         struct ArrowArray* input_array,
+         const CGrepScanRequest* request,
+         struct ArrowSchema* out_schema,
+         struct ArrowArray* out_array,
+         void* cancellation_source);
 #ifdef __cplusplus
 }
 #endif

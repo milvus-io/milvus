@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <memory>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
-#include "segcore/SegmentChunkReader.h"
-#include "segcore/SegmentGrowingImpl.h"
+#include "mmap/ColumnInterface.h"
+#include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
@@ -53,72 +55,45 @@ ScanRawField(milvus::OpContext* op_ctx,
     if (row_count == 0) {
         return true;
     }
-    if (auto growing =
-            dynamic_cast<const segcore::SegmentGrowingImpl*>(&segment)) {
-        auto values = growing->get_insert_record().get_data<T>(field_id);
-        auto valid = growing->get_insert_record().is_valid_data_exist(field_id)
-                         ? growing->get_insert_record().get_valid_data(field_id)
-                         : nullptr;
-        for (size_t offset = 0; offset < row_count; ++offset) {
-            if ((offset & 1023) == 0) {
-                segcore::CheckCancellation(op_ctx,
-                                           segment.get_segment_id(),
-                                           field_id.get(),
-                                           "strict group membership");
-            }
-            if (valid && !valid->is_valid(offset)) {
-                visitor(offset, GroupKey<T>(std::nullopt));
-                continue;
-            }
-            if constexpr (std::is_same_v<T, std::string>) {
-                if (values->is_mmap()) {
-                    visitor(
-                        offset,
-                        GroupKey<T>(std::string(values->view_element(offset))));
-                    continue;
-                }
-            }
-            visitor(offset, GroupKey<T>(static_cast<T>((*values)[offset])));
-        }
-        return true;
-    }
-    // Bind the request snapshot to the reader up front; its NumChunkData /
-    // NumRowsUntilChunk / ChunkSize metadata helpers then select the pinned
-    // snapshot or the segment exactly like the accessor below, keeping the
-    // generation-selection logic in one place.
-    segcore::SegmentChunkReader reader(op_ctx, &segment, row_count);
-    reader.SetSnapshot(snapshot);
-    auto raw_chunk_count = reader.NumChunkData(field_id);
-    if (raw_chunk_count == 0 || reader.NumRowsUntilChunk(field_id, 0) != 0) {
-        return false;
-    }
-    size_t raw_row_count = 0;
-    for (int64_t chunk = 0; chunk < raw_chunk_count; ++chunk) {
-        raw_row_count += reader.ChunkSize(field_id, chunk);
-    }
-    if (raw_row_count < row_count) {
-        // A partially indexed field may only retain raw data for a suffix of
-        // the segment. Do not reinterpret that suffix as logical offset zero.
+    const auto column = snapshot
+                            ? snapshot->GetDataScanResources(field_id).first
+                            : segment.GetColumn(field_id);
+    if (!column || !column->CoversRowPrefix(op_ctx, row_count)) {
         return false;
     }
 
-    int64_t chunk_id = 0;
-    int64_t chunk_pos = 0;
-    auto accessor = reader.GetMultipleChunkDataAccessor(
-        segment.GetFieldDataType(field_id), field_id, chunk_id, chunk_pos);
-    for (size_t offset = 0; offset < row_count; ++offset) {
-        if ((offset & 1023) == 0) {
-            segcore::CheckCancellation(op_ctx,
-                                       segment.get_segment_id(),
-                                       field_id.get(),
-                                       "strict group membership");
+    using Value =
+        std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+    // Retain each Cell across bounded batches, as the legacy Raw reader did.
+    auto cursor =
+        column->Scan(op_ctx,
+                     ScanOptions::ForData(
+                         0, TargetTypeOf<Value>(), ScanPinPolicy::CursorOwned));
+    AssertInfo(cursor != nullptr,
+               "group membership column does not support Scan");
+    ScanBatch batch;
+    int64_t offset = 0;
+    while (offset < row_count) {
+        segcore::CheckCancellation(op_ctx,
+                                   segment.get_segment_id(),
+                                   field_id.get(),
+                                   "strict group membership");
+        const auto count = std::min<int64_t>(1024, row_count - offset);
+        const auto returned =
+            cursor->Next(count, ScanReadMode::DataAndValidity, &batch);
+        AssertInfo(returned && batch.size > 0 && batch.size <= count &&
+                       batch.row_id_start == offset && !batch.values.empty(),
+                   "invalid group membership Scan batch at row {}",
+                   offset);
+        const auto* values = batch.values.template data_as<Value>();
+        for (int64_t i = 0; i < batch.size; ++i) {
+            if (batch.validity && !batch.validity[i]) {
+                visitor(offset + i, GroupKey<T>(std::nullopt));
+            } else {
+                visitor(offset + i, GroupKey<T>(T(values[i])));
+            }
         }
-        auto value = accessor();
-        if (value.has_value()) {
-            visitor(offset, GroupKey<T>(segcore::get_from_variant<T>(value)));
-        } else {
-            visitor(offset, GroupKey<T>(std::nullopt));
-        }
+        offset += batch.size;
     }
     return true;
 }

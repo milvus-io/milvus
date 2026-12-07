@@ -88,6 +88,23 @@ func (c *Client) ListCollections(ctx context.Context, option ListCollectionOptio
 	return collectionNames, err
 }
 
+// describeCollectionToEntity converts a DescribeCollectionResponse into an
+// entity.Collection.
+func describeCollectionToEntity(resp *milvuspb.DescribeCollectionResponse) *entity.Collection {
+	collection := &entity.Collection{
+		ID:               resp.GetCollectionID(),
+		Schema:           entity.NewSchema().ReadProto(resp.GetSchema()),
+		PhysicalChannels: resp.GetPhysicalChannelNames(),
+		VirtualChannels:  resp.GetVirtualChannelNames(),
+		ConsistencyLevel: entity.ConsistencyLevel(resp.ConsistencyLevel),
+		ShardNum:         resp.GetShardsNum(),
+		Properties:       entity.KvPairsMap(resp.GetProperties()),
+		UpdateTimestamp:  resp.GetUpdateTimestamp(),
+	}
+	collection.Name = collection.Schema.CollectionName
+	return collection
+}
+
 func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollectionOption, callOptions ...grpc.CallOption) (collection *entity.Collection, err error) {
 	req := option.Request()
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -97,21 +114,65 @@ func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollecti
 			return err
 		}
 
-		collection = &entity.Collection{
-			ID:               resp.GetCollectionID(),
-			Schema:           entity.NewSchema().ReadProto(resp.GetSchema()),
-			PhysicalChannels: resp.GetPhysicalChannelNames(),
-			VirtualChannels:  resp.GetVirtualChannelNames(),
-			ConsistencyLevel: entity.ConsistencyLevel(resp.ConsistencyLevel),
-			ShardNum:         resp.GetShardsNum(),
-			Properties:       entity.KvPairsMap(resp.GetProperties()),
-			UpdateTimestamp:  resp.GetUpdateTimestamp(),
-		}
-		collection.Name = collection.Schema.CollectionName
+		collection = describeCollectionToEntity(resp)
 		return nil
 	})
 
 	return collection, err
+}
+
+// BatchDescribeCollections describes multiple collections in one call, matching
+// the C++ SDK's BatchDescribeCollections. The database is carried by the
+// client's dbname metadata header. If any requested collection fails to
+// describe, its per-item error is returned (preserving its code); collections
+// described before the failure are returned alongside the error.
+func (c *Client) BatchDescribeCollections(ctx context.Context, option BatchDescribeCollectionsOption, callOptions ...grpc.CallOption) ([]*entity.Collection, error) {
+	req := option.Request()
+
+	var collections []*entity.Collection
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.BatchDescribeCollection(ctx, req, callOptions...)
+		if err = merr.CheckRPCCall(resp, err); err != nil {
+			return err
+		}
+		for _, r := range resp.GetResponses() {
+			// Each sub-response carries its own Status: a per-item failure (e.g.
+			// one requested collection does not exist) surfaces as its own error
+			// instead of being silently converted into a stub entity.Collection.
+			if st := r.GetStatus(); !merr.Ok(st) {
+				return merr.Error(st)
+			}
+			collections = append(collections, describeCollectionToEntity(r))
+		}
+		return nil
+	})
+	return collections, err
+}
+
+// AlterCollectionFunction alters a collection function, matching pymilvus's
+// alter_collection_function and the C++/Java SDKs.
+func (c *Client) AlterCollectionFunction(ctx context.Context, opt AlterCollectionFunctionOption, callOpts ...grpc.CallOption) error {
+	if opt == nil {
+		return merr.WrapErrParameterMissingMsg("alter collection function option is nil")
+	}
+	if err := opt.Validate(); err != nil {
+		return err
+	}
+	req := opt.Request()
+	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.AlterCollectionFunction(ctx, req, callOpts...)
+		return merr.CheckRPCCall(resp, err)
+	})
+}
+
+// DropCollectionFieldProperties drops properties from a collection field,
+// matching pymilvus's drop_collection_field_properties and the C++/Java SDKs.
+func (c *Client) DropCollectionFieldProperties(ctx context.Context, opt DropCollectionFieldPropertiesOption, callOpts ...grpc.CallOption) error {
+	req := opt.Request()
+	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.AlterCollectionField(ctx, req, callOpts...)
+		return merr.CheckRPCCall(resp, err)
+	})
 }
 
 func (c *Client) HasCollection(ctx context.Context, option HasCollectionOption, callOptions ...grpc.CallOption) (has bool, err error) {
@@ -134,55 +195,118 @@ func (c *Client) HasCollection(ctx context.Context, option HasCollectionOption, 
 
 func (c *Client) DropCollection(ctx context.Context, option DropCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DropCollection(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	// the collection may be re-created with a different schema, evict both
+	// the schema cache and the stale write timestamp
+	key := newCollectionCacheKey(db, req.GetCollectionName())
+	c.collCache.Evict(key)
+	c.collCache.EvictWriteTs(key)
+	return nil
 }
 
 func (c *Client) TruncateCollection(ctx context.Context, option TruncateCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
-	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
+
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.TruncateCollection(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
+	if err != nil {
+		return err
+	}
+	// truncate removes all rows; the cached write timestamp points at data
+	// that no longer exists, so clear it to avoid a stale session read
+	// watermark. the schema is unchanged by truncate, so it stays cached.
+	c.collCache.EvictWriteTs(newCollectionCacheKey(db, req.GetCollectionName()))
+	return nil
 }
 
 func (c *Client) RenameCollection(ctx context.Context, option RenameCollectionOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 
-	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.RenameCollection(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
+	if err != nil {
+		return err
+	}
+	// the old name no longer exists and the new name may carry a stale
+	// schema from a previously cached collection, so evict both; the write
+	// timestamp is migrated to the new name because rename keeps the same
+	// write timeline
+	oldKey := newCollectionCacheKey(db, req.GetOldName())
+	newKey := newCollectionCacheKey(db, req.GetNewName())
+	c.collCache.Evict(oldKey)
+	c.collCache.Evict(newKey)
+	c.collCache.RenameWriteTs(oldKey, newKey)
+	return nil
 }
 
 func (c *Client) AlterCollectionProperties(ctx context.Context, option AlterCollectionPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 
-	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterCollection(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
+	if err != nil {
+		return err
+	}
+	c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
+	return nil
 }
 
 func (c *Client) DropCollectionProperties(ctx context.Context, option DropCollectionPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 
-	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterCollection(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
+	if err != nil {
+		return err
+	}
+	c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
+	return nil
 }
 
 func (c *Client) AlterCollectionFieldProperty(ctx context.Context, option AlterCollectionFieldPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := option.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 
-	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterCollectionField(ctx, req, callOptions...)
 		return merr.CheckRPCCall(resp, err)
 	})
+	if err != nil {
+		return err
+	}
+	c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
+	return nil
 }
 
 func (c *Client) GetCollectionStats(ctx context.Context, opt GetCollectionOption) (map[string]string, error) {
@@ -202,6 +326,9 @@ func (c *Client) GetCollectionStats(ctx context.Context, opt GetCollectionOption
 }
 
 func (c *Client) alterCollectionSchemaRequest(ctx context.Context, req *milvuspb.AlterCollectionSchemaRequest, callOpts ...grpc.CallOption) error {
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AlterCollectionSchema(ctx, req, callOpts...)
 		if resp == nil || resp.GetAlterStatus() == nil {
@@ -210,7 +337,7 @@ func (c *Client) alterCollectionSchemaRequest(ctx context.Context, req *milvuspb
 		if err := merr.CheckRPCCall(resp.GetAlterStatus(), err); err != nil {
 			return err
 		}
-		c.collCache.Evict(req.GetCollectionName())
+		c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
 		return nil
 	})
 }
@@ -262,12 +389,13 @@ func (c *Client) AddCollectionField(ctx context.Context, opt AddCollectionFieldO
 		return err
 	}
 
+	db := c.getCurrentDB()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AddCollectionField(ctx, req, callOpts...)
 		if err := merr.CheckRPCCall(resp, err); err != nil {
 			return err
 		}
-		c.collCache.Evict(req.GetCollectionName())
+		c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
 		return nil
 	})
 }
@@ -294,10 +422,17 @@ func (c *Client) AddCollectionStructField(ctx context.Context, opt AddCollection
 	}
 
 	req := opt.Request()
+	// capture the database before the RPC so a concurrent UseDatabase cannot
+	// move the cache eviction to the wrong (database, collection) key
+	db := c.getCurrentDB()
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.AddCollectionStructField(ctx, req, callOpts...)
 		return merr.CheckRPCCall(resp, err)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	c.collCache.Evict(newCollectionCacheKey(db, req.GetCollectionName()))
+	return nil
 }

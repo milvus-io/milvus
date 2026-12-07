@@ -19,8 +19,6 @@ package querynodev2
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,7 +29,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"gopkg.in/yaml.v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -171,14 +168,18 @@ func (suite *QueryNodeSuite) TestInit_QueryHook() {
 	suite.node.queryHook = mockHook
 	suite.node.handleQueryHookEvent()
 
-	configPath := "../../configs/milvus.yaml"
-	origConfig, err := os.ReadFile(configPath)
-	suite.Require().NoError(err)
+	// Drive the create, update and delete cases through Save and Remove. Their
+	// runtime config events reach the same hook callbacks synchronously,
+	// without rewriting configs/milvus.yaml (which other test packages read) or
+	// relying on the background file refresh, which test builds do not run.
+	pt := paramtable.Get()
+	tuningKey := pt.AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix + "1238"
+	searchKey := pt.AutoIndexConfig.AutoIndexSearchConfig.Key
 	suite.T().Cleanup(func() {
-		os.WriteFile(configPath, origConfig, 0o600) //nolint:gosec // configPath is a hardcoded test path
+		pt.Reset(tuningKey)
+		pt.Reset(searchKey)
 	})
 
-	yamlWriter := newYamlConfigWriter(configPath)
 	var x1, x2, x3 int32
 	suite.Equal(atomic.LoadInt32(&x1), int32(0))
 	suite.Equal(atomic.LoadInt32(&x2), int32(0))
@@ -189,42 +190,37 @@ func (suite *QueryNodeSuite) TestInit_QueryHook() {
 	}).Return(nil)
 
 	// create tuning conf
-	yamlWriter.set("autoIndex.params.tuning.1238", "xxxx")
-	yamlWriter.writeConfig()
+	pt.Save(tuningKey, "xxxx")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x1) == int32(6)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 
 	mockHook.EXPECT().Init(mock.Anything).Run(func(params string) {
 		atomic.StoreInt32(&x2, 5)
 	}).Return(nil)
-	yamlWriter.set("autoIndex.params.search", "aaaa")
-	yamlWriter.writeConfig()
+	pt.Save(searchKey, "aaaa")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x2) == int32(5)
-	}, 20*time.Second, time.Second)
-	yamlWriter.set("autoIndex.params.search", "")
-	yamlWriter.writeConfig()
+	}, 20*time.Second, 10*time.Millisecond)
+	pt.Save(searchKey, "")
 
 	atomic.StoreInt32(&x1, 0)
 	suite.Equal(atomic.LoadInt32(&x1), int32(0))
 	// update tuning conf
-	yamlWriter.set("autoIndex.params.tuning.1238", "yyyy")
-	yamlWriter.writeConfig()
+	pt.Save(tuningKey, "yyyy")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x1) == int32(6)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 
 	mockHook.EXPECT().DeleteTuningConfig(mock.Anything).Run(func(params string) {
 		atomic.StoreInt32(&x3, 7)
 	}).Return(nil)
 
 	// delete tuning conf
-	yamlWriter.set("autoIndex.params.tuning", "")
-	yamlWriter.writeConfig()
+	pt.Remove(tuningKey)
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x3) == int32(7)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 }
 
 func (suite *QueryNodeSuite) TestStop() {
@@ -275,38 +271,36 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}
 
 	// No other node registered — should return false.
-	hasOther, err := node.hasOtherActiveQueryNode()
+	hasOther, err := node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// Another active node exists — should return true.
 	suite.putQueryNodeSession(metaRoot, 99999, false, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Only stopping node exists — should return false.
 	suite.putQueryNodeSession(metaRoot, 99999, true, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// An active query node embedded in a streaming node means the cluster is still serving.
 	suite.putQueryNodeSession(metaRoot, 99998, false, map[string]string{sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1"})
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Context cancellation is an unknown answer, not "no active node".
 	canceledCtx, cancel := context.WithCancel(node.ctx)
 	cancel()
-	node.ctx = canceledCtx
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(canceledCtx)
 	suite.Error(err)
 	suite.False(hasOther)
 
 	// A lookup error is returned at once; the migrate loop retries on its next tick.
-	node.ctx = context.Background()
 	attempts := 0
 	patch := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, _ string) (map[string]*sessionutil.Session, int64, error) {
 		attempts++
@@ -314,7 +308,7 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}).Build()
 	defer patch.UnPatch()
 
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.Error(err)
 	suite.False(hasOther)
 	suite.Equal(1, attempts)
@@ -480,7 +474,7 @@ func TestResizeThreadPools(t *testing.T) {
 func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	node := &QueryNode{}
+	node := &QueryNode{ctx: t.Context()}
 
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
 
@@ -504,60 +498,20 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 		pt.Save(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "1048576")
 	})
 	assert.NotPanics(t, func() {
-		pt.Save(pt.CommonCfg.LoadTransientBudgetBytes.Key, "67108864")
+		pt.Save(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key, "67108864")
 	})
-	pt.Reset(pt.CommonCfg.LoadTransientBudgetBytes.Key)
+	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
+
+	var cellTarget int64
+	updateCellTarget := mockey.Mock(initcore.UpdateLoadFieldDataCellTargetSizeBytes).To(func(bytes int64) {
+		cellTarget = bytes
+	}).Build()
+	defer updateCellTarget.UnPatch()
+	defer pt.Reset(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key)
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key, "8388608"))
+	assert.EqualValues(t, 8388608, cellTarget)
 }
 
 func TestQueryNode(t *testing.T) {
 	suite.Run(t, new(QueryNodeSuite))
-}
-
-// yamlConfigWriter is a minimal viper replacement for test config manipulation.
-type yamlConfigWriter struct {
-	path string
-	data map[string]interface{}
-}
-
-func newYamlConfigWriter(path string) *yamlConfigWriter {
-	w := &yamlConfigWriter{path: path}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		panic(err)
-	}
-	w.data = make(map[string]interface{})
-	if err := yaml.Unmarshal(raw, &w.data); err != nil {
-		panic(err)
-	}
-	return w
-}
-
-func (w *yamlConfigWriter) set(key string, value interface{}) {
-	parts := strings.Split(key, ".")
-	m := w.data
-	for _, p := range parts[:len(parts)-1] {
-		child, ok := m[p]
-		if !ok {
-			child = make(map[string]interface{})
-			m[p] = child
-		}
-		if cm, ok := child.(map[string]interface{}); ok {
-			m = cm
-		} else {
-			nm := make(map[string]interface{})
-			m[p] = nm
-			m = nm
-		}
-	}
-	m[parts[len(parts)-1]] = value
-}
-
-func (w *yamlConfigWriter) writeConfig() {
-	out, err := yaml.Marshal(w.data)
-	if err != nil {
-		panic(err)
-	}
-	if err := os.WriteFile(w.path, out, 0o600); err != nil {
-		panic(err)
-	}
 }

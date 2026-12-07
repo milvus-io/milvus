@@ -196,7 +196,7 @@ func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.Im
 	if s == nil {
 		return nil
 	}
-	return walview.ForEachSegmentInsertMessage(raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachSegmentInsertMessage(ctx, raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
 		return s.applyInsert(ctx, insert)
 	})
 }
@@ -226,7 +226,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 	if s.collection == nil {
 		return nil
 	}
-	request, err := walview.MaterializeInsertRequest(s.encodingSchema, insert)
+	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
 	if err != nil {
 		return err
 	}
@@ -498,13 +498,6 @@ func repeatedTimeTicks(timeTick uint64, n int) []typeutil.Timestamp {
 	return timestamps
 }
 
-func deleteTimestampsFromRequest(timeTick uint64, request *msgpb.DeleteRequest) []typeutil.Timestamp {
-	if request == nil {
-		return nil
-	}
-	return repeatedTimeTicks(timeTick, primaryKeyCount(request.GetPrimaryKeys()))
-}
-
 func deleteTimestampsFromTransformLogBlock(timeTick uint64, block *streamingpb.TransformDeleteBlock) []typeutil.Timestamp {
 	if block == nil {
 		return nil
@@ -523,7 +516,16 @@ func insertTimestampsFromRequest(timeTick uint64, request *msgpb.InsertRequest) 
 	if rowCount == 0 {
 		rowCount = len(request.GetTimestamps())
 	}
-	return repeatedTimeTicks(timeTick, rowCount)
+	// MaterializeInsertRequest returns owned execution metadata. Reuse its
+	// timestamps, but still replace their values with the final Commit TimeTick.
+	timestamps := request.GetTimestamps()
+	if len(timestamps) != rowCount {
+		return repeatedTimeTicks(timeTick, rowCount)
+	}
+	for i := range timestamps {
+		timestamps[i] = timeTick
+	}
+	return timestamps
 }
 
 func primaryKeyCount(ids *schemapb.IDs) int {

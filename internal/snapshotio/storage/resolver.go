@@ -54,13 +54,27 @@ func InstanceConfigFromParamtable(params *paramtable.ComponentParam) *objectstor
 	return cfg
 }
 
-// ValidateInstanceSnapshotImportURI binds a public metadata URI to the client
-// that Import actually uses when external_spec is absent. Matching references
-// against the metadata URI alone is insufficient: both could name another
-// endpoint while ChunkManager still reads the instance's same-named objects.
-// Do not apply this admission check to shared readers or persisted task paths.
+// ValidateInstanceSnapshotImportURI binds a public metadata URI or
+// bucket-relative object key to the client that Import actually uses when
+// external_spec is absent. Matching references against the metadata URI alone
+// is insufficient: both could name another endpoint while ChunkManager still
+// reads the instance's same-named objects. A bare object key carries no bucket
+// or endpoint authority, so each cluster resolves it against its own configured
+// remote bucket while still enforcing remote-instance admission and canonical
+// bundle key shape. Do not apply this admission check to shared readers or
+// persisted task paths.
 func ValidateInstanceSnapshotImportURI(instanceCfg *objectstorage.Config, metadataURI string) error {
-	resolved, err := resolveForeignStorageConfig(instanceCfg, DirectionRestore, metadataURI, "")
+	trimmed := strings.TrimSpace(metadataURI)
+	if !hasURITransportScheme(trimmed) {
+		if instanceCfg == nil {
+			return merr.WrapErrParameterInvalidMsg("instance storage config is nil")
+		}
+		if !isRemoteInstanceConfig(instanceCfg) {
+			return merr.WrapErrServiceInternal(unsupportedServerSideCopyMessage)
+		}
+		return validateSnapshotBareMetadataKey(trimmed)
+	}
+	resolved, err := resolveForeignStorageConfig(instanceCfg, DirectionRestore, trimmed, "")
 	if err != nil {
 		return err
 	}
@@ -511,4 +525,34 @@ func azureEndpointCloudSuffix(cfg *objectstorage.Config) string {
 		return endpoint[i+len(".blob."):]
 	}
 	return ""
+}
+
+// StorageConfigFromInstance captures the source configuration sent to export workers.
+func StorageConfigFromInstance(params *paramtable.ComponentParam) *indexpb.StorageConfig {
+	return storageConfigFromObjectConfig(InstanceConfigFromParamtable(params), params.CommonCfg.StorageType.GetValue())
+}
+
+func ObjectStorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
+	cfg := objectstorage.NewDefaultConfig()
+	if config == nil {
+		return cfg
+	}
+
+	cfg.Address = config.GetAddress()
+	cfg.BucketName = config.GetBucketName()
+	cfg.AccessKeyID = config.GetAccessKeyID()
+	cfg.SecretAccessKeyID = config.GetSecretAccessKey()
+	cfg.UseSSL = config.GetUseSSL()
+	cfg.SslCACert = config.GetSslCACert()
+	cfg.SslTLSMinVersion = config.GetSslTlsMinVersion()
+	cfg.CreateBucket = true
+	cfg.RootPath = config.GetRootPath()
+	cfg.UseIAM = config.GetUseIAM()
+	cfg.CloudProvider = config.GetCloudProvider()
+	cfg.IAMEndpoint = config.GetIAMEndpoint()
+	cfg.UseVirtualHost = config.GetUseVirtualHost()
+	cfg.Region = config.GetRegion()
+	cfg.RequestTimeoutMs = config.GetRequestTimeoutMs()
+	cfg.GcpCredentialJSON = config.GetGcpCredentialJSON()
+	return cfg
 }

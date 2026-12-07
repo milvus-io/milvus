@@ -31,12 +31,14 @@
 #include "common/Common.h"
 #include "common/Tracer.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "segcore/memory_planner.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
 
 std::once_flag traceFlag;
@@ -141,13 +143,35 @@ SetExprResCacheEnable(bool val) {
     milvus::exec::ExprResCacheManager::SetEnabled(val);
 }
 
+bool
+SetExprResCacheSingleFlightConfig(bool enabled,
+                                  int64_t max_wait_ms,
+                                  int64_t max_flights,
+                                  int64_t max_waiters,
+                                  int64_t max_waiters_per_key) {
+    try {
+        milvus::exec::ExprCacheFlightConfig config;
+        config.enabled = enabled;
+        config.max_wait_ms = max_wait_ms;
+        config.max_flights = max_flights > 0 ? max_flights : 0;
+        config.max_waiters = max_waiters > 0 ? max_waiters : 0;
+        config.max_waiters_per_key =
+            max_waiters_per_key > 0 ? max_waiters_per_key : 0;
+        return milvus::exec::ExprResCacheManager::Instance()
+            .Flights()
+            .Configure(config);
+    } catch (...) {
+        // Never unwind across C; the caller reports a failed configuration.
+        return false;
+    }
+}
+
 void
 SetExprResCacheConfig(const char* mode,
                       const char* disk_base_path,
                       int64_t materialization_max_bytes,
                       int64_t mem_max_bytes,
                       bool compression_enabled,
-                      bool mem_enable_growing,
                       int32_t admission_threshold,
                       int64_t mem_min_eval_duration_us,
                       int64_t disk_max_bytes,
@@ -182,7 +206,6 @@ SetExprResCacheConfig(const char* mode,
         static_cast<size_t>(materialization_max_bytes);
     config.mem_max_bytes = static_cast<size_t>(mem_max_bytes);
     config.compression_enabled = compression_enabled;
-    config.mem_enable_growing = mem_enable_growing;
     if (admission_threshold < 1) {
         admission_threshold = 1;
     } else if (admission_threshold > 255) {
@@ -229,15 +252,14 @@ UpdateArrowIOThreadPoolMetrics() {
 }
 
 void
-SetStorageV2CellTargetSizeBytes(int64_t bytes) {
+SetLoadFieldDataCellTargetSizeBytes(int64_t bytes) {
     milvus::segcore::storagev2translator::SetCellTargetSizeBytes(bytes);
 }
 
 CStatus
-SetStorageV2AsyncLoadEnabled(const bool enabled) {
+SetLoadAsyncReadEnabled(const bool enabled) {
     try {
-        milvus::segcore::storagev2translator::SetStorageV2AsyncLoadEnabled(
-            enabled);
+        milvus::storage::SetLoadAsyncReadEnabled(enabled);
         return milvus::SuccessCStatus();
     } catch (const std::exception& error) {
         return milvus::FailureCStatus(&error);
@@ -248,7 +270,7 @@ SetStorageV2AsyncLoadEnabled(const bool enabled) {
 }
 
 CStatus
-SetStorageV2AsyncLoadThreadPoolSize(const int threads) {
+SetLoadExecutorThreads(const int threads) {
     try {
         milvus::storage::SetAsyncLoadThreadPoolSize(threads);
         return milvus::SuccessCStatus();
@@ -260,21 +282,29 @@ SetStorageV2AsyncLoadThreadPoolSize(const int threads) {
     }
 }
 
+void
+SetLoadSequenceQueueEnabled(bool enabled) {
+    milvus::storage::SetLoadSequenceQueueEnabled(enabled);
+}
+
+void
+SetLoadSchedulingWeights(int urgent, int high, int low) {
+    milvus::storage::SetLoadSchedulingWeights(urgent, high, low);
+}
+
 int
-GetStorageV2AsyncLoadThreadPoolSize() {
+GetLoadExecutorThreads() {
     return milvus::storage::GetAsyncLoadThreadPoolSize();
 }
 
 void
-SetStorageV2AsyncLoadReadWindowSizeBytes(const int64_t bytes) {
-    milvus::segcore::storagev2translator::
-        SetStorageV2AsyncLoadReadWindowSizeBytes(bytes);
+SetLoadFieldDataReadWindowSizeBytes(const int64_t bytes) {
+    milvus::storage::SetLoadFieldDataReadWindowSizeBytes(bytes);
 }
 
 int64_t
-GetStorageV2AsyncLoadReadWindowSizeBytes() {
-    return milvus::segcore::storagev2translator::
-        StorageV2AsyncLoadReadWindowSizeBytes();
+GetLoadFieldDataReadWindowSizeBytes() {
+    return milvus::storage::LoadFieldDataReadWindowSizeBytes();
 }
 
 void

@@ -245,14 +245,16 @@ func TestMeta_Basic(t *testing.T) {
 		// comparing the argument against the result would compare an object
 		// with itself and pass whatever the store did. Assert against
 		// independently-built expectations instead.
-		collInfo.Properties = map[string]string{
-			common.CollectionTTLConfigKey: "3600",
+		collInfo.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "3600"},
 		}
 		meta.AddCollection(collInfo)
 		ret = meta.GetCollection(collInfo.ID)
 		require.NotNil(t, ret)
 		assert.Equal(t, collInfo.ID, ret.ID)
-		assert.Equal(t, "3600", ret.Properties[common.CollectionTTLConfigKey])
+		ttl, ok := common.GetStringValue(ret.Properties, common.CollectionTTLConfigKey)
+		assert.True(t, ok)
+		assert.Equal(t, "3600", ttl)
 		assert.Empty(t, ret.StartPositions)
 
 		// A re-add must replace the entry wholesale, not merge into it.
@@ -2190,7 +2192,7 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 	)
 
 	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	channel1Entered := make(chan struct{})
 	releaseChannel1 := make(chan struct{})
 	channel2Entered := make(chan struct{})
@@ -2273,7 +2275,7 @@ func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *tes
 	const channel = "channel-1"
 
 	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	batchEntered := make(chan struct{})
 	releaseBatch := make(chan struct{})
 	singleEntered := make(chan struct{})
@@ -2512,7 +2514,7 @@ func TestChannelCP(t *testing.T) {
 func Test_meta_GcConfirm(t *testing.T) {
 	m := &Meta{}
 	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	m.Catalog = catalog
 	m.MetaStore = metacache.NewMetaStore(catalog)
 

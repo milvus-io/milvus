@@ -359,7 +359,7 @@ Loaded → Release
 partition/field/index requirements and replica constraints. Index DDL publishes
 new versions for loaded collections. QueryViews retain exact LoadInfo references
 through final cleanup; recovery rebuilds those references before history GC.
-Release withdraws placement intent, drains reconciliation and all Views, then
+Release withdraws placement intent, requests teardown on resident shard managers and waits for final removal, then
 deletes every LoadInfo version. Legacy metadata migration and physical-object
 GC remain separate concerns.
 
@@ -485,8 +485,9 @@ Target changes:
 The current [TransformLog adaptor](../wal/transform_log.md) wraps WALSummary
 reads. Local SN bootstrap uses bounded replay; subsequent SN events arrive via
 the VChannel live path. The local unbounded mode has scoped notifications, but
-remote QN subscriptions use the same adaptor. The advancing retention frontier
-remains deferred; see [Transform subscriptions](pure_transform_subscription.md).
+remote QN subscriptions use the same adaptor. Summary GC pulls the oldest
+retained DataView frontier from Coord on each round; see
+[Transform subscriptions](pure_transform_subscription.md).
 
 The following describes the target pure-delete consumption options; the current
 QN path uses ordered TransformLog replay and per-segment application:
@@ -570,3 +571,5 @@ Feedback does not drive QueryView state machines or preparation priority.
 statistics references, SN resource readiness and shared ownership, and per-worker
 Plan selections. Scalar and vector clustering pruning run on SN during Phase 1;
 QN applies the recorded selection before acquiring execution handles.
+
+- [QueryView 准备优先级](query_view_preparation_priority.md)：基于 ViewFeedback 创建固定分值并传给 QN/SN 待执行任务。

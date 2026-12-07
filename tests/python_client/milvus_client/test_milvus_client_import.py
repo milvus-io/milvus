@@ -1008,6 +1008,77 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
             check_items={"exp_res": []},
         )
 
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("file_format", ["json", "csv", "parquet"])
+    def test_import_collection_without_vector_preserves_rows(self, file_format, upload_import_file, tmp_path):
+        """
+        target: bulk import into a collection that has no vector field
+        method: import scalar rows, load with no index, then count and query
+        expected: the job completes and every imported row is returned unchanged
+        """
+        client = self._client()
+        collection_name = cf.gen_unique_str("import_without_vector")
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("age", DataType.INT32)
+        schema.add_field("name", DataType.VARCHAR, max_length=64)
+        self.create_collection(client, collection_name, schema=schema)
+        rows = [{"id": i, "age": i % 100, "name": f"name_{i}"} for i in range(200)]
+        path = tmp_path / f"without_vector.{file_format}"
+        self._write_rows(path, rows, pa.schema([("id", pa.int64()), ("age", pa.int32()), ("name", pa.string())]))
+        self._import_and_wait(
+            collection_name, [[upload_import_file(path)]], {"sep": "|"} if file_format == "csv" else {}
+        )
+
+        # No index of any kind is needed to load.
+        self.load_collection(client, collection_name)
+        self.query(
+            client,
+            collection_name,
+            filter="id >= 0",
+            output_fields=["id", "age", "name"],
+            consistency_level="Strong",
+            check_task=CheckTasks.check_query_results,
+            check_items={"exp_res": rows, "pk_name": "id"},
+        )
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("file_format", ["json", "csv", "parquet"])
+    def test_import_collection_without_vector_rejects_file_with_no_field(
+        self, file_format, upload_import_file, tmp_path
+    ):
+        """
+        target: an import file that provides none of the fields of a collection without a vector field
+        method: every field is optional for import (autoID primary key, nullable scalar); import a file
+                whose only column is not in the schema
+        expected: the job fails instead of running forever, and no row becomes visible
+        """
+        client = self._client()
+        collection_name = cf.gen_unique_str("import_without_vector_no_field")
+        schema = self.create_schema(client, auto_id=True, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True, auto_id=True)
+        schema.add_field("name", DataType.VARCHAR, max_length=64, nullable=True)
+        self.create_collection(client, collection_name, schema=schema)
+        path = tmp_path / f"no_field.{file_format}"
+        self._write_rows(path, [{"unrelated": i} for i in range(10)], pa.schema([("unrelated", pa.int64())]))
+        progress = self._import_and_wait(
+            collection_name,
+            [[upload_import_file(path)]],
+            {"sep": "|"} if file_format == "csv" else {},
+            expected_state="Failed",
+        )
+        assert "no field of the collection" in progress.get("reason", ""), progress
+        self.load_collection(client, collection_name)
+        self.query(
+            client,
+            collection_name,
+            filter="id >= 0",
+            output_fields=["id"],
+            consistency_level="Strong",
+            check_task=CheckTasks.check_query_results,
+            check_items={"exp_res": []},
+        )
+
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("file_format", ["parquet", "numpy"])
     @pytest.mark.parametrize("vector_type", [DataType.FLOAT16_VECTOR, DataType.BFLOAT16_VECTOR], ids=["fp16", "bf16"])
@@ -1360,3 +1431,135 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
             search_params={"metric_type": "L2" if vector_type == DataType.FLOAT_VECTOR else "IP", "params": {}},
         )[0][0]
         assert {hit["id"] for hit in hits} == {row["id"] for row in new_rows if row["added_vector"] is not None}
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("with_valid_group", [False, True], ids=["misnamed_group", "mixed_groups"])
+    def test_import_numpy_rejects_group_without_matching_fields(self, with_valid_group, upload_import_file, tmp_path):
+        """
+        target: reject a NumPy group with no filenames matching required fields
+        method: submit misnamed columns alone or alongside a correctly named group, then retry with correct names
+        expected: the bad job fails without publishing rows, and the corrected job imports every row
+        case: IV3-FN-21 SC-03/SC-12 (milvus-io/milvus#55150)
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=8)
+        self._create_data_collection(client, collection_name, schema)
+        existing = [{"id": 100, "vector": [100.0] * 8}]
+        self.insert(client, collection_name, existing)
+
+        rows = [{"id": i, "vector": [float(i)] * 8} for i in range(1, 5)]
+        columns = (
+            ("id", "wrong_id", np.asarray([row["id"] for row in rows], dtype=np.int64)),
+            ("vector", "wrong_vector", np.asarray([row["vector"] for row in rows], dtype=np.float32)),
+        )
+        bad_group, corrected_group = [], []
+        for field, wrong_name, values in columns:
+            bad_path = tmp_path / f"{wrong_name}.npy"
+            corrected_path = tmp_path / f"{field}.npy"
+            np.save(bad_path, values[:2], allow_pickle=False)
+            np.save(corrected_path, values[:2], allow_pickle=False)
+            bad_group.append(upload_import_file(bad_path))
+            corrected_group.append(upload_import_file(corrected_path))
+
+        extra_groups = []
+        if with_valid_group:
+            valid_dir = tmp_path / "valid"
+            valid_dir.mkdir()
+            valid_group = []
+            for field, _, values in columns:
+                path = valid_dir / f"{field}.npy"
+                np.save(path, values[2:], allow_pickle=False)
+                valid_group.append(upload_import_file(path))
+            extra_groups.append(valid_group)
+
+        failed = self._import_and_wait(collection_name, [*extra_groups, bad_group], expected_state="Failed")
+        assert "no file for field:" in failed.get("reason", "").lower(), failed
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)
+
+        imported = self._import_and_wait(collection_name, [*extra_groups, corrected_group])
+        expected = rows if with_valid_group else rows[:2]
+        assert imported["importedRows"] == imported["totalRows"] == len(expected), imported
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing + expected)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize(
+        "invalid_input, expected_reason",
+        [
+            ("numpy_missing_vector", "no file for field: vector"),
+            ("numpy_scalar_arrays", "expected shape"),
+            ("numpy_wrong_dimension", "expected dim"),
+            ("numpy_wrong_dtype", "expected element type"),
+            ("parquet_missing_fields", "not in arrow schema"),
+            ("parquet_wrong_type", "type mis-match"),
+        ],
+    )
+    def test_import_validates_schema_before_zero_row_completion(
+        self, invalid_input, expected_reason, upload_import_file, tmp_path
+    ):
+        """
+        target: validate schema even if columnar metadata yields a zero row count
+        method: submit invalid NumPy or Parquet input, then import a schema-compatible empty file set
+        expected: invalid input fails for the schema error; valid empty input completes without adding rows
+        case: IV3-FN-21 SC-12 (zero-row validation)
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=8)
+        self._create_data_collection(client, collection_name, schema)
+        existing = [{"id": 100, "vector": [100.0] * 8}]
+        self.insert(client, collection_name, existing)
+
+        if invalid_input.startswith("parquet"):
+            bad = tmp_path / "invalid.parquet"
+            good = tmp_path / "empty.parquet"
+            bad_schema = (
+                pa.schema([("wrong_id", pa.int64()), ("wrong_vector", pa.list_(pa.float32()))])
+                if invalid_input == "parquet_missing_fields"
+                else pa.schema([("id", pa.string()), ("vector", pa.list_(pa.float32()))])
+            )
+            self._write_rows(bad, [], bad_schema)
+            self._write_rows(good, [], pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32()))]))
+            bad_group = [upload_import_file(bad)]
+            valid_group = [upload_import_file(good)]
+        else:
+            bad_dir = tmp_path / "bad"
+            bad_dir.mkdir()
+            ids = np.empty(0, dtype=np.int64)
+            vectors = np.empty((0, 8), dtype=np.float32)
+            if invalid_input == "numpy_scalar_arrays":
+                bad_ids = np.array(1, dtype=np.int64)
+            elif invalid_input == "numpy_wrong_dtype":
+                bad_ids = np.empty(0, dtype=np.float32)
+            else:
+                bad_ids = ids
+            np.save(bad_dir / "id.npy", bad_ids, allow_pickle=False)
+            bad_group = [upload_import_file(bad_dir / "id.npy")]
+            if invalid_input != "numpy_missing_vector":
+                if invalid_input == "numpy_scalar_arrays":
+                    bad_vectors = np.array(1, dtype=np.float32)
+                elif invalid_input == "numpy_wrong_dimension":
+                    bad_vectors = np.empty((0, 7), dtype=np.float32)
+                else:
+                    bad_vectors = vectors
+                np.save(bad_dir / "vector.npy", bad_vectors, allow_pickle=False)
+                bad_group.append(upload_import_file(bad_dir / "vector.npy"))
+            np.save(tmp_path / "id.npy", ids, allow_pickle=False)
+            np.save(tmp_path / "vector.npy", vectors, allow_pickle=False)
+            valid_group = [upload_import_file(tmp_path / "id.npy"), upload_import_file(tmp_path / "vector.npy")]
+
+        failed = self._import_and_wait(collection_name, [bad_group], expected_state="Failed")
+        assert expected_reason in failed.get("reason", "").lower(), failed
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)
+
+        imported = self._import_and_wait(collection_name, [valid_group])
+        assert imported["importedRows"] == imported["totalRows"] == 0, imported
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)

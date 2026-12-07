@@ -2,7 +2,6 @@ package dml
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strconv"
 	"sync"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/featureusage"
@@ -138,150 +136,17 @@ func (dt *DeleteTask) PostExecute(ctx context.Context) error {
 	return nil
 }
 
-// checkMaxDeleteSize rejects a materialized per-vchannel delete message whose
-// protobuf body exceeds quotaAndLimits.limits.maxDeleteSize.
-func checkMaxDeleteSize(ctx context.Context, size int) error {
-	maxDeleteSize := paramtable.Get().QuotaConfig.MaxDeleteSize.GetAsInt()
-	if maxDeleteSize == -1 || size <= maxDeleteSize {
-		return nil
-	}
-	mlog.Warn(ctx, "materialized delete message exceeds maxDeleteSize",
-		mlog.Int("message size", size),
-		mlog.Int("maxDeleteSize", maxDeleteSize))
-	return merr.WrapErrAsInputError(merr.WrapErrParameterTooLarge(
-		fmt.Sprintf("delete materialized message size %d exceeds maxDeleteSize %d", size, maxDeleteSize)))
-}
-
-func repackDeleteMsgByHash(
-	ctx context.Context,
-	primaryKeys *schemapb.IDs,
-	vChannels []string,
-	idAllocator allocator.Interface,
-	ts uint64,
-	collectionID int64,
-	collectionName string,
-	partitionID int64,
-	partitionName string,
-	dbName string,
-	namespace *string,
-	schema *schemapb.CollectionSchema,
-) (map[uint32][]*msgstream.DeleteMsg, int64, error) {
-	splitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.GetAsBool()
-	maxWALMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
-	var hashValues []uint32
-	// Delete tombstones are PK+timestamp based. Namespace can narrow routing,
-	// but it is not part of the tombstone identity; PKs must stay unique across
-	// namespaces in the same collection.
-	channelID, ok, err := dql.NamespaceShardingChannelID(schema, namespace, vChannels)
-	if err != nil {
-		return nil, 0, err
-	}
-	if ok {
-		size := typeutil.GetSizeOfIDs(primaryKeys)
-		hashValues = make([]uint32, size)
-		for i := 0; i < size; i++ {
-			hashValues[i] = channelID
-		}
-	} else {
-		hashValues, err = typeutil.HashPK2Channels(primaryKeys, vChannels)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-	// Repack delete messages by dmChannel. Proxy keeps the legacy size packing
-	// while splitChunkProxy is enabled; once disabled, one logical tombstone
-	// body is built per hashed channel so StreamingNode can own physical chunking.
-	result := make(map[uint32][]*msgstream.DeleteMsg)
-	lastMessageSize := make(map[uint32]int)
-
-	numRows := int64(0)
-	numMessage := 0
-
-	createMessage := func(key uint32, vchannel string) *msgstream.DeleteMsg {
-		numMessage++
-		lastMessageSize[key] = 0
-		return &msgstream.DeleteMsg{
-			BaseMsg: msgstream.BaseMsg{
-				Ctx: ctx,
-			},
-			DeleteRequest: &msgpb.DeleteRequest{
-				Base: commonpbutil.NewMsgBase(
-					commonpbutil.WithMsgType(commonpb.MsgType_Delete),
-					// msgid of delete msg must be set later
-					// or it will be seen as duplicated msg in mq
-					commonpbutil.WithTimeStamp(ts),
-					commonpbutil.WithSourceID(paramtable.GetNodeID()),
-				),
-				ShardName:      vchannel,
-				CollectionName: collectionName,
-				PartitionName:  partitionName,
-				DbName:         dbName,
-				CollectionID:   collectionID,
-				PartitionID:    partitionID,
-				PrimaryKeys:    &schemapb.IDs{},
-			},
-		}
-	}
-
-	for index, key := range hashValues {
-		vchannel := vChannels[key]
-		msgs, ok := result[key]
-		if !ok {
-			result[key] = make([]*msgstream.DeleteMsg, 1)
-			msgs = result[key]
-			result[key][0] = createMessage(key, vchannel)
-		}
-		curMsg := msgs[len(msgs)-1]
-		size, id := typeutil.GetId(primaryKeys, index)
-		rowSize := 16 + size
-		if splitChunkProxy {
-			if maxWALMessageSize > 0 && rowSize >= maxWALMessageSize {
-				return nil, 0, merr.WrapErrAsInputError(merr.WrapErrParameterTooLarge(
-					fmt.Sprintf("single delete primary key at offset %d is too large to fit in one WAL message", index)))
-			}
-			if maxWALMessageSize > 0 && curMsg.NumRows > 0 && lastMessageSize[key]+rowSize > maxWALMessageSize {
-				curMsg = createMessage(key, vchannel)
-				result[key] = append(result[key], curMsg)
-			}
-		}
-		curMsg.HashValues = append(curMsg.HashValues, hashValues[index])
-		curMsg.Timestamps = append(curMsg.Timestamps, ts)
-
-		typeutil.AppendID(curMsg.PrimaryKeys, id)
-		curMsg.NumRows++
-		lastMessageSize[key] += rowSize
-		numRows++
-	}
-
-	// alloc messageID
-	start, _, err := idAllocator.Alloc(uint32(numMessage))
-	if err != nil {
-		return nil, 0, err
-	}
-
-	cnt := int64(0)
-	maxMessageSize := 0
-	for _, msgs := range result {
-		for _, msg := range msgs {
-			msg.Base.MsgID = start + cnt
-			maxMessageSize = max(maxMessageSize, msg.Size())
-			cnt++
-		}
-	}
-	if err := checkMaxDeleteSize(ctx, maxMessageSize); err != nil {
-		return nil, 0, err
-	}
-	return result, numRows, nil
-}
-
 type DeleteRunner struct {
 	initRequestOnce sync.Once
 	req             *milvuspb.DeleteRequest
 	result          *milvuspb.MutationResult
 	// userPlanIsSimple: the user's filter names primary keys only (delete by ids).
 	userPlanIsSimple bool
-	node             taskmodel.TaskNode
-	metaCache        Cache
+	// readAttempted: a later read attempt runs Init again, which must not count the
+	// request twice.
+	readAttempted bool
+	node          taskmodel.TaskNode
+	metaCache     Cache
 
 	// channel
 	vChannels []vChan
@@ -382,10 +247,16 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 	dr.dbID = db.DBID
 
-	dr.collectionID, err = dr.GetMetaCache().GetCollectionID(ctx, dr.req.GetDbName(), collName)
+	collectionID, err := dr.GetMetaCache().GetCollectionID(ctx, dr.req.GetDbName(), collName)
 	if err != nil {
 		return ErrWithLog(log, "Failed to get collection id", err)
 	}
+	// A retry may refresh the read schema, but a replacement collection is a
+	// different mutation target even when it has the same name.
+	if dr.readAttempted && collectionID != dr.collectionID {
+		return merr.WrapErrCollectionNotFound(dr.collectionID)
+	}
+	dr.collectionID = collectionID
 	colInfo, err := dr.GetMetaCache().GetCollectionInfo(ctx, dr.req.GetDbName(), collName, dr.collectionID)
 	if err != nil {
 		return ErrWithLog(log, "Failed to get collection info", err)
@@ -423,7 +294,9 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dql.RecordExprTemplateFeatures(&exprFeatures, dr.req.GetExprTemplateValues())
+	if !dr.readAttempted {
+		dql.RecordExprTemplateFeatures(&exprFeatures, dr.req.GetExprTemplateValues())
+	}
 	if planparserv2.IsAlwaysTruePlan(userPlan) {
 		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg("delete plan can't be empty or always true : %s", dr.req.GetExpr()))
 	}
@@ -444,6 +317,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 
 	dr.plan.Namespace = dql.NamespaceForPlan(dr.schema.CollectionSchema, dr.req.Namespace)
 	// Set partitionIDs, could be empty if no partition name specified and no partition key
+	dr.partitionIDs = nil
 	partName := dr.req.GetPartitionName()
 	if dql.NamespacePartitionKeyMode(dr.schema.CollectionSchema) && dr.req.Namespace != nil {
 		if len(partName) > 0 {
@@ -512,7 +386,7 @@ func (dr *DeleteRunner) Run(ctx context.Context) error {
 	} else {
 		// if get complex delete expr
 		// need query from querynode before delete
-		err := dr.complexDelete(ctx, dr.plan)
+		err := dr.complexDelete(ctx)
 		if err != nil {
 			mlog.Warn(ctx, "complex delete failed,but delete some data", mlog.Int64("count", dr.result.DeleteCnt), mlog.String("expr", dr.req.GetExpr()))
 			return err
@@ -684,40 +558,18 @@ func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 	}
 }
 
-func (dr *DeleteRunner) complexDelete(ctx context.Context, plan *planpb.PlanNode) error {
+func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
+	if dr.viewQueryClient != nil {
+		return dr.complexDeleteByQueryView(ctx)
+	}
 	rc := timerecord.NewTimeRecorder("QueryStreamDelete")
-	var err error
 
-	_, outputFieldIDs := translatePkOutputFields(dr.schema.CollectionSchema)
-	outputFieldIDs = append(outputFieldIDs, common.TimeStampField)
-	plan.OutputFieldIds = outputFieldIDs
-	if dr.viewQueryClient != nil {
-		// A delete must retrieve every match, without the ordinary query limit.
-		plan.GetQuery().Limit = typeutil.Unlimited
-	}
-
-	// Budget and marshal once before LB fan-out. A roaring plan can be tens of
-	// MiB; marshaling inside each concurrent shard callback would multiply that
-	// transient buffer by shard count and repeat it on retries.
-	serializedPlan, _, err := dql.MarshalPlanWithMembershipFilterSizeLimit(plan, 0)
-	if err != nil {
-		return err
-	}
-	dr.msgID, err = dr.idAllocator.AllocOne()
+	serializedPlan, err := dr.prepareQuery(ctx)
 	if err != nil {
 		return err
 	}
 
-	dr.ts, err = dr.tsoAllocatorIns.AllocOne(ctx)
-	if err != nil {
-		return err
-	}
-
-	if dr.viewQueryClient != nil {
-		return dr.complexDeleteByQueryView(ctx, serializedPlan, outputFieldIDs)
-	}
-
-	exec := dr.getStreamingQueryAndDelteFunc(serializedPlan, outputFieldIDs)
+	exec := dr.getStreamingQueryAndDelteFunc(serializedPlan, dr.plan.GetOutputFieldIds())
 	channelName, useNamespaceChannel, err := dql.NamespaceShardingChannel(dr.schema.CollectionSchema, dr.req.Namespace, dr.vChannels)
 	if err != nil {
 		return err
@@ -750,10 +602,38 @@ func (dr *DeleteRunner) complexDelete(ctx context.Context, plan *planpb.PlanNode
 	return nil
 }
 
-func (dr *DeleteRunner) complexDeleteByQueryView(ctx context.Context, serializedPlan []byte, outputFieldIDs []int64) error {
-	// TODO: use a streaming QueryView interface when available. Materialize the
-	// complete batch before producing any deletes, so query retries have no
-	// write side effects and failed/oversized reads cannot silently delete a prefix.
+// prepareQuery fixes the output fields, serialized plan and snapshot of one read.
+func (dr *DeleteRunner) prepareQuery(ctx context.Context) ([]byte, error) {
+	_, outputFieldIDs := translatePkOutputFields(dr.schema.CollectionSchema)
+	outputFieldIDs = append(outputFieldIDs, common.TimeStampField)
+	dr.plan.OutputFieldIds = outputFieldIDs
+
+	// Budget and marshal once before LB fan-out. A roaring plan can be tens of
+	// MiB; marshaling inside each concurrent shard callback would multiply that
+	// transient buffer by shard count and repeat it on retries.
+	serializedPlan, _, err := dql.MarshalPlanWithMembershipFilterSizeLimit(dr.plan, 0)
+	if err != nil {
+		return nil, err
+	}
+	dr.msgID, err = dr.idAllocator.AllocOne()
+	if err != nil {
+		return nil, err
+	}
+
+	dr.ts, err = dr.tsoAllocatorIns.AllocOne(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return serializedPlan, nil
+}
+
+func (dr *DeleteRunner) queryByView(ctx context.Context) (*queryclient.LegacyQueryResult, error) {
+	// A delete must retrieve every match, without the ordinary query limit.
+	dr.plan.GetQuery().Limit = typeutil.Unlimited
+	serializedPlan, err := dr.prepareQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result, err := dr.viewQueryClient.Legacy().Query(ctx, &queryclient.LegacyQueryRequest{
 		Schema:      dr.schema.CollectionSchema,
 		BarrierMVCC: dr.ts,
@@ -769,7 +649,7 @@ func (dr *DeleteRunner) complexDeleteByQueryView(ctx context.Context, serialized
 			PartitionIDs:       dr.partitionIDs,
 			SchemaVersion:      dr.schema.GetVersion(),
 			SerializedExprPlan: serializedPlan,
-			OutputFieldsId:     outputFieldIDs,
+			OutputFieldsId:     dr.plan.GetOutputFieldIds(),
 			ConsistencyLevel:   dr.req.GetConsistencyLevel(),
 			GuaranteeTimestamp: dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
 			Limit:              typeutil.Unlimited,
@@ -777,7 +657,35 @@ func (dr *DeleteRunner) complexDeleteByQueryView(ctx context.Context, serialized
 		},
 	})
 	if err != nil {
-		return dql.QueryViewLoadError(ctx, dr.node, dr.collectionID, dr.partitionIDs, err)
+		return nil, dql.QueryViewLoadError(ctx, dr.node, dr.collectionID, dr.partitionIDs, err)
+	}
+	return result, nil
+}
+
+func (dr *DeleteRunner) complexDeleteByQueryView(ctx context.Context) error {
+	queryRunner, ok := dr.node.(taskmodel.QueryRunner)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")
+	}
+	// The read is one DQL attempt, so an unloaded collection is loaded first.
+	// TODO: use a streaming QueryView interface when available. Materialize the
+	// complete batch before producing any deletes, so query retries have no
+	// write side effects and failed/oversized reads cannot silently delete a prefix.
+	var result *queryclient.LegacyQueryResult
+	err := queryRunner.RetryRead(ctx, dr.req.GetDbName(), dr.req.GetCollectionName(), func(ctx context.Context) error {
+		if dr.readAttempted {
+			// Refresh the read schema and rebuild the plan for this collection.
+			if err := dr.Init(ctx); err != nil {
+				return err
+			}
+		}
+		dr.readAttempted = true
+		var err error
+		result, err = dr.queryByView(ctx)
+		return err
+	})
+	if err != nil {
+		return err
 	}
 
 	primaryKeys := &schemapb.IDs{}

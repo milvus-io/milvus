@@ -104,7 +104,7 @@ func BenchmarkGrepJSON(b *testing.B) {
 				ExecutionLimits: native.ExecutionLimits{BatchSize: 128, MaxResultBytes: 32 << 20},
 			}
 			runner := segcore.NewGrepSegment(segment)
-			probe, err := runner.ScanGrep(ctx, offsets, request)
+			probe, err := scanGrepOffsets(ctx, runner, offsets, request)
 			require.NoError(b, err)
 			require.Len(b, probe.Positions, tc.hits)
 			require.Equal(b, arrow.BINARY, probe.Details.DataType().ID())
@@ -113,7 +113,9 @@ func BenchmarkGrepJSON(b *testing.B) {
 					Starts []int64 `json:"starts"`
 					Ends   []int64 `json:"ends"`
 				}
-				require.NoError(b, json.Unmarshal(probe.Details.(*array.Binary).Value(0), &lines))
+				require.NoError(b, json.Unmarshal(probe.Details.(*array.Binary).Value(0), &struct {
+					Items any `json:"items"`
+				}{Items: &lines}))
 				wantLines, wantSpans := 1, 1
 				if tc.name == "eight_lines_four_spans" {
 					wantLines, wantSpans = 8, 4
@@ -142,7 +144,7 @@ func BenchmarkGrepJSON(b *testing.B) {
 				b.SetBytes(int64(rows * len(tc.text)))
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					result, err := runner.ScanGrep(ctx, offsets, request)
+					result, err := scanGrepOffsets(ctx, runner, offsets, request)
 					if err != nil {
 						result.Release()
 						b.Fatal(err)

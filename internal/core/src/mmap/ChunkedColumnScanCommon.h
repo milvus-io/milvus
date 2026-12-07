@@ -154,6 +154,7 @@ CanReadAsTargetType(DataType data_type, TargetType target_type) {
 enum class OffsetElementType {
     Int32,
     Int64,
+    UInt32,
 };
 
 // A non-owning view over positional row offsets. The array must outlive the
@@ -175,6 +176,11 @@ struct OffsetView {
         return OffsetView{offsets, count, OffsetElementType::Int64};
     }
 
+    static OffsetView
+    From(const uint32_t* offsets, int64_t count) {
+        return OffsetView{offsets, count, OffsetElementType::UInt32};
+    }
+
     int64_t
     operator[](int64_t index) const {
         AssertInfo(index >= 0 && index < size,
@@ -191,68 +197,10 @@ struct OffsetView {
     AtUnchecked(int64_t index) const {
         return element_type == OffsetElementType::Int32
                    ? static_cast<const int32_t*>(data)[index]
-                   : static_cast<const int64_t*>(data)[index];
+               : element_type == OffsetElementType::Int64
+                   ? static_cast<const int64_t*>(data)[index]
+                   : static_cast<const uint32_t*>(data)[index];
     }
-};
-
-struct CellLocation {
-    int64_t cell_id = -1;
-    int64_t cell_offset = 0;
-};
-
-enum class OffsetLookupStrategy { PerOffset, BatchBinary, Bucket };
-
-struct OffsetLookupOptions {
-    OffsetLookupStrategy strategy = OffsetLookupStrategy::PerOffset;
-    // Borrow the immutable V1 index rather than rebuilding/copying it per Take.
-    int64_t bucket_order = 0;
-    const std::vector<int64_t>* bucket_cells = nullptr;
-};
-
-// The single Cell-geometry authority for one Column generation. Column
-// backends use it for segment-offset-to-Cell conversion and Take planning;
-// physical Cell details never leave the Column read implementation.
-class ColumnPlanner {
- public:
-    // Production Columns borrow their immutable generation metadata. The
-    // rvalue overload retains ownership for standalone planners and tests.
-    explicit ColumnPlanner(const std::vector<int64_t>& num_rows_until_cell,
-                           OffsetLookupOptions lookup_options = {});
-    explicit ColumnPlanner(std::vector<int64_t>&& num_rows_until_cell,
-                           OffsetLookupOptions lookup_options = {});
-    virtual ~ColumnPlanner() = default;
-
-    CellLocation
-    Locate(int64_t segment_offset) const;
-
-    // Return Cell ids and Cell-local offsets in input order, preserving
-    // duplicates. Backends choose the lookup algorithm independently of pin
-    // policy; pin-set deduplication must not change this positional mapping.
-    std::pair<std::vector<int64_t>, std::vector<int64_t>>
-    LocateBatch(OffsetView offsets) const;
-
-    int64_t
-    CellStart(int64_t cell_id) const;
-
-    int64_t
-    CellRows(int64_t cell_id) const;
-
-    int64_t
-    NumCells() const;
-
-    int64_t
-    NumRows() const;
-
-    const std::vector<int64_t>&
-    CellBoundaries() const;
-
- private:
-    void
-    ValidateBoundaries() const;
-
-    std::shared_ptr<const std::vector<int64_t>> owned_num_rows_until_cell_;
-    const std::vector<int64_t>* num_rows_until_cell_{nullptr};
-    OffsetLookupOptions lookup_options_;
 };
 
 struct ValueView {
@@ -310,6 +258,16 @@ struct OwnedTakeData {
     ValidityView data_skipped;
 };
 
+// A consecutive slice of the input positions, not a dense segment row range.
+// Storage and source pins belong to TakeResult; consume before accessing that
+// result again. Masked positions retain their slots but must not be read.
+struct TakeBatch {
+    ValueView values;
+    ValidityView validity;
+    ValidityView data_skipped;
+    int64_t size = 0;
+};
+
 template <typename T>
 struct TakeItem {
     std::optional<T> value;
@@ -326,7 +284,7 @@ struct TakeItemState {
 // outlive the result; callers do not manage backend Cell lifetimes.
 // A candidate mask selects which input positions belong to the request. Size()
 // preserves input indexing, but only selected positions may be read, including
-// in GetOwn() output. The immutable mask must also outlive the result.
+// in GetOwn() output. The immutable mask view and its backing storage must also outlive the result.
 // Reader-backed results may already contain one dense owned value array. Raw
 // CurrentCell results pin only the Cell used by the current borrowed access;
 // a view remains valid until switching Cells, GetOwn(), or result destruction.
@@ -340,6 +298,22 @@ struct TakeItemState {
 class TakeResult {
  public:
     virtual ~TakeResult() = default;
+
+    // Bulk access is guaranteed for View targets accepted by Take: StringView,
+    // Json, ArrayView, ArrayValueView and VectorArrayView. For other targets,
+    // prefer Get/Access or IsValid. Use NextBatch only if GetOwn() has produced
+    // contiguous data and the backend supports batching that target.
+    // Borrowed Raw views cover one Cell run (CurrentCell) or the full request
+    // (Batch). Dense results may return the remainder at once. EOF clears the
+    // batch and returns false.
+    // Do not interleave Get/IsValid/GetOwn while consuming a borrowed batch.
+    // GetOwn always covers the entire request, independent of this traversal.
+    virtual bool
+    NextBatch(TakeBatch* batch) {
+        ThrowInfo(ErrorCode::NotImplemented,
+                  "batched View access is unavailable for take target {}",
+                  static_cast<int>(GetTargetType()));
+    }
 
     // A non-owning type-checked view over this result for a bounded caller
     // loop. It must not outlive the TakeResult. Access() validates the stable
@@ -515,6 +489,8 @@ enum class TakePinPolicy {
 
 struct TakeOptions {
     OffsetView offsets;
+    // None requests only field validity: IsValid/GetOwn are available, typed
+    // Get is not. Nullable sources still need pins; the data filter is ignored.
     TargetType target_type = TargetType::None;
     // Backend-neutral filter binding. Physical Cell/file planning and skip
     // decisions remain inside the Column implementation.
@@ -523,7 +499,7 @@ struct TakeOptions {
     TakePinPolicy pin_policy = TakePinPolicy::CurrentCell;
     // Borrow the executor's candidate selection; excluded positions require
     // neither data nor validity. This is independent of the Cell data filter.
-    const TargetBitmap* candidate_mask = nullptr;
+    const TargetBitmapView* candidate_mask = nullptr;
 };
 
 enum class ScanReadMode {

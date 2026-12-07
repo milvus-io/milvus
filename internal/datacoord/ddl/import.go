@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	streamingutil "github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -100,7 +101,7 @@ func (c *Callbacks) ValidateImportRequest(ctx context.Context, files []*msgpb.Im
 		return err
 	}
 
-	if err := importutilv2.ValidateSnapshotSourceOptions(options); err != nil {
+	if err := importutilv2.ValidateImportSourceOptions(options); err != nil {
 		return err
 	}
 	// Validate timeout
@@ -160,6 +161,11 @@ func (c *Callbacks) ValidateImportReplication(ctx context.Context, options []*co
 	}
 	if !isReplicatingCluster(assignment.ReplicateConfiguration) {
 		return nil
+	}
+	// External credentials and source lifetime have no supported CDC contract
+	// yet. This is rechecked under the shared-cluster broadcast lock below.
+	if importutilv2.HasSourceStorageOptions(options) {
+		return merr.WrapErrOperationNotSupportedMsg("external source storage import is not supported on a replicating cluster")
 	}
 
 	if !paramtable.Get().DataCoordCfg.ImportInReplicatingCluster.GetAsBool() {
@@ -242,7 +248,7 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	idempotencyKey string,
 	version internalpb.ImportVersion,
 ) (duplicatedJobID int64, duplicated bool, err error) {
-	if err := importutilv2.ValidateSnapshotSourceRequest(options); err != nil {
+	if err := importutilv2.ValidateImportSourceRequest(options); err != nil {
 		return 0, false, err
 	}
 	// Convert files to msgpb format for validation
@@ -302,8 +308,11 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err != nil {
 		return 0, false, merr.Wrap(err, "failed to capture snapshot import source")
 	}
-	if err := importutilv2.ValidateSnapshotImportPlan(files, options, nil); err != nil {
+	if err := importutilv2.ValidateImportPlan(files, options, nil); err != nil {
 		return 0, false, err
+	}
+	if ezk, _ := importutilv2.GetEZK(options); ezk != "" && !hookutil.IsClusterEncryptionEnabled() {
+		return 0, false, merr.WrapErrOperationNotSupportedMsg("encrypted backup import requires cipher plugin to be enabled")
 	}
 	// Snapshot preparation is pinned by body options. Empty legacy paths make
 	// old coordinators reject it instead of treating metadata as row data.

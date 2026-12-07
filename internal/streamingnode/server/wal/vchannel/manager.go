@@ -137,28 +137,31 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 func (m *PChannelRecoveryManager) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
 	if m == nil {
-		return
+		return nil
 	}
 	msg := retained.Message()
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
-		return
+		return nil
 	}
 	if m.shouldBroadcast(msg) {
-		m.observeBroadcastMessage(ctx, retained)
-		return
+		return m.observeBroadcastMessage(ctx, retained)
 	}
 	for {
 		module := m.moduleForMessage(msg)
 		if module == nil {
-			return
+			return nil
 		}
-		if !module.ObserveMessage(ctx, retained) {
+		observed, err := module.ObserveMessage(ctx, retained)
+		if err != nil {
+			return err
+		}
+		if !observed {
 			continue
 		}
 		m.markModuleUpdated(module)
-		return
+		return nil
 	}
 }
 
@@ -284,16 +287,22 @@ func (m *PChannelRecoveryManager) shouldBroadcast(msg message.ImmutableMessage) 
 func (m *PChannelRecoveryManager) observeBroadcastMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
+	var observeErr error
 	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
 		dispatch := retained.Clone()
-		observed := module.ObserveMessage(ctx, dispatch)
+		observed, err := module.ObserveMessage(ctx, dispatch)
 		dispatch.Release()
+		if err != nil {
+			observeErr = err
+			return false
+		}
 		if observed {
 			m.markModuleUpdated(module)
 		}
 		return true
 	})
+	return observeErr
 }
 
 func (m *PChannelRecoveryManager) moduleForMessage(
@@ -376,9 +385,8 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 		delete(m.cleanupModules, module.vchannel)
 	}
 	m.dirtyMu.Unlock()
-	// Report the GC boundary to the summary: the dropped vchannel's cleanup
-	// snapshot is durable, so its records — staged or already chunked — may
-	// be released by retention GC.
+	// VChannelMeta deletion is durable and Summary retirement already completed.
+	// Remove the lifetime's retention entry and query barriers from Summary.
 	if m.config.SummaryManager != nil {
 		m.config.SummaryManager.AdvanceGCTimeTick(module.vchannel, walsummary.DroppedVChannelTimeTick)
 	}

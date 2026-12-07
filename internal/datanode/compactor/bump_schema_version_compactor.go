@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -526,7 +527,7 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		// absent sub-fields from. The other siblings are not needed, and a
 		// VectorArray sibling would load its whole vector payload.
 		readStruct := proto.Clone(st).(*schemapb.StructArrayFieldSchema)
-		provider := structShapeProvider(st, diff.existingFields, selected)
+		provider := util.StructShapeProvider(st, diff.existingFields, selected)
 		readStruct.Fields = lo.Filter(readStruct.GetFields(), func(child *schemapb.FieldSchema, _ int) bool {
 			_, isSelected := selected[child.GetFieldID()]
 			return isSelected || (provider != nil && child.GetFieldID() == provider.GetFieldID())
@@ -541,39 +542,6 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		EnableDynamicField: schema.GetEnableDynamicField(),
 		Properties:         schema.GetProperties(),
 	}, logicalInputFieldIDs, nil
-}
-
-// structShapeProvider picks the stored sibling that gives a partially stored
-// struct its element counts and row validity: a selected sub-field that is
-// stored needs no other sibling; otherwise a scalar Array (a native list
-// before a legacy one) before an ArrayOfVector, whose payload is the most
-// expensive to read, then the lowest field ID, as the sealed loader prefers.
-// It returns nil when the segment stores no sub-field of the struct.
-func structShapeProvider(st *schemapb.StructArrayFieldSchema, existingFields map[int64]struct{}, selected map[int64]struct{}) *schemapb.FieldSchema {
-	rank := func(child *schemapb.FieldSchema) int {
-		switch {
-		case child.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(child):
-			return 0
-		case child.GetDataType() == schemapb.DataType_Array:
-			return 1
-		default:
-			return 2
-		}
-	}
-	var provider *schemapb.FieldSchema
-	for _, child := range st.GetFields() {
-		if _, stored := existingFields[child.GetFieldID()]; !stored {
-			continue
-		}
-		if _, isSelected := selected[child.GetFieldID()]; isSelected {
-			return child
-		}
-		if provider == nil || rank(child) < rank(provider) ||
-			(rank(child) == rank(provider) && child.GetFieldID() < provider.GetFieldID()) {
-			provider = child
-		}
-	}
-	return provider
 }
 
 func (t *bumpSchemaVersionCompactionTask) fullRewriteSegmentID() (int64, error) {
@@ -898,8 +866,10 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the
 		// manifest — the counter is the only correct source.
-		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.GetStatsBlobSize()),
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer, writtenRows),
 	}
+
+	inheritSingleSourceText(resultSegment, segment, readRows, existingFields, t.plan.GetSchema(), t.lobContext)
 
 	// Merge the source segment's TEXT LOB file references into the output manifest
 	// (REUSE_ALL) BEFORE building the text-match index. createTextIndex reads the TEXT
@@ -1136,13 +1106,19 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 	writerFormat := paramtable.Get().DataNodeCfg.StorageFormat.GetValue()
 	columnGroups = storagecommon.FillColumnGroupFormats(columnGroups, writerFormat)
 	schemaBasedFormats := storagecommon.ColumnGroupFormats(columnGroups, writerFormat)
-	var writer bumpSchemaVersionBatchWriter
+	// Keep the flat physical schema and column-group ordering. The logical
+	// counter also needs the target's struct parents to attribute shared
+	// validity, but must never add their read-only sibling columns.
+	newWriter := storage.NewPartialPackedRecordBatchWriter
 	if schemaContainsTextField(schema) {
-		writer, err = storage.NewPartialPackedRecordBatchWriterWithTextRefsAsBinary(basePath, schema, int64(t.compactionParams.BinLogMaxSize), packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
-	} else {
-		writer, err = storage.NewPartialPackedRecordBatchWriter(basePath, schema, int64(t.compactionParams.BinLogMaxSize), packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
+		newWriter = storage.NewPartialPackedRecordBatchWriterWithTextRefsAsBinary
 	}
+	writer, err := newWriter(basePath, schema, int64(t.compactionParams.BinLogMaxSize), packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
 	if err != nil {
+		return nil, err
+	}
+	if err := writer.SetFieldLogicalSizeSchema(t.plan.GetSchema()); err != nil {
+		writer.Abort()
 		return nil, err
 	}
 	mlog.Info(t.ctx, "schema bump partial manifest writer created",
@@ -1458,14 +1434,15 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
-				SegmentID:      segmentID,
-				NumOfRows:      totalRows,
-				InsertLogs:     newInsertLogs,
-				Channel:        segment.GetInsertChannel(),
-				StorageVersion: writerResult.storageVersion,
-				Manifest:       manifestPath,
-				ManifestDelta:  manifestDelta,
-				BaseManifest:   segment.GetManifest(),
+				SegmentID:                 segmentID,
+				NumOfRows:                 totalRows,
+				InsertLogs:                newInsertLogs,
+				Channel:                   segment.GetInsertChannel(),
+				StorageVersion:            writerResult.storageVersion,
+				Manifest:                  manifestPath,
+				ManifestDelta:             manifestDelta,
+				BaseManifest:              segment.GetManifest(),
+				FieldLogicalSizeUpdateIds: materializationLogicalFieldIDs(t.plan.GetSchema(), outputFieldIDs),
 				// In-place materialization ships an INCREMENT, not an absolute
 				// footprint: DataCoord adds it onto the segment's existing
 				// Stats. Field2StatslogPaths and Deltalogs are deliberately
@@ -1478,6 +1455,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 					fieldNullCountByField,
 					fieldValidElementsByField,
 					writerResult.statsBlobSize,
+					writerFieldLogicalSizes(writerResult.writer, totalRows),
 				),
 			},
 		},

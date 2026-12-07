@@ -2,7 +2,9 @@ package shard
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -16,11 +18,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_wal"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -34,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -478,9 +484,7 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
-	shardManager.EXPECT().ApplyDelete(mock.MatchedBy(func(deleteMsg message.MutableDeleteMessageV1) bool {
-		return deleteMsg.Header().GetCollectionId() == int64(1) && deleteMsg.Header().GetRows() == uint64(10)
-	})).Return(nil)
+	shardManager.EXPECT().RecordDelete("vchannel", uint64(1), uint64(10), uint64(msg.EstimateSize())).Once()
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		return nil, errors.New("append failed")
@@ -884,7 +888,7 @@ func TestShardInterceptor(t *testing.T) {
 
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Unset()
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Return(nil)
-	shardManager.EXPECT().ApplyDelete(mock.Anything).Return(nil)
+	shardManager.EXPECT().RecordDelete(vchannel, uint64(1), uint64(0), uint64(msg.EstimateSize())).Once()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
 	assert.NotNil(t, msgID)
@@ -999,5 +1003,148 @@ func TestDropPartitionUpdatesManagerAfterAppend(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []string{"append", "drop"}, events)
 		})
+	}
+}
+
+func TestCreateSegmentSchemaDDLOrdering(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+	cfg := paramtable.Get()
+	cfg.Save(cfg.CommonCfg.UseLoonFFI.Key, "false")
+	defer cfg.Reset(cfg.CommonCfg.UseLoonFFI.Key)
+
+	// Control when each worker's request reaches the interceptor.
+	pending := make(chan message.MutableMessage, 1)
+	appended := make(chan uint64)
+	transport := mock_wal.NewMockWAL(t)
+	patch := mockey.Mock((*mock_wal.MockWAL).Append).To(func(_ *mock_wal.MockWAL, _ context.Context, msg message.MutableMessage) (*wal.AppendResult, error) {
+		pending <- msg
+		tick := <-appended
+		return &wal.AppendResult{MessageID: rmq.NewRmqID(int64(tick)), TimeTick: tick}, nil
+	}).Build()
+	defer patch.UnPatch()
+	defer close(appended)
+	future := syncutil.NewFuture[wal.WAL]()
+	future.Set(transport)
+	old := &schemapb.CollectionSchema{Version: 5, Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}
+	const channel = "p0_1v0"
+	manager := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
+		ChannelInfo: types.PChannelInfo{Name: "p0", Term: 1}, WAL: future,
+		InitialRecoverSnapshot: &recovery.RecoverySnapshot{
+			Checkpoint: &recovery.WALCheckpoint{TimeTick: 1},
+			WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+				channel: {VChannel: channel, CollectionID: 1, PartitionIDs: []int64{10, 11}, Schema: old},
+			}},
+		},
+	})
+	defer manager.Close()
+	i := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: manager})
+	defer i.Close()
+
+	beginAllocation := func(partition int64) message.MutableMessage {
+		t.Helper()
+		_, err := manager.AssignSegment(&shards.AssignSegmentRequest{CollectionID: 1, PartitionID: partition, TimeTick: 20, ModifiedMetrics: stats.ModifiedMetrics{Rows: 1, BinarySize: 16}})
+		require.ErrorIs(t, err, shards.ErrWaitForNewSegment)
+		select {
+		case msg := <-pending:
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("allocation worker did not submit CreateSegment")
+			return nil
+		}
+	}
+	appendCreate := func(msg message.MutableMessage, tick uint64, version int32, format int64) int64 {
+		t.Helper()
+		var segmentID int64
+		_, err := i.DoAppend(t.Context(), msg.WithTimeTick(tick).WithLastConfirmedUseMessageID(), func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+			h := message.MustAsMutableCreateSegmentMessageV2(msg).Header()
+			require.Equal(t, version, h.GetSchemaVersion())
+			require.Equal(t, format, h.GetStorageVersion())
+			segmentID = h.GetSegmentId()
+			return rmq.NewRmqID(int64(tick)), nil
+		})
+		require.NoError(t, err)
+		appended <- tick
+		return segmentID
+	}
+
+	before := appendCreate(beginAllocation(10), 25, 5, storage.StorageV2)
+	pendingAtDDL := beginAllocation(11)
+	updated := proto.CloneOf(old)
+	updated.Version = 6
+	updated.Fields = append(updated.Fields, &schemapb.FieldSchema{FieldID: 125, DataType: schemapb.DataType_Text})
+	ddl := message.NewAlterCollectionMessageBuilderV2().WithVChannel(channel).
+		WithHeader(&message.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}}).
+		WithBody(&message.AlterCollectionMessageBody{Updates: &message.AlterCollectionMessageUpdates{Schema: updated}}).
+		MustBuildMutable().WithTimeTick(30)
+	_, err := i.DoAppend(t.Context(), ddl, func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		require.Equal(t, []int64{before}, message.MustAsMutableAlterCollectionMessageV2(msg).Header().GetFlushedSegmentIds())
+		return rmq.NewRmqID(30), nil
+	})
+	require.NoError(t, err)
+
+	after := appendCreate(pendingAtDDL, 40, 6, storage.StorageV3)
+	assignment, err := manager.AssignSegment(&shards.AssignSegmentRequest{CollectionID: 1, PartitionID: 11, TimeTick: 50, ModifiedMetrics: stats.ModifiedMetrics{Rows: 1, BinarySize: 16}})
+	require.NoError(t, err)
+	require.Equal(t, after, assignment.SegmentID)
+	assignment.Ack()
+}
+
+func TestControlChannelPChannelLevelMessageRunsShardHandler(t *testing.T) {
+	manager := mock_shards.NewMockShardManager(t)
+	manager.EXPECT().FlushAllAndFenceSegmentAllocUntil(uint64(10)).Return([]int64{2}, nil).Once()
+	interceptor := &shardInterceptor{shardManager: manager}
+	interceptor.initOpTable()
+	broadcast := message.NewFlushAllMessageBuilderV2().WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: "p_vcchan"}).MustBuildBroadcast()
+	broadcast.WithBroadcastID(1)
+	messages := broadcast.SplitIntoMutableMessage()
+	require.Len(t, messages, 1)
+	msg := messages[0].WithTimeTick(10)
+	require.Equal(t, "p_vcchan", msg.VChannel())
+	require.True(t, msg.IsPChannelLevel())
+	expectedID := walimplstest.NewTestMessageID(12)
+	calls := 0
+	id, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		calls++
+		return expectedID, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, expectedID, id)
+	require.Equal(t, 1, calls)
+}
+
+func TestShardDispatcherPassThrough(t *testing.T) {
+	for _, kind := range []string{"unregistered_commit", "control_ddl", "control_upsert"} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failure=%t", kind, fail), func(t *testing.T) {
+				interceptor := &shardInterceptor{shardManager: mock_shards.NewMockShardManager(t)}
+				interceptor.initOpTable()
+				var msg message.MutableMessage
+				switch kind {
+				case "unregistered_commit":
+					msg = message.NewCommitTxnMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable()
+				case "control_ddl":
+					msg = message.NewCreatePartitionMessageBuilderV1().WithVChannel("p_vcchan").WithHeader(&message.CreatePartitionMessageHeader{}).WithBody(&msgpb.CreatePartitionRequest{}).MustBuildMutable()
+				case "control_upsert":
+					msg = upsertForTest("p_vcchan")
+				}
+				ctx := context.Background()
+				expectedID := walimplstest.NewTestMessageID(12)
+				var expectedError error
+				if fail {
+					expectedError = context.Canceled
+				}
+				calls := 0
+				id, err := interceptor.DoAppend(ctx, msg, func(actualCtx context.Context, actual message.MutableMessage) (message.MessageID, error) {
+					calls++
+					require.Equal(t, ctx, actualCtx)
+					require.Same(t, msg, actual)
+					return expectedID, expectedError
+				})
+				require.Equal(t, 1, calls)
+				require.Equal(t, expectedID, id)
+				require.ErrorIs(t, err, expectedError)
+			})
+		}
 	}
 }
