@@ -128,7 +128,7 @@ func ExecuteSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyRe
 			if segment.GetStorageVersion() == milvusstorage.StorageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
 				return merr.WrapErrDataIntegrityMsg("snapshot metadata is missing storage manifest for segment %d", segment.GetSegmentId())
 			}
-			items, _, retired, err := planSnapshotExportFiles(ctx, sourceCM, resolved.ForeignCM, req.GetSourceStorageConfig().GetBucketName(), resolved.ForeignBucket, snapshot, req.GetTargetUri(), resolved.ForeignStorageConfig, req.GetSourceStorageConfig(), permits)
+			items, retired, err := planSnapshotExportFiles(ctx, sourceCM, resolved.ForeignCM, req.GetSourceStorageConfig().GetBucketName(), resolved.ForeignBucket, snapshot, req.GetTargetUri(), resolved.ForeignStorageConfig, req.GetSourceStorageConfig(), permits)
 			if err != nil {
 				return err
 			}

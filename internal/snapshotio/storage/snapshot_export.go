@@ -53,7 +53,7 @@ func buildSnapshotExportFiles(
 	sourceStorageConfig *indexpb.StorageConfig,
 	permits chan struct{},
 ) ([]FileCopy, error) {
-	items, _, _, err := planSnapshotExportFiles(ctx, sourceCM, targetCM, sourceBucket, targetBucket, snapshot, targetPath, targetStorageConfig, sourceStorageConfig, permits)
+	items, _, err := planSnapshotExportFiles(ctx, sourceCM, targetCM, sourceBucket, targetBucket, snapshot, targetPath, targetStorageConfig, sourceStorageConfig, permits)
 	return items, err
 }
 
@@ -68,40 +68,40 @@ func planSnapshotExportFiles(
 	targetStorageConfig *indexpb.StorageConfig,
 	sourceStorageConfig *indexpb.StorageConfig,
 	permits chan struct{},
-) ([]FileCopy, []int64, []int64, error) {
+) ([]FileCopy, []int64, error) {
 	if snapshot == nil || snapshot.SnapshotInfo == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
 	}
 	if snapshot.Collection == nil {
-		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot collection cannot be nil")
+		return nil, nil, merr.WrapErrDataIntegrityMsg("snapshot collection cannot be nil")
 	}
 	for i, segment := range snapshot.Segments {
 		if segment == nil {
-			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)
+			return nil, nil, merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)
 		}
 	}
 	for i, index := range snapshot.Indexes {
 		if index == nil {
-			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot index at index %d cannot be nil", i)
+			return nil, nil, merr.WrapErrDataIntegrityMsg("snapshot index at index %d cannot be nil", i)
 		}
 	}
 	if sourceCM == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("source chunk manager cannot be nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("source chunk manager cannot be nil")
 	}
 	if targetCM == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("target chunk manager cannot be nil")
+		return nil, nil, merr.WrapErrServiceInternalMsg("target chunk manager cannot be nil")
 	}
 	// External collection manifests can reference lake fragments outside the
 	// snapshot file set, so they cannot yet form a self-contained export bundle.
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
-		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
+		return nil, nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
 	if err := ValidateSnapshotObjectPathForBucket(targetCM, "target_s3_path", targetPath, targetBucket); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	targetRoot := strings.TrimSuffix(NormalizeSnapshotObjectPath(targetPath), "/")
 	if targetRoot == "" {
-		return nil, nil, nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
+		return nil, nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
 	}
 
 	_, metadataObjectPath := GetSnapshotPaths(
@@ -111,21 +111,21 @@ func planSnapshotExportFiles(
 	)
 	_, err := BuildStorageConfigSnapshotURI(targetStorageConfig, metadataObjectPath)
 	if err != nil {
-		return nil, nil, nil, merr.Wrap(err, "failed to build snapshot metadata URI")
+		return nil, nil, merr.Wrap(err, "failed to build snapshot metadata URI")
 	}
 	sourceRoot, err := snapshotExportSourceRoot(snapshot, sourceCM.RootPath())
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if sourceStorageConfig == nil {
 		sourceStorageConfig = compaction.CreateStorageConfig()
 	}
-	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, sourceCM, snapshot, sourceStorageConfig, sourceRoot, targetRoot, sourceBucket, permits)
+	refs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, sourceCM, snapshot, sourceStorageConfig, sourceRoot, targetRoot, sourceBucket, permits)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if len(snapshot.ManifestPaths) != len(snapshot.Segments) {
-		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
+		return nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
 	}
 	sameBucket := strings.TrimSpace(sourceBucket) == strings.TrimSpace(targetBucket)
 	items := make([]FileCopy, 0, len(refs)+len(snapshot.ManifestPaths))
@@ -141,13 +141,13 @@ func planSnapshotExportFiles(
 	}
 	if sameBucket {
 		if err := rejectExportObjectOverlap(snapshot, refs, sourceRoot, targetRoot, metadataObjectPath); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	manifestDir, _ := GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
 	for i, src := range snapshot.ManifestPaths {
 		if err := ValidateSnapshotObjectPathForBucket(sourceCM, "snapshot manifest", src, sourceBucket); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		dst := GetSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
 		items = append(items, FileCopy{SourcePath: NormalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
@@ -156,10 +156,10 @@ func planSnapshotExportFiles(
 	// destination check. A conflicting plan must fail before any provider write.
 	items, err = DeduplicateFileCopies(items)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	return items, resolvedBuildIDs, retiredBuildIDs, nil
+	return items, retiredBuildIDs, nil
 }
 
 // prepareSnapshotExportMetadata validates and stages the final metadata.

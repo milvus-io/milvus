@@ -349,7 +349,7 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
-		result, created, err := completeSegmentCopy(ctx, t.req.GetStorageConfig(), source, targets[i], plan)
+		result, created, err := completeSegmentCopy(ctx, source, targets[i], plan)
 		createdFiles[i] = append(createdFiles[i], created...)
 		if err == nil {
 			results[i] = result

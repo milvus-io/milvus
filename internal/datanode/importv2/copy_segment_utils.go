@@ -497,7 +497,7 @@ func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapsh
 
 // completeSegmentCopy builds Restore metadata only after all physical copies finish.
 // Newly committed manifest revisions are returned separately for failure cleanup.
-func completeSegmentCopy(ctx context.Context, _ *indexpb.StorageConfig,
+func completeSegmentCopy(ctx context.Context,
 	source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, plan *segmentCopyPlan,
 ) (*datapb.CopySegmentResult, []string, error) {
 	if err := ctx.Err(); err != nil {
@@ -559,7 +559,7 @@ func completeSegmentCopy(ctx context.Context, _ *indexpb.StorageConfig,
 
 	jsonKeyIndexInfos = shortenJSONStatsPath(jsonKeyIndexInfos)
 
-	mlog.Info(context.TODO(), "path compression completed",
+	mlog.Info(ctx, "path compression completed",
 		mlog.Int("binlogFields", len(segmentInfo.GetBinlogs())),
 		mlog.Int("indexCount", len(indexInfos)),
 		mlog.Int("jsonStatsCount", len(jsonKeyIndexInfos)))
@@ -595,7 +595,7 @@ func completeSegmentCopy(ctx context.Context, _ *indexpb.StorageConfig,
 		result.ManifestPath = targetManifestPath
 	}
 
-	mlog.Info(context.TODO(), "copy segment and index files completed successfully",
+	mlog.Info(ctx, "copy segment and index files completed successfully",
 		mlog.Int64("importedRows", result.ImportedRows))
 
 	return result, createdFiles, nil
@@ -1314,6 +1314,6 @@ func CopySegmentAndIndexFiles(
 	if err != nil {
 		return nil, copied, err
 	}
-	result, created, err := completeSegmentCopy(ctx, nil, source, target, plan)
+	result, created, err := completeSegmentCopy(ctx, source, target, plan)
 	return result, append(copied, created...), err
 }

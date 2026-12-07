@@ -32,9 +32,9 @@ import (
 // takes vector/scalar indexes exclusively from Avro, as Restore does.
 func listSnapshotExportFiles(ctx context.Context, cm milvusstorage.ChunkManager, snapshot *SnapshotData,
 	config *indexpb.StorageConfig, sourceRoot, targetRoot, sourceBucket string, permits chan struct{},
-) ([]SnapshotFileRef, []int64, []int64, error) {
+) ([]SnapshotFileRef, []int64, error) {
 	if permits != nil && cap(permits) == 0 {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
+		return nil, nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
 	}
 	collector := &snapshotFileRefCollector{byPath: make(map[string]SnapshotFileRef)}
 	var retiredBuildIDs []int64
@@ -78,18 +78,18 @@ func listSnapshotExportFiles(ctx context.Context, cm milvusstorage.ChunkManager,
 	}
 	for _, segment := range snapshot.Segments {
 		if err := inventory(segment); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	for _, ref := range collector.byPath {
 		if err := ValidateSnapshotObjectPathForBucket(cm, "export source", ref.Path, sourceBucket); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return collector.refs(), nil, retiredBuildIDs, nil
+	return collector.refs(), retiredBuildIDs, nil
 }
 
 func (c *snapshotFileRefCollector) addExportManifestFiles(ctx context.Context, snapshot *SnapshotData, segment *datapb.SegmentDescription,

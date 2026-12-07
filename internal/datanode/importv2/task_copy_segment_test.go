@@ -330,7 +330,7 @@ func TestCopySegmentTask_CopySegmentsAllowsManifestOnlyStorageV3(t *testing.T) {
 	req := &datapb.CopySegmentRequest{TaskID: 1, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target}}
 	defer mockey.Mock(prepareSegmentCopy).Return(&segmentCopyPlan{mappings: map[string]string{}}, nil).Build().UnPatch()
 	var called bool
-	defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, _ *indexpb.StorageConfig, gotSource *datapb.CopySegmentSource, gotTarget *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+	defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, gotSource *datapb.CopySegmentSource, gotTarget *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
 		called = true
 		assert.Same(t, source, gotSource)
 		assert.Same(t, target, gotTarget)
@@ -454,7 +454,7 @@ func TestCopySegmentTaskExecute_FailureWaitsForAllWorkers(t *testing.T) {
 				return nil
 			})
 			if phase == "finalization" {
-				defer mockey.Mock(completeSegmentCopy).To(func(ctx context.Context, _ *indexpb.StorageConfig, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+				defer mockey.Mock(completeSegmentCopy).To(func(ctx context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
 					if err := finish(ctx, source.SegmentId == 333); err != nil {
 						return nil, nil, err
 					}
@@ -891,7 +891,7 @@ func TestCopySegmentTask_SegmentPipeline(t *testing.T) {
 			}).Build().UnPatch()
 			var copies atomic.Int64
 			targetStore := newCopySegmentCopierMock(t, func(context.Context, string, string, string, string) error { copies.Add(1); return nil })
-			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, _ *indexpb.StorageConfig, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
+			defer mockey.Mock(completeSegmentCopy).To(func(_ context.Context, source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget, _ *segmentCopyPlan) (*datapb.CopySegmentResult, []string, error) {
 				if source.SegmentId == 333 {
 					close(firstCompleted)
 				}
