@@ -173,6 +173,14 @@ class ScalarIndex : public IndexBase {
     virtual std::optional<T>
     Reverse_Lookup(size_t offset) const = 0;
 
+    // Copy a non-null raw value directly into caller-owned storage. Returns
+    // false for a NULL row and leaves output unchanged in that case.
+    virtual bool
+    Reverse_Lookup(size_t offset, T& output) const {
+        ThrowInfo(Unsupported,
+                  "direct scalar reverse lookup is not implemented");
+    }
+
     // True iff per-row Reverse_Lookup is cheap (O(1)/O(log n)/O(strlen)).
     // BITMAP without an offset cache reverse-looks-up in O(cardinality) per
     // row, so it overrides this to reflect its offset-cache state. Callers
