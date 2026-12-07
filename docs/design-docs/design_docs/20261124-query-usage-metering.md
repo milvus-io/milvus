@@ -14,7 +14,7 @@ Filtering, MVCC and the number of groups do not reduce the planned column sizes.
 
 AgentBase read metering applies to QueryView. Query and Search workers count column references on the segment handles acquired for the request before evaluating predicates.
 
-For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For external TEXT bodies this measures the encoded references in the main data file. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871)
+For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For external TEXT values, the current manifest counts the encoded references in the main data file. A future manifest change will define how to account for the text bodies. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871)
 
 DataCoord uses its existing per-field payload counters in segment metadata to estimate task memory, including external TEXT bodies. QueryView load requests omit those counters.
 
