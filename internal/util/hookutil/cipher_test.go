@@ -518,10 +518,20 @@ func hasKeyValue(props []*commonpb.KeyValuePair, key, value string) bool {
 	return false
 }
 
+func unregisterCipherCallbacks() {
+	params := paramtable.GetCipherParams()
+	params.DefaultRootKey.UnregisterCallback()
+	params.KmsAwsRoleARN.UnregisterCallback()
+	params.KmsAwsExternalID.UnregisterCallback()
+	params.RotationPeriodInHours.UnregisterCallback()
+	params.UpdatePeriodInMinutes.UnregisterCallback()
+}
+
 func (s *CipherSuite) TestRegisterCallback() {
 	initCipherOnce = sync.Once{}
 	storeCipher(nil)
 	InitTestCipher()
+	defer unregisterCipherCallbacks()
 
 	registerCallback()
 
@@ -552,6 +562,7 @@ func (s *CipherSuite) TestUpdatePeriodReloadsCipher() {
 		s.Require().NoError(params.Save(key, previous))
 		s.Require().NoError(params.Reset(key))
 	}()
+	defer unregisterCipherCallbacks()
 
 	registerCallback()
 	s.Require().NoError(params.Save(key, updated))
