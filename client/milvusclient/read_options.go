@@ -49,6 +49,8 @@ const (
 	spGroupSize       = `group_size`
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
+	spTimezone        = `timezone`
+	spGroupByFields   = `group_by_fields`
 )
 
 type SearchOption interface {
@@ -68,6 +70,18 @@ type searchOption struct {
 	searchAggregation          *SearchAggregation
 	consistencyLevel           entity.ConsistencyLevel
 	useDefaultConsistencyLevel bool
+	// highlighter configures the search highlighter (lexical or semantic).
+	// Standalone search only: the server's hybrid-search path does not
+	// propagate per-leg highlighters yet.
+	highlighter entity.Highlighter
+	// timezone is the IANA time zone ID used to render timestamptz output fields.
+	// Standalone search only: the server reads timezone from the hybrid main
+	// request params, not the sub-search params.
+	timezone string
+	// orderByFields sorts search hits by the given scalar fields, each spec
+	// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
+	// Standalone search only: order_by is not supported for hybrid search.
+	orderByFields []string
 }
 
 type AnnRequest struct {
@@ -87,6 +101,12 @@ type AnnRequest struct {
 	offset          int
 	templateParams  map[string]any
 
+	// roundDecimal is the number of decimal places scores are rounded to.
+	// -1 (the default) disables rounding. Unlike timezone and order_by_fields,
+	// it is parsed per sub-search by the server, so it stays available on
+	// hybrid-search legs.
+	roundDecimal int
+
 	functionScore  *entity.FunctionScore
 	functionChains []*functionchain.FunctionChain
 }
@@ -98,6 +118,7 @@ func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnReq
 		topK:           limit,
 		searchParam:    make(map[string]string),
 		templateParams: make(map[string]any),
+		roundDecimal:   -1,
 	}
 }
 
@@ -143,12 +164,13 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 		}
 	}
 
+	topK := r.topK
 	params := map[string]string{
 		spAnnsField:     r.annField,
-		spTopK:          strconv.Itoa(r.topK),
+		spTopK:          strconv.Itoa(topK),
 		spOffset:        strconv.Itoa(r.offset),
 		spMetricsType:   string(r.metricsType),
-		spRoundDecimal:  "-1",
+		spRoundDecimal:  strconv.Itoa(r.roundDecimal),
 		spIgnoreGrowing: strconv.FormatBool(r.ignoreGrowing),
 	}
 	if r.groupByField != "" {
@@ -190,6 +212,17 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	}
 
 	return request, nil
+}
+
+// appendSearchParam appends a search param only when the key is not already
+// present, so a raw WithSearchParam override is never duplicated.
+func appendSearchParam(params []*commonpb.KeyValuePair, key, value string) []*commonpb.KeyValuePair {
+	for _, kv := range params {
+		if kv.GetKey() == key {
+			return params
+		}
+	}
+	return append(params, &commonpb.KeyValuePair{Key: key, Value: value})
 }
 
 func any2TmplValue(val any) (*schemapb.TemplateValue, error) {
@@ -380,6 +413,13 @@ func (r *AnnRequest) WithIgnoreGrowing(ignoreGrowing bool) *AnnRequest {
 	return r
 }
 
+// WithRoundDecimal sets the number of decimal places scores are rounded to
+// before being returned. The default is -1 (no rounding).
+func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
+	r.roundDecimal = roundDecimal
+	return r
+}
+
 // WithFunctionReranker adds a scoring Function to the request. On a hybrid
 // search the score is attached to this sub-request and applied to this leg on
 // the server (server support for per-sub-request FunctionScore is in flight,
@@ -424,6 +464,19 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 	request.ConsistencyLevel = commonpb.ConsistencyLevel(opt.consistencyLevel)
 	request.UseDefaultConsistency = opt.useDefaultConsistencyLevel
 	request.OutputFields = opt.outputFields
+	if opt.highlighter != nil {
+		highlighter, err := opt.highlighter.ProtoMessage()
+		if err != nil {
+			return nil, err
+		}
+		request.Highlighter = highlighter
+	}
+	if opt.timezone != "" {
+		request.SearchParams = appendSearchParam(request.SearchParams, spTimezone, opt.timezone)
+	}
+	if len(opt.orderByFields) > 0 {
+		request.SearchParams = appendSearchParam(request.SearchParams, spOrderByFields, strings.Join(opt.orderByFields, ","))
+	}
 	if opt.searchAggregation != nil {
 		if opt.annRequest.groupByField != "" || opt.annRequest.groupSize != 0 || opt.annRequest.strictGroupSize {
 			return nil, errors.New("search_aggregation and group_by_field/group_size are mutually exclusive")
@@ -528,6 +581,36 @@ func (opt *searchOption) WithStrictGroupSize(strictGroupSize bool) *searchOption
 
 func (opt *searchOption) WithIgnoreGrowing(ignoreGrowing bool) *searchOption {
 	opt.annRequest.WithIgnoreGrowing(ignoreGrowing)
+	return opt
+}
+
+// WithRoundDecimal sets the number of decimal places scores are rounded to.
+// The default is -1 (no rounding).
+func (opt *searchOption) WithRoundDecimal(roundDecimal int) *searchOption {
+	opt.annRequest.WithRoundDecimal(roundDecimal)
+	return opt
+}
+
+// WithTimezone sets the IANA time zone ID used to render timestamptz output
+// fields. The default is the collection timezone. Standalone search only; the
+// server reads timezone from the hybrid main request params.
+func (opt *searchOption) WithTimezone(timezone string) *searchOption {
+	opt.timezone = timezone
+	return opt
+}
+
+// WithOrderByFields sorts search hits by the given scalar fields, each spec
+// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc). Standalone
+// search only; order_by is not supported for hybrid search.
+func (opt *searchOption) WithOrderByFields(fields ...string) *searchOption {
+	opt.orderByFields = fields
+	return opt
+}
+
+// WithHighlighter configures the search highlighter. Standalone search only;
+// the server does not propagate per-leg highlighters on hybrid search yet.
+func (opt *searchOption) WithHighlighter(highlighter entity.Highlighter) *searchOption {
+	opt.highlighter = highlighter
 	return opt
 }
 
@@ -817,6 +900,10 @@ type queryOption struct {
 	useDefaultConsistencyLevel bool
 	expr                       string
 	templateParams             map[string]any
+	timezone                   string
+	ignoreGrowing              bool
+	ignoreGrowingSet           bool
+	groupByFields              []string
 }
 
 // The returned request is NOT a snapshot of slice-valued template parameters:
@@ -826,6 +913,24 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 	chains, err := buildFunctionChains(opt.functionChains, "query", false)
 	if err != nil {
 		return nil, err
+	}
+	if opt.timezone != "" {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spTimezone] = opt.timezone
+	}
+	if opt.ignoreGrowingSet {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spIgnoreGrowing] = strconv.FormatBool(opt.ignoreGrowing)
+	}
+	if len(opt.groupByFields) > 0 {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spGroupByFields] = strings.Join(opt.groupByFields, ",")
 	}
 	req := &milvuspb.QueryRequest{
 		FunctionChains: chains,
@@ -903,6 +1008,27 @@ func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 
 func (opt *queryOption) WithOutputFields(fieldNames ...string) *queryOption {
 	opt.outputFields = fieldNames
+	return opt
+}
+
+// WithTimezone sets the IANA time zone ID used to render timestamptz output
+// fields. The default is the collection timezone.
+func (opt *queryOption) WithTimezone(timezone string) *queryOption {
+	opt.timezone = timezone
+	return opt
+}
+
+// WithIgnoreGrowing sets whether the query ignores growing segments. The
+// default is false.
+func (opt *queryOption) WithIgnoreGrowing(ignoreGrowing bool) *queryOption {
+	opt.ignoreGrowing = ignoreGrowing
+	opt.ignoreGrowingSet = true
+	return opt
+}
+
+// WithGroupByFields groups query rows by the given scalar fields.
+func (opt *queryOption) WithGroupByFields(fields ...string) *queryOption {
+	opt.groupByFields = fields
 	return opt
 }
 

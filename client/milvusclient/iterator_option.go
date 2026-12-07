@@ -136,6 +136,26 @@ func (opt *searchIteratorOption) WithIgnoreGrowing(ignoreGrowing bool) *searchIt
 	return opt
 }
 
+func (opt *searchIteratorOption) WithRoundDecimal(roundDecimal int) *searchIteratorOption {
+	opt.annRequest.WithRoundDecimal(roundDecimal)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithTimezone(timezone string) *searchIteratorOption {
+	opt.searchOption.timezone = timezone
+	return opt
+}
+
+func (opt *searchIteratorOption) WithOrderByFields(fields ...string) *searchIteratorOption {
+	opt.searchOption.orderByFields = fields
+	return opt
+}
+
+func (opt *searchIteratorOption) WithHighlighter(highlighter entity.Highlighter) *searchIteratorOption {
+	opt.searchOption.highlighter = highlighter
+	return opt
+}
+
 func (opt *searchIteratorOption) WithAnnParam(ap index.AnnParam) *searchIteratorOption {
 	opt.annRequest.WithAnnParam(ap)
 	return opt
