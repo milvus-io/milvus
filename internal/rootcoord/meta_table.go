@@ -174,6 +174,11 @@ type IMetaTable interface {
 
 // MetaTable is a persistent meta set of all databases, collections and partitions.
 type MetaTable struct {
+	quotaDBGeneration uint64
+	quotaGeneration   uint64
+	quotaDirty        map[int64]uint64
+	quotaReset        bool
+
 	ctx     context.Context
 	catalog metastore.RootCoordCatalog
 
@@ -231,7 +236,9 @@ func (mt *MetaTable) reload() error {
 	defer mt.ddLock.Unlock()
 
 	record := timerecord.NewTimeRecorder("rootcoord")
+	defer mt.resetQuotaMetadataLocked()
 	mt.dbName2Meta = make(map[string]*model.Database)
+	mt.quotaDBGeneration++
 	mt.dbID2Name = make(map[int64]string)
 	mt.collID2Meta = make(map[UniqueID]*model.Collection)
 	for _, id := range mt.collViews.Keys() {
@@ -835,13 +842,14 @@ func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName
 func (mt *MetaTable) setCollectionLocked(coll *model.Collection) {
 	mt.collID2Meta[coll.CollectionID] = coll
 	mt.collViews.Insert(coll.CollectionID, mt.buildCollectionViewLocked(coll))
+	mt.invalidateQuotaMetadataLocked(coll.CollectionID)
 }
 
-// setDatabaseLocked stores db and publishes its DatabaseInfo view. Every
-// write to dbName2Meta goes through this helper or deleteDatabaseLocked.
+// setDatabaseLocked stores db and publishes its DatabaseInfo view.
 // The caller must hold ddLock for writing.
 func (mt *MetaTable) setDatabaseLocked(db *model.Database) {
 	mt.dbName2Meta[db.Name] = db
+	mt.quotaDBGeneration++
 	if mt.dbID2Name == nil {
 		mt.dbID2Name = make(map[int64]string)
 	}
@@ -860,6 +868,7 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 		delete(mt.dbID2Name, db.ID)
 	}
 	delete(mt.dbName2Meta, dbName)
+	mt.quotaDBGeneration++
 	mt.dbViews.Remove(dbName)
 }
 
@@ -868,6 +877,7 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 func (mt *MetaTable) deleteCollectionLocked(collectionID UniqueID) {
 	delete(mt.collID2Meta, collectionID)
 	mt.collViews.Remove(collectionID)
+	mt.invalidateQuotaMetadataLocked(collectionID)
 }
 
 func (mt *MetaTable) removeCollectionByIDInternal(ctx context.Context, collectionID UniqueID) {
