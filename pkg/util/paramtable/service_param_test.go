@@ -685,6 +685,7 @@ func TestRuntimConfig(t *testing.T) {
 }
 
 func TestNormalizePulsarMessageReserve(t *testing.T) {
+	require.Equal(t, 8*1024, minPulsarMessageReserveSize)
 	const maxMessageSize = 2 * 1024 * 1024
 
 	t.Run("configured reserve is honored", func(t *testing.T) {

@@ -131,7 +131,7 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 		}
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
-			if errors.Is(err, message.ErrCorruptedChunk) {
+			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
 				return nil, err
 			}
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))

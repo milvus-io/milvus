@@ -104,15 +104,10 @@ func (m *admissionBenchmarkManager) CheckIfCollectionSchemaVersionMatch(*message
 	return 1, nil
 }
 
-func (m *admissionBenchmarkManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
+func (m *admissionBenchmarkManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
 	segmentIDs := make([]int64, len(requests))
 	for i := range segmentIDs {
 		segmentIDs[i] = int64(i + 1)
-	}
-	if beforeCommit != nil {
-		if err := beforeCommit(segmentIDs); err != nil {
-			return nil, err
-		}
 	}
 	results := make([]*shards.AssignSegmentResult, len(requests))
 	for i := range results {

@@ -2,7 +2,6 @@ package shard
 
 import (
 	"context"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -259,15 +258,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
 	}
-	if budget := interceptors.RecordBudget(ctx); budget > 0 {
-		for _, partition := range header.GetPartitions() {
-			partition.SegmentAssignment = &message.SegmentAssignment{SegmentId: math.MaxInt64}
-		}
-		insertMsg.OverwriteHeader(header)
-		if err := interceptors.CheckProperties(msg, budget); err != nil {
-			return nil, err
-		}
-	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
@@ -323,9 +313,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
-		return nil, err
-	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
 	return appendOp(ctx, msg)
 }
@@ -711,24 +698,18 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			requests[index].TxnSession = session
 		}
 	}
-	// Check the final encoded properties once all segment IDs are chosen,
-	// before AssignSegments charges segment accounting or RecordDelete runs.
-	assignments, err := impl.shardManager.AssignSegments(requests, func(segmentIDs []int64) error {
-		for index, segmentID := range segmentIDs {
-			header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: segmentID}
-		}
-		mutable.overwriteHeader()
-		return interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx))
-	})
+	assignments, err := impl.shardManager.AssignSegments(requests)
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	for _, assignment := range assignments {
+	for index, assignment := range assignments {
 		defer assignment.Ack()
+		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
+	mutable.overwriteHeader()
 	if header.GetDeleteRows() > 0 {
 		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}

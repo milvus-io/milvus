@@ -71,7 +71,7 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	msg := &messageImpl{
-		payload: []byte("ciphertext"),
+		bodyBytes: []byte("ciphertext"),
 		properties: propertiesImpl{
 			messageCipherHeader: encodedHeader,
 		},

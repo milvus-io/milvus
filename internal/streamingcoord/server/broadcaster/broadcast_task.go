@@ -344,7 +344,7 @@ func (b *broadcastTask) MarkIgnore() error {
 
 	// Parse the message as AlterReplicateConfig using the copied properties
 	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
-	alterMsg, err := message.AsMutableAlterReplicateConfigMessageV2(msg)
+	alterMsg, err := message.AsBroadcastAlterReplicateConfigMessageV2(msg)
 	if err != nil {
 		return merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage")
 	}
@@ -352,10 +352,9 @@ func (b *broadcastTask) MarkIgnore() error {
 	// Get current header and set ignore to true
 	header := alterMsg.Header()
 	header.Ignore = true
-	alterMsg.OverwriteHeader(header) // writes to copiedProps, not origProps
+	alterMsg.OverwriteHeader(header)
 
-	// Re-create the broadcast message from the copied (now modified) properties
-	updatedMsg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
+	updatedMsg := alterMsg.BroadcastMessage()
 
 	// Update the task's in-memory message
 	b.task.Message = updatedMsg.IntoMessageProto()

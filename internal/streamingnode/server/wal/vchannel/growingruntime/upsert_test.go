@@ -43,7 +43,7 @@ func TestUpsertDecodeFailurePropagatesFromApply(t *testing.T) {
 		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}}}}
 		require.NoError(t, runtime.Prepare(t.Context(), walview.VChannelWALView{CollectionID: 1, VChannel: "p_1v0", Schema: schema, WriteSchema: schema}))
 		msg := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, DeleteRows: 1, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 100}}}}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(40).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(40))
-		broken := message.NewImmutableMesasge(msg.MessageID(), []byte{0xff}, msg.IntoMessageProto().Properties)
+		broken := message.WithTestMessageBody(msg, []byte{0xff}).IntoImmutableMessage(msg.MessageID())
 		if !growing {
 			runtime.appliedGrowingTimeTick.Store(40)
 		}

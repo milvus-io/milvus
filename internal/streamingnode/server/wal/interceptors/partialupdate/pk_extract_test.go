@@ -595,11 +595,7 @@ type staticPrimaryKeyDescriptorGetter struct {
 }
 
 func corruptMessageBody(msg message.MutableMessage) message.MutableMessage {
-	properties := make(map[string]string, len(msg.Properties().ToRawMap()))
-	for key, value := range msg.Properties().ToRawMap() {
-		properties[key] = value
-	}
-	return message.NewMutableMessageBeforeAppend([]byte{0xff}, properties)
+	return message.WithTestMessageBody(msg, []byte{0xff})
 }
 
 func (g *staticPrimaryKeyDescriptorGetter) GetPrimaryKeyDescriptor(collectionID int64, schemaVersion int32) (shards.PrimaryKeyDescriptor, error) {

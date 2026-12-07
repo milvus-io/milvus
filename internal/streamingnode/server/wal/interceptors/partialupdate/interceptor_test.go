@@ -1241,7 +1241,7 @@ func withRawPartialUpdateCAS(msg message.MutableMessage, raw string) message.Mut
 		props[key] = value
 	}
 	props["_puc"] = ""
-	return message.NewMutableMessageBeforeAppend(msg.Payload(), props)
+	return message.NewMutableMessageBeforeAppend(msg.IntoMessageProto().Payload, props)
 }
 
 func TestPartialUpdateDisabledBypassesCASAdmission(t *testing.T) {

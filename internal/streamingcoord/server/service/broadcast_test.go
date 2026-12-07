@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -228,4 +229,11 @@ func TestBroadcastService_ForwardImportToDataCoord_Error(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "test error")
+}
+
+func TestBroadcastRejectsInvalidFrame(t *testing.T) {
+	m := message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{}).WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast([]string{"v"}).MustBuildBroadcast().IntoMessageProto()
+	m.Payload = nil
+	_, err := NewBroadcastService().Broadcast(t.Context(), &streamingpb.BroadcastRequest{Message: m})
+	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
 }

@@ -41,8 +41,13 @@ func (m *messageImpl) MarshalLogObject(enc mlog.ObjectEncoder) error {
 		enc.AddUint64("rTimeTick", replicate.TimeTick)
 		enc.AddString("rVchannel", replicate.VChannel)
 	}
-	enc.AddInt("size", len(m.payload))
-	marshalSpecializedHeader(m.MessageType(), m.Version(), m.properties[messageHeader], enc)
+	enc.AddInt("size", m.wireSize())
+	if IsChunkedPayload(m) {
+		enc.AddInt("chunkIndex", ChunkIndex(m))
+		enc.AddInt("chunkTotal", ChunkTotal(m))
+		return nil
+	}
+	marshalSpecializedHeader(m, enc)
 	return nil
 }
 
@@ -70,8 +75,13 @@ func (m *immutableMessageImpl) MarshalLogObject(enc mlog.ObjectEncoder) error {
 		enc.AddUint64("rTimeTick", replicate.TimeTick)
 		enc.AddString("rVchannel", replicate.VChannel)
 	}
-	enc.AddInt("size", len(m.payload))
-	marshalSpecializedHeader(m.MessageType(), m.Version(), m.properties[messageHeader], enc)
+	enc.AddInt("size", m.wireSize())
+	if IsChunkedPayload(m) {
+		enc.AddInt("chunkIndex", ChunkIndex(m))
+		enc.AddInt("chunkTotal", ChunkTotal(m))
+		return nil
+	}
+	marshalSpecializedHeader(m, enc)
 	return nil
 }
 
@@ -92,7 +102,8 @@ func (m *immutableTxnMessageImpl) MarshalLogObject(enc mlog.ObjectEncoder) error
 }
 
 // marshalSpecializedHeader marshals the specialized header of the message.
-func marshalSpecializedHeader(t MessageType, v Version, h string, enc mlog.ObjectEncoder) {
+func marshalSpecializedHeader(m BasicMessage, enc mlog.ObjectEncoder) {
+	t, v := m.MessageType(), m.Version()
 	typ, ok := GetSerializeType(NewMessageTypeWithVersion(t, v))
 	if !ok {
 		enc.AddString("headerDecodeError", fmt.Sprintf("message type %s version %d not found", t, v))
@@ -100,7 +111,7 @@ func marshalSpecializedHeader(t MessageType, v Version, h string, enc mlog.Objec
 	}
 	// must be a proto type.
 	header := reflect.New(typ.HeaderType.Elem()).Interface().(proto.Message)
-	if err := DecodeProto(h, header); err != nil {
+	if err := readMessageHeader(m, header); err != nil {
 		enc.AddString("headerDecodeError", err.Error())
 		return
 	}

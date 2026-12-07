@@ -259,7 +259,7 @@ func TestDeferredConsumeMessageMetadata(t *testing.T) {
 
 	// Routing metadata must remain readable even when the body cannot decode.
 	wire := msg.IntoMessageProto()
-	broken := message.NewImmutableMesasge(rmq.NewRmqID(2), []byte{0xff}, wire.Properties)
+	broken := message.NewImmutableMesasge(rmq.NewRmqID(2), append([]byte{0xff}, wire.Payload[len(msg.Payload()):]...), wire.Properties)
 	pack, err = newConsumeMsgPackFromMessage(broken)
 	require.NoError(t, err)
 	require.Equal(t, "v1", pack.Msgs[0].GetVChannel())
@@ -295,8 +295,9 @@ func TestDeferredConsumeMsgPackValidation(t *testing.T) {
 	})
 	t.Run("legacy body failure preserves valid siblings", func(t *testing.T) {
 		first := makeInsert(100).WithOldVersion().IntoImmutableMessage(id)
-		wire := makeInsert(101).WithOldVersion().IntoMessageProto()
-		broken := message.NewImmutableMesasge(id, []byte{0xff}, wire.Properties)
+		msg := makeInsert(101).WithOldVersion()
+		wire := msg.IntoMessageProto()
+		broken := message.NewImmutableMesasge(id, append([]byte{0xff}, wire.Payload[len(msg.Payload()):]...), wire.Properties)
 		last := makeInsert(102).IntoImmutableMessage(id)
 		pack, err := newConsumeMsgPackFromMessage(first, broken, last)
 		require.Error(t, err)

@@ -20,33 +20,9 @@ A chunk is not a valid standalone body. The Produce ingress keeps its existing r
 
 `WALMaxMessageSize` selects the effective limit for Pulsar or Kafka and the configured chunk threshold for Woodpecker. RocksMQ has no chunk budget. Numeric bounded limits are normalized to at least 256 KiB. External broker/topic limits must support the effective Milvus configuration; local normalization cannot raise an external limit.
 
-The record budget is `maxMessageSize - pulsar.messageReserveSize`, shared across backends despite the configuration name. `pulsar.messageReserveSize` (default 64 KiB) reserves non-property framing headroom (broker framing, cipher expansion, and chunk markers). The remaining record budget is statically split into two disjoint shares: `PropertiesBudget` (`min(recordBudget/2, 256 KiB)`) for DML encoded message properties (including the streaming message header, doubled for Pulsar batch metadata repetition) and `ChunkPayloadSize` (`recordBudget - PropertiesBudget`) for payload chunking, independent of per-message properties. Primary replicable DML uses half of `PropertiesBudget` so secondary CDC replay (attaching `_rh` and remapping `_vc`) fits under the full `PropertiesBudget` at the same record budget. Non-DML broadcast messages outside the internal control invariant set (such as `CreateCollection` and `CreateSnapshot`) are not rejected by `CheckProperties` so persisted broadcaster tasks cannot retry forever while holding resource-key locks. A valid reserve is at least 1 KiB and leaves at least 16 KiB (`MinWALRecordBudget`) under the active limit; deployments should not set `pulsar.messageReserveSize` close to `maxMessageSize` because variable-size properties must fit inside `maxMessageSize - reserve`. Invalid reserve values use the existing normalized fallback. The configured budget cache refreshes within one second.
+The maximum payload per physical record is `maxMessageSize - pulsar.messageReserveSize`. The reserve defaults to 64 KiB and has an 8 KiB minimum. At least 16 KiB remains for the chunk payload. The adaptor refreshes the cached size within one second and invalidates it on an AlterWAL switch.
 
-The lock interceptor captures the active backend/config budget under the WAL lock,
-after any backend switch; it does not perform generic message admission. Shard DML
-checks and final chunking use the same budget for that attempt. Redo captures a
-fresh value. For Insert V2/Upsert, `AssignSegments` chooses the receiving-cluster
-segment IDs, overwrites the header with the final binary sizes and segment IDs,
-and validates the final encoded properties with `CheckProperties` in its
-`beforeCommit` callback before charging segment or delete accounting. Delete and
-legacy Insert validate `CheckProperties` before recording deletes or
-assigning segments. No partition property-growth estimator is needed.
-
-AlterCollection, SchemaChange, ManualFlush and TruncateCollection fill the local
-segment list without pre-mutation size callbacks. Replicated messages replace
-source-local IDs directly, including an empty local list. These complete DDL
-headers, TimeTick, RecoveryBarrier and MVCCBarrier properties may use any portion
-of the record budget not occupied by their own payload record and must fit one
-physical record. A final budget violation panics before backend retries rather
-than returning a normal failure after state mutation. This is a
-deployment/invariant constraint, not automatic recovery from oversized headers.
-Other message types retain normal size errors. Physical chunking always uses
-`ChunkPayloadSize` for the active record budget.
-
-Each MVCCBarrier contains every pending scope in one message; scopes are never
-split into batches. Volatile confirmations carrying the internal NotPersisted hint
-skip physical budget capture and append. None of these checks negotiate external
-broker limits or change the existing live-configuration/retry boundary below.
+The shard interceptor writes the receiver's segment assignments into the message header after successful assignment. Flush and schema DDLs write complete local segment lists. A persisted MVCCBarrier carries every pending scope in one logical message. Each header can span physical records with its body. Volatile confirmations bypass physical append. See [WAL message header body framing](wal/message_header_body_framing.md).
 
 The backend retry loop retains the same TimeTick and chunk bytes until success or writer shutdown/fencing. It does not shrink an already-retrying record after a live configuration change. A misconfigured external cap can therefore still cause retries. No new retry policy is part of chunking.
 

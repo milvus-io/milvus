@@ -66,7 +66,7 @@ func TestMaterializeFunctionFieldsSkipsOmittedVersionWithoutFunctions(t *testing
 		WithHeader(&messagespb.InsertMessageHeader{CollectionId: collectionID}).
 		WithBody(&msgpb.InsertRequest{}).
 		MustBuildMutable()
-	msg := message.NewMutableMessageBeforeAppend([]byte("invalid insert body"), validMsg.Properties().ToRawMap())
+	msg := message.WithTestMessageBody(validMsg, []byte("invalid insert body"))
 
 	insertMsg := message.MustAsMutableInsertMessageV1(msg)
 	err := impl.materializeFunctionFields(context.Background(), insertMsg, collectionID, function.LatestFunctionRunnerVersion)

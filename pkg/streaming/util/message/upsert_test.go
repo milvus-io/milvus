@@ -67,7 +67,7 @@ func TestUpsertProjectionSkipsColumnsAndSharesDecode(t *testing.T) {
 	payload := protowire.AppendTag(nil, 1, protowire.BytesType)
 	payload = protowire.AppendBytes(payload, rows)
 	template := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(h).WithBody(b).MustBuildMutable()
-	raw := message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), payload, template.IntoMessageProto().Properties)
+	raw := message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), append(payload, template.IntoMessageProto().Payload[len(template.Payload()):]...), template.IntoMessageProto().Properties)
 	first, err := message.ReadInsertOrUpsertProjection(t.Context(), raw)
 	require.NoError(t, err)
 	second, err := message.ReadInsertOrUpsertProjection(t.Context(), message.MustAsImmutableUpsertMessageV2(raw))
@@ -86,7 +86,7 @@ func TestUpsertReplacementInvalidatesProjection(t *testing.T) {
 	msg := message.MustAsMutableUpsertMessageV2(message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(h).WithBody(b).MustBuildMutable())
 	before, err := message.ReadInsertOrUpsertProjection(t.Context(), msg)
 	require.NoError(t, err)
-	encoded := msg.IntoMessageProto().Payload
+	encoded := msg.Payload()
 	effect := &messagespb.UpsertDeleteEffect{Scope: &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}, KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: b.Rows.PrimaryKeys}}
 	require.NoError(t, message.ReplaceUpsertDeleteEffects(t.Context(), msg, []*messagespb.UpsertDeleteEffect{effect}))
 	after, err := message.ReadInsertOrUpsertProjection(t.Context(), msg)
@@ -95,7 +95,7 @@ func TestUpsertReplacementInvalidatesProjection(t *testing.T) {
 	require.Empty(t, before.DeleteEffects)
 	require.Len(t, after.DeleteEffects, 1)
 	require.Equal(t, uint64(3), msg.Header().DeleteRows)
-	require.Equal(t, encoded, msg.IntoMessageProto().Payload[:len(encoded)])
+	require.Equal(t, encoded, msg.Payload()[:len(encoded)])
 }
 
 func TestUpsertProjectionConcurrentReadersAndBodyReplacement(t *testing.T) {

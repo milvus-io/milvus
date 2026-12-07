@@ -261,7 +261,9 @@ func (m *messageImpl) replaceUpsertPayload(payload []byte) error {
 	if cipherHeader != "" {
 		m.properties.Set(messageCipherHeader, cipherHeader)
 	}
-	m.payload = payload
+	m.bodyBytes = payload
+	m.wirePayload = nil
+	m.sharedWire = false
 	m.insertOrUpsertProjectionCache = nil
 	return nil
 }

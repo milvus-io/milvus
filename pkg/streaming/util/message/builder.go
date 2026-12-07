@@ -21,24 +21,19 @@ import (
 // NewMutableMessageBeforeAppend creates a new mutable message.
 // !!! Only used at server side for streamingnode internal service, don't use it at client side.
 func NewMutableMessageBeforeAppend(payload []byte, properties map[string]string) MutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
-	return m
+	m := newMessageImpl(payload, properties)
+	return &m
 }
 
 // NewBroadcastMutableMessageBeforeAppend creates a new broadcast mutable message.
 // !!! Only used at server side for streamingcoord internal service, don't use it at client side.
 func NewBroadcastMutableMessageBeforeAppend(payload []byte, properties map[string]string) BroadcastMutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
+	m := newMessageImpl(payload, properties)
+	m.sharedWire = true
 	if !m.properties.Exist(messageBroadcastHeader) {
 		panic("current message is not a broadcast message")
 	}
-	return m
+	return &m
 }
 
 // NewImmutableMessage creates a new immutable message.
@@ -49,12 +44,9 @@ func NewImmutableMesasge(
 	properties map[string]string,
 ) ImmutableMessage {
 	return &immutableMessageImpl{
-		id:        id,
-		bodyCache: newBodyCacheSlot(),
-		messageImpl: messageImpl{
-			payload:    payload,
-			properties: properties,
-		},
+		id:          id,
+		bodyCache:   newBodyCacheSlot(),
+		messageImpl: newMessageImpl(payload, properties),
 	}
 }
 
@@ -75,10 +67,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		return nil, merr.WrapErrParameterInvalidMsg("message is already a replicate message")
 	}
 
-	m := &messageImpl{
-		payload:    msg.payload,
-		properties: msg.properties.Clone(),
-	}
+	m := msg.cloneParts()
 	m.properties.Delete(messageLastConfirmedIDSameWithMessageID)
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
@@ -90,7 +79,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		TimeTick:               msg.TimeTick(),
 		VChannel:               msg.VChannel(),
 	})
-	return m, nil
+	return &m, nil
 }
 
 func MilvusMessageToImmutableMessage(im *commonpb.ImmutableMessage) ImmutableMessage {
@@ -402,17 +391,29 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 	}
 
 	// setup header.
-	sp, err := EncodeProto(b.header)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to encode header")
+	headerSize := proto.Size(b.header)
+	typ := MustGetMessageTypeWithVersion[H, B]().MessageType
+	tailForBody := func(bodySize int) int {
+		if b.cipherConfig != nil {
+			return 0
+		}
+		tail := headerSize + frameTrailerSize
+		if (typ == MessageTypeInsert || typ == MessageTypeUpsert) && bodySize >= headerOverwriteHeadroomMinBody {
+			tail += headerOverwriteHeadroom
+		}
+		return tail
 	}
-	b.properties.Set(messageHeader, sp)
+	var err error
+	b.properties.Delete(messageHeader)
+	b.properties.Set(messageBodyFormat, bodyFormatV1)
 
 	var payload []byte
 	if bodyEncoderSet {
-		payload, err = marshalBodyEncoder(b.bodyEncoder)
+		payload, err = marshalBodyEncoder(b.bodyEncoder, tailForBody)
 	} else {
-		payload, err = proto.Marshal(fastpb.PrepareInsertOrUpsertBody(b.body))
+		body := fastpb.PrepareInsertOrUpsertBody(b.body)
+		bodySize := proto.Size(body)
+		payload, err = (proto.MarshalOptions{}).MarshalAppend(make([]byte, 0, bodySize+tailForBody(bodySize)), body)
 		if err != nil {
 			err = errors.Wrap(err, "failed to marshal body")
 		}
@@ -446,10 +447,19 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 		}
 		b.properties.Set(messageCipherHeader, ch)
 	}
-	return &messageImpl{
-		payload:    payload,
-		properties: b.properties,
-	}, nil
+	bodyLen := len(payload)
+	if cap(payload)-bodyLen < headerSize+frameTrailerSize {
+		buf := make([]byte, bodyLen, bodyLen+headerSize+frameTrailerSize)
+		copy(buf, payload)
+		payload = buf
+	}
+	raw, err := (proto.MarshalOptions{}).MarshalAppend(payload, b.header)
+	if err != nil {
+		return nil, merr.Wrap(err, "encode message header")
+	}
+	raw = appendHeaderLen(raw, len(raw)-bodyLen)
+	m := newMessageImpl(raw, b.properties)
+	return &m, nil
 }
 
 func isNilBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) bool {
@@ -466,7 +476,7 @@ func isNilBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) bool {
 	}
 }
 
-func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) ([]byte, error) {
+func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B], tailForBody func(int) int) ([]byte, error) {
 	size, err := bodyEncoder.EncodedSize()
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get encoded body size")
@@ -475,8 +485,8 @@ func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) ([]byte, er
 		return nil, merr.WrapErrServiceInternalMsg("body encoder returned negative encoded size %d", size)
 	}
 
-	payload := make([]byte, size)
-	written, err := bodyEncoder.MarshalTo(payload)
+	payload := make([]byte, size, size+tailForBody(size))
+	written, err := bodyEncoder.MarshalTo(payload[:size:size])
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to marshal body")
 	}

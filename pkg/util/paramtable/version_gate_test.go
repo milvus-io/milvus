@@ -367,6 +367,9 @@ func waitGateResolved(t *testing.T, c *confirmator) {
 // server, so later tests can point their own confirmator client at it.
 var embedEtcdClientPort int
 
+// TestMain removes the shared data directory after stopping the server.
+var embedEtcdDataDir string
+
 // setupEmbedEtcd starts the embedded etcd server (singleton) and returns a
 // client plus the client port. The server is stopped by TestMain after all
 // tests.
@@ -380,6 +383,7 @@ func setupEmbedEtcd(t *testing.T) (*clientv3.Client, int) {
 	clientPort, peerPort := freePort(t), freePort(t)
 	dataDir, err := os.MkdirTemp("", "test-versiongate-etcd-*")
 	require.NoError(t, err)
+	embedEtcdDataDir = dataDir
 	cfgFile, err := os.CreateTemp("", "test-versiongate-etcd-*.yaml")
 	require.NoError(t, err)
 	_, err = fmt.Fprintf(cfgFile, `name: default
@@ -394,7 +398,6 @@ initial-cluster-state: new
 	require.NoError(t, err)
 	require.NoError(t, cfgFile.Close())
 	t.Cleanup(func() {
-		os.RemoveAll(dataDir)
 		os.Remove(cfgFile.Name())
 	})
 

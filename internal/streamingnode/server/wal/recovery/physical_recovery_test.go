@@ -105,9 +105,10 @@ func TestPhysicalRecoveryFailsClosed(t *testing.T) {
 				if scenario == "corrupt_link" {
 					header := message.MustAsImmutableAlterWALMessageV2(boundary).Header()
 					header.TargetStartMessageId.Id = "invalid"
-					encoded, err := message.EncodeProto(header)
-					require.NoError(t, err)
-					boundary.Properties().ToRawMap()["_h"] = encoded
+					wire := boundary.IntoMessageProto()
+					mutable := message.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
+					message.MustAsMutableAlterWALMessageV2(mutable).OverwriteHeader(header)
+					boundary = mutable.IntoImmutableMessage(boundary.MessageID())
 				}
 				barrier := recoveryProbe(100, walimplstest.NewTestMessageID(10))
 				stream := recoveryLeg(t, boundary)
