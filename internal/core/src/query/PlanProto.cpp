@@ -654,42 +654,61 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
     auto order_by_field_count = query.order_by_fields_size();
     std::vector<expr::FieldAccessTypeExprPtr> sorting_keys;
     std::vector<plan::SortOrder> sorting_orders;
-    sorting_keys.reserve(order_by_field_count);
-    sorting_orders.reserve(order_by_field_count);
 
-    for (int i = 0; i < order_by_field_count; i++) {
-        auto& order_by_field = query.order_by_fields(i);
-        auto input_field_id = order_by_field.field_id();
-        AssertInfo(input_field_id > 0,
+    auto append_sort_key = [&](int64_t raw_id,
+                               bool ascending,
+                               bool nulls_first) {
+        AssertInfo(raw_id > 0,
                    "input field_id to order by must be positive, "
                    "but is:{}",
-                   input_field_id);
-        auto field_id = FieldId(input_field_id);
+                   raw_id);
+        auto field_id = FieldId(raw_id);
         auto field_type = schema->GetFieldType(field_id);
         auto field_name = schema->GetFieldName(field_id);
-
         sorting_keys.emplace_back(
             std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id));
-        sorting_orders.emplace_back(plan::SortOrder(
-            order_by_field.ascending(), order_by_field.nulls_first()));
+        sorting_orders.emplace_back(plan::SortOrder(ascending, nulls_first));
+    };
+
+    if (order_by_field_count > 0) {
+        sorting_keys.reserve(order_by_field_count);
+        sorting_orders.reserve(order_by_field_count);
+        for (int i = 0; i < order_by_field_count; i++) {
+            auto& order_by_field = query.order_by_fields(i);
+            append_sort_key(order_by_field.field_id(),
+                            order_by_field.ascending(),
+                            order_by_field.nulls_first());
+        }
+    } else {
+        // Bounded GROUP BY without explicit ORDER BY defaults to ascending
+        // group-key order (NULLs last), matching orderby.GroupKeyOrder in Go,
+        // so SortBuffer prunes each segment to at most query.limit() groups.
+        auto group_by_field_count = query.group_by_field_ids_size();
+        sorting_keys.reserve(group_by_field_count);
+        sorting_orders.reserve(group_by_field_count);
+        for (int i = 0; i < group_by_field_count; i++) {
+            append_sort_key(query.group_by_field_ids(i), true, false);
+        }
     }
 
     // Proxy appends missing grouping keys to ORDER BY before dispatch.
     // Keep the segment limit for grouped queries only when the received order
-    // covers every grouping key. Otherwise a later reducer may need a partial
-    // group discarded by this segment.
-    // Queries without grouping keys retain their existing local limit.
-    const bool has_complete_group_order = std::all_of(
-        query.group_by_field_ids().begin(),
-        query.group_by_field_ids().end(),
-        [&](int64_t group_id) {
-            return std::any_of(query.order_by_fields().begin(),
-                               query.order_by_fields().end(),
-                               [&](const auto& field) {
-                                   return field.field_id() == group_id;
-                               });
-        });
+    // covers every grouping key (or uses the default full group-key order).
+    // Otherwise a later reducer may need a partial group discarded by this
+    // segment. Queries without grouping keys retain their existing local limit.
+    const bool has_complete_group_order =
+        order_by_field_count == 0 ||
+        std::all_of(query.group_by_field_ids().begin(),
+                    query.group_by_field_ids().end(),
+                    [&](int64_t group_id) {
+                        return std::any_of(query.order_by_fields().begin(),
+                                           query.order_by_fields().end(),
+                                           [&](const auto& field) {
+                                               return field.field_id() ==
+                                                      group_id;
+                                           });
+                    });
     const bool can_apply_limit =
         query.group_by_field_ids_size() == 0 || has_complete_group_order;
     return std::make_shared<plan::OrderByNode>(
@@ -1006,7 +1025,10 @@ ProtoParser::RetrievePlanNodeFromProto(
 
         // 5. Build OrderByNode if needed
         auto order_by_field_count = query.order_by_fields_size();
-        if (order_by_field_count > 0) {
+        const bool default_group_by_order = order_by_field_count == 0 &&
+                                            group_by_field_count > 0 &&
+                                            query.limit() > 0;
+        if (order_by_field_count > 0 || default_group_by_order) {
             // Without aggregation, the source is MvccNode which has
             // no output_type (bitmap-only). Insert a ProjectNode to
             // materialize column data so OrderByNode can sort it.

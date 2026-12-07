@@ -642,9 +642,12 @@ without reading more groups from the stream.
 An unbounded merge drains to EOF. The group cap still fails the query when a
 reducer visits too many distinct groups. It does not trigger a scan of an unread
 tail after the page is complete. When `topK > 0` and ordering uses only
-grouping keys, worker `GroupAggBuffer` retains at most `topK` groups via a
-bounded heap instead of materializing every distinct group across segments;
-unbounded queries still enforce `common.groupBy.maxGroups`.
+grouping keys, segcore attaches `OrderByNode(limit)` in default ascending
+group-key order (even when `order_by_fields` is empty) to prune each segment's
+output to at most `topK` groups before CGO transfer, and worker `GroupAggBuffer`
+retains at most `topK` groups via a bounded heap instead of materializing every
+distinct group across segments; unbounded queries skip segcore sorting and still
+enforce `common.groupBy.maxGroups`.
 See the [worker order and group merge](../../../internal/util/queryutil/reduce_stream/group_by_stream.go).
 
 Global aggregation (no grouping keys) still uses `UnOrderedReduceStream`:

@@ -883,6 +883,45 @@ TEST(QueryAggElementLevel, GroupByPkCountStarUsesLogicalRows) {
     EXPECT_EQ(counts_by_pk.at(30), 2);
 }
 
+TEST(QueryAggElementLevel, GroupByDefaultOrderPrunesToLimit) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField(
+        "structA[array_vec]", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    auto array_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT32, false);
+    auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateElementLevelQuerySegment(schema, pk_fid, array_fid);
+
+    proto::plan::PlanNode plan_node;
+    auto* query = plan_node.mutable_query();
+    query->set_limit(2);
+    query->add_group_by_field_ids(pk_fid.get());
+    AddPositiveElementFilter(query, array_fid);
+
+    auto* aggregate = query->add_aggregates();
+    aggregate->set_op(proto::plan::count);
+    aggregate->set_field_id(0);
+
+    auto parser = milvus::query::ProtoParser(schema);
+    auto plan = parser.CreateRetrievePlan(plan_node);
+    auto retrieve_results = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+
+    ASSERT_EQ(retrieve_results->fields_data_size(), 2);
+    const auto& pk_data =
+        retrieve_results->fields_data(0).scalars().long_data().data();
+    const auto& count_data =
+        retrieve_results->fields_data(1).scalars().long_data().data();
+    ASSERT_EQ(pk_data.size(), 2);
+    ASSERT_EQ(count_data.size(), 2);
+    EXPECT_EQ(pk_data.Get(0), 10);
+    EXPECT_EQ(count_data.Get(0), 2);
+    EXPECT_EQ(pk_data.Get(1), 20);
+    EXPECT_EQ(count_data.Get(1), 1);
+}
+
 // Test aggregation through segment->Retrieve() API to cover
 // fillDataArrayFromColumnVector and bitmap unpacking logic
 TEST_P(QueryAggTest, RetrieveAggregationWithValidityBitmap) {
