@@ -69,7 +69,8 @@ PhyElementFilterBitsNode::PhyElementFilterBitsNode(
     // Build expression set from element-level expression
     std::vector<expr::TypedExprPtr> exprs;
     exprs.emplace_back(element_filter_bits_node->element_filter());
-    element_exprs_ = std::make_unique<ExprSet>(exprs, exec_context, true);
+    element_exprs_ = std::make_unique<ExprSet>(
+        exprs, exec_context, true, ExprScope::Element);
 }
 
 void
