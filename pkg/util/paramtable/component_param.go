@@ -4886,14 +4886,14 @@ type queryNodeConfig struct {
 	MaxQueueWait                   ParamItem `refreshable:"true"`
 	SearchSegmentIteratorBatchSize ParamItem `refreshable:"true"`
 	MaxReadConcurrency             ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxGpuReadConcurrency          ParamItem `refreshable:"false"`
+	MaxGroupNQ                     ParamItem `refreshable:"true"`
+	NQMergeRatio                   ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap            ParamItem `refreshable:"true"`
+	TopKMergeRatio                 ParamItem `refreshable:"true"`
+	CPURatio                       ParamItem `refreshable:"true"`
+	GracefulStopTimeout            ParamItem `refreshable:"false"`
+	MigrateDataTimeout             ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 

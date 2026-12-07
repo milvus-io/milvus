@@ -1012,7 +1012,7 @@ func TestSearchOnViewStreamSegmentIteratorEarlyStopSkewed(t *testing.T) {
 					idx := len(segHits[seg])
 					segHits[seg] = append(segHits[seg], hit{
 						pk:    int64(seg*10000 + 5000 + idx),
-						score: float32(500 - idx) - float32(seg)*0.01,
+						score: float32(500-idx) - float32(seg)*0.01,
 					})
 				}
 			}

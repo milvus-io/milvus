@@ -118,7 +118,7 @@ func OpenSearchSegmentIterator(
 
 // Next pulls the next ordered batch of hits from the native iterator, returning
 // io.EOF once drained. future.Release waits for the C++ worker even when ctx is
-// cancelled, so no native code accesses ptr after Next returns.
+// canceled, so no native code accesses ptr after Next returns.
 func (it *SearchSegmentIterator) Next(ctx context.Context) (*SearchSegmentIteratorChunk, error) {
 	if it == nil || it.ptr == nil {
 		return nil, context.Canceled
