@@ -18,7 +18,6 @@ package snapshotio
 
 import (
 	"context"
-	"errors"
 	"math"
 	"net/url"
 	"os"
@@ -28,6 +27,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
