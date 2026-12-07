@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -98,6 +99,67 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeltaReplayAdmission(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldTiered := cfg.TieredEvictionEnabled.SwapTempValue("false")
+	defer cfg.TieredEvictionEnabled.SwapTempValue(oldTiered)
+	oldMmap := cfg.MmapScalarField.SwapTempValue("true")
+	defer cfg.MmapScalarField.SwapTempValue(oldMmap)
+	oldCapacity := cfg.DiskCapacityLimit.SwapTempValue("1073741824") // 1 GiB
+	defer cfg.DiskCapacityLimit.SwapTempValue(oldCapacity)
+
+	const mib = 1 << 20
+	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 * mib)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build().UnPatch()
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collections := NewMockCollectionManager(t)
+	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	loader := &segmentLoader{
+		manager:                     &Manager{Collection: collections},
+		cm:                          cm,
+		duf:                         NewDiskUsageFetcher(ctx),
+		committedResourceNotifier:   syncutil.NewVersionedNotifier(),
+		pendingDiskReservationBytes: mib,
+	}
+	// The previous full load has consumed the last of the disk admission budget.
+	limit := uint64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	loader.duf.usage.Store(int64(limit - loader.pendingDiskReservationBytes))
+
+	deltas, err := mock_segcore.SaveDeltaLog(1, 2, 3, cm)
+	require.NoError(t, err)
+	deltas[0].Binlogs[0].MemorySize = mib
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		SegmentID:    3,
+		Deltalogs:    deltas,
+		BinlogPaths:  []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: mib}}}},
+	}
+	seg := &deltaLoadTestSegment{id: 3, collectionID: 1}
+	require.NoError(t, loader.LoadDeltaLogs(ctx, seg, info))
+	require.EqualValues(t, 2, seg.deltaData.DeleteRowCount())
+	require.EqualValues(t, mib, loader.pendingDiskReservationBytes)
+
+	deltas[0].Binlogs[0].MemorySize = 1024 * mib
+	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info), merr.ErrSegmentRequestResourceFailed)
+
+	// Internal V3 can carry the delta size only in its manifest statistics.
+	info.BinlogPaths = nil
+	info.Deltalogs = nil
+	info.StorageVersion = storage.StorageV3
+	info.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+	info.Stats = &datapb.Statistics{
+		DeltaBinlogSize: 1024 * mib,
+		LoadResource:    &datapb.LoadResourceStatistics{},
+	}
+	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info), merr.ErrSegmentRequestResourceFailed)
 }
 
 func TestDiskReservationUntilSample(t *testing.T) {
@@ -2248,7 +2310,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 	).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.LoadDeltaLogs(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
