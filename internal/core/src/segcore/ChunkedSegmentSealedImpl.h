@@ -592,6 +592,18 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Public for cross-class access via dynamic_cast from SegmentInterface
     // (same pattern as TryTakeForRetrieve); the virtual bulk_subscript keeps
     // its frozen signature and delegates to these with a fresh capture.
+    void
+    bulk_subscript_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        DataType data_type,
+        const int64_t* seg_offsets,
+        int64_t count,
+        void* data,
+        TargetBitmap& valid_map,
+        bool small_int_raw_type) const;
+
     std::unique_ptr<DataArray>
     bulk_subscript_from_state(
         const std::shared_ptr<const PublishedSegmentState>& snapshot,
@@ -1925,6 +1937,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     bool
     IndexHasRawDataFromState(const PublishedSegmentState& state,
                              FieldId field_id) const;
+
+    index::IIndexReaderBasePtr
+    CreateScalarValueReaderFromState(const PublishedSegmentState& state,
+                                     milvus::OpContext* op_ctx,
+                                     FieldId field_id) const;
 
     // State-parameterized twins of the public result-fill helpers below
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end

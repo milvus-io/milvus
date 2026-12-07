@@ -1745,6 +1745,124 @@ BulkSubscriptWithSnapshot(
     return segment->bulk_subscript(op_ctx, field_id, seg_offsets, count);
 }
 
+FieldDataPtr
+BulkSubscriptWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view) {
+    auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(segment);
+    auto state = sealed
+                     ? ChunkedSegmentSealedImpl::ToPublishedState(read_snapshot)
+                     : nullptr;
+    bool field_exists = state ? state->fields->has_field(fieldId)
+                              : segment->is_field_exist(fieldId);
+    if (!field_exists) {
+        valid_view.reset();
+        return InitScalarFieldDataWithLength(dataType, count);
+    }
+    auto read = [&](void* output) {
+        if (state) {
+            sealed->bulk_subscript_from_state(state,
+                                              op_ctx,
+                                              fieldId,
+                                              dataType,
+                                              seg_offsets,
+                                              count,
+                                              output,
+                                              valid_view,
+                                              true);
+        } else {
+            segment->bulk_subscript(op_ctx,
+                                    fieldId,
+                                    dataType,
+                                    seg_offsets,
+                                    count,
+                                    output,
+                                    valid_view,
+                                    true);
+        }
+    };
+    // ProjectNode's typed path supports primitive and STRING/VARCHAR/TEXT fields,
+    // including TIMESTAMPTZ; JSON, GEOMETRY and ARRAY are not supported here.
+    FieldDataPtr ret = nullptr;
+    switch (dataType) {
+        case milvus::DataType::BOOL: {
+            FixedVector<bool> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<bool, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT8: {
+            FixedVector<int8_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int8_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT16: {
+            FixedVector<int16_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int16_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::INT32: {
+            FixedVector<int32_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int32_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::TIMESTAMPTZ:
+        case milvus::DataType::INT64: {
+            FixedVector<int64_t> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<int64_t, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::FLOAT: {
+            FixedVector<float> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<float, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::DOUBLE: {
+            FixedVector<double> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<double, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        case milvus::DataType::STRING:
+        case milvus::DataType::VARCHAR:
+        case milvus::DataType::TEXT: {
+            FixedVector<std::string> vec(count);
+            read(vec.data());
+            ret = std::make_shared<FieldDataImpl<std::string, true>>(
+                1, dataType, false, std::move(vec));
+            break;
+        }
+        default: {
+            // The only caller is ProjectNode. dataType comes from the
+            // internally constructed projection schema, so reaching an
+            // unsupported type here is an execution capability / plan
+            // contract failure, not invalid caller data.
+            ThrowInfo(UnexpectedError,
+                      fmt::format("unsupported data type {}", dataType));
+        }
+    }
+
+    return ret;
+}
+
 std::shared_ptr<const ChunkedSegmentSealedImpl::RuntimeResourceState>
 ChunkedSegmentSealedImpl::BuildRuntimeResourceState() {
     return ToConstRuntimeState(std::make_shared<RuntimeResourceState>());
@@ -5626,8 +5744,105 @@ ChunkedSegmentSealedImpl::bulk_subscript(milvus::OpContext* op_ctx,
                                          void* data,
                                          TargetBitmap& valid_map,
                                          bool small_int_raw_type) const {
-    auto snapshot = CapturePublishedState();
+    bulk_subscript_from_state(CapturePublishedState(),
+                              op_ctx,
+                              field_id,
+                              data_type,
+                              seg_offsets,
+                              count,
+                              data,
+                              valid_map,
+                              small_int_raw_type);
+}
+
+void
+ChunkedSegmentSealedImpl::bulk_subscript_from_state(
+    const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    DataType data_type,
+    const int64_t* seg_offsets,
+    int64_t count,
+    void* data,
+    TargetBitmap& valid_map,
+    bool small_int_raw_type) const {
+    if (count == 0) {
+        return;
+    }
     auto& field_meta = snapshot->fields->operator[](field_id);
+    bool use_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data() &&
+        HasFieldDataFromState(*snapshot, field_id);
+    if (!use_field_data) {
+        auto reader =
+            CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
+        if (reader) {
+            auto gather = [&]<typename Input,
+                              typename Output = index::owned_t<Input>>() {
+                auto* values =
+                    dynamic_cast<const index::IScalarValueReader<Input>*>(
+                        reader.get());
+                AssertInfo(values != nullptr,
+                           "index reader for field {} does not support value "
+                           "lookup",
+                           field_id.get());
+                auto* output = static_cast<Output*>(data);
+                valid_map.reset();
+                values->Gather(seg_offsets,
+                               count,
+                               [&](int64_t i, const Input* value, bool valid) {
+                                   valid_map.set(i, valid);
+                                   if (valid) {
+                                       AssertInfo(value != nullptr,
+                                                  "index reader returned a "
+                                                  "null value for valid row {}",
+                                                  i);
+                                       output[i] = *value;
+                                   }
+                               });
+            };
+            switch (data_type) {
+                case DataType::BOOL:
+                    gather.operator()<bool>();
+                    return;
+                case DataType::INT8:
+                    if (small_int_raw_type) {
+                        gather.operator()<int8_t>();
+                    } else {
+                        gather.operator()<int8_t, int32_t>();
+                    }
+                    return;
+                case DataType::INT16:
+                    if (small_int_raw_type) {
+                        gather.operator()<int16_t>();
+                    } else {
+                        gather.operator()<int16_t, int32_t>();
+                    }
+                    return;
+                case DataType::INT32:
+                    gather.operator()<int32_t>();
+                    return;
+                case DataType::TIMESTAMPTZ:
+                case DataType::INT64:
+                    gather.operator()<int64_t>();
+                    return;
+                case DataType::FLOAT:
+                    gather.operator()<float>();
+                    return;
+                case DataType::DOUBLE:
+                    gather.operator()<double>();
+                    return;
+                case DataType::STRING:
+                case DataType::VARCHAR:
+                case DataType::TEXT:
+                    gather.operator()<std::string_view>();
+                    return;
+                default:
+                    break;
+            }
+        }
+    }
     // Keep a shared column owner from the captured runtime instead of reading
     // through a mutable live map.
     // we have to clone the shared pointer, to make sure it won't get released
@@ -7084,6 +7299,45 @@ ChunkedSegmentSealedImpl::bulk_subscript(milvus::OpContext* op_ctx,
         CapturePublishedState(), op_ctx, field_id, seg_offsets, count);
 }
 
+index::IIndexReaderBasePtr
+ChunkedSegmentSealedImpl::CreateScalarValueReaderFromState(
+    const PublishedSegmentState& state,
+    milvus::OpContext* op_ctx,
+    FieldId field_id) const {
+    if (!IndexHasRawDataFromState(state, field_id)) {
+        return nullptr;
+    }
+    AssertInfo(state.runtime != nullptr,
+               "field {} index has raw data but runtime is missing",
+               field_id.get());
+    // Select from one runtime generation, excluding text and JSON-path indexes.
+    std::optional<IndexKey> value_key;
+    auto capability =
+        state.runtime->indexes.ResolveCapability(op_ctx, field_id);
+    for (const auto& entry : capability.entries()) {
+        if (!entry.caps.value_lookup || is_vector_entry(entry) ||
+            is_text_entry(entry) ||
+            entry.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+            continue;
+        }
+        value_key = entry.key;
+        if (entry.caps.cheap_value_lookup) {
+            break;
+        }
+    }
+    AssertInfo(value_key.has_value(),
+               "field {} index has raw data but no scalar value reader is "
+               "available",
+               field_id.get());
+    auto reader = state.runtime->indexes.CreateIndexReader(op_ctx, *value_key);
+    AssertInfo(reader != nullptr,
+               "field {} index has raw data but failed to create a scalar "
+               "value reader",
+               field_id.get());
+    return reader;
+}
+
 std::unique_ptr<DataArray>
 ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     const std::shared_ptr<const PublishedSegmentState>& snapshot,
@@ -7125,34 +7379,12 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
 
     if (!IsVectorDataType(field_meta.get_data_type())) {
         // === Scalar field ===
-        if (!use_field_data && IndexHasRawDataFromState(*snapshot, field_id) &&
-            snapshot->runtime != nullptr) {
-            // Select and pin from the same published runtime generation. Text
-            // match and JSON-path indexes can coexist with the ordinary scalar
-            // value index but are not raw-value retrieval candidates.
-            std::optional<IndexKey> value_key;
-            auto capability =
-                snapshot->runtime->indexes.ResolveCapability(op_ctx, field_id);
-            for (const auto& entry : capability.entries()) {
-                if (!entry.caps.value_lookup || is_vector_entry(entry) ||
-                    is_text_entry(entry) ||
-                    entry.json_cast_type.data_type() !=
-                        JsonCastType::DataType::UNKNOWN) {
-                    continue;
-                }
-                value_key = entry.key;
-                if (entry.caps.cheap_value_lookup) {
-                    break;
-                }
-            }
-            if (value_key.has_value()) {
-                auto index_reader =
-                    snapshot->runtime->indexes.CreateIndexReader(op_ctx,
-                                                                 *value_key);
-                if (index_reader) {
-                    return ReverseDataFromIndex(
-                        index_reader.get(), seg_offsets, count, field_meta);
-                }
+        if (!use_field_data) {
+            auto reader =
+                CreateScalarValueReaderFromState(*snapshot, op_ctx, field_id);
+            if (reader) {
+                return ReverseDataFromIndex(
+                    reader.get(), seg_offsets, count, field_meta);
             }
         }
         return get_raw_data_from_state(
