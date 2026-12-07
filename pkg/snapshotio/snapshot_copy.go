@@ -22,6 +22,9 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -42,6 +45,7 @@ func CopySnapshotExportPlan(ctx context.Context, items []FileCopy, sourceBucket,
 			Destination: objectstore.Object{Bucket: targetBucket, Key: file.DestinationPath},
 		})
 		if err != nil {
+			err = classifyStoreCopyError(file, err)
 			return FileCopyOutcome{}, merr.Wrapf(err,
 				"failed to copy snapshot object from bucket %q key %q to bucket %q key %q",
 				sourceBucket, file.SourcePath, targetBucket, file.DestinationPath)
@@ -52,6 +56,17 @@ func CopySnapshotExportPlan(ctx context.Context, items []FileCopy, sourceBucket,
 		return FileCopyOutcome{Confirmed: true, Bytes: size}, nil
 	}, completed)
 	return err
+}
+
+func classifyStoreCopyError(file FileCopy, err error) error {
+	var sizeErr *objectstore.CopySizeError
+	if errors.As(err, &sizeErr) {
+		if sizeErr.Err == nil || merr.IsMilvusError(sizeErr.Err) || merr.IsCanceledOrTimeout(sizeErr.Err) {
+			return err
+		}
+		return &objectstore.CopySizeError{Err: objectstorage.ToMilvusIoError(file.DestinationPath, sizeErr.Err)}
+	}
+	return objectstorage.ToMilvusIoError(file.SourcePath, err)
 }
 
 // SanitizeSnapshotExportReason excludes credentials from worker failure reports.

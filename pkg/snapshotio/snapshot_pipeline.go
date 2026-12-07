@@ -21,6 +21,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -78,6 +79,10 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("snapshot metadata URI requires a snapshot root")
 	}
+	resolved, err := resolveSnapshotTarget(target, req.TargetRoot)
+	if err != nil {
+		return nil, err
+	}
 	sourceCM := &chunkManagerAdapter{reader: source, bucket: bucket, root: root}
 	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.SourceMetadataURI, false)
 	if err != nil {
@@ -85,10 +90,6 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
-	}
-	resolved, err := resolveSnapshotTarget(target, req.TargetRoot)
-	if err != nil {
-		return nil, err
 	}
 	var ranges []rangeResult
 	if count := int64(len(snapshot.ManifestPaths)); count > 0 {
@@ -113,9 +114,12 @@ func resolveSnapshotTarget(target objectstore.ObjectStore, targetRoot string) (*
 	if target == nil {
 		return nil, merr.WrapErrParameterMissingMsg("target store is required")
 	}
-	bucket, key, _, err := ParseForeignRootURI(targetRoot)
+	bucket, key, _, err := ParseForeignURI(targetRoot)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSuffix(key, "/") == "" {
+		return nil, merr.WrapErrParameterInvalidMsg("target root requires a non-empty path prefix")
 	}
 	if _, err := snapshotTargetObjectURI(targetRoot, GetSnapshotStagingMetadataPath(key)); err != nil {
 		return nil, err

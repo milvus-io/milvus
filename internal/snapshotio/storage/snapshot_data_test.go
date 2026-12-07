@@ -4710,13 +4710,13 @@ func TestPublicSnapshotCopy(t *testing.T) {
 		{"gcs", "gs://target-bucket/"},
 		{"azure", "azure://account.blob.core.windows.net/target-bucket/"},
 	} {
-		for _, mode := range []string{"copy", "empty", "bucket root", "copy failure", "size failure", "publish failure", "overlap"} {
+		for _, mode := range []string{"copy", "empty", "bucket root", "empty bucket root", "copy failure", "size failure", "publish failure", "overlap"} {
 			t.Run(provider.name+"/"+mode, func(t *testing.T) {
 				ctx := context.Background()
 				source := &snapshotShardChunkManager{objects: make(map[string][]byte)}
 				target := &snapshotShardChunkManager{objects: make(map[string][]byte)}
 				data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100}, Collection: &datapb.CollectionDescription{}, Indexes: []*indexpb.IndexInfo{{IndexID: 5}}, BuildIDs: []int64{8}}
-				if mode != "empty" {
+				if mode != "empty" && mode != "empty bucket root" {
 					data.Segments = []*datapb.SegmentDescription{{
 						SegmentId: 10, PartitionId: 1, StorageVersion: 2,
 						Binlogs:    []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "export/data"}}}},
@@ -4748,7 +4748,7 @@ func TestPublicSnapshotCopy(t *testing.T) {
 				}
 				targetRoot := provider.targetPrefix + "export/"
 				targetMetadata := metadata
-				if mode == "bucket root" {
+				if mode == "bucket root" || mode == "empty bucket root" {
 					targetRoot = provider.targetPrefix
 					targetMetadata = strings.TrimPrefix(metadata, "export/")
 				}
@@ -4764,10 +4764,11 @@ func TestPublicSnapshotCopy(t *testing.T) {
 					}).Build().UnPatch()
 				}
 				result, err := snapshotstorage.CopySnapshot(ctx, localObjectStore{cm: source}, localObjectStore{cm: target, copy: copyObject}, snapshotstorage.CopyRequest{SourceMetadataURI: sourceURI, TargetRoot: targetRoot}, snapshotstorage.Options{Concurrency: 2})
-				if mode == "bucket root" {
-					require.ErrorContains(t, err, "target_s3_path")
+				if mode == "bucket root" || mode == "empty bucket root" {
+					require.ErrorIs(t, err, merr.ErrParameterInvalid)
+					require.Empty(t, target.objects)
 				}
-				if strings.Contains(mode, "failure") || mode == "overlap" || mode == "bucket root" {
+				if strings.Contains(mode, "failure") || mode == "overlap" || mode == "bucket root" || mode == "empty bucket root" {
 					require.Error(t, err)
 					require.Nil(t, result)
 					require.NotContains(t, target.objects, targetMetadata)

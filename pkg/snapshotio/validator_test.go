@@ -18,6 +18,7 @@ package snapshotio
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/url"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -1248,18 +1250,37 @@ func (s snapshotTestStore) Copy(ctx context.Context, req objectstore.CopyRequest
 
 func TestSnapshotCopyDependencyAndLocationValidation(t *testing.T) {
 	ctx := context.Background()
-	store := snapshotTestStore{read: func(context.Context, objectstore.Object) ([]byte, error) { return nil, merr.ErrIoPermissionDenied }}
+	readCalls := 0
+	store := snapshotTestStore{read: func(context.Context, objectstore.Object) ([]byte, error) {
+		readCalls++
+		return nil, merr.ErrIoPermissionDenied
+	}}
 	store.copy = func(context.Context, objectstore.CopyRequest) (int64, error) {
 		t.Fatal("invalid plan reached copying")
 		return 0, nil
 	}
 	var err error
-	for _, uri := range []string{"", "s3://", "s3://bucket/metadata.json", "s3://bucket/root/snapshots/100/metadata/1.json"} {
-		_, err := CopySnapshot(ctx, store, store, CopyRequest{SourceMetadataURI: uri}, Options{Concurrency: 1})
+	for _, uri := range []string{"", "s3://", "s3://bucket/metadata.json"} {
+		_, err := CopySnapshot(ctx, store, store, CopyRequest{SourceMetadataURI: uri, TargetRoot: "s3://target/dest"}, Options{Concurrency: 1})
 		require.Error(t, err)
 	}
+	for _, req := range []CopyRequest{
+		{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: ""},
+		{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: "s3://target"},
+		{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: "https://host/bucket/"},
+		{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: "/"},
+	} {
+		_, err := CopySnapshot(ctx, store, store, req, Options{Concurrency: 1})
+		require.Error(t, err)
+	}
+	_, err = CopySnapshot(ctx, store, nil, CopyRequest{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: "s3://target/dest"}, Options{Concurrency: 1})
+	require.Error(t, err)
+	require.Zero(t, readCalls, "invalid request or target must fail before reading source metadata")
+	_, err = CopySnapshot(ctx, store, store, CopyRequest{SourceMetadataURI: "s3://bucket/root/snapshots/100/metadata/1.json", TargetRoot: "s3://target/dest"}, Options{Concurrency: 1})
+	require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
+	require.Equal(t, 1, readCalls)
 	snapshot := &SnapshotData{MetadataPath: "s3://source/root/snapshots/100/metadata/1.json", SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100}, Collection: &datapb.CollectionDescription{}, ManifestPaths: []string{"root/snapshots/100/manifests/1/10.avro"}}
-	for _, root := range []string{"", "s3://", "relative/path", "https://host/bucket/a//b", "https://user:secret@host/bucket/root", "s3://target/root?token=x", "s3://target/root#fragment", "s3://target/root/../x"} {
+	for _, root := range []string{"", "/", "s3://", "s3://target", "s3://target/", "https://host/bucket", "https://host/bucket/", "minio://host/bucket/", "relative/path", "https://host/bucket/a//b", "https://user:secret@host/bucket/root", "s3://target/root?token=x", "s3://target/root#fragment", "s3://target/root/../x"} {
 		_, err = resolveSnapshotTarget(store, root)
 		require.Error(t, err)
 	}
@@ -1685,4 +1706,68 @@ func TestSnapshotSegmentVisitorPreservesRelocationIdentity(t *testing.T) {
 		})
 	require.NoError(t, err)
 	require.Equal(t, 1, visits)
+}
+
+func TestCopySnapshotExportPlanClassifiesProviderErrors(t *testing.T) {
+	ctx := context.Background()
+	item := FileCopy{SourcePath: "root/src", DestinationPath: "dest/dst"}
+	typedSizeErr := &objectstore.CopySizeError{Err: merr.ErrIoPermissionDenied}
+	for _, tc := range []struct {
+		name           string
+		cause          error
+		wantErr        error
+		wantRetryable  bool
+		wantNonRetry   bool
+		wantSizeErr    bool
+		wantSameSizeAs *objectstore.CopySizeError
+	}{
+		{
+			name:         "raw NoSuchKey",
+			cause:        minio.ErrorResponse{Code: "NoSuchKey", Message: "missing"},
+			wantErr:      merr.ErrIoKeyNotFound,
+			wantNonRetry: true,
+		},
+		{
+			name:          "raw SlowDown",
+			cause:         minio.ErrorResponse{Code: "SlowDown", Message: "throttled"},
+			wantErr:       merr.ErrIoTooManyRequests,
+			wantRetryable: true,
+		},
+		{
+			name:         "raw AccessDenied",
+			cause:        minio.ErrorResponse{Code: "AccessDenied", Message: "denied"},
+			wantErr:      merr.ErrIoPermissionDenied,
+			wantNonRetry: true,
+		},
+		{
+			name:         "raw error inside CopySizeError",
+			cause:        &objectstore.CopySizeError{Err: minio.ErrorResponse{Code: "AccessDenied", Message: "stat denied"}},
+			wantErr:      merr.ErrIoPermissionDenied,
+			wantNonRetry: true,
+			wantSizeErr:  true,
+		},
+		{
+			name:           "typed error inside CopySizeError preserves pointer",
+			cause:          typedSizeErr,
+			wantErr:        merr.ErrIoPermissionDenied,
+			wantNonRetry:   true,
+			wantSizeErr:    true,
+			wantSameSizeAs: typedSizeErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := snapshotTestStore{copy: func(context.Context, objectstore.CopyRequest) (int64, error) {
+				return 0, tc.cause
+			}}
+			err := CopySnapshotExportPlan(ctx, []FileCopy{item}, "src-bucket", "dst-bucket", store, make(chan struct{}, 1), nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			require.Equal(t, tc.wantNonRetry, merr.IsNonRetryableErr(err))
+			var gotSizeErr *objectstore.CopySizeError
+			require.Equal(t, tc.wantSizeErr, errors.As(err, &gotSizeErr))
+			if tc.wantSameSizeAs != nil {
+				require.Same(t, tc.wantSameSizeAs, gotSizeErr)
+			}
+		})
+	}
 }

@@ -39,10 +39,16 @@ func (s *chunkObjectStore) forObject(object objectstore.Object) ChunkManager {
 }
 
 func (s *chunkObjectStore) Read(ctx context.Context, object objectstore.Object) ([]byte, error) {
+	if s.cm == nil {
+		return nil, merr.WrapErrServiceInternalMsg("chunk manager is nil")
+	}
 	return s.forObject(object).Read(ctx, object.Key)
 }
 
 func (s *chunkObjectStore) Write(ctx context.Context, object objectstore.Object, data []byte) error {
+	if s.cm == nil {
+		return merr.WrapErrServiceInternalMsg("chunk manager is nil")
+	}
 	return s.forObject(object).Write(ctx, object.Key, data)
 }
 
