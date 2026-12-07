@@ -500,6 +500,14 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
         *properties_map,
         PROPERTY_FS_USE_CRC32C_CHECKSUM,
         c_storage_config.use_crc32c_checksum ? "true" : "false");
+    // Node-local, like the CRT queue sizes: job messages do not carry it.
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                .GetAzureForceFlatNamespace()
+            ? "true"
+            : "false");
 
     const bool is_local =
         c_storage_config.storage_type != nullptr &&
@@ -784,6 +792,9 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    // A blocked DFS endpoint is a property of the cluster's network, so
+    // external Azure sources skip the Hierarchical Namespace check too.
+    PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
 };
 
 // PropertyValueAsString renders a PropertyVariant back to the string form

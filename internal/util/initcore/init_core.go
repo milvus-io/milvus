@@ -153,6 +153,14 @@ func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
 	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
 }
 
+// InitAzureForceFlatNamespace publishes minio.azure.forceFlatNamespace to C++.
+// Like the CRT queue sizes, it is node-local: job messages do not carry it, so
+// it must be published before the node builds any storage properties.
+func InitAzureForceFlatNamespace(params *paramtable.ComponentParam) error {
+	status := C.InitAzureForceFlatNamespace(C.bool(params.MinioCfg.AzureForceFlatNamespace.GetAsBool()))
+	return HandleCStatus(&status, "InitAzureForceFlatNamespace failed")
+}
+
 // InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
 // reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {

@@ -167,6 +167,8 @@ minio:
   # The maximum number of objects requested per batch in minio ListObjects rpc, 
   # 0 means using oss client by default, decrease these configuration if ListObjects timeout
   listObjectsMaxKeys: 0
+  azure:
+    forceFlatNamespace: false # Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint (<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including external tables. Enable it when the DFS endpoint is not reachable, for example with a private endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. Requires restart.
   multipartCopyThreshold: 1073741824 # Object size threshold in bytes for switching from a single CopyObject request to multipart copy. Objects at or above the threshold use multipart copy (minimum 10 MiB). Default is 1 GiB (1073741824 bytes). Must be a positive integer; invalid values fall back to the default. Single CopyObject requests remain capped at 5 GiB regardless of this threshold. Changes apply to subsequent copies, not copies already in progress. Does not apply to GCP or Azure.
 
 # Milvus supports four message queues (MQ): rocksmq (based on RocksDB), Pulsar, Kafka, and Woodpecker.
