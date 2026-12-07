@@ -371,7 +371,8 @@ VisitFieldDataFromStorageV2(
     DataType element_type,
     int64_t dim,
     milvus_storage::ArrowFileSystemPtr fs,
-    const FieldDataVisitor& visitor);
+    const FieldDataVisitor& visitor,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 namespace detail {
 
@@ -387,7 +388,8 @@ VisitFieldDataFromStorageV2Paged(
     const FieldDataVisitor& visitor,
     size_t max_rows,
     size_t offset,
-    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT);
+    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 }  // namespace detail
 
@@ -453,7 +455,8 @@ VisitFieldDataFromManifest(
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes = kStreamingInflightBytes);
+    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 // Visits a Milvus-written TEXT column of a manifest as logical UTF-8 values.
 // Such a column stores LOB-encoded cells: a value below the inline threshold
@@ -567,6 +570,23 @@ CreateFieldDataFromDefaultValue(
     const std::optional<DefaultValueType>& default_value,
     std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
 
+// Count total elements across a sibling batch for a physically absent struct
+// text child while validating non-nullable row compatibility.
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling);
+
+// Open a manifest once and return the first candidate field physically
+// present in its column groups, preserving candidate priority order.
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings);
+
 int64_t
 GetByteSizeOfFieldDatas(const std::vector<FieldDataPtr>& field_datas);
 
@@ -676,6 +696,11 @@ std::vector<int64_t>
 GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
                             const std::string& filepath);
 
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
+                            const std::string& filepath,
+                            const parquet::ReaderProperties& reader_properties);
+
 // Convert a single row of an Arrow ListArray to a protobuf ScalarField.
 // The element type is inferred from the ListArray's value type.
 // Supported value types: BOOL, INT8, INT16, INT32, INT64, FLOAT, DOUBLE, STRING.
@@ -745,7 +770,8 @@ ConvertTimestampToInt64(const arrow::ArrayVector& arrays);
 std::shared_ptr<arrow::Array>
 NormalizeExternalArrow(const std::shared_ptr<arrow::Array>& array,
                        const FieldMeta& field_meta,
-                       bool preserve_array_element_validity = false);
+                       bool preserve_array_element_validity = false,
+                       std::string_view physical_column_name = {});
 
 bool
 IsCompatibleArrayElementArrowType(
@@ -755,7 +781,8 @@ IsCompatibleArrayElementArrowType(
 // Load path: batch wrapper around NormalizeExternalArrow.
 arrow::ArrayVector
 NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
-                             const FieldMeta& field_meta);
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name = {});
 
 // Single source of truth for view/large-variant elimination.
 // STRING_VIEW/LARGE_STRING -> STRING, BINARY_VIEW/LARGE_BINARY -> BINARY,
@@ -764,6 +791,7 @@ NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
 // schemaless readers (vortex) should route arrays through this helper before
 // any type-id dispatch (refresh / load / sample / etc).
 std::shared_ptr<arrow::Array>
-CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array);
+CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
+                          bool discard_null_list_payload = false);
 
 }  // namespace milvus::storage

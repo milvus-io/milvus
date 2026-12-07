@@ -127,11 +127,13 @@ func TestManagerQueuedMessageDoesNotRetainAck(t *testing.T) {
 
 			// Payload decoding and txn commit timestamps remain valid after Ack.
 			count := 0
-			require.NoError(t, walview.ForEachSegmentInsertMessage(queued, 1, func(selected walview.SegmentInsertMessage) error {
+			require.NoError(t, walview.ForEachSegmentInsertMessage(t.Context(), queued, 1, func(selected walview.SegmentInsertMessage) error {
 				count++
 				require.Equal(t, raw.TimeTick(), selected.TimeTick)
-				require.Equal(t, uint64(2), selected.Message.MustBody().GetNumRows())
-				require.Same(t, decodedBody, selected.Message.MustBody(), "cached Body remains usable after persistence Ack")
+				body, err := selected.RowsReader.ReadRows(context.Background(), nil, selected.Rows)
+				require.NoError(t, err)
+				require.Equal(t, uint64(2), body.GetNumRows())
+				require.Equal(t, decodedBody.RowIDs, body.RowIDs, "retained row identity remains usable after persistence Ack")
 				return nil
 			}))
 			require.Equal(t, 1, count)
@@ -160,13 +162,14 @@ type recordingModule struct {
 }
 
 func (m *recordingModule) Prepare(context.Context, walview.VChannelWALView) error { return nil }
-func (m *recordingModule) ApplyLiveEvent(_ context.Context, event walview.VChannelResourceEvent) {
+func (m *recordingModule) ApplyLiveEvent(_ context.Context, event walview.VChannelResourceEvent) error {
 	if event.SegmentSealed == nil {
-		return
+		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.segments = append(m.segments, event.SegmentSealed.SegmentID)
+	return nil
 }
 
 func (m *recordingModule) Advance(version qviews.DataVersion) {
@@ -192,8 +195,9 @@ type messageRecordingModule struct {
 }
 
 func (*messageRecordingModule) Prepare(context.Context, walview.VChannelWALView) error { return nil }
-func (m *messageRecordingModule) ApplyLiveEvent(_ context.Context, event walview.VChannelResourceEvent) {
+func (m *messageRecordingModule) ApplyLiveEvent(_ context.Context, event walview.VChannelResourceEvent) error {
 	m.timeTick = event.Message.TimeTick()
+	return nil
 }
 func (*messageRecordingModule) Advance(qviews.DataVersion) {}
 func (*messageRecordingModule) Close()                     {}

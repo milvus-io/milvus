@@ -70,6 +70,9 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 	events := make(map[CompactionTriggerType][]view.CompactionView, 0)
 	views := make([]view.CompactionView, 0)
 	for _, collection := range collections {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if collection == nil {
 			continue
 		}
@@ -84,6 +87,9 @@ func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[Comp
 		}
 		collectionViews, _, err := policy.TriggerOneCollection(ctx, collection.ID, false)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			// not throw this error because no need to fail because of one collection
 			mlog.Warn(ctx, "fail to trigger collection clustering compaction", mlog.FieldCollectionID(collection.ID), mlog.Err(err))
 		}
@@ -228,7 +234,10 @@ func (policy *ClusteringCompactionPolicy) CollectionIsClusteringCompacting(colle
 	return false, 0
 }
 
-func CalculateClusteringCompactionConfig(coll *meta.CollectionInfo, cv view.CompactionView, expectedSegmentSize int64) (totalRows, maxSegmentRows, preferSegmentRows int64, err error) {
+// CalculateClusteringCompactionConfig derives the row limits of the output
+// segments from expectedSegmentSize and the measured row size of the inputs.
+// maxRows is the row cap of the collection (0 for none) and bounds the result.
+func CalculateClusteringCompactionConfig(coll *meta.CollectionInfo, cv view.CompactionView, expectedSegmentSize int64, maxRows int64) (totalRows, maxSegmentRows, preferSegmentRows int64, err error) {
 	segments := cv.GetSegmentsView()
 	for _, s := range segments {
 		totalRows += s.NumOfRows
@@ -239,6 +248,9 @@ func CalculateClusteringCompactionConfig(coll *meta.CollectionInfo, cv view.Comp
 	segmentRows, err := estimateRowsBySegmentSize(segments, expectedSegmentSize)
 	if err != nil {
 		return 0, 0, 0, err
+	}
+	if maxRows > 0 {
+		segmentRows = min(segmentRows, maxRows)
 	}
 	maxSegmentRows = int64(float64(segmentRows) * clusteringMaxSegmentSizeRatio)
 	preferSegmentRows = int64(float64(segmentRows) * clusteringPreferSegmentSizeRatio)

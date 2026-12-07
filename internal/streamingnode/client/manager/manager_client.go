@@ -37,7 +37,7 @@ type ManagerClient interface {
 	GetAllStreamingNodes(ctx context.Context) (map[int64]*types.StreamingNodeInfoWithResourceGroup, error)
 
 	// CollectAllStatus collects status of selected streamingnode, such as load balance attributes.
-	// The resourceGroupHint is preferred when it has discovered nodes; otherwise another resource group is selected before RPC.
+	// The resourceGroupHint is preferred when it has reachable healthy nodes; otherwise another discovered resource group is tried.
 	CollectAllStatus(ctx context.Context, resourceGroupHint string) (map[int64]*types.StreamingNodeStatus, error)
 
 	// Assign a wal instance for the channel on streaming node of given server id.
@@ -55,7 +55,7 @@ type ManagerClient interface {
 // NewManagerClient creates a new manager client.
 func NewManagerClient(etcdCli *clientv3.Client) ManagerClient {
 	role := sessionutil.GetSessionPrefixByRole(typeutil.StreamingNodeRole)
-	rb := resolver.NewSessionBuilder(etcdCli, discoverer.OptSDPrefix(role), discoverer.OptSDVersionRange(">=2.6.0-dev"))
+	rb := resolver.NewSessionBuilder(etcdCli, discoverer.OptSDPrefix(role), discoverer.OptSDVersionRange(">=2.6.0-dev"), discoverer.OptSDIgnoreWALRoutes())
 	dialTimeout := paramtable.Get().StreamingNodeGrpcClientCfg.DialTimeout.GetAsDuration(time.Millisecond)
 	dialOptions := getDialOptions(rb)
 	conn := lazygrpc.NewConn(func(ctx context.Context) (*grpc.ClientConn, error) {
@@ -68,10 +68,11 @@ func NewManagerClient(etcdCli *clientv3.Client) ManagerClient {
 		)
 	})
 	return &managerClientImpl{
-		lifetime: typeutil.NewLifetime(),
-		stopped:  make(chan struct{}),
-		rb:       rb,
-		service:  lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingNodeManagerServiceClient),
+		lifetime:     typeutil.NewLifetime(),
+		stopped:      make(chan struct{}),
+		rb:           rb,
+		service:      lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingNodeManagerServiceClient),
+		probeTimeout: defaultCollectStatusProbeTimeout,
 	}
 }
 

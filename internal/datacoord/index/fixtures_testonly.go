@@ -90,6 +90,10 @@ func BootMetaForRestart(t *testing.T, catalog metastore.DataCoordCatalog, collec
 	return m, dm
 }
 
+// UpdateSegmentIndex stores the SegmentIndex record in memory. It does not take
+// the build-ID lock.
+func (m *IndexMeta) UpdateSegmentIndex(segIdx *model.SegmentIndex) { m.updateSegmentIndex(segIdx) }
+
 func NewSegmentIndexMeta(catalog metastore.DataCoordCatalog) *IndexMeta {
 	return &IndexMeta{
 		KeyLock:          lock.NewKeyLock[UniqueID](),
@@ -245,16 +249,20 @@ func (i *ManifestIndexBackfillInspector) RunOnceForTest(ctx context.Context) boo
 	return i.runOnce(ctx)
 }
 
+func (i *ManifestIndexBackfillInspector) RunLoopForTest(ctx context.Context, afterScan func(bool)) {
+	runManifestIndexMigrationLoop(ctx, i.indexMeta.manifestIndexBackfillNotify, manifestIndexBackfillInterval, func(ctx context.Context) bool {
+		active := i.runOnce(ctx)
+		afterScan(active)
+		return active
+	})
+}
+
 func (i *ManifestIndexBackfillInspector) BackfillIndexesForTest(ctx context.Context, segmentID int64, buildIDs ...int64) error {
 	return i.backfillIndexes(ctx, segmentID, buildIDs...)
 }
 
 func (i *ManifestIndexBackfillInspector) ScanForTest(ctx context.Context) ([]segmentManifestIndexBackfill, int) {
 	return i.scan(ctx)
-}
-
-func (i *ManifestIndexRollbackInspector) RunOnceForTest(ctx context.Context) bool {
-	return i.runOnce(ctx)
 }
 
 const RestartPartID = restartPartID
@@ -268,25 +276,10 @@ func NewMigrationBackfillInspector(ctx context.Context, m *meta.Meta) *ManifestI
 	return NewManifestIndexBackfillInspector(ctx, m, m.IndexCatalog.(*IndexMeta))
 }
 
-func NewMigrationRollbackInspector(ctx context.Context, m *meta.Meta) *ManifestIndexRollbackInspector {
-	return NewManifestIndexRollbackInspector(ctx, m, m.IndexCatalog.(*IndexMeta))
-}
-
 func (m *IndexMeta) AlterSegmentIndexesForTest(records []*model.SegmentIndex) error {
 	return m.alterSegmentIndexes(records)
 }
 
 func (m *IndexMeta) ManifestIndexBackfillNotifyForTest() <-chan struct{} {
 	return m.manifestIndexBackfillNotify
-}
-
-func (i *ManifestIndexRollbackInspector) ReadyForTest() bool {
-	return i.ready
-}
-
-func newMigrationManifestReadIO(t *testing.T) *packed.ManifestIOContext {
-	t.Helper()
-	io := packed.NewManifestIOContext(1)
-	t.Cleanup(io.Close)
-	return io
 }

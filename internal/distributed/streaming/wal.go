@@ -12,8 +12,10 @@ import (
 	resumablereplicas "github.com/milvus-io/milvus/internal/distributed/streaming/internal/replicadiscovery"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -31,6 +33,7 @@ func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
 	// Create a new streamingnode handler client.
 	handlerClient := handler.NewHandlerClient(streamingCoordClient.Assignment())
 	w := &walAccesserImpl{
+		controlChannel:       cchannel.NewLoader(context.Background()),
 		lifetime:             typeutil.NewLifetime(),
 		clusterID:            paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
 		streamingCoordClient: streamingCoordClient,
@@ -55,6 +58,8 @@ type walAccesserImpl struct {
 	mlog.Binder
 	lifetime  *typeutil.Lifetime
 	clusterID string
+
+	controlChannel *cchannel.Loader
 
 	// All services
 	streamingCoordClient client.Client
@@ -91,11 +96,11 @@ func (w *walAccesserImpl) Local() Local {
 
 // ControlChannel returns the control channel name of the wal.
 func (w *walAccesserImpl) ControlChannel() string {
-	last, err := w.streamingCoordClient.Assignment().GetLatestAssignments(context.Background())
+	name, err := w.controlChannel.Get(context.Background())
 	if err != nil {
 		panic(err)
 	}
-	return funcutil.GetControlChannel(last.PChannelOfCChannel())
+	return name
 }
 
 // RawAppend writes a record to the log.
@@ -108,6 +113,9 @@ func (w *walAccesserImpl) RawAppend(ctx context.Context, msg message.MutableMess
 
 // Read returns a scanner for reading records from the wal.
 func (w *walAccesserImpl) Read(ctx context.Context, opts ReadOption) Scanner {
+	if _, latest := opts.DeliverPolicy.GetPolicy().(*streamingpb.DeliverPolicy_Latest); latest {
+		return newErrScanner(status.NewInvalidArgument("latest delivery policy is deprecated; use All, StartFrom or StartAfter"))
+	}
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return newErrScanner(ErrWALAccesserClosed)
 	}
@@ -163,6 +171,9 @@ func (w *walAccesserImpl) Broadcast() Broadcast {
 
 // Close closes all the wal accesser.
 func (w *walAccesserImpl) Close() {
+	if w.controlChannel != nil {
+		w.controlChannel.Close()
+	}
 	if w.schemaClient != nil {
 		w.schemaClient.close()
 	}

@@ -164,7 +164,7 @@ DataVersion.
 ```go
 type QueryRuntimeModule interface {
     Prepare(ctx context.Context, view walview.VChannelWALView) error
-    ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent)
+    ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error
     Advance(oldestDataVersion qviews.DataVersion)
     Close()
 }
@@ -227,7 +227,12 @@ through `GetQueryPlanRequest`. An empty list means all partitions.
 `GrowingRuntime` does not retain the WALView after preparation.
 
 `ApplyLiveEvent` is called only by `QueryRuntime`, in WAL order. It dispatches
-vchannel events to the affected `GrowingSegment` instances.
+vchannel events to the affected `GrowingSegment` instances and returns application
+errors. During initialization, `QueryRuntime` returns the error and its owner
+discards the unpublished runtime. After Ready, the live drain panics on error.
+An event may have partially modified segments, so it cannot be skipped or retried
+on the same resources. Staged partition preparation likewise returns errors and
+discards its private resources while preserving the serving runtime.
 
 `Advance(oldestDataVersion)` releases growing segment state that cannot be
 needed by any active QueryView.

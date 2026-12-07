@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -62,14 +63,12 @@ func newOversizedTestInsertMessage(t *testing.T, budget int) message.MutableMess
 func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *testing.T) {
 	resource.InitForTest(t)
 	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("true")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
+
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
-	// The smallest budget a valid configuration can express: keep the WAL
-	// message-size limit at its supported minimum and reserve all but one byte.
+	// Leave room for properties as well as the chunk payload.
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
-	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-1)))
+	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-paramtable.MinWALRecordBudget)))
 	t.Cleanup(func() {
 		assert.NoError(t, params.Reset(reserveSizeKey))
 		assert.NoError(t, params.Reset(maxMessageSizeKey))
@@ -99,16 +98,16 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 	defer writeMetrics.Close()
 	w := &walAdaptorImpl{
 		roWALAdaptorImpl: roWAL,
-		rwWALImpls:       walImpls,
+		rwWALImpls:       autowalimpls.New(walImpls, nil),
 		writeMetrics:     writeMetrics,
 	}
 
-	msg := message.CreateTestEmptyInsertMesage(1, nil).
+	msg := newOversizedTestInsertMessage(t, paramtable.MinWALRecordBudget).
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), 1)
 
-	acknowledgedID, err := w.appendWithOptionalChunking(context.Background(), msg)
+	acknowledgedID, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Equal(t, 2, headAttempts)
 	require.Greater(t, len(persisted), 2)
@@ -132,15 +131,14 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 	assert.Equal(t, msg.IntoMessageProto().GetPayload(), assembled.IntoImmutableMessageProto().GetPayload())
 }
 
-func TestAppendWithOptionalChunkingDisabledUsesSingleRecord(t *testing.T) {
+func TestAppendWithOptionalChunkingAlwaysSplitsOversizedPayload(t *testing.T) {
 	resource.InitForTest(t)
 
 	// A budget both messages below can be compared against: the oversized
 	// insert must exceed it while an ordinary time tick stays well under.
-	const chunkBudget = 2048
+	const chunkBudget = paramtable.MinWALRecordBudget
 	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("false")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
+
 	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
 	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
 	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
@@ -156,88 +154,34 @@ func TestAppendWithOptionalChunkingDisabledUsesSingleRecord(t *testing.T) {
 		return walimplstest.NewTestMessageID(int64(len(persisted))), nil
 	})
 	w := &walAdaptorImpl{
-		rwWALImpls: &chunkRetryTestWALImpls{firstTimeTickWALImpls: inner},
+		rwWALImpls: autowalimpls.New(&chunkRetryTestWALImpls{firstTimeTickWALImpls: inner}, nil),
 	}
 	msg := newOversizedTestInsertMessage(t, chunkBudget).
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), chunkBudget)
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
-	require.Len(t, persisted, 1)
-	assert.False(t, message.IsChunkedPayload(persisted[0]))
-}
-
-func TestAppendWithOptionalChunkingObservesSplitChunkSNHotUpdate(t *testing.T) {
-	resource.InitForTest(t)
-
-	const chunkBudget = 2048
-	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("false")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
-	maxMessageSizeKey := params.PulsarCfg.MaxMessageSize.Key
-	reserveSizeKey := params.PulsarCfg.MessageReserveSize.Key
-	require.NoError(t, params.Save(maxMessageSizeKey, strconv.Itoa(testMinWALMessageSize)))
-	require.NoError(t, params.Save(reserveSizeKey, strconv.Itoa(testMinWALMessageSize-chunkBudget)))
-	t.Cleanup(func() {
-		assert.NoError(t, params.Reset(reserveSizeKey))
-		assert.NoError(t, params.Reset(maxMessageSizeKey))
-	})
-
-	var persisted []message.MutableMessage
-	inner := newFirstTimeTickWALImpls(func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
-		persisted = append(persisted, msg)
-		return walimplstest.NewTestMessageID(int64(len(persisted))), nil
-	})
-	w := &walAdaptorImpl{
-		rwWALImpls: &chunkRetryTestWALImpls{firstTimeTickWALImpls: inner},
-	}
-
-	appendWithSwitch := func(timeTick uint64, enabled bool) []message.MutableMessage {
-		params.StreamingCfg.SplitChunkSN.SwapTempValue(strconv.FormatBool(enabled))
-		start := len(persisted)
-		msg := newOversizedTestInsertMessage(t, chunkBudget).
-			WithTimeTick(timeTick).
-			WithLastConfirmedUseMessageID()
-		_, err := w.appendWithOptionalChunking(context.Background(), msg)
-		require.NoError(t, err)
-		return persisted[start:]
-	}
-
-	disabled := appendWithSwitch(100, false)
-	require.Len(t, disabled, 1)
-	assert.False(t, message.IsChunkedPayload(disabled[0]))
-
-	enabled := appendWithSwitch(200, true)
-	require.Greater(t, len(enabled), 1)
-	for _, physical := range enabled {
-		assert.True(t, message.IsChunkedPayload(physical))
-	}
-
-	disabledAgain := appendWithSwitch(300, false)
-	require.Len(t, disabledAgain, 1)
-	assert.False(t, message.IsChunkedPayload(disabledAgain[0]))
+	require.Greater(t, len(persisted), 1)
+	assert.True(t, message.IsChunkedPayload(persisted[0]))
 }
 
 func TestAppendWithOptionalChunkingDoesNotChunkWithoutRecordLimit(t *testing.T) {
 	resource.InitForTest(t)
-	params := paramtable.Get()
-	oldSplitChunkSN := params.StreamingCfg.SplitChunkSN.SwapTempValue("true")
-	t.Cleanup(func() { params.StreamingCfg.SplitChunkSN.SwapTempValue(oldSplitChunkSN) })
 
 	var persisted []message.MutableMessage
 	w := &walAdaptorImpl{
-		rwWALImpls: newFirstTimeTickWALImpls(func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		rwWALImpls: autowalimpls.New(newFirstTimeTickWALImpls(func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
 			persisted = append(persisted, msg)
 			return walimplstest.NewTestMessageID(1), nil
-		}),
+		}), nil),
 	}
 	msg := message.CreateTestEmptyInsertMesage(1, nil).
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(context.Background(), msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	assert.False(t, message.IsChunkedPayload(persisted[0]))
@@ -261,13 +205,13 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextWithAppendImplSpan(t *t
 
 	var capturedCtx context.Context
 	w := &walAdaptorImpl{
-		rwWALImpls: newFirstTimeTickWALImpls(func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		rwWALImpls: autowalimpls.New(newFirstTimeTickWALImpls(func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 			capturedCtx = ctx
 			return walimplstest.NewTestMessageID(1), nil
-		}),
+		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(sourceCtx, msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 
 	spans := exporter.GetSpans()
@@ -309,13 +253,13 @@ func TestAppendWithOptionalChunkingSkipsTraceForTimeTickMessage(t *testing.T) {
 
 	var capturedCtx context.Context
 	w := &walAdaptorImpl{
-		rwWALImpls: newFirstTimeTickWALImpls(func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		rwWALImpls: autowalimpls.New(newFirstTimeTickWALImpls(func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 			capturedCtx = ctx
 			return msgID, nil
-		}),
+		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(sourceCtx, msg, w.chunkPayloadSize())
 	require.NoError(t, err)
 
 	for _, s := range exporter.GetSpans() {

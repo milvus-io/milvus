@@ -18,28 +18,34 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type LoadManifestOpener func(context.Context, string, *indexpb.StorageConfig) (*packed.LoadManifest, error)
 
 // SegmentResourceManager owns view bindings and every physical segment they use.
 // All decisions are serialized by mu; I/O and callbacks never run under it.
 type SegmentResourceManager struct {
-	ctx         context.Context
-	scheduler   nodescheduler.Scheduler
-	loader      PhysicalSegmentLoader
-	estimator   SegmentResourceEstimator
-	metadata    SegmentLoadInfoProvider
-	buffer      TransformLogBuffer
-	collections QueryViewCollectionRuntimeManager
-	mu          sync.Mutex
-	views       map[qviews.QueryViewKey]*viewResources
-	resources   map[int64]*segmentResource
-	closed      bool
-	closeOnce   sync.Once
+	ctx          context.Context
+	scheduler    nodescheduler.Scheduler
+	loader       PhysicalSegmentLoader
+	openManifest LoadManifestOpener
+	estimator    SegmentResourceEstimator
+	metadata     SegmentLoadInfoProvider
+	buffer       TransformLogBuffer
+	collections  QueryViewCollectionRuntimeManager
+	mu           sync.Mutex
+	views        map[qviews.QueryViewKey]*viewResources
+	resources    map[int64]*segmentResource
+	closed       bool
+	closeOnce    sync.Once
 	// Tracks owners through actual cleanup, including views removed from the map.
 	drain sync.WaitGroup
 
@@ -68,18 +74,20 @@ type segmentBinding struct {
 	partitionID int64
 	manifest    int64
 	// Zero-manifest requirements validate fresh metadata before reusing a read.
-	snapshot     *SegmentLoadInfoSnapshot
-	prepared     *preparedSegmentRead
-	reported     bool
-	retryAfter   time.Time
-	retryBackoff *backoff.ExponentialBackOff
+	snapshot *SegmentLoadInfoSnapshot
+	// An ordinary minimum-version binding refreshes metadata after a failed preparation.
+	refreshSnapshot bool
+	prepared        *preparedSegmentRead
+	reported        bool
+	retryAfter      time.Time
+	retryBackoff    *backoff.ExponentialBackOff
 }
 
 type preparedSegmentRead struct {
 	schema   int32
 	load     uint64
 	manifest int64
-	snapshot *querypb.SegmentLoadInfo
+	snapshot *SegmentLoadInfoSnapshot
 	base     *segmentBase
 	read     segments.ReadState
 }
@@ -123,8 +131,8 @@ type segmentResource struct {
 	operations sync.WaitGroup
 }
 
-func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, estimator SegmentResourceEstimator, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager) *SegmentResourceManager {
-	return &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, estimator: estimator, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
+func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Scheduler, loader PhysicalSegmentLoader, estimator SegmentResourceEstimator, metadata SegmentLoadInfoProvider, buffer TransformLogBuffer, collections QueryViewCollectionRuntimeManager, openManifest LoadManifestOpener) *SegmentResourceManager {
+	return &SegmentResourceManager{ctx: ctx, scheduler: scheduler, loader: loader, openManifest: openManifest, estimator: estimator, metadata: metadata, buffer: buffer, collections: collections, views: make(map[qviews.QueryViewKey]*viewResources), viewsByCollection: make(map[int64]int), resources: make(map[int64]*segmentResource)}
 }
 
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
@@ -348,10 +356,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && (r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
+		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
+			fetchTimer := loadInfoFetch.Begin()
 			snapshot, err := m.metadata.GetQueryViewSegmentLoadInfo(ctx, r.collectionID, r.id)
+			fetchTimer.End(err)
 			cancel()
 			if err == nil {
 				err = r.validateSnapshot(snapshot)
@@ -361,13 +371,20 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				continue
 			}
 			if err == nil {
-				snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
-				r.snapshot = &snapshot
-				if b.manifest == 0 {
-					b.snapshot = r.snapshot
-				}
 				if snapshotManifestVersion(snapshot) < b.manifest {
 					err = merr.WrapErrServiceNotReadyMsg("segment %d manifest is behind required version %d", r.id, b.manifest)
+				} else {
+					b.refreshSnapshot = false
+				}
+				// A refresh that cannot satisfy this retry leaves the shared snapshot available.
+				if !b.refreshSnapshot {
+					snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
+					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
+					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
+					r.snapshot = &snapshot
+					if b.manifest == 0 {
+						b.snapshot = r.snapshot
+					}
 				}
 			}
 			if err != nil {
@@ -420,12 +437,14 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		m.mu.Lock()
 		b.view.operationRefs--
 		if err != nil {
-			// A missing V2 artifact may have appeared since this attempt.
+			// A preparation retry needs current metadata: a committed revision
+			// may have removed artifacts referenced by the failed load.
 			b.snapshot = nil
+			b.refreshSnapshot = b.manifest != 0 && !typeutil.IsExternalCollection(collection.Schema())
 			b.backoffLocked()
 		} else {
 			if b.manifest == 0 {
-				result.snapshot = snapshot.LoadInfo
+				result.snapshot = &snapshot
 			}
 			b.resetRetryLocked()
 			r.reads = append(r.reads, result)
@@ -520,8 +539,13 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 }
 
 func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
-	if b.manifest == 0 && (b.snapshot == nil || !proto.Equal(read.snapshot, b.snapshot.LoadInfo)) {
-		return false
+	if b.manifest == 0 {
+		if read.snapshot == nil || b.snapshot == nil ||
+			!proto.Equal(read.snapshot.LoadInfo, b.snapshot.LoadInfo) ||
+			!proto.Equal(read.snapshot.ManifestIndexes, b.snapshot.ManifestIndexes) ||
+			!maps.Equal(read.snapshot.LiveIndexIDs, b.snapshot.LiveIndexIDs) {
+			return false
+		}
 	}
 	return read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
 		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest)
@@ -537,30 +561,81 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	if !legacyV2 && (err != nil || version <= 0 || info.GetStorageVersion() != storage.StorageV3) {
 		return merr.WrapErrServiceInternalMsg("segment %d requires a committed StorageV3 manifest", r.id)
 	}
+	if snapshot.ManifestIndexes != nil && (legacyV2 || info.GetLevel() == datapb.SegmentLevel_L0) {
+		return merr.WrapErrDataIntegrityMsg("segment %d does not support local manifest index resolution", r.id)
+	}
 	if info.GetTransformStartAfterTimetick() == 0 {
 		return merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", r.id)
 	}
 	return nil
 }
 
-func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*preparedSegmentRead, error) {
+func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
+	totalTimer := segmentLoadTotal.Begin()
 	m := r.manager
+	startedAt := time.Now()
+	timing := segmentLoadTimingSample{}
+	defer func() {
+		timing.total = time.Since(startedAt)
+		timing.result = stage.Outcome(err)
+		timing.failed = timing.result != stage.Success
+		recordSQNSegmentLoadTiming(ctx, timing)
+		totalTimer.EndResult(timing.result)
+	}()
 	info := proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
-	selected := make(map[int64]struct{}, len(collection.IndexInfos()))
-	for _, index := range collection.IndexInfos() {
-		selected[index.GetIndexID()] = struct{}{}
+	var storageConfig *indexpb.StorageConfig
+	if m.openManifest != nil && info.GetStorageVersion() == storage.StorageV3 &&
+		info.GetLevel() != datapb.SegmentLevel_L0 && !typeutil.IsExternalCollection(collection.Schema()) {
+		storageConfig = packed.CreateStorageConfig()
+		manifest, err := m.openManifest(ctx, info.GetManifestPath(), storageConfig)
+		if err != nil {
+			return nil, err
+		}
+		defer manifest.Close()
+		ctx = packed.WithLoadManifest(ctx, manifest)
 	}
-	info.IndexInfos = slices.DeleteFunc(info.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
-		_, ok := selected[index.GetIndexID()]
-		return !ok
-	})
+	selected := make(map[int64]*indexpb.IndexInfo, len(collection.IndexInfos()))
+	for _, index := range collection.IndexInfos() {
+		if snapshot.ManifestIndexes != nil && !snapshot.LiveIndexIDs.Contain(index.GetIndexID()) {
+			continue
+		}
+		selected[index.GetIndexID()] = index
+	}
+	if snapshot.ManifestIndexes != nil {
+		manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
+		if manifest == nil {
+			err := merr.WrapErrServiceInternalMsg("segment %d has no opened manifest for local index resolution", r.id)
+			m.failView(b.view, err)
+			return nil, err
+		}
+		indexes, err := resolveQueryViewManifestIndexes(info, snapshot.ManifestIndexes, selected, manifest, storageConfig.GetRootPath())
+		if err != nil {
+			if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrServiceInternal) {
+				m.failView(b.view, err)
+			}
+			return nil, err
+		}
+		info.IndexInfos = indexes
+	} else {
+		info.IndexInfos = slices.DeleteFunc(info.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
+			return selected[index.GetIndexID()] == nil
+		})
+	}
 	if m.estimator != nil {
+		reserveResourceStartedAt := time.Now()
 		reservation, err := m.estimator.Reserve(ctx, info, collection)
+		timing.reserveResource = time.Since(reserveResourceStartedAt)
+		segmentReserve.Observe(timing.reserveResource, stage.Outcome(err))
 		if err != nil {
 			return nil, err
 		}
 		if reservation != nil {
-			defer reservation.Release()
+			defer func() {
+				releaseResourceStartedAt := time.Now()
+				reservation.Release()
+				timing.releaseResource = time.Since(releaseResourceStartedAt)
+				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
+			}()
 		}
 	}
 	var base *segmentBase
@@ -584,7 +659,12 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}
 	m.mu.Unlock()
 	if base == nil {
-		segment, err := m.loader.Load(ctx, info, collection)
+		physicalLoadDetail := &segments.PhysicalLoadTiming{}
+		physicalLoadStartedAt := time.Now()
+		segment, err := m.loader.Load(segments.WithPhysicalLoadTiming(ctx, physicalLoadDetail), info, collection)
+		timing.physicalLoad = time.Since(physicalLoadStartedAt)
+		segmentPhysical.Observe(timing.physicalLoad, stage.Outcome(err))
+		timing.physicalDetail = *physicalLoadDetail
 		if err != nil {
 			return nil, err
 		}
@@ -600,7 +680,10 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}
 	// Only this operation uses the filtered copy; the base retains the immutable source snapshot.
 	snapshot.LoadInfo = info
+	onLoadedStartedAt := time.Now()
 	read, err := m.loader.PrepareReadState(ctx, base.segment, reuse, collection, snapshot)
+	timing.onLoaded = time.Since(onLoadedStartedAt)
+	segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
 	if err != nil {
 		return nil, err
 	}
@@ -944,6 +1027,15 @@ func (r *segmentResource) releaseBases(bases []*segmentBase) {
 		_ = base.segment.Release(context.WithoutCancel(r.ctx))
 	}
 }
+
+var (
+	segmentLoadTotal = stage.New("queryNode", "segment_load", "total")
+	segmentReserve   = stage.New("queryNode", "segment_load", "reserve")
+	segmentUnreserve = stage.New("queryNode", "segment_load", "release_reservation")
+	segmentPhysical  = stage.New("queryNode", "segment_load", "physical_load")
+	segmentOnLoaded  = stage.New("queryNode", "segment_load", "on_loaded")
+	loadInfoFetch    = stage.New("queryNode", "load_info", "fetch")
+)
 
 // Pending priority excludes already satisfied, blocked and delayed bindings.
 // A resource's bookkeeping passes still run with default priority when no

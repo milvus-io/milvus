@@ -45,6 +45,15 @@ ParsePksFromIDs(std::vector<PkType>& pks,
                 DataType data_type,
                 const IdArray& data);
 
+// Resolves a single row's primary key via bulk_subscript while propagating
+// cancellation/load priority and recording scanned bytes in search_result.
+std::optional<PkType>
+LookupSegmentPk(const SegmentInternalInterface& segment,
+                FieldId pk_field_id,
+                int64_t offset,
+                milvus::OpContext* op_context,
+                SearchResult& search_result);
+
 int64_t
 GetSizeOfIdArray(const IdArray& data);
 
@@ -232,15 +241,18 @@ TimestampToPhysicalMs(Timestamp timestamp) {
     return timestamp >> LOGICAL_BITS;
 }
 
+// Returns native-width FieldData: INT8/INT16 are not widened to INT32.
+// Pass the QueryContext read snapshot for pinned reads; nullptr reads live state.
 FieldDataPtr
-bulk_script_field_data(milvus::OpContext* op_ctx,
-                       FieldId fieldId,
-                       DataType dataType,
-                       const int64_t* seg_offsets,
-                       int64_t count,
-                       const segcore::SegmentInternalInterface* segment,
-                       TargetBitmap& valid_view,
-                       bool small_int_raw_type = false);
+bulk_script_field_data(
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    const segcore::SegmentInternalInterface* segment,
+    TargetBitmap& valid_view,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot = nullptr);
 
 /**
  * @brief Check if an operation has been cancelled and throw if so.

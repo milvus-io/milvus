@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/indexing/TextMatchIndexLoader.h"
+#include "common/Utils.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,7 +36,7 @@
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
 #include "index/LoadResource.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "log/Log.h"
@@ -93,15 +94,27 @@ TextMatchIndexLoader::TextMatchIndexLoader(
             std::nullopt,
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
     milvus::index::IndexFamily family = milvus::index::families::kText;
-    const auto value_type = static_cast<DataType>(
-        file_manager_context_.fieldDataMeta.field_schema.data_type());
+    const auto& schema = file_manager_context_.fieldDataMeta.field_schema;
+    const bool elements =
+        schema.data_type() == proto::schema::DataType::Array &&
+        schema.element_type() == proto::schema::DataType::VarChar &&
+        IsStructSubField(schema.name());
+    const auto value_type = elements
+                                ? DataType::VARCHAR
+                                : static_cast<DataType>(schema.data_type());
     AssertInfo(IsStringDataType(value_type),
                "text index requires a string field type");
-    config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
+    // The segment row count cannot validate the cardinality of an element index.
+    // Its reader obtains the document count from the persisted Tantivy index.
+    if (elements) {
+        config_.erase(INDEX_NUM_ROWS_KEY);
+    } else {
+        config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
+    }
     config_["field_type"] = static_cast<int32_t>(value_type);
     config_["value_type"] = static_cast<int32_t>(value_type);
-    config_["nested"] = false;
-    config_["is_nested"] = false;
+    config_["nested"] = elements;
+    config_["is_nested"] = elements;
     config_["analyzer_name"] = "milvus_tokenizer";
     config_["analyzer_params"] = load_info_.analyzer_params;
     config_[milvus::index::ENABLE_MMAP] = load_info_.enable_mmap;
@@ -117,7 +130,7 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         config_, index::INDEX_FILES);
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     index::IndexLoadContext metadata_ctx(
         op_ctx,
         index::GetValueFromConfig<int32_t>(config_, LOAD_PRIORITY).value_or(0));

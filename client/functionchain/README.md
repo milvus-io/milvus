@@ -66,13 +66,36 @@ results, err := client.Grep(ctx, option)
 // results.GetColumn("matches") is a JSON column of matching-line details.
 ```
 
+The JSON column contains one result object per selected input:
+
+| Arguments | Result |
+|---|---|
+| Default | `{"items":[...]}` containing matching and requested context lines |
+| `-c` / `--count` | `{"count":N}` for a matching-line count |
+| `-l` / `--files-with-matches` | `{}` indicating that the selected input matches |
+
+Each details item contains `type` (`match` or `context`), `text` (including its
+original line terminator), `line_number`, `absolute_offset`, and paired
+`starts`/`ends` arrays of half-open byte spans relative to `text`. Context items
+have empty span arrays. Nonmatching inputs are omitted in every mode; `{}` is a
+successful existence result, not a missing value.
+
+Count mode counts each matching line once and ignores context windows. With a
+positive `-m M`, the count is capped at M. A count equal to M does not indicate
+whether additional matching lines exist; no completeness flag is returned.
+A final `-m 0` selects no inputs. When both
+`-c` and `-l` are present, existence mode wins regardless of argument order.
+Consumers should tolerate additional JSON keys. For element-level queries,
+the payload describes the document text and may repeat across selected elements;
+do not sum repeated count objects as independent document counts.
+
 For filter-only grep, use a QueryScan chain without output columns:
 `NewQueryOption("docs").WithFunctionChains(fc.NewFunctionChain(fc.QueryScan).Grep("content", "-e timeout"))`.
 Exported columns require a named QueryScan chain and unique non-empty names;
 `_original_idx` is reserved. Query accepts at most one non-empty QueryScan chain.
 Grep arguments are forwarded unchanged. Matching line numbers are one-based;
 line offsets and half-open match spans use UTF-8 bytes. Query limit/offset paginate
-matching documents. Current server restrictions include count/aggregation,
+matching documents. Current server restrictions include Query aggregation (`count(*)`),
 order-by and query iterators.
 
 **Server compatibility:** `Grep` and QueryScan chains passed directly to `Query`

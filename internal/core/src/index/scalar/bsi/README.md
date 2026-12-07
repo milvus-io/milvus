@@ -8,8 +8,9 @@ results, see
 [the design doc](../../../../../../docs/design-docs/design_docs/20261013-int32-bit-sliced-index-kernel.md).
 
 This is a standalone kernel. It is not registered as an index type, and it has
-no loader, serialization or growing-segment support, so no user query reaches
-it yet.
+no registry loader or growing-segment support, so no user query reaches it
+yet. It can be persisted to and reloaded from the packed V3 index file; see
+[Persistence](#persistence).
 
 ## Usage
 
@@ -28,7 +29,7 @@ bool valid[] = {true, true, true, false, true};
 const ScalarBuildBatch<int32_t> batch{
     std::span<const int32_t>(values),
     milvus::ValidityView::FromExpanded(valid)};      // empty view = no NULLs
-const BitSlicedIndexInt32 index(
+BitSlicedIndexInt32 index(
     ScalarBuildInput<int32_t>{std::span(&batch, 1)});
 
 TargetBitmap eq = index.Range(7, CompareOp::Equal);              // 00100
@@ -56,6 +57,69 @@ ignored. A non-empty validity view must cover the batch's values, as the
 - The index is immutable after construction, and const methods are safe to
   call concurrently.
 
+## Persistence
+
+`BitSlicedIndexArtifact<T>` (`BitSlicedIndexArtifact.h`) owns a built index
+and writes it to the packed V3 index file through a
+`storage::IndexEntryWriter`: the format metadata (`bsi_version`,
+`bsi_value_kind`, `bsi_value_bits`, `bsi_slice_count`, `bsi_num_rows`,
+`bsi_min`, `bsi_max`) with `PutMeta`, and the existence bitmap and each slice
+as one entry each (`bsi_existence`, `bsi_slice_NN`), without copying any
+bitmap. There is no V1/V2 representation; `Serialize(storage::FileSink&)`
+throws. `LoadBitSlicedIndex<T>` reloads it from a `PackedIndexSource` through
+`RunPackedIndexLoad`, the packed load framework: a plan step validates the
+metadata and the directory and preallocates the bitmaps, the framework
+streams each entry into its bitmap, and `BitSlicedIndex<T>::FromState`
+rebuilds the index. The layout is documented in the header and in
+[the serialization design doc](../../../../../../docs/design-docs/design_docs/20261021-bit-sliced-index-serialization.md).
+
+```cpp
+#include "index/scalar/bsi/BitSlicedIndexArtifact.h"
+
+// `index` is the (non-const) index built above; the artifact takes it over.
+BitSlicedIndexArtifactInt32 artifact(std::move(index));
+artifact.Serialize(writer);        // storage::IndexEntryWriter&
+writer.Finish();                   // the file is complete only after this
+artifact.Index().Range(7, CompareOp::Equal);   // still queryable
+
+// With a synchronous reader, the task can be waited for directly.
+PackedIndexSource source{std::shared_ptr<storage::IndexEntryReader>(
+    storage::IndexEntryReader::Open(input, input->Size()))};
+std::unique_ptr<BitSlicedIndexInt32> loaded = folly::coro::blockingWait(
+    LoadBitSlicedIndex<int32_t>(source, storage::LoadOptions{}, nullptr));
+
+// With an AsyncIndexEntryReader, open the reader and run the load on the
+// async load executor, as RunPackedIndexLoad requires.
+auto executor = storage::ResolveAsyncLoadExecutor({}, priority);
+PackedIndexSource async_source{std::shared_ptr<storage::AsyncIndexEntryReader>(
+    folly::coro::blockingWait(folly::coro::co_withExecutor(
+        executor, storage::AsyncIndexEntryReader::Open(input, 0, priority))))};
+loaded = folly::coro::blockingWait(folly::coro::co_withExecutor(
+    executor,
+    LoadBitSlicedIndex<int32_t>(async_source, storage::LoadOptions{}, nullptr)));
+```
+
+A loaded index answers every query exactly like the one that was written.
+Loading is bounded: the plan step checks the version first, then the kind,
+width, bounds, row and slice counts, then the presence and exact size of every
+entry, all from the directory and the metadata and before any bitmap is
+allocated or any payload is read. Failures are clear:
+
+- An unknown format version, or an artifact written for another value kind
+  or width, raises `Unsupported`.
+- Missing or malformed metadata, a missing, truncated or inflated entry, a
+  `bsi_*` entry the metadata does not declare, inconsistent bounds or slice
+  count (including bounds that no row reaches), or slice bits that break the
+  encoding (set on a NULL row, encoding a value above `max`, or past the
+  last row) raise `DataFormatBroken`.
+- A stream that ends before an entry is complete raises `FileReadFailed`
+  from the packed load framework.
+
+There is no builder or loader registry entry yet; a caller passes the packed
+source directly, as in `BitSlicedIndexArtifactTest.cpp`. `ExistenceWords()`
+and `SliceWords(i)` expose the index's words read-only, for serialization and
+for tests that compare a reloaded index word by word.
+
 ## Size and cost
 
 The index stores `k = bit_width(max - min)` slices plus an existence bitmap.
@@ -76,11 +140,12 @@ and on selectivity; the benchmark below measures this.
 
 ## Tests and benchmark
 
-The tests are in `BitSlicedIndexInt32Test.cpp`, which is part of the
+The tests are in `BitSlicedIndexInt32Test.cpp` (kernel) and
+`BitSlicedIndexArtifactTest.cpp` (persistence), both part of the
 `index_tests` binary. To run them:
 
 ```bash
-cmake_build/unittest/index_tests --gtest_filter='BitSlicedIndexInt32Test.*'
+cmake_build/unittest/index_tests --gtest_filter='BitSlicedIndex*'
 ```
 
 The benchmark is in `internal/core/benchmark/BitSlicedIndexBenchmark.cpp`

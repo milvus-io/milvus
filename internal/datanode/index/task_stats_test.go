@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +135,8 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 
 		testTaskKey := Key{ClusterID: s.clusterID, TaskID: 100}
 		manager := NewTaskManager(ctx)
-		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, &StatsTaskInfo{SegID: 1})
+		attempt := &StatsTaskInfo{SegID: 1}
+		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, attempt)
 		task := NewStatsTask(ctx, cancel, &workerpb.CreateStatsRequest{
 			CollectionID:    s.collectionID,
 			PartitionID:     s.partitionID,
@@ -150,7 +152,7 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 			StorageConfig: &indexpb.StorageConfig{
 				RootPath: "root_path",
 			},
-		}, manager, s.mockChunkManager, nil, taskcommon.Resource{})
+		}, manager, attempt, s.mockChunkManager, nil, taskcommon.Resource{})
 		task.binlogIO = s.mockBinlogIO
 
 		err = task.PreExecute(ctx)
@@ -186,7 +188,8 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 
 		testTaskKey := Key{ClusterID: s.clusterID, TaskID: 100}
 		manager := NewTaskManager(ctx)
-		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, &StatsTaskInfo{SegID: 1})
+		attempt := &StatsTaskInfo{SegID: 1}
+		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, attempt)
 		task := NewStatsTask(ctx, cancel, &workerpb.CreateStatsRequest{
 			CollectionID:    s.collectionID,
 			PartitionID:     s.partitionID,
@@ -202,7 +205,7 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 			StorageConfig: &indexpb.StorageConfig{
 				RootPath: "root_path",
 			},
-		}, manager, s.mockChunkManager, nil, taskcommon.Resource{})
+		}, manager, attempt, s.mockChunkManager, nil, taskcommon.Resource{})
 		task.binlogIO = s.mockBinlogIO
 
 		err = task.PreExecute(ctx)
@@ -238,7 +241,7 @@ func (s *TaskStatsSuite) TestPreExecuteDoesNotLogStorageCredentials() {
 			SslCACert:         caCert,
 			GcpCredentialJSON: statsLogCredentialJSON(gcpCredential),
 		},
-	}, manager, s.mockChunkManager, nil, taskcommon.Resource{})
+	}, manager, nil, s.mockChunkManager, nil, taskcommon.Resource{})
 
 	err := task.PreExecute(ctx)
 	s.Require().NoError(err)
@@ -348,8 +351,9 @@ func (s *TaskStatsSuite) TestJSONKeyStatsPropagatesPluginContext() {
 		InsertLogs: []*datapb.FieldBinlog{{FieldID: fieldID}},
 	}
 	manager := NewTaskManager(ctx)
-	manager.LoadOrStoreStatsTask(s.clusterID, req.GetTaskID(), &StatsTaskInfo{})
-	task := NewStatsTask(ctx, cancel, req, manager, nil, pluginContext, taskcommon.Resource{})
+	attempt := &StatsTaskInfo{}
+	manager.LoadOrStoreStatsTask(s.clusterID, req.GetTaskID(), attempt)
+	task := NewStatsTask(ctx, cancel, req, manager, attempt, nil, pluginContext, taskcommon.Resource{})
 
 	var captured *indexcgopb.BuildIndexInfo
 	buildMock := mockey.Mock(indexcgowrapper.CreateJSONKeyStats).To(
@@ -410,7 +414,8 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 			[]packed.Fragment{{FilePath: basePath + "/source.parquet", EndRow: 10, RowCount: 10}}, cfg)
 		require.NoError(t, err)
 		mgr := NewTaskManager(ctx)
-		mgr.LoadOrStoreStatsTask(clusterID, taskID, &StatsTaskInfo{})
+		attempt := &StatsTaskInfo{}
+		mgr.LoadOrStoreStatsTask(clusterID, taskID, attempt)
 		req := &workerpb.CreateStatsRequest{
 			EnableManifestDelta:    enableDelta,
 			ClusterID:              clusterID,
@@ -432,7 +437,7 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 			}},
 			InsertLogs: []*datapb.FieldBinlog{{FieldID: fieldID}},
 		}
-		st := NewStatsTask(ctx, nil, req, mgr, nil, nil, taskcommon.Resource{})
+		st := NewStatsTask(ctx, nil, req, mgr, attempt, nil, nil, taskcommon.Resource{})
 		// Execute() seeds manifestPath from the request; call the sub-job directly here.
 		st.manifestPath = baseManifest
 
@@ -499,7 +504,8 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 			[]packed.Fragment{{FilePath: basePath + "/source.parquet", EndRow: 10, RowCount: 10}}, cfg)
 		require.NoError(t, err)
 		mgr := NewTaskManager(ctx)
-		mgr.LoadOrStoreStatsTask(clusterID, taskID, &StatsTaskInfo{})
+		attempt := &StatsTaskInfo{}
+		mgr.LoadOrStoreStatsTask(clusterID, taskID, attempt)
 		req := &workerpb.CreateStatsRequest{
 			EnableManifestDelta: enableDelta,
 			ClusterID:           clusterID,
@@ -524,7 +530,7 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 			}},
 			InsertLogs: []*datapb.FieldBinlog{{FieldID: fieldID}},
 		}
-		st := NewStatsTask(ctx, nil, req, mgr, nil, nil, taskcommon.Resource{})
+		st := NewStatsTask(ctx, nil, req, mgr, attempt, nil, nil, taskcommon.Resource{})
 		st.manifestPath = baseManifest
 
 		buildMock := mockey.Mock(indexcgowrapper.CreateIndex).To(
@@ -568,6 +574,91 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 		run(indexpb.StatsSubJob_Sort, enableDelta, false)
 	}
 	run(indexpb.StatsSubJob_TextIndexJob, false, true)
+}
+
+func statsStructTextBuildSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 200, Name: "s", Fields: []*schemapb.FieldSchema{{
+			FieldID: 201, Name: "s[text]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+				{Key: common.StructSubFieldAddedKey, Value: "true"},
+			},
+		}, {
+			FieldID: 202, Name: "s[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		}},
+	}}}
+}
+
+func TestStructTextStatsBuildsStoredAndMissingChildren(t *testing.T) {
+	paramtable.Init()
+	for _, version := range []int64{storage.StorageV1, storage.StorageV3} {
+		for _, present := range []bool{false, true} {
+			for _, sub := range []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_Sort} {
+				t.Run(fmt.Sprintf("storage=%d/present=%t/sub=%s", version, present, sub), func(t *testing.T) {
+					ctx := context.Background()
+					cfg := &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
+					base := cfg.GetRootPath() + "/insert_log/1/2/3"
+					var manifest string
+					var logs []*datapb.FieldBinlog
+					if version == storage.StorageV3 {
+						columns := []string{"202"}
+						if present {
+							columns = append(columns, "201")
+						}
+						var err error
+						manifest, err = packed.CreateManifestForSegment(base, columns, "parquet", []packed.Fragment{{FilePath: base + "/input.parquet", RowCount: 2, EndRow: 2}}, cfg)
+						require.NoError(t, err)
+					} else {
+						logs = []*datapb.FieldBinlog{{FieldID: 202, Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: base + "/sibling.parquet"}}}}
+						if present {
+							logs = append(logs, &datapb.FieldBinlog{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: base + "/target.parquet"}}})
+						}
+					}
+					mgr := NewTaskManager(ctx)
+					info := &StatsTaskInfo{}
+					mgr.LoadOrStoreStatsTask("c1", 10, info)
+					req := &workerpb.CreateStatsRequest{
+						ClusterID: "c1", TaskID: 10, CollectionID: 1, PartitionID: 2, SegmentID: 3, TargetSegmentID: 3,
+						TaskVersion: 1, NumRows: 2, StorageVersion: version, SubJobType: sub, InsertLogs: logs,
+						ManifestPath: manifest, StorageConfig: cfg, Schema: statsStructTextBuildSchema(), EnableManifestDelta: true,
+					}
+					st := NewStatsTask(ctx, nil, req, mgr, info, nil, nil, taskcommon.Resource{})
+					st.manifestPath = manifest
+					build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, params *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+						require.Equal(t, int64(201), params.GetFieldSchema().GetFieldID())
+						if version == storage.StorageV3 {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Nil(t, params.GetStructTextSource().GetSiblingFieldSchema())
+							require.Len(t, params.GetStructTextSource().GetCandidateSiblingSchemas(), 1)
+							require.Equal(t, int64(202), params.GetStructTextSource().GetCandidateSiblingSchemas()[0].GetFieldID())
+						} else if present {
+							require.Nil(t, params.GetStructTextSource())
+						} else {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Equal(t, int64(202), params.GetStructTextSource().GetSiblingFieldSchema().GetFieldID())
+							require.Empty(t, params.GetInsertFiles())
+							require.Equal(t, []string{base + "/sibling.parquet"}, params.GetStructTextSource().GetSiblingInsertFiles())
+						}
+						return manifestStatsTextIndex{}, nil
+					}).Build()
+					defer build.UnPatch()
+					require.NoError(t, st.createTextIndex(ctx, cfg, 1, 2, 3, 1, 10, logs))
+					stats := mgr.GetStatsTaskInfo("c1", 10).TextStatsLogs[201]
+					require.NotNil(t, stats)
+					require.EqualValues(t, 1, build.Times())
+					require.NotEmpty(t, stats.GetFiles(), "stored and reconstructed children both produce ordinary persistent indexes")
+					if manifest != "" && sub == indexpb.StatsSubJob_Sort {
+						persisted, _, err := packed.NewStatsResolver(st.manifestPath, cfg).TextAndJSONIndexStats()
+						require.NoError(t, err)
+						require.NotEmpty(t, persisted[201].GetFiles())
+					}
+				})
+			}
+		}
+	}
 }
 
 func genCollectionSchemaWithBM25() *schemapb.CollectionSchema {
@@ -640,7 +731,8 @@ func TestCreateJSONKeyStats_NullableJSONMissingFieldBinlog(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 	mgr := NewTaskManager(ctx)
-	mgr.LoadOrStoreStatsTask("c1", 1, &StatsTaskInfo{SegID: 10})
+	attempt := &StatsTaskInfo{SegID: 10}
+	mgr.LoadOrStoreStatsTask("c1", 1, attempt)
 
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:              "c1",
@@ -665,7 +757,7 @@ func TestCreateJSONKeyStats_NullableJSONMissingFieldBinlog(t *testing.T) {
 	}
 	ctx2, cancel := context.WithCancel(ctx)
 	defer cancel()
-	st := NewStatsTask(ctx2, cancel, req, mgr, nil, nil, taskcommon.Resource{})
+	st := NewStatsTask(ctx2, cancel, req, mgr, attempt, nil, nil, taskcommon.Resource{})
 
 	insertBinlogs := []*datapb.FieldBinlog{
 		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}},
@@ -694,7 +786,8 @@ func TestCreateJSONKeyStats_NonNullableJSONMissingFieldBinlog(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 	mgr := NewTaskManager(ctx)
-	mgr.LoadOrStoreStatsTask("c1", 2, &StatsTaskInfo{SegID: 10})
+	attempt := &StatsTaskInfo{SegID: 10}
+	mgr.LoadOrStoreStatsTask("c1", 2, attempt)
 
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:              "c1",
@@ -718,7 +811,7 @@ func TestCreateJSONKeyStats_NonNullableJSONMissingFieldBinlog(t *testing.T) {
 	}
 	ctx2, cancel := context.WithCancel(ctx)
 	defer cancel()
-	st := NewStatsTask(ctx2, cancel, req, mgr, nil, nil, taskcommon.Resource{})
+	st := NewStatsTask(ctx2, cancel, req, mgr, attempt, nil, nil, taskcommon.Resource{})
 
 	insertBinlogs := []*datapb.FieldBinlog{
 		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}},
@@ -741,7 +834,8 @@ func TestStatsExecute_EmptyInsertLogsProceedsWhenManifestSet(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 	mgr := NewTaskManager(ctx)
-	mgr.LoadOrStoreStatsTask("c1", 1, &StatsTaskInfo{SegID: 10})
+	attempt := &StatsTaskInfo{SegID: 10}
+	mgr.LoadOrStoreStatsTask("c1", 1, attempt)
 
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       "c1",
@@ -766,7 +860,7 @@ func TestStatsExecute_EmptyInsertLogsProceedsWhenManifestSet(t *testing.T) {
 	}
 	ctx2, cancel := context.WithCancel(ctx)
 	defer cancel()
-	st := NewStatsTask(ctx2, cancel, req, mgr, nil, nil, taskcommon.Resource{})
+	st := NewStatsTask(ctx2, cancel, req, mgr, attempt, nil, nil, taskcommon.Resource{})
 
 	var called bool
 	m := mockey.Mock((*statsTask).createTextIndex).To(

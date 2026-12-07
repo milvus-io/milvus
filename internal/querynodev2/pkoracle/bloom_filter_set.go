@@ -28,6 +28,8 @@ import (
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -35,10 +37,36 @@ import (
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/tracer"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var _ Candidate = (*BloomFilterSet)(nil)
+
+const (
+	initialBloomFilterRetryDelay = time.Second
+	maxBloomFilterRetryDelay     = 30 * time.Second
+	lazyBloomLoadConcurrency     = 4
+	lazyBloomPoolRetryDelay      = 100 * time.Millisecond
+)
+
+// Keep optional Bloom loads separate from the workers that apply Deletes.
+var lazyBloomLoadPool = sync.OnceValue(func() *conc.Pool[struct{}] {
+	return conc.NewPool[struct{}](lazyBloomLoadConcurrency, conc.WithNonBlocking(true))
+})
+
+type lazyBloomFilter struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	ready  atomic.Bool
+
+	mu         sync.Mutex
+	loading    bool
+	load       func(context.Context, func([]*storage.PkStatistics)) error
+	retryAt    time.Time
+	retryDelay time.Duration
+}
 
 // BloomFilterSet is one implementation of Candidate with bloom filter in statslog.
 type BloomFilterSet struct {
@@ -48,6 +76,7 @@ type BloomFilterSet struct {
 	segType      commonpb.SegmentState
 	currentStat  *storage.PkStatistics
 	historyStats []*storage.PkStatistics
+	lazy         *lazyBloomFilter
 
 	// Resource tracking
 	trackedSize     int64 // memory size that was charged
@@ -56,6 +85,9 @@ type BloomFilterSet struct {
 
 // MayPkExist returns whether any bloom filters returns positive.
 func (s *BloomFilterSet) MayPkExist(lc *storage.LocationsCache) bool {
+	if !s.tryLoadOnDemand() {
+		return true
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 	if s.currentStat != nil && s.currentStat.TestLocationCache(lc) {
@@ -72,14 +104,19 @@ func (s *BloomFilterSet) MayPkExist(lc *storage.LocationsCache) bool {
 }
 
 func (s *BloomFilterSet) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
+	hits := make([]bool, lc.Size())
+	if !s.tryLoadOnDemand() {
+		for i := range hits {
+			hits[i] = true
+		}
+		return hits
+	}
+
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
-
-	hits := make([]bool, lc.Size())
 	if s.currentStat != nil {
 		s.currentStat.BatchPkExist(lc, hits)
 	}
-
 	for _, bf := range s.historyStats {
 		bf.BatchPkExist(lc, hits)
 	}
@@ -103,12 +140,19 @@ func (s *BloomFilterSet) Type() commonpb.SegmentState {
 
 // Stats returns the current bloom filter statistics.
 func (s *BloomFilterSet) Stats() *storage.PkStatistics {
+	s.statsMutex.RLock()
+	defer s.statsMutex.RUnlock()
 	return s.currentStat
 }
 
 // PkCandidateExist reports whether bloom filter data has been loaded (current or historical).
 func (s *BloomFilterSet) PkCandidateExist() bool {
-	return s.currentStat != nil || s.historyStats != nil
+	if !s.tryLoadOnDemand() {
+		return false
+	}
+	s.statsMutex.RLock()
+	defer s.statsMutex.RUnlock()
+	return s.currentStat != nil || len(s.historyStats) > 0
 }
 
 // UpdatePkCandidate updates currentStats with provided pks.
@@ -147,6 +191,9 @@ func (s *BloomFilterSet) UpdatePkCandidate(pks []storage.PrimaryKey) {
 // GetMinPk returns the global minimum PK across all statistics (current + historical).
 // Returns nil if no statistics with a valid MinPK are available.
 func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
+	if !s.tryLoadOnDemand() {
+		return nil
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 
@@ -171,6 +218,9 @@ func (s *BloomFilterSet) GetMinPk() *storage.PrimaryKey {
 // GetMaxPk returns the global maximum PK across all statistics (current + historical).
 // Returns nil if no statistics with a valid MaxPK are available.
 func (s *BloomFilterSet) GetMaxPk() *storage.PrimaryKey {
+	if !s.tryLoadOnDemand() {
+		return nil
+	}
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 
@@ -206,16 +256,7 @@ func (s *BloomFilterSet) MemSize() int64 {
 	s.statsMutex.RLock()
 	defer s.statsMutex.RUnlock()
 
-	var size int64
-	if s.currentStat != nil && s.currentStat.PkFilter != nil {
-		size += int64(s.currentStat.PkFilter.Cap() / 8) // Cap returns bits, convert to bytes
-	}
-	for _, stats := range s.historyStats {
-		if stats != nil && stats.PkFilter != nil {
-			size += int64(stats.PkFilter.Cap() / 8)
-		}
-	}
-	return size
+	return s.memSizeLocked()
 }
 
 // Charge charges memory resource for this bloom filter set via caching layer.
@@ -224,8 +265,12 @@ func (s *BloomFilterSet) Charge() {
 	s.statsMutex.Lock()
 	defer s.statsMutex.Unlock()
 
-	if s.resourceCharged {
-		return // Already charged
+	s.chargeLocked(context.TODO())
+}
+
+func (s *BloomFilterSet) chargeLocked(ctx context.Context) {
+	if s.resourceCharged || (s.lazy != nil && s.lazy.ctx.Err() != nil) {
+		return
 	}
 
 	size := s.memSizeLocked()
@@ -236,7 +281,7 @@ func (s *BloomFilterSet) Charge() {
 		})
 		s.trackedSize = size
 		s.resourceCharged = true
-		mlog.Debug(context.TODO(), "charged bloom filter resource",
+		mlog.Debug(ctx, "charged bloom filter resource",
 			mlog.FieldSegmentID(s.segmentID),
 			mlog.Int64("size", size))
 	}
@@ -247,6 +292,9 @@ func (s *BloomFilterSet) Refund() {
 	s.statsMutex.Lock()
 	defer s.statsMutex.Unlock()
 
+	if s.lazy != nil {
+		s.lazy.cancel()
+	}
 	if !s.resourceCharged || s.trackedSize <= 0 {
 		return
 	}
@@ -304,4 +352,76 @@ func NewBloomFilterSet(segmentID int64, partitionID int64, segType commonpb.Segm
 		partitionID: partitionID,
 		segType:     segType,
 	}
+}
+
+// NewLazyBloomFilterSet defers sealed PK stats loading until the first PK check.
+// load publishes complete stats synchronously while its loading reservation is held.
+func NewLazyBloomFilterSet(prepareCtx context.Context, segmentID, partitionID int64, load func(context.Context, func([]*storage.PkStatistics)) error) *BloomFilterSet {
+	bfs := NewBloomFilterSet(segmentID, partitionID, commonpb.SegmentState_Sealed)
+	workerCtx := mlog.WithFields(context.Background(), mlog.FieldsFromContext(prepareCtx)...)
+	ctx, cancel := context.WithCancel(tracer.Propagate(prepareCtx, workerCtx))
+	bfs.lazy = &lazyBloomFilter{ctx: ctx, cancel: cancel, load: load}
+	return bfs
+}
+
+// tryLoadOnDemand reports whether the caller can inspect the stats. A cold
+// candidate tries to start a load and lets the current check pass through.
+func (s *BloomFilterSet) tryLoadOnDemand() bool {
+	lazy := s.lazy
+	if lazy == nil || lazy.ready.Load() {
+		return true
+	}
+
+	lazy.mu.Lock()
+	defer lazy.mu.Unlock()
+	if lazy.ready.Load() {
+		return true
+	}
+	if lazy.loading || lazy.load == nil || lazy.ctx.Err() != nil || time.Now().Before(lazy.retryAt) {
+		return false
+	}
+
+	future := lazyBloomLoadPool().Submit(func() (struct{}, error) {
+		s.loadBloomFilter()
+		return struct{}{}, nil
+	})
+	if future.Done() && future.Err() != nil {
+		lazy.retryAt = time.Now().Add(lazyBloomPoolRetryDelay)
+		return false
+	}
+	lazy.loading = true
+	return false
+}
+
+func (s *BloomFilterSet) loadBloomFilter() {
+	lazy := s.lazy
+	err := lazy.ctx.Err()
+	if err == nil {
+		err = lazy.load(lazy.ctx, func(stats []*storage.PkStatistics) {
+			s.statsMutex.Lock()
+			defer s.statsMutex.Unlock()
+			if lazy.ctx.Err() == nil {
+				s.historyStats = stats
+				s.chargeLocked(lazy.ctx)
+				lazy.ready.Store(len(stats) > 0)
+			}
+		})
+	}
+
+	lazy.mu.Lock()
+	lazy.loading = false
+	if err == nil || lazy.ctx.Err() != nil {
+		lazy.load = nil
+		lazy.mu.Unlock()
+		return
+	}
+	lazy.retryDelay = min(max(initialBloomFilterRetryDelay, 2*lazy.retryDelay), maxBloomFilterRetryDelay)
+	retryDelay := lazy.retryDelay
+	lazy.retryAt = time.Now().Add(retryDelay)
+	lazy.mu.Unlock()
+
+	mlog.Warn(lazy.ctx, "failed to load sealed segment bloom filter",
+		mlog.FieldSegmentID(s.segmentID),
+		mlog.Duration("retryDelay", retryDelay),
+		mlog.Err(err))
 }

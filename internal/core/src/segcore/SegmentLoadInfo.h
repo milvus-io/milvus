@@ -42,6 +42,8 @@
 
 namespace milvus::segcore {
 
+struct PublishedSegmentState;
+
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -83,7 +85,11 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
-    std::vector<FieldId> fields_to_reload;
+    // Attempt interim construction after these raw fields are prepared. Target
+    // persisted indexes and interim indexes retained from the input snapshot
+    // are excluded before any load task starts; data/config checks remain local.
+    // A group builds serially, preserving the field loader's peak concurrency.
+    std::vector<std::vector<FieldId>> interim_indexes_to_build;
 
     // Indexes that need to be dropped (field_id set)
     std::set<FieldId> indexes_to_drop;
@@ -121,7 +127,8 @@ struct LoadDiff {
     // JSON stats that need to be dropped
     std::unordered_set<FieldId> json_stats_to_drop;
 
-    // Text fields that need text indexes created from raw data
+    // Text builds scheduled from raw data. Defaults for any field here (and
+    // other fields) are filled before these builds run.
     std::unordered_set<FieldId> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
@@ -143,7 +150,7 @@ struct LoadDiff {
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||
-               !fields_to_reload.empty() || !indexes_to_drop.empty() ||
+               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
                !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
                !fields_to_fill_default.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
@@ -383,6 +390,22 @@ struct LoadDiff {
         }
         oss << "], ";
 
+        oss << "interim_indexes_to_build=[";
+        first = true;
+        for (const auto& group : interim_indexes_to_build) {
+            if (!first)
+                oss << ", ";
+            first = false;
+            oss << "[";
+            for (size_t i = 0; i < group.size(); ++i) {
+                if (i != 0)
+                    oss << ", ";
+                oss << group[i].get();
+            }
+            oss << "]";
+        }
+        oss << "], ";
+
         // manifest_updated and new_manifest_path
         oss << "manifest_updated=" << (manifest_updated ? "true" : "false");
         if (manifest_updated) {
@@ -416,10 +439,12 @@ class SegmentLoadInfo {
     // Full Load/Reopen have a fresh proto. Bind the layout before selecting
     // fields or converting index metadata from that proto.
     static std::pair<SegmentLoadInfo, SealedFieldLayoutPtr>
-    PrepareForLoad(const ProtoType& info,
-                   SealedFieldLayoutPtr fields,
-                   const SegmentLoadInfo& current,
-                   bool restrict_to_load_fields = false);
+    PrepareForLoad(
+        const ProtoType& info,
+        SealedFieldLayoutPtr fields,
+        const SegmentLoadInfo& current,
+        bool restrict_to_load_fields = false,
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups = nullptr);
 
     explicit SegmentLoadInfo(const ProtoType& info, SchemaPtr schema)
         : SegmentLoadInfo(info,
@@ -851,6 +876,17 @@ class SegmentLoadInfo {
     [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
     GetColumnGroups() const;
 
+    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
+    GetCachedColumnGroups() const {
+        return column_groups_;
+    }
+
+    void
+    SetCachedColumnGroups(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+        column_groups_ = std::move(groups);
+    }
+
     // Bind the logical layout to this immutable manifest revision before diffing
     // or publishing its reader. Legacy manifests keep identity mapping.
     SealedFieldLayoutPtr
@@ -1041,14 +1077,21 @@ class SegmentLoadInfo {
      * - Caller should reload all fields via the new manifest at runtime
      *   (since manifest content can only be obtained through runtime APIs)
      *
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      * @param new_info The new SegmentLoadInfo to compare against
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    ComputeDiff(SegmentLoadInfo& new_info, const SealedFieldLayoutPtr& fields);
+    ComputeDiff(SegmentLoadInfo& new_info,
+                const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     /**
      * @brief Get the LoadDiff from the current SegmentLoadInfo
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      *
      * This method produces a LoadDiff that describes what needs to be loaded when 
      * load with current load info.
@@ -1056,7 +1099,9 @@ class SegmentLoadInfo {
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    GetLoadDiff(const SealedFieldLayoutPtr& fields);
+    GetLoadDiff(const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     // ==================== Underlying Proto Access ====================
 
@@ -1303,13 +1348,19 @@ class SegmentLoadInfo {
                             SegmentLoadInfo& new_info,
                             const SealedFieldLayoutPtr& fields);
 
+    // Plan construction from the target index identities and raw-field actions.
     void
-    ComputeDiffReloadFields(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeInterimIndexes(LoadDiff& diff,
+                          const SealedFieldLayoutPtr& fields,
+                          const std::shared_ptr<const PublishedSegmentState>&
+                              existing_snapshot) const;
 
     void
-    ComputeDiffDefaultFields(LoadDiff& diff,
-                             SegmentLoadInfo& new_info,
-                             const SealedFieldLayoutPtr& fields);
+    ComputeDiffDefaultFields(
+        LoadDiff& diff,
+        SegmentLoadInfo& new_info,
+        const SealedFieldLayoutPtr& fields,
+        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot);
 
     void
     ComputeDiffTextIndexes(LoadDiff& diff,

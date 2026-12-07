@@ -55,20 +55,11 @@
 namespace milvus::index {
 namespace {
 
-// Require an explicit row domain; text readers cannot address array elements.
-bool
-ReadRequiredRowDomain(const Config& params) {
-    if (ReadRequiredNestedParam(params, "text loader")) {
-        ThrowInfo(DataTypeInvalid,
-                  "text indexes support only the row coordinate domain");
-    }
-    return false;
-}
-
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
 struct RuntimeParams {
+    bool nested{false};
     DataType value_type{DataType::NONE};
     std::string analyzer_name;
     std::string analyzer_params;
@@ -83,7 +74,6 @@ ParseRuntimeParams(const Config& params) {
         ThrowInfo(DataTypeInvalid, "text load parameters must be an object");
     }
 
-    static_cast<void>(ReadRequiredRowDomain(params));
     const auto field_type =
         ReadDataTypeParam(params, "field_type").value_or(DataType::NONE);
     const auto value_type =
@@ -97,6 +87,7 @@ ParseRuntimeParams(const Config& params) {
                   static_cast<int>(value_type));
     }
     RuntimeParams result;
+    result.nested = ReadRequiredNestedParam(params, "text loader");
     result.value_type = field_type != DataType::NONE ? field_type : value_type;
     if (!IsStringDataType(result.value_type)) {
         ThrowInfo(DataTypeInvalid,
@@ -476,7 +467,10 @@ TextIndexLoader::Load(milvus::OpContext* context,
         count = *rows;
     const auto runtime = ParseRuntimeParams(options_.params);
     const IndexMetadata metadata{
-        DeriveCaps(options_.params), Domain::Row, runtime.value_type, count};
+        ReaderCaps{.text_match = true, .nested = runtime.nested},
+        runtime.nested ? Domain::Element : Domain::Row,
+        runtime.value_type,
+        count};
     const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
     const bool use_async =
         legacy ? legacy->use_async
@@ -515,8 +509,8 @@ TextIndexLoader::LoadStorage(OpenedIndexSource& source,
 
 ReaderCaps
 TextIndexLoader::DeriveCaps(const Config& index_meta) {
-    static_cast<void>(ParseRuntimeParams(index_meta));
-    return ReaderCaps{.text_match = true};
+    const auto runtime = ParseRuntimeParams(index_meta);
+    return ReaderCaps{.text_match = true, .nested = runtime.nested};
 }
 
 folly::coro::Task<std::unique_ptr<TextIndexStorage>>

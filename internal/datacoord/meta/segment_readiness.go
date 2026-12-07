@@ -90,8 +90,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Text and JSON key stats are only built on top-level fields.
-	for _, field := range collection.Schema.GetFields() {
+	// Include match-enabled VarChar struct sub-fields in text readiness.
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
@@ -112,6 +112,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		r.HasIndex = true
 		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
 		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
+			// Keep unresolved definitions in this prepared target set. Their
+			// classification may become physical after the schema cache warms.
 			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
 			}

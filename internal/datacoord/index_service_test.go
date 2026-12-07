@@ -500,6 +500,56 @@ func TestServer_CreateIndex(t *testing.T) {
 	})
 }
 
+func TestSortParamsByKey(t *testing.T) {
+	kv := func(k, v string) *commonpb.KeyValuePair { return &commonpb.KeyValuePair{Key: k, Value: v} }
+	tests := []struct {
+		name string
+		from []*commonpb.KeyValuePair
+		edit func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair
+		want []*commonpb.KeyValuePair
+	}{
+		{
+			name: "update",
+			from: []*commonpb.KeyValuePair{kv("M", "16"), kv("index_type", "HNSW"), kv("efConstruction", "200")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return UpdateParams(nil, from, []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")})
+			},
+			want: []*commonpb.KeyValuePair{kv("M", "16"), kv("efConstruction", "200"), kv("index_type", "HNSW"), kv(common.MmapEnabledKey, "true")},
+		},
+		{
+			name: "delete",
+			from: []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true"), kv("index_type", "HNSW"), kv("M", "16")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return index.DeleteParams(from, []string{common.MmapEnabledKey})
+			},
+			want: []*commonpb.KeyValuePair{kv("M", "16"), kv("index_type", "HNSW")},
+		},
+		{
+			name: "delete all",
+			from: []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")},
+			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+				return index.DeleteParams(from, []string{common.MmapEnabledKey})
+			},
+			want: []*commonpb.KeyValuePair{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Map iteration makes the rebuilt order random; repeat so an
+			// unsorted result would show up.
+			for i := 0; i < 20; i++ {
+				got := tt.edit(tt.from)
+				sortParamsByKey(got)
+				require.Len(t, got, len(tt.want))
+				for j := range got {
+					assert.Equal(t, tt.want[j].GetKey(), got[j].GetKey())
+					assert.Equal(t, tt.want[j].GetValue(), got[j].GetValue())
+				}
+			}
+		})
+	}
+}
+
 func TestServer_AlterIndex(t *testing.T) {
 	initStreamingSystem(t)
 	var (
@@ -2760,6 +2810,42 @@ func TestServer_GetIndexInfos(t *testing.T) {
 		assert.Equal(t, 1, len(resp.GetSegmentInfo()))
 	})
 
+	t.Run("get legacy row domain segment index infos", func(t *testing.T) {
+		segIdx1.Insert(indexID, &model.SegmentIndex{
+			SegmentID:       segID,
+			CollectionID:    collID,
+			PartitionID:     partID,
+			NumRows:         10000,
+			IndexID:         indexID,
+			BuildID:         buildID,
+			IndexVersion:    1,
+			IndexState:      commonpb.IndexState_Finished,
+			CreatedUTCTime:  createTS,
+			LegacyRowDomain: true,
+		})
+		defer segIdx1.Insert(indexID, &model.SegmentIndex{
+			SegmentID:           segID,
+			CollectionID:        collID,
+			PartitionID:         partID,
+			NumRows:             10000,
+			IndexID:             indexID,
+			BuildID:             buildID,
+			IndexVersion:        1,
+			IndexState:          commonpb.IndexState_Finished,
+			CreatedUTCTime:      createTS,
+			IndexFileKeys:       nil,
+			IndexSerializedSize: 0,
+			WriteHandoff:        false,
+		})
+		resp, err := s.GetIndexInfos(ctx, req)
+		assert.NoError(t, err)
+		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+		infos := resp.GetSegmentInfo()[segID].GetIndexInfos()
+		if assert.Len(t, infos, 1) {
+			assert.Contains(t, infos[0].GetIndexParams(), &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"})
+		}
+	})
+
 	for _, tc := range []struct {
 		name       string
 		version    indexpb.IndexStorePathVersion
@@ -2767,25 +2853,22 @@ func TestServer_GetIndexInfos(t *testing.T) {
 		wantSuffix string
 		wantErr    error
 	}{
-		{name: "v0 without segment", version: 0, wantSuffix: "/index_files/10000/1/2/1000/index.bin"},
-		{name: "v1 without segment", version: 1, wantSuffix: "/index_v1/1/2/1000/10000/1/index.bin"},
-		{name: "v2 missing segment", version: 2, wantErr: merr.ErrSegmentNotFound},
+		{name: "v0 catalog files", version: 0, segment: &datapb.SegmentInfo{}, wantSuffix: "/index_files/10000/1/2/1000/index.bin"},
+		{name: "v1 catalog files", version: 1, segment: &datapb.SegmentInfo{}, wantSuffix: "/index_v1/1/2/1000/10000/1/index.bin"},
 		{name: "v2 missing manifest", version: 2, segment: &datapb.SegmentInfo{}, wantErr: merr.ErrDataIntegrity},
 		{name: "v2 malformed manifest", version: 2, segment: &datapb.SegmentInfo{ManifestPath: "bad-json"}, wantErr: merr.ErrDataIntegrity},
 		{name: "v2 empty base", version: 2, segment: &datapb.SegmentInfo{ManifestPath: packed.MarshalManifestPath("", 1)}, wantErr: merr.ErrDataIntegrity},
 		{name: "v2 legacy base", version: 2, segment: &datapb.SegmentInfo{ManifestPath: packed.MarshalManifestPath("/data/legacy/insert_log/1/2/1000", 1)}, wantSuffix: "/data/legacy/insert_log/1/2/1000/_index/10000/1/index.bin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			segIdx := s.indexMeta.GetSegmentIndexes(collID, segID)[indexID]
+			segIdx := s.indexMeta.GetSegmentIndexTasks(collID, segID)[indexID]
 			segIdx.IndexStorePathVersion = tc.version
 			segIdx.IndexFileKeys = []string{"index.bin"}
 			segIdx1.Insert(indexID, segIdx)
 			s.meta.Segments.DropSegment(segID)
-			if tc.segment != nil {
-				tc.segment.ID, tc.segment.CollectionID, tc.segment.PartitionID = segID, collID, partID
-				tc.segment.State = commonpb.SegmentState_Flushed
-				s.meta.Segments.SetSegment(segID, meta.NewSegmentInfo(tc.segment))
-			}
+			tc.segment.ID, tc.segment.CollectionID, tc.segment.PartitionID = segID, collID, partID
+			tc.segment.State = commonpb.SegmentState_Flushed
+			s.meta.Segments.SetSegment(segID, meta.NewSegmentInfo(tc.segment))
 			resp, err := s.GetIndexInfos(ctx, req)
 			require.NoError(t, err)
 			if tc.wantErr != nil {
@@ -2834,6 +2917,7 @@ func TestJsonIndex(t *testing.T) {
 				DataType:  schemapb.DataType_JSON,
 				IsDynamic: true,
 			},
+			{FieldID: 3, Name: "scalar", DataType: schemapb.DataType_Int64},
 		},
 	}
 
@@ -2997,6 +3081,28 @@ func TestJsonIndex(t *testing.T) {
 	}
 	resp, err = s.CreateIndex(context.Background(), req)
 	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	// Flat metadata remains visible and repeated creates retain the successful hint.
+	assert.Contains(t, resp.GetReason(), "deprecated")
+	req = &indexpb.CreateIndexRequest{
+		FieldID:     0,
+		IndexName:   "h",
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: strconv.Itoa(int(schemapb.DataType_JSON))}, {Key: common.JSONPathKey, Value: "json[\"a\"][\"b\"]"}},
+	}
+	resp, err = s.CreateIndex(context.Background(), req)
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+	assert.Contains(t, resp.GetReason(), "deprecated")
+	assert.Len(t, indexMeta.GetIndexesForCollection(req.GetCollectionID(), "h"), 1)
+
+	// Ignored JSON extras on a scalar index must not change its semantics or hint.
+	req = &indexpb.CreateIndexRequest{FieldID: 3, IndexName: "scalar", IndexParams: []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "INVERTED"},
+		{Key: common.JSONCastTypeKey, Value: "JSON"},
+		{Key: common.JSONPathKey, Value: ""},
+	}}
+	resp, err = s.CreateIndex(context.Background(), req)
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+	assert.Empty(t, resp.GetReason())
 
 	// duplicated json flat index
 	req = &indexpb.CreateIndexRequest{

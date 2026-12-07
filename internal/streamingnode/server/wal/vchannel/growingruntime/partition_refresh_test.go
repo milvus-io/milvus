@@ -78,7 +78,7 @@ func TestPreparePartitionsKeepsOrderedWriteSchema(t *testing.T) {
 		insert := message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(&message.InsertMessageHeader{CollectionId: 1, Partitions: []*messagespb.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 1000}}}}).WithBody(&msgpb.InsertRequest{CollectionID: 1, PartitionID: 10, SegmentID: 1000, Version: msgpb.InsertDataVersion_ColumnBased, NumRows: 1, RowIDs: []int64{1}, Timestamps: []uint64{12}, FieldsData: []*schemapb.FieldData{field(100, 1), field(101, 42)}}).MustBuildMutable().WithTimeTick(12).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(12))
 		alter := message.NewAlterCollectionMessageBuilderV2().WithVChannel("v1").WithHeader(&messagespb.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}}).WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: dropped}}).MustBuildMutable().WithTimeTick(13).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(13))
 		for _, msg := range []message.ImmutableMessage{create(1000, 11), insert, alter, create(1001, 14)} {
-			r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
+			require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg}))
 		}
 		require.EqualValues(t, 2, r.WriteSchemaVersion())
 		close(resume)
@@ -144,8 +144,8 @@ func TestPreparePartitionsReplaysSnapshotAndLiveTail(t *testing.T) {
 			msg := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 20, SegmentId: id}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(int64(tick)))
 			return walview.VChannelResourceEvent{Message: msg}
 		}
-		r.ApplyLiveEvent(ctx, create(2, 10))
-		r.ApplyLiveEvent(ctx, create(3, 11))
+		require.NoError(t, r.ApplyLiveEvent(ctx, create(2, 10)))
+		require.NoError(t, r.ApplyLiveEvent(ctx, create(3, 11)))
 		close(continueLoad)
 		require.NoError(t, <-done)
 		require.ElementsMatch(t, []int64{1, 2, 3}, r.SegmentIDs())
@@ -244,6 +244,43 @@ func TestPreparePartitionsCancellationDuringSnapshotLoad(t *testing.T) {
 		}).Build()
 		require.ErrorIs(t, r.PreparePartitions(t.Context(), &viewpb.QueryViewMeta{}, []int64{20}), context.Canceled)
 		require.False(t, r.partitionLoaded(20))
+		require.Zero(t, r.queryRefs)
+	})
+}
+
+func TestPreparePartitionsCancellationDuringCatchup(t *testing.T) {
+	mockey.PatchConvey("cancel a staged event after snapshot loading, preserving the serving runtime", t, func() {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := newRuntime()
+		defer r.Close()
+		view := walview.VChannelWALView{PartitionIDs: []int64{10}, CaptureQueryView: func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+			install(walview.VChannelWALView{BaseGrowingTimeTick: 10})
+			return true
+		}}
+		require.NoError(t, r.Prepare(t.Context(), view))
+		r.appliedGrowingTimeTick.Store(10)
+		event := walview.VChannelResourceEvent{Message: newTestTransformDeleteMessage(t, "v1", 11)}
+		var staged *Runtime
+		mockey.Mock((*Runtime).prepareSegments).To(func(next *Runtime, _ context.Context, _ walview.VChannelWALView) error {
+			staged = next
+			r.eventMu.Lock()
+			r.refresh.pending = append(r.refresh.pending, event)
+			r.eventMu.Unlock()
+			return nil
+		}).Build()
+		var dispatch func(*Runtime, context.Context, message.ImmutableMessage, bool, bool) error
+		mockey.Mock((*Runtime).dispatchMessage).Origin(&dispatch).To(func(next *Runtime, ctx context.Context, msg message.ImmutableMessage, growing, transform bool) error {
+			cancel()
+			return dispatch(next, ctx, msg, growing, transform)
+		}).Build()
+		require.ErrorIs(t, r.PreparePartitions(ctx, &viewpb.QueryViewMeta{}, []int64{20}), context.Canceled)
+		require.NotNil(t, staged)
+		require.True(t, staged.closed)
+		require.False(t, r.closed)
+		require.False(t, r.partitionLoaded(20))
+		require.True(t, r.partitionLoaded(10))
+		require.EqualValues(t, 10, r.appliedGrowingTimeTick.Load())
 		require.Zero(t, r.queryRefs)
 	})
 }

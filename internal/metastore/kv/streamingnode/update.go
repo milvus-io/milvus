@@ -19,14 +19,11 @@ package streamingnode
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -35,10 +32,9 @@ import (
 // the consume checkpoint - the commit point of the snapshot.
 // Nil or empty parts of the snapshot are skipped.
 //
-// Every component transaction compares the checkpoint value captured before
+// Every component transaction checks the writer term before
 // writing, including every batch of an oversized snapshot. The final checkpoint
-// remains the last write. Initial ownership must be established with a
-// checkpoint-only snapshot before publishing components.
+// remains the last write. The writer claims its term before reading the recovery baseline.
 func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string, snapshot *metastore.WALRecoverySnapshot) error {
 	if snapshot == nil {
 		return nil
@@ -133,126 +129,33 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 		}
 		b.Save(key, string(data))
 	}
-	// The consume checkpoint is the commit point of the snapshot: staging it
-	// with CommitSave makes it the last write to become visible, after every
-	// other part of the snapshot has landed. Its advancement is additionally
-	// guarded by a value comparison on every transaction: the checkpoint
-	// may only advance when the recorded term is not newer than the
-	// publisher's own term, so an older-term publisher that survived a
-	// takeover can never advance it past the successor's inherited manifest
-	// coverage (which would let WAL truncation outrun that coverage and lose
-	// un-materialized transform records).
-	//
-	// The guard is a plain value CAS, not a term comparison inside the txn:
-	// etcd cannot compare fields of a serialized proto. The term pre-check
-	// below is a fast-fail (a strictly older publisher is refused without
-	// touching the store); the CAS is the authoritative fence under
-	// concurrency (a publisher that read a stale value loses the commit).
-	checkpointKey := buildConsumeCheckpointKey(pChannelName)
-	checkpointValue := ""
-	checkpointFirstCreation := false
-	var current string
-	var snapshotKV kv.TxnKV = c.metaKV
-	if snapshot.ConsumeCheckpoint != nil {
-		data, err := proto.Marshal(snapshot.ConsumeCheckpoint)
+	snapshotKV, err := c.writable(pChannelName)
+	if err != nil {
+		return err
+	}
+	if cp := snapshot.ConsumeCheckpoint; cp != nil {
+		key := buildConsumeCheckpointKey(pChannelName)
+		data, err := proto.Marshal(cp)
 		if err != nil {
-			return merr.WrapErrSerializationFailed(err, "marshal consume checkpoint at pchannel %s", pChannelName)
+			return merr.WrapErrSerializationFailed(err, "marshal consume checkpoint for %s", pChannelName)
 		}
-		checkpointValue = string(data)
-		current, err = c.metaKV.Load(ctx, checkpointKey)
-		if err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+		if snapshot.CreateOnly {
+			snapshotKV.guards = []predicates.Predicate{predicates.KeyNotExist(key)}
+		}
+		b.CommitSave(key, string(data))
+	}
+	if anchor := snapshot.LegacyReplayAnchor; anchor != nil {
+		key := buildWALPrefix(pChannelName) + keyLegacyReplayAnchor
+		value, err := proto.Marshal(anchor)
+		if err != nil {
+			return merr.Wrap(err, "marshal legacy replay anchor")
+		}
+		// Preserve the input to a retry before removing any allocation that
+		// depends on a replayed CreateSegment. The published V1 position stays put.
+		if err := snapshotKV.MultiSave(ctx, map[string]string{key: string(value)}); err != nil {
 			return err
 		}
-		if errors.Is(err, merr.ErrIoKeyNotFound) {
-			if len(removes)+len(schemaSaves)+len(vchannelSaves)+len(segmentSaves) != 0 || snapshot.SalvageCheckpoint != nil {
-				return merr.WrapErrServiceInternalMsg("initialize consume checkpoint before publishing components of pchannel %s", pChannelName)
-			}
-			checkpointFirstCreation = true
-		} else {
-			// Fast-fail on a strictly older publisher before the commit txn.
-			currentCP := &streamingpb.WALCheckpoint{}
-			if uerr := proto.Unmarshal([]byte(current), currentCP); uerr == nil &&
-				currentCP.GetTerm() > snapshot.ConsumeCheckpoint.GetTerm() {
-				return merr.WrapErrServiceInternalMsg(
-					"consume checkpoint of pchannel %s is fenced: recorded term %d is newer than publisher term %d",
-					pChannelName, currentCP.GetTerm(), snapshot.ConsumeCheckpoint.GetTerm(),
-				)
-			}
-			b.CommitSave(checkpointKey, checkpointValue)
-		}
-		snapshotKV = &recoverySnapshotKV{
-			TxnKV: c.metaKV,
-			guard: predicates.ValueEqual(checkpointKey, current),
-		}
+		b.CommitRemove(key)
 	}
-	// A guarded commit is not retried by the kv wrapper, because its predicate
-	// cannot be re-sent: a leader change or a timeout can apply the transaction
-	// and still report an error, and the guard would then compare against a
-	// value this very attempt replaced. The error therefore arrives here, and it
-	// does not say whether the write landed -- only a read does. Re-read before
-	// deciding: finding our own value there means the commit applied and the
-	// error described the reply, not the write.
-	commitErr := txn.Commit(ctx, snapshotKV, b)
-	// An unchanged checkpoint cannot prove that component writes landed.
-	// Keep the dirty snapshot and retry instead of acknowledging an uncertain write.
-	if commitErr != nil && (snapshot.ConsumeCheckpoint == nil || checkpointFirstCreation || current == checkpointValue) {
-		return commitErr
-	}
-	if commitErr != nil {
-		after, err := c.metaKV.Load(ctx, checkpointKey)
-		if err != nil {
-			return commitErr
-		}
-		if after != checkpointValue {
-			return commitErr
-		}
-	}
-	// The guard can also fail silently on a store that reports a rejected
-	// predicate as a successful commit, so the checkpoint write is verified
-	// either way: a stale publisher that lost the CAS must be told the write did
-	// not land, or it would keep advancing components against a checkpoint it no
-	// longer owns.
-	if snapshot.ConsumeCheckpoint != nil {
-		if checkpointFirstCreation {
-			ok, err := c.metaKV.CompareVersionAndSwap(ctx, checkpointKey, 0, checkpointValue)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return merr.WrapErrIoKeyNotFound("consume checkpoint of pchannel %s was created concurrently", pChannelName)
-			}
-			return nil
-		}
-		after, err := c.metaKV.Load(ctx, checkpointKey)
-		if err != nil {
-			return err
-		}
-		if after != checkpointValue {
-			return merr.WrapErrServiceInternalMsg(
-				"consume checkpoint of pchannel %s advanced concurrently: CAS on term %d lost",
-				pChannelName, snapshot.ConsumeCheckpoint.GetTerm(),
-			)
-		}
-	}
-	return nil
-}
-
-// recoverySnapshotKV applies the same ownership guard to every transaction,
-// including component batches before the final checkpoint commit. Other catalog
-// users retain txn.Commit's ordinary chunked behavior.
-type recoverySnapshotKV struct {
-	kv.TxnKV
-	guard predicates.Predicate
-}
-
-func (k *recoverySnapshotKV) MultiSave(ctx context.Context, saves map[string]string) error {
-	return k.MultiSaveAndRemove(ctx, saves, nil)
-}
-
-func (k *recoverySnapshotKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	return k.TxnKV.MultiSaveAndRemove(ctx, saves, removals, append(preds, k.guard)...)
-}
-
-func (k *recoverySnapshotKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-	return k.TxnKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removals, append(preds, k.guard)...)
+	return txn.Commit(ctx, snapshotKV, b)
 }

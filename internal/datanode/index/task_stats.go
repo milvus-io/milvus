@@ -73,6 +73,7 @@ type statsTask struct {
 	tr       *timerecord.TimeRecorder
 	queueDur time.Duration
 	manager  *TaskManager
+	info     *StatsTaskInfo
 	binlogIO io.BinlogIO
 	cm       storage.ChunkManager
 
@@ -96,6 +97,7 @@ func NewStatsTask(ctx context.Context,
 	cancel context.CancelFunc,
 	req *workerpb.CreateStatsRequest,
 	manager *TaskManager,
+	info *StatsTaskInfo,
 	cm storage.ChunkManager,
 	pluginContext *indexcgopb.StoragePluginContext,
 	resource taskcommon.Resource,
@@ -106,6 +108,7 @@ func NewStatsTask(ctx context.Context,
 		cancel:        cancel,
 		req:           req,
 		manager:       manager,
+		info:          info,
 		binlogIO:      io.NewBinlogIO(cm),
 		cm:            cm,
 		pluginContext: pluginContext,
@@ -137,7 +140,7 @@ func (st *statsTask) OnEnqueue(ctx context.Context) error {
 }
 
 func (st *statsTask) SetState(state indexpb.JobState, failReason string) {
-	st.manager.StoreStatsTaskState(st.req.GetClusterID(), st.req.GetTaskID(), state, failReason)
+	st.manager.StoreStatsTaskState(st.req.GetClusterID(), st.req.GetTaskID(), st.info, state, failReason)
 }
 
 func (st *statsTask) GetState() indexpb.JobState {
@@ -359,6 +362,7 @@ func (st *statsTask) sort(ctx context.Context) ([]*datapb.FieldBinlog, error) {
 
 	st.manager.StorePKSortStatsResult(st.req.GetClusterID(),
 		st.req.GetTaskID(),
+		st.info,
 		st.req.GetCollectionID(),
 		st.req.GetPartitionID(),
 		st.req.GetTargetSegmentID(),
@@ -552,6 +556,17 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 		return result, nil
 	}
 
+	textFields := lo.Filter(typeutil.GetAllFieldSchemas(st.req.GetSchema()), func(field *schemapb.FieldSchema, _ int) bool {
+		return typeutil.IsTextMatchEnabled(field)
+	})
+	structSources, err := util.StructTextIndexSources(ctx, st.req.GetSchema(), util.TextIndexSource{
+		StorageVersion: st.req.GetStorageVersion(), Manifest: st.manifestPath, InsertLogs: insertBinlogs,
+		StorageConfig: storageConfig, CollectionID: collectionID, PartitionID: partitionID, SegmentID: segmentID,
+		PluginContext: st.pluginContext,
+	})
+	if err != nil {
+		return err
+	}
 	newStorageConfig, err := ParseStorageConfig(storageConfig)
 	if err != nil {
 		return err
@@ -579,17 +594,18 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 		}
 	}
 
-	for _, field := range st.req.GetSchema().GetFields() {
+	for _, field := range textFields {
 		field := field
-		if !typeutil.IsTextMatchEnabled(field) {
-			continue
-		}
 		log.Info(ctx, "field enable match, ready to create text index", mlog.Int64("field id", field.GetFieldID()))
 
 		eg.Go(func() error {
-			files, err := getInsertFiles(field.GetFieldID(), field.GetNullable())
-			if err != nil {
-				return err
+			var files []string
+			if structSources[field.GetFieldID()] == nil {
+				var err error
+				files, err = getInsertFiles(field.GetFieldID(), field.GetNullable())
+				if err != nil {
+					return err
+				}
 			}
 
 			req := proto.Clone(st.req).(*workerpb.CreateStatsRequest)
@@ -600,6 +616,7 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 				return err
 			}
 			buildIndexParams := buildIndexParams(req, files, field, newStorageConfig, nil, statsBasePath, st.pluginContext)
+			buildIndexParams.StructTextSource = structSources[field.GetFieldID()]
 			buildIndexParams.IndexParams = []*commonpb.KeyValuePair{
 				{Key: "index_type", Value: "INVERTED"},
 				{Key: "is_text_match", Value: "true"},
@@ -678,6 +695,7 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 
 	st.manager.StoreStatsTextIndexResult(st.req.GetClusterID(),
 		st.req.GetTaskID(),
+		st.info,
 		st.req.GetCollectionID(),
 		st.req.GetPartitionID(),
 		st.req.GetTargetSegmentID(),
@@ -865,6 +883,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context,
 
 	st.manager.StoreJSONKeyStatsResult(st.req.GetClusterID(),
 		st.req.GetTaskID(),
+		st.info,
 		st.req.GetCollectionID(),
 		st.req.GetPartitionID(),
 		st.req.GetTargetSegmentID(),

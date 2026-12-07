@@ -31,16 +31,19 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "knowhere/version.h"
+#include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/InsertData.h"
 #include "storage/PayloadReader.h"
 #include "storage/Util.h"
 #include "milvus-storage/properties.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "test_utils/Constants.h"
+#include "test_utils/ManifestTestUtil.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -121,6 +124,7 @@ class BuildSessionTest : public ::testing::Test {
             const auto stats = session.Publish();
             EXPECT_EQ(stats.MemSize(), 0);
             EXPECT_TRUE(stats.Files().empty());
+            EXPECT_FALSE(stats.IsEncrypted().has_value());
             const auto wire_stats = AdaptArtifactStats(stats);
             EXPECT_EQ(wire_stats.mem_size(), 0);
             EXPECT_EQ(wire_stats.serialized_index_infos_size(), 0);
@@ -342,6 +346,9 @@ TEST_F(BuildSessionTest, TextFieldUsesTextFamilyAndSchemaAnalyzer) {
         ASSERT_NO_THROW(session.BuildFromSource());
         const auto stats = session.Publish();
         ASSERT_EQ(stats.Files().size(), 1);
+        EXPECT_EQ(stats.IsEncrypted(), std::optional<bool>{false});
+        EXPECT_EQ(AdaptArtifactStats(stats).encryption_state(),
+                  milvus::proto::index::INDEX_ENCRYPTION_PLAIN);
         EXPECT_GT(stats.MemSize(), 0);
         EXPECT_EQ(stats.Files()[0].file_name, packed_name);
         EXPECT_EQ(stats.Files()[0].file_size, stats.MemSize());
@@ -376,6 +383,585 @@ TEST_F(BuildSessionTest, TextFieldUsesTextFamilyAndSchemaAnalyzer) {
         EXPECT_EQ(compound[1], std::string(tokenizer) == "standard");
         EXPECT_FALSE(compound[2]);
     }
+}
+
+TEST_F(BuildSessionTest, StructTextRoundTripsElementDocuments) {
+    const std::vector<std::vector<std::string>> values{
+        {"new", "york"}, {}, {"new york", "new york", "other"}};
+    auto info = BuildInfo(schemapb::DataType::Array,
+                          index::INVERTED_INDEX_TYPE,
+                          values.size(),
+                          3);
+    auto* schema = info.mutable_field_schema();
+    schema->set_name("reviews[body]");
+    schema->set_element_type(schemapb::DataType::VarChar);
+    for (const char* key :
+         {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+        auto* parameter = schema->add_type_params();
+        parameter->set_key(key);
+        parameter->set_value("true");
+    }
+    info.add_insert_files(InsertPath());
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::TextIndex);
+    ASSERT_EQ(prepared.request.family, index::families::kText);
+    auto data = std::make_shared<FieldData<Array>>(DataType::ARRAY, false);
+    std::vector<Array> rows;
+    for (const auto& row : values) {
+        ScalarFieldProto array;
+        auto* strings = array.mutable_string_data();
+        for (const auto& value : row) {
+            strings->add_data(value);
+        }
+        rows.emplace_back(array);
+    }
+    data->FillFieldData(rows.data(), rows.size());
+    WriteInsert(prepared.file_manager_context, data);
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    session.BuildFromSource();
+    const auto stats = session.Publish();
+    ASSERT_EQ(stats.Files().size(), 1);
+    const auto& artifact = stats.Files().front();
+    segcore::TextMatchIndexLoadInfo load_info{false,
+                                              info.segmentid(),
+                                              schema->fieldid(),
+                                              "{}",
+                                              artifact.file_size,
+                                              info.num_rows(),
+                                              "disable",
+                                              ""};
+    segcore::TextMatchIndexLoader loader(
+        load_info,
+        prepared.file_manager_context,
+        {{index::INDEX_FILES, std::vector<std::string>{artifact.file_name}},
+         {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+    auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+    ASSERT_EQ(reader->Count(), 5);
+    EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+    EXPECT_TRUE(reader->Caps().nested);
+    const auto& text = dynamic_cast<const index::ITextMatchReader&>(*reader);
+    const auto hits = text.PhraseMatchQuery("new york", 50);
+    ASSERT_EQ(hits.size(), 5);
+    EXPECT_EQ(hits.count(), 2);
+    EXPECT_TRUE(hits[2]);
+    EXPECT_TRUE(hits[3]);
+}
+
+TEST_F(BuildSessionTest, MissingStructTextBuildsOrdinaryIndexFromShape) {
+    for (const bool manifest : {false, true}) {
+        for (const bool has_sibling : {false, true}) {
+            SCOPED_TRACE(manifest);
+            SCOPED_TRACE(has_sibling);
+            auto info = BuildInfo(
+                schemapb::DataType::Array, index::INVERTED_INDEX_TYPE, 4, 3);
+            auto* text_param = info.add_index_params();
+            text_param->set_key("is_text_match");
+            text_param->set_value("true");
+            auto* field = info.mutable_field_schema();
+            field->set_name("reviews[body]");
+            field->set_element_type(schemapb::DataType::VarChar);
+            field->set_nullable(true);
+            // An entirely absent nullable struct does not require its original
+            // children to support nullable elements or native-list storage.
+            field->set_element_nullable(has_sibling);
+            for (const auto* key :
+                 {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+                auto* param = field->add_type_params();
+                param->set_key(key);
+                param->set_value("true");
+            }
+            auto* source = info.mutable_struct_text_source();
+            schemapb::FieldSchema sibling;
+            sibling.set_fieldid(102);
+            sibling.set_name("reviews[score]");
+            sibling.set_data_type(schemapb::DataType::Array);
+            sibling.set_element_type(schemapb::DataType::Int32);
+            sibling.set_nullable(true);
+            if (has_sibling) {
+                *source->mutable_sibling_field_schema() = sibling;
+                source->add_sibling_insert_files(InsertPath());
+            }
+            arrow::BinaryBuilder sibling_builder;
+            std::vector<Array> sibling_rows;
+            for (const int length : {2, 0, -1, 1}) {
+                ScalarFieldProto row;
+                row.mutable_int_data()->mutable_data()->Resize(
+                    std::max(0, length), 7);
+                sibling_rows.emplace_back(row);
+                ASSERT_TRUE((length < 0 ? sibling_builder.AppendNull()
+                                        : sibling_builder.Append(
+                                              row.SerializeAsString()))
+                                .ok());
+            }
+            if (manifest) {
+                auto physical_schema = std::make_shared<Schema>();
+                physical_schema->AddField(FieldMeta(FieldName("id"),
+                                                    FieldId(100),
+                                                    DataType::INT64,
+                                                    false,
+                                                    std::nullopt));
+                if (has_sibling) {
+                    physical_schema->AddField(FieldMeta::ParseFrom(sibling));
+                }
+                arrow::Int64Builder ids;
+                ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3}).ok());
+                auto id_column = ids.Finish().ValueOrDie();
+                auto sibling_column = sibling_builder.Finish().ValueOrDie();
+                arrow::ArrayVector columns;
+                for (const auto id : physical_schema->get_field_ids()) {
+                    columns.push_back(id == FieldId(100) ? id_column
+                                                         : sibling_column);
+                }
+                auto batch = arrow::RecordBatch::Make(
+                    physical_schema->ConvertToLoonArrowSchema(),
+                    4,
+                    std::move(columns));
+                const auto path =
+                    remote_->Path() + "/source-" + std::to_string(has_sibling);
+                const auto version = test::WriteRecordBatchesToV3(
+                    physical_schema,
+                    path,
+                    {batch},
+                    test::GenerateColumnGroupPattern(physical_schema));
+                info.set_storage_version(STORAGE_V3);
+                info.set_manifest(nlohmann::json{
+                    {"base_path", path},
+                    {"ver", version}}.dump());
+            }
+            auto prepared =
+                AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+            if (!manifest && has_sibling) {
+                auto context = prepared.file_manager_context;
+                context.fieldDataMeta.field_id = sibling.fieldid();
+                context.fieldDataMeta.field_schema = sibling;
+                auto data =
+                    std::make_shared<FieldData<Array>>(DataType::ARRAY, true);
+                const uint8_t validity = 0x0b;
+                data->FillFieldData(sibling_rows.data(), &validity, 4, 0);
+                WriteInsert(context, data);
+            }
+            BuildSession session(std::move(prepared.request),
+                                 prepared.file_manager_context);
+            ASSERT_NO_THROW(session.BuildFromSource());
+            const auto stats = session.Publish();
+            ASSERT_EQ(stats.Files().size(), 1);
+            const auto& artifact = stats.Files().front();
+            segcore::TextMatchIndexLoadInfo load_info{false,
+                                                      info.segmentid(),
+                                                      field->fieldid(),
+                                                      "{}",
+                                                      artifact.file_size,
+                                                      info.num_rows(),
+                                                      "disable",
+                                                      ""};
+            segcore::TextMatchIndexLoader loader(
+                load_info,
+                prepared.file_manager_context,
+                {{index::INDEX_FILES,
+                  std::vector<std::string>{artifact.file_name}},
+                 {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+            auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+            const auto documents = has_sibling ? 3 : 0;
+            ASSERT_EQ(reader->Count(), documents);
+            EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+            const auto& text =
+                dynamic_cast<const index::ITextMatchReader&>(*reader);
+            EXPECT_TRUE(text.MatchQuery("missing", 1).none());
+            const auto& nulls =
+                dynamic_cast<const index::INullReader&>(*reader);
+            EXPECT_EQ(nulls.IsNull().count(), documents);
+            EXPECT_TRUE(nulls.IsNotNull().none());
+
+            if (has_sibling) {
+                // A partial sibling cannot establish a full segment's shape.
+                info.set_num_rows(5);
+                auto incomplete =
+                    AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+                BuildSession invalid(std::move(incomplete.request),
+                                     incomplete.file_manager_context);
+                EXPECT_THROW(invalid.BuildFromSource(), SegcoreError);
+                if (!manifest) {
+                    info.set_num_rows(4);
+                    info.mutable_struct_text_source()->set_sibling_insert_files(
+                        0, remote_->Path() + "/missing/9");
+                    auto unreadable =
+                        AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+                    BuildSession failed(std::move(unreadable.request),
+                                        unreadable.file_manager_context);
+                    EXPECT_THROW(failed.BuildFromSource(), SegcoreError);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(BuildSessionTest, StructTextRejectsUnknownMissingRowPositions) {
+    auto info =
+        BuildInfo(schemapb::DataType::Array, index::INVERTED_INDEX_TYPE, 4, 3);
+    auto* schema = info.mutable_field_schema();
+    schema->set_name("reviews[body]");
+    schema->set_element_type(schemapb::DataType::VarChar);
+    schema->set_nullable(true);
+    // Even a configured fallback must not hide a partially present target.
+    info.mutable_struct_text_source();
+    for (const auto* key :
+         {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+        auto* param = schema->add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    info.add_insert_files(InsertPath());
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::TextIndex);
+    std::vector<Array> rows;
+    for (const auto* value : {"first", "last"}) {
+        ScalarFieldProto array;
+        array.mutable_string_data()->add_data(value);
+        rows.emplace_back(array);
+    }
+    auto data = std::make_shared<FieldData<Array>>(DataType::ARRAY, true);
+    const uint8_t valid = 0b11;
+    data->FillFieldData(rows.data(), &valid, rows.size(), 0);
+    WriteInsert(prepared.file_manager_context, data);
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    try {
+        session.BuildFromSource();
+        FAIL() << "partial struct text input must not be prefix padded";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+    }
+}
+
+TEST_F(BuildSessionTest, MissingStructTextUsesNullableVectorArraySiblingShape) {
+    auto info =
+        BuildInfo(schemapb::DataType::Array, index::INVERTED_INDEX_TYPE, 5, 3);
+    auto* text_param = info.add_index_params();
+    text_param->set_key("is_text_match");
+    text_param->set_value("true");
+    auto* field = info.mutable_field_schema();
+    field->set_name("reviews[body]");
+    field->set_element_type(schemapb::DataType::VarChar);
+    field->set_nullable(true);
+    field->set_element_nullable(true);
+    for (const auto* key :
+         {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+        auto* param = field->add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+
+    schemapb::FieldSchema sibling;
+    sibling.set_fieldid(102);
+    sibling.set_name("reviews[vec]");
+    sibling.set_data_type(schemapb::DataType::ArrayOfVector);
+    sibling.set_element_type(schemapb::DataType::FloatVector);
+    sibling.set_nullable(true);
+    auto* dim_param = sibling.add_type_params();
+    dim_param->set_key(knowhere::meta::DIM);
+    dim_param->set_value("2");
+
+    auto* source = info.mutable_struct_text_source();
+    *source->mutable_sibling_field_schema() = sibling;
+    source->add_sibling_insert_files(InsertPath());
+
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    auto context = prepared.file_manager_context;
+    context.fieldDataMeta.field_id = sibling.fieldid();
+    context.fieldDataMeta.field_schema = sibling;
+    context.indexMeta.dim = 2;
+
+    // 5 logical rows: [2 elements, null, 0 elements, null, 3 elements].
+    // FieldData<VectorArray> stores only valid rows compactly.
+    std::vector<VectorArray> valid_rows;
+    for (const int len : {2, 0, 3}) {
+        std::unique_ptr<char[]> bytes;
+        if (len > 0) {
+            const size_t nbytes = static_cast<size_t>(len) * 2 * sizeof(float);
+            bytes = std::make_unique<char[]>(nbytes);
+            std::memset(bytes.get(), 0, nbytes);
+        }
+        valid_rows.emplace_back(
+            std::move(bytes), len, 2, DataType::VECTOR_FLOAT);
+    }
+    auto data = std::make_shared<FieldData<VectorArray>>(
+        2, DataType::VECTOR_FLOAT, true);
+    const uint8_t validity = 0x15;  // bits 0, 2, 4 set
+    data->FillFieldData(valid_rows.data(), &validity, 5, 0);
+    WriteInsert(context, data);
+
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    ASSERT_NO_THROW(session.BuildFromSource());
+    const auto stats = session.Publish();
+    ASSERT_EQ(stats.Files().size(), 1);
+    const auto& artifact = stats.Files().front();
+    segcore::TextMatchIndexLoadInfo load_info{false,
+                                              info.segmentid(),
+                                              field->fieldid(),
+                                              "{}",
+                                              artifact.file_size,
+                                              info.num_rows(),
+                                              "disable",
+                                              ""};
+    segcore::TextMatchIndexLoader loader(
+        load_info,
+        prepared.file_manager_context,
+        {{index::INDEX_FILES, std::vector<std::string>{artifact.file_name}},
+         {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+    auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+    ASSERT_EQ(reader->Count(), 5);
+    EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+    const auto& nulls = dynamic_cast<const index::INullReader&>(*reader);
+    EXPECT_EQ(nulls.IsNull().count(), 5);
+    EXPECT_TRUE(nulls.IsNotNull().none());
+}
+
+TEST_F(BuildSessionTest, MissingStructTextManifestCandidateSiblings) {
+    enum class Mode {
+        PrimaryPresent,
+        FallbackSecondCandidate,
+        WholeStructAbsent
+    };
+    for (const auto mode : {Mode::PrimaryPresent,
+                            Mode::FallbackSecondCandidate,
+                            Mode::WholeStructAbsent}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto info = BuildInfo(
+            schemapb::DataType::Array, index::INVERTED_INDEX_TYPE, 4, 3);
+        auto* text_param = info.add_index_params();
+        text_param->set_key("is_text_match");
+        text_param->set_value("true");
+        auto* field = info.mutable_field_schema();
+        field->set_name("reviews[body]");
+        field->set_element_type(schemapb::DataType::VarChar);
+        field->set_nullable(true);
+        field->set_element_nullable(true);
+        for (const auto* key :
+             {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+            auto* param = field->add_type_params();
+            param->set_key(key);
+            param->set_value("true");
+        }
+
+        schemapb::FieldSchema first_candidate;
+        first_candidate.set_fieldid(102);
+        first_candidate.set_name("reviews[tag]");
+        first_candidate.set_data_type(schemapb::DataType::Array);
+        first_candidate.set_element_type(schemapb::DataType::Int32);
+        first_candidate.set_nullable(true);
+        first_candidate.set_element_nullable(true);
+
+        schemapb::FieldSchema second_candidate;
+        second_candidate.set_fieldid(103);
+        second_candidate.set_name("reviews[score]");
+        second_candidate.set_data_type(schemapb::DataType::Array);
+        second_candidate.set_element_type(schemapb::DataType::Int32);
+        second_candidate.set_nullable(true);
+
+        auto* source = info.mutable_struct_text_source();
+        *source->add_candidate_sibling_schemas() = first_candidate;
+        *source->add_candidate_sibling_schemas() = second_candidate;
+
+        auto physical_schema = std::make_shared<Schema>();
+        physical_schema->AddField(FieldMeta(FieldName("id"),
+                                            FieldId(100),
+                                            DataType::INT64,
+                                            false,
+                                            std::nullopt));
+        arrow::Int64Builder ids;
+        ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3}).ok());
+        auto id_column = ids.Finish().ValueOrDie();
+        arrow::ArrayVector columns{id_column};
+
+        if (mode == Mode::PrimaryPresent) {
+            physical_schema->AddField(FieldMeta::ParseFrom(*field));
+            auto str_builder = std::make_shared<arrow::StringBuilder>();
+            arrow::ListBuilder list_builder(
+                arrow::default_memory_pool(),
+                str_builder,
+                GetArrowDataType(FieldMeta::ParseFrom(*field)));
+            ASSERT_TRUE(list_builder.Append().ok());
+            ASSERT_TRUE(str_builder->Append("hello").ok());
+            ASSERT_TRUE(str_builder->AppendNull().ok());
+            ASSERT_TRUE(list_builder.AppendNull().ok());
+            ASSERT_TRUE(list_builder.Append().ok());
+            ASSERT_TRUE(str_builder->Append("world").ok());
+            ASSERT_TRUE(list_builder.Append().ok());
+            columns.push_back(list_builder.Finish().ValueOrDie());
+        } else if (mode == Mode::FallbackSecondCandidate) {
+            physical_schema->AddField(FieldMeta::ParseFrom(second_candidate));
+            arrow::BinaryBuilder sibling_builder;
+            for (const int length : {2, 0, -1, 1}) {
+                ScalarFieldProto row;
+                row.mutable_int_data()->mutable_data()->Resize(
+                    std::max(0, length), 7);
+                ASSERT_TRUE((length < 0 ? sibling_builder.AppendNull()
+                                        : sibling_builder.Append(
+                                              row.SerializeAsString()))
+                                .ok());
+            }
+            columns.push_back(sibling_builder.Finish().ValueOrDie());
+        }
+
+        auto batch = arrow::RecordBatch::Make(
+            physical_schema->ConvertToLoonArrowSchema(), 4, std::move(columns));
+        const auto path = remote_->Path() + "/candidate-" +
+                          std::to_string(static_cast<int>(mode));
+        const auto version = test::WriteRecordBatchesToV3(
+            physical_schema,
+            path,
+            {batch},
+            test::GenerateColumnGroupPattern(physical_schema));
+        info.set_storage_version(STORAGE_V3);
+        info.set_manifest(
+            nlohmann::json{{"base_path", path}, {"ver", version}}.dump());
+
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        BuildSession session(std::move(prepared.request),
+                             prepared.file_manager_context);
+        ASSERT_NO_THROW(session.BuildFromSource());
+        const auto stats = session.Publish();
+        ASSERT_EQ(stats.Files().size(), 1);
+        const auto& artifact = stats.Files().front();
+        segcore::TextMatchIndexLoadInfo load_info{false,
+                                                  info.segmentid(),
+                                                  field->fieldid(),
+                                                  "{}",
+                                                  artifact.file_size,
+                                                  info.num_rows(),
+                                                  "disable",
+                                                  ""};
+        segcore::TextMatchIndexLoader loader(
+            load_info,
+            prepared.file_manager_context,
+            {{index::INDEX_FILES, std::vector<std::string>{artifact.file_name}},
+             {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+        auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+        EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+        const auto& text =
+            dynamic_cast<const index::ITextMatchReader&>(*reader);
+        const auto& nulls = dynamic_cast<const index::INullReader&>(*reader);
+        if (mode == Mode::PrimaryPresent) {
+            ASSERT_EQ(reader->Count(), 3);
+            EXPECT_EQ(text.MatchQuery("hello", 1).count(), 1);
+            EXPECT_EQ(text.MatchQuery("world", 1).count(), 1);
+            EXPECT_EQ(nulls.IsNull().count(), 1);
+        } else if (mode == Mode::FallbackSecondCandidate) {
+            ASSERT_EQ(reader->Count(), 3);
+            EXPECT_EQ(nulls.IsNull().count(), 3);
+            EXPECT_TRUE(nulls.IsNotNull().none());
+        } else {
+            ASSERT_EQ(reader->Count(), 0);
+            EXPECT_TRUE(nulls.IsNull().none());
+        }
+    }
+}
+
+TEST_F(BuildSessionTest,
+       StreamingStructTextMultipleBatchesPreserveCoordinates) {
+    auto info =
+        BuildInfo(schemapb::DataType::Array, index::INVERTED_INDEX_TYPE, 3, 3);
+    auto* text_param = info.add_index_params();
+    text_param->set_key("is_text_match");
+    text_param->set_value("true");
+    auto* schema = info.mutable_field_schema();
+    schema->set_name("reviews[body]");
+    schema->set_element_type(schemapb::DataType::VarChar);
+    schema->set_nullable(true);
+    schema->set_element_nullable(true);
+    for (const auto* key :
+         {"enable_analyzer", "enable_match", "__array_text_match__"}) {
+        auto* param = schema->add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    const std::string path1 = remote_->Path() + "/insert/1";
+    const std::string path2 = remote_->Path() + "/insert/2";
+    info.add_insert_files(path1);
+    info.add_insert_files(path2);
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::TextIndex);
+
+    const auto write_at =
+        [&](const std::string& path,
+            const std::vector<
+                std::optional<std::vector<std::optional<std::string>>>>& rows) {
+            auto str_builder = std::make_shared<arrow::StringBuilder>();
+            arrow::ListBuilder list_builder(
+                arrow::default_memory_pool(),
+                str_builder,
+                GetArrowDataType(FieldMeta::ParseFrom(*schema)));
+            for (const auto& row : rows) {
+                if (!row.has_value()) {
+                    ASSERT_TRUE(list_builder.AppendNull().ok());
+                    continue;
+                }
+                ASSERT_TRUE(list_builder.Append().ok());
+                for (const auto& elem : *row) {
+                    if (!elem.has_value()) {
+                        ASSERT_TRUE(str_builder->AppendNull().ok());
+                    } else {
+                        ASSERT_TRUE(str_builder->Append(*elem).ok());
+                    }
+                }
+            }
+            auto data = storage::CreateFieldData(
+                DataType::ARRAY,
+                DataType::VARCHAR,
+                true,
+                1,
+                static_cast<int64_t>(rows.size()),
+                FieldMeta::ParseFrom(*schema).get_array_type_schema());
+            data->FillFieldData(list_builder.Finish().ValueOrDie());
+            auto payload = std::make_shared<storage::PayloadReader>(data);
+            storage::InsertData insert(payload);
+            insert.SetFieldDataMeta(
+                prepared.file_manager_context.fieldDataMeta);
+            insert.SetTimestamps(0, 100);
+            auto bytes = insert.Serialize(storage::StorageType::Remote);
+            prepared.file_manager_context.chunkManagerPtr->Write(
+                path, bytes.data(), bytes.size());
+        };
+
+    write_at(path1,
+             {std::vector<std::optional<std::string>>{"alpha", std::nullopt}});
+    write_at(path2,
+             {std::nullopt, std::vector<std::optional<std::string>>{"beta"}});
+
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    ASSERT_NO_THROW(session.BuildFromSource());
+    const auto stats = session.Publish();
+    ASSERT_EQ(stats.Files().size(), 1);
+    const auto& artifact = stats.Files().front();
+    segcore::TextMatchIndexLoadInfo load_info{false,
+                                              info.segmentid(),
+                                              schema->fieldid(),
+                                              "{}",
+                                              artifact.file_size,
+                                              info.num_rows(),
+                                              "disable",
+                                              ""};
+    segcore::TextMatchIndexLoader loader(
+        load_info,
+        prepared.file_manager_context,
+        {{index::INDEX_FILES, std::vector<std::string>{artifact.file_name}},
+         {INDEX_NUM_ROWS_KEY, info.num_rows()}});
+    auto reader = loader.CreateIndex(nullptr)->CreateReader(nullptr);
+    ASSERT_EQ(reader->Count(), 3);
+    const auto& text = dynamic_cast<const index::ITextMatchReader&>(*reader);
+    const auto& nulls = dynamic_cast<const index::INullReader&>(*reader);
+    const auto alpha_hits = text.MatchQuery("alpha", 1);
+    const auto beta_hits = text.MatchQuery("beta", 1);
+    EXPECT_TRUE(alpha_hits[0]);
+    EXPECT_FALSE(alpha_hits[1]);
+    EXPECT_FALSE(alpha_hits[2]);
+    EXPECT_FALSE(beta_hits[0]);
+    EXPECT_FALSE(beta_hits[1]);
+    EXPECT_TRUE(beta_hits[2]);
+    const auto null_bits = nulls.IsNull();
+    EXPECT_FALSE(null_bits[0]);
+    EXPECT_TRUE(null_bits[1]);
+    EXPECT_FALSE(null_bits[2]);
 }
 
 TEST_F(BuildSessionTest, EmptyNestedSourceSkipsPersistence) {

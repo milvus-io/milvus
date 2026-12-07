@@ -259,7 +259,7 @@ TEST(Util_Segcore, GetDeleteBitmap) {
     insert_record.timestamps_.set_data_raw(insert_offset, tss.data(), N);
     auto field_data = insert_record.get_data_base(i64_fid);
     field_data->set_data_raw(insert_offset, age_data.data(), N);
-    insert_record.ack_responder_.AddSegment(insert_offset, insert_offset + N);
+    insert_record.ack_responder_->AddSegment(insert_offset, insert_offset + N);
 
     // test case delete pk1(ts = 0) -> insert repeated pk1 (ts = {1 ... N}) -> query (ts = N)
     std::vector<Timestamp> delete_ts = {0};
