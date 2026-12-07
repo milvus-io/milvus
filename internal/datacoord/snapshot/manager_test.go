@@ -3043,6 +3043,7 @@ func TestSnapshotManager_RestoreCollection_SchemaNameAndDbName(t *testing.T) {
 
 	// Verify the schema in the request has updated Name and DbName
 	assert.NotNil(t, capturedReq)
+	assert.Equal(t, commonpb.MsgType_RestoreSnapshot, capturedReq.GetBase().GetMsgType())
 	assert.Equal(t, targetDbName, capturedReq.DbName)
 	assert.Equal(t, targetCollectionName, capturedReq.CollectionName)
 

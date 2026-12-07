@@ -51,10 +51,11 @@ import (
 
 type createCollectionTask struct {
 	*Core
-	Req             *milvuspb.CreateCollectionRequest
-	header          *message.CreateCollectionMessageHeader
-	body            *message.CreateCollectionRequest
-	preserveFieldID bool
+	Req                 *milvuspb.CreateCollectionRequest
+	header              *message.CreateCollectionMessageHeader
+	body                *message.CreateCollectionRequest
+	preserveFieldID     bool
+	verifiedMilvusTable bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -158,8 +159,12 @@ func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, db2
 	return check(maxColNumPerDB)
 }
 
-func checkGeometryDefaultValue(value string) error {
-	if _, err := common.ConvertWKTToWKB(value); err != nil {
+func checkGeometryDefaultValue(value *schemapb.ValueField, stored bool) error {
+	// Backfill parses historical WKT only when a segment needs the default.
+	if _, isText := value.GetData().(*schemapb.ValueField_StringData); stored && isText {
+		return nil
+	}
+	if _, err := common.ConvertWKTToWKB(value.GetStringData()); err != nil {
 		mlog.Warn(context.TODO(), "invalid default value for geometry field", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("invalid default value for geometry field")
 	}
@@ -184,7 +189,8 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return merr.WrapErrParameterInvalid("collection name matches schema name", "don't match", msg)
 	}
 
-	if err := checkFieldSchema(schema.GetFields()); err != nil {
+	fromSnapshot := t.Req.GetBase().GetMsgType() == commonpb.MsgType_RestoreSnapshot
+	if err := validateFieldSchemas(schema.GetFields(), fromSnapshot, t.verifiedMilvusTable); err != nil {
 		return err
 	}
 
@@ -572,7 +578,7 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
-
+	t.verifiedMilvusTable = true
 	return nil
 }
 

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -383,6 +384,20 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false, false)
+}
+
+func checkFieldParams(params []*commonpb.KeyValuePair, kind string, fromSnapshot bool) error {
+	if fromSnapshot {
+		// Old snapshots may repeat identical pairs. Keep conflicting values visible to validation.
+		params = lo.UniqBy(params, func(p *commonpb.KeyValuePair) [2]string {
+			return [2]string{p.GetKey(), p.GetValue()}
+		})
+	}
+	return typeutil.CheckDupKvPairs(params, kind)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, verifiedMilvusTable bool) error {
 	for _, fieldSchema := range fieldSchemas {
 		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
 			return err
@@ -411,10 +426,10 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
+		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", fromSnapshot); err != nil {
 			return err
 		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
+		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", fromSnapshot); err != nil {
 			return err
 		}
 		if fieldSchema.GetDefaultValue() != nil {
@@ -432,7 +447,8 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData()); err != nil {
+				stored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), stored); err != nil {
 					return err
 				}
 				continue

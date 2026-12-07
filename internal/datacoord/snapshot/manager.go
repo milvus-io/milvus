@@ -48,9 +48,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -1113,8 +1115,12 @@ func (sm *Manager) RestoreCollection(
 		Value: strconv.FormatBool(true),
 	})
 
-	// Build CreateCollectionRequest
+	// Distinguish this stored schema from a client create that also preserves field IDs.
 	req := &milvuspb.CreateCollectionRequest{
+		Base: commonpbutil.NewMsgBase(
+			commonpbutil.WithMsgType(commonpb.MsgType_RestoreSnapshot),
+			commonpbutil.WithSourceID(paramtable.GetNodeID()),
+		),
 		DbName:           targetDbName,
 		CollectionName:   targetCollectionName,
 		Schema:           schemaInBytes,
