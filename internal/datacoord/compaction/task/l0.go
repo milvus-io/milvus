@@ -379,7 +379,7 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 			(info.GetState() == commonpb.SegmentState_Sealed || meta.IsFlushState(info.GetState())) &&
 			!info.GetIsImporting() &&
 			info.GetLevel() != datapb.SegmentLevel_L0 &&
-			(meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp() || taskProto.GetShardSplit().GetFenceTimeTick() > 0)
+			(meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp() || taskProto.GetSplitFenceTimeTick() > 0)
 	})), nil
 }
 
@@ -528,8 +528,9 @@ func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 	ctx := t.context()
 	if split := t.GetTaskProto().GetShardSplit(); split != nil {
 		m := t.meta.(*meta.Meta)
-		defer m.LockShardSplit(split.GetCollectionId())()
-		current, err := m.ActiveShardSplit(ctx, split.GetCollectionId())
+		collectionID := t.GetTaskProto().GetCollectionID()
+		defer m.LockShardSplit(collectionID)()
+		current, err := m.ActiveShardSplit(ctx, collectionID)
 		if err != nil {
 			return err
 		}

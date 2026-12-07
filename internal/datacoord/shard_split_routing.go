@@ -26,24 +26,15 @@ import (
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func splitBaseImage(c *metacache.CollectionInfo) *etcdpb.CollectionInfo {
-	return proto.Clone(&etcdpb.CollectionInfo{VirtualChannelNames: c.VChannelNames, PhysicalChannelNames: c.PChannelNames, ShardInfos: c.ShardInfos, NextVchannelIndex: c.NextVChannelIndex, ShardModulus: c.ShardModulus, PublishedShardTopology: c.PublishedShardTopology}).(*etcdpb.CollectionInfo)
+func splitBaseImage(c *metacache.CollectionInfo) *etcdpb.SplitRoutingImage {
+	return proto.Clone(&etcdpb.SplitRoutingImage{VirtualChannelNames: c.VChannelNames, PhysicalChannelNames: c.PChannelNames, ShardInfos: c.ShardInfos, NextVchannelIndex: c.NextVChannelIndex, ShardModulus: c.ShardModulus, PublishedShardTopology: c.PublishedShardTopology}).(*etcdpb.SplitRoutingImage)
 }
 
-func splitWireImage(c *etcdpb.CollectionInfo) *messagespb.SplitRoutingImage {
-	return &messagespb.SplitRoutingImage{VirtualChannelNames: c.GetVirtualChannelNames(), PhysicalChannelNames: c.GetPhysicalChannelNames(), ShardInfos: c.GetShardInfos(), NextVchannelIndex: c.GetNextVchannelIndex(), ShardModulus: c.GetShardModulus(), PublishedShardTopology: c.GetPublishedShardTopology()}
-}
-
-func baseFromSplitWire(c *messagespb.SplitRoutingImage) *etcdpb.CollectionInfo {
-	return &etcdpb.CollectionInfo{VirtualChannelNames: c.GetVirtualChannelNames(), PhysicalChannelNames: c.GetPhysicalChannelNames(), ShardInfos: c.GetShardInfos(), NextVchannelIndex: c.GetNextVchannelIndex(), ShardModulus: c.GetShardModulus(), PublishedShardTopology: c.GetPublishedShardTopology()}
-}
-
-func nextSplitChannelIndex(c *etcdpb.CollectionInfo) (uint32, error) {
+func nextSplitChannelIndex(c *etcdpb.SplitRoutingImage) (uint32, error) {
 	first := uint64(c.GetNextVchannelIndex())
 	for _, name := range c.GetVirtualChannelNames() {
 		_, _, index, err := funcutil.ParseVChannel(name)
@@ -58,7 +49,7 @@ func nextSplitChannelIndex(c *etcdpb.CollectionInfo) (uint32, error) {
 	return uint32(first), nil
 }
 
-func newSplitTask(id, collection int64, source string, targets []string, base *etcdpb.CollectionInfo) (*datapb.ShardSplitTaskInfo, error) {
+func newSplitTask(id, collection int64, source string, targets []string, base *etcdpb.SplitRoutingImage) (*datapb.ShardSplitTaskInfo, error) {
 	if len(targets) != 2 || len(base.GetVirtualChannelNames()) != len(base.GetPhysicalChannelNames()) {
 		return nil, merr.WrapErrDataIntegrityMsg("split %d has inconsistent physical channels", id)
 	}
@@ -81,13 +72,13 @@ func newSplitTask(id, collection int64, source string, targets []string, base *e
 	return t, nil
 }
 
-func splitRoutingImage(t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) (*messagespb.SplitRoutingImage, error) {
+func splitRoutingImage(t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) (*etcdpb.SplitRoutingImage, error) {
 	base := t.GetBaseRoutingImage()
 	first, err := nextSplitChannelIndex(base)
 	if err != nil {
 		return nil, err
 	}
-	image := proto.Clone(splitWireImage(base)).(*messagespb.SplitRoutingImage)
+	image := proto.Clone(base).(*etcdpb.SplitRoutingImage)
 	image.NextVchannelIndex = first + 2
 	if state == datapb.ShardSplitTaskState_ShardSplitAborting {
 		return image, nil
@@ -114,10 +105,12 @@ func splitRoutingImage(t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTask
 		}
 	}
 	activate := state == datapb.ShardSplitTaskState_ShardSplitActivating
+	var sourceTruncateTick uint64
 	for i, name := range image.VirtualChannelNames {
 		info := image.ShardInfos[i]
 		info.Residues = owners[name]
 		if name == t.GetSourceVchannel() {
+			sourceTruncateTick = info.GetLastTruncateTimeTick()
 			info.State = etcdpb.ShardState_ShardPreparingSplit
 			if activate {
 				info.State = etcdpb.ShardState_ShardFenced
@@ -126,7 +119,12 @@ func splitRoutingImage(t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTask
 		}
 	}
 	for i, name := range targets {
-		info := &etcdpb.CollectionShardInfo{Residues: owners[name], State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: t.GetSourceVchannel()}
+		info := &etcdpb.CollectionShardInfo{
+			Residues:              owners[name],
+			State:                 etcdpb.ShardState_ShardPreparingTarget,
+			PhysicalWriteVchannel: t.GetSourceVchannel(),
+			LastTruncateTimeTick:  sourceTruncateTick,
+		}
 		if activate {
 			info.State = etcdpb.ShardState_ShardNormal
 			info.PhysicalWriteVchannel = ""

@@ -59,6 +59,23 @@ func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
 		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
 }
 
+func HashSplitRoutingFromTask(t *datapb.ShardSplitTaskInfo) *datapb.HashSplitRouting {
+	if t == nil {
+		return nil
+	}
+	residues := make(map[string]*datapb.Uint32List, len(t.GetTargetResidues()))
+	for k, v := range t.GetTargetResidues() {
+		residues[k] = &datapb.Uint32List{Values: slices.Clone(v.GetValues())}
+	}
+	return &datapb.HashSplitRouting{
+		TaskId:          t.GetTaskId(),
+		SourceVchannel:  t.GetSourceVchannel(),
+		NewShardModulus: t.GetNewShardModulus(),
+		TargetVchannels: slices.Clone(t.GetTargetVchannels()),
+		TargetResidues:  residues,
+	}
+}
+
 // CanCommitSplitL0 pins a local bake to the precise receipt that authorized it.
 // In particular, a preflush completion cannot update a later round or a fence.
 func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionTask) bool {
@@ -69,9 +86,9 @@ func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionT
 	}
 	switch active.GetState() {
 	case datapb.ShardSplitTaskState_ShardSplitSyncingSecondary:
-		return active.GetPreflushCount() == issued.GetPreflushCount() && tick == active.GetPreflushTimeTick() && tick == issued.GetPreflushTimeTick()
+		return active.GetPreflushCount() == job.GetSplitPreflushCount() && tick == active.GetPreflushTimeTick() && tick == job.GetSplitPreflushTimeTick()
 	case datapb.ShardSplitTaskState_ShardSplitFencing:
-		return tick == active.GetFenceTimeTick() && tick == issued.GetFenceTimeTick()
+		return tick == active.GetFenceTimeTick() && tick == job.GetSplitFenceTimeTick()
 	}
 	return false
 }

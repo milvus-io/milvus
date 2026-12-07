@@ -30,8 +30,10 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -61,6 +63,34 @@ func TestTransformBoundsCoverUnpublishedPartitions(t *testing.T) {
 	metadata.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{"v2": nil})
 	_, err = transformFrontierBounds(ctx, metadata, nil, 100)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
+func TestTransformBoundsSkipRetiredAndUncheckpointedPreparingTargets(t *testing.T) {
+	ctx := t.Context()
+	metadata := meta.NewEmptyTestMeta()
+	metadata.Ctx = ctx
+	metadata.MetaStore.PutCollection(&meta.CollectionInfo{
+		ID:            100,
+		VChannelNames: []string{"retired", "prep_src", "prep_tgt", "normal"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardRetired},
+			{State: etcdpb.ShardState_ShardPreparingSplit},
+			{State: etcdpb.ShardState_ShardPreparingTarget},
+			{State: etcdpb.ShardState_ShardNormal},
+		},
+	})
+	metadata.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{
+		"retired":  {ChannelName: "retired", Timestamp: funcutil.DroppedChannelCheckpointTimestamp},
+		"prep_src": {Timestamp: 200},
+		"normal":   {Timestamp: 120},
+	})
+	metadata.Segments.SetSegment(1, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1, CollectionID: 100, PartitionID: 1, InsertChannel: "prep_src",
+		State: commonpb.SegmentState_Flushed, TransformStartAfterTimetick: 90,
+	}))
+	bounds, err := transformFrontierBounds(ctx, metadata, nil, 100)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"prep_src": 90, "normal": 120}, bounds)
 }
 
 func TestSegmentTransformCoverageDoesNotUseCompactedRowMinimum(t *testing.T) {

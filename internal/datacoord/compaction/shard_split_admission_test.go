@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -61,9 +62,12 @@ func TestShardSplitInspectorPersistsOnlyTheCurrentL0Receipt(t *testing.T) {
 	for _, id := range []int64{11, 12} {
 		m.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: task.CollectionId, PartitionID: 5, InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0}))
 	}
-	job := &datapb.CompactionTask{PlanID: 100, TriggerID: 1, CollectionID: task.CollectionId, PartitionID: 5,
+	job := &datapb.CompactionTask{
+		PlanID: 100, TriggerID: 1, CollectionID: task.CollectionId, PartitionID: 5,
 		Channel: task.SourceVchannel, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{11},
-		Pos: &msgpb.MsgPosition{ChannelName: task.SourceVchannel, Timestamp: 40}, ShardSplit: proto.CloneOf(task)}
+		Pos: &msgpb.MsgPosition{ChannelName: task.SourceVchannel, Timestamp: 40}, ShardSplit: metautil.HashSplitRoutingFromTask(task),
+		SplitPreflushCount: task.PreflushCount, SplitPreflushTimeTick: task.PreflushTimeTick,
+	}
 	require.NoError(t, inspector.EnqueueCompactionWithContext(ctx, job))
 	current := proto.CloneOf(task)
 	current.PreflushCount, current.PreflushTimeTick = 2, 50
@@ -77,7 +81,7 @@ func TestShardSplitInspectorPersistsOnlyTheCurrentL0Receipt(t *testing.T) {
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
 	late.Type, late.ShardSplit = datapb.CompactionType_MixCompaction, nil
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
-	late.Type, late.ShardSplit = datapb.CompactionType_HashSplitCompaction, task
+	late.Type, late.ShardSplit = datapb.CompactionType_HashSplitCompaction, metautil.HashSplitRoutingFromTask(task)
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
 	require.NoError(t, m.BeginDroppedShardSplit(ctx, task.CollectionId))
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)

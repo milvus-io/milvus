@@ -68,6 +68,7 @@ func (v *splitTestViews) SplitCollectionLoaded(int64) bool { return v.loaded }
 func (v *splitTestViews) SplitViewsReady(int64, []string, qviews.DataVersion, bool) bool {
 	return v.ready
 }
+
 func (v *splitTestViews) ReleaseSplitShard(_ context.Context, _ int64, ch string) error {
 	v.released = append(v.released, ch)
 	return nil
@@ -134,7 +135,15 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 }
 
 func TestShardSplitRoutingLifecycle(t *testing.T) {
-	c := &meta.CollectionInfo{VChannelNames: []string{"q_1v4", "p_1v8"}, PChannelNames: []string{"q", "p"}}
+	c := &meta.CollectionInfo{
+		VChannelNames: []string{"q_1v4", "p_1v8"},
+		PChannelNames: []string{"q", "p"},
+		ShardModulus:  2,
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{Residues: []uint32{0}, LastTruncateTimeTick: 777},
+			{Residues: []uint32{1}, LastTruncateTimeTick: 333},
+		},
+	}
 	base := splitBaseImage(c)
 	first, err := nextSplitChannelIndex(base)
 	require.NoError(t, err)
@@ -148,6 +157,13 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 		require.True(t, proto.Equal(base, splitBaseImage(c)))
 		rt, err := routing.Compile(im.VirtualChannelNames, im.ShardInfos, im.ShardModulus)
 		require.NoError(t, err)
+		if state != datapb.ShardSplitTaskState_ShardSplitAborting {
+			require.Len(t, im.ShardInfos, 4)
+			require.EqualValues(t, 777, im.ShardInfos[0].GetLastTruncateTimeTick())
+			require.EqualValues(t, 333, im.ShardInfos[1].GetLastTruncateTimeTick())
+			require.EqualValues(t, 777, im.ShardInfos[2].GetLastTruncateTimeTick())
+			require.EqualValues(t, 777, im.ShardInfos[3].GetLastTruncateTimeTick())
+		}
 		for hash := uint32(0); hash < 16; hash++ {
 			to := rt.LocateByHash(hash)
 			if hash%2 == 1 {
@@ -173,9 +189,9 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 	require.Error(t, err)
 	_, err = newSplitTask(10, 1, "missing", []string{"r_1v9", "s_1v10"}, base)
 	require.Error(t, err)
-	_, err = nextSplitChannelIndex(&etcdpb.CollectionInfo{VirtualChannelNames: []string{"bad"}})
+	_, err = nextSplitChannelIndex(&etcdpb.SplitRoutingImage{VirtualChannelNames: []string{"bad"}})
 	require.Error(t, err)
-	_, err = nextSplitChannelIndex(&etcdpb.CollectionInfo{NextVchannelIndex: ^uint32(0)})
+	_, err = nextSplitChannelIndex(&etcdpb.SplitRoutingImage{NextVchannelIndex: ^uint32(0)})
 	require.Error(t, err)
 }
 
@@ -187,7 +203,7 @@ func TestShardSplitReplicaPrepareAndRollback(t *testing.T) {
 	src := task.GetSourceVchannel()
 	targets := task.GetTargetVchannels()
 	makePrepare := func() message.BroadcastMutableMessage {
-		return message.NewPrepareSplitMessageBuilderV2().WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 31, SplitTaskId: 9, SourceVchannel: src, TargetVchannels: targets}).WithBody(&message.PrepareSplitMessageBody{BaseRoutingImage: splitWireImage(task.BaseRoutingImage), RoutingPostImage: image, ReplicateTopologyVersion: 444}).WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast()
+		return message.NewPrepareSplitMessageBuilderV2().WithHeader(&message.PrepareSplitMessageHeader{CollectionId: 31, SplitTaskId: 9, SourceVchannel: src, TargetVchannels: targets}).WithBody(&message.PrepareSplitMessageBody{BaseRoutingImage: task.BaseRoutingImage, RoutingPostImage: image, ReplicateTopologyVersion: 444}).WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast()
 	}
 	prepare := message.MustAsBroadcastPrepareSplitMessageV2(makePrepare())
 	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 15))
@@ -283,7 +299,7 @@ func TestShardSplitPlannerAndFencedDeleteCertificate(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, done)
 	require.Empty(t, queue.jobs[2].InputSegments)
-	require.EqualValues(t, 20, queue.jobs[2].ShardSplit.FenceTimeTick)
+	require.EqualValues(t, 20, queue.jobs[2].SplitFenceTimeTick)
 	// Execute the ordinary DataNode L0 compactor over the empty remainder.
 	// Only IDs explicitly acknowledged by its Bloom pass receive the fence.
 	alloc.EXPECT().AllocN(Params.DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt64()).Return(700, 800, nil).Once()

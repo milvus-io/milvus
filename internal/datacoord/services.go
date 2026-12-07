@@ -58,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -125,13 +126,31 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 	}, nil
 }
 
-// broadcastManualFlush waits for L1 and L0 completion on every collection VChannel.
+// flushChannels returns the collection VChannels that currently accept or hold
+// unflushed DML data. Inactive preparing targets carry no DMLs, fenced split
+// sources have already sealed and adopted all data to their targets, and
+// retired sources are tombstones.
+func flushChannels(coll *meta.CollectionInfo) []string {
+	if len(coll.ShardInfos) == 0 {
+		return coll.VChannelNames
+	}
+	channels := make([]string, 0, len(coll.VChannelNames))
+	for i, ch := range coll.VChannelNames {
+		state := coll.ShardInfos[i].GetState()
+		if state == etcdpb.ShardState_ShardNormal || state == etcdpb.ShardState_ShardPreparingSplit {
+			channels = append(channels, ch)
+		}
+	}
+	return channels
+}
+
+// broadcastManualFlush waits for L1 and L0 completion on every active DML VChannel.
 func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo) error {
 	msg := message.NewManualFlushMessageBuilderV2().
 		WithUnreplicable().
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
 		WithBody(&message.ManualFlushMessageBody{}).
-		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(flushChannels(coll), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
 	return err
@@ -148,7 +167,7 @@ func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc 
 		return nil, merr.WrapErrCollectionNotFound(collectionID)
 	}
 	// channel checkpoints must be gotten before sealSegment, make sure checkpoints is earlier than segment's endts
-	for _, vchannel := range coll.DDLChannels() {
+	for _, vchannel := range flushChannels(coll) {
 		cp := s.meta.GetChannelCheckpoint(vchannel)
 		channelCPs[vchannel] = cp
 	}
@@ -1577,21 +1596,22 @@ func (s *Server) GetFlushState(ctx context.Context, req *datapb.GetFlushStateReq
 		return resp, nil
 	}
 
-	channels, err := s.getChannelsByCollectionID(ctx, req.GetCollectionID())
+	coll, err := s.meta.GetCollectionOrNotFound(req.GetCollectionID())
 	if err != nil {
 		return &milvuspb.GetFlushStateResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
+	channels := flushChannels(coll)
 	if len(channels) == 0 { // For compatibility with old client
 		resp.Flushed = true
 
-		mlog.Info(context.TODO(), "GetFlushState all flushed without checking flush ts")
+		mlog.Info(ctx, "GetFlushState all flushed without checking flush ts")
 		return resp, nil
 	}
 
 	for _, channel := range channels {
-		cp := s.meta.GetChannelCheckpoint(channel.GetName())
+		cp := s.meta.GetChannelCheckpoint(channel)
 		cpTs := uint64(0)
 		if cp != nil {
 			cpTs = cp.GetTimestamp()
@@ -1599,7 +1619,7 @@ func (s *Server) GetFlushState(ctx context.Context, req *datapb.GetFlushStateReq
 		if cp == nil || cpTs < req.GetFlushTs() {
 			resp.Flushed = false
 
-			log.RatedInfo(ctx, rate.Limit(10), "GetFlushState failed, channel unflushed", mlog.String("channel", channel.GetName()),
+			log.RatedInfo(ctx, rate.Limit(10), "GetFlushState failed, channel unflushed", mlog.String("channel", channel),
 				mlog.Time("CP", tsoutil.PhysicalTime(cpTs)),
 				mlog.Duration("lag", tsoutil.PhysicalTime(req.GetFlushTs()).Sub(tsoutil.PhysicalTime(cpTs))))
 			return resp, nil
@@ -1620,6 +1640,7 @@ func (s *Server) getChannelsByCollectionID(ctx context.Context, collectionID int
 	}
 	return collectionChannelMeta(coll, coll.DDLChannels()), nil
 }
+
 func collectionChannelMeta(coll *meta.CollectionInfo, names []string) []meta.RWChannel {
 	channels := make([]meta.RWChannel, 0, len(names))
 	for _, channel := range names {

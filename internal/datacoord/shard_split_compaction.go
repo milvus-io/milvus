@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -130,7 +131,7 @@ func (s *Server) rewriteSplitSource(ctx context.Context, t *datapb.ShardSplitTas
 	if err != nil {
 		return false, err
 	}
-	job := &datapb.CompactionTask{PlanID: planID, TriggerID: t.GetTaskId(), State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_HashSplitCompaction, CollectionID: coll.ID, PartitionID: partition, Channel: t.GetSourceVchannel(), Schema: coll.Schema, InputSegments: ids, TotalRows: rows, MaxSize: expected, MaxSegmentRows: maxRows, CollectionTtl: ttl.Nanoseconds(), ShardSplit: t, PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end}}
+	job := &datapb.CompactionTask{PlanID: planID, TriggerID: t.GetTaskId(), State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_HashSplitCompaction, CollectionID: coll.ID, PartitionID: partition, Channel: t.GetSourceVchannel(), Schema: coll.Schema, InputSegments: ids, TotalRows: rows, MaxSize: expected, MaxSegmentRows: maxRows, CollectionTtl: ttl.Nanoseconds(), ShardSplit: metautil.HashSplitRoutingFromTask(t), PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end}}
 	return false, s.compactionInspector.EnqueueCompaction(job)
 }
 
@@ -235,5 +236,21 @@ func (s *Server) foldSplitDeletes(ctx context.Context, t *datapb.ShardSplitTaskI
 	if err != nil {
 		return false, err
 	}
-	return false, s.compactionInspector.EnqueueCompaction(&datapb.CompactionTask{PlanID: id, TriggerID: t.GetTaskId(), CollectionID: t.GetCollectionId(), PartitionID: partition, Channel: src, Schema: c.Schema, State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_Level0DeleteCompaction, Pos: &msgpb.MsgPosition{ChannelName: src, Timestamp: tick}, InputSegments: l0, ShardSplit: t, SplitTargetVchannel: target})
+	return false, s.compactionInspector.EnqueueCompaction(&datapb.CompactionTask{
+		PlanID:                id,
+		TriggerID:             t.GetTaskId(),
+		CollectionID:          t.GetCollectionId(),
+		PartitionID:           partition,
+		Channel:               src,
+		Schema:                c.Schema,
+		State:                 datapb.CompactionTaskState_pipelining,
+		Type:                  datapb.CompactionType_Level0DeleteCompaction,
+		Pos:                   &msgpb.MsgPosition{ChannelName: src, Timestamp: tick},
+		InputSegments:         l0,
+		ShardSplit:            metautil.HashSplitRoutingFromTask(t),
+		SplitTargetVchannel:   target,
+		SplitPreflushCount:    t.GetPreflushCount(),
+		SplitPreflushTimeTick: t.GetPreflushTimeTick(),
+		SplitFenceTimeTick:    t.GetFenceTimeTick(),
+	})
 }

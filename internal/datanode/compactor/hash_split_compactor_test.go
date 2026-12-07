@@ -44,9 +44,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func hashSplitTaskInfo() *datapb.ShardSplitTaskInfo {
-	return &datapb.ShardSplitTaskInfo{
-		CollectionId: CollectionID, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
+func hashSplitTaskInfo() *datapb.HashSplitRouting {
+	return &datapb.HashSplitRouting{
+		TaskId: 1, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
 		NewShardModulus: 2, TargetResidues: map[string]*datapb.Uint32List{
 			"left": {Values: []uint32{0}}, "right": {Values: []uint32{1}},
 		},
@@ -117,9 +117,11 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 		blobs, fields, err := serializeWrite(ctx, alloc, s.segWriter)
 		require.NoError(t, err)
 		maps.Copy(objects, blobs)
-		input := &datapb.CompactionSegmentBinlogs{CollectionID: CollectionID, PartitionID: PartitionID,
+		input := &datapb.CompactionSegmentBinlogs{
+			CollectionID: CollectionID, PartitionID: PartitionID,
 			SegmentID: first, FieldBinlogs: lo.Values(fields), Level: datapb.SegmentLevel_L1,
-			InsertChannel: "source", IsSorted: true}
+			InsertChannel: "source", IsSorted: true,
+		}
 		if first == 400 {
 			input.CommitTimestamp = commit
 		}
@@ -150,8 +152,10 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 		require.False(t, out.GetIsSorted())
 		require.Positive(t, out.GetNumOfRows())
 		require.LessOrEqual(t, out.GetNumOfRows(), plan.GetMaxSegmentRows())
-		input := &datapb.CompactionSegmentBinlogs{CollectionID: CollectionID, PartitionID: PartitionID,
-			SegmentID: out.GetSegmentID(), FieldBinlogs: out.GetInsertLogs(), StorageVersion: out.GetStorageVersion(), Manifest: out.GetManifest()}
+		input := &datapb.CompactionSegmentBinlogs{
+			CollectionID: CollectionID, PartitionID: PartitionID,
+			SegmentID: out.GetSegmentID(), FieldBinlogs: out.GetInsertLogs(), StorageVersion: out.GetStorageVersion(), Manifest: out.GetManifest(),
+		}
 		reader, _, err := newCompactionSegmentRecordReader(ctx, input, plan.Schema, s.task.compactionParams.StorageConfig,
 			storage.WithCollectionID(CollectionID), storage.WithVersion(input.GetStorageVersion()),
 			storage.WithStorageConfig(s.task.compactionParams.StorageConfig), storage.WithDownloader(s.mockBinlogIO.Download))

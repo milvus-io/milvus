@@ -58,8 +58,10 @@ func TestShardSplitDropBeforeBroadcastAndDuringFence(t *testing.T) {
 	go func() { result <- s.appendSplitFence(ctx, task) }()
 	<-entered
 	c := s.meta.GetCollection(task.CollectionId)
-	require.ElementsMatch(t, []message.ResourceKey{message.NewSharedDBNameResourceKey(c.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(c.DatabaseName, c.Schema.GetName())}, acquired)
+	require.ElementsMatch(t, []message.ResourceKey{
+		message.NewSharedDBNameResourceKey(c.DatabaseName),
+		message.NewExclusiveCollectionNameResourceKey(c.DatabaseName, c.Schema.GetName()),
+	}, acquired)
 	require.NoError(t, s.BeginDroppedShardSplit(ctx, task.CollectionId))
 	close(released)
 	require.NoError(t, <-result)

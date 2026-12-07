@@ -32,9 +32,11 @@ import (
 
 // Zero is an illegal protobuf tag. Small historical and new DataViews remain
 // regular protobufs. A large snapshot is published by a single root write.
-const viewPageMagic = "\x00DV1"
-const retiredViewRoot = "\x00DV-GC"
-const viewPageBytes = metastore.DataCoordMetadataPageBytes
+const (
+	viewPageMagic   = "\x00DV1"
+	retiredViewRoot = "\x00DV-GC"
+	viewPageBytes   = metastore.DataCoordMetadataPageBytes
+)
 
 func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, error) {
 	ver := v.GetDataVersion()

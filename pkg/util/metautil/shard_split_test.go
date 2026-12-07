@@ -52,7 +52,13 @@ func TestShardSplitAdoptionEvidence(t *testing.T) {
 func TestSplitL0MustCommitAgainstItsOriginalCut(t *testing.T) {
 	preflush := &datapb.ShardSplitTaskInfo{TaskId: 19, State: datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, PreflushCount: 1, PreflushTimeTick: 42}
 	makeJob := func(tsk *datapb.ShardSplitTaskInfo, tick uint64) *datapb.CompactionTask {
-		return &datapb.CompactionTask{ShardSplit: proto.CloneOf(tsk), Pos: &msgpb.MsgPosition{Timestamp: tick}}
+		return &datapb.CompactionTask{
+			ShardSplit:            HashSplitRoutingFromTask(tsk),
+			SplitPreflushCount:    tsk.GetPreflushCount(),
+			SplitPreflushTimeTick: tsk.GetPreflushTimeTick(),
+			SplitFenceTimeTick:    tsk.GetFenceTimeTick(),
+			Pos:                   &msgpb.MsgPosition{Timestamp: tick},
+		}
 	}
 	job := makeJob(preflush, 42)
 	require.True(t, CanCommitSplitL0(preflush, job))

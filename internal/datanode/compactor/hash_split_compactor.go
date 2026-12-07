@@ -49,7 +49,7 @@ func compileHashSplitPlan(plan *datapb.CompactionPlan) (*routing.SplitTargets, e
 		return nil, merr.WrapErrServiceInternalMsg("hash split plan %d has no inputs", plan.GetPlanID())
 	}
 	for _, input := range inputs {
-		if input.GetCollectionID() != task.GetCollectionId() || input.GetPartitionID() != inputs[0].GetPartitionID() ||
+		if input.GetCollectionID() <= 0 || input.GetCollectionID() != inputs[0].GetCollectionID() || input.GetPartitionID() != inputs[0].GetPartitionID() ||
 			input.GetInsertChannel() != source || input.GetSplitTargetVchannel() != "" ||
 			(input.GetLevel() != datapb.SegmentLevel_Legacy && input.GetLevel() != datapb.SegmentLevel_L1 && input.GetLevel() != datapb.SegmentLevel_L2) {
 			return nil, merr.WrapErrServiceInternalMsg("hash split plan %d contains an ineligible source segment %d", plan.GetPlanID(), input.GetSegmentID())

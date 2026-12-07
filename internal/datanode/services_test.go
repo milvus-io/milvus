@@ -912,7 +912,7 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 		plan := &datapb.CompactionPlan{PlanID: 9051, Type: datapb.CompactionType_HashSplitCompaction, Channel: "source",
 			Schema: schema, JsonParams: string(encoded), BeginLogID: 300, PreAllocatedLogIDs: &datapb.IDRange{Begin: 300, End: 400},
 			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 400, End: 410}, MaxSize: 1 << 20,
-			ShardSplit: &datapb.ShardSplitTaskInfo{CollectionId: 1, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
+			ShardSplit: &datapb.HashSplitRouting{TaskId: 1, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
 				NewShardModulus: 2, TargetResidues: map[string]*datapb.Uint32List{"left": {Values: []uint32{0}}, "right": {Values: []uint32{1}}}},
 		}
 		status, err := s.node.CompactionV2(s.ctx, plan)

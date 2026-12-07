@@ -98,11 +98,11 @@ func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTa
 			return err
 		}
 		currentImage := splitBaseImage(c)
-		if !proto.Equal(currentImage, t.GetBaseRoutingImage()) && !proto.Equal(splitWireImage(currentImage), image) {
+		if !proto.Equal(currentImage, t.GetBaseRoutingImage()) && !proto.Equal(currentImage, image) {
 			return merr.WrapErrDataIntegrityMsg("collection %d routing changed while preparing split %d", coll, id)
 		}
 		msg = message.NewPrepareSplitMessageBuilderV2().WithHeader(&message.PrepareSplitMessageHeader{CollectionId: coll, SplitTaskId: id, SourceVchannel: src, TargetVchannels: targets}).
-			WithBody(&message.PrepareSplitMessageBody{Schema: c.Schema, PartitionIds: c.Partitions, RoutingPostImage: image, BaseRoutingImage: splitWireImage(t.GetBaseRoutingImage()), ReplicateTopologyVersion: t.GetReplicateTopologyVersion()}).
+			WithBody(&message.PrepareSplitMessageBody{Schema: c.Schema, PartitionIds: c.Partitions, RoutingPostImage: image, BaseRoutingImage: t.GetBaseRoutingImage(), ReplicateTopologyVersion: t.GetReplicateTopologyVersion()}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
 	case datapb.ShardSplitTaskState_ShardSplitActivating:
 		msg = message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{CollectionId: coll, SplitTaskId: id, SourceVchannel: src, TargetVchannels: targets, FenceTimeTick: t.GetFenceTimeTick()}).
@@ -295,7 +295,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err != nil {
 				return err
 			}
-			n, err := newSplitTask(h.GetSplitTaskId(), h.GetCollectionId(), h.GetSourceVchannel(), h.GetTargetVchannels(), baseFromSplitWire(b.GetBaseRoutingImage()))
+			n, err := newSplitTask(h.GetSplitTaskId(), h.GetCollectionId(), h.GetSourceVchannel(), h.GetTargetVchannels(), b.GetBaseRoutingImage())
 			if err != nil {
 				return err
 			}

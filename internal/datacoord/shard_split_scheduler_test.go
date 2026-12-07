@@ -18,12 +18,12 @@ package datacoord
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -411,7 +411,7 @@ func TestShardSplitSyncingDrainsImportsAndResidual(t *testing.T) {
 	s.meta.StreamingNodeCatalog = wal
 	probe := &recoveryProbe{source: task.SourceVchannel, tick: 50}
 	fail := errors.New("local flush unavailable")
-	var flushErr error = fail
+	flushErr := fail
 	flush := mockey.Mock((*ddl.Callbacks).StartLocalFlushBroadcast).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
 		return probe, flushErr
 	}).Build()
@@ -566,7 +566,9 @@ func TestSplitPreflushBakesOnlyTheAcknowledgedSourceBatch(t *testing.T) {
 	require.Equal(t, []int64{102}, job.GetInputSegments())
 	require.Equal(t, task.TargetVchannels[0], job.GetSplitTargetVchannel())
 	require.EqualValues(t, 50, job.GetPos().GetTimestamp())
-	require.Zero(t, job.GetShardSplit().GetFenceTimeTick())
+	require.EqualValues(t, 1, job.GetSplitPreflushCount())
+	require.EqualValues(t, 50, job.GetSplitPreflushTimeTick())
+	require.Zero(t, job.GetSplitFenceTimeTick())
 	require.NoError(t, s.compactionTaskMeta.SaveCompactionTask(ctx, job))
 	step()
 	require.Len(t, queue.jobs, 1)

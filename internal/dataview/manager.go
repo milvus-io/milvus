@@ -71,6 +71,7 @@ type Option func(*managerOptions)
 type managerOptions struct {
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
+	retainedSplitVersion      func(context.Context, int64) (*viewpb.DataVersion, error)
 	listedViews               []*viewpb.DataViewOfCollection
 	hasListedViews            bool
 	recoveryConcurrency       int
@@ -89,7 +90,7 @@ func WithFrontierProjector(project FrontierProjector) Option {
 }
 
 func WithRetainedSplitVersion(get func(context.Context, int64) (*viewpb.DataVersion, error)) Option {
-	return func(m *dataViewManager) { m.retainedSplitVersion = get }
+	return func(o *managerOptions) { o.retainedSplitVersion = get }
 }
 
 func WithPendingTransformProjector(project PendingTransformProjector) Option {
@@ -329,6 +330,7 @@ func newSizedManager(ctx context.Context, catalog Catalog, project Projector, co
 
 		frontierProjector:         opts.frontierProjector,
 		pendingTransformProjector: opts.pendingTransformProjector,
+		retainedSplitVersion:      opts.retainedSplitVersion,
 	}
 	m.queue = newDataViewRecomputeQueue(m)
 	return m
