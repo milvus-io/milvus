@@ -2141,6 +2141,9 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 	it.schema = schema
 	it.schemaVersion = schema.Version
+	if err := validateUpsertNamespace(it.req.Namespace, schema.CollectionSchema); err != nil {
+		return err
+	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
 		return err
 	}

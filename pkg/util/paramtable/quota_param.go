@@ -1522,9 +1522,10 @@ broker envelope.`,
 		DefaultValue: "16777216", // 16 MiB, the unit is byte
 		Doc: `maximum protobuf size of each Proxy-side materialized delete message, in bytes,
 for both delete and upsert tombstones; -1 means no limit. The check runs after
-primary keys and timestamps are materialized and routed to a vchannel. It does
-not include later streaming-message properties, encryption expansion, chunk
-markers, or the broker envelope.`,
+primary keys and Proxy timestamps are routed to a vchannel. Upsert splits delete
+effects within one logical message and checks their expanded DeleteRequest size
+before allInsertedKeys compaction. The limit excludes later streaming-message
+properties, encryption expansion, chunk markers, or the broker envelope.`,
 		Export: true,
 	}
 	p.MaxDeleteSize.Init(base.mgr)

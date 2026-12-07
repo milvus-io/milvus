@@ -525,7 +525,7 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		before := proto.Clone(cached)
 		_, err := writer.FlushInsertBuffer(context.Background(), pack)
 		require.NoError(t, err)
-		_, stats, err := buildGrowingInsertData(schema, pack)
+		_, stats, err := buildGrowingInsertData(t.Context(), schema, pack)
 		require.NoError(t, err)
 		require.NotNil(t, stats[102])
 		require.True(t, proto.Equal(before, cached), "persistence retries cannot modify the cached raw Body")
@@ -557,7 +557,7 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		mockey.PatchConvey("no function execution for materialized WAL", t, func() {
 			patch := mockey.Mock((*function.FunctionRunnerLocalStore).FillEmbeddingData).
 				Return(merr.WrapErrServiceInternalMsg("must not execute again")).Build()
-			data, _, err := buildGrowingInsertData(schema, packFor())
+			data, _, err := buildGrowingInsertData(t.Context(), schema, packFor())
 			require.NoError(t, err)
 			require.Equal(t, expected, data[0].Data[102].(*storage.SparseFloatVectorFieldData).Contents)
 			require.Zero(t, patch.Times())
