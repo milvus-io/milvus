@@ -133,7 +133,7 @@ func TestDiskReservationUntilSample(t *testing.T) {
 	loader.refreshDiskUsage(func(string) (int64, error) { return 0, scanErr })
 	_, err = request(3, 2*chunk)
 	require.ErrorIs(t, err, scanErr)
-	require.EqualValues(t, chunk, loader.pendingDiskBytes)
+	require.EqualValues(t, chunk, loader.pendingDiskReservationBytes)
 
 	// The scan covers the first load but has already visited the second load's directory.
 	loader.refreshDiskUsage(func(string) (int64, error) {

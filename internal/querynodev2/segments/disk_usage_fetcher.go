@@ -53,14 +53,14 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
 	d := loader.duf
 	loader.mut.Lock()
-	covered := loader.pendingDiskBytes
+	covered := loader.pendingDiskReservationBytes
 	loader.mut.Unlock()
 
 	diskUsage, err := measure(d.path)
 	loader.mut.Lock()
 	if err == nil {
 		d.usage.Store(diskUsage)
-		loader.pendingDiskBytes -= covered
+		loader.pendingDiskReservationBytes -= covered
 	}
 	d.err.Store(err)
 	loader.mut.Unlock()

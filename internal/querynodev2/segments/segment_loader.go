@@ -199,11 +199,11 @@ type segmentLoader struct {
 	// The channel will be closed as the segment loaded
 	loadingSegments *typeutil.ConcurrentMap[int64, *loadResult]
 
-	mut                       sync.Mutex // guards committedResource and pendingDiskBytes
-	pendingDiskBytes          uint64     // released reservations awaiting a covering disk scan
-	committedResource         LoadResource
-	committedLogicalResource  LoadResource
-	committedResourceNotifier *syncutil.VersionedNotifier
+	mut                         sync.Mutex // guards committedResource and pendingDiskReservationBytes
+	pendingDiskReservationBytes uint64     // released reservations awaiting a covering disk scan
+	committedResource           LoadResource
+	committedLogicalResource    LoadResource
+	committedResourceNotifier   *syncutil.VersionedNotifier
 
 	duf *diskUsageFetcher
 }
@@ -512,7 +512,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	if err != nil {
 		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
 	}
-	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskBytes
+	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskReservationBytes
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
 	result := requestResourceResult{
@@ -573,7 +573,7 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	resource := requestResourceResult.Resource
 	loader.mut.Lock()
 	loader.committedResource.Sub(resource)
-	loader.pendingDiskBytes += resource.DiskSize
+	loader.pendingDiskReservationBytes += resource.DiskSize
 	loader.mut.Unlock()
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
