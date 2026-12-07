@@ -644,22 +644,36 @@ func TestNewAzureClientWITakesPriorityOverSPN(t *testing.T) {
 	assert.NotContains(t, err.Error(), "SPN authentication requires")
 }
 
-func TestIsAccessDeniedError(t *testing.T) {
+func startMockIAMServer(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var credentialCalls atomic.Int32
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
+			credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}))
+	t.Cleanup(iam.Close)
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+	return &credentialCalls
+}
+
+func TestIsAccessDeniedResponse(t *testing.T) {
 	tests := []struct {
-		name string
-		err  error
-		want bool
+		name     string
+		response minio.ErrorResponse
+		want     bool
 	}{
-		{name: "nil", err: nil, want: false},
-		{name: "non_minio_error", err: errors.New("boom"), want: false},
-		{name: "http_403", err: minio.ErrorResponse{StatusCode: http.StatusForbidden}, want: true},
-		{name: "code_access_denied", err: minio.ErrorResponse{StatusCode: http.StatusBadRequest, Code: "AccessDenied"}, want: true},
-		{name: "wrapped_403", err: errors.Wrap(minio.ErrorResponse{StatusCode: http.StatusForbidden, Code: "AccessDenied"}, "head bucket"), want: true},
-		{name: "http_500", err: minio.ErrorResponse{StatusCode: http.StatusInternalServerError, Code: "InternalError"}, want: false},
+		{name: "empty", response: minio.ErrorResponse{}, want: false},
+		{name: "http_403", response: minio.ErrorResponse{StatusCode: http.StatusForbidden}, want: true},
+		{name: "code_access_denied", response: minio.ErrorResponse{StatusCode: http.StatusBadRequest, Code: "AccessDenied"}, want: true},
+		{name: "http_500", response: minio.ErrorResponse{StatusCode: http.StatusInternalServerError, Code: "InternalError"}, want: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, isAccessDeniedError(tc.err))
+			assert.Equal(t, tc.want, isAccessDeniedResponse(tc.response))
 		})
 	}
 }
@@ -686,17 +700,7 @@ func TestNewMinioClientBucketRetry(t *testing.T) {
 			CheckBucketRetryAttempts, minio.MaxRetry = tc.attempts, 1
 			t.Cleanup(func() { CheckBucketRetryAttempts, minio.MaxRetry = origAttempts, origMaxRetry })
 
-			var credentialCalls atomic.Int32
-			iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
-					credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
-			}))
-			defer iam.Close()
-			t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
-			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
-			t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
-			t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
-			t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+			credentialCalls := startMockIAMServer(t)
 
 			type recordedRequest struct {
 				method        string
@@ -787,32 +791,12 @@ func TestNewMinioClientBucketRetry(t *testing.T) {
 	}
 }
 
-func TestNewMinioClientBucketRetryRebuildFailureRecovers(t *testing.T) {
-	origAttempts, origMaxRetry := CheckBucketRetryAttempts, minio.MaxRetry
-	CheckBucketRetryAttempts, minio.MaxRetry = 3, 1
-	t.Cleanup(func() { CheckBucketRetryAttempts, minio.MaxRetry = origAttempts, origMaxRetry })
+func TestInitMinioClientWithBucketCheckRebuildFailureRecovers(t *testing.T) {
+	origMaxRetry := minio.MaxRetry
+	minio.MaxRetry = 1
+	t.Cleanup(func() { minio.MaxRetry = origMaxRetry })
 
-	origTransport := minio.DefaultTransport
-	var transportCalls atomic.Int32
-	minio.DefaultTransport = func(secure bool) (*http.Transport, error) {
-		if transportCalls.Add(1) == 2 {
-			return nil, errors.New("transient transport build failure")
-		}
-		return origTransport(secure)
-	}
-	t.Cleanup(func() { minio.DefaultTransport = origTransport })
-
-	var credentialCalls atomic.Int32
-	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
-			credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
-	}))
-	defer iam.Close()
-	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
-	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
-	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
-	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
-	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+	credentialCalls := startMockIAMServer(t)
 
 	var s3Calls atomic.Int32
 	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -824,15 +808,26 @@ func TestNewMinioClientBucketRetryRebuildFailureRecovers(t *testing.T) {
 	}))
 	defer s3.Close()
 
-	client, err := NewMinioClient(context.Background(), &Config{
+	cfg := &Config{
 		Address:    strings.TrimPrefix(s3.URL, "http://"),
 		BucketName: "bucket",
 		Region:     "us-east-1",
 		UseIAM:     true,
+	}
+	var buildCalls atomic.Int32
+	client, err := InitMinioClientWithBucketCheck(context.Background(), MinioBucketCheckOptions{
+		BucketName:    cfg.BucketName,
+		UseIAM:        true,
+		RetryAttempts: 3,
+	}, func() (*minio.Client, *http.Transport, error) {
+		if buildCalls.Add(1) == 2 {
+			return nil, nil, errors.New("transient rebuild failure")
+		}
+		return buildMinioClient(cfg, ResolveCloudProvider(cfg), 0)
 	})
 	require.NoError(t, err)
 	require.NotNil(t, client)
-	assert.EqualValues(t, 3, transportCalls.Load())
+	assert.EqualValues(t, 3, buildCalls.Load())
 	assert.EqualValues(t, 2, credentialCalls.Load())
 	assert.EqualValues(t, 2, s3Calls.Load())
 }

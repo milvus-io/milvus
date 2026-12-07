@@ -32,6 +32,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
+// MinioBucketCheckOptions configures startup bucket verification and IAM 403 client rebuilds.
+type MinioBucketCheckOptions struct {
+	BucketName    string
+	CreateBucket  bool
+	UseIAM        bool
+	RetryAttempts uint
+}
+
 const (
 	CloudProviderGCP       = "gcp"
 	CloudProviderGCPNative = "gcpnative"
@@ -85,27 +93,50 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 	}
 
 	provider := ResolveCloudProvider(c)
-	client, tr, err := buildMinioClient(c, provider, minVer)
+	build := func() (*minio.Client, *http.Transport, error) {
+		return buildMinioClient(c, provider, minVer)
+	}
+	if c.SkipBucketCheck {
+		client, _, err := build()
+		return client, err
+	}
+	return InitMinioClientWithBucketCheck(ctx, MinioBucketCheckOptions{
+		BucketName:    c.BucketName,
+		CreateBucket:  c.CreateBucket,
+		UseIAM:        c.UseIAM,
+		RetryAttempts: CheckBucketRetryAttempts,
+	}, build)
+}
+
+// InitMinioClientWithBucketCheck builds a MinIO client, verifies or creates the target bucket
+// with retries, and rebuilds the client after backoff when IAM requests fail with HTTP 403.
+func InitMinioClientWithBucketCheck(
+	ctx context.Context,
+	opts MinioBucketCheckOptions,
+	build func() (*minio.Client, *http.Transport, error),
+) (*minio.Client, error) {
+	if opts.BucketName == "" {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid empty bucket name")
+	}
+	client, tr, err := build()
 	if err != nil {
 		return nil, err
 	}
-	if c.SkipBucketCheck {
-		return client, nil
-	}
 
-	needRebuild := false
 	handleBucketErr := func(message string, err error) error {
-		needRebuild = c.UseIAM && isAccessDeniedError(err)
-		if needRebuild {
+		var response minio.ErrorResponse
+		hasResponse := errors.As(err, &response)
+		rebuild := opts.UseIAM && hasResponse && isAccessDeniedResponse(response)
+		if rebuild {
 			tr.CloseIdleConnections()
+			client, tr = nil, nil
 		}
 		fields := []mlog.Field{
-			mlog.String("bucket", c.BucketName),
+			mlog.String("bucket", opts.BucketName),
 			mlog.Err(err),
-			mlog.Bool("rebuildClient", needRebuild),
+			mlog.Bool("rebuildClient", rebuild),
 		}
-		var response minio.ErrorResponse
-		if errors.As(err, &response) {
+		if hasResponse {
 			fields = append(fields,
 				mlog.Int("statusCode", response.StatusCode),
 				mlog.String("errorCode", response.Code),
@@ -118,34 +149,35 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 	}
 
 	checkBucketFn := func() error {
-		if needRebuild {
+		if client == nil {
 			// Rebuild after retry.Do backoff so IAM propagation can settle before re-fetching credentials.
-			nextClient, nextTransport, err := buildMinioClient(c, provider, minVer)
+			nextClient, nextTransport, err := build()
 			if err != nil {
-				mlog.Warn(ctx, "failed to rebuild minio client", mlog.String("bucket", c.BucketName), mlog.Err(err))
+				mlog.Warn(ctx, "failed to rebuild minio client", mlog.String("bucket", opts.BucketName), mlog.Err(err))
 				return err
 			}
 			client, tr = nextClient, nextTransport
-			needRebuild = false
 		}
-		exists, err := client.BucketExists(ctx, c.BucketName)
+		exists, err := client.BucketExists(ctx, opts.BucketName)
 		if err != nil {
 			return handleBucketErr("failed to check blob bucket exist", err)
 		}
 		if exists {
 			return nil
 		}
-		if !c.CreateBucket {
-			return merr.WrapErrParameterInvalidMsg("bucket %s not Existed", c.BucketName)
+		if !opts.CreateBucket {
+			return merr.WrapErrParameterInvalidMsg("bucket %s not Existed", opts.BucketName)
 		}
-		mlog.Info(ctx, "blob bucket not exist, create bucket.", mlog.String("bucket name", c.BucketName))
-		if err := client.MakeBucket(ctx, c.BucketName, minio.MakeBucketOptions{}); err != nil {
+		mlog.Info(ctx, "blob bucket not exist, create bucket.", mlog.String("bucket name", opts.BucketName))
+		if err := client.MakeBucket(ctx, opts.BucketName, minio.MakeBucketOptions{}); err != nil {
 			return handleBucketErr("failed to create blob bucket", err)
 		}
 		return nil
 	}
-	if err := retry.Do(ctx, checkBucketFn, retry.Attempts(CheckBucketRetryAttempts)); err != nil {
-		tr.CloseIdleConnections()
+	if err := retry.Do(ctx, checkBucketFn, retry.Attempts(opts.RetryAttempts)); err != nil {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
 		return nil, err
 	}
 	return client, nil
@@ -203,9 +235,6 @@ func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client,
 		return nil, nil, err
 	}
 	if minVer != 0 {
-		if tr.TLSClientConfig == nil {
-			tr.TLSClientConfig = &tls.Config{}
-		}
 		tr.TLSClientConfig.MinVersion = minVer
 	}
 
@@ -223,9 +252,8 @@ func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client,
 	return client, tr, nil
 }
 
-func isAccessDeniedError(err error) bool {
-	var response minio.ErrorResponse
-	return errors.As(err, &response) && (response.StatusCode == http.StatusForbidden || response.Code == "AccessDenied")
+func isAccessDeniedResponse(response minio.ErrorResponse) bool {
+	return response.StatusCode == http.StatusForbidden || response.Code == "AccessDenied"
 }
 
 func NewAzureObjectStorageClient(ctx context.Context, c *Config) (*service.Client, error) {
