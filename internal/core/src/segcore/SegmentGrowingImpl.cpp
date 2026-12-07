@@ -4267,6 +4267,10 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
+    load_group_futures.reserve(column_groups->size());
+    // Group tasks borrow this segment; finish them before propagating any error.
+    auto futures_guard = folly::makeGuard(
+        [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
     for (int64_t i = 0; i < column_groups->size(); ++i) {
         if (!group_has_live_field(i)) {
             LOG_INFO(
