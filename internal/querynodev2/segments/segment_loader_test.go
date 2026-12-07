@@ -99,6 +99,57 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 	}
 }
 
+func TestDiskReservationUntilSample(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	usage := &ResourceUsage{DiskSize: chunk}
+	loader := newResourceTestLoader(t, false, usage)
+	loader.duf.ctx = ctx
+	request := func(segmentID int64, size uint64) (requestResourceResult, error) {
+		usage.DiskSize = size
+		return loader.requestResource(ctx, &querypb.SegmentLoadInfo{SegmentID: segmentID})
+	}
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 3*chunk
+	loader.duf.usage.Store(sampled)
+
+	first, err := request(1, chunk)
+	require.NoError(t, err)
+	second, err := request(2, chunk)
+	require.NoError(t, err)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	loader.freeRequestResource(first)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+
+	scanErr := errors.New("disk scan failed")
+	loader.refreshDiskUsage(func(string) (int64, error) { return 0, scanErr })
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, chunk, loader.pendingDiskBytes)
+
+	// The scan covers the first load but has already visited the second load's directory.
+	loader.refreshDiskUsage(func(string) (int64, error) {
+		loader.freeRequestResource(second)
+		return sampled + chunk, nil
+	})
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	// A subsequent scan can now replace the second reservation with measured usage.
+	loader.refreshDiskUsage(func(string) (int64, error) { return sampled + chunk, nil })
+	retry, err := request(3, 2*chunk)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*chunk, retry.Resource.DiskSize)
+}
+
 func TestGetLocalDiskUsage(t *testing.T) {
 	duf := &diskUsageFetcher{
 		usage: atomic.NewInt64(0),
@@ -2639,7 +2690,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
 	suite.NoError(err)
@@ -2674,7 +2725,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	// Set memory threshold to 80%
 	paramtable.Get().Save("queryNode.overloadedMemoryThresholdPercentage", "0.8")
