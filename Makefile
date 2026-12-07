@@ -160,6 +160,7 @@ endif
 
 # All Go artifacts loaded into the same process must use the same snapshot.
 # Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
+override GO_FIPS_SNAPSHOT := v1.0.0
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 ifneq ($(filter rpm,$(MAKECMDGOALS)),)
 $(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
@@ -167,7 +168,7 @@ endif
 ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
 $(error FIPS build tags must not contain literal quote characters)
 endif
-	override GOFIPS140 := v1.0.0
+	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
 	# Go accepts whitespace-separated or comma-separated tags. Normalize custom
 	# lists before adding a required tag so the Go tool sees it as its own tag.
@@ -329,6 +330,10 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+ifeq ($(OS),Linux)
+	@echo "Compiling and linking the FIPS package tests"
+	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
+endif
 
 # Build various components locally.
 binlog:
