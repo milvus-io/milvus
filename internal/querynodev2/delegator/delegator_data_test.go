@@ -1491,7 +1491,7 @@ func (s *DelegatorDataSuite) checkSchemaFanoutAfter(advanceSharedSchema func(*sc
 		SegmentEntry{NodeID: workerID, SegmentID: 20},
 		SegmentEntry{NodeID: 4, SegmentID: 40},
 	)
-	s.delegator.distribution.MarkOfflineSegments(40)
+	s.delegator.distribution.MarkOfflineSegments(4, []int64{40})
 	remote := segments.NewCollectionManager()
 	s.Require().NoError(remote.PutOrRef(s.collectionID, s.delegator.collection.Schema(), nil, nil))
 	defer remote.Unref(s.collectionID, 1)
