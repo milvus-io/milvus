@@ -879,8 +879,8 @@ message ShardSplitTaskInfo {
   // Retain the published source view through all outstanding g0 reads and recovery.
   view.DataVersion source_dataview_version = 16;
   int64 secondary_wait_deadline_unix_millis = 17;
-  // Immutable pre-Prepare projection. Only routing fields are populated.
-  etcd.CollectionInfo base_routing_image = 18;
+  // Immutable pre-Prepare routing projection.
+  etcd.SplitRoutingImage base_routing_image = 18;
   bool collection_dropping = 19;
   uint32 preflush_count = 20;
   // Original Fence appends require Issued under the source WAL exclusive lock.
@@ -904,6 +904,17 @@ message ShardSplitAdoptChunk {
 message ShardSplitSegmentBase {
   int32 data_version = 1;
   string manifest_path = 2;
+}
+
+// Immutable per-plan routing projection for HashSplitCompaction workers and
+// persisted CompactionTask records. Keeps compaction metadata decoupled from
+// mutable coordinator ShardSplitTaskInfo state.
+message HashSplitRouting {
+  int64 task_id = 1;
+  string source_vchannel = 2;
+  uint32 new_shard_modulus = 3;
+  repeated string target_vchannels = 4; // Ordinal order.
+  map<string, Uint32List> target_residues = 5;
 }
 
 enum CompactionType {
@@ -1014,7 +1025,7 @@ message CompactionPlan {
   // The requesting DataCoord can commit schema-bump manifest deltas. Absent
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
-  ShardSplitTaskInfo shard_split = 33; // Immutable routing used by HashSplitCompaction.
+  HashSplitRouting shard_split = 33; // Immutable routing used by HashSplitCompaction.
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -2028,7 +2039,7 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
-  ShardSplitTaskInfo shard_split = 32; // Retain HashSplitCompaction routing across rescheduling.
+  HashSplitRouting shard_split = 32; // Retain HashSplitCompaction routing across rescheduling.
 }
 
 message PartitionStatsInfo {

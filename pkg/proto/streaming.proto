@@ -876,6 +876,8 @@ message VChannelMeta {
     int64 recovery_version = 8;
     VChannelSplitState split = 9;
     IdempotencySeedRef idempotency_seed_ref = 10; // Cluster-local, survives target reassignments.
+    // Immutable target activation TimeTick; written once and preserved across consecutive splits.
+    uint64 split_genesis_time_tick = 11;
 }
 
 // Local WAL recovery state. Preparing targets and fenced/retired sources
@@ -887,7 +889,7 @@ message VChannelSplitState {
     repeated string target_vchannels = 4; // Local names in ordinal order.
     uint64 prepare_time_tick = 5;
     uint64 fence_time_tick = 6;
-    uint64 activate_time_tick = 7; // Per-channel genesis on a target, Strong-read fence on source.
+    uint64 activate_time_tick = 7; // Activation TimeTick for this split task; Strong-read fence on source.
     ShardSplitPreflushCheckpoint preflush = 8;
 }
 

@@ -211,6 +211,8 @@ message InsertMessageHeaderV2 {
     int64 collection_id = 1;
     repeated PartitionSegmentAssignment partitions = 2;
     optional int32 schema_version = 3;
+    optional uint32 split_target_ordinal = 4; // 0 or 1 in split-task order; absent on ordinary writes.
+    string split_target_vchannel = 5; // Local name; remap the ordinal on CDC replay.
 }
 
 // IdempotentInsertResult returns the original primary keys and request offsets.
@@ -276,6 +278,9 @@ message UpsertMessageHeader {
     // Total delete-key occurrences after resolving every effect's key source.
     // Zero means that the message has no delete effects.
     uint64 delete_rows = 4;
+
+    optional uint32 split_target_ordinal = 5; // 0 or 1 in split-task order; absent on ordinary writes.
+    string split_target_vchannel = 6; // Local name; remap the ordinal on CDC replay.
 }
 
 // InsertMessageBody carries only inserted rows. Insert V2 does not express deletes.
@@ -397,17 +402,6 @@ message ManualFlushMessageHeader {
     uint32 split_preflush_round = 5;
 }
 
-// Only routing fields belong in the image. Other collection properties can change
-// while a split is running. The three shard arrays are parallel in channel order.
-message SplitRoutingImage {
-    uint32 shard_modulus = 1;
-    uint32 next_vchannel_index = 2;
-    repeated string virtual_channel_names = 3;
-    repeated string physical_channel_names = 4;
-    repeated etcd.CollectionShardInfo shard_infos = 5;
-    etcd.PublishedShardTopology published_shard_topology = 6;
-}
-
 message PrepareSplitMessageHeader {
     int64 collection_id = 1;
     int64 split_task_id = 2;
@@ -419,7 +413,7 @@ message PrepareSplitMessageHeader {
 message PrepareSplitMessageBody {
     schema.CollectionSchema schema = 1;
     repeated int64 partition_ids = 2;
-    SplitRoutingImage routing_post_image = 3;
+    etcd.SplitRoutingImage routing_post_image = 3;
 }
 
 message AbortSplitMessageHeader {
@@ -431,7 +425,7 @@ message AbortSplitMessageHeader {
 }
 
 message AbortSplitMessageBody {
-    SplitRoutingImage routing_rollback_image = 1;
+    etcd.SplitRoutingImage routing_rollback_image = 1;
 }
 
 message FenceSplitMessageHeader {
@@ -453,7 +447,7 @@ message ActivateSplitMessageHeader {
 }
 
 message ActivateSplitMessageBody {
-    SplitRoutingImage routing_post_image = 1;
+    etcd.SplitRoutingImage routing_post_image = 1;
 }
 
 message RetireSplitShardMessageHeader {
