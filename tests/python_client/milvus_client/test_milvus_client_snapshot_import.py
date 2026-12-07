@@ -2636,7 +2636,6 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             self._assert_rows(client, target, expected)
             self._assert_lifecycle_search(client, target, expected)
             self._reload_lifecycle_target(client, target, expected, before)
-            self._retain_import_resources = True
             previous = self._wait_for_import(url, job_id, db_name, expected_state=terminal)
             self._retain_import_resources = previous["state"] not in ("Completed", "Failed")
             assert previous["state"] == terminal, previous
