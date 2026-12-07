@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
+	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -3113,6 +3114,91 @@ func (suite *ServiceSuite) TestValidateAnalyzer() {
 		suite.Require().NoError(err)
 		suite.Require().NotEqual(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	})
+}
+
+type gatedChannelPipelineManager struct {
+	pipeline.Manager
+	beforeAdd func() error
+}
+
+func (m *gatedChannelPipelineManager) Add(collectionID int64, channel string) (pipeline.Pipeline, error) {
+	if err := m.beforeAdd(); err != nil {
+		return nil, err
+	}
+	return m.Manager.Add(collectionID, channel)
+}
+
+func (suite *ServiceSuite) channelWatchRequest(version int64) *querypb.WatchDmChannelsRequest {
+	schema := mock_segcore.GenTestCollectionSchema(suite.collectionName, schemapb.DataType_Int64, false)
+	return &querypb.WatchDmChannelsRequest{
+		CollectionID: suite.collectionID,
+		PartitionIDs: suite.partitionIDs,
+		Version:      version,
+		Infos: []*datapb.VchannelInfo{{
+			CollectionID: suite.collectionID,
+			ChannelName:  suite.vchannel,
+			SeekPosition: suite.position,
+		}},
+		Schema: schema,
+		LoadMeta: &querypb.LoadMetaInfo{
+			LoadType:     querypb.LoadType_LoadCollection,
+			CollectionID: suite.collectionID,
+			PartitionIDs: suite.partitionIDs,
+			MetricType:   defaultMetricType,
+		},
+		IndexInfoList: mock_segcore.GenTestIndexInfoList(suite.collectionID, schema),
+	}
+}
+
+func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
+	interval := &paramtable.Get().QueryNodeCfg.CleanExcludeSegInterval
+	previous := interval.SwapTempValue("1")
+	defer interval.SwapTempValue(previous)
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return 0, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := suite.node.pipelineManager
+	suite.node.pipelineManager = &gatedChannelPipelineManager{
+		Manager: manager,
+		beforeAdd: func() error {
+			select {
+			case <-started:
+				cancel()
+			case <-time.After(10 * time.Second):
+				suite.T().Fatal("watch did not start tombstone maintenance")
+			}
+			return nil
+		},
+	}
+	const retiredID = int64(901)
+	first := suite.channelWatchRequest(100)
+	first.Infos[0].DroppedSegmentIds = []int64{retiredID}
+	status, err := suite.node.WatchDmChannels(ctx, first)
+	suite.Require().Error(merr.CheckRPCCall(status, err))
+	select {
+	case <-stopped:
+	default:
+		suite.T().Fatal("watch returned before stopping its tombstone worker")
+	}
+
+	suite.node.pipelineManager = manager
+	suite.node.SetTimestampAllocator(func(context.Context) (uint64, error) { return 1000, nil })
+	status, err = suite.node.WatchDmChannels(context.Background(), suite.channelWatchRequest(200))
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	current, found := suite.node.delegators.Get(suite.vchannel)
+	suite.Require().True(found)
+	suite.True(current.VerifyExcludedSegments(retiredID, 2000))
 }
 
 func TestQueryNodeService(t *testing.T) {

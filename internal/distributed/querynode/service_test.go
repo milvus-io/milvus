@@ -20,7 +20,9 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
+	mix "github.com/milvus-io/milvus/internal/distributed/mixcoord/client"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
@@ -340,4 +343,41 @@ func Test_Run(t *testing.T) {
 
 	err = server.Stop()
 	assert.Error(t, err)
+}
+
+func TestInitMixCoord(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server, err := NewServer(ctx, nil)
+	assert.NoError(t, err)
+
+	mockMixCoord := mocks.NewMockMixCoordClient(t)
+	mockMixCoord.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(&milvuspb.ComponentStates{
+		State:  &milvuspb.ComponentInfo{StateCode: commonpb.StateCode_Healthy},
+		Status: merr.Success(),
+	}, nil).Once()
+	mockMixCoord.EXPECT().Close().Return(nil).Once()
+
+	newClientAttempts := 0
+	mockNewClient := mockey.Mock(mix.NewClient).To(func(ctx context.Context) (types.MixCoordClient, error) {
+		newClientAttempts++
+		if newClientAttempts == 1 {
+			return nil, errors.New("transient dial error")
+		}
+		return mockMixCoord, nil
+	}).Build()
+	defer mockNewClient.UnPatch()
+
+	server.initMixCoord()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	got, err := server.mixCoord.GetWithContext(waitCtx)
+	assert.NoError(t, err)
+	assert.Equal(t, mockMixCoord, got)
+
+	mockQN := mocks.NewMockQueryNode(t)
+	mockQN.EXPECT().Stop().Return(nil).Once()
+	server.querynode = mockQN
+	assert.NoError(t, server.Stop())
 }
