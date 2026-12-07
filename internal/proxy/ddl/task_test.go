@@ -52,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1099,6 +1100,12 @@ func TestAddCollectionStructFieldTaskPreExecute(t *testing.T) {
 				DataType:     schemapb.DataType_Int64,
 				IsPrimaryKey: true,
 			},
+			{
+				FieldID:    101,
+				Name:       "vec",
+				DataType:   schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
 		},
 	}
 	structField := newAddStructFieldSchema("profile")
@@ -1141,12 +1148,25 @@ func TestValidateAddStructFieldRequest(t *testing.T) {
 				Name:     "pk",
 				DataType: schemapb.DataType_Int64,
 			},
+			{
+				FieldID:    101,
+				Name:       "vec",
+				DataType:   schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
 		},
 	}
 
 	t.Run("valid", func(t *testing.T) {
 		err := validateAddStructFieldRequest(proto.Clone(baseSchema).(*schemapb.CollectionSchema), newAddStructFieldSchema("profile"))
 		require.NoError(t, err)
+	})
+
+	t.Run("vector sub-field on a collection without vector field", func(t *testing.T) {
+		schema := proto.Clone(baseSchema).(*schemapb.CollectionSchema)
+		schema.Fields = schema.Fields[:1]
+		// A collection without a vector field may gain one through a struct sub-field.
+		require.NoError(t, validateAddStructFieldRequest(schema, newAddStructFieldSchema("profile")))
 	})
 
 	t.Run("struct must be nullable", func(t *testing.T) {
@@ -1423,8 +1443,13 @@ func TestCreateCollectionTask(t *testing.T) {
 		noVectorSchema, err := proto.Marshal(schema)
 		assert.NoError(t, err)
 		task.Schema = noVectorSchema
+		paramtable.Get().Save(paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key, "false")
 		err = task.PreExecute(ctx)
 		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "schema does not contain vector field")
+		paramtable.Get().Reset(paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key)
+		err = task.PreExecute(ctx)
+		assert.NoError(t, err)
 
 		task.CreateCollectionRequest = reqBackup
 
@@ -1785,6 +1810,52 @@ func TestCreateCollectionTask(t *testing.T) {
 	})
 }
 
+func TestCreateCollectionTaskMilvusTableStruct(t *testing.T) {
+	ctx := context.Background()
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Array, schemapb.DataType_ArrayOfVector} {
+		for _, elementNullable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/element_nullable=%t", dataType, elementNullable), func(t *testing.T) {
+				elementType := schemapb.DataType_Int64
+				params := []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}
+				if dataType == schemapb.DataType_ArrayOfVector {
+					elementType = schemapb.DataType_FloatVector
+					params = append(params, &commonpb.KeyValuePair{Key: common.DimKey, Value: "8"})
+				}
+				schema := &schemapb.CollectionSchema{
+					Name: "milvus_table_struct", ExternalSource: "s3://bucket/snapshot.json",
+					ExternalSpec: `{"format":"milvus-table","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+					Fields: []*schemapb.FieldSchema{
+						{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "pk"},
+						{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}},
+					},
+					StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+						Name: "items", ExternalField: "items", Nullable: true,
+						Fields: []*schemapb.FieldSchema{{
+							Name: "value", DataType: dataType, ElementType: elementType,
+							ElementNullable: elementNullable, TypeParams: params,
+						}},
+					}},
+				}
+				encoded, err := proto.Marshal(schema)
+				require.NoError(t, err)
+				task := &CreateCollectionTask{
+					ctx: ctx, Condition: NewTaskCondition(ctx),
+					CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: schema.Name, Schema: encoded, ShardsNum: 1},
+				}
+				require.NoError(t, task.OnEnqueue())
+				require.NoError(t, task.PreExecute(ctx))
+				resolved := &schemapb.CollectionSchema{}
+				require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+				child := resolved.StructArrayFields[0].Fields[0]
+				require.Equal(t, "items[value]", child.Name)
+				require.Equal(t, "items[value]", child.ExternalField)
+				require.Equal(t, elementNullable, child.ElementNullable)
+				require.True(t, child.Nullable)
+			})
+		}
+	}
+}
+
 func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 	mix := NewMixCoordMock()
 	ctx := context.Background()
@@ -1979,12 +2050,13 @@ func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("struct field forbidden", func(t *testing.T) {
+	t.Run("struct field supported", func(t *testing.T) {
 		schema := buildExternalSchema()
 		schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{
 			{
-				FieldID: 3,
-				Name:    "struct_array_field",
+				FieldID:       3,
+				Name:          "struct_array_field",
+				ExternalField: "struct_array_field",
 				Fields: []*schemapb.FieldSchema{
 					{
 						FieldID:     4,
@@ -2000,7 +2072,10 @@ func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 		}
 		task.Schema = marshal(schema)
 		err := task.PreExecute(ctx)
-		assert.Error(t, err)
+		require.NoError(t, err)
+		resolved := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+		require.Equal(t, "struct_array_field[nested_array]", resolved.GetStructArrayFields()[0].GetFields()[0].GetExternalField())
 	})
 }
 
@@ -3516,6 +3591,96 @@ func Test_loadCollectionTask_Execute(t *testing.T) {
 
 		err := lct.Execute(ctx)
 		assert.Error(t, err)
+	})
+}
+
+// A collection with no vector field has nothing that needs an index, so
+// DescribeIndex reporting no index must not fail the load. A collection with a
+// vector field keeps failing in that case.
+func Test_loadCollectionTask_NoVectorField(t *testing.T) {
+	metacache.MockPublishedSchemaForTest(t)
+	ctx := context.Background()
+	rc := NewMixCoordMock()
+	cache, err := initMetaCache(ctx, rc)
+	assert.NoError(t, err)
+
+	schemaWithoutVector := &schemapb.CollectionSchema{
+		Name: "no_vector",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32},
+		},
+	}
+	schemaWithVector := &schemapb.CollectionSchema{
+		Name: "with_vector",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}},
+		},
+	}
+	schemas := map[string]*schemapb.CollectionSchema{"no_vector": schemaWithoutVector, "with_vector": schemaWithVector}
+	rc.SetDescribeCollectionFunc(func(ctx context.Context, request *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+		return &milvuspb.DescribeCollectionResponse{
+			Status:         merr.Success(),
+			Schema:         schemas[request.GetCollectionName()],
+			CollectionID:   UniqueID(len(request.GetCollectionName())),
+			CollectionName: request.GetCollectionName(),
+		}, nil
+	})
+	rc.DescribeIndexFunc = func(ctx context.Context, request *indexpb.DescribeIndexRequest, opts ...grpc.CallOption) (*indexpb.DescribeIndexResponse, error) {
+		return &indexpb.DescribeIndexResponse{Status: merr.Status(merr.WrapErrIndexNotFound("none"))}, nil
+	}
+	rc.showPartitionsFunc = func(ctx context.Context, request *milvuspb.ShowPartitionsRequest) (*milvuspb.ShowPartitionsResponse, error) {
+		return &milvuspb.ShowPartitionsResponse{
+			Status:               merr.Success(),
+			PartitionNames:       []string{"_default"},
+			PartitionIDs:         []int64{1},
+			CreatedTimestamps:    []uint64{1},
+			CreatedUtcTimestamps: []uint64{1},
+		}, nil
+	}
+
+	newLoadTask := func(collectionName string) *LoadCollectionTask {
+		return &LoadCollectionTask{
+			LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_LoadCollection},
+				CollectionName: collectionName,
+				ReplicaNumber:  1,
+			},
+			ctx:      ctx,
+			mixCoord: rc,
+			baseTask: baseTask{MetaCache: cache},
+		}
+	}
+	newLoadPartitionsTask := func(collectionName string) *LoadPartitionsTask {
+		return &LoadPartitionsTask{
+			LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+				Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_LoadPartitions},
+				CollectionName: collectionName,
+				PartitionNames: []string{"_default"},
+				ReplicaNumber:  1,
+			},
+			ctx:      ctx,
+			mixCoord: rc,
+			baseTask: baseTask{MetaCache: cache},
+		}
+	}
+
+	t.Run("load collection without vector needs no index", func(t *testing.T) {
+		assert.NoError(t, newLoadTask("no_vector").Execute(ctx))
+	})
+	t.Run("load collection with vector still needs an index", func(t *testing.T) {
+		err := newLoadTask("with_vector").Execute(ctx)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
+	})
+	t.Run("load partitions without vector needs no index", func(t *testing.T) {
+		assert.NoError(t, newLoadPartitionsTask("no_vector").Execute(ctx))
+	})
+	t.Run("load partitions with vector still needs an index", func(t *testing.T) {
+		err := newLoadPartitionsTask("with_vector").Execute(ctx)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
 	})
 }
 
@@ -6106,7 +6271,7 @@ func TestCreateCollectionTaskRejectsStructSubFieldTextMatch(t *testing.T) {
 			mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{}, nil).Maybe()
 			collectionName := "TestCreateCollectionTaskRejectsStructSubFieldTextMatch" + funcutil.GenRandomStr()
 			schema := constructCollectionSchemaWithStructArrayField(collectionName, testStructArrayField, false)
-			schema.StructArrayFields[0].Fields[0].TypeParams = append(schema.StructArrayFields[0].Fields[0].TypeParams,
+			schema.StructArrayFields[0].Fields[1].TypeParams = append(schema.StructArrayFields[0].Fields[1].TypeParams,
 				&commonpb.KeyValuePair{Key: key, Value: "true"})
 			marshaledSchema, err := proto.Marshal(schema)
 			require.NoError(t, err)
@@ -6125,9 +6290,341 @@ func TestCreateCollectionTaskRejectsStructSubFieldTextMatch(t *testing.T) {
 			require.NoError(t, task.OnEnqueue())
 			err = task.PreExecute(ctx)
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, key+" is not supported on struct sub-field sub_text_array")
+			require.ErrorContains(t, err, key+" is not supported on struct sub-field sub_int_array")
 		})
 	}
+}
+
+func TestProxyStructTextMatchParamAdmission(t *testing.T) {
+	field := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
+	}
+	require.ErrorContains(t, ValidateField(field, &schemapb.CollectionSchema{}), "is reserved")
+	parent := &schemapb.StructArrayFieldSchema{Name: "reviews", Fields: []*schemapb.FieldSchema{field}}
+	require.ErrorContains(t, validateAddStructSubFieldProperties(parent), "is reserved")
+
+	// RejectStructSubFieldOriginParams still rejects provenance while
+	// ValidateStructSubFieldTextMatchMarker allows ArrayTextMatchKey="true" on
+	// VarChar struct children when enable_analyzer=true.
+	require.NoError(t, schemautil.RejectStructSubFieldOriginParams(field))
+	require.NoError(t, schemautil.ValidateStructSubFieldTextMatchMarker(field))
+
+	withoutAnalyzer := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+	}
+	err := schemautil.ValidateStructSubFieldTextMatchMarker(withoutAnalyzer)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+	disabledAnalyzer := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "false"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
+	}
+	err = schemautil.ValidateStructSubFieldTextMatchMarker(disabledAnalyzer)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+	bad := &schemapb.FieldSchema{
+		Name: "count", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+	}
+	require.ErrorContains(t, schemautil.ValidateStructSubFieldTextMatchMarker(bad), common.ArrayTextMatchKey)
+}
+
+// TestCreateCollectionTaskPreserveFieldIDs pins the proxy side of the
+// preserve_field_ids contract: the dynamic and namespace fields must match
+// schema flags and carry source field IDs only under preserve_field_ids=true,
+// sub-fields use bare names, and text match on stored sub-fields is accepted
+// for a restore.
+func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
+	enableMaterializedView := &paramtable.Get().CommonCfg.EnableMaterializedView
+	previous := enableMaterializedView.SwapTempValue("true")
+	t.Cleanup(func() { enableMaterializedView.SwapTempValue(previous) })
+	ctx := context.Background()
+	preserve := []*commonpb.KeyValuePair{{Key: util.PreserveFieldIdsKey, Value: "true"}}
+	newTask := func(t *testing.T, schema *schemapb.CollectionSchema, properties []*commonpb.KeyValuePair) *CreateCollectionTask {
+		mockCache := NewMockCache(t)
+		mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{}, nil).Maybe()
+		marshaledSchema, err := proto.Marshal(schema)
+		require.NoError(t, err)
+		task := &CreateCollectionTask{
+			Condition: NewTaskCondition(ctx),
+			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
+				CollectionName: schema.GetName(),
+				Schema:         marshaledSchema,
+				ShardsNum:      common.DefaultShardsNum,
+				Properties:     properties,
+			},
+			ctx:      ctx,
+			mixCoord: NewMixCoordMock(),
+		}
+		task.MetaCache = mockCache
+		require.NoError(t, task.OnEnqueue())
+		return task
+	}
+	baseSchema := func() *schemapb.CollectionSchema {
+		schema := constructCollectionSchemaWithStructArrayField("TestCreateCollectionTaskPreserveFieldIDs"+funcutil.GenRandomStr(), testStructArrayField, false)
+		schema.EnableDynamicField = true
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID: 900, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true,
+		})
+		return schema
+	}
+
+	t.Run("dynamic field id is forwarded", func(t *testing.T) {
+		schema := baseSchema()
+		task := newTask(t, schema, preserve)
+		require.NoError(t, task.PreExecute(ctx))
+		forwarded := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
+		ids := make(map[string]int64)
+		for _, field := range forwarded.GetFields() {
+			ids[field.GetName()] = field.GetFieldID()
+		}
+		require.Equal(t, int64(900), ids[common.MetaFieldName])
+		for i, sub := range forwarded.GetStructArrayFields()[0].GetFields() {
+			source := schema.GetStructArrayFields()[0].GetFields()[i]
+			require.Equal(t, typeutil.ConcatStructFieldName(testStructArrayField, source.GetName()), sub.GetName())
+			require.Equal(t, source.GetFieldID(), sub.GetFieldID())
+		}
+	})
+
+	for _, mode := range []string{"", common.NamespaceModePartitionKey} {
+		for _, numPartitions := range []int64{0, 8} {
+			t.Run(fmt.Sprintf("namespace mode %q partitions %d", mode, numPartitions), func(t *testing.T) {
+				schema := baseSchema()
+				schema.EnableNamespace = true
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
+				})
+				properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
+					&commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"},
+					&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
+				task := newTask(t, schema, properties)
+				task.NumPartitions = numPartitions
+				require.NoError(t, task.PreExecute(ctx))
+				if numPartitions == 0 {
+					require.Equal(t, common.DefaultPartitionsWithPartitionKey, task.NumPartitions)
+				} else {
+					require.Equal(t, numPartitions, task.NumPartitions)
+				}
+				forwarded := &schemapb.CollectionSchema{}
+				require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
+				var forwardedNamespace *schemapb.FieldSchema
+				for _, field := range forwarded.GetFields() {
+					if field.GetName() == common.NamespaceFieldName {
+						forwardedNamespace = field
+					}
+				}
+				require.NotNil(t, forwardedNamespace)
+				require.Equal(t, int64(901), forwardedNamespace.GetFieldID())
+				require.True(t, forwardedNamespace.GetIsPartitionKey(),
+					"forwarded $namespace_id must carry IsPartitionKey=true so RootCoord preserves NumPartitions")
+			})
+		}
+	}
+
+	t.Run("system field stubs ignore extraneous caller role flags", func(t *testing.T) {
+		schema := baseSchema()
+		// A caller-supplied IsPartitionKey=true on $meta must not fool partition-key validation.
+		schema.Fields[len(schema.Fields)-1].IsPartitionKey = true
+		task := newTask(t, schema, preserve)
+		task.NumPartitions = 8
+		err := task.PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "num_partitions should only be specified with partition key field enabled")
+	})
+
+	for _, tc := range []struct {
+		name             string
+		enableNamespace  bool
+		omitNamespaceFld bool
+		mode             string
+		numPartitions    int64
+		userPartitionKey bool
+		wantError        string
+	}{
+		{name: "namespace disabled", wantError: "does not get a namespace field"},
+		{name: "partition namespace mode", enableNamespace: true, mode: common.NamespaceModePartition, wantError: "does not get a namespace field"},
+		{name: "missing namespace field in partition_key mode", enableNamespace: true, omitNamespaceFld: true, numPartitions: 8, wantError: "must include it: name $namespace_id"},
+		{name: "invalid namespace mode", enableNamespace: true, mode: "invalid", wantError: "invalid namespace.mode"},
+		{name: "negative partition count", enableNamespace: true, numPartitions: -1, wantError: "partitions should be greater than 0"},
+		{name: "excess partition count", enableNamespace: true, numPartitions: paramtable.Get().RootCoordCfg.MaxPartitionNum.GetAsInt64() + 1, wantError: "exceeds max configuration"},
+		{name: "explicit partition key conflicts", enableNamespace: true, userPartitionKey: true, wantError: "more than one partition key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := baseSchema()
+			schema.EnableNamespace = tc.enableNamespace
+			if !tc.omitNamespaceFld {
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
+				})
+			}
+			if tc.userPartitionKey {
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
+				})
+			}
+			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
+				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: tc.mode})
+			task := newTask(t, schema, properties)
+			task.NumPartitions = tc.numPartitions
+			err := task.PreExecute(ctx)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+
+	for _, mode := range []string{"", common.NamespaceModePartition} {
+		t.Run("without hidden namespace field "+mode, func(t *testing.T) {
+			schema := baseSchema()
+			schema.EnableNamespace = mode == common.NamespaceModePartition
+			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
+				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
+			require.NoError(t, newTask(t, schema, properties).PreExecute(ctx))
+			if !schema.EnableNamespace {
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
+				})
+				properties = append(properties, &commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"})
+				task := newTask(t, schema, properties)
+				task.NumPartitions = 8
+				require.NoError(t, task.PreExecute(ctx))
+			}
+		})
+	}
+
+	t.Run("dynamic field rejected without the property", func(t *testing.T) {
+		err := newTask(t, baseSchema(), nil).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "cannot explicitly set a field as a dynamic field")
+	})
+
+	t.Run("dynamic field missing when enabled", func(t *testing.T) {
+		schema := baseSchema()
+		schema.Fields = schema.Fields[:len(schema.Fields)-1]
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "must include the dynamic field: name $meta")
+	})
+
+	t.Run("dynamic field unexpected when disabled", func(t *testing.T) {
+		schema := baseSchema()
+		schema.EnableDynamicField = false
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "does not enable the dynamic field")
+	})
+
+	t.Run("dynamic field must be dynamic JSON", func(t *testing.T) {
+		schema := baseSchema()
+		schema.Fields[len(schema.Fields)-1].DataType = schemapb.DataType_VarChar
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "must have is_dynamic=true and data type JSON; only its field ID is used")
+	})
+
+	t.Run("stored sub-field name is rejected", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.Name = typeutil.ConcatStructFieldName(testStructArrayField, sub.GetName())
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrFieldInvalidName)
+	})
+
+	t.Run("preserve_field_ids keeps marked child and leaves unmarked legacy child unmarked", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		task := newTask(t, schema, preserve)
+		require.NoError(t, task.PreExecute(ctx))
+		forwarded := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
+		require.True(t, typeutil.IsTextMatchEnabled(forwarded.GetStructArrayFields()[0].GetFields()[0]))
+
+		unmarked := baseSchema()
+		unmarkedSub := unmarked.GetStructArrayFields()[0].GetFields()[0]
+		unmarkedSub.TypeParams = append(unmarkedSub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		unmarkedTask := newTask(t, unmarked, preserve)
+		require.NoError(t, unmarkedTask.PreExecute(ctx))
+		forwardedUnmarked := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(unmarkedTask.Schema, forwardedUnmarked))
+		require.False(t, typeutil.IsTextMatchEnabled(forwardedUnmarked.GetStructArrayFields()[0].GetFields()[0]))
+	})
+
+	t.Run("preserve_field_ids rejects invalid marked sub-field", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "requires enable_analyzer")
+	})
+
+	for _, tc := range []struct {
+		name       string
+		properties []*commonpb.KeyValuePair
+	}{
+		{name: "public create", properties: nil},
+		{name: "preserve_field_ids=true", properties: preserve},
+	} {
+		t.Run(tc.name+" rejects ArrayTextMatchKey without enable_analyzer=true", func(t *testing.T) {
+			noAnalyzer := constructCollectionSchemaWithStructArrayField("TestMarkerNoAnalyzer"+funcutil.GenRandomStr(), testStructArrayField, false)
+			sub := noAnalyzer.GetStructArrayFields()[0].GetFields()[0]
+			sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+			err := newTask(t, noAnalyzer, tc.properties).PreExecute(ctx)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+			disabled := constructCollectionSchemaWithStructArrayField("TestMarkerDisabledAnalyzer"+funcutil.GenRandomStr(), testStructArrayField, false)
+			disabledSub := disabled.GetStructArrayFields()[0].GetFields()[0]
+			disabledSub.TypeParams = append(disabledSub.TypeParams,
+				&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "false"},
+				&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+			err = newTask(t, disabled, tc.properties).PreExecute(ctx)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
+		})
+	}
+
+	t.Run("public create accepts ArrayTextMatchKey on VarChar child and still rejects StructSubFieldAddedKey", func(t *testing.T) {
+		schema := constructCollectionSchemaWithStructArrayField("TestPublicMarker"+funcutil.GenRandomStr(), testStructArrayField, false)
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		require.NoError(t, newTask(t, schema, nil).PreExecute(ctx))
+
+		originSchema := constructCollectionSchemaWithStructArrayField("TestPublicOrigin"+funcutil.GenRandomStr(), testStructArrayField, false)
+		originSub := originSchema.GetStructArrayFields()[0].GetFields()[0]
+		originSub.TypeParams = append(originSub.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+		err := newTask(t, originSchema, nil).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.StructSubFieldAddedKey)
+	})
+
+	t.Run("legacy enable_match without enable_analyzer allowed under preserve_field_ids", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, newTask(t, schema, preserve).PreExecute(ctx))
+	})
 }
 
 // TestCreateCollectionTaskWithStructArrayField tests creating collections with StructArrayField
@@ -6141,8 +6638,12 @@ func TestCreateCollectionTaskWithStructArrayField(t *testing.T) {
 	dbName := ""
 	collectionName := prefix + funcutil.GenRandomStr()
 
-	// Test with StructArrayField
+	// Enable text matching on the VarChar child before its name is canonicalized.
 	schema := constructCollectionSchemaWithStructArrayField(collectionName, testStructArrayField, false)
+	text := schema.StructArrayFields[0].Fields[0]
+	text.TypeParams = append(text.TypeParams,
+		&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+		&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
 	marshaledSchema, err := proto.Marshal(schema)
 	assert.NoError(t, err)
 
@@ -6185,6 +6686,7 @@ func TestCreateCollectionTaskWithStructArrayField(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("%s[sub_text_array]", testStructArrayField), subFields[0].Name)
 		assert.Equal(t, schemapb.DataType_Array, subFields[0].DataType)
 		assert.Equal(t, schemapb.DataType_VarChar, subFields[0].ElementType)
+		assert.False(t, typeutil.IsTextMatchEnabled(subFields[0]), "Proxy validates raw flags; RootCoord stamps admission before committing DDL")
 
 		// sub_int_array -> testStructArrayField[sub_int_array]
 		assert.Equal(t, fmt.Sprintf("%s[sub_int_array]", testStructArrayField), subFields[1].Name)
@@ -6624,6 +7126,31 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("scalar field on a collection without vector field", func(t *testing.T) {
+		schema := baseSchema()
+		schema.Fields = schema.Fields[:1]
+		newField := &schemapb.FieldSchema{
+			Name:     "new_field",
+			DataType: schemapb.DataType_Int64,
+			Nullable: true,
+		}
+		err := validateAddFieldRequest(schema, newField)
+		assert.NoError(t, err)
+	})
+
+	t.Run("vector field on a collection without vector field", func(t *testing.T) {
+		schema := baseSchema()
+		schema.Fields = schema.Fields[:1]
+		newField := &schemapb.FieldSchema{
+			Name:       "vec",
+			DataType:   schemapb.DataType_FloatVector,
+			Nullable:   true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "8"}},
+		}
+		// A collection without a vector field may gain one.
+		assert.NoError(t, validateAddFieldRequest(schema, newField))
+	})
+
 	t.Run("text field requires storage v3", func(t *testing.T) {
 		paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "false")
 		t.Cleanup(func() {
@@ -6962,11 +7489,14 @@ func TestAlterCollectionSchemaTask(t *testing.T) {
 						{Key: "max_length", Value: "65535"},
 					},
 				},
+				{FieldID: 102, DataType: schemapb.DataType_FloatVector, Name: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}},
 			},
 		},
 	}
 
-	// oldSchema matches the collection: has a varchar field "text" used as BM25 input.
+	// oldSchema matches the collection: has a varchar field "text" used as BM25 input,
+	// and a vector field, since a collection created without one cannot gain a
+	// vector-output function.
 	oldSchema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, DataType: schemapb.DataType_Int64, AutoID: true, Name: "ID", IsPrimaryKey: true},
@@ -6977,6 +7507,7 @@ func TestAlterCollectionSchemaTask(t *testing.T) {
 					{Key: "enable_analyzer", Value: "true"},
 				},
 			},
+			{FieldID: 102, DataType: schemapb.DataType_FloatVector, Name: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}},
 		},
 	}
 
@@ -7663,10 +8194,17 @@ func TestValidateDropField(t *testing.T) {
 		assert.Contains(t, err.Error(), "cannot drop primary key field")
 	})
 
-	t.Run("cannot drop the last vector field", func(t *testing.T) {
-		err := validateDropField(baseSchema, "vector")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot drop the last vector field")
+	t.Run("the last vector field may be dropped while collections without vector are enabled", func(t *testing.T) {
+		// "vector" is also a function output here, which is a separate rule; the
+		// last-vector rule itself no longer rejects the drop.
+		if err := validateDropField(baseSchema, "vector"); err != nil {
+			assert.NotContains(t, err.Error(), "cannot drop the last vector field")
+		}
+		withCollectionWithoutVectorDisabled(func() {
+			err := validateDropField(baseSchema, "vector")
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "cannot drop the last vector field")
+		})
 	})
 
 	t.Run("can drop vector field when multiple exist", func(t *testing.T) {
@@ -7801,6 +8339,26 @@ func TestValidateDropField(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("drop struct array field on a collection without vector field", func(t *testing.T) {
+		// No vector anywhere: removedVectors is 0 and the guard must not fire.
+		schema := &schemapb.CollectionSchema{
+			Name: "test_collection",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+			StructArrayFields: []*schemapb.StructArrayFieldSchema{
+				{
+					FieldID: 101, Name: "paragraphs",
+					Fields: []*schemapb.FieldSchema{
+						{FieldID: 102, Name: "para_text", DataType: schemapb.DataType_Array},
+					},
+				},
+			},
+		}
+		err := validateDropField(schema, "paragraphs")
+		assert.NoError(t, err)
+	})
+
 	t.Run("reject drop struct array field when it holds the only vector", func(t *testing.T) {
 		// The struct contains the only vector in the collection (an ArrayOfVector
 		// sub-field); dropping it would leave no vector field.
@@ -7819,9 +8377,12 @@ func TestValidateDropField(t *testing.T) {
 				},
 			},
 		}
-		err := validateDropField(schema, "paragraphs")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "would leave no vector field")
+		assert.NoError(t, validateDropField(schema, "paragraphs"))
+		withCollectionWithoutVectorDisabled(func() {
+			err := validateDropField(schema, "paragraphs")
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "would leave no vector field")
+		})
 	})
 
 	t.Run("reject drop struct array field with protected sub-field", func(t *testing.T) {
@@ -8280,6 +8841,32 @@ func TestAlterCollectionSchemaTask_StructSubFieldAdd(t *testing.T) {
 		assert.True(t, field.GetNullable())
 		assert.Equal(t, "profile[c]", field.GetName())
 	})
+	t.Run("stored text flags do not prevent adding a sibling", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		field := schema.StructArrayFields[0].Fields[0]
+		field.ElementType = schemapb.DataType_VarChar
+		field.TypeParams = append(field.TypeParams,
+			&commonpb.KeyValuePair{Key: common.MaxLengthKey, Value: "32"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, preExecute(schema, newField("profile[c]"), nil, ""))
+	})
+	t.Run("milvus table explicit mapping", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"milvus-table"}`
+		field := newField("profile[c]")
+		field.ExternalField = "profile[c]"
+		require.NoError(t, preExecute(schema, field, nil, ""))
+		assert.Equal(t, "profile[c]", field.GetExternalField())
+	})
+	t.Run("milvus table renamed child", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"milvus-table"}`
+		field := newField("profile[c]")
+		field.ExternalField = "profile[other]"
+		require.ErrorContains(t, preExecute(schema, field, nil, ""), "must map to")
+	})
 	t.Run("non nullable parent", func(t *testing.T) {
 		field := newField("profile[c]")
 		require.NoError(t, preExecute(structSubFieldDDLTestSchema(false), field, nil, ""))
@@ -8393,7 +8980,10 @@ func TestValidateDropStructSubField(t *testing.T) {
 	vector := proto.Clone(schema).(*schemapb.CollectionSchema)
 	vector.Fields = vector.Fields[:1]
 	vector.StructArrayFields[0].Fields[1].DataType = schemapb.DataType_ArrayOfVector
-	require.ErrorContains(t, validateDropField(vector, "profile[b]"), "cannot drop the last vector field")
+	require.NoError(t, validateDropField(vector, "profile[b]"))
+	withCollectionWithoutVectorDisabled(func() {
+		require.ErrorContains(t, validateDropField(vector, "profile[b]"), "cannot drop the last vector field")
+	})
 
 	used := proto.Clone(schema).(*schemapb.CollectionSchema)
 	used.Functions = []*schemapb.FunctionSchema{{Name: "f", InputFieldNames: []string{"profile[b]"}}}
@@ -8556,6 +9146,25 @@ func TestValidateDropFunction(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("drop function on a collection without vector field", func(t *testing.T) {
+		// removedVectors is 0 here; the guard must not fire because 0 >= 0.
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
+				{FieldID: 102, Name: "label", DataType: schemapb.DataType_VarChar, IsFunctionOutput: true},
+			},
+			Functions: []*schemapb.FunctionSchema{
+				{
+					Name: "label_func", Type: schemapb.FunctionType_Unknown,
+					InputFieldNames: []string{"text"}, OutputFieldNames: []string{"label"},
+				},
+			},
+		}
+		err := validateDropFunction(schema, "label_func", true)
+		assert.NoError(t, err)
+	})
+
 	t.Run("drop function field would leave no vector field", func(t *testing.T) {
 		schema := &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
@@ -8570,9 +9179,12 @@ func TestValidateDropFunction(t *testing.T) {
 				},
 			},
 		}
-		err := validateDropFunction(schema, "bm25_func", true)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "would leave no vector field")
+		assert.NoError(t, validateDropFunction(schema, "bm25_func", true))
+		withCollectionWithoutVectorDisabled(func() {
+			err := validateDropFunction(schema, "bm25_func", true)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "would leave no vector field")
+		})
 	})
 
 	t.Run("drop function field preserves vector in struct array field", func(t *testing.T) {
@@ -8600,4 +9212,51 @@ func TestValidateDropFunction(t *testing.T) {
 		err := validateDropFunction(schema, "bm25_func", true)
 		assert.NoError(t, err)
 	})
+}
+
+// withCollectionWithoutVectorDisabled runs fn with
+// common.enableCollectionWithoutVector turned off: a schema change that would
+// leave a collection with no vector field is rejected then.
+func withCollectionWithoutVectorDisabled(fn func()) {
+	key := paramtable.Get().CommonCfg.EnableCollectionWithoutVector.Key
+	paramtable.Get().Save(key, "false")
+	defer paramtable.Get().Reset(key)
+	fn()
+}
+
+func TestCreateCollectionTaskOrdinaryExternalStruct(t *testing.T) {
+	for _, mapping := range []string{"", "raw_items[other]"} {
+		t.Run(fmt.Sprintf("mapping=%s", mapping), func(t *testing.T) {
+			ctx := context.Background()
+			schema := &schemapb.CollectionSchema{
+				Name: "external_struct", ExternalSource: "s3://bucket/data",
+				ExternalSpec:      `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+				Fields:            []*schemapb.FieldSchema{{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}}},
+				StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "items", ExternalField: "raw_items", Fields: []*schemapb.FieldSchema{{Name: "score", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ExternalField: mapping, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}}}}},
+			}
+			encoded, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			task := &CreateCollectionTask{ctx: ctx, Condition: NewTaskCondition(ctx), CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: schema.Name, Schema: encoded, ShardsNum: 1}}
+			require.NoError(t, task.OnEnqueue())
+			err = task.PreExecute(ctx)
+			if mapping != "" {
+				require.ErrorContains(t, err, "must map to")
+				return
+			}
+			require.NoError(t, err)
+			resolved := &schemapb.CollectionSchema{}
+			require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+			parent := resolved.GetStructArrayFields()[0]
+			child := parent.GetFields()[0]
+			require.True(t, parent.GetNullable())
+			require.True(t, child.GetNullable())
+			require.Equal(t, "raw_items", parent.GetExternalField())
+			require.Equal(t, "items[score]", child.GetName())
+			require.Equal(t, "raw_items[score]", child.GetExternalField())
+			pk, err := typeutil.GetPrimaryFieldSchema(resolved)
+			require.NoError(t, err)
+			require.Equal(t, common.VirtualPKFieldName, pk.GetName())
+			require.False(t, pk.GetNullable())
+		})
+	}
 }

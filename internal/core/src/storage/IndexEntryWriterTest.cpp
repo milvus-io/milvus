@@ -201,6 +201,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
         return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& edek) const override {
+        return GetDecryptor(ez_id, coll_id, edek);
+    }
+
  private:
     mutable std::atomic<uint32_t> next_key_{0};
 };
@@ -247,6 +262,21 @@ class ExpandingMockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return nullptr;
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 
@@ -544,6 +574,7 @@ TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
     {
         auto output = CreateOutputStream(file_path);
         IndexEntryDirectStreamWriter writer(output);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(false));
         writer.WriteEntry("small_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1187,6 +1218,7 @@ TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
                                               /*collection_id=*/100,
                                               GetRootPath(),
                                               slice_size);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(true));
         writer.WriteEntry("enc_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1853,7 +1885,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto& budget = LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, LoadSchedulingPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1964,7 +1996,7 @@ class IndexEntryStreamAdmissionTest
     ExpectReservationReleased() {
         auto& admission = LoadAdmissionController::GetInstance();
         const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2187,7 +2219,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, LoadSchedulingPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2581,7 +2613,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     for (bool positioned : {false, true}) {
         SCOPED_TRACE(positioned);
         folly::CancellationSource cancel;
-        budget.Acquire({0, 1}, LoadAdmissionPriority::High);
+        budget.Acquire({0, 1}, LoadSchedulingPriority::High);
         bool held = true;
         std::atomic<size_t> callbacks{0};
         auto task =

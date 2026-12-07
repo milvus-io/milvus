@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestAlterWALConfirmsAndAbortsWithoutNextTimeTick(t *testing.T) {
@@ -320,9 +319,6 @@ func TestAlterWALScannerDeduplicatesPhysicalCopies(t *testing.T) {
 
 func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	resource.InitForTest(t)
-	cfg := &paramtable.Get().StreamingCfg.SplitChunkSN
-	old := cfg.SwapTempValue("true")
-	defer cfg.SwapTempValue(old)
 	calls := 0
 	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, rwWALImpls: newFirstTimeTickWALImpls(func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
 		calls++
@@ -334,7 +330,7 @@ func TestAlterWALIsOnePhysicalRecord(t *testing.T) {
 	w.chunkPayloadSizeAt.Store(time.Now().UnixNano())
 	w.chunkPayloadSizeValue.Store(1)
 	m := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(20).WithLastConfirmedUseMessageID()
-	_, err := w.appendWithOptionalChunking(context.Background(), m)
+	_, err := w.appendWithOptionalChunking(context.Background(), m, w.chunkPayloadSize())
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 }

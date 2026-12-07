@@ -89,7 +89,7 @@ func (s *SchemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
 	helper := typeutil.CreateFieldSchemaHelper(field)
 
 	params, ok := helper.GetMultiAnalyzerParams()
-	if !ok {
+	if !ok || !typeutil.IsBm25FunctionInputField(s.CollectionSchema, field) {
 		s.MultiAnalyzerFieldMap.Insert(id, 0)
 		return 0, nil
 	}
@@ -195,7 +195,7 @@ func (s *SchemaInfo) validateLoadFields(names []string, fields []*schemapb.Field
 	if !hasPrimaryKey {
 		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain primary key field %s", names, s.PkField.GetName())
 	}
-	if !hasVector {
+	if !hasVector && typeutil.HasVectorField(s.CollectionSchema) {
 		return merr.WrapErrParameterInvalidMsg("load field list %v does not contain vector field", names)
 	}
 	if partitionKeyField != nil && !hasPartitionKey {

@@ -48,6 +48,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/File.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSourceUtils.h"
 #include "storage/FileWriter.h"
 #include "storage/EntryStreamUtils.h"
@@ -173,6 +174,22 @@ folly::coro::Task<BitmapMeta>
 ReadMeta(bool use_async, storage::FileSource& source) {
     co_return ParseLegacyMeta(
         co_await source.ReadEntryAsync(BITMAP_INDEX_META, use_async));
+}
+
+bool
+ReadPackedNested(const nlohmann::json& metadata) {
+    if (!metadata.contains(kV3NestedKey)) {
+        return false;
+    }
+    return ReadRequiredIndexMeta<bool>(metadata, kV3NestedKey.data());
+}
+
+void
+ValidateNested(bool persisted_nested, bool runtime_nested) {
+    if (persisted_nested != runtime_nested) {
+        ThrowInfo(DataFormatBroken,
+                  "bitmap persisted nested flag disagrees with runtime");
+    }
 }
 
 // Check the coordinate domain and posting-count bounds before payload
@@ -564,10 +581,7 @@ DecodeFrozenPostings(const uint8_t* data,
     }
     const auto* cursor = data;
     const auto* end = data + size;
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::optional<TemporaryFileGuard> file;
     std::unique_ptr<storage::FileWriter> writer;
     FrozenPostings<T> result;
@@ -826,11 +840,7 @@ LoadBitmapPayload(bool use_async,
 
     if constexpr (std::is_same_v<Posting, roaring::Roaring>) {
         if (opts.enable_mmap) {
-            const auto priority =
-                opts.op_ctx &&
-                        opts.op_ctx->runtime_load_priority.value_or(0) != 0
-                    ? proto::common::LoadPriority::LOW
-                    : proto::common::LoadPriority::HIGH;
+            const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
             std::optional<TemporaryFileGuard> portable_file;
             size_t size = 0;
             int fd = -1;
@@ -985,13 +995,8 @@ BitmapIndexLoader::PreparePackedState(
         ReadRequiredIndexMeta<size_t>(metadata, BITMAP_INDEX_LENGTH);
     meta.count = ReadRequiredIndexMeta<size_t>(metadata, BITMAP_INDEX_NUM_ROWS);
     meta.has_nested = metadata.contains(kV3NestedKey);
-    if (meta.has_nested)
-        meta.nested = ReadRequiredIndexMeta<bool>(metadata, "is_nested");
-    if (meta.has_nested && meta.nested != params.nested) {
-        ThrowInfo(DataFormatBroken,
-                  "bitmap persisted nested flag disagrees with runtime");
-    }
-    meta.nested = params.nested;
+    meta.nested = ReadPackedNested(metadata);
+    ValidateNested(meta.nested, params.nested);
     ValidateMeta(meta, params);
     state.layout =
         meta.index_length <=
@@ -1034,11 +1039,7 @@ BitmapIndexLoader::Create(OpenedIndexSource source,
         }
         auto& meta = state->meta;
         meta = co_await ReadMeta(legacy.use_async, *legacy.source);
-        if (meta.has_nested && meta.nested != params.nested) {
-            ThrowInfo(DataFormatBroken,
-                      "bitmap persisted nested flag disagrees with runtime");
-        }
-        meta.nested = params.nested;
+        ValidateNested(meta.nested, params.nested);
         ValidateMeta(meta, params);
         state->layout =
             meta.index_length <=
@@ -1051,6 +1052,22 @@ BitmapIndexLoader::Create(OpenedIndexSource source,
     }
     loader->state_ = std::move(state);
     co_return loader;
+}
+
+folly::coro::Task<bool>
+BitmapIndexLoader::CheckNestedCompatible(const OpenedIndexSource& source,
+                                         const Config& params) {
+    const bool runtime_nested =
+        ReadRequiredNestedParam(params, "bitmap loader");
+    if (const auto* packed = std::get_if<PackedIndexSource>(&source)) {
+        co_return ReadPackedNested(packed->Metadata()) == runtime_nested;
+    }
+    const auto& legacy = std::get<LegacyIndexSource>(source);
+    if (!legacy.source->HasEntry(BITMAP_INDEX_META)) {
+        co_return !runtime_nested;
+    }
+    const auto meta = co_await ReadMeta(legacy.use_async, *legacy.source);
+    co_return meta.nested == runtime_nested;
 }
 
 template <typename T, typename Posting>
@@ -1217,9 +1234,7 @@ BitmapIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
             file.Path(), bytes, false);
         // The plan must own even an unprepared temporary file on failure.
         state->file->Prepare(storage::io::GetPriorityFromLoadPriority(
-            opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-                ? proto::common::LoadPriority::LOW
-                : proto::common::LoadPriority::HIGH));
+            milvus::ResolveLoadPriority(opts.op_ctx)));
         static_cast<void>(file.ReleasePath());
         plan.entries.push_back(
             {BITMAP_INDEX_DATA,
@@ -1248,10 +1263,7 @@ BitmapIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     }
     std::unique_ptr<BitmapPostingStorage<T, Posting>> storage;
     if (state->file) {
-        const auto priority =
-            opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-                ? proto::common::LoadPriority::LOW
-                : proto::common::LoadPriority::HIGH;
+        const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
         int fd = -1;
         char* mapped = nullptr;
         std::exception_ptr failure;

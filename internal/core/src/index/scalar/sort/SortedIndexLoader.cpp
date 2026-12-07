@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/sort/SortedIndexLoader.h"
@@ -45,6 +45,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "index/scalar/ScalarIndexUtils.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/LocalFileUtils.h"
 #include "index/Families.h"
 #include "index/Utils.h"
@@ -242,18 +243,25 @@ ReadStringMeta(bool use_async, storage::FileSource& source) {
     co_return result;
 }
 
-// Reject conflicting persisted/runtime domains; use runtime metadata when
-// legacy data omits it.
+// Reject conflicting persisted/runtime domains; legacy artifacts without
+// persisted nested metadata are always row-domain.
 void
 ResolveNested(CommonMeta& meta, bool runtime_nested) {
-    if (meta.has_nested && meta.nested != runtime_nested) {
+    if (meta.nested != runtime_nested) {
         ThrowInfo(DataFormatBroken,
                   "sorted persisted nested value {} disagrees with runtime "
                   "value {}",
                   meta.nested,
                   runtime_nested);
     }
-    meta.nested = runtime_nested;
+}
+
+bool
+ReadPackedNested(const nlohmann::json& metadata) {
+    if (!metadata.contains(sort_format::kNested)) {
+        return false;
+    }
+    return ReadRequiredIndexMeta<bool>(metadata, sort_format::kNested.data());
 }
 
 // Enforce the int32 coordinate domain used by sorted reverse offsets.
@@ -316,10 +324,7 @@ ReadEntryVector(bool use_async,
                 std::string_view name,
                 size_t expected_bytes,
                 const std::string& staging_dir) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto run_io = [&]() -> folly::coro::Task<std::shared_ptr<std::vector<T>>> {
         if (!source.HasEntry(name)) {
             ThrowInfo(
@@ -364,8 +369,12 @@ ReadEntryVector(bool use_async,
     if (!use_async)
         co_return co_await run_io();
     co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor(
-            storage::LocalFileIOPool::GetInstance().GetExecutor(), priority),
+        storage::ResolveLoadExecutor(
+            storage::LocalFileIOPool::GetInstance().GetExecutor(),
+            storage::ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            storage::GetLoadSequence(
+                co_await folly::coro::co_current_executor)),
         run_io());
 }
 
@@ -378,10 +387,7 @@ MapEntry(bool use_async,
          std::string_view name,
          const std::string& staging_dir,
          std::optional<size_t> expected_bytes = std::nullopt) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto run_io = [&]() -> folly::coro::Task<std::shared_ptr<SortedMmapOwner>> {
         if (!source.HasEntry(name)) {
             ThrowInfo(
@@ -431,8 +437,12 @@ MapEntry(bool use_async,
     if (!use_async)
         co_return co_await run_io();
     co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor(
-            storage::LocalFileIOPool::GetInstance().GetExecutor(), priority),
+        storage::ResolveLoadExecutor(
+            storage::LocalFileIOPool::GetInstance().GetExecutor(),
+            storage::ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            storage::GetLoadSequence(
+                co_await folly::coro::co_current_executor)),
         run_io());
 }
 
@@ -666,9 +676,7 @@ PlanSortedFile(IndexLoadPlan& plan,
     auto file =
         std::make_shared<storage::IndexFileTarget>(local.Path(), bytes, true);
     file->Prepare(storage::io::GetPriorityFromLoadPriority(
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH));
+        milvus::ResolveLoadPriority(opts.op_ctx)));
     static_cast<void>(local.Release());
     plan.entries.push_back(
         {std::string(name), storage::FileEntryTarget{file, 0, bytes}});
@@ -804,11 +812,8 @@ SortedIndexLoader::PreparePackedState(const storage::IndexEntryDirectory&,
     state.meta.count =
         ReadRequiredIndexMeta<size_t>(metadata, sort_format::kNumRows.data());
     CheckCount(state.meta.count);
-    if (metadata.contains(sort_format::kNested)) {
-        state.meta.has_nested = true;
-        state.meta.nested =
-            ReadRequiredIndexMeta<bool>(metadata, sort_format::kNested.data());
-    }
+    state.meta.has_nested = metadata.contains(sort_format::kNested);
+    state.meta.nested = ReadPackedNested(metadata);
     ResolveNested(state.meta, state.params.nested);
     const bool string = IsStringDataType(state.params.value_type);
     if (string) {
@@ -852,6 +857,20 @@ SortedIndexLoader::Create(OpenedIndexSource source,
     }
     loader->state_ = std::move(state);
     co_return loader;
+}
+
+folly::coro::Task<bool>
+SortedIndexLoader::CheckNestedCompatible(const OpenedIndexSource& source,
+                                         const Config& params) {
+    const bool runtime_nested =
+        ReadRequiredNestedParam(params, "sorted loader");
+    if (const auto* packed = std::get_if<PackedIndexSource>(&source)) {
+        co_return ReadPackedNested(packed->Metadata()) == runtime_nested;
+    }
+    const auto& legacy = std::get<LegacyIndexSource>(source);
+    const auto persisted = co_await ReadOptionalPod<bool>(
+        legacy.use_async, *legacy.source, sort_format::kLegacyNested);
+    co_return persisted.value_or(false) == runtime_nested;
 }
 
 template <typename T>
@@ -1088,10 +1107,7 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                        bool use_async) {
     const auto state =
         std::any_cast<std::shared_ptr<PackedSortedState>>(plan.load_context);
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<SortedMmapOwner> data_mapping;
     std::shared_ptr<SortedMmapOwner> offsets_mapping;
     if (state->data_file || state->offsets_file) {

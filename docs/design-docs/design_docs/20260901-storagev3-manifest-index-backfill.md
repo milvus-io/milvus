@@ -7,6 +7,31 @@
 - **Depends on:** [StorageV3 Manifest Index Publication](20260811-storagev3-manifest-index-publication.md),
   [DataCoord Segment-Scoped Manifest Commit Framework](20260817-datacoord-segment-manifest-commit.md)
 
+The [current segment index summary design](20261110-segment-index-summary.md)
+defines the current activation, recovery and compatibility contract.
+
+## Current backfill behavior
+
+New StorageV3 tasks use manifest publication and path version 2 when
+`dataCoord.index.writeSegmentIndexToManifest` (default true) and Loon FFI are
+enabled. The DataCoord inspector migrates historical finished catalog rows
+only when manifest publication is active and
+`dataCoord.index.manifestIndexBackfill.enabled` (default false) is true.
+Restart DataCoord after changing either switch. An inspector disabled at
+startup needs a restart to start. A running inspector checks both switches
+before each scan. Interval, batch size and concurrency remain refreshable.
+
+The forward copy protocol below is retained. A successful migration publishes
+the manifest pointer and the SegmentInfo summaries and retires the source
+rows in one catalog transaction. Artifact-free completions publish summaries
+without copying files. Startup loads catalog rows and summaries, and readers
+resolve file lists on demand. Both layouts remain readable when either switch
+is disabled. The `manifestIndexRollback.*` settings and the reverse inspector
+have been removed.
+
+The remaining sections record the original design, including its historical
+startup and rollback procedures.
+
 ## Summary
 
 `dataCoord.index.writeSegmentIndexToManifest` changes where a completed
@@ -14,7 +39,7 @@ StorageV3 index artifact is made durable. It does not by itself move indexes
 that finished while the switch was off: those artifacts still have a finished
 `SegmentIndex` row in etcd and no entry in their segment manifest.
 
-The optional manifest index backfill migrates that historical state. For each
+The original manifest index backfill migrates that historical state. For each
 eligible record it uses one ordinary `CommitSegmentManifest` operation to:
 
 1. copy the explicit artifact files into the segment `_index` namespace with

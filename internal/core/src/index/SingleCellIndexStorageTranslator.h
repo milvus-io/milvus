@@ -19,7 +19,8 @@
 #include "folly/coro/BlockingWait.h"
 #include "index/IndexCacheConfig.h"
 #include "index/IndexLoadContext.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
+#include "storage/ThreadPools.h"
 
 namespace milvus::index {
 
@@ -96,11 +97,10 @@ class SingleCellIndexStorageTranslator final
         // Separate awaits avoid GCC coroutine temporary lifetime bugs in ?:.
         if (use_async_) {
             storage = co_await folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor(
+                storage::ResolveLoadExecutor(
                     {},
-                    context.ctx.runtime_load_priority.value_or(0) != 0
-                        ? proto::common::LoadPriority::LOW
-                        : proto::common::LoadPriority::HIGH),
+                    &context.ctx,
+                    milvus::ResolveLoadPriority(&context.ctx)),
                 std::move(task));
         } else {
             storage = co_await std::move(task);

@@ -44,6 +44,9 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 
 	ret := make([]*meta.SegmentInfo, 0)
 	for collection, segmentList := range collectionSegments {
+		if ctx.Err() != nil {
+			return nil
+		}
 		// No segments will be filtered if there are no indices in the collection.
 		if skipNoIndexCollection && !indexMeta.HasIndex(collection) {
 			ret = append(ret, segmentList...)
@@ -55,6 +58,9 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 		coll, err := handler.GetCollection(timeoutCtx, collection)
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			mlog.Warn(ctx, "failed to get collection schema", mlog.Err(err))
 			continue
 		}
@@ -73,6 +79,19 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 				targetFieldIds = append(targetFieldIds, index.FieldID)
 			}
 		}
+		// A collection without a vector field has no index to wait for here.
+		// Without this branch its segments were returned only when they had a
+		// segment index record, so with no index defined the automatic
+		// compaction of such a collection got no input.
+		if len(targetFieldIds) == 0 {
+			for _, segment := range segmentList {
+				if meta.IsFlushState(segment.GetState()) || segment.GetState() == commonpb.SegmentState_Dropped {
+					ret = append(ret, segment)
+				}
+			}
+			continue
+		}
+
 		segmentIDs := lo.Map(segmentList, func(seg *meta.SegmentInfo, _ int) UniqueID {
 			return seg.GetID()
 		})

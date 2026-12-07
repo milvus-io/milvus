@@ -42,17 +42,18 @@ type msgMetrics struct {
 	tr *timerecord.TimeRecorder
 }
 
-// Connection metrics are shared by all streams targeting the same cluster.
-// Serialize owner changes and gauge updates so final cleanup cannot race a new stream.
-var connectionMetrics = struct {
-	sync.Mutex
-	owners map[string]int
-}{owners: make(map[string]int)}
+// Serialize changes to the shared gauges with cleanup of the last stream to a target.
+var (
+	connectionMu     sync.Mutex
+	streamsPerTarget = make(map[string]int)
+)
 
 type replicateMetrics struct {
-	replicateInfo    *streamingpb.ReplicatePChannelMeta
-	msgsMetrics      *typeutil.ConcurrentMap[string, msgMetrics] // message id -> msgMetrics
-	connectionStatus string                                      // Empty until initiated and after close.
+	replicateInfo *streamingpb.ReplicatePChannelMeta
+	msgsMetrics   *typeutil.ConcurrentMap[string, msgMetrics] // message id -> msgMetrics
+
+	// Guarded by connectionMu. Empty before OnInitiate and after OnClose.
+	connectionStatus string
 }
 
 func NewReplicateMetrics(replicateInfo *streamingpb.ReplicatePChannelMeta) ReplicateMetrics {
@@ -147,9 +148,7 @@ func (m *replicateMetrics) OnDisconnect() {
 
 func (m *replicateMetrics) OnConnect() {
 	m.setConnectionStatus(metrics.CDCStatusConnected)
-	metrics.CDCStreamRPCReconnectTimes.WithLabelValues(
-		m.replicateInfo.GetTargetCluster().GetClusterId(),
-	).Inc()
+	metrics.CDCStreamRPCReconnectTimes.WithLabelValues(m.replicateInfo.GetTargetCluster().GetClusterId()).Inc()
 }
 
 func (m *replicateMetrics) OnClose() {
@@ -157,28 +156,28 @@ func (m *replicateMetrics) OnClose() {
 }
 
 func (m *replicateMetrics) setConnectionStatus(status string) {
-	connectionMetrics.Lock()
-	defer connectionMetrics.Unlock()
+	connectionMu.Lock()
+	defer connectionMu.Unlock()
 
 	if m.connectionStatus == status {
 		return
 	}
-	targetClusterID := m.replicateInfo.GetTargetCluster().GetClusterId()
+	target := m.replicateInfo.GetTargetCluster().GetClusterId()
 	if m.connectionStatus == "" {
-		connectionMetrics.owners[targetClusterID]++
+		streamsPerTarget[target]++
 	} else {
-		metrics.CDCStreamRPCConnections.WithLabelValues(targetClusterID, m.connectionStatus).Dec()
+		metrics.CDCStreamRPCConnections.WithLabelValues(target, m.connectionStatus).Dec()
 	}
 	m.connectionStatus = status
 	if status != "" {
-		metrics.CDCStreamRPCConnections.WithLabelValues(targetClusterID, status).Inc()
+		metrics.CDCStreamRPCConnections.WithLabelValues(target, status).Inc()
 		return
 	}
 
-	connectionMetrics.owners[targetClusterID]--
-	if connectionMetrics.owners[targetClusterID] == 0 {
-		delete(connectionMetrics.owners, targetClusterID)
-		metrics.CDCStreamRPCConnections.DeleteLabelValues(targetClusterID, metrics.CDCStatusConnected)
-		metrics.CDCStreamRPCConnections.DeleteLabelValues(targetClusterID, metrics.CDCStatusDisconnected)
+	streamsPerTarget[target]--
+	if streamsPerTarget[target] == 0 {
+		delete(streamsPerTarget, target)
+		metrics.CDCStreamRPCConnections.DeleteLabelValues(target, metrics.CDCStatusConnected)
+		metrics.CDCStreamRPCConnections.DeleteLabelValues(target, metrics.CDCStatusDisconnected)
 	}
 }

@@ -28,6 +28,7 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 	}
 	unlock := r.acquireLockGuard(msg)
 	defer unlock()
+	ctx = interceptors.PrepareRecordBudget(ctx)
 
 	// Row locks are taken under the shard lifecycle lock and before TimeTick
 	// allocates the write timestamp, so a later lock holder always receives a
@@ -57,9 +58,9 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 	// the WAL lock. Failed, deduplicated and explicitly ignored operations do not.
 	vchannel := msg.VChannel()
 	if vchannel == "" || vchannel == r.channel.Name || msg.IsPChannelLevel() {
-		r.txnManager.FailTxnAtVChannel("")
+		r.txnManager.FailTxnAtVChannel("", msg.TimeTick())
 	} else if !funcutil.IsControlChannel(vchannel) {
-		r.txnManager.FailTxnAtVChannel(vchannel)
+		r.txnManager.FailTxnAtVChannel(vchannel, msg.TimeTick())
 	}
 	return msgID, nil
 }

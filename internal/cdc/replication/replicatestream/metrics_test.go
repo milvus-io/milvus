@@ -18,6 +18,7 @@ package replicatestream
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,13 +90,75 @@ func TestReplicateMetricsOnCloseKeepsLastReplicatedSeries(t *testing.T) {
 	assert.True(t, metrics.CDCLastReplicatedTimeTick.DeleteLabelValues(source, target))
 }
 
+func TestDeleteLastReplicatedTimeTickDeletesExactSeries(t *testing.T) {
+	source, target := "TestDelete-source", "TestDelete-target"
+	info := newTestReplicateInfo(source, target)
+	InitLastReplicatedTimeTick(info, tsoutil.ComposeTSByTime(time.Now()))
+
+	DeleteLastReplicatedTimeTick(info)
+
+	assert.False(t, metrics.CDCLastReplicatedTimeTick.DeleteLabelValues(source, target))
+}
+
+func TestReplicateMetricsSharedTargetConnections(t *testing.T) {
+	target := t.Name()
+	newStream := func(channel string) ReplicateMetrics {
+		info := newTestReplicateInfo(channel, channel)
+		info.TargetCluster.ClusterId = target
+		stream := NewReplicateMetrics(info)
+		stream.OnInitiate()
+		t.Cleanup(stream.OnClose)
+		return stream
+	}
+	connections := metrics.CDCStreamRPCConnections
+	t.Cleanup(func() { metrics.CDCStreamRPCReconnectTimes.DeleteLabelValues(target) })
+	checkCounts := func(connected, disconnected float64) {
+		t.Helper()
+		require.Equal(t, connected, testutil.ToFloat64(connections.WithLabelValues(target, metrics.CDCStatusConnected)))
+		require.Equal(t, disconnected, testutil.ToFloat64(connections.WithLabelValues(target, metrics.CDCStatusDisconnected)))
+	}
+
+	first, second := newStream("ch1"), newStream("ch2")
+	checkCounts(0, 2)
+	first.OnConnect()
+	second.OnConnect()
+	checkCounts(2, 0)
+	first.OnClose()
+	checkCounts(1, 0)
+
+	second.OnDisconnect()
+	checkCounts(0, 1)
+	second.OnConnect()
+	checkCounts(1, 0)
+	replacement := newStream("ch1")
+	checkCounts(1, 1)
+	first.OnClose() // A repeated close must not release the replacement.
+	checkCounts(1, 1)
+	var transitions sync.WaitGroup
+	transitions.Go(replacement.OnClose) // Closed before it could connect.
+	transitions.Go(func() {
+		second.OnDisconnect()
+		second.OnConnect()
+	})
+	transitions.Wait()
+	checkCounts(1, 0)
+	require.Equal(t, 4.0, testutil.ToFloat64(metrics.CDCStreamRPCReconnectTimes.WithLabelValues(target)))
+
+	second.OnDisconnect()
+	second.OnClose()
+	require.False(t, connections.DeleteLabelValues(target, metrics.CDCStatusConnected))
+	require.False(t, connections.DeleteLabelValues(target, metrics.CDCStatusDisconnected))
+}
+
 func TestReplicateStreamClientSharedConnectionMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	metrics.RegisterCDC(registry)
 	targetCluster := t.Name()
 	t.Cleanup(func() { metrics.CDCStreamRPCReconnectTimes.DeleteLabelValues(targetCluster) })
 
+	// WithLabelValues would create missing series at zero. Scrape instead.
 	connectionCounts := func() map[string]float64 {
+		t.Helper()
 		families, err := registry.Gather()
 		require.NoError(t, err)
 		counts := make(map[string]float64)
@@ -104,12 +167,17 @@ func TestReplicateStreamClientSharedConnectionMetrics(t *testing.T) {
 				continue
 			}
 			for _, sample := range family.GetMetric() {
-				labels := make(map[string]string)
+				var target, status string
 				for _, label := range sample.GetLabel() {
-					labels[label.GetName()] = label.GetValue()
+					switch label.GetName() {
+					case metrics.CDCLabelTargetCluster:
+						target = label.GetValue()
+					case metrics.CDCLabelConnectionStatus:
+						status = label.GetValue()
+					}
 				}
-				if labels[metrics.CDCLabelTargetCluster] == targetCluster {
-					counts[labels[metrics.CDCLabelConnectionStatus]] = sample.GetGauge().GetValue()
+				if target == targetCluster {
+					counts[status] = sample.GetGauge().GetValue()
 				}
 			}
 		}
@@ -159,18 +227,18 @@ func TestReplicateStreamClientSharedConnectionMetrics(t *testing.T) {
 		}).Once()
 	second := start("second", secondTarget)
 	wait(secondConnected)
-	assert.Equal(t, map[string]float64{"connected": 2, "disconnected": 0}, connectionCounts())
+	require.Equal(t, map[string]float64{metrics.CDCStatusConnected: 2, metrics.CDCStatusDisconnected: 0}, connectionCounts())
 
 	first.Close()
-	assert.Equal(t, map[string]float64{"connected": 1, "disconnected": 0}, connectionCounts(),
+	require.Equal(t, map[string]float64{metrics.CDCStatusConnected: 1, metrics.CDCStatusDisconnected: 0}, connectionCounts(),
 		"closing the first stream must preserve the second stream's connection series")
 
 	close(disconnect)
 	wait(dialing)
-	assert.Equal(t, map[string]float64{"connected": 0, "disconnected": 1}, connectionCounts())
+	require.Equal(t, map[string]float64{metrics.CDCStatusConnected: 0, metrics.CDCStatusDisconnected: 1}, connectionCounts())
 	close(reconnect)
 	wait(reconnected)
-	assert.Equal(t, map[string]float64{"connected": 1, "disconnected": 0}, connectionCounts())
+	require.Equal(t, map[string]float64{metrics.CDCStatusConnected: 1, metrics.CDCStatusDisconnected: 0}, connectionCounts())
 
 	second.Close()
 	require.Empty(t, connectionCounts())
@@ -193,14 +261,4 @@ func (s *connectionMetricsTestStream) Recv() (*milvuspb.ReplicateResponse, error
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
 	}
-}
-
-func TestDeleteLastReplicatedTimeTickDeletesExactSeries(t *testing.T) {
-	source, target := "TestDelete-source", "TestDelete-target"
-	info := newTestReplicateInfo(source, target)
-	InitLastReplicatedTimeTick(info, tsoutil.ComposeTSByTime(time.Now()))
-
-	DeleteLastReplicatedTimeTick(info)
-
-	assert.False(t, metrics.CDCLastReplicatedTimeTick.DeleteLabelValues(source, target))
 }

@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -135,8 +134,6 @@ func (i *IndexInspector) Start() {
 	meta.SetBuildIndexConsumer(i.ctx.Done())
 	i.wg.Add(1)
 	go i.forwardBuildIndexCh(i.ctx)
-	i.reloadFromMeta()
-	i.requeuePendingIndexSegments(i.getUnIndexTaskSegments(i.ctx)...)
 	i.wg.Add(1)
 	go i.createIndexForSegmentLoop(i.ctx)
 }
@@ -147,9 +144,15 @@ func (i *IndexInspector) Stop() {
 }
 
 func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
+	defer i.wg.Done()
+	// Only this loop creates index builds and consumes the pending segments,
+	// so it re-enqueues the unfinished builds and queues the unindexed segments
+	// itself before its first round, instead of holding DataCoord's startup on
+	// scans of every segment index and every segment.
+	i.reloadFromMeta()
+	i.requeuePendingIndexSegments(i.getUnIndexTaskSegments(ctx)...)
 	mlog.Info(ctx, "start create index for segment loop...",
 		mlog.Int64("TaskCheckInterval", Params.DataCoordCfg.TaskCheckInterval.GetAsInt64()))
-	defer i.wg.Done()
 
 	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
@@ -319,11 +322,16 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 		return nil
 	}
 
+	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
-	indexIDToSegIndexes := i.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
-
+	// Keep cold-schema and retired builds visible while deduplicating; the
+	// physical projection must not hide a current task or completed summary.
+	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
 	for _, index := range indexes {
-		if _, ok := indexIDToSegIndexes[index.IndexID]; ok {
+		if classify(index) == indexLogicalOnlyJSONFlat {
+			continue
+		}
+		if summary := indexSummaries[index.IndexID]; summary != nil && !summary.IsDeleted {
 			continue
 		}
 		collection, ok := i.CanCreateIndexForSegment(ctx, segment, index)
@@ -341,8 +349,8 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 
 // canCreateIndexForSegment reports whether the segment is ready to build the
 // index, returning the resolved collection so the caller does not have to look
-// it up again. The schema is resolved through the handler (lazy-loading on
-// cache miss, e.g. right after a datacoord restart); the check fails closed,
+// it up again. The handler uses local metadata with bounded retry on a cache
+// miss; the check fails closed,
 // deferring to the next inspection round on an unresolvable or inconsistent
 // view.
 func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *meta.SegmentInfo, index *model.Index) (*meta.CollectionInfo, bool) {
@@ -350,6 +358,9 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	if err != nil || collection == nil || collection.Schema == nil {
 		mlog.Warn(ctx, "cannot resolve collection schema, defer index build",
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID), mlog.Err(err))
+		return nil, false
+	}
+	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
 		return nil, false
 	}
 	// Function outputs are materialized by schema-bump reconciliation, which
@@ -387,7 +398,7 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 	// rewrite the index type if needed, and this final index type will be persisted in the meta
 	if isVectorIndex && Params.KnowhereConfig.Enable.GetAsBool() {
 		var err error
-		indexParams, err = Params.KnowhereConfig.UpdateIndexParams(indexType, paramtable.BuildStage, indexParams)
+		indexParams, err = updateBuildIndexParams(indexType, indexParams)
 		if err != nil {
 			return err
 		}
@@ -491,34 +502,48 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 	return fieldSize
 }
 
+// reloadFromMeta re-enqueues the Unissued, Retry and InProgress builds of the
+// segments in meta. Builds for dropped field indexes also need to reach the
+// scheduler so it can cancel them and let GC reclaim their artifacts.
 func (i *IndexInspector) reloadFromMeta() {
-	segments := i.meta.GetAllSegmentsUnsafe()
-	for _, segment := range segments {
-		for _, segIndex := range i.indexMeta.GetSegmentIndexes(segment.GetCollectionID(), segment.ID) {
-			if segIndex.IsDeleted || (segIndex.IndexState != commonpb.IndexState_Unissued &&
-				segIndex.IndexState != commonpb.IndexState_Retry &&
-				segIndex.IndexState != commonpb.IndexState_InProgress) {
-				continue
-			}
-
-			indexParams := i.indexMeta.GetIndexParams(segment.CollectionID, segIndex.IndexID)
-			fieldID := i.indexMeta.GetFieldIDByIndexID(segment.CollectionID, segIndex.IndexID)
-			// Only the local cache is consulted: recovery runs synchronously in
-			// Start(), so it must not load collections through rootcoord. On a
-			// cold cache the estimation falls back to the conservative binlog
-			// size, which is the pre-optimization behavior.
-			fieldSize := i.estimateIndexFieldSize(i.ctx, i.meta.GetCollection(segment.GetCollectionID()), segment, fieldID)
-			taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
-
-			i.scheduler.Enqueue(NewIndexBuildTask(
-				model.CloneSegmentIndex(segIndex),
-				taskSlot,
-				i.meta,
-				i.indexMeta,
-				i.Handler,
-				i.storageCli,
-				i.indexEngineVersionManager,
-			))
+	// Historical JSON flat tasks also reach the scheduler so it can retire
+	// pending work without admitting new physical builds.
+	i.indexMeta.rangeSegmentIndexesBySegment(func(segIndex *model.SegmentIndex) bool {
+		if segIndex.IsDeleted || (segIndex.IndexState != commonpb.IndexState_Unissued &&
+			segIndex.IndexState != commonpb.IndexState_Retry &&
+			segIndex.IndexState != commonpb.IndexState_InProgress) {
+			return true
 		}
-	}
+		// A segment in meta in any state, dropped included.
+		segment := i.meta.GetSegment(i.ctx, segIndex.SegmentID)
+		if segment == nil {
+			return true
+		}
+		// Preserve the segment's collection lookup when the build record
+		// carries a different collection ID.
+		if segIndex.CollectionID != segment.CollectionID &&
+			!i.indexMeta.IsIndexExist(segment.CollectionID, segIndex.IndexID) {
+			return true
+		}
+
+		indexParams := i.indexMeta.GetIndexParams(segment.CollectionID, segIndex.IndexID)
+		fieldID := i.indexMeta.GetFieldIDByIndexID(segment.CollectionID, segIndex.IndexID)
+		// Only the local cache is consulted: this recovery pass must not load
+		// collections through rootcoord. On a cold cache the estimation falls
+		// back to the conservative binlog size, which is the pre-optimization
+		// behavior.
+		fieldSize := i.estimateIndexFieldSize(i.ctx, i.meta.GetCollection(segment.GetCollectionID()), segment, fieldID)
+		taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
+
+		i.scheduler.Enqueue(NewIndexBuildTask(
+			model.CloneSegmentIndex(segIndex),
+			taskSlot,
+			i.meta,
+			i.indexMeta,
+			i.Handler,
+			i.storageCli,
+			i.indexEngineVersionManager,
+		))
+		return true
+	})
 }

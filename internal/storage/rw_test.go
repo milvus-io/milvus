@@ -1115,7 +1115,7 @@ func (s *PackedBinlogRecordSuite) TestV3StatsWrittenUnderBasePath() {
 	// a regression to bucket-relative local paths cannot be hidden by the test
 	// joining localStorage.path itself.
 	loadInfo := &querypb.SegmentLoadInfo{ManifestPath: manifestPath}
-	resolvedPaths, err := packed.NewStatsResolverFromLoadInfo(loadInfo).BloomFilterPaths(pkField.GetFieldID())
+	resolvedPaths, err := packed.NewStatsResolverFromLoadInfo(loadInfo).BloomFilterPaths(s.T().Context(), pkField.GetFieldID())
 	require.NoError(s.T(), err)
 	require.Equal(s.T(), bfStat.Paths, resolvedPaths)
 

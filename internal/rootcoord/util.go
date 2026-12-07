@@ -153,6 +153,10 @@ func getCollectionRateLimitConfig(properties map[string]string, configKey string
 	return getRateLimitConfig(properties, configKey, getCollectionRateLimitConfigDefaultValue(configKey))
 }
 
+func validQuotaRate(rate float64) bool {
+	return rate >= 0 && rate <= math.MaxFloat64
+}
+
 func getRateLimitConfig(properties map[string]string, configKey string, configValue float64) float64 {
 	megaBytes2Bytes := func(v float64) float64 {
 		return v * 1024.0 * 1024.0
@@ -198,7 +202,7 @@ func getRateLimitConfig(properties map[string]string, configKey string, configVa
 		}
 
 		rateInBytes := toBytesIfNecessary(rate)
-		if rateInBytes < 0 {
+		if !validQuotaRate(rateInBytes) {
 			return configValue
 		}
 		return rateInBytes
@@ -384,14 +388,14 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 	for _, fieldSchema := range fieldSchemas {
-		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
+		if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
 			return err
 		}
 		if err := typeutil.ValidateFieldTypeSchema(fieldSchema); err != nil {
 			return err
 		}
-		if fieldSchema.GetElementNullable() {
-			return merr.WrapErrParameterInvalidMsg("element_nullable is only supported for Array and ArrayOfVector sub-fields of a struct array field, field name = %s", fieldSchema.GetName())
+		if fieldSchema.GetElementNullable() && fieldSchema.GetDataType() != schemapb.DataType_Array {
+			return merr.WrapErrParameterInvalidMsg("element_nullable requires an Array field, field name = %s", fieldSchema.GetName())
 		}
 		if typeutil.IsNestedArrayTypeSchema(fieldSchema.GetTypeSchema()) {
 			return merr.WrapErrParameterInvalidMsg("nested array can only be in a struct array field, field name: %s", fieldSchema.GetName())
@@ -517,16 +521,27 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 	return nil
 }
 
+// rejectInternalStructSubFieldParams rejects user-supplied sub-fields that carry
+// any internal marker (used by AddStructField where ops parameters are disallowed).
+func rejectInternalStructSubFieldParams(schemas []*schemapb.StructArrayFieldSchema) error {
+	for _, structField := range schemas {
+		for _, field := range structField.GetFields() {
+			if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // rejectStructSubFieldOriginMarkers rejects user-supplied sub-fields that carry
-// the internal origin marker. It is not part of checkStructArrayFieldSchema
+// the internal added-child origin marker. It is not part of checkStructArrayFieldSchema
 // because that check also runs on an existing struct merged with an added
 // sub-field, whose earlier added sub-fields carry the marker legitimately.
-// schemautil.RejectStructSubFieldTextMatch stays out of it for the same
-// reason: stored sub-fields may carry enable_match or enable_analyzer.
 func rejectStructSubFieldOriginMarkers(schemas []*schemapb.StructArrayFieldSchema) error {
 	for _, structField := range schemas {
 		for _, field := range structField.GetFields() {
-			if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
 				return err
 			}
 		}

@@ -44,7 +44,15 @@ type ShardManager interface {
 
 	AssignSegment(req *AssignSegmentRequest) (*AssignSegmentResult, error)
 
-	ApplyDelete(msg message.MutableDeleteMessageV1) error
+	// AssignSegments assigns one segment per target partition. When beforeCommit
+	// is non-nil, it runs with the chosen segment IDs before any rows, bytes,
+	// or Ack references are charged; a non-nil error aborts without mutation.
+	AssignSegments(requests []*AssignSegmentRequest, beforeCommit func([]int64) error) ([]*AssignSegmentResult, error)
+
+	// GetWriteSchema returns a snapshot with a ready collection schema or an error.
+	GetWriteSchema(collectionID int64, vchannel string) (*schemapb.CollectionSchema, error)
+
+	RecordDelete(vchannel string, timeTick, rows, binarySize uint64)
 
 	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error)
 

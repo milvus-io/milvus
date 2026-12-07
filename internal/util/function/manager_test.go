@@ -1925,3 +1925,39 @@ func newBM25InsertRequest(texts ...string) *msgpb.InsertRequest {
 		},
 	}
 }
+
+type contextBodyInsertMessage struct {
+	bodyFn func(context.Context) (*msgpb.InsertRequest, error)
+}
+
+func (m *contextBodyInsertMessage) Body(ctx context.Context) (*msgpb.InsertRequest, error) {
+	return m.bodyFn(ctx)
+}
+
+func (m *contextBodyInsertMessage) MustBody() *msgpb.InsertRequest {
+	panic("MustBody must not be called when Body(ctx) is implemented")
+}
+
+func (m *contextBodyInsertMessage) OverwriteBody(*msgpb.InsertRequest) {}
+
+func TestFunctionRunnerManagerMaterializeUsesContextBody(t *testing.T) {
+	manager := newFunctionRunnerManager()
+	t.Cleanup(manager.Close)
+
+	schema := newBM25SignatureTestSchema()
+	allocSchemaForTest(t, manager, 1, "v1", schema)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	var seenCtx context.Context
+	changed, err := manager.Materialize(ctx, 1, "v1", schema.GetVersion(), &contextBodyInsertMessage{
+		bodyFn: func(callCtx context.Context) (*msgpb.InsertRequest, error) {
+			seenCtx = callCtx
+			return nil, callCtx.Err()
+		},
+	})
+	require.False(t, changed)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Same(t, ctx, seenCtx)
+}
