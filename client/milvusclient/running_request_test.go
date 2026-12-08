@@ -192,6 +192,46 @@ func (s *RunningRequestSuite) TestCancelRequests() {
 	})
 }
 
+func (s *RunningRequestSuite) TestCancelBucketsWithCompleteAndOldProxyResponses() {
+	const canceledID = "25-to03zu-1"
+	const missingID = "25-to03zu-2"
+	for _, legacy := range []bool{false, true} {
+		name := "complete"
+		node := &milvuspb.RunningRequestNodeResult{NodeId: 8, Status: merr.Success()}
+		if legacy {
+			name = "old_proxy"
+			node.Status = &commonpb.Status{Code: 1, Reason: "unimplemented"}
+			node.Unimplemented = true
+		}
+		s.Run(name, func() {
+			s.mock.EXPECT().CancelRequests(mock.Anything, mock.Anything).
+				Return(&milvuspb.CancelRequestsResponse{
+					Status:   merr.Success(),
+					Canceled: []*milvuspb.RunningRequestInfo{runningRequestInfo(canceledID, "Running")},
+					NotFound: []string{missingID},
+					NodeResults: []*milvuspb.RunningRequestNodeResult{
+						{NodeId: 7, Status: merr.Success()}, node,
+					},
+				}, nil).Once()
+
+			result, err := s.client.CancelRequests(context.Background(), NewCancelRequestsOption(canceledID, missingID))
+			s.Require().NoError(err)
+			s.Require().Len(result.Canceled, 1)
+			s.Equal(canceledID, result.Canceled[0].ID)
+			s.Equal([]string{missingID}, result.NotFound)
+			s.Empty(result.Undetermined)
+			s.Require().Len(result.NodeResults, 2)
+			s.NoError(result.NodeResults[0].Err)
+			s.Equal(legacy, result.NodeResults[1].Unimplemented)
+			if legacy {
+				s.Error(result.NodeResults[1].Err)
+			} else {
+				s.NoError(result.NodeResults[1].Err)
+			}
+		})
+	}
+}
+
 func TestRunningRequests(t *testing.T) {
 	suite.Run(t, new(RunningRequestSuite))
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	miniogo "github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/stats"
@@ -145,8 +145,9 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	assertRunningSearchSnapshot(t, ctx, mc.Client, running, submitted, firstListStart, firstListEnd)
 	assertRunningSearchFilters(t, ctx, mc.Client, running)
 
+	const mismatchReason = "go sdk nonmatching owner cancellation"
 	mismatch, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
-		WithUser(running.User+"_nonmatching").WithReason(reason))
+		WithUser(running.User+"_nonmatching").WithReason(mismatchReason))
 	require.NoError(t, err)
 	require.Empty(t, mismatch.Canceled)
 	require.Equal(t, []string{running.ID}, mismatch.NotFound)
@@ -154,7 +155,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	stillRunning, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
 		WithCollectionName(schema.CollectionName))
 	require.NoError(t, err)
-	requireRunningRequestOwnerAnswer(t, stillRunning, running.ProxyID)
+	requireRunningRequestOwnerAnswer(t, stillRunning.NodeResults, running.ProxyID)
 	require.True(t, slices.ContainsFunc(stillRunning.Requests, func(row *entity.RunningRequest) bool {
 		return row.ID == running.ID && row.User == running.User && row.State == "Running"
 	}), "Search must remain running after Cancel with a nonmatching owner")
@@ -184,7 +185,8 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		var coded interface{ Code() int32 }
 		require.True(t, errors.As(err, &coded), "Search error has no server code: %v", err)
 		require.EqualValues(t, 3002, coded.Code())
-		require.True(t, strings.Contains(err.Error(), reason), "search error does not carry the cancel reason: %v", err)
+		require.ErrorContains(t, err, reason)
+		require.NotContains(t, err.Error(), mismatchReason, "the rejected Cancel must not affect the original Search")
 	case <-time.After(60 * time.Second):
 		t.Fatal("the search did not return within 60s of being canceled")
 	}
@@ -194,7 +196,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	// Match the Python lifecycle: check List once immediately after error 3002.
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
 	require.NoError(t, err)
-	requireRunningRequestOwnerAnswer(t, listed, running.ProxyID)
+	requireRunningRequestOwnerAnswer(t, listed.NodeResults, running.ProxyID)
 	for _, node := range listed.NodeResults {
 		require.NoError(t, node.Err)
 		require.False(t, node.Unimplemented)
@@ -212,8 +214,10 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	// Canceling the same id again: it is gone, so it is reported as not found.
 	again, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID))
 	common.CheckErr(t, err, true)
+	requireRunningRequestOwnerAnswer(t, again.NodeResults, running.ProxyID)
 	require.Empty(t, again.Canceled)
 	require.Equal(t, []string{running.ID}, again.NotFound)
+	require.Empty(t, again.Undetermined)
 
 	t.Run("mixed-batch", func(t *testing.T) {
 		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, running.ID, vectors)
@@ -297,7 +301,8 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	close(start)
 
 	var ids []string
-	owners := make(map[int64]bool)
+	matched := make(map[string]bool, len(calls))
+	targets := make(map[string]*entity.RunningRequest, len(calls))
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
@@ -307,11 +312,14 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 			require.False(t, node.Unimplemented)
 		}
 		ids = ids[:0]
-		clear(owners)
+		clear(targets)
+		clear(matched)
 		for _, row := range listed.Requests {
 			if _, ok := calls[row.Expr]; ok {
+				require.False(t, matched[row.Expr], "duplicate List row for %s", row.Expr)
+				matched[row.Expr] = true
 				ids = append(ids, row.ID)
-				owners[row.ProxyID] = true
+				targets[row.ID] = row
 			}
 		}
 		if len(ids) == len(calls) {
@@ -334,6 +342,10 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	require.NoError(t, err)
 	canceled := make([]string, 0, len(result.Canceled))
 	for _, row := range result.Canceled {
+		original, ok := targets[row.ID]
+		require.True(t, ok, "unexpected canceled request ID %q", row.ID)
+		require.Equal(t, original.ProxyID, row.ProxyID, "canceled request %q owner", row.ID)
+		require.Equal(t, original.Expr, row.Expr, "canceled request %q filter", row.ID)
 		canceled = append(canceled, row.ID)
 	}
 	require.ElementsMatch(t, ids, canceled)
@@ -354,12 +366,10 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	}
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 	require.NoError(t, err)
-	for owner := range owners {
-		requireRunningRequestOwnerAnswer(t, listed, owner)
+	for _, target := range targets {
+		requireRunningRequestOwnerAnswer(t, listed.NodeResults, target.ProxyID)
 	}
-	for _, row := range listed.Requests {
-		require.NotContains(t, ids, row.ID)
-	}
+	require.Empty(t, listed.Requests, "test collection still has registered requests after batch Cancel")
 }
 
 // assertRunningSearchCancelIsolation checks two public requests with distinct
@@ -444,6 +454,13 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	}
 	require.Len(t, ids, 2)
 	require.NotEqual(t, ids[targetExpr], ids[controlExpr])
+	for _, expr := range []string{targetExpr, controlExpr} {
+		select {
+		case result := <-calls[expr]:
+			t.Fatalf("Search %q completed before Cancel: %v", expr, result.err)
+		default:
+		}
+	}
 	const reason = "isolation"
 	canceled, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(ids[targetExpr]).WithReason(reason))
 	require.NoError(t, err)
@@ -475,7 +492,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	require.EqualValues(t, 2, counter.sent.Load()-before, "isolation must send exactly the target and control Search RPCs")
 	listed := list()
 	for _, owner := range owners {
-		requireRunningRequestOwnerAnswer(t, listed, owner)
+		requireRunningRequestOwnerAnswer(t, listed.NodeResults, owner)
 	}
 	for _, row := range listed.Requests {
 		require.NotEqual(t, ids[targetExpr], row.ID)
@@ -540,17 +557,25 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 	})
 
 	t.Run("HybridSearch", func(t *testing.T) {
-		const nq, topK = 4096, 10
+		const nq, topK, rrfK = 4096, 10, 60
 		vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
 		hybrid := func(ctx context.Context, inputs []entity.Vector) ([]client.ResultSet, error) {
 			ann := client.NewAnnRequest(field, topK, inputs...).WithFilter(expr)
 			return app.HybridSearch(ctx, client.NewHybridSearchOption(schema.CollectionName, topK, ann, ann).
-				WithReranker(client.NewRRFReranker()).WithConsistencyLevel(entity.ClStrong))
+				WithReranker(client.NewRRFReranker().WithK(rrfK)).WithConsistencyLevel(entity.ClStrong))
+		}
+		checkFusion := func(results []client.ResultSet) {
+			t.Helper()
+			require.Len(t, results, 1)
+			require.Equal(t, topK, results[0].ResultCount)
+			require.Len(t, results[0].Scores, topK)
+			for rank, score := range results[0].Scores {
+				require.InDelta(t, 2.0/float64(rrfK+rank+1), score, 1e-6, "two-branch RRF score at rank %d", rank+1)
+			}
 		}
 		baseline, err := hybrid(ctx, vectors[:1])
 		require.NoError(t, err)
-		require.Len(t, baseline, 1)
-		require.Equal(t, topK, baseline[0].ResultCount)
+		checkFusion(baseline)
 		before := hybridCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "HybridSearch", expr, 2*nq, topK, func(ctx context.Context) error {
 			_, err := hybrid(ctx, vectors)
@@ -559,7 +584,7 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 		require.EqualValues(t, 1, hybridCalls.sent.Load()-before, "canceled HybridSearch was retransmitted")
 		control, err := hybrid(ctx, vectors[:1])
 		require.NoError(t, err)
-		require.Len(t, control, 1)
+		checkFusion(control)
 		require.Equal(t, baseline[0].IDs, control[0].IDs)
 		require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
 	})
@@ -567,7 +592,8 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 
 func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, collection, kind, expr string, nq, topK int, call func(context.Context) error) {
 	t.Helper()
-	callCtx, stop := context.WithCancel(ctx)
+	traceID := client.NewClientRequestID()
+	callCtx, stop := context.WithCancel(client.WithClientRequestID(ctx, traceID))
 	defer stop()
 	finished := make(chan error, 1)
 	go func() { finished <- call(callCtx) }()
@@ -597,6 +623,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 		time.Sleep(5 * time.Millisecond)
 	}
 	require.NotNil(t, row, "List did not capture %s", kind)
+	require.Equal(t, traceID, row.TraceID)
 	require.Equal(t, kind, row.Type)
 	require.Equal(t, collection, row.CollectionName)
 	require.Equal(t, expr, row.Expr)
@@ -634,6 +661,8 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 	require.Equal(t, row.NQ, snapshot.NQ)
 	require.Equal(t, row.TopK, snapshot.TopK)
 	require.Equal(t, row.StartTime, snapshot.StartTime)
+	require.Equal(t, traceID, snapshot.TraceID)
+	require.Subset(t, snapshot.TaskIDs, row.TaskIDs)
 	require.Empty(t, result.NotFound)
 	require.Empty(t, result.Undetermined)
 	select {
@@ -646,7 +675,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 		t.Fatalf("%s did not exit after cancellation", kind)
 	}
 	listed := list()
-	requireRunningRequestOwnerAnswer(t, listed, row.ProxyID)
+	requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
 	require.Empty(t, listed.Requests)
 }
 
@@ -671,23 +700,34 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 
 	name := common.GenRandomString("rr_external", 10)
 	prefix := "external-e2e-test/" + name
-	t.Cleanup(func() { cleanupMinIOPrefix(context.Background(), store, storeConfig.bucket, prefix+"/") })
+	objects := make([]string, 0, files)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for _, key := range objects {
+			if err := store.RemoveObject(cleanup, storeConfig.bucket, key, miniogo.RemoveObjectOptions{}); err != nil {
+				t.Errorf("remove external test object %q: %v", key, err)
+			}
+		}
+	})
 	for i := 0; i < files; i++ {
 		data, err := generateParquetBytes(externalDataSchemaBasic, rowsPerFile, int64(i*rowsPerFile), dim)
 		require.NoError(t, err)
-		uploadParquetToMinIO(ctx, t, store, storeConfig.bucket, fmt.Sprintf("%s/chunk-%d.parquet", prefix, i), data)
+		key := fmt.Sprintf("%s/chunk-%d.parquet", prefix, i)
+		objects = append(objects, key)
+		uploadParquetToMinIO(ctx, t, store, storeConfig.bucket, key, data)
 	}
 	schema := entity.NewSchema().WithName(name).
 		WithExternalSource(extTestURI(storeConfig, prefix)).WithExternalSpec(extTestSpec(storeConfig, "parquet")).
 		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithExternalField("id")).
 		WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).
 			WithDim(dim).WithExternalField("embedding"))
-	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema)))
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		require.NoError(t, app.DropCollection(cleanup, client.NewDropCollectionOption(name)))
 	})
+	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema)))
 	refreshAndWait(ctx, t, app, name)
 	idx, err := app.CreateIndex(ctx, client.NewCreateIndexOption(name, "embedding", index.NewFlatIndex(entity.L2)))
 	require.NoError(t, err)
@@ -738,19 +778,33 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			return app.Query(ctx, client.NewQueryOption(name).WithFilter(filter).WithLimit(limit).
 				WithOutputFields("id", "embedding"))
 		}
+		const queryLimit = 16000
 		verify := func() {
-			result, err := query(ctx, "id == 0", 1)
+			result, err := query(ctx, "id >= 0 and id < 16000", queryLimit)
 			require.NoError(t, err)
-			require.Equal(t, 1, result.ResultCount)
-			id, err := result.GetColumn("id").GetAsInt64(0)
-			require.NoError(t, err)
-			require.Zero(t, id)
-			embedding, ok := result.GetColumn("embedding").(*column.ColumnFloatVector)
+			require.Equal(t, queryLimit, result.ResultCount)
+			ids, ok := result.GetColumn("id").(*column.ColumnInt64)
 			require.True(t, ok)
-			require.Equal(t, []entity.FloatVector{vector}, embedding.Data())
+			embeddings, ok := result.GetColumn("embedding").(*column.ColumnFloatVector)
+			require.True(t, ok)
+			require.Len(t, ids.Data(), queryLimit)
+			require.Len(t, embeddings.Data(), queryLimit)
+			seen := make([]bool, queryLimit)
+			for i, id := range ids.Data() {
+				require.True(t, id >= 0 && id < queryLimit, "unexpected external ID %d", id)
+				require.False(t, seen[id], "duplicate external ID %d", id)
+				seen[id] = true
+				actual := embeddings.Data()[i]
+				require.Len(t, actual, dim, "external ID %d", id)
+				for d, value := range actual {
+					// Match the Parquet generator's float64 arithmetic before storage as float32.
+					if expected := float32(float64(id)*0.1 + float64(d)); value != expected {
+						t.Fatalf("external ID %d dimension %d: got %g, want %g", id, d, value, expected)
+					}
+				}
+			}
 		}
 		verify()
-		const queryLimit = 16000
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
 			_, err := query(ctx, expr, queryLimit)
 			return err
@@ -789,7 +843,10 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-			app := hp.CreateDefaultMilvusClient(ctx, t)
+			counter := &runningRequestSearchWireCounter{}
+			cfg := hp.GetDefaultClientConfig()
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(counter))
+			app := hp.CreateMilvusClient(ctx, t, cfg)
 			operator := hp.CreateDefaultMilvusClient(ctx, t)
 			fields := hp.TNewFieldsOption()
 			schemaOptions := hp.TNewSchemaOption()
@@ -839,14 +896,27 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 			require.Len(t, baseline, 1)
 			require.Equal(t, topK, baseline[0].ResultCount)
 			require.Len(t, baseline[0].Scores, topK)
+			require.NotNil(t, baseline[0].IDs)
+			require.Equal(t, topK, baseline[0].IDs.Len())
+			baselineIDs := make(map[any]float32, topK)
+			for i := 0; i < topK; i++ {
+				id, err := baseline[0].IDs.Get(i)
+				require.NoError(t, err)
+				baselineIDs[id] = baseline[0].Scores[i]
+			}
+			require.Len(t, baselineIDs, topK, "baseline must contain distinct primary keys")
 
+			before := counter.sent.Load()
 			cancelGoDQL(t, ctx, operator.Client, schema.CollectionName, "Search", "", nq, topK, func(ctx context.Context) error {
 				_, err := search(ctx, vectors)
 				return err
 			})
 
+			require.EqualValues(t, 1, counter.sent.Load()-before, "canceled indexed Search must use its original RPC")
+			before = counter.sent.Load()
 			actual, err := search(ctx, vectors[:1])
 			require.NoError(t, err)
+			require.EqualValues(t, 1, counter.sent.Load()-before, "control indexed Search must use its original RPC")
 			require.Len(t, actual, 1)
 			require.Equal(t, topK, actual[0].ResultCount)
 			require.InDeltaSlice(t, baseline[0].Scores, actual[0].Scores, 1e-5)
@@ -866,12 +936,6 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 				} else {
 					require.LessOrEqual(t, actual[0].Scores[i-1], actual[0].Scores[i])
 				}
-			}
-			baselineIDs := make(map[any]float32, topK)
-			for i := 0; i < topK; i++ {
-				id, err := baseline[0].IDs.Get(i)
-				require.NoError(t, err)
-				baselineIDs[id] = baseline[0].Scores[i]
 			}
 			for id, score := range actualIDs {
 				if expected, ok := baselineIDs[id]; ok {
@@ -915,9 +979,12 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 	cfg := hp.GetDefaultClientConfig()
 	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(rpcCalls))
 	app := hp.CreateMilvusClient(ctx, t, cfg)
-	operator := hp.CreateDefaultMilvusClient(ctx, t)
+	controlRPCs := &runningRequestSearchWireCounter{methods: []string{"/Search", "/Query"}}
+	operatorCfg := hp.GetDefaultClientConfig()
+	operatorCfg.DialOptions = append(operatorCfg.DialOptions, grpc.WithStatsHandler(controlRPCs))
+	operator := hp.CreateMilvusClient(ctx, t, operatorCfg)
 	prepare, schema := hp.CollPrepare.CreateCollection(ctx, t, app, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
-	prepare.InsertData(ctx, t, app, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000))
+	prepare.InsertData(ctx, t, app, hp.NewInsertParams(schema), hp.TNewDataOption().TWithNb(100000).TWithStart(0))
 	prepare.FlushData(ctx, t, app, schema.CollectionName)
 	pk, field := common.DefaultInt64FieldName, common.DefaultFloatVecFieldName
 	prepare.CreateIndex(ctx, t, app, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{
@@ -967,13 +1034,28 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		})
 
 		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
+		controlBefore := controlRPCs.sent.Load()
 		next, err := control.Next(ctx)
 		require.NoError(t, err)
+		require.EqualValues(t, 1, controlRPCs.sent.Load()-controlBefore, "control iterator must continue via one RPC")
 		checkPage(next, expectedNext)
 		assertIteratorBatchesDisjoint(t, first.IDs, next.IDs)
 	})
 
 	t.Run("query", func(t *testing.T) {
+		const pageSize = 16384
+		assertPageIDs := func(ids column.Column, start int) {
+			t.Helper()
+			require.NotNil(t, ids)
+			require.Equal(t, pageSize, ids.Len())
+			for i := 0; i < pageSize; i++ {
+				id, err := ids.GetAsInt64(i)
+				require.NoError(t, err)
+				if id != int64(start+i) {
+					t.Fatalf("QueryIterator page starting at %d: row %d has ID %d, want %d", start, i, id, start+i)
+				}
+			}
+		}
 		newIterator := func(mc *client.Client) client.QueryIterator {
 			opt := client.NewQueryIteratorOption(name).WithFilter(expr).
 				WithBatchSize(16384).WithIteratorLimit(49152).WithOutputFields(pk, field)
@@ -989,14 +1071,14 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		initial, err := target.Next(ctx)
 		require.NoError(t, err)
 		initialIDs := initial.GetColumn(pk)
-		require.NotNil(t, initialIDs)
-		require.Equal(t, 16384, initialIDs.Len())
+		assertPageIDs(initialIDs, 0)
 		last, err := initialIDs.GetAsInt64(initialIDs.Len() - 1)
 		require.NoError(t, err)
 		secondExpr := fmt.Sprintf("(%s) and %s > %d", expr, pk, last)
 		first, err := control.Next(ctx)
 		require.NoError(t, err)
-		require.Equal(t, initialIDs.Len(), first.ResultCount)
+		require.Equal(t, pageSize, first.ResultCount)
+		assertPageIDs(first.GetColumn(pk), 0)
 
 		baseline := newIterator(operator.Client)
 		_, err = baseline.Next(ctx)
@@ -1004,8 +1086,7 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		expected, err := baseline.Next(ctx)
 		require.NoError(t, err)
 		expectedIDs := expected.GetColumn(pk)
-		require.NotNil(t, expectedIDs)
-		require.Equal(t, 16384, expectedIDs.Len())
+		assertPageIDs(expectedIDs, pageSize)
 
 		before := rpcCalls.sent.Load()
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", secondExpr, 0, 0, func(ctx context.Context) error {
@@ -1014,10 +1095,13 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 		})
 
 		require.EqualValues(t, 1, rpcCalls.sent.Load()-before, "canceled iterator batch was retransmitted")
+		controlBefore := controlRPCs.sent.Load()
 		next, err := control.Next(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 16384, next.ResultCount)
+		require.EqualValues(t, 1, controlRPCs.sent.Load()-controlBefore, "control iterator must continue via one RPC")
+		require.Equal(t, pageSize, next.ResultCount)
 		nextIDs := next.GetColumn(pk)
+		assertPageIDs(nextIDs, pageSize)
 		assertIteratorBatchesDisjoint(t, first.GetColumn(pk), nextIDs)
 		require.Equal(t, expectedIDs.Len(), nextIDs.Len())
 		expectedVectors, ok := expected.GetColumn(field).(*column.ColumnFloatVector)
@@ -1069,13 +1153,13 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 			if variant == "nullable" {
 				schema.WithField(entity.NewField().WithName("extra").WithDataType(entity.FieldTypeInt64).WithNullable(true))
 			}
-			require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
-				WithConsistencyLevel(entity.ClStrong)))
 			t.Cleanup(func() {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancel()
 				require.NoError(t, app.DropCollection(cleanupCtx, client.NewDropCollectionOption(name)))
 			})
+			require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+				WithConsistencyLevel(entity.ClStrong)))
 
 			var probe entity.FloatVector
 			var expectedID int64
@@ -1222,23 +1306,28 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
 		WithField(entity.NewField().WithName("chunks").WithDataType(entity.FieldTypeArray).
 			WithElementType(entity.FieldTypeStruct).WithMaxCapacity(2).WithStructSchema(structSchema))
-	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
-		WithConsistencyLevel(entity.ClStrong)))
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		require.NoError(t, app.DropCollection(cleanupCtx, client.NewDropCollectionOption(name)))
 	})
+	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+		WithConsistencyLevel(entity.ClStrong)))
 
+	expected := make(map[int64][][]float32, 2)
 	for start := 0; start < rows; start += 1000 {
 		ids := make([]int64, 1000)
 		chunks := make([]map[string]any, len(ids))
 		for i := range ids {
 			id := int64(start + i)
 			ids[i] = id
+			embedding := [][]float32{common.GenFloatVector(dim), common.GenFloatVector(dim)}
 			chunks[i] = map[string]any{
 				"value":     []int64{id % 2, id % 2},
-				"embedding": [][]float32{common.GenFloatVector(dim), common.GenFloatVector(dim)},
+				"embedding": embedding,
+			}
+			if id == 0 || id == 2 {
+				expected[id] = embedding
 			}
 		}
 		result, err := app.Insert(ctx, client.NewColumnBasedInsertOption(name).
@@ -1295,32 +1384,43 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 			return app.Query(ctx, client.NewQueryOption(name).WithFilter(filter).WithLimit(limit).
 				WithOutputFields("id", "chunks").WithConsistencyLevel(entity.ClStrong))
 		}
-		verify := func() any {
-			result, err := query(ctx, "id == 0 and "+expr, 1)
+		verify := func() {
+			result, err := query(ctx, "id in [0, 2] and "+expr, 2)
 			require.NoError(t, err)
-			require.Equal(t, 1, result.ResultCount)
-			id, err := result.GetColumn("id").GetAsInt64(0)
-			require.NoError(t, err)
-			require.Zero(t, id)
-			nested, err := result.GetColumn("chunks").Get(0)
-			require.NoError(t, err)
-			chunks, ok := nested.(map[string]any)
-			require.True(t, ok, "unexpected StructArray result: %T", nested)
-			require.Equal(t, []int64{0, 0}, chunks["value"])
-			require.Len(t, chunks["embedding"], 2)
-			embeddings := reflect.ValueOf(chunks["embedding"])
-			for i := 0; i < embeddings.Len(); i++ {
-				require.Len(t, embeddings.Index(i).Interface(), dim)
+			require.Equal(t, len(expected), result.ResultCount)
+			ids, values := result.GetColumn("id"), result.GetColumn("chunks")
+			require.NotNil(t, ids)
+			require.NotNil(t, values)
+			require.Equal(t, len(expected), ids.Len())
+			require.Equal(t, len(expected), values.Len())
+			seen := make(map[int64]bool, len(expected))
+			for i := 0; i < ids.Len(); i++ {
+				id, err := ids.GetAsInt64(i)
+				require.NoError(t, err)
+				want, ok := expected[id]
+				require.True(t, ok, "unexpected StructArray ID %d", id)
+				require.False(t, seen[id], "duplicate StructArray ID %d", id)
+				seen[id] = true
+				nested, err := values.Get(i)
+				require.NoError(t, err)
+				chunks, ok := nested.(map[string]any)
+				require.True(t, ok, "unexpected StructArray result: %T", nested)
+				require.Equal(t, []int64{0, 0}, chunks["value"])
+				embeddings, ok := chunks["embedding"].([]entity.FloatVector)
+				require.True(t, ok, "unexpected embedding array: %T", chunks["embedding"])
+				require.Len(t, embeddings, len(want))
+				for j, vector := range embeddings {
+					require.Equal(t, want[j], []float32(vector), "ID %d chunk %d", id, j)
+				}
 			}
-			return chunks
 		}
-		baseline := verify()
+		verify()
 		const queryLimit = rows / 2
 		cancelGoDQL(t, ctx, operator.Client, name, "Query", expr, 0, queryLimit, func(ctx context.Context) error {
 			_, err := query(ctx, expr, queryLimit)
 			return err
 		})
-		require.Equal(t, baseline, verify())
+		verify()
 	})
 }
 
@@ -1343,6 +1443,9 @@ func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.C
 	}
 	require.False(t, first.StartTime.Before(submitted.Add(-skew)))
 	require.False(t, first.StartTime.After(firstEnd.Add(skew)))
+	// Both local timestamps carry monotonic time; server clock skew cannot extend this duration.
+	require.LessOrEqual(t, first.Elapsed, firstEnd.Sub(submitted)+time.Millisecond,
+		"first snapshot lifetime exceeds the local submission-to-List window")
 	require.InDelta(t, firstEnd.Sub(first.StartTime).Milliseconds(), first.Elapsed.Milliseconds(),
 		float64((skew + firstEnd.Sub(firstBegin) + 100*time.Millisecond).Milliseconds()))
 
@@ -1361,6 +1464,8 @@ func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.C
 	require.Equal(t, first.Expr, next.Expr)
 	require.Equal(t, first.TraceID, next.TraceID)
 	require.Equal(t, first.Queued, next.Queued)
+	require.LessOrEqual(t, next.Elapsed, nextEnd.Sub(submitted)+time.Millisecond,
+		"second snapshot lifetime exceeds the local submission-to-List window")
 	require.Subset(t, next.TaskIDs, first.TaskIDs)
 	delta := next.Elapsed - first.Elapsed
 	require.Positive(t, delta)
@@ -1406,7 +1511,7 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 	} {
 		excluded, err := mc.ListRunningRequests(ctx, test.option)
 		require.NoError(t, err, test.name)
-		requireRunningRequestOwnerAnswer(t, excluded, running.ProxyID)
+		requireRunningRequestOwnerAnswer(t, excluded.NodeResults, running.ProxyID)
 		for _, node := range excluded.NodeResults {
 			require.NoError(t, node.Err, test.name)
 			require.False(t, node.Unimplemented, test.name)
@@ -1485,9 +1590,10 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	t.Helper()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	traceID := client.NewClientRequestID()
 	done := make(chan error, 1)
 	go func() {
-		_, err := mc.Search(ctx, client.NewSearchOption(collection, 10, vectors).WithFilter(expr))
+		_, err := mc.Search(client.WithClientRequestID(ctx, traceID), client.NewSearchOption(collection, 10, vectors).WithFilter(expr))
 		done <- err
 	}()
 	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
@@ -1501,7 +1607,8 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 		result, err := mc.ListRunningRequests(ctx, option)
 		require.NoError(t, err)
 		for _, row := range result.Requests {
-			if row.Type == "Search" && strings.HasPrefix(row.Expr, common.DefaultInt64FieldName) {
+			if row.TraceID == traceID {
+				require.Equal(t, "Search", row.Type)
 				require.Equal(t, expected, row.Expr)
 				require.Equal(t, proxyID, row.ProxyID)
 				id = row.ID
@@ -1518,6 +1625,9 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	require.NoError(t, err)
 	require.Len(t, canceled.Canceled, 1)
 	require.Equal(t, id, canceled.Canceled[0].ID)
+	require.Equal(t, traceID, canceled.Canceled[0].TraceID)
+	require.Equal(t, expected, canceled.Canceled[0].Expr)
+	require.LessOrEqual(t, len(canceled.Canceled[0].Expr), 256)
 	select {
 	case err := <-done:
 		var coded interface{ Code() int32 }
@@ -1529,21 +1639,21 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	}
 	result, err := mc.ListRunningRequests(ctx, option)
 	require.NoError(t, err)
-	requireRunningRequestOwnerAnswer(t, result, proxyID)
+	requireRunningRequestOwnerAnswer(t, result.NodeResults, proxyID)
 	for _, row := range result.Requests {
 		require.NotEqual(t, id, row.ID)
 	}
 }
 
-func requireRunningRequestOwnerAnswer(t *testing.T, result *client.ListRunningRequestsResult, proxyID int64) {
+func requireRunningRequestOwnerAnswer(t *testing.T, nodes []entity.RequestNodeResult, proxyID int64) {
 	t.Helper()
 	answers := 0
-	for _, node := range result.NodeResults {
+	for _, node := range nodes {
 		if node.NodeID == proxyID {
 			answers++
 			require.NoError(t, node.Err, "owning Proxy %d", proxyID)
 			require.False(t, node.Unimplemented, "owning Proxy %d", proxyID)
 		}
 	}
-	require.Equal(t, 1, answers, "expected exactly one List outcome for owning Proxy %d", proxyID)
+	require.Equal(t, 1, answers, "expected exactly one outcome for owning Proxy %d", proxyID)
 }

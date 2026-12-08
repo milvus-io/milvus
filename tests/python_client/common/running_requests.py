@@ -7,7 +7,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from io import BytesIO
-from operator import itemgetter
 from os import environ
 from threading import Barrier, Lock
 from time import monotonic, sleep
@@ -53,8 +52,8 @@ def search_collection(app, collection, *, fields=("vector",), index_type="FLAT",
         schema.add_field("id", DataType.INT64, is_primary=True)
         for field in fields:
             schema.add_field(field, DataType.FLOAT_VECTOR, dim=DIM)
-        app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
         resources.enter_context(_drop_after_use(app, collection))
+        app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
         generator = np.random.default_rng(1113)
         for start in range(0, rows, 5000):
             count = min(5000, rows - start)
@@ -110,7 +109,8 @@ def management_clients(host, port, uri, token):
         yield tuple(clients)
 
 
-def search_for_management(client, collection, vectors, expr):
+def search_for_management(client, collection, vectors, expr, *, client_request_id=None):
+    options = {} if client_request_id is None else {"client_request_id": client_request_id}
     return client.search(
         collection,
         vectors,
@@ -119,6 +119,7 @@ def search_for_management(client, collection, vectors, expr):
         limit=TOPK,
         search_params={"metric_type": "L2"},
         timeout=90,
+        **options,
     )
 
 
@@ -204,10 +205,17 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
         payload["dbName"] = db
     if user:
         payload["user"] = user
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = {"Accept-Type-Allow-Int64": "true"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     response = requests.post(
-        f"{uri.rstrip('/')}/v2/vectordb/requests/running/{action}", json=payload, headers=headers, timeout=10
+        f"{uri.rstrip('/')}/v2/vectordb/requests/running/{action}",
+        json=payload,
+        headers=headers,
+        timeout=10,
+        allow_redirects=False,
     )
+    assert not 300 <= response.status_code < 400, (action, response.status_code)
     if response.status_code == 401:
         return {"code": 401}
     response.raise_for_status()
@@ -239,12 +247,13 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
         } <= row.keys(), row
         assert isinstance(row["requestId"], str) and row["requestId"], row
         assert isinstance(row["taskIds"], list), row
+        assert all(type(task) is int and 0 < task < 2**63 for task in row["taskIds"]), row
     rows = [
         dict(
             id=row["requestId"],
             trace=row.get("traceId"),
             proxy=row["proxyId"],
-            tasks=[int(task) for task in row.get("taskIds") or []],
+            tasks=row["taskIds"],
             kind=row["type"],
             user=row.get("user"),
             db=row.get("dbName"),
@@ -343,8 +352,8 @@ def running_request_external_collection(request, management_clients, minio_env, 
     schema = app.create_schema(external_source=external_prefix["url"], external_spec=build_external_spec(config))
     schema.add_field("id", DataType.INT64, external_field="id")
     schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
-    app.create_collection(collection, schema=schema, timeout=90)
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
+    app.create_collection(collection, schema=schema, timeout=90)
     job = app.refresh_external_collection(collection, timeout=30)
     deadline = monotonic() + 180
     while monotonic() < deadline:
@@ -468,7 +477,7 @@ def check_cancel_external_dql(
             row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
             listed = management_call("go", f"{running_requests_endpoint}", token, "list", collection=collection)
             assert listed["code"] == 0 and [item["id"] for item in listed["rows"]] == [row.request_id], listed
-            request_id = row.request_id
+            request_id, owner = row.request_id, row.proxy_id
             result = management_call(
                 "go", f"{running_requests_endpoint}", token, "cancel", ids=[request_id], reason=reason
             )
@@ -488,7 +497,7 @@ def check_cancel_external_dql(
                 rows = [row for row in listed["requests"] or [] if row["expr"] == expr and row["type"] == kind]
                 if rows:
                     assert len(rows) == 1, rows
-                    request_id = rows[0]["requestId"]
+                    request_id, owner = rows[0]["requestId"], rows[0]["proxyId"]
                     break
                 if call.done():
                     call.result()
@@ -503,7 +512,8 @@ def check_cancel_external_dql(
             for field in ("proxyId", "type", "user", "collectionName"):
                 assert first[field] == rows[0][field], (first, rows)
         else:
-            request_id = wait_for_requests(operator, collection, {expr: call}, kind)[expr].request_id
+            row = wait_for_requests(operator, collection, {expr: call}, kind)[expr]
+            request_id, owner = row.request_id, row.proxy_id
             canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
             assert [row.request_id for row in canceled.canceled] == [request_id], canceled
             assert canceled.not_found == canceled.undetermined == [], canceled
@@ -512,7 +522,8 @@ def check_cancel_external_dql(
             call.result(timeout=90)
         assert error.value.code == 3002 and reason in error.value.message
 
-    assert all(row.request_id != request_id for row in management_records(operator, collection_name=collection))
+    remaining = management_records(operator, owning_proxy_id=owner, collection_name=collection)
+    assert not remaining, remaining
     actual = invoke(operator, 1, control_filter)
     if kind == "Search":
         assert check_search_result(actual) == expected_virtual_id
@@ -540,7 +551,14 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
     reason = f"iterator-batch-{uuid4().hex}"
 
-    with search_collection(app, collection) as vectors, ExitStack() as resources:
+    batch_size = 8192 if kind == "Search" else 16384
+    inserted_vectors = {}
+
+    def capture_vectors(batch):
+        inserted_vectors.update((row["id"], row["vector"]) for row in batch if row["id"] < 2 * batch_size)
+
+    capture = capture_vectors if kind == "Query" else None
+    with search_collection(app, collection, on_insert=capture) as vectors, ExitStack() as resources:
 
         def iterator(client):
             if kind == "Search":
@@ -567,7 +585,6 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
         resources.callback(target.close)
         reference = iterator(operator)
         resources.callback(reference.close)
-        batch_size = 8192 if kind == "Search" else 16384
 
         def page_ids(page):
             ids = list(page.ids()) if kind == "Search" else [row["id"] for row in page]
@@ -577,11 +594,12 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
 
         first = reference.next()
         first_ids = page_ids(first)
-        with ExitStack() as baseline_resources:
-            baseline = iterator(operator)
-            baseline_resources.callback(baseline.close)
-            baseline_first = baseline.next()
-            baseline_next = baseline.next()
+        if kind == "Search":
+            with ExitStack() as baseline_resources:
+                baseline = iterator(operator)
+                baseline_resources.callback(baseline.close)
+                baseline_first = baseline.next()
+                baseline_next = baseline.next()
 
         def assert_page(actual, actual_ids, expected):
             expected_ids = page_ids(expected)
@@ -593,14 +611,16 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
                 assert all(pk >= 0 for pk in actual_ids)
                 assert set(actual_ids) == set(expected_ids)
                 assert dict(zip(actual_ids, distances)) == pytest.approx(dict(zip(expected_ids, expected_distances)))
-            else:
-                # QueryIterator advances by primary key on this unchanged collection.
-                assert actual_ids == expected_ids
-                for row, baseline_row in zip(actual, expected):
-                    assert len(row["vector"]) == len(baseline_row["vector"]) == DIM
-                    assert row["vector"] == baseline_row["vector"], f"Wrong vector for ID {row['id']}"
 
-        assert_page(first, first_ids, baseline_first)
+        def assert_query_page(page, ids, start):
+            assert ids == list(range(start, start + batch_size))
+            for row in page:
+                assert row["vector"] == inserted_vectors[row["id"]], f"Wrong vector for ID {row['id']}"
+
+        if kind == "Search":
+            assert_page(first, first_ids, baseline_first)
+        else:
+            assert_query_page(first, first_ids, 0)
 
         stub = app._get_connection()._stub
         original = getattr(stub, kind)
@@ -656,7 +676,10 @@ def check_cancel_iterator_batch_preserves_independent_iterator(
         following = reference.next()
         following_ids = page_ids(following)
         assert set(first_ids).isdisjoint(following_ids)
-        assert_page(following, following_ids, baseline_next)
+        if kind == "Search":
+            assert_page(following, following_ids, baseline_next)
+        else:
+            assert_query_page(following, following_ids, batch_size)
 
 
 # Specialized schemas, StructArray fields, and indexes
@@ -671,8 +694,8 @@ def running_request_schema_collection(request, management_clients, variant):
     schema.add_field("vector", DataType.FLOAT_VECTOR, dim=128)
     if variant == "nullable":
         schema.add_field("extra", DataType.INT64, nullable=True)
-    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=60)
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
+    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=60)
     vectors = np.random.default_rng(1315).random((40_000, 128), dtype=np.float32)
     for start in range(0, len(vectors), 1000):
         rows = [{"id": i, "vector": vectors[i].tolist()} for i in range(start, start + 1000)]
@@ -774,12 +797,14 @@ def check_cancel_search_on_evolved_or_mapped_schema(
         else:
             assert result["code"] == 0 and result["topks"] == [1] and len(result["data"]) == 1, result
             hit = entity = result["data"][0]
-        assert int(hit["id"]) == expected_id
+        pk = hit["id"]
+        assert (type(pk) is int and pk == expected_id) or (type(pk) is str and pk == str(expected_id)), hit
         assert hit["distance"] == pytest.approx(expected_distance, abs=distance_tolerance), hit
         if variant == "nullable":
             assert entity["extra"] is None
         if variant == "add-field":
-            assert int(entity["extra"]) == 7
+            value = entity["extra"]
+            assert (type(value) is int and value == 7) or (type(value) is str and value == "7"), hit
 
     check_control()
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -860,14 +885,14 @@ def running_request_struct_collection(request, management_clients):
     struct.add_field("value", DataType.INT64)
     struct.add_field("embedding", DataType.FLOAT_VECTOR, dim=STRUCT_DIM)
     schema.add_field("chunks", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=struct, max_capacity=2)
-    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=90)
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
-    rng = np.random.default_rng(1313)
+    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=90)
+    embeddings = np.random.default_rng(1313).random((STRUCT_ROWS, 2, STRUCT_DIM)).astype(np.float32)
     for start in range(0, STRUCT_ROWS, 1000):
         app.insert(
             collection,
             [
-                {"id": i, "chunks": [{"value": i % 2, "embedding": rng.random(STRUCT_DIM).tolist()} for _ in range(2)]}
+                {"id": i, "chunks": [{"value": i % 2, "embedding": vector.tolist()} for vector in embeddings[i]]}
                 for i in range(start, start + 1000)
             ],
             timeout=60,
@@ -882,14 +907,25 @@ def running_request_struct_collection(request, management_clients):
     )
     app.create_index(collection, indexes, timeout=120)
     app.load_collection(collection, timeout=120)
-    return collection
+    return collection, embeddings
+
+
+def assert_struct_query_rows(rows, expected_ids, embeddings):
+    rows = sorted(rows, key=lambda row: int(row["id"]))
+    assert [int(row["id"]) for row in rows] == expected_ids
+    for pk, row in zip(expected_ids, rows):
+        chunks = row["chunks"]
+        assert len(chunks) == 2 and all(int(item["value"]) == 0 for item in chunks), pk
+        actual = np.asarray([item["embedding"] for item in chunks])
+        assert actual.shape == embeddings[pk].shape and actual.dtype.kind in "fi", pk
+        np.testing.assert_array_equal(actual.astype(np.float32), embeddings[pk], err_msg=f"StructArray ID {pk}")
 
 
 def check_cancel_struct_array_dql(
     running_requests_endpoint, kind, management_clients, running_request_struct_collection, transport, host, port, token
 ):
     app, operator = management_clients
-    collection = running_request_struct_collection
+    collection, embeddings = running_request_struct_collection
     expr = "MATCH_ANY(chunks, $[value] == 0)"
     reason = f"struct-cancel-{uuid4().hex}"
     query = EmbeddingList()
@@ -912,12 +948,7 @@ def check_cancel_struct_array_dql(
     if kind == "Search":
         assert len(baseline[0]) == 10 and all(hit["id"] % 2 == 0 for hit in baseline[0])
     else:
-        assert sorted(row["id"] for row in baseline) == list(range(0, STRUCT_ROWS, 2))
-        assert all(
-            len(row["chunks"]) == 2
-            and all(int(item["value"]) == 0 and len(item["embedding"]) == STRUCT_DIM for item in row["chunks"])
-            for row in baseline
-        )
+        assert_struct_query_rows(baseline, list(range(0, STRUCT_ROWS, 2)), embeddings)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(invoke, 2048)
@@ -953,14 +984,13 @@ def check_cancel_struct_array_dql(
         assert [hit["id"] for hit in actual[0]] == [hit["id"] for hit in baseline[0]]
         assert [hit["distance"] for hit in actual[0]] == pytest.approx([hit["distance"] for hit in baseline[0]])
     else:
-        by_id = itemgetter("id")
-        assert sorted(actual, key=by_id) == sorted(baseline, key=by_id)
+        assert_struct_query_rows(actual, list(range(0, STRUCT_ROWS, 2)), embeddings)
 
 
 def check_rest_cancel_struct_array_dql(
     running_requests_endpoint, kind, running_request_struct_collection, host, port, token
 ):
-    collection = running_request_struct_collection
+    collection, embeddings = running_request_struct_collection
     uri = f"{running_requests_endpoint}"
     expr = "MATCH_ANY(chunks, $[value] == 0)"
     reason = f"rest-struct-cancel-{uuid4().hex}"
@@ -984,8 +1014,9 @@ def check_rest_cancel_struct_array_dql(
             headers={"Authorization": f"Bearer {token}"} if token else {},
             json=payload,
             timeout=90,
+            allow_redirects=False,
         )
-        response.raise_for_status()
+        assert response.status_code == 200, (kind, response.status_code)
         return response.json()
 
     def records():
@@ -1000,11 +1031,7 @@ def check_rest_cancel_struct_array_dql(
             assert body["topks"] == [10] and len(body["data"]) == 10, body
             assert all(int(hit["id"]) % 2 == 0 for hit in body["data"])
         else:
-            assert len(body["data"]) == 1 and int(body["data"][0]["id"]) == 0, body
-            chunks = body["data"][0]["chunks"]
-            assert len(chunks) == 2 and all(
-                int(item["value"]) == 0 and len(item["embedding"]) == STRUCT_DIM for item in chunks
-            ), chunks
+            assert_struct_query_rows(body["data"], [0], embeddings)
         return body["data"]
 
     baseline = control_result()
@@ -1031,8 +1058,6 @@ def check_rest_cancel_struct_array_dql(
     if kind == "Search":
         assert [int(hit["id"]) for hit in actual] == [int(hit["id"]) for hit in baseline]
         assert [hit["distance"] for hit in actual] == pytest.approx([hit["distance"] for hit in baseline])
-    else:
-        assert actual == baseline
 
 
 @pytest.fixture(scope="module")
@@ -1096,8 +1121,8 @@ def prepare_indexed_search(path, resources, target, operator):
                 return ["request cancellation" if i % 2 else "request cancellation search" for i in range(count)]
             return [{0: 1.0, int(i): float(rng.random())} for i in rng.integers(1, 64, count)]
 
-    target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
     resources.callback(target.drop_collection, collection, timeout=30)
+    target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
     input_field = "text" if path == "bm25" else "vector"
     for first in range(0, ROWS, 5000):
         data = samples(min(5000, ROWS - first))
@@ -1107,11 +1132,10 @@ def prepare_indexed_search(path, resources, target, operator):
     indexes.add_index("vector", index_type=index, metric_type=metric, params={"nlist": 64} if path == "ivf" else {})
     target.create_index(collection, indexes, timeout=120)
     target.load_collection(collection, timeout=120)
-    if path == "ivf":
-        segments = target.list_loaded_segments(collection, timeout=10)
-        assert segments and all(segment.state_name == "Sealed" and segment.index_id > 0 for segment in segments), (
-            segments
-        )
+    segments = target.list_loaded_segments(collection, timeout=10)
+    assert segments and all(segment.state_name == "Sealed" and segment.index_id > 0 for segment in segments), (
+        path, segments
+    )
 
     def invoke(client, data, *, filter_expr="", limit=TOPK):
         return client.search(
@@ -1144,6 +1168,7 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
         assert scores == sorted(scores, reverse=descending)
         assert scores == pytest.approx(expected_scores)
         expected_by_id = {hit["id"]: hit["distance"] for hit in expected}
+        assert len(expected_by_id) == TOPK, expected
         for hit in hits:
             if hit["id"] in expected_by_id:
                 assert hit["distance"] == pytest.approx(expected_by_id[hit["id"]]), hit
@@ -1159,7 +1184,7 @@ def assert_ranked_control(actual, baseline, vectors, invoke, control, *, descend
         if key in verified:
             continue
         (candidates,) = invoke(control, [vector], filter_expr=f"id in {sorted(extra)}", limit=len(extra))
-        assert {hit["id"] for hit in candidates} == extra
+        assert len(candidates) == len(extra) and {hit["id"] for hit in candidates} == extra
         assert all(hit["distance"] == pytest.approx(cutoff) for hit in candidates)
         verified.add(key)
 

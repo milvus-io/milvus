@@ -37,9 +37,20 @@ def rest(running_requests_connection):
                 "Accept-Type-Allow-Int64": str(allow_int64).lower(),
             },
             timeout=timeout,
+            allow_redirects=False,
         )
-        assert response.status_code == 200, response.text
-        return response.json()
+        assert response.status_code == 200, (path, response.status_code, response.text)
+        body = response.json()
+        arrays = {
+            "requests/running/list": ("requests", "nodeResults"),
+            "requests/running/cancel": ("canceled", "notFound", "undetermined", "nodeResults"),
+        }.get(path)
+        if arrays and body["code"] == 0:
+            data = body["data"]
+            assert isinstance(data, dict), (path, data)
+            for field in arrays:
+                assert isinstance(data.get(field), list), (path, field, data)
+        return body
 
     return post
 
@@ -341,11 +352,15 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert delta > 0
         assert (next_begin - first_end) * 1000 - 10 <= delta <= (next_end - first_begin) * 1000 + 10
         assert records(minElapsedMs=120_000) == []
-        assert [row["requestId"] for row in records(minElapsedMs=-1)] == [request_id]
         assert records(minElapsedMs=10**9) == []
         assert records(minElapsedMs=2**63 - 1) == []
         overflow = rest("requests/running/list", {**filters, "minElapsedMs": 2**63})
         assert overflow["code"] == 1801, overflow
+        # Prove the same request remained registered through the negative filters.
+        still_running = records(minElapsedMs=-1)
+        assert [(row["requestId"], row["traceId"], row["state"]) for row in still_running] == [
+            (request_id, first["traceId"], "Running")
+        ], still_running
         assert not call.done(), "Search completed during the snapshot checks"
         reason = "reason-start-" + "取消原因" * 1024 + "-reason-end"
         result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
@@ -508,8 +523,15 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert single_node_id(result) == node_id
         assert [row["requestId"] for row in result["canceled"]] == [request_id], result
         assert not result["notFound"] and not result["undetermined"], result
-        assert result["canceled"][0]["state"] == "Running", result
-        assert all(type(value) is str for value in result["canceled"][0]["taskIds"]), result
+        canceled = result["canceled"][0]
+        assert canceled["state"] == "Running", result
+        for field in ("traceId", "proxyId", "dbName", "collectionName", "startTimeMs"):
+            assert canceled[field] == snapshot[field], (field, canceled, snapshot)
+        tasks = canceled["taskIds"]
+        assert isinstance(tasks, list) and all(
+            type(value) is str and re.fullmatch(r"[1-9][0-9]*", value) for value in tasks
+        ), canceled
+        assert set(snapshot["taskIds"]) <= set(tasks), canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], outcome
     assert not records()

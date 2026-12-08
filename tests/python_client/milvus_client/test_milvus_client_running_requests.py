@@ -18,27 +18,59 @@ from common.running_requests import (
     ROWS,
     TOPK,
     assert_running_request_owner_answer,
-    check_cancel_external_dql as check_cancel_external_dql,
-    check_cancel_iterator_batch_preserves_independent_iterator as check_cancel_iterator_batch_preserves_independent_iterator,
-    check_cancel_search_on_evolved_or_mapped_schema as check_cancel_search_on_evolved_or_mapped_schema,
-    check_cancel_search_on_specialized_index as check_cancel_search_on_specialized_index,
-    check_cancel_struct_array_dql as check_cancel_struct_array_dql,
-    check_rest_cancel_struct_array_dql as check_rest_cancel_struct_array_dql,
-    check_rest_manage_indexed_search as check_rest_manage_indexed_search,
     dql_rpc_attempts,
-    external_prefix as external_prefix,
-    indexed_search as indexed_search,
-    indexed_searches as indexed_searches,
-    management_clients as management_clients,
     management_records,
-    minio_env as minio_env,
-    running_request_external_collection as running_request_external_collection,
-    running_request_schema_collection as running_request_schema_collection,
-    running_request_struct_collection as running_request_struct_collection,
-    running_requests_endpoint as running_requests_endpoint,
     search_collection,
     search_for_management,
     wait_for_requests,
+)
+from common.running_requests import (
+    check_cancel_external_dql as check_cancel_external_dql,
+)
+from common.running_requests import (
+    check_cancel_iterator_batch_preserves_independent_iterator as check_cancel_iterator_batch_preserves_independent_iterator,
+)
+from common.running_requests import (
+    check_cancel_search_on_evolved_or_mapped_schema as check_cancel_search_on_evolved_or_mapped_schema,
+)
+from common.running_requests import (
+    check_cancel_search_on_specialized_index as check_cancel_search_on_specialized_index,
+)
+from common.running_requests import (
+    check_cancel_struct_array_dql as check_cancel_struct_array_dql,
+)
+from common.running_requests import (
+    check_rest_cancel_struct_array_dql as check_rest_cancel_struct_array_dql,
+)
+from common.running_requests import (
+    check_rest_manage_indexed_search as check_rest_manage_indexed_search,
+)
+from common.running_requests import (
+    external_prefix as external_prefix,
+)
+from common.running_requests import (
+    indexed_search as indexed_search,
+)
+from common.running_requests import (
+    indexed_searches as indexed_searches,
+)
+from common.running_requests import (
+    management_clients as management_clients,
+)
+from common.running_requests import (
+    minio_env as minio_env,
+)
+from common.running_requests import (
+    running_request_external_collection as running_request_external_collection,
+)
+from common.running_requests import (
+    running_request_schema_collection as running_request_schema_collection,
+)
+from common.running_requests import (
+    running_request_struct_collection as running_request_struct_collection,
+)
+from common.running_requests import (
+    running_requests_endpoint as running_requests_endpoint,
 )
 from pymilvus import AnnSearchRequest, AsyncMilvusClient, MilvusClient, MilvusException, RRFRanker
 from pymilvus.exceptions import ParamError
@@ -162,9 +194,12 @@ class TestRunningRequestsLifecycle:
                     call.result(timeout=60)
                 assert error.value.code == 3002 and reason in error.value.message
 
-            assert all(row.request_id != request_id for row in records())
+            remaining = records()
+            assert not remaining, remaining
             assert len(attempts) == 1, attempts
+            control_before = len(attempts)
             control = search(vectors[:1])
+            assert len(attempts) - control_before == 1, "Control Search must use one RPC"
             assert len(control) == len(baseline) == 1
             for actual, expected in zip(control, baseline):
                 assert [hit["id"] for hit in actual] == [hit["id"] for hit in expected]
@@ -257,18 +292,17 @@ class TestRunningRequestsLifecycle:
             assert len(baseline) == 1 and len(baseline[0]) == TOPK, baseline
             completed_vectors = np.repeat(vectors[:1], 128, axis=0)
             completed = pool.submit(search_for_management, app, collection, completed_vectors, completed_expr)
-            completed_id = wait_for_requests(operator, collection, {completed_expr: completed})[
-                completed_expr
-            ].request_id
+            completed_row = wait_for_requests(operator, collection, {completed_expr: completed})[completed_expr]
+            completed_id = completed_row.request_id
             completed_results = completed.result(timeout=90)
             assert len(completed_results) == len(completed_vectors) == 128
             for hits in completed_results:
                 expected = baseline[0]
                 assert [hit["id"] for hit in hits] == [hit["id"] for hit in expected]
                 assert [hit["distance"] for hit in hits] == pytest.approx([hit["distance"] for hit in expected])
-            assert all(
-                row.request_id != completed_id for row in management_records(operator, collection_name=collection)
-            )
+            assert not management_records(
+                operator, owning_proxy_id=completed_row.proxy_id, collection_name=collection
+            ), "The completed Search left a request registered"
             (control_baseline,) = search_for_management(app, collection, vectors[:1], control_expr)
             expected_ids = [hit["id"] for hit in control_baseline]
             assert len(set(expected_ids)) == len(expected_ids) == TOPK
@@ -292,6 +326,8 @@ class TestRunningRequestsLifecycle:
                 canceled = operator.cancel_requests(
                     [completed_id, *sorted(live_ids), missing_id], reason=reason, timeout=10
                 )
+                for owner in {completed_row.proxy_id, *(live[expr].proxy_id for expr in live_exprs)}:
+                    assert_running_request_owner_answer(canceled, owner)
                 assert len(canceled.canceled) == len(live_ids), canceled
                 assert {row.request_id for row in canceled.canceled} == live_ids, canceled
                 assert len(canceled.not_found) == 2 and set(canceled.not_found) == {completed_id, missing_id}, canceled
@@ -311,7 +347,7 @@ class TestRunningRequestsLifecycle:
             assert remaining.complete and remaining.node_results, remaining
             for proxy_id in {row.proxy_id for row in live.values()}:
                 assert_running_request_owner_answer(remaining, proxy_id)
-            assert observed_ids.isdisjoint(row.request_id for row in remaining.requests)
+            assert not remaining.requests, remaining
 
 
 class TestRunningRequestsAsync:
@@ -406,8 +442,10 @@ class TestRunningRequestsAsync:
                     assert error.value.code == 3002 and reason in error.value.message
                     assert len(attempts) == 1
                     remaining = await records(owning_proxy_id=owning_proxy_id)
-                    assert all(item.request_id != request_id for item in remaining)
+                    assert not remaining, remaining
+                    control_attempts_before = len(attempts)
                     control = await caller.search(collection, vectors[:1], timeout=90, **options)
+                    assert len(attempts) - control_attempts_before == 1, "Async control Search was retransmitted"
                     assert len(control) == len(baseline) == 1
                     for actual, expected in zip(control, baseline):
                         assert [hit["id"] for hit in actual] == [hit["id"] for hit in expected]
@@ -430,6 +468,7 @@ class TestRunningRequestsClientExit:
         app, operator = management_clients
         collection = f"running_requests_client_exit_{uuid4().hex}"
         expr = "id >= 0"
+        trace_id = uuid4().hex
         handler = app._get_connection()
         original = handler._stub.Search
         ready = Event()
@@ -452,7 +491,7 @@ class TestRunningRequestsClientExit:
         with search_collection(operator, collection, rows=rows) as vectors, monkeypatch.context() as patch:
             patch.setattr(handler._stub, "Search", capture)
             with ThreadPoolExecutor(max_workers=1) as pool:
-                search = pool.submit(search_for_management, app, collection, vectors, expr)
+                search = pool.submit(search_for_management, app, collection, vectors, expr, client_request_id=trace_id)
                 assert ready.wait(30), "Search RPC was not issued"
                 if exit_kind == "deadline":
                     observation_deadline = monotonic() + deadline_seconds
@@ -460,9 +499,9 @@ class TestRunningRequestsClientExit:
                         matches = [
                             row
                             for row in management_records(operator, collection_name=collection)
-                            if row.type == "Search" and row.expr == expr
+                            if row.type == "Search" and row.expr == expr and row.trace_id == trace_id
                         ]
-                        if matches and not search.done():
+                        if matches and not calls[0].done():
                             (row,) = matches
                             break
                         sleep(0.02)
@@ -470,7 +509,7 @@ class TestRunningRequestsClientExit:
                         pytest.fail("List did not observe the Search before the client deadline")
                 else:
                     row = wait_for_requests(operator, collection, {expr: search})[expr]
-                assert row.cancellable
+                assert row.cancellable and row.trace_id == trace_id, row
                 if exit_kind == "client-cancel":
                     assert calls[0].cancel()
                 elif exit_kind == "disconnect":
@@ -486,6 +525,9 @@ class TestRunningRequestsClientExit:
                     search.result(timeout=95)
                 error = failure.value
                 if exit_kind == "deadline":
+                    with pytest.raises(grpc.RpcError) as wire_failure:
+                        calls[0].result(timeout=10)
+                    assert wire_failure.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED, wire_failure.value
                     (elapsed,) = rpc_durations
                     assert elapsed >= deadline_seconds - 0.05, (
                         f"Search ended after {elapsed:.3f}s, before the {deadline_seconds}s client deadline"
@@ -537,7 +579,7 @@ class TestRunningRequestsDatabaseScope:
         reasons = {name: f"db-scope-{trace}" for name, trace in traces.items()}
         headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-        def records(payload, *, header_db=None):
+        def records(payload, *, header_db=None, expected_owners=()):
             request_headers = {**headers, **({"DB-Name": header_db} if header_db else {})}
             response = requests.post(
                 f"{uri}/v2/vectordb/requests/running/list",
@@ -552,6 +594,9 @@ class TestRunningRequestsDatabaseScope:
             assert result["nodeResults"] and all(
                 node["code"] == 0 and not node["unimplemented"] for node in result["nodeResults"]
             ), result
+            node_ids = [node["nodeId"] for node in result["nodeResults"]]
+            assert len(node_ids) == len(set(node_ids)), result
+            assert set(expected_owners) <= set(node_ids), result
             return result["requests"] or []
 
         default.create_database(db, timeout=30)
@@ -600,8 +645,9 @@ class TestRunningRequestsDatabaseScope:
                     assert {row["dbName"]: row["traceId"] for row in rows} == traces, rows
                     ids = {row["dbName"]: row["requestId"] for row in rows}
                     assert len(set(ids.values())) == 2
+                    owners = {row["proxyId"] for row in rows}
                     for name, header_db in (("default", None), (db, "default")):
-                        scoped = records({"dbName": name}, header_db=header_db)
+                        scoped = records({"dbName": name}, header_db=header_db, expected_owners=owners)
                         assert [(row["dbName"], row["traceId"], row["requestId"]) for row in scoped] == [
                             (name, traces[name], ids[name])
                         ], scoped
@@ -618,7 +664,7 @@ class TestRunningRequestsDatabaseScope:
                         assert reasons[name] in failure.value.message, (
                             f"Search from {name} received the wrong cancel reason"
                         )
-                    assert not records({})
+                    assert not records({}, expected_owners=owners)
             finally:
                 other.close()
         finally:
@@ -685,7 +731,7 @@ class TestRunningRequestsDQL:
                         )
                         for field in fields
                     ]
-                    return client.hybrid_search(collection, requests, RRFRanker(), limit=TOPK, timeout=90)
+                    return client.hybrid_search(collection, requests, RRFRanker(k=60), limit=TOPK, timeout=90)
                 return client.search(
                     collection,
                     data,
@@ -704,6 +750,22 @@ class TestRunningRequestsDQL:
                 expected_ids = [hit["id"] for hit in baseline]
                 assert len(set(expected_ids)) == TOPK, expected_ids
                 assert all(0 <= pk < 2 * query_limit and pk % 2 == 1 for pk in expected_ids), expected_ids
+                if request_type == "HybridSearch":
+                    fused = {}
+                    for field in fields:
+                        (branch,) = app.search(
+                            collection, vectors[:1], anns_field=field, filter=control_expr,
+                            limit=TOPK, search_params={"metric_type": "L2"}, timeout=90,
+                        )
+                        assert len(branch) == len({hit["id"] for hit in branch}) == TOPK
+                        for rank, hit in enumerate(branch, start=1):
+                            pk = hit["id"]
+                            fused[pk] = fused.get(pk, 0.0) + 1.0 / (60 + rank)
+                    assert [hit["distance"] for hit in baseline] == pytest.approx(
+                        sorted(fused.values(), reverse=True)[:TOPK]
+                    )
+                    for hit in baseline:
+                        assert hit["id"] in fused and hit["distance"] == pytest.approx(fused[hit["id"]]), hit
                 expected_scores = pytest.approx([hit["distance"] for hit in baseline])
             start = Barrier(2)
 
@@ -746,8 +808,11 @@ class TestRunningRequestsDQL:
                         assert [hit["id"] for hit in hits] == expected_ids
                         assert [hit["distance"] for hit in hits] == expected_scores
 
-            remaining = management_records(operator, collection_name=collection)
-            assert {target.request_id, control.request_id}.isdisjoint(row.request_id for row in remaining)
+            remaining = operator.list_running_requests(collection_name=collection, timeout=10)
+            assert remaining.complete, remaining
+            for owner in {target.proxy_id, control.proxy_id}:
+                assert_running_request_owner_answer(remaining, owner)
+            assert not remaining.requests, remaining
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_invalid_nq_and_placeholders_do_not_leave_registered_requests(self, management_clients):
@@ -767,6 +832,16 @@ class TestRunningRequestsDQL:
             )
             positive = stub.Search(request, timeout=20)
             assert positive.status.code == 0 and positive.status.error_code == 0, positive.status
+            def list_snapshot():
+                result = operator.list_running_requests(collection_name=collection, timeout=10)
+                assert result.complete and result.node_results, result
+                node_ids = {node.node_id for node in result.node_results}
+                assert len(node_ids) == len(result.node_results), result
+                assert all(node.answered and not node.unimplemented for node in result.node_results), result
+                return node_ids, result.requests
+
+            expected_nodes, requests_before = list_snapshot()
+            assert not requests_before, requests_before
             valid = request.placeholder_group
             cases = [
                 ("nq-mismatch", 3, valid, "does not match"),
@@ -788,7 +863,8 @@ class TestRunningRequestsDQL:
                     assert status.code == 1100, (name, status)
                 if message:
                     assert message in status.reason.lower(), (name, status)
-                assert not management_records(operator, collection_name=collection), (name, status)
+                nodes, remaining = list_snapshot()
+                assert nodes == expected_nodes and not remaining, (name, nodes, expected_nodes, remaining)
 
 
 class TestRunningRequestsDuplicateIDs:
@@ -804,10 +880,10 @@ class TestRunningRequestsDuplicateIDs:
         unknown = f"unknown_{uuid4().hex}"
         headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-        def cancel(ids):
+        def cancel(ids, owner):
             if transport == "python":
                 result = operator.cancel_requests(ids, reason=reason, timeout=10)
-                assert result.node_results, result
+                assert_running_request_owner_answer(result, owner)
                 assert all(node.answered and not node.unimplemented for node in result.node_results), result
                 return [(row.request_id, row.state) for row in result.canceled], result.not_found, result.undetermined
             response = requests.post(
@@ -820,7 +896,8 @@ class TestRunningRequestsDuplicateIDs:
             body = response.json()
             assert body["code"] == 0, body
             data = body["data"]
-            assert data["nodeResults"], data
+            nodes = data["nodeResults"]
+            assert sum(node["nodeId"] == owner for node in nodes) == 1, data
             assert all(node["code"] == 0 and not node["unimplemented"] for node in data["nodeResults"]), data
             return (
                 [(row["requestId"], row["state"]) for row in data["canceled"] or []],
@@ -832,17 +909,15 @@ class TestRunningRequestsDuplicateIDs:
             call = pool.submit(search_for_management, app, collection, vectors, expr)
             row = wait_for_requests(operator, collection, {expr: call})[expr]
             request_id = row.request_id
-            canceled, not_found, undetermined = cancel([request_id, request_id, unknown])
+            canceled, not_found, undetermined = cancel([request_id, request_id, unknown], row.proxy_id)
             assert [request for request, _ in canceled] == [request_id], canceled
             assert canceled[0][1] in {"Queued", "Running"}, canceled
             assert not_found == [unknown] and not undetermined, (not_found, undetermined)
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=90)
             assert error.value.code == 3002 and reason in error.value.message
-            assert all(
-                item.request_id != request_id for item in management_records(operator, collection_name=collection)
-            )
-            assert cancel([request_id, request_id]) == ([], [request_id], [])
+            assert not management_records(operator, owning_proxy_id=row.proxy_id, collection_name=collection)
+            assert cancel([request_id, request_id], row.proxy_id) == ([], [request_id], [])
 
 
 class TestRunningRequestsExternalCollection:
@@ -1003,6 +1078,8 @@ class TestRunningRequestsSnapshots:
 
             result = operator.cancel_requests([row.request_id], timeout=10)
             assert [item.request_id for item in result.canceled] == [row.request_id], result
+            (snapshot,) = result.canceled
+            assert snapshot.expr == expected and len(snapshot.expr.encode("utf-8")) <= 256, snapshot
             assert result.not_found == result.undetermined == [], result
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=60)
