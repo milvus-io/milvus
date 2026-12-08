@@ -1767,11 +1767,19 @@ TEST_F(StorageUtilTest, RejectsMalformedGeometryDefaultOnBackfill) {
     value.set_string_data("invalid WKT");
     FieldMeta field(
         FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
-    EXPECT_THROW(CreateArrowScalarFromDefaultValue(field),
-                 milvus::SegcoreError);
-    EXPECT_THROW(
-        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 1, value),
-        milvus::SegcoreError);
+    auto expect_data_format_broken = [](const auto& fn) {
+        try {
+            fn();
+            FAIL() << "expected milvus::SegcoreError";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+    expect_data_format_broken(
+        [&] { CreateArrowScalarFromDefaultValue(field); });
+    expect_data_format_broken([&] {
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 1, value);
+    });
 }
 
 TEST_F(StorageUtilTest, TestInitArrowFileSystem) {

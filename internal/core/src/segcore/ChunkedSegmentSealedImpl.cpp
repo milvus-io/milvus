@@ -8334,7 +8334,8 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             mmap_config.GetMmapPopulate(),
             warmup_policy,
             writeback_mode,
-            struct_offsets);
+            struct_offsets,
+            schema_snapshot->ShouldLoadField(field_id));
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
         std::move(translator), nullptr);
     auto column = MakeChunkedColumnBase(data_type, std::move(slot), field_meta);
@@ -8558,7 +8559,8 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 mmap_config.GetMmapPopulate(),
                 warmup_policy,
                 writeback_mode,
-                struct_offsets);
+                struct_offsets,
+                schema_snapshot->ShouldLoadField(field_id));
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translator), nullptr);
         auto column =

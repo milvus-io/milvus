@@ -43,7 +43,8 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
     bool mmap_populate,
     const std::string& warmup_policy,
     MmapChunkWritebackMode writeback_mode,
-    std::shared_ptr<const IStructElementOffsets> struct_offsets)
+    std::shared_ptr<const IStructElementOffsets> struct_offsets,
+    bool eager_build)
     : total_rows_(field_data_info.row_count),
       segment_id_(segment_id),
       key_(
@@ -111,22 +112,40 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
     can_share_buffer_ = !IsVariableDataType(field_meta_.get_data_type()) &&
                         !field_meta_.is_nullable() && !struct_offsets_;
 
-    // Pre-build primary buffer for all primary cells
-    if (primary_cell_rows_ > 0 && !struct_offsets_) {
-        primary_buffer_ = build_buffer_for_rows(0, primary_cell_rows_, "");
+    if (eager_build) {
+        ensure_shared_buffers();
     }
+}
 
-    // For variable-length types, check if tail cell has different row count
-    if (!struct_offsets_ && !can_share_buffer_ && num_cells() > 1) {
-        auto last_cid = num_cells() - 1;
-        auto tail_rows = meta_.num_rows_until_chunk_[last_cid + 1] -
-                         meta_.num_rows_until_chunk_[last_cid];
-        if (tail_rows != primary_cell_rows_) {
-            tail_buffer_ = build_buffer_for_rows(
-                meta_.num_rows_until_chunk_[last_cid], tail_rows, "_tail");
-            tail_cell_rows_ = tail_rows;
-        }
+void
+DefaultValueChunkTranslator::ensure_shared_buffers() {
+    if (struct_offsets_) {
+        return;
     }
+    std::call_once(shared_buffers_once_, [this] {
+        std::optional<milvus::ChunkBuffer> primary;
+        if (primary_cell_rows_ > 0) {
+            primary = build_buffer_for_rows(0, primary_cell_rows_, "");
+        }
+
+        // For variable-length types, check if tail cell has different row count
+        std::optional<milvus::ChunkBuffer> tail;
+        int64_t tail_rows_built = 0;
+        if (!can_share_buffer_ && num_cells() > 1) {
+            auto last_cid = num_cells() - 1;
+            auto tail_rows = meta_.num_rows_until_chunk_[last_cid + 1] -
+                             meta_.num_rows_until_chunk_[last_cid];
+            if (tail_rows != primary_cell_rows_) {
+                tail = build_buffer_for_rows(
+                    meta_.num_rows_until_chunk_[last_cid], tail_rows, "_tail");
+                tail_rows_built = tail_rows;
+            }
+        }
+
+        primary_buffer_ = std::move(primary);
+        tail_buffer_ = std::move(tail);
+        tail_cell_rows_ = tail_rows_built;
+    });
 }
 
 DefaultValueChunkTranslator::~DefaultValueChunkTranslator() {
@@ -380,6 +399,9 @@ DefaultValueChunkTranslator::get_cells(
         std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
         res;
     res.reserve(cids.size());
+    if (!cids.empty() && !struct_offsets_) {
+        ensure_shared_buffers();
+    }
 
     for (auto cid : cids) {
         assert(cid + 1 < meta_.num_rows_until_chunk_.size());

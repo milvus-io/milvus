@@ -1459,3 +1459,80 @@ TEST_P(DefaultValueChunkTranslatorTest, TestNullableSparseVector) {
 
     EXPECT_EQ(total_rows, row_count);
 }
+
+TEST_P(DefaultValueChunkTranslatorTest,
+       TestDeferredGeometryDefaultBuildAndMalformedError) {
+    bool use_mmap = GetParam();
+    int64_t row_count = 16;
+
+    proto::schema::ValueField malformed;
+    malformed.set_string_data("invalid WKT");
+    FieldMeta bad_meta(FieldName("bad_geo"),
+                       FieldId(1401),
+                       DataType::GEOMETRY,
+                       true,
+                       malformed);
+    FieldDataInfo bad_info(1401, row_count, getMmapDirPath());
+
+    auto expect_data_format_broken = [](const auto& fn) {
+        try {
+            fn();
+            FAIL() << "expected milvus::SegcoreError";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+
+    expect_data_format_broken([&] {
+        DefaultValueChunkTranslator eager_bad(segment_id_,
+                                              bad_meta,
+                                              bad_info,
+                                              use_mmap,
+                                              true,
+                                              "",
+                                              MmapChunkWritebackMode::Disabled,
+                                              nullptr,
+                                              /*eager_build=*/true);
+    });
+
+    DefaultValueChunkTranslator deferred_bad(segment_id_,
+                                             bad_meta,
+                                             bad_info,
+                                             use_mmap,
+                                             true,
+                                             "",
+                                             MmapChunkWritebackMode::Disabled,
+                                             nullptr,
+                                             /*eager_build=*/false);
+    expect_data_format_broken([&] { deferred_bad.get_cells(nullptr, {0}); });
+    expect_data_format_broken([&] { deferred_bad.get_cells(nullptr, {0}); });
+
+    const std::string expected_wkb("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    proto::schema::ValueField valid_wkb;
+    valid_wkb.set_bytes_data(expected_wkb);
+    FieldMeta ok_meta(FieldName("ok_geo"),
+                      FieldId(1402),
+                      DataType::GEOMETRY,
+                      true,
+                      valid_wkb);
+    FieldDataInfo ok_info(1402, row_count, getMmapDirPath());
+
+    DefaultValueChunkTranslator deferred_ok(segment_id_,
+                                            ok_meta,
+                                            ok_info,
+                                            use_mmap,
+                                            true,
+                                            "",
+                                            MmapChunkWritebackMode::Disabled,
+                                            nullptr,
+                                            /*eager_build=*/false);
+    auto cells = deferred_ok.get_cells(nullptr, {0});
+    ASSERT_EQ(cells.size(), 1);
+    auto* string_chunk = static_cast<StringChunk*>(cells[0].second.get());
+    auto [views, valid] = string_chunk->StringViews(std::nullopt);
+    ASSERT_EQ(views.size(), static_cast<size_t>(row_count));
+    for (size_t i = 0; i < views.size(); ++i) {
+        EXPECT_TRUE(valid.empty() || valid[i]);
+        EXPECT_EQ(views[i], expected_wkb);
+    }
+}
