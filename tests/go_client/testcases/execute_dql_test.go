@@ -30,7 +30,7 @@ import (
 // TestExecuteDQLListAndCancel uses a WAL barrier for gRPC and a collection's
 // rate limit for REST, so neither case depends on a search happening to be slow.
 // A unique caller (gRPC) or trace ID (REST) isolates the batch from concurrent
-// tests, including when REST authentication is disabled. DQL quotas must be enabled.
+// tests, including when REST authentication is disabled.
 func TestExecuteDQLListAndCancel(t *testing.T) {
 	for _, transport := range []string{"grpc", "rest"} {
 		t.Run(transport, func(t *testing.T) {
@@ -87,23 +87,24 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			} else {
 				limitedName := common.GenRandomString("execute_dql_cancel_limited", 8)
 				createExecuteDQLCollection(ctx, t, root, limitedName, 101)
+				// Once an NQ=4 search consumes the allowance, this collection
+				// cannot refill it during the cancellation test.
 				require.NoError(t, root.AlterCollectionProperties(ctx,
-					client.NewAlterCollectionPropertiesOption(limitedName).WithProperty("collection.searchRate.max.vps", "1")))
+					client.NewAlterCollectionPropertiesOption(limitedName).WithProperty("collection.searchRate.max.vps", "0.001")))
 				limited, requestErr := client.NewSearchOption(limitedName, 1, []entity.Vector{
 					entity.FloatVector{1, 0}, entity.FloatVector{1, 0}, entity.FloatVector{1, 0}, entity.FloatVector{1, 0},
 				}).WithANNSField("vector").Request()
 				require.NoError(t, requestErr)
 				require.Eventually(t, func() bool {
-					response, callErr := service.Search(ctx, limited)
-					return merr.Code(merr.CheckRPCCall(response, callErr)) == merr.Code(merr.ErrServiceRateLimit)
+					return merr.Code(executeDQLProbeSearch(ctx, service, limited)) == merr.Code(merr.ErrServiceRateLimit)
 				}, 20*time.Second, 50*time.Millisecond, "the collection quota must reach the Proxy")
+				readyItem := map[string]any{"search": map[string]any{"collectionName": name, "data": [][]float32{{1, 0}}, "limit": 1}}
+				limitedItem := map[string]any{"search": map[string]any{"collectionName": limitedName, "data": [][]float32{{1, 0}, {1, 0}, {1, 0}, {1, 0}}, "limit": 1}}
+				// If HTTP reaches a different Proxy, its first limited search can
+				// consume that Proxy's allowance. The second then waits on retries.
 				payload, marshalErr := json.Marshal(map[string]any{
 					"maxConcurrency": 1,
-					"requests": []any{
-						map[string]any{"search": map[string]any{"collectionName": name, "data": [][]float32{{1, 0}}, "limit": 1}},
-						map[string]any{"search": map[string]any{"collectionName": limitedName, "data": [][]float32{{1, 0}, {1, 0}, {1, 0}, {1, 0}}, "limit": 1}},
-						map[string]any{"search": map[string]any{"collectionName": name, "data": [][]float32{{1, 0}}, "limit": 1}},
-					},
+					"requests":       []any{readyItem, limitedItem, limitedItem, readyItem},
 				})
 				require.NoError(t, marshalErr)
 				endpoint, _ := executeDQLRESTConfig()
@@ -215,6 +216,12 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			t.Logf("MULTISEARCH_CANCEL transport=%s code=3002 task_count=%d recovered=true", transport, len(batch.GetTaskIds()))
 		})
 	}
+}
+
+// A quota probe must observe one Proxy admission decision before the SDK can retry it.
+func executeDQLProbeSearch(ctx context.Context, service milvuspb.MilvusServiceClient, request *milvuspb.SearchRequest) error {
+	response, err := service.Search(ctx, request, client.WithRetryDisabled())
+	return merr.CheckRPCCall(response, err)
 }
 
 func executeDQLSearchRequests(searches ...*milvuspb.SearchRequest) []*milvuspb.DQLRequest {

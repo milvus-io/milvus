@@ -56,8 +56,7 @@ func TestExecuteDQLQuotaRecovery(t *testing.T) {
 			}
 			awaitRefusal := func(wanted error) {
 				require.Eventually(t, func() bool {
-					response, callErr := service.Search(ctx, limited)
-					return errors.Is(merr.CheckRPCCall(response, callErr), wanted)
+					return errors.Is(executeDQLProbeSearch(ctx, service, limited), wanted)
 				}, 15*time.Second, 20*time.Millisecond, "collection rate change must reach the Proxy")
 			}
 			call := func(includeReady bool, budget *int64) []int32 {
@@ -169,8 +168,7 @@ func TestExecuteDQLQuotaRecovery(t *testing.T) {
 			awaitRefusal(merr.ErrServiceQuotaExceeded)
 			setRate("0.001")
 			require.Eventually(t, func() bool {
-				response, callErr := service.Search(ctx, limited)
-				return merr.CheckRPCCall(response, callErr) == nil
+				return executeDQLProbeSearch(ctx, service, limited) == nil
 			}, 15*time.Second, 20*time.Millisecond, "consume the fresh limiter's first allowance")
 			awaitRefusal(merr.ErrServiceRateLimit)
 			attemptsBefore, retriesBefore = executeDQLAttemptCount(t, ctx), retries()
@@ -196,8 +194,7 @@ func TestExecuteDQLQuotaRecovery(t *testing.T) {
 			_, configErr = hp.AlterServerConfig("quotaAndLimits.limitReading.forceDeny", "true")
 			require.NoError(t, configErr)
 			require.Eventually(t, func() bool {
-				response, callErr := service.Search(ctx, ready)
-				return errors.Is(merr.CheckRPCCall(response, callErr), merr.ErrServiceQuotaExceeded)
+				return errors.Is(executeDQLProbeSearch(ctx, service, ready), merr.ErrServiceQuotaExceeded)
 			}, 15*time.Second, 50*time.Millisecond)
 			attemptsBefore, retriesBefore = executeDQLAttemptCount(t, ctx), retries()
 			require.Equal(t, []int32{merr.Code(merr.ErrServiceQuotaExceeded), merr.Code(merr.ErrServiceQuotaExceeded)}, call(true, nil))
@@ -207,8 +204,7 @@ func TestExecuteDQLQuotaRecovery(t *testing.T) {
 			_, configErr = hp.AlterServerConfig("quotaAndLimits.limitReading.forceDeny", previous)
 			require.NoError(t, configErr)
 			require.Eventually(t, func() bool {
-				response, callErr := service.Search(ctx, ready)
-				return merr.CheckRPCCall(response, callErr) == nil
+				return executeDQLProbeSearch(ctx, service, ready) == nil
 			}, 15*time.Second, 50*time.Millisecond)
 		})
 	}
