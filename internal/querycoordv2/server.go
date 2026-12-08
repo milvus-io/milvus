@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/json"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metacache"
@@ -43,7 +44,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/tsoutil"
@@ -84,11 +84,9 @@ type Server struct {
 	mixCoord types.MixCoord
 
 	// Meta
-	store     metastore.QueryCoordCatalog
-	meta      *meta.Meta
-	dist      *meta.DistributionManager
-	targetMgr meta.TargetManagerInterface
-	broker    meta.Broker
+	store  metastore.QueryCoordCatalog
+	meta   *meta.Meta
+	broker meta.Broker
 
 	// metaView is the shared metacache.MetaView injected by MixCoord.
 	metaView metacache.MetaView
@@ -178,19 +176,12 @@ func (s *Server) registerMetricsRequest() {
 	}
 
 	QueryDistAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-		collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-		return s.dist.GetDistributionJSON(collectionID), nil
+		bs, err := json.Marshal(metricsinfo.QueryCoordDist{})
+		return string(bs), err
 	}
 
 	QueryTargetAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-		scope := meta.CurrentTarget
-		v := jsonReq.Get(metricsinfo.MetricRequestParamTargetScopeKey)
-		if v.Exists() {
-			scope = meta.TargetScope(v.Int())
-		}
-
-		collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-		return s.targetMgr.GetTargetJSON(ctx, scope, collectionID), nil
+		return "[]", nil
 	}
 
 	QueryReplicasAction := func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
@@ -309,9 +300,6 @@ func (s *Server) initQueryCoord() error {
 	// Init observers
 	s.initObserver()
 
-	// Init load status cache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-
 	if err := s.initQViewsRuntime(queryViewCatalog); err != nil {
 		return err
 	}
@@ -351,7 +339,7 @@ func (s *Server) initMeta() error {
 		return merr.WrapErrServiceInternal("querycoord meta view is not set")
 	}
 	s.store = querycoord.NewCatalog(s.kv)
-	s.meta = meta.NewMeta(s.idAllocator, s.store, s.nodeMgr, s.metaView)
+	s.meta = meta.NewMeta(s.store, s.nodeMgr, s.metaView)
 
 	s.broker = meta.NewCoordinatorBroker(
 		s.mixCoord,
@@ -363,18 +351,10 @@ func (s *Server) initMeta() error {
 	metrics.QueryCoordNumCollections.WithLabelValues().Set(0)
 	metrics.QueryCoordNumPartitions.WithLabelValues().Set(0)
 
-	err := s.meta.ResourceManager.Recover(s.ctx)
+	err := s.meta.Recover(s.ctx)
 	if err != nil {
 		mlog.Warn(s.ctx, "failed to recover resource groups", mlog.Err(err))
 		return err
-	}
-
-	s.dist = meta.NewDistributionManager(s.nodeMgr)
-	targetMgr := meta.NewTargetManager(s.broker, s.meta, s.metaView)
-	s.targetMgr = targetMgr
-	err = s.targetMgr.Recover(s.ctx, s.store)
-	if err != nil {
-		mlog.Warn(s.ctx, "failed to recover collection targets", mlog.Err(err))
 	}
 
 	mlog.Info(s.ctx, "QueryCoord server initMeta done", mlog.Duration("duration", record.ElapseSpan()))
@@ -452,11 +432,6 @@ func (s *Server) Stop() error {
 	}
 
 	mlog.Info(s.ctx, "stop observers...")
-
-	// save target to meta store, after querycoord restart, make it fast to recover current target
-	if s.targetMgr != nil {
-		s.targetMgr.SaveCurrentTarget(s.ctx, s.store)
-	}
 
 	if s.resourceObserver != nil {
 		s.resourceObserver.Stop()
@@ -779,10 +754,7 @@ func (s *Server) watchLoadConfigChanges() {
 // GetInternalReplicasByCollection returns replicas for a collection from internal meta.
 // This method provides access to internal replica information including resource groups.
 func (s *Server) GetInternalReplicasByCollection(ctx context.Context, collectionID int64) []*meta.Replica {
-	if s.qviewsRuntime != nil {
-		return s.qviewsReplicaSnapshot(collectionID)
-	}
-	return s.meta.GetByCollection(ctx, collectionID)
+	return s.qviewsReplicaSnapshot(collectionID)
 }
 
 // IsCollectionUserSpecifiedReplicaMode returns whether the collection load config
@@ -792,74 +764,15 @@ func (s *Server) IsCollectionUserSpecifiedReplicaMode(ctx context.Context, colle
 	return cfg != nil && cfg.UserSpecifiedReplicaMode
 }
 
-func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Replica) error {
-	channels := s.targetMgr.GetDmChannelsByCollection(ctx, replica.GetCollectionID(), meta.CurrentTarget)
-	if len(channels) == 0 {
-		return merr.WrapErrServiceInternalMsg("no channels in current target")
-	}
-	for channelName := range channels {
-		leader := s.dist.ChannelDistManager.GetShardLeader(channelName, replica)
-		if leader == nil || leader.View == nil {
-			return merr.WrapErrServiceInternalMsg("replica %d (rg=%s): no leader for channel %s",
-				replica.GetID(), replica.GetResourceGroup(), channelName)
-		}
-		if err := utils.CheckDelegatorDataReady(s.nodeMgr, s.targetMgr, leader.View, meta.CurrentTarget); err != nil {
-			return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
-		}
-		if !leader.IsServiceable() {
-			err := merr.WrapErrChannelNotAvailable(channelName, "delegator reported not serviceable")
-			return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
-		}
-	}
-	return nil
-}
-
 // CheckReplicasServiceable checks every replica of the collection and returns a map of replica ID
 // to error for each non-serviceable one, instead of failing fast on the first bad replica. This
 // allows per-resource-group compliance reporting to attribute each failure to the replica's own
 // resource group. An empty map with no error means every replica is serviceable.
 func (s *Server) CheckReplicasServiceable(ctx context.Context, collectionID int64) map[int64]error {
-	if s.qviewsRuntime != nil {
-		return s.qviewsReplicaErrors(ctx, collectionID)
-	}
-	replicas := s.meta.GetByCollection(ctx, collectionID)
-	errs := make(map[int64]error)
-	for _, replica := range replicas {
-		if err := s.checkReplicaServiceable(ctx, replica); err != nil {
-			errs[replica.GetID()] = err
-		}
-	}
-	return errs
+	return s.qviewsReplicaErrors(ctx, collectionID)
 }
 
-// GetLeakedResourcesByCollectionPerRG returns the number of segments and channels still held by
-// querynodes that are NOT part of any current replica of the collection, grouped by the resource
-// group of the holding querynode. Ordinary QueryNodes use the authoritative ResourceManager mapping.
-// Embedded QueryNodes are excluded from that manager, so their RGs are resolved
-// from the caller's complete StreamingNode snapshot, including frozen nodes.
-// Nodes absent from both mappings are attributed to the empty RG (global).
+// GetLeakedResourcesByCollectionPerRG retains the legacy empty distribution response.
 func (s *Server) GetLeakedResourcesByCollectionPerRG(ctx context.Context, collectionID int64, streamingNodeRGs map[int64]string) map[string]int {
-	replicas := s.GetInternalReplicasByCollection(ctx, collectionID)
-	validNodes := typeutil.NewUniqueSet()
-	for _, r := range replicas {
-		validNodes.Insert(r.GetNodes()...)
-	}
-	leaked := make(map[string]int)
-	rgOf := func(nodeID int64) string {
-		if rg := s.meta.GetResourceGroupByNodeID(nodeID); rg != "" {
-			return rg
-		}
-		return streamingNodeRGs[nodeID]
-	}
-	for _, seg := range s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(collectionID)) {
-		if !validNodes.Contain(seg.Node) {
-			leaked[rgOf(seg.Node)]++
-		}
-	}
-	for _, ch := range s.dist.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID)) {
-		if !validNodes.Contain(ch.Node) {
-			leaked[rgOf(ch.Node)]++
-		}
-	}
-	return leaked
+	return map[string]int{}
 }

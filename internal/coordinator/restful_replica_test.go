@@ -136,15 +136,13 @@ func TestHandleReplicaLoadConfigCompliance(t *testing.T) {
 				ids = append(ids, 200)
 			}
 			defer mockey.Mock((*mixCoordImpl).ShowLoadCollections).Return(&querypb.ShowCollectionsResponse{Status: merr.Success(), CollectionIDs: ids}, nil).Build().UnPatch()
+			if tc.invisibleRG != "" {
+				defer mockey.Mock((*meta.Replica).IsQueryVisible).To(func(r *meta.Replica) bool { return r.GetResourceGroup() != tc.invisibleRG }).Build().UnPatch()
+			}
 			replicas := make(map[int64][]*meta.Replica)
 			for id, rgs := range map[int64][]string{100: tc.actual, 200: tc.next} {
 				for i, rg := range rgs {
 					r := meta.NewReplica(&querypb.Replica{ID: id + int64(i), CollectionID: id, ResourceGroup: rg})
-					if rg == tc.invisibleRG {
-						m := r.CopyForWrite()
-						m.SetQueryInvisible(true)
-						r = m.IntoReplica()
-					}
 					replicas[id] = append(replicas[id], r)
 				}
 			}
