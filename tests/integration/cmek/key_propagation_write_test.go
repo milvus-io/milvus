@@ -179,8 +179,7 @@ func (s *propagationFlushSuite) TestFlush() {
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
 	if s.version == 3 {
-		snapshot := s.parquetReadSnapshot(ctx, collectionID)
-		s.Require().True(snapshot.matches(manifests, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID))))
+		s.waitParquetReadSnapshot(ctx, collectionID, manifests)
 	} else {
 		s.assertRawLoadedSegments(ctx, collectionID, segments)
 	}
