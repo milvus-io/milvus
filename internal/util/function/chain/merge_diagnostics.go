@@ -55,15 +55,15 @@ func (c *fusionChunkCounts) observe(key candidateKey, input int) {
 // Candidate identities are retained only in the current chunk's local map,
 // never in the trace event or the operator.
 type mergeDiagnostics struct {
-	started time.Time
+	started   time.Time
 	inputRows []int64
-	unique int64
-	shared int64
+	unique    int64
+	shared    int64
 }
 
 func newMergeDiagnostics(inputCount int) *mergeDiagnostics {
 	return &mergeDiagnostics{
-		started: time.Now(),
+		started:   time.Now(),
 		inputRows: make([]int64, inputCount),
 	}
 }

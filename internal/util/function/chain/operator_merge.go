@@ -24,11 +24,10 @@ import (
 	"slices"
 	"strings"
 
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -51,10 +50,10 @@ const (
 )
 
 const (
-	MergeParamStrategy  = "strategy"
-	MergeParamK         = "k"
-	MergeParamWeights   = "weights"
-	MergeParamNormScore = "norm_score"
+	MergeParamStrategy    = "strategy"
+	MergeParamK           = "k"
+	MergeParamWeights     = "weights"
+	MergeParamNormScore   = "norm_score"
 	MergeParamDiagnostics = "diagnostics"
 )
 
@@ -63,11 +62,11 @@ func init() {
 }
 
 type mergeSpec struct {
-	strategy   MergeStrategy
-	rrfK       float64
-	weights    []float64
-	weightsSet bool
-	normalize  bool
+	strategy    MergeStrategy
+	rrfK        float64
+	weights     []float64
+	weightsSet  bool
+	normalize   bool
 	diagnostics bool
 }
 

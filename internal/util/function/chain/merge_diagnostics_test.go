@@ -22,7 +22,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -36,7 +35,7 @@ func TestFusionChunkCounts(t *testing.T) {
 	e0, e1 := candidateKey{intID: 1, hasElement: true}, candidateKey{intID: 1, hasElement: true, elementIndex: 1}
 	s := candidateKey{kind: candidateIDString, stringID: "1"}
 	for _, tc := range []struct {
-		name string
+		name   string
 		inputs [][]candidateKey
 		unique int
 		shared int64
@@ -114,10 +113,14 @@ func (s *MergeHelperTestSuite) TestMergeDiagnostics() {
 	}
 }
 
-func TestMergeDiagnosticsWithoutSpan(t *testing.T) {
-	// With diagnostics enabled but no recorded span, the existing constructor
-	// and validation behavior are unchanged.
+func (s *MergeHelperTestSuite) TestMergeDiagnosticsWithoutSpan() {
+	first := s.createDF([]int64{1, 2}, []float32{1, 0.9}, []int64{2})
+	defer first.Release()
 	op := NewMergeOp(MergeStrategyRRF, WithMergeDiagnostics(true))
-	_, err := op.ExecuteMulti(types.NewFuncContext(memory.DefaultAllocator), nil)
-	require.Error(t, err)
+	out, err := op.ExecuteMulti(types.NewFuncContext(s.pool), []*DataFrame{first})
+	s.Require().NoError(err)
+	defer out.Release()
+	result, err := ToSearchResultData(out)
+	s.Require().NoError(err)
+	s.Equal([]int64{1, 2}, result.GetIds().GetIntId().GetData())
 }
