@@ -456,6 +456,7 @@ TEST_F(SchemaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 
+    schema_proto.clear_functions();
     schema_proto.mutable_fields(1)->clear_is_function_output();
     EXPECT_FALSE(
         Schema::ParseFrom(schema_proto)->IsBM25FunctionOutput(FieldId(101)));

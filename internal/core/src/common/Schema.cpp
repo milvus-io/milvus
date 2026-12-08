@@ -41,15 +41,6 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
     schema->set_schema_version(schema_proto.version());
     // schema->set_auto_id(schema_proto.autoid());
 
-    for (const auto& function : schema_proto.functions()) {
-        if (function.type() != milvus::proto::schema::BM25) {
-            continue;
-        }
-        for (const auto output_field_id : function.output_field_ids()) {
-            schema->bm25_function_output_fields_.emplace(output_field_id);
-        }
-    }
-
     // NOTE: only two system
 
     auto process_field = [&schema, &schema_proto](const auto& child) {
@@ -57,11 +48,6 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
 
         auto f = FieldMeta::ParseFrom(child);
         schema->AddField(std::move(f));
-
-        if (!child.is_function_output() ||
-            child.data_type() != proto::schema::SparseFloatVector) {
-            schema->bm25_function_output_fields_.erase(field_id);
-        }
 
         if (child.is_primary_key()) {
             AssertInfo(!schema->get_primary_field_id().has_value(),
@@ -99,6 +85,15 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
          schema_proto.struct_array_fields()) {
         for (const auto& sub_field : child.fields()) {
             process_field(sub_field);
+        }
+    }
+
+    for (const auto& function : schema_proto.functions()) {
+        if (function.type() != milvus::proto::schema::BM25) {
+            continue;
+        }
+        for (const auto output_field_id : function.output_field_ids()) {
+            schema->bm25_function_output_fields_.emplace(output_field_id);
         }
     }
 

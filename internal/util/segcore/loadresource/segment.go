@@ -126,7 +126,7 @@ func indexSkipsRawField(schema *schemapb.CollectionSchema, field *schemapb.Field
 	if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams()); err != nil {
 		return false, err
 	}
-	return !field.GetNullable() && typeutil.IsBM25FunctionOutputField(field, schema), nil
+	return typeutil.IsBM25FunctionOutputField(field, schema), nil
 }
 
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
