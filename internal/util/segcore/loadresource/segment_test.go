@@ -97,8 +97,10 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 				return peak.DiskBytes, final.DiskBytes
 			}
 			indexPeak, indexFinal := estimate()
-			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: tc.groupID, ChildFields: tc.children,
-				Binlogs: []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
+			info.BinlogPaths = []*datapb.FieldBinlog{{
+				FieldID:     tc.groupID,
+				ChildFields: tc.children,
+				Binlogs:     []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
 			}}
 			peak, final := estimate()
 			require.Equal(t, indexPeak+tc.wantDisk, peak)
