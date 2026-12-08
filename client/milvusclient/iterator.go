@@ -370,20 +370,20 @@ func (it *queryIterator) fetchNextBatch(ctx context.Context) (ResultSet, error) 
 
 // cacheNextBatch returns the next batch and updates the cache.
 func (it *queryIterator) cacheNextBatch(rs ResultSet) (ResultSet, error) {
-	var result ResultSet
-	if rs.ResultCount > it.batchSize {
-		result = rs.Slice(0, it.batchSize)
-		it.cached = rs.Slice(it.batchSize, rs.ResultCount)
-	} else {
-		result = rs
+	if rs.ResultCount == 0 {
 		it.cached = ResultSet{}
-	}
-
-	if result.ResultCount == 0 {
 		return ResultSet{}, io.EOF
 	}
 
-	// extract and update the last PK for pagination
+	var result, remaining ResultSet
+	if rs.ResultCount > it.batchSize {
+		result = rs.Slice(0, it.batchSize)
+		remaining = rs.Slice(it.batchSize, rs.ResultCount)
+	} else {
+		result = rs
+	}
+
+	// extract and update the last PK for pagination before committing cache state
 	pkColumn := result.GetColumn(it.pkField.Name)
 	if pkColumn == nil {
 		// try to find PK in Fields
@@ -395,14 +395,17 @@ func (it *queryIterator) cacheNextBatch(rs ResultSet) (ResultSet, error) {
 		}
 	}
 
-	if pkColumn != nil && pkColumn.Len() > 0 {
-		pk, err := pkColumn.Get(pkColumn.Len() - 1)
-		if err != nil {
-			return ResultSet{}, errors.Wrapf(err, "failed to get last pk value")
-		}
-		it.lastPK = pk
+	if pkColumn == nil || pkColumn.Len() == 0 {
+		return ResultSet{}, errors.Errorf("primary key column %q missing or empty in query result", it.pkField.Name)
 	}
 
+	pk, err := pkColumn.Get(pkColumn.Len() - 1)
+	if err != nil {
+		return ResultSet{}, errors.Wrapf(err, "failed to get last pk value")
+	}
+
+	it.lastPK = pk
+	it.cached = remaining
 	return result, nil
 }
 

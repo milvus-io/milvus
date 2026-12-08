@@ -18,6 +18,7 @@ package milvusclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -28,11 +29,13 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
@@ -1106,5 +1109,105 @@ func TestComposeIteratorExprVarChar(t *testing.T) {
 
 	t.Run("combined with base expression", func(t *testing.T) {
 		assert.Equal(t, `(age > 10) and ID > "a\"b"`, newIt("age > 10", `a"b`).composeIteratorExpr())
+	})
+}
+
+type failingPKColumn struct {
+	column.Column
+	failErr *error
+}
+
+func (c *failingPKColumn) Get(idx int) (any, error) {
+	if c.failErr != nil && *c.failErr != nil {
+		return nil, *c.failErr
+	}
+	return c.Column.Get(idx)
+}
+
+func (c *failingPKColumn) Slice(start, end int) column.Column {
+	return &failingPKColumn{
+		Column:  c.Column.Slice(start, end),
+		failErr: c.failErr,
+	}
+}
+
+func TestQueryIteratorCacheNextBatchPreservesCacheOnPKError(t *testing.T) {
+	newIter := func(batchSize int, pkCol column.Column, resultCount int) *queryIterator {
+		var fields []column.Column
+		if pkCol != nil {
+			fields = []column.Column{pkCol}
+		}
+		return &queryIterator{
+			pkField:   entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true),
+			batchSize: batchSize,
+			limit:     Unlimited,
+			lastPK:    int64(0),
+			cached: ResultSet{
+				ResultCount: resultCount,
+				Fields:      fields,
+			},
+		}
+	}
+
+	t.Run("split cached page retains all rows on pk decode failure and retries cleanly", func(t *testing.T) {
+		failErr := errors.New("injected PK decode failure")
+		pkCol := &failingPKColumn{
+			Column:  column.NewColumnInt64("ID", []int64{1, 2, 3}),
+			failErr: &failErr,
+		}
+		it := newIter(2, pkCol, 3)
+
+		_, err := it.cacheNextBatch(it.cached)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, failErr)
+		assert.Equal(t, 3, it.cached.ResultCount)
+		assert.Equal(t, int64(0), it.lastPK)
+
+		// Clear the injected failure and retry: no rows should be lost.
+		failErr = nil
+		batch1, err := it.cacheNextBatch(it.cached)
+		require.NoError(t, err)
+		assert.Equal(t, 2, batch1.ResultCount)
+		assert.Equal(t, int64(2), it.lastPK)
+		assert.Equal(t, 1, it.cached.ResultCount)
+
+		batch2, err := it.cacheNextBatch(it.cached)
+		require.NoError(t, err)
+		assert.Equal(t, 1, batch2.ResultCount)
+		assert.Equal(t, int64(3), it.lastPK)
+		assert.Equal(t, 0, it.cached.ResultCount)
+	})
+
+	t.Run("unsplit cached page retains rows on pk decode failure and retries cleanly", func(t *testing.T) {
+		failErr := errors.New("injected PK decode failure")
+		pkCol := &failingPKColumn{
+			Column:  column.NewColumnInt64("ID", []int64{10, 20}),
+			failErr: &failErr,
+		}
+		it := newIter(5, pkCol, 2)
+
+		_, err := it.cacheNextBatch(it.cached)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, failErr)
+		assert.Equal(t, 2, it.cached.ResultCount)
+		assert.Equal(t, int64(0), it.lastPK)
+
+		failErr = nil
+		batch, err := it.cacheNextBatch(it.cached)
+		require.NoError(t, err)
+		assert.Equal(t, 2, batch.ResultCount)
+		assert.Equal(t, int64(20), it.lastPK)
+		assert.Equal(t, 0, it.cached.ResultCount)
+	})
+
+	t.Run("nonempty page missing pk column errors without advancing cache or cursor", func(t *testing.T) {
+		nameCol := column.NewColumnVarChar("Name", []string{"a", "b"})
+		it := newIter(2, nameCol, 2)
+
+		_, err := it.cacheNextBatch(it.cached)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `primary key column "ID" missing or empty`)
+		assert.Equal(t, 2, it.cached.ResultCount)
+		assert.Equal(t, int64(0), it.lastPK)
 	})
 }
