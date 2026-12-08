@@ -62,6 +62,11 @@ func newIdempotencyInterceptor(config WindowConfig) *idempotencyInterceptor {
 }
 
 func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
+	return newInterceptorWithCache(newWindowManager(config), param)
+}
+
+func newInterceptorWithCache(cache *windowManager, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
+	config := cache.config
 	var currentTimeTick idempotencyutils.CurrentTimeTickProvider
 	var txnActive idempotencyutils.TxnActiveChecker
 	if param != nil && param.MVCCManager != nil {
@@ -85,7 +90,6 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		replicateManager := param.ReplicateManager
 		replicateRole = replicateManager.Role
 	}
-	cache := newWindowManager(config)
 	cache.start()
 	interceptor := &idempotencyInterceptor{
 		cache:                  cache,
@@ -370,6 +374,9 @@ func (impl *idempotencyInterceptor) appendIdempotentMessage(ctx context.Context,
 	window := impl.cache.acquireWindow(msg.VChannel())
 	defer window.release()
 	begin := window.Begin(key, msg)
+	if begin.Err != nil {
+		return nil, begin.Err
+	}
 	switch begin.Decision {
 	case BeginDecisionOwner:
 		failpoint.Inject("beforeIdempotencyAppend", func(value failpoint.Value) {
@@ -415,6 +422,9 @@ func (impl *idempotencyInterceptor) appendIdempotentTxnCommitMessage(ctx context
 	window := impl.cache.acquireWindow(msg.VChannel())
 	defer window.release()
 	begin := window.Begin(key, msg)
+	if begin.Err != nil {
+		return nil, begin.Err
+	}
 	switch begin.Decision {
 	case BeginDecisionOwner:
 		insertResult := impl.txnInsertResultBuffers.Build(msg)
@@ -594,16 +604,6 @@ func (impl *idempotencyInterceptor) appendTxnBodyWithInsertResult(ctx context.Co
 
 func (impl *idempotencyInterceptor) Close() {
 	impl.cache.shutdown()
-	// Drop the per-vchannel window metric series so they do not linger in the
-	// registry after this interceptor (one per pchannel WAL) tears down.
-	impl.cache.mu.Lock()
-	defer impl.cache.mu.Unlock()
-	for vc := range impl.cache.windows {
-		deleteWindowMetrics(vc)
-	}
-	for vc := range impl.cache.idleCounters {
-		deleteWindowCounters(vc)
-	}
 }
 
 // idempotencyKeyOf reads the idempotency key from the message property. The

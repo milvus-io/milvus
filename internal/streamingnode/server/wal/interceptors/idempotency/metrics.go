@@ -1,8 +1,13 @@
 package idempotency
 
 import (
+	"strconv"
+
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -63,4 +68,26 @@ func vchannelOf(msg message.MutableMessage) string {
 		return ""
 	}
 	return msg.VChannel()
+}
+
+// Bound once per WAL so a spill or lookup only updates the corresponding counter.
+type spillMetrics struct {
+	labels               []string
+	hotBytes             prometheus.Gauge
+	writes, probes, hits prometheus.Counter
+}
+
+func newSpillMetrics(ch types.PChannelInfo) *spillMetrics {
+	labels := []string{paramtable.GetStringNodeID(), ch.Name, strconv.FormatInt(ch.Term, 10)}
+	counter := func(op string) prometheus.Counter {
+		return metrics.WALIdempotencySpillOperations.WithLabelValues(append(labels, op)...)
+	}
+	return &spillMetrics{labels: labels, hotBytes: metrics.WALIdempotencyHotBytes.WithLabelValues(labels...), writes: counter("write"), probes: counter("probe"), hits: counter("hit")}
+}
+
+func (m *spillMetrics) close() {
+	metrics.WALIdempotencyHotBytes.DeleteLabelValues(m.labels...)
+	for _, op := range []string{"write", "probe", "hit"} {
+		metrics.WALIdempotencySpillOperations.DeleteLabelValues(append(m.labels, op)...)
+	}
 }

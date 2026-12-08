@@ -19,23 +19,26 @@ package idempotency
 import (
 	"container/heap"
 	"container/list"
+	"context"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/spill"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type cachedRecord struct {
 	*idempotencyview.Record
-	window *Window
-	key    IdempotencyKey
-	at     time.Time
-	size   int
-	seq    uint64
-	global *list.Element
-	local  *list.Element
+	window      *Window
+	key         IdempotencyKey
+	expiryIndex int
+	size        int
+	seq         uint64
+	global      *list.Element
+	local       *list.Element
 }
 
 // windowManager owns one PChannel's committed records. Pending owners remain
@@ -49,6 +52,11 @@ type windowManager struct {
 	eligible     windowHeap
 	bytes        int
 	sequence     uint64
+	expiry       expiryHeap
+	spill        *spill.Store
+	metrics      *spillMetrics
+	storageErr   error
+	onFatal      func(error)
 	stop         chan struct{}
 	done         chan struct{}
 	close        sync.Once
@@ -127,25 +135,35 @@ func (m *windowManager) registerRecoveredWindow(vc string, w *Window) {
 	observeWindowEntries(vc, len(w.entries))
 }
 
-func (m *windowManager) expired(record *cachedRecord, now time.Time) bool {
-	return m.config.TTL > 0 && !now.Before(record.at.Add(m.config.TTL))
+func (m *windowManager) ttl() time.Duration {
+	if m.config.ttlNow != nil {
+		return m.config.ttlNow()
+	}
+	return m.config.TTL
+}
+func (m *windowManager) expired(tt uint64, now time.Time) bool {
+	ttl := m.ttl()
+	return ttl > 0 && tt <= idempotencyview.Cutoff(now, ttl)
 }
 
 func (m *windowManager) expireLocked(now time.Time, limit int) int {
+	if len(m.expiry) == 0 {
+		return 0
+	}
+	ttl := m.ttl()
+	if ttl <= 0 {
+		return 0
+	}
+	cutoff := idempotencyview.Cutoff(now, ttl)
 	removed := 0
-	for m.order.Len() > 0 && removed < limit {
-		record := m.order.Front().Value.(*cachedRecord)
-		if !m.expired(record, now) {
-			break
-		}
-		m.removeLocked(record)
+	for len(m.expiry) > 0 && removed < limit && m.expiry[0].SourceTimeTick <= cutoff {
+		m.removeLocked(m.expiry[0])
 		removed++
 	}
 	return removed
 }
 
-func (m *windowManager) touchLocked(record *cachedRecord, now time.Time) {
-	record.at = now
+func (m *windowManager) touchLocked(record *cachedRecord) {
 	m.sequence++
 	record.seq = m.sequence
 	m.order.MoveToBack(record.global)
@@ -153,33 +171,88 @@ func (m *windowManager) touchLocked(record *cachedRecord, now time.Time) {
 	m.updateEligibleLocked(record.window)
 }
 
-func (m *windowManager) addLocked(w *Window, record *idempotencyview.Record, at time.Time) {
+func (m *windowManager) addLocked(w *Window, record *idempotencyview.Record) *cachedRecord {
 	w.hadRecords = true
 	key := IdempotencyKey(record.IdempotencyKey)
 	if old := w.entries[key]; old != nil {
 		m.removeLocked(old)
 	}
 	m.sequence++
-	item := &cachedRecord{Record: record, window: w, key: key, at: at, size: record.Size(), seq: m.sequence}
+	item := &cachedRecord{Record: record, window: w, key: key, size: record.Size(), seq: m.sequence}
+	heap.Push(&m.expiry, item)
 	item.global = m.order.PushBack(item)
 	item.local = w.order.PushBack(item)
 	w.entries[key] = item
 	w.bytes += item.size
 	m.bytes += item.size
+	if m.metrics != nil {
+		m.metrics.hotBytes.Set(float64(m.bytes))
+	}
 	m.updateEligibleLocked(w)
+	return item
 }
 
 func (m *windowManager) removeLocked(record *cachedRecord) {
 	w := record.window
+	heap.Remove(&m.expiry, record.expiryIndex)
 	delete(w.entries, record.key)
 	w.order.Remove(record.local)
 	m.order.Remove(record.global)
 	w.bytes -= record.size
 	m.bytes -= record.size
+	if m.metrics != nil {
+		m.metrics.hotBytes.Set(float64(m.bytes))
+	}
 	m.updateEligibleLocked(w)
 	observeWindowEviction(w.vchannel, 1)
 	observeWindowEntries(w.vchannel, len(w.entries))
 	m.removeEmptyWindowLocked(w)
+}
+
+func (m *windowManager) storageFailure(err error) {
+	if err != nil && m.storageErr == nil {
+		m.storageErr = merr.Wrap(err, "idempotency spill")
+		if m.onFatal != nil {
+			m.onFatal(m.storageErr)
+		}
+	}
+}
+
+func (m *windowManager) admitLocked(w *Window, r *idempotencyview.Record, now time.Time) int {
+	item := m.addLocked(w, r)
+	// An indivisible oversized response goes directly to disk without displacing
+	// smaller hot records. Keep it in memory if writing the pair fails.
+	if m.config.MaxSize > 0 && item.size > m.config.MaxSize {
+		if m.spillLocked(item, now) {
+			return 1
+		}
+		return 0
+	}
+	removed := 0
+	for m.config.MaxCount > 0 && len(w.entries) > m.config.MaxCount {
+		if !m.spillLocked(w.order.Front().Value.(*cachedRecord), now) {
+			return removed
+		}
+		removed++
+	}
+	return removed + m.evictLocked(now)
+}
+
+func (m *windowManager) spillLocked(r *cachedRecord, now time.Time) bool {
+	if m.spill != nil && !m.expired(r.SourceTimeTick, now) {
+		if m.storageErr != nil {
+			return false
+		}
+		if err := m.spill.Put(r.window.vchannel, r.Record); err != nil {
+			m.storageFailure(err)
+			return false
+		}
+		if m.metrics != nil {
+			m.metrics.writes.Inc()
+		}
+	}
+	m.removeLocked(r)
+	return true
 }
 
 func (m *windowManager) evictLocked(now time.Time) int {
@@ -188,10 +261,12 @@ func (m *windowManager) evictLocked(now time.Time) int {
 		oldest := m.order.Front().Value.(*cachedRecord)
 		// TTL always overrides minCount. Otherwise prefer an over-quota
 		// VChannel, falling back to global LRU when all soft floors bind.
-		if !m.expired(oldest, now) && len(m.eligible) > 0 {
+		if !m.expired(oldest.SourceTimeTick, now) && len(m.eligible) > 0 {
 			oldest = m.eligible[0].order.Front().Value.(*cachedRecord)
 		}
-		m.removeLocked(oldest)
+		if !m.spillLocked(oldest, now) {
+			break
+		}
 		removed++
 	}
 	return removed
@@ -214,7 +289,7 @@ func (m *windowManager) updateEligibleLocked(w *Window) {
 
 // restore is the compatibility path for unordered caller-provided snapshots.
 // It preserves original commit age, without extending it to WAL-open time.
-// Production WAL startup uses restoreOrdered and does not build or sort this array.
+// Production WAL startup streams directly into the prepared window.
 func (m *windowManager) restore(snapshots map[string]*idempotencyview.Snapshot) map[string]*Window {
 	type recovered struct {
 		window *Window
@@ -230,7 +305,7 @@ func (m *windowManager) restore(snapshots map[string]*idempotencyview.Snapshot) 
 			if record == nil || record.IdempotencyKey == "" {
 				continue
 			}
-			if m.config.TTL > 0 && !now.Before(tsoutil.PhysicalTime(record.SourceTimeTick).Add(m.config.TTL)) {
+			if m.expired(record.SourceTimeTick, now) {
 				continue
 			}
 			records = append(records, recovered{window: w, record: record})
@@ -238,12 +313,7 @@ func (m *windowManager) restore(snapshots map[string]*idempotencyview.Snapshot) 
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].record.SourceTimeTick < records[j].record.SourceTimeTick })
 	for _, item := range records {
-		at := tsoutil.PhysicalTime(item.record.SourceTimeTick)
-		if at.After(now) {
-			at = now
-		}
-		m.addLocked(item.window, item.record, at)
-		m.evictLocked(now)
+		m.admitLocked(item.window, item.record, now)
 	}
 	return windows
 }
@@ -254,20 +324,15 @@ func (m *windowManager) restoreOrdered(snapshot *idempotencyview.RecoverySnapsho
 	windows := make(map[string]*Window, len(snapshot.VChannels))
 	now := m.config.Now()
 	snapshot.Range(func(vc string, record *idempotencyview.Record) bool {
-		at := tsoutil.PhysicalTime(record.SourceTimeTick)
-		if m.config.TTL > 0 && !now.Before(at.Add(m.config.TTL)) {
+		if m.expired(record.SourceTimeTick, now) {
 			return true
-		}
-		if at.After(now) {
-			at = now
 		}
 		w := windows[vc]
 		if w == nil {
 			w = m.newWindow(vc)
 			windows[vc] = w
 		}
-		m.addLocked(w, record, at)
-		m.evictLocked(now)
+		m.admitLocked(w, record, now)
 		return true
 	})
 	return windows
@@ -283,16 +348,30 @@ func (m *windowManager) start() {
 		defer close(m.done)
 		ticker := time.NewTicker(min(time.Second, m.config.TTL))
 		defer ticker.Stop()
+		var nextDiskSweep time.Time
 		for {
 			select {
 			case <-m.stop:
 				return
 			case <-ticker.C:
+				now := m.config.Now()
+				scanDisk := m.spill != nil && !now.Before(nextDiskSweep)
+				if scanDisk {
+					nextDiskSweep = now.Add(max(time.Second, min(m.ttl()/4, time.Minute)))
+				}
 				for {
 					m.mu.Lock()
-					removed := m.expireLocked(m.config.Now(), 256)
+					removed := m.expireLocked(now, 256)
+					if m.storageErr != nil {
+						scanDisk = false
+					}
+					if scanDisk {
+						var err error
+						scanDisk, err = m.spill.Sweep(idempotencyview.Cutoff(now, m.ttl()), 256)
+						m.storageFailure(err)
+					}
 					m.mu.Unlock()
-					if removed < 256 {
+					if removed < 256 && !scanDisk {
 						break
 					}
 					select {
@@ -307,8 +386,30 @@ func (m *windowManager) start() {
 }
 
 func (m *windowManager) shutdown() {
-	m.close.Do(func() { close(m.stop) })
-	<-m.done
+	m.close.Do(func() {
+		if m.stop != nil {
+			close(m.stop)
+			<-m.done
+		}
+		if m.spill != nil {
+			if err := m.spill.Close(); err != nil {
+				mlog.Warn(context.TODO(), "close idempotency spill", mlog.Err(err))
+			}
+		}
+		// Drop the per-vchannel window metric series so they do not linger in the
+		// registry after this interceptor (one per pchannel WAL) tears down.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.metrics != nil {
+			m.metrics.close()
+		}
+		for vc := range m.windows {
+			deleteWindowMetrics(vc)
+		}
+		for vc := range m.idleCounters {
+			deleteWindowCounters(vc)
+		}
+	})
 }
 
 // Only channels above their soft count enter this heap. Its root identifies
@@ -339,4 +440,23 @@ func (h *windowHeap) Pop() any {
 	*h = (*h)[:last]
 	w.heapIndex = -1
 	return w
+}
+
+// Commit timestamps need not follow append completion or last-access order.
+type expiryHeap []*cachedRecord
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].SourceTimeTick < h[j].SourceTimeTick }
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].expiryIndex = i
+	h[j].expiryIndex = j
+}
+func (h *expiryHeap) Push(x any) { r := x.(*cachedRecord); r.expiryIndex = len(*h); *h = append(*h, r) }
+func (h *expiryHeap) Pop() any {
+	n := len(*h) - 1
+	r := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return r
 }

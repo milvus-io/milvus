@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
@@ -324,12 +327,26 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	if cursor != nil {
 		streamBuilder = &replicaRecoveryBuilder{WALImpls: l, cursor: cursor, ready: liveReady, onFatal: roWAL.markUnavailable}
 	}
+	scopedBuilders := slices.Clone(o.interceptorBuilders)
+	var restore func(string, *idempotencyview.Record) error
+	for idx, builder := range scopedBuilders {
+		if b, ok := builder.(*idempotency.Builder); ok {
+			prepared, err := b.Prepare(opt.Channel, roWAL.markUnavailable)
+			if err != nil {
+				return nil, err
+			}
+			scopedBuilders[idx] = prepared
+			resources.idempotency = prepared.Close
+			restore = prepared.Restore
+		}
+	}
 	var retention vchannel.QueryRetention
 	if readSide != nil {
 		retention = replicaQueryRetention{local: readSide.readQueries, publisher: roWAL.replicaPublisher}
 	}
 	opts := []recovery.RecoveryStorageOption{
 		recovery.WithWriterCatalog(catalog),
+		recovery.WithIdempotencyRestore(restore),
 		recovery.WithWriterPersistence(roWAL.writerPersistence),
 		recovery.WithQueryRetention(retention),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
@@ -413,7 +430,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	for vchannel := range snapshot.WritePathRecovery.VChannels {
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
-	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
+	wal := adaptImplsToRWWAL(roWAL, scopedBuilders, param)
 	wal.readSide = readSide
 	wal.queryViewHandler = resources.queryViewHandler
 

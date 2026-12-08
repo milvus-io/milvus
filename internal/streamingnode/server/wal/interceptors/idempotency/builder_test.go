@@ -28,7 +28,7 @@ func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 		vchannel        = "builder-restored"
 		expiredVChannel = "builder-expired"
 	)
-	commitTT := tsoutil.ComposeTSByTime(time.Now().Add(-time.Minute))
+	commitTT := tsoutil.ComposeTSByTime(time.Now().Add(-10 * time.Second))
 	expired := &idempotencyview.Record{IdempotencyKey: "expired-key", SourceTimeTick: 1}
 	originalID := newTestMessageID(10)
 	lastConfirmed := newTestMessageID(9)

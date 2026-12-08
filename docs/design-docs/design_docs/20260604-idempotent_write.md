@@ -26,7 +26,7 @@ restart or a WAL failover rather than only covering in-process retries.
 This document owns the client contract and dedup-window behavior.
 [WALSummary Design](wal/summary.md) owns the shared storage format, persistence,
 recovery, retention and GC protocols. RecoveryStorage restores interceptor
-windows at the startup barrier using a bounded newest-history read; see
+windows by streaming unexpired history at the startup barrier. See
 [WALSummary integration](wal/summary.md#7-implementation-and-integration-status).
 
 Idempotency is always available for `Insert`: a non-empty client-supplied key
@@ -70,8 +70,7 @@ cannot be done correctly for autoID collections at all.
 - A duplicate retry returns the original attempt's primary keys, so the client's view
   of assigned IDs is stable across retries.
 - Retained records survive streaming node restart and WAL failover within the
-  configured PChannel TTL and size budget. Process-local access refreshes are not
-  a recovery guarantee.
+  configured lifetime measured from the original WAL commit TimeTick.
 - No data loss in the summary store under any crash point.
 - Keyless inserts bypass request-level deduplication and create no idempotency records.
 
@@ -112,16 +111,16 @@ Legacy global or collection enable settings have no effect.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `streaming.idempotency.ttlPerPChannel` | `1h` | Idle TTL for committed records in a PChannel. Duplicate access refreshes it in memory; recovery uses original commit time. |
-| `streaming.idempotency.maxSizePerPChannel` | `256MB` | Estimated record bytes shared across all VChannels in one PChannel, evicted by last access. Recovery plans newest chunks by encoded Insert + Idempotency section bytes, including one boundary chunk. |
+| `streaming.idempotency.ttlPerPChannel` | `1m` | Retry lifetime from the original commit TimeTick, including after recovery. |
+| `streaming.idempotency.maxSizePerPChannel` | `64MB` | Estimated hot-record bytes shared across all VChannels in one PChannel. Unexpired records spill under either the byte cap or the 64-record hot limit per VChannel. |
 | `streaming.idempotency.bestEffortMinCountPerVChannel` | `16` | Soft per-VChannel count preference under capacity pressure; TTL and PChannel capacity override it. Recovery reserves no minimum. |
 | `streaming.summary.maxRetentionBytes` | `4GB` | Per-PChannel retained-object byte floor for WALSummary GC. Regular prefix GC runs only above this size and preserves at least this many bytes after whole-chunk deletion. `0` removes only the byte floor; age, DataView and idempotency recovery protections still apply. |
 | `streaming.idempotency.maxKeyLength` | `256` | Maximum accepted explicit key length in bytes. |
 
-Idempotency retention is captured when a WAL opens; these three settings are
-not dynamically refreshed. Nonpositive TTL or maxSize uses the default;
-minCount zero disables the soft preference. No alias is provided for the
-unreleased legacy per-VChannel byte limit or unscoped names.
+The previous default TTL was one hour. Explicit overrides continue to apply.
+A shorter TTL takes effect on lookup. Increasing it can extend the life of
+records still retained. Collected history can only be guaranteed for new writes
+going forward. The hot-byte cap and soft count are captured at WAL open.
 
 The shared retained-object budget remains independent of the idempotency cache;
 see [Retention](#retention) and
@@ -257,75 +256,34 @@ One window per vchannel, keyed by idempotency key. `Begin(key)` returns one of:
 
 ### Retention
 
-**Committed records in memory, per PChannel.** All VChannel windows share one
-estimated byte counter and last-access order. A completed append starts its idle
-TTL. A duplicate access refreshes the TTL and moves the record to the newest
-position. Expired records cannot answer duplicates and are removed in bounded
-cleanup batches even when the channel is idle. Pending owners and waiters retain
-their existing lifecycle and do not count as committed cache entries.
+The first successful append records the original WAL positions, commit TimeTick,
+PKs and row offsets. Concurrent requests for the same key continue to share a
+pending owner. The commit TimeTick determines expiry in memory, on disk and
+during recovery. A duplicate hit changes only its hot LRU position.
 
-When `maxSizePerPChannel` is exceeded, capacity eviction first selects the oldest
-record among VChannels with more than `bestEffortMinCountPerVChannel` records. If none is
-above that count, it evicts the globally oldest record. TTL always takes
-precedence. The count is a soft preference, with no guaranteed retention period
-or per-VChannel memory reservation. Whole records are evicted; an indivisible
-record larger than the PChannel budget cannot remain cached. The byte estimate
-counts retained request/result data, not all Go container overhead or process RSS.
+Each VChannel keeps at most 64 committed records hot. All VChannels share the
+PChannel hot-byte budget and the existing soft-count preference. Under either
+limit, an unexpired victim is written to local Pebble before releasing its hot
+copy. A result larger than the byte cap spills directly. The byte estimate
+covers record data. Pebble, WAL buffers, Summary chunks and pending requests
+have separate memory costs.
 
-**Recovery, per PChannel.** Before accepting appends, RecoveryStorage captures an
-atomic pending/sealed/durable Summary view. Before object I/O it selects a newest
-chunk suffix using manifest TimeTicks and the sum of the eligible VChannels'
-Insert and Idempotency section lengths. Pending records use their encoded fact
-size; sealed sections use equivalent protobuf lengths. These bytes are charged
-before key deduplication. One whole boundary chunk is included, so selection
-can exceed the byte target by that boundary block. There is no per-VChannel
-count reservation or decode-dependent extension into older chunks.
+One local Pebble database serves the node's writable PChannels. Each WAL open
+allocates a private range identified by PChannel, term and open generation.
+One batch writes an eight-byte commit TimeTick under the metadata key and the
+serialized response under the result key. The record type precedes the VChannel
+in the key, so TTL scans read the metadata range. On a hot miss, channels with
+no spills skip disk. Otherwise a short snapshot probes metadata and reads the
+payload only for a valid retry. Idle cleanup deletes expired pairs in bounded
+batches, serialized with key reuse. On spill failure the committed result stays
+hot and the affected WAL becomes unavailable.
 
-Pure keyless sections consume no idempotency recovery budget. In a mixed
-keyed/keyless section, sealed and durable selection charges the complete paired
-sections, including the empty key annotations and insert positions of keyless
-writes. Pending records are selected individually and skip keyless facts before
-charging bytes. Recovery therefore need not preserve the same keyed history
-across these storage states or as the live window: a busy keyless writer sharing
-a section can exhaust the recovery budget before an older keyed chunk, even
-within the TTL. A retry outside the recovered suffix may append again. The
-budget uses encoded section lengths without reading older chunks to compensate
-for keyless traffic; it is not a guaranteed amount of recovered keyed data.
-
-Selected durable chunks are scheduled oldest first in batches of at most four
-concurrent reads through the shared cache. After each batch joins, acquired
-payloads are re-admitted/promoted oldest to newest, so out-of-order downloads
-cannot leave old chunks favored over new ones. The encoded bytes remain
-available for TransformLog reads under the same cache budget. Sections are
-processed individually, without a whole-chunk candidate array and sort. Ordered chunk boundaries and
-each VChannel's ordered section survive into the startup snapshot. A newer key
-version removes the old slot and appends at its chronological position; stable
-compaction discards obsolete slots, without sorting. The compatibility map and
-ordered view share the same immutable Record/result data.
-
-The interceptor merges sections within each chunk directly into its PChannel
-window, with O(VChannel-count-in-chunk) cursors. The common single-section case
-needs no heap maintenance. There is no per-VChannel recovery sort or subsequent
-full-record aggregation/global sort on WAL startup. Generic unordered Snapshot
-callers retain the sorting fallback. This changes neither original-age TTL nor
-capacity/soft-floor eviction decisions. Required read/decode errors
-cancel and join the batch and fail recovery without a partial window.
-
-Original commit age is used for TTL filtering and window reconstruction; access
-refreshes are never persisted. The live window still applies its estimated
-record-byte cap before accepting appends. Whole-object transfer, decoding and
-bounded concurrent payloads have additional costs: the selection target is not
-a download or RSS limit. A frequently retried old key may disappear on restart
-even if it was still cached in the former process.
-
-**Store objects, per PChannel.** Durable shared history follows
-[WALSummary retention](wal/summary.md#4-retention-gc), independently of the cache
-TTL and byte budget. Idempotency accepts expiry under that shared budget;
-materialization consumers retain their own durable GC frontiers. This change
-neither filters other consumers' records nor changes checkpoint/GC safety. The
-cache can retain less history than the shared store, and recovery can return
-less history than the former process's cache. Neither TTL nor minCount promises
-a minimum duplicate visibility duration under capacity pressure.
+At startup, WAL replay brings Summary to the recovery barrier. Recovery then
+streams unexpired keyed facts from durable chunks, sealed chunks and pending
+records into the same two tiers before admitting writes. GC protects the full
+unexpired keyed range regardless of the hot-byte budget. Local shutdown retires
+only that WAL's range. A fresh database open clears stale ranges under Pebble's
+directory lock and reconstructs the window from Summary and WAL.
 
 ### DDL that empties a collection
 
@@ -490,8 +448,7 @@ key.
 During a **planned switchover**, each PChannel appends `AlterReplicateConfig`
 after its preceding replicated writes have updated the window. A client retry on the
 promoted cluster returns the original primary keys if its window still holds the entry.
-Each cluster enforces its own idle TTL and byte budget. A duplicate hit on the old
-primary refreshes only that cluster's entry, so the secondary can evict the key sooner.
+Each cluster applies its configured TTL to the WAL commit time, including spilled records.
 Routing lines up because row *i* goes to shard `i % n` on every attempt and a secondary
 names its VChannels by PChannel index.
 
@@ -563,13 +520,10 @@ Trade-offs that were argued and settled, with what was rejected and why.
 
 ### PChannel TTL and budget with soft VChannel protection
 
-A global byte budget bounds retained result data without multiplying a per-window
-budget by the number of VChannels. Idle TTL reclaims inactive history. Last-access
-ordering lets active retries extend their in-memory visibility; those refreshes
-are deliberately not a durability promise. A soft record count gives quiet
-VChannels some preference without adding per-VChannel recovery scans or strong
-reservations. Recovery instead reads only the newest eligible suffix; see
-[Retention](#retention).
+Hot LRU and the existing soft VChannel floor govern memory placement. A local
+spill preserves an unexpired original response under pressure. Paired Pebble
+keys keep large results out of expiry scans and negative lookups. See
+[Retention](#retention) and the [layout measurements](https://github.com/milvus-io/milvus/issues/56600).
 
 The shared object budget and consumer-frontier decisions remain documented in
 [WALSummary retention](wal/summary.md#4-retention-gc).
@@ -628,11 +582,6 @@ original append result. Bounded recovery tests assert actual chunk-read counts,
 TTL boundaries, duplicate-key selection, keyless skipping, cancellation, and
 snapshot consistency across concurrent seal/upload/append transitions.
 
-A local SDK → proxy → full interceptor-chain experiment with a one-minute TTL
-also checks duplicate autoIDs before and after restarting the same persistent
-namespace: local accesses keep an old entry alive, a recent entry restores its
-original result, and the old entry's access refresh does not survive restart.
-
 **Known gaps:** an automated SDK restart harness, failover during an in-flight
 append, and long-running memory tests under skewed shard load.
 
@@ -653,10 +602,9 @@ append, and long-running memory tests under skewed shard load.
   an error (the pulsar walimpls documents exactly this). In that window a same-key retry
   re-owns the key and appends again, producing duplicate rows — the same outcome a retry
   without idempotency would produce. WAL open reconstructs retained landed keys
-  from Summary and replay within the configured TTL and budget. Closing the
+  from Summary and replay within the configured TTL. Closing the
   live-process gap requires reconciliation against the recovery-side observer.
-- **Retention is bounded.** Capacity pressure can shorten the effective retry
-  horizon; process-local access refreshes are not restored after failover.
+- **Retry lifetime.** A key can be reused once the original commit expires.
 - **The byte budget is not RSS.** Expiry removes cached records, while window
   metadata, in-flight requests, Summary objects and decoding have separate costs.
 - **Shared-store limitations.** Assignment identity, checkpoint fencing and

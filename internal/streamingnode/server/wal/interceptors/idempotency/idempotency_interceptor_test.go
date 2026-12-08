@@ -867,7 +867,7 @@ func TestInterceptorRestoresReplicatedTxnBuffersFromTxnBuffer(t *testing.T) {
 					}).(*idempotencyInterceptor)
 					defer interceptor.Close()
 					ok := func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-						utility.ReplaceAppendResultTimeTick(ctx, 100)
+						utility.ReplaceAppendResultTimeTick(ctx, tsoutil.ComposeTSByTime(time.Now()))
 						utility.ReplaceAppendResultLastConfirmedMessageID(ctx, newTestMessageID(9))
 						return newTestMessageID(20), nil
 					}
