@@ -280,6 +280,38 @@ TEST_F(SegmentLoadInfoTest, MoveConstructor) {
     EXPECT_EQ(info2.GetNumOfRows(), 10000);
 }
 
+TEST_F(SegmentLoadInfoTest, IndexMmapAcceptsGoBooleanAliases) {
+    for (const auto field_id : {100, 101}) {
+        auto* index = proto_.add_index_infos();
+        index->set_fieldid(field_id);
+        auto* type = index->add_index_params();
+        type->set_key("index_type");
+        type->set_value(field_id == 100 ? "STL_SORT" : "IVF_SQ8");
+        auto* setting = index->add_index_params();
+        setting->set_key("mmap.enabled");
+        for (const auto value : {"1",
+                                 "t",
+                                 "T",
+                                 "true",
+                                 "TRUE",
+                                 "True",
+                                 "0",
+                                 "f",
+                                 "F",
+                                 "false",
+                                 "FALSE",
+                                 "False"}) {
+            SCOPED_TRACE(value);
+            setting->set_value(value);
+            SegmentLoadInfo info(proto_, schema_);
+            const auto load = info.ConvertFieldIndexInfoToLoadIndexInfo(
+                index, proto_.segmentid(), LoadFieldsFor(schema_));
+            EXPECT_EQ(load.enable_mmap,
+                      value[0] == '1' || value[0] == 't' || value[0] == 'T');
+        }
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, CopyAssignment) {
     SegmentLoadInfo info1(proto_, schema_);
     proto::segcore::SegmentLoadInfo empty_proto;
@@ -372,6 +404,30 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_EQ(load_index_info.index_store_path_version,
               proto::index::IndexStorePathVersion::
                   INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED);
+}
+
+TEST_F(SegmentLoadInfoTest, IndexEncryptionSurvivesConversionAndCopies) {
+    SegmentLoadInfo info(proto_, schema_);
+    auto metadata = proto_.index_infos(0);
+    for (const auto state : {proto::index::INDEX_ENCRYPTION_UNKNOWN,
+                             proto::index::INDEX_ENCRYPTION_PLAIN,
+                             proto::index::INDEX_ENCRYPTION_ENCRYPTED}) {
+        metadata.set_encryption_state(state);
+        const auto converted = info.ConvertFieldIndexInfoToLoadIndexInfo(
+            &metadata, proto_.segmentid(), LoadFieldsFor(schema_));
+        const std::optional<bool> expected =
+            state == proto::index::INDEX_ENCRYPTION_UNKNOWN
+                ? std::nullopt
+                : std::optional<bool>(state ==
+                                      proto::index::INDEX_ENCRYPTION_ENCRYPTED);
+        EXPECT_EQ(converted.encrypted, expected);
+        LoadIndexInfo copied(converted);
+        EXPECT_EQ(copied.encrypted, expected);
+        LoadIndexInfo assigned{};
+        assigned.encrypted = true;
+        assigned = converted;
+        EXPECT_EQ(assigned.encrypted, expected);
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareResourceEstimate) {
@@ -4397,6 +4453,20 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
 
     EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
                                         ordinary.get()));
+
+    // Prepared diffs must keep the source function identity across schema changes.
+    auto ordinary_schema = collection;
+    ordinary_schema.clear_functions();
+    const auto ordinary_fields =
+        LoadFieldsFor(Schema::ParseFrom(ordinary_schema));
+    SegmentLoadInfo ordinary_target(proto, ordinary_fields);
+    ordinary_target.SetColumnGroupsForTesting(group);
+    const auto snapshot = ExistingSnapshot(fields);
+    const auto captured = LoadDiffInputState::Capture(snapshot.get());
+    const auto schema_restore = indexed.ComputeDiffFromState(
+        ordinary_target, ordinary_fields, captured);
+    EXPECT_TRUE(ColumnGroupFieldPresent(schema_restore.column_groups_to_replace,
+                                        sparse.get()));
 
     index->clear_index_file_paths();
     SegmentLoadInfo without_index(proto, fields);

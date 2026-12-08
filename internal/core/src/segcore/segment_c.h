@@ -20,6 +20,7 @@ extern "C" {
 
 #include "common/common_type_c.h"
 #include "common/type_c.h"
+#include "segcore/segment_resource_c.h"
 #include "futures/future_c_types.h"
 #include "segcore/collection_c.h"
 #include "segcore/load_field_data_c.h"
@@ -110,6 +111,56 @@ NewSealedSegmentWithManifest(CCollection collection,
  * @brief Opaque handle to a cancellation source for load operations
  */
 typedef void* CLoadCancellationSource;
+
+typedef void* CSegmentLoadPlan;
+
+typedef struct {
+    // Per-execution native peak = added + overhead, before Go admission policy.
+    uint64_t added_memory_bytes;
+    uint64_t added_disk_bytes;
+    uint64_t overhead_memory_bytes;
+    uint64_t overhead_disk_bytes;
+    uint64_t loaded_memory_bytes;
+    uint64_t loaded_disk_bytes;
+    uint64_t timestamp_memory_bytes;
+    uint64_t interim_index_bytes;
+    uint64_t mmap_field_count;
+    CLoadResourceProfile profile;
+    bool has_index_loads;
+} CSegmentLoadEstimate;
+
+// The caller pins segment until all futures finish and releases the plan.
+// Null load_blob prepares initial Load; otherwise schema is the reopen target.
+// manifest is borrowed only during this call to import its column groups.
+// A non-null collection supplies the exact reopen field scope; the caller keeps
+// it alive through execution. Input field lists are copied during this call.
+CFuture*
+AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
+                            const uint8_t* load_blob,
+                            int64_t load_length,
+                            const void* schema_blob,
+                            int64_t schema_length,
+                            uint64_t schema_version,
+                            const void* manifest,
+                            CCollection collection,
+                            const int64_t* load_fields,
+                            int64_t field_count);
+
+// Reads plan metadata only. request is the existing single-segment estimate
+// protobuf; the returned resource values own no borrowed buffers.
+CStatus
+EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
+                            const uint8_t* request,
+                            uint64_t length,
+                            CSegmentLoadEstimate* result);
+
+// Future returns a bool: false means stale, with no payload load started.
+CFuture*
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan plan);
+void
+ReleaseSegmentLoadPlanResult(void* result);
+void
+ReleaseSegmentLoadPlan(CSegmentLoadPlan plan);
 
 /**
  * @brief Create a new cancellation source for load operations

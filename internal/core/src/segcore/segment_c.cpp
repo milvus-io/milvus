@@ -77,6 +77,7 @@
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/Collection.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentGrowing.h"
@@ -329,6 +330,149 @@ ParseReopenSchema(const void* schema_blob,
     auto schema = milvus::Schema::ParseFrom(collection_schema);
     schema->set_schema_version(schema_version);
     return schema;
+}
+
+CFuture*
+AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
+                            const uint8_t* load_blob,
+                            int64_t load_length,
+                            const void* schema_blob,
+                            int64_t schema_length,
+                            uint64_t schema_version,
+                            const void* manifest,
+                            CCollection collection,
+                            const int64_t* load_fields,
+                            int64_t field_count) {
+    using Plan = milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan;
+    std::exception_ptr error;
+    std::optional<milvus::proto::segcore::SegmentLoadInfo> info;
+    milvus::segcore::SealedFieldLayoutPtr fields;
+    std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups;
+    try {
+        if (load_blob != nullptr) {
+            info.emplace();
+            AssertInfo(info->ParseFromArray(load_blob, load_length),
+                       "unmarshal load plan info failed");
+            if (collection != nullptr) {
+                auto* col =
+                    static_cast<milvus::segcore::Collection*>(collection);
+                std::vector<int64_t> selected_fields;
+                if (field_count > 0) {
+                    selected_fields.assign(load_fields,
+                                           load_fields + field_count);
+                }
+                fields = col->GetSealedFieldLayout(milvus::segcore::LoadScope(
+                    selected_fields,
+                    std::vector<int64_t>(info->field_hints().begin(),
+                                         info->field_hints().end())));
+            } else {
+                auto schema = ParseReopenSchema(
+                    schema_blob, schema_length, schema_version);
+                fields =
+                    std::make_shared<const milvus::segcore::SealedFieldLayout>(
+                        schema,
+                        milvus::segcore::LoadScope::FromLegacySchema(*schema));
+            }
+            column_groups = ImportLoadColumnGroups(manifest);
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    auto future = milvus::futures::Future<Plan>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::NORMAL,
+        [c_segment,
+         info = std::move(info),
+         fields = std::move(fields),
+         column_groups = std::move(column_groups),
+         error](folly::CancellationToken token) -> Plan* {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+            auto* segment =
+                dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+                    static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+            AssertInfo(segment != nullptr, "load plan requires sealed segment");
+            milvus::OpContext ctx(token);
+            return segment
+                ->PrepareLoadPlan(
+                    &ctx, info ? &*info : nullptr, fields, column_groups)
+                .release();
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+CStatus
+EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
+                            const uint8_t* request,
+                            uint64_t length,
+                            CSegmentLoadEstimate* output) {
+    try {
+        AssertInfo(handle && output, "load plan or estimate output is null");
+        *output = {};
+        AssertInfo(
+            request != nullptr && length <= std::numeric_limits<int>::max(),
+            "invalid load plan estimate protobuf length");
+        milvus::proto::cgo::BatchLoadResourceRequest input;
+        AssertInfo(input.ParseFromArray(request, static_cast<int>(length)),
+                   "parse load plan estimate request failed");
+        const auto& plan = *static_cast<
+            milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
+            handle);
+        const auto profile = milvus::segcore::EstimateLoadDiffResources(
+            input, plan.load_info, plan.diff, plan.fields);
+        const auto& result = profile.resources;
+        // Clamp subtraction if an index estimate reports peak < final; never
+        // reserve less than the new allocation.
+        *output = {
+            profile.added_memory_bytes,
+            profile.added_disk_bytes,
+            result.max_memory_bytes() -
+                std::min(result.max_memory_bytes(), profile.added_memory_bytes),
+            result.max_disk_bytes() -
+                std::min(result.max_disk_bytes(), profile.added_disk_bytes),
+            result.final_memory_bytes(),
+            result.final_disk_bytes(),
+            result.timestamp_memory_bytes(),
+            result.interim_index_bytes(),
+            result.mmap_field_count(),
+            profile.profile,
+            !plan.diff.indexes_to_load.empty() ||
+                !plan.diff.indexes_to_replace.empty()};
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CFuture*
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) {
+    auto* plan = static_cast<
+        milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
+    auto future = milvus::futures::Future<bool>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::NORMAL,
+        [plan](folly::CancellationToken token) -> bool* {
+            milvus::OpContext ctx(token);
+            auto result = std::make_unique<bool>(false);
+            *result = plan->owner->ExecuteLoadPlan(&ctx, *plan);
+            return result.release();
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+void
+ReleaseSegmentLoadPlanResult(void* result) {
+    delete static_cast<bool*>(result);
+}
+
+void
+ReleaseSegmentLoadPlan(CSegmentLoadPlan handle) {
+    delete static_cast<
+        milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
 }
 
 CFuture*

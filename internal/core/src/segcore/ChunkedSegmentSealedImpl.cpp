@@ -422,6 +422,30 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
 }
 
 // Prepares manifest projections and shared size-estimate state per column group.
+[[nodiscard]] bool
+ChunkedSegmentSealedImpl::ShouldDeferManifestColumnGroup(
+    const std::vector<FieldId>& field_ids,
+    bool eager_load,
+    const SegmentLoadInfo& segment_load_info,
+    const SealedFieldLayoutPtr& schema_snapshot) const {
+    if (!segcore_config_.get_lazy_column_group_enabled() ||
+        segment_load_info.GetStorageVersion() != STORAGE_V3 ||
+        !segment_load_info.HasManifestPath()) {
+        return false;
+    }
+    const auto field_metas = schema_snapshot->get_field_metas(field_ids);
+    const auto warmup = resolve_field_data_group_warmup_policy(
+        field_metas, segment_load_info, schema_snapshot);
+    const bool is_vector = std::any_of(
+        field_metas.begin(), field_metas.end(), [](const auto& entry) {
+            return IsVectorDataType(entry.second.get_data_type());
+        });
+    return getCacheWarmupPolicy(warmup, is_vector, false, eager_load) ==
+               CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
+           CanUseLazyManifestColumnGroup(
+               field_metas, segment_load_info, schema_snapshot);
+}
+
 // With async loading enabled, opens regular projections before worker dispatch.
 // Lazy projections defer reader opening and size estimation to materialization;
 // regular synchronous opens remain on their MIDDLE-pool workers.
@@ -432,7 +456,8 @@ ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
     const SegmentLoadInfo& segment_load_info,
     const milvus::OpContext* op_ctx,
     const bool enable_async_load,
-    std::vector<ManifestLoadTask> tasks) {
+    std::vector<ManifestLoadTask> tasks,
+    const DeferredColumnGroups& deferred) {
     AssertInfo(reader != nullptr,
                "reader must exist before preparing manifest column groups, "
                "segment {}",
@@ -441,10 +466,6 @@ ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
         return tasks;
     }
 
-    const bool lazy_column_group_enabled =
-        segcore_config_.get_lazy_column_group_enabled() &&
-        segment_load_info.GetStorageVersion() == STORAGE_V3 &&
-        segment_load_info.HasManifestPath();
     std::unordered_map<int64_t, std::shared_ptr<ColumnSizeEstimateState>>
         size_estimate_states;
     size_estimate_states.reserve(tasks.size());
@@ -454,26 +475,13 @@ ChunkedSegmentSealedImpl::PrepareManifestLoadTasks(
             state = std::make_shared<ColumnSizeEstimateState>();
         }
         task.size_estimate_state = state;
-        if (!lazy_column_group_enabled) {
-            continue;
-        }
-
-        const auto field_metas =
-            schema_snapshot->get_field_metas(task.field_ids);
-        const auto warmup_policy = resolve_field_data_group_warmup_policy(
-            field_metas, segment_load_info, schema_snapshot);
-        const bool is_vector = std::any_of(
-            field_metas.begin(), field_metas.end(), [](const auto& entry) {
-                return IsVectorDataType(entry.second.get_data_type());
-            });
         task.lazy_materialization =
-            getCacheWarmupPolicy(warmup_policy,
-                                 is_vector,
-                                 /*is_index=*/false,
-                                 /*in_load_list=*/task.eager_load) ==
-                CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
-            CanUseLazyManifestColumnGroup(
-                field_metas, segment_load_info, schema_snapshot);
+            deferred.contains(
+                {static_cast<int>(task.column_group_index), task.field_ids}) ||
+            ShouldDeferManifestColumnGroup(task.field_ids,
+                                           task.eager_load,
+                                           segment_load_info,
+                                           schema_snapshot);
     }
 
     if (enable_async_load) {
@@ -8800,8 +8808,11 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
             auto column_groups_to_replace = diff.column_groups_to_replace;
             auto column_groups_to_lazyreplace =
                 diff.column_groups_to_lazyreplace;
-            const auto local_formats = ResolveVortexColumnGroupLocalFormats(
+            auto local_formats = ResolveVortexColumnGroupLocalFormats(
                 column_groups, schema_snapshot);
+            for (const auto& [group, ids] : diff.deferred_column_groups) {
+                local_formats.at(group) = VortexColumnGroupLocalFormat::Default;
+            }
 
             struct VortexGroupLoadTask {
                 bool eager_load = false;
@@ -8885,7 +8896,8 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                                  schema_snapshot,
                                  op_ctx,
                                  false,
-                                 committer);
+                                 committer,
+                                 diff.deferred_column_groups);
             }
             if (!column_groups_to_replace.empty()) {
                 LoadColumnGroups(column_groups,
@@ -8897,7 +8909,8 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                                  schema_snapshot,
                                  op_ctx,
                                  true,
-                                 committer);
+                                 committer,
+                                 diff.deferred_column_groups);
             }
             if (!column_groups_to_lazyreplace.empty()) {
                 LoadColumnGroups(column_groups,
@@ -8909,7 +8922,8 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                                  schema_snapshot,
                                  op_ctx,
                                  true,
-                                 committer);
+                                 committer,
+                                 diff.deferred_column_groups);
             }
         }
     }
@@ -9272,7 +9286,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     // reopen_mutex_.
     if (new_local.HasManifestPath() && sch->is_external_collection()) {
         CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
-        (void)new_local.GetColumnGroups();
+        (void)new_local.LoadPlanningMetadata();
     }
     LOG_INFO(
         "Schema-only reopen segment {} with diff {}", id_, diff.ToString());
@@ -9366,7 +9380,7 @@ ChunkedSegmentSealedImpl::Reopen(
     if (new_local.HasManifestPath() &&
         target_schema->is_external_collection()) {
         CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
-        (void)new_local.GetColumnGroups();
+        (void)new_local.LoadPlanningMetadata();
     }
     LOG_INFO("Reopen segment {} with diff {}", id_, diff.ToString());
 
@@ -9401,6 +9415,130 @@ ChunkedSegmentSealedImpl::Reopen(
     LOG_INFO("Reopen segment {} done", id_);
 }
 
+std::unique_ptr<ChunkedSegmentSealedImpl::PreparedLoadPlan>
+ChunkedSegmentSealedImpl::PrepareLoadPlan(
+    milvus::OpContext* op_ctx,
+    const proto::segcore::SegmentLoadInfo* target,
+    SealedFieldLayoutPtr fields,
+    std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+    AssertInfo(target == nullptr || target->segmentid() == id_,
+               "load plan target belongs to another segment");
+    // Copy only metadata/readiness under the lock. Admission must not keep the
+    // published runtime alive, nor hold an update lock during metadata I/O.
+    std::weak_ptr<const PublishedSegmentState> base;
+    std::shared_ptr<const SegmentLoadInfo> current_info;
+    SealedFieldLayoutPtr current_fields;
+    LoadDiffInputState existing;
+    {
+        std::lock_guard<std::mutex> guard(reopen_mutex_);
+        const auto current = CapturePublishedState();
+        base = current;
+        current_info = current->load_info;
+        current_fields = current->fields;
+        existing = LoadDiffInputState::Capture(current.get());
+    }
+    CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
+    if (!read_state_fork_ && fields &&
+        fields->get_schema_version() < current_fields->get_schema_version()) {
+        ThrowInfo(kCollectionSchemaVersionNotReady,
+                  "stale load plan schema for segment {}",
+                  id_);
+    }
+    if (fields && !fields->index_meta()) {
+        // Schema-only reopens inherit metadata from the captured generation.
+        fields = fields->WithIndexMeta(current_fields->index_meta());
+    }
+    auto [next, layout] = SegmentLoadInfo::PrepareForLoad(
+        target ? *target : current_info->GetProto(),
+        fields ? std::move(fields) : current_fields,
+        *current_info,
+        read_state_fork_,
+        std::move(groups));
+    std::optional<SegmentLoadInfo> previous;
+    if (target) {
+        previous.emplace(*current_info);
+        previous->ResolveLegacyBinlogChildFields(current_fields, nullptr);
+    }
+    next.ResolveLegacyBinlogChildFields(layout,
+                                        previous ? &*previous : nullptr);
+    for (auto fid : current_info->GetCreatedTextIndexes()) {
+        if (field_exists_in_schema(layout, fid)) {
+            next.SetTextIndexCreated(fid);
+        }
+    }
+    if (!target) {
+        next.SetFieldsFilledWithDefault(
+            current_info->GetFieldsFilledWithDefault());
+    }
+    auto diff = target ? previous->ComputeDiffFromState(next, layout, existing)
+                       : next.GetLoadDiffFromState(layout, existing);
+    if (target) {
+        next.SetFieldsFilledWithDefault(
+            previous->GetDefaultFilledFieldsForNewInfo(next));
+    }
+    // Make manifest I/O explicit during planning, including external layouts.
+    next.LoadPlanningMetadata();
+    if (!diff.load_external_manifest &&
+        next.GetStorageVersion() == STORAGE_V3 && next.HasManifestPath()) {
+        const auto formats = ResolveVortexColumnGroupLocalFormats(
+            next.GetColumnGroups(), layout);
+        std::unordered_set<FieldId> consumed_fields =
+            diff.text_indexes_to_create;
+        for (const auto& ids : diff.interim_indexes_to_build) {
+            consumed_fields.insert(ids.begin(), ids.end());
+        }
+        auto prepare_groups = [&](const auto& groups, bool eager) {
+            for (const auto& entry : groups) {
+                const auto& [group, ids] = entry;
+                // Struct-offset construction can materialize a lazy array.
+                const bool consumed =
+                    std::any_of(ids.begin(), ids.end(), [&](auto id) {
+                        const auto type = (*layout)[id].get_data_type();
+                        return consumed_fields.contains(id) ||
+                               type == DataType::ARRAY ||
+                               type == DataType::VECTOR_ARRAY;
+                    });
+                if (!consumed &&
+                    formats.at(group) != VortexColumnGroupLocalFormat::Vortex &&
+                    ShouldDeferManifestColumnGroup(ids, eager, next, layout)) {
+                    diff.deferred_column_groups.insert(entry);
+                }
+            }
+        };
+        prepare_groups(diff.column_groups_to_load, true);
+        prepare_groups(diff.column_groups_to_replace, true);
+        prepare_groups(diff.column_groups_to_lazyload, false);
+        prepare_groups(diff.column_groups_to_lazyreplace, false);
+    }
+    CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
+    return std::make_unique<PreparedLoadPlan>(
+        PreparedLoadPlan{this,
+                         std::move(base),
+                         std::move(next),
+                         std::move(layout),
+                         std::move(diff)});
+}
+
+bool
+ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
+                                          PreparedLoadPlan& plan) {
+    milvus::monitor::SegmentLoadTiming timing;
+    std::lock_guard<std::mutex> guard(reopen_mutex_);
+    milvus::monitor::SegmentLoadTiming::SwitchTo(
+        &timing, milvus::monitor::SegmentLoadPhase::Prepare);
+    AssertInfo(plan.owner == this, "load plan belongs to another segment");
+    AssertInfo(!plan.consumed, "load plan has already been consumed");
+    plan.consumed = true;
+    CheckCancellation(op_ctx, id_, "ExecuteLoadPlan");
+    const auto current = CapturePublishedState();
+    if (plan.base.lock() != current) {
+        timing.End(true);
+        return false;
+    }
+    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
+    return true;
+}
+
 void
 ChunkedSegmentSealedImpl::ApplyLoadDiff(
     milvus::OpContext* op_ctx,
@@ -9412,6 +9550,8 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
         timing, milvus::monitor::SegmentLoadPhase::CloneState);
     auto current = CapturePublishedState();
     auto next_runtime = CloneMutableRuntimeResourceState();
+    InvalidateStaleStructElementOffsets(
+        current->fields, schema_snapshot, *next_runtime);
     auto staged = ClonePublishedState(current);
     staged->fields = schema_snapshot;
     staged->load_info =
@@ -10037,7 +10177,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     bool is_replace,
-    StagedStateCommitter& committer) {
+    StagedStateCommitter& committer,
+    const DeferredColumnGroups& deferred) {
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadColumnGroupsBatch);
     const auto reader = committer.runtime()->reader;
@@ -10072,7 +10213,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                                      segment_load_info,
                                      op_ctx,
                                      enable_async_load,
-                                     std::move(tasks));
+                                     std::move(tasks),
+                                     deferred);
     tasks.reserve(tasks.size() + vortex_tasks.size());
     for (auto& task : vortex_tasks) {
         tasks.emplace_back(std::move(task));

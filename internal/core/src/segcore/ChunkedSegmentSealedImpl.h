@@ -412,6 +412,38 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     using RuntimeResourceState = milvus::segcore::RuntimeResourceState;
     using PublishedSegmentState = milvus::segcore::PublishedSegmentState;
 
+    /**
+     * @brief Single-use load plan owning metadata, never loaded resources.
+     * The segment must outlive the plan and all executing native tasks.
+     */
+    struct PreparedLoadPlan {
+        ChunkedSegmentSealedImpl* owner;
+        std::weak_ptr<const PublishedSegmentState> base;
+        SegmentLoadInfo load_info;
+        SealedFieldLayoutPtr fields;
+        LoadDiff diff;
+        bool consumed{false};  // Protected by the owner's reopen_mutex_.
+    };
+
+    /**
+     * @brief Prepare metadata and the exact diff without loading payload.
+     * @param target Null for initial Load; otherwise the Reopen target.
+     * @return Plan with no update lock or runtime snapshot retained.
+     */
+    std::unique_ptr<PreparedLoadPlan>
+    PrepareLoadPlan(
+        milvus::OpContext* op_ctx,
+        const proto::segcore::SegmentLoadInfo* target = nullptr,
+        SealedFieldLayoutPtr fields = nullptr,
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups = nullptr);
+
+    /**
+     * @brief Execute once under the segment update lock.
+     * @return False if the plan became stale; no load is started in that case.
+     */
+    bool
+    ExecuteLoadPlan(milvus::OpContext* op_ctx, PreparedLoadPlan& plan);
+
     struct StateDelta {
         std::optional<SealedFieldLayoutPtr> fields;
         std::optional<std::shared_ptr<const SegmentLoadInfo>> load_info;
@@ -1562,6 +1594,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
+    // Resolve whether this projection can attach proxies without opening data.
+    bool
+    ShouldDeferManifestColumnGroup(
+        const std::vector<FieldId>& field_ids,
+        bool eager_load,
+        const SegmentLoadInfo& segment_load_info,
+        const SealedFieldLayoutPtr& schema_snapshot) const;
+
     [[nodiscard]] std::vector<ManifestLoadTask>
     PrepareManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
@@ -1569,7 +1609,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const milvus::OpContext* op_ctx,
         const bool enable_async_load,
-        std::vector<ManifestLoadTask> tasks);
+        std::vector<ManifestLoadTask> tasks,
+        const DeferredColumnGroups& deferred = {});
 
     void
     LoadLazyColumnGroup(
@@ -2162,7 +2203,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer);
+        StagedStateCommitter& committer,
+        const DeferredColumnGroups& deferred = {});
 
     // Load external collection column groups from staged segment load info.
     void
