@@ -622,8 +622,10 @@ ExprResCacheManager::ObserveMiss(const Key& key,
         }
     }
 
-    ticket.admitted = frequency_tracker_.RecordAndCheck(
-        ticket.key_hash, config_.admission_threshold);
+    ticket.admitted =
+        frequency_tracker_.RecordAndCheck(ticket.key_hash,
+                                          config_.admission_threshold,
+                                          config_.admission_decay_interval);
     return ticket;
 }
 
@@ -688,7 +690,8 @@ ExprResCacheManager::PutInternal(const Key& key,
         }
         if (ticket == nullptr && !frequency_tracker_.RecordAndCheck(
                                      AdmissionKeyHash(key, value.active_count),
-                                     config_.admission_threshold)) {
+                                     config_.admission_threshold,
+                                     config_.admission_decay_interval)) {
             return;
         }
         if (key.generation && !key.generation->TryUseBackend()) {
@@ -726,7 +729,8 @@ ExprResCacheManager::PutInternal(const Key& key,
         // issuing unnecessary pwrite calls.
         if (ticket == nullptr && !frequency_tracker_.RecordAndCheck(
                                      AdmissionKeyHash(key, value.active_count),
-                                     config_.admission_threshold)) {
+                                     config_.admission_threshold,
+                                     config_.admission_decay_interval)) {
             return;
         }
 

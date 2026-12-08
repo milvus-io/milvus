@@ -40,6 +40,7 @@
 #include "bitset/bitset.h"
 #include "cachinglayer/Metrics.h"
 #include "common/Schema.h"
+#include "common/init_c.h"
 #include "common/Types.h"
 #include "common/ValueOp.h"
 #include "exec/expression/CacheCompressor.h"
@@ -1885,6 +1886,59 @@ TEST(FrequencyTrackerTest, AgesOldObservationsAfterExtendedWindow) {
     ASSERT_FALSE(tracker.RecordAndCheck(0, 2));
     ASSERT_FALSE(tracker.RecordAndCheck(1, 3));
     ASSERT_TRUE(tracker.RecordAndCheck(1, 3));
+}
+
+TEST(FrequencyTrackerTest, ConfiguredDecayInterval) {
+    milvus::exec::FrequencyTracker tracker;
+    ASSERT_FALSE(tracker.RecordAndCheck(0, 2, 3));
+    ASSERT_FALSE(tracker.RecordAndCheck(1, 2, 3));
+    ASSERT_FALSE(tracker.RecordAndCheck(2, 2, 3));
+    // Three observations have aged the first count back to zero.
+    ASSERT_FALSE(tracker.RecordAndCheck(0, 2, 3));
+    ASSERT_TRUE(tracker.RecordAndCheck(0, 2, 3));
+}
+
+TEST(FrequencyTrackerTest, ZeroDecayIntervalUsesDefault) {
+    milvus::exec::FrequencyTracker tracker;
+    ASSERT_FALSE(tracker.RecordAndCheck(0, 2, 0));
+    ASSERT_TRUE(tracker.RecordAndCheck(0, 2, 0));
+}
+
+TEST(ExprResCacheManagerTest, AdmissionDecayIntervalThroughCConfig) {
+    auto& mgr = ExprResCacheManager::Instance();
+    auto tmpdir = std::filesystem::temp_directory_path() /
+                  ("expr_cache_decay_" + std::to_string(getpid()) + "_" +
+                   std::to_string(rand()));
+    auto cleanup = folly::makeGuard([&] {
+        mgr.Clear();
+        ExprResCacheManager::SetEnabled(false);
+        std::filesystem::remove_all(tmpdir);
+    });
+    for (const char* mode : {"memory", "disk"}) {
+        // Reapply configuration in both modes, including invalid signed C
+        // inputs. Each update resets observations and forwards the new window.
+        for (int64_t interval : {1, 3, 0, -1, 100000}) {
+            SCOPED_TRACE(mode);
+            SCOPED_TRACE(interval);
+            SetExprResCacheConfig(mode,
+                                  tmpdir.c_str(),
+                                  1LL << 20,
+                                  1LL << 20,
+                                  false,
+                                  2,
+                                  interval,
+                                  0,
+                                  1LL << 20,
+                                  1LL << 20,
+                                  0);
+            ASSERT_TRUE(ExprResCacheManager::IsEnabled());
+            milvus::test::ExprCacheKey key{7301, "configured_decay"};
+            EXPECT_FALSE(
+                mgr.ObserveMiss(key, 128, SegmentType::Sealed).admitted);
+            EXPECT_EQ(mgr.ObserveMiss(key, 128, SegmentType::Sealed).admitted,
+                      interval != 1);
+        }
+    }
 }
 
 // ---- Admission control integration tests ----

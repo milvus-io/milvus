@@ -162,6 +162,7 @@ SetExprResCacheConfig(const char* mode,
                       int64_t mem_max_bytes,
                       bool compression_enabled,
                       int32_t admission_threshold,
+                      int64_t admission_decay_interval,
                       int64_t mem_min_eval_duration_us,
                       int64_t disk_max_bytes,
                       int64_t disk_max_file_size,
@@ -201,6 +202,10 @@ SetExprResCacheConfig(const char* mode,
         admission_threshold = 255;
     }
     config.admission_threshold = static_cast<uint8_t>(admission_threshold);
+    if (admission_decay_interval > 0) {
+        config.admission_decay_interval =
+            static_cast<uint64_t>(admission_decay_interval);
+    }
     config.mem_min_eval_duration_us =
         mem_min_eval_duration_us < 0 ? 0 : mem_min_eval_duration_us;
     config.disk_max_bytes = static_cast<uint64_t>(disk_max_bytes);

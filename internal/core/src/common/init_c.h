@@ -107,6 +107,7 @@ SetExprResCacheConfig(const char* mode,            // "memory" or "disk"
                       int64_t mem_max_bytes,
                       bool compression_enabled,
                       int32_t admission_threshold,
+                      int64_t admission_decay_interval,
                       int64_t mem_min_eval_duration_us,
                       int64_t disk_max_bytes,
                       int64_t disk_max_file_size,

@@ -90,6 +90,7 @@ queryNode:
     mode: disk
     minEvalDurationUs: 1000
     admissionThreshold: 2
+    admissionDecayInterval: 100000
     materialization:
       maxBytes: 268435456
     memory:
@@ -111,6 +112,7 @@ queryNode:
 | `queryNode.exprCache.mode` | `disk` | yes | Cache backend: `disk` or `memory`. |
 | `queryNode.exprCache.minEvalDurationUs` | `1000` | yes | Skip caching expressions that evaluate faster than this threshold. `0` disables latency admission. |
 | `queryNode.exprCache.admissionThreshold` | `2` | yes | Frequency admission threshold for each expression snapshot, shared by memory and disk modes. `1` disables frequency admission. |
+| `queryNode.exprCache.admissionDecayInterval` | `100000` | yes | Per-process admission observations between frequency halvings in both modes. Hits do not count. Invalid or non-positive values fall back to 100000. Refresh rebuilds the backend and resets frequency history. |
 | `queryNode.exprCache.materialization.maxBytes` | `268435456` | yes | Maximum heap bytes retained by decoded cache hits, RawData captures, and single-flight shared/follower bitmap pairs across both storage modes. |
 | `queryNode.exprCache.memory.maxBytes` | `268435456` | yes | Maximum memory budget for memory mode. |
 | `queryNode.exprCache.memory.compressionEnabled` | `true` | yes | Enable adaptive bitmap compression in memory mode. |
@@ -136,6 +138,7 @@ void SetExprResCacheConfig(const char* mode,
                            int64_t mem_max_bytes,
                            bool compression_enabled,
                            int32_t admission_threshold,
+                           int64_t admission_decay_interval,
                            int64_t mem_min_eval_duration_us,
                            int64_t disk_max_bytes,
                            int64_t disk_max_file_size,
@@ -518,9 +521,14 @@ Two admission policies are applied before writing a new entry:
 Frequency admission is mode-independent and is owned by `ExprResCacheManager`, not by `EntryPool`, so memory and disk use the same policy.
 
 The tracker uses 262,144 one-byte counters (256 KiB per process). When frequency
-admission is enabled, every 10,000 admission records trigger a synchronous
-scan that halves all counters. The decay interval is independent of the slot
-count, keeping old observations from accumulating as the table grows.
+admission is enabled, every `queryNode.exprCache.admissionDecayInterval`
+admission records (default 100,000) trigger a synchronous scan that halves all
+counters. Cache hits do not contribute to this interval. A longer window lets
+per-snapshot keys accumulate repeat observations across many sealed segments;
+it may also admit less frequently reused results. Invalid, non-positive, or
+out-of-range signed 64-bit values use the default. Changing this setting uses
+the existing cache configuration rebuild: stored entries and frequency history
+are cleared. Backend Clock eviction does not use this admission counter.
 
 Existing keys do not bypass admission. The bounded tracker is approximate:
 hash-slot collisions can share counters. Hashes combine segment id, generation,
