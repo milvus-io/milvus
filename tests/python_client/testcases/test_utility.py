@@ -1531,6 +1531,7 @@ class TestUtilityAdvanced(TestcaseBase):
         collection_w.num_entities
         collection_w.create_index(default_field_name, default_index_params)
         collection_w.load()
+        collection_w.wait_for_sealed_rows(nb)
         res, _ = self.utility_wrap.get_query_segment_info(c_name)
         assert len(res) > 0
         segment_ids = []
