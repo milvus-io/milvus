@@ -2781,6 +2781,13 @@ TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
         segment.Load(trace);
         ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&segment));
 
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        auto raw = PrepareInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, DataGen(schema, 10), cm);
+        segment.ChunkedSegmentSealedImpl::LoadFieldData(raw);
+        ASSERT_TRUE(segment.HasFieldData(field));
+
         index::CreateIndexInfo create{};
         create.field_type = DataType::VECTOR_SPARSE_U32_F32;
         create.index_type = knowhere::IndexEnum::INDEX_SPARSE_WAND;
@@ -2800,6 +2807,7 @@ TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
         segment.LoadIndex(info);
         ASSERT_TRUE(segment.HasIndex(field));
         ASSERT_FALSE(segment.HasRawData(field.get()));
+        EXPECT_EQ(segment.HasFieldData(field), !bm25_output);
 
         EXPECT_CALL(segment, LoadFieldData(_, _)).Times(bm25_output ? 0 : 1);
         segment.Load(trace);

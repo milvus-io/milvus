@@ -137,9 +137,13 @@ ChunkedSegmentSealedImpl::LoadVecIndex(const LoadIndexInfo& info) {
     // This happens when the new index doesn't have raw data but field data
     // was previously dropped (e.g., because the interim index had raw data)
     bool need_reload_field_data = false;
+    bool skip_raw_field = request.has_raw_data;
     {
         std::shared_lock lck(mutex_);
-        if (!request.has_raw_data &&
+        // Manifest-backed BM25 columns keep their lazy cache slot.
+        skip_raw_field |= !segment_load_info_.HasManifestPath() &&
+                          schema_->IsBM25FunctionOutput(field_id);
+        if (!skip_raw_field &&
             // for drop index, field data must be exist, so no need to reload
             !get_bit(field_data_ready_bitset_, field_id)) {
             // Only reload if there was a previous index and it had raw data
@@ -175,7 +179,7 @@ ChunkedSegmentSealedImpl::LoadVecIndex(const LoadIndexInfo& info) {
     const bool keep_vector_field_data =
         field_meta.is_nullable() ||
         field_meta.get_data_type() == DataType::VECTOR_ARRAY;
-    if (request.has_raw_data && !keep_vector_field_data &&
+    if (skip_raw_field && !keep_vector_field_data &&
         get_bit(field_data_ready_bitset_, field_id)) {
         drop_field_data_locked(field_id);
     }
