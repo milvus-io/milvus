@@ -2767,6 +2767,7 @@ TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
             sparse->set_is_function_output(true);
             auto* function = proto.add_functions();
             function->set_type(milvus::proto::schema::BM25);
+            function->add_output_field_ids(field.get());
             function->add_output_field_names(field_name);
         }
         schema = Schema::ParseFrom(proto);

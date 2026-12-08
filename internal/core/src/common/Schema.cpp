@@ -18,7 +18,6 @@
 #include <cstddef>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include "arrow/type.h"
 #include <boost/lexical_cast.hpp>
 #include <google/protobuf/text_format.h>
@@ -42,18 +41,26 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
     schema->set_schema_version(schema_proto.version());
     // schema->set_auto_id(schema_proto.autoid());
 
+    for (const auto& function : schema_proto.functions()) {
+        if (function.type() != milvus::proto::schema::BM25) {
+            continue;
+        }
+        for (const auto output_field_id : function.output_field_ids()) {
+            schema->bm25_function_output_fields_.emplace(output_field_id);
+        }
+    }
+
     // NOTE: only two system
 
-    std::unordered_set<FieldId> sparse_function_outputs;
-    auto process_field = [&](const auto& child) {
+    auto process_field = [&schema, &schema_proto](const auto& child) {
         auto field_id = FieldId(child.fieldid());
 
         auto f = FieldMeta::ParseFrom(child);
         schema->AddField(std::move(f));
 
-        if (child.is_function_output() &&
-            child.data_type() == proto::schema::SparseFloatVector) {
-            sparse_function_outputs.insert(field_id);
+        if (!child.is_function_output() ||
+            child.data_type() != proto::schema::SparseFloatVector) {
+            schema->bm25_function_output_fields_.erase(field_id);
         }
 
         if (child.is_primary_key()) {
@@ -92,27 +99,6 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
          schema_proto.struct_array_fields()) {
         for (const auto& sub_field : child.fields()) {
             process_field(sub_field);
-        }
-    }
-
-    const auto add_bm25_output = [&](FieldId id) {
-        if (sparse_function_outputs.count(id)) {
-            schema->bm25_function_output_fields_.insert(id);
-        }
-    };
-    for (const auto& function : schema_proto.functions()) {
-        if (function.type() != proto::schema::BM25) {
-            continue;
-        }
-        if (!function.output_field_ids().empty()) {
-            add_bm25_output(FieldId(function.output_field_ids(0)));
-        }
-        if (!function.output_field_names().empty()) {
-            const auto it = schema->name_ids_.find(
-                FieldName(function.output_field_names(0)));
-            if (it != schema->name_ids_.end()) {
-                add_bm25_output(it->second);
-            }
         }
     }
 
