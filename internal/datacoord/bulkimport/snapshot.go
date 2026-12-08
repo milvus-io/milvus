@@ -26,7 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -158,7 +158,7 @@ func (c *Checker) prepareSnapshotJob(ctx context.Context, job ImportJob) {
 func readSnapshotImportMetadata(ctx context.Context, cm milvusstorage.ChunkManager, options importutilv2.Options) (*datapb.SnapshotMetadata, error) {
 	uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(importutilv2.SnapshotSourceURI, options)
 	if !importutilv2.HasExternalSource(options) {
-		if err := storage.ValidateInstanceSnapshotImportURI(storage.InstanceConfigFromParamtable(paramtable.Get()), uri); err != nil {
+		if err := snapshotadapter.ValidateInstanceSnapshotImportURI(snapshotadapter.InstanceConfigFromParamtable(paramtable.Get()), uri); err != nil {
 			return nil, err
 		}
 	}
@@ -199,7 +199,7 @@ func PrepareSnapshotImportFiles(ctx context.Context, partitions []int64, cm milv
 			return nil, nil, merr.WrapErrImportFailedMsg("snapshot-source import with external_spec requires a complete metadata URI")
 		}
 	} else {
-		if err := storage.ValidateInstanceSnapshotImportURI(storage.InstanceConfigFromParamtable(paramtable.Get()), uri); err != nil {
+		if err := snapshotadapter.ValidateInstanceSnapshotImportURI(snapshotadapter.InstanceConfigFromParamtable(paramtable.Get()), uri); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -285,7 +285,7 @@ func expandSnapshotImportFiles(
 			return nil, nil, nil, merr.WrapErrParameterInvalidMsg("snapshot-source import with external_spec requires a complete metadata URI; bare object keys are not supported")
 		}
 	} else {
-		if err := storage.ValidateInstanceSnapshotImportURI(storage.InstanceConfigFromParamtable(paramtable.Get()), metadataPath); err != nil {
+		if err := snapshotadapter.ValidateInstanceSnapshotImportURI(snapshotadapter.InstanceConfigFromParamtable(paramtable.Get()), metadataPath); err != nil {
 			return nil, nil, nil, err
 		}
 	}

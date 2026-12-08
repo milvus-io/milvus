@@ -22,7 +22,7 @@ import (
 	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	packed "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -197,7 +197,7 @@ func ValidateSelfContainedSnapshotMetadata(
 		if err != nil {
 			return err
 		}
-		if IsSnapshotPathUnderRoot(normalized, allowedRoot) {
+		if isSnapshotPathUnderRoot(normalized, allowedRoot) {
 			return nil
 		}
 		return merr.WrapErrDataIntegrityMsg(
@@ -257,7 +257,7 @@ func ValidateExternalSnapshotPaths(
 		if err != nil {
 			return err
 		}
-		if !IsSnapshotPathUnderRoot(normalized, root) {
+		if !isSnapshotPathUnderRoot(normalized, root) {
 			return merr.WrapErrDataIntegrityMsg(
 				"snapshot manifest path %q is outside source root %q",
 				RedactSnapshotObjectPath(manifestPath),
@@ -271,7 +271,7 @@ func ValidateExternalSnapshotPaths(
 				return err
 			}
 		}
-		if !IsSnapshotPathUnderRoot(ref.NormalizedPath, dataRoot) {
+		if !isSnapshotPathUnderRoot(ref.NormalizedPath, dataRoot) {
 			return merr.WrapErrDataIntegrityMsg(
 				"snapshot data path %q is outside source root %q",
 				RedactSnapshotObjectPath(ref.Path),
@@ -373,7 +373,7 @@ func ValidateSnapshotMetadataLocation(metadataFilePath string, snapshotInfo *dat
 	return nil
 }
 
-func IsSnapshotPathUnderRoot(filePath, root string) bool {
+func isSnapshotPathUnderRoot(filePath, root string) bool {
 	cleanPath := path.Clean(filePath)
 	cleanRoot := path.Clean(root)
 	if cleanRoot == "." || cleanRoot == "/" {
@@ -409,7 +409,7 @@ func checkManifestPath(manifestPath string, checkPath func(string) error) error 
 	if !strings.HasPrefix(strings.TrimSpace(manifestPath), "{") {
 		return checkPath(manifestPath)
 	}
-	basePath, _, err := packed.UnmarshalManifestPath(manifestPath)
+	basePath, _, err := native.UnmarshalManifestPath(manifestPath)
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "failed to parse manifest path")
 	}

@@ -32,7 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -41,7 +41,7 @@ const (
 	SnapshotMetadataSubPath  = "metadata"
 	SnapshotManifestsSubPath = "manifests"
 	SnapshotStagingSubPath   = "_staging"
-	SnapshotFormatVersion    = snapshotio.SnapshotFormatVersion
+	SnapshotFormatVersion    = format.SnapshotFormatVersion
 )
 
 // SnapshotData is the in-memory form of a stored snapshot.
@@ -294,7 +294,7 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 }
 
 func (w *SnapshotWriter) writeSegmentManifest(ctx context.Context, manifestPath string, segment *datapb.SegmentDescription) (int64, error) {
-	binaryData, err := snapshotio.MarshalSegmentManifest(segment)
+	binaryData, err := format.MarshalSegmentManifest(segment)
 	if err != nil {
 		return 0, merr.WrapErrServiceInternalErr(err, "failed to marshal segment manifest")
 	}
@@ -336,7 +336,7 @@ func marshalSnapshotMetadataMessage(metadata *datapb.SnapshotMetadata) ([]byte, 
 }
 
 func validateStagedSnapshotMetadata(data []byte, metadataURI string) error {
-	metadata, err := snapshotio.ParseSnapshotMetadata(data)
+	metadata, err := format.ParseSnapshotMetadata(data)
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "invalid staged snapshot metadata")
 	}
@@ -398,7 +398,7 @@ func (w *SnapshotWriter) readMetadataFile(ctx context.Context, filePath string) 
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to read metadata file")
 	}
 
-	return snapshotio.ParseSnapshotMetadata(data)
+	return format.ParseSnapshotMetadata(data)
 }
 
 // SnapshotReader reads snapshot metadata and segment manifests.
@@ -724,7 +724,7 @@ func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) 
 		return nil, merr.Wrap(err, "failed to read metadata file")
 	}
 
-	metadata, err := snapshotio.ParseSnapshotMetadata(data)
+	metadata, err := format.ParseSnapshotMetadata(data)
 	if err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "invalid snapshot metadata")
 	}
@@ -738,7 +738,7 @@ func (r *SnapshotReader) ReadSegmentManifest(ctx context.Context, filePath strin
 		return nil, merr.Wrap(err, "failed to read manifest file")
 	}
 
-	segment, err := snapshotio.ParseSegmentManifest(data, formatVersion)
+	segment, err := format.ParseSegmentManifest(data, formatVersion)
 	if err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "invalid snapshot segment manifest")
 	}

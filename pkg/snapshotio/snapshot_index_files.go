@@ -43,14 +43,14 @@ func ResolveSnapshotIndexFilesWithConcurrency(ctx context.Context, snapshot *Sna
 	return err
 }
 
-// ResolveSnapshotShardIndexFiles resolves deferred manifest index files for a
+// resolveSnapshotShardIndexFiles resolves deferred manifest index files for a
 // subset of segments (such as one distributed export shard) against the
 // snapshot's global BuildID inventory. Unlike ResolveSnapshotIndexFilesWithConcurrency,
 // it does not require this slice alone to account for every global BuildID;
 // instead it returns the BuildIDs accounted for by these segments (both
 // explicit Avro records and manifest-resolved entries) so finalization can
 // verify global completeness across all shards.
-func ResolveSnapshotShardIndexFiles(ctx context.Context, snapshot *SnapshotData, rootPath, storageType string, concurrency int, read ManifestIndexReader) ([]int64, error) {
+func resolveSnapshotShardIndexFiles(ctx context.Context, snapshot *SnapshotData, rootPath, storageType string, concurrency int, read ManifestIndexReader) ([]int64, error) {
 	return resolveSnapshotIndexFiles(ctx, snapshot, rootPath, storageType, concurrency, read, false)
 }
 

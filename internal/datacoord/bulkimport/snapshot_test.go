@@ -42,7 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -223,7 +223,7 @@ func TestPrepareSnapshotImportAdmissionErrors(t *testing.T) {
 			case "layout":
 				metadata.Layout = datapb.SnapshotLayout(99)
 			}
-			instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(instanceErr).Build()
+			instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(instanceErr).Build()
 			defer instance.UnPatch()
 			resolve := mockey.Mock(importutilv2.ResolveSnapshotImportStorage).Return(cm, nil, resolveErr).Build()
 			defer resolve.UnPatch()
@@ -249,7 +249,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 	type sourceCM struct{ milvusstorage.ChunkManager }
 	type catalog struct{ metastore.DataCoordCatalog }
 	type alloc struct{ allocator.Allocator }
-	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
 	for _, mode := range []string{"success", "missing_segment", "save_retry", "fail_save", "alloc_retry", "cancel_allocate", "superseded", "aborted", "canceled", "invalid_metadata", "missing_metadata", "missing_uri", "recovery", "invalid_shared_scope"} {
 		t.Run(mode, func(t *testing.T) {
@@ -405,7 +405,7 @@ func TestReadSnapshotImportMetadataStorageErrors(t *testing.T) {
 			if external {
 				options = append(options, &commonpb.KeyValuePair{Key: importutilv2.ExternalSpec, Value: `{"extfs":{"region":"us-east-1"}}`})
 			}
-			identity := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(merr.ErrParameterInvalid).Build()
+			identity := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(merr.ErrParameterInvalid).Build()
 			defer identity.UnPatch()
 			resolve := mockey.Mock(importutilv2.ResolveSnapshotImportStorage).Return(nil, nil, merr.ErrIoPermissionDenied).Build()
 			defer resolve.UnPatch()
@@ -428,9 +428,9 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 	type sourceCM struct{ milvusstorage.ChunkManager }
 	type catalog struct{ metastore.DataCoordCatalog }
 	type alloc struct{ allocator.Allocator }
-	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
-	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
+	resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
 		ForeignCM: &sourceCM{}, ForeignStorageConfig: &indexpb.StorageConfig{BucketName: "source"},
 	}, nil).Build()
 	defer resolve.UnPatch()
@@ -542,7 +542,7 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 
 func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
 	started := make(chan struct{}, 4)
 	read := mockey.Mock((*sourceCM).Read).To(func(_ *sourceCM, ctx context.Context, _ string) ([]byte, error) {
@@ -603,7 +603,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 
 func TestSnapshotPreparationDeadline(t *testing.T) {
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
 	read := mockey.Mock((*sourceCM).Read).To(func(_ *sourceCM, ctx context.Context, _ string) ([]byte, error) {
 		return nil, ctx.Err()
@@ -773,7 +773,7 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 			snapshot.ManifestPaths = append(snapshot.ManifestPaths, "root/snapshots/1/manifests/extra.avro")
 			foreignCM := milvusstorage.NewRemoteChunkManagerForTesting(nil, "source", "root")
 			foreignCfg := &indexpb.StorageConfig{BucketName: "source"}
-			resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
+			resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
 				ForeignCM: foreignCM, ForeignStorageConfig: foreignCfg,
 			}, nil).Build()
 			defer resolve.UnPatch()
@@ -844,7 +844,7 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 				require.EqualValues(t, 200, file.GetSnapshotSource().GetTargetPartitionId())
 			}
 			resolve.UnPatch()
-			failure := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(nil, merr.ErrIoPermissionDenied).Build()
+			failure := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(nil, merr.ErrIoPermissionDenied).Build()
 			defer failure.UnPatch()
 			files, _, _, err = expandSnapshotImportFiles(context.Background(), nil, milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(),
 				"s3://source/root/snapshots/1/metadata/2.json", options, &datapb.SnapshotMetadata{})
@@ -2524,7 +2524,7 @@ func TestExpandSnapshotImportCommitTimestamps(t *testing.T) {
 				var targetPartitions []int64
 				if tc.name == "external_source" {
 					options = append(options, &commonpb.KeyValuePair{Key: importutilv2.ExternalSpec, Value: `{"extfs":{"region":"us-east-1"}}`})
-					resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
+					resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
 						ForeignCM:            milvusstorage.NewRemoteChunkManagerForTesting(nil, "source", "root"),
 						ForeignStorageConfig: &indexpb.StorageConfig{BucketName: "source"},
 					}, nil).Build()
@@ -3030,7 +3030,7 @@ func TestSnapshotImportBareKeyAcrossPrimaryAndSecondaryBuckets(t *testing.T) {
 	ctx := context.Background()
 
 	var activeInstance *objectstorage.Config
-	instancePatch := mockey.Mock(snapshotstorage.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
+	instancePatch := mockey.Mock(snapshotadapter.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
 		return activeInstance
 	}).Build()
 	defer instancePatch.UnPatch()

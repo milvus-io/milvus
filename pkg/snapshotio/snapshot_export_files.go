@@ -22,7 +22,7 @@ import (
 	"path/filepath"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	packed "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -89,7 +89,7 @@ func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *Sna
 					return segInventory.Manifest.Indexes, nil
 				}
 			}
-			ids, err := ResolveSnapshotShardIndexFiles(ctx, &one, sourceRoot, "", 1, readIndexes)
+			ids, err := resolveSnapshotShardIndexFiles(ctx, &one, sourceRoot, "", 1, readIndexes)
 			if err != nil {
 				return err
 			}
@@ -150,7 +150,7 @@ func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *Sna
 func (c *snapshotFileRefCollector) addExportManifestFiles(segment *datapb.SegmentDescription,
 	sourceRoot, targetRoot string, inventory *SegmentInventory,
 ) error {
-	base, _, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+	base, _, err := native.UnmarshalManifestPath(segment.GetManifestPath())
 	if err != nil {
 		return merr.Wrap(err, "parse export manifest descriptor")
 	}

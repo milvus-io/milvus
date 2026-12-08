@@ -40,7 +40,7 @@ func BuildSnapshotExportPlanForTest(ctx context.Context, sourceCM, targetCM Chun
 	sourceBucket, targetBucket string, snapshot *SnapshotData, targetPath string,
 	targetConfig, sourceConfig *indexpb.StorageConfig,
 ) (*SnapshotExportTestPlan, error) {
-	targetPath, err := BuildStorageConfigSnapshotURI(targetConfig, NormalizeSnapshotObjectPath(targetPath))
+	targetPath, err := buildStorageConfigSnapshotURI(targetConfig, NormalizeSnapshotObjectPath(targetPath))
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func BuildSnapshotExportFilesForTest(ctx context.Context, sourceCM, targetCM Chu
 	sourceBucket, targetBucket string, snapshot *SnapshotData, targetPath string,
 	targetConfig, sourceConfig *indexpb.StorageConfig,
 ) ([]FileCopy, error) {
-	targetPath, err := BuildStorageConfigSnapshotURI(targetConfig, NormalizeSnapshotObjectPath(targetPath))
+	targetPath, err := buildStorageConfigSnapshotURI(targetConfig, NormalizeSnapshotObjectPath(targetPath))
 	if err != nil {
 		return nil, err
 	}

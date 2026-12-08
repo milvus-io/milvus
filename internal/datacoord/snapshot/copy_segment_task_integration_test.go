@@ -27,7 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -104,7 +104,7 @@ func TestAssembleCopySegmentRequest_ExternalSnapshotRootRemap(t *testing.T) {
 
 	sm := &SnapshotMeta{}
 	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
+	mockResolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
 		ForeignBucket: "bucket",
 		ForeignCM:     sourceCM,
 	}, nil).Build()
@@ -174,7 +174,7 @@ func TestAssembleCopySegmentRequest_ExternalReferencedSnapshotRootRemap(t *testi
 
 	sm := &SnapshotMeta{}
 	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
+	mockResolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&sharedsnapshot.ResolvedForeignStorage{
 		ForeignBucket: "bucket",
 		ForeignCM:     sourceCM,
 	}, nil).Build()

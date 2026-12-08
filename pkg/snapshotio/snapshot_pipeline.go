@@ -14,6 +14,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package snapshotio provides reusable snapshot copy, manifest decoding, and
+// segment file inventory APIs for external backup tools and Milvus servers.
+//
+// External callers should use CopySnapshot, DecodeManifest, EnumerateSegmentFiles,
+// PlanFileCopies, and ExecuteFileCopies. Functions taking internal DataCoord/DataNode
+// RPC types (such as ExecuteSnapshotExport and FinalizeSnapshotExport) exist for
+// Milvus server adapters and are not part of the minimal backup API.
 package snapshotio
 
 import (
@@ -27,7 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -93,11 +100,17 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	}
 	var ranges []rangeResult
 	if count := int64(len(snapshot.ManifestPaths)); count > 0 {
-		result, err := copyRange(ctx, snapshot, sourceCM, nil, resolved, req.TargetRoot,
-			segmentRange{End: count}, make(chan struct{}, options.Concurrency),
-			func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
+		result, err := copyRange(ctx, copyRangeRequest{
+			snapshot:   snapshot,
+			sourceCM:   sourceCM,
+			resolved:   resolved,
+			targetRoot: req.TargetRoot,
+			segRange:   segmentRange{End: count},
+			permits:    make(chan struct{}, options.Concurrency),
+			readManifest: func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
 				return readManifestBytes(ctx, sourceCM, bucket, descriptor)
-			}, nil)
+			},
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -182,19 +195,40 @@ func (s *chunkManagerAdapter) MultiRemove(context.Context, []string) error {
 	return merr.Wrap(merr.ErrServiceUnimplemented, "caller owns snapshot cleanup")
 }
 
-func copyRange(ctx context.Context, snapshot *SnapshotData, sourceCM ChunkManager, sourceConfig *indexpb.StorageConfig, resolved *ResolvedForeignStorage, targetRoot string, r segmentRange, permits chan struct{}, readManifest ManifestReader, progress func(int64, int64, int64)) (*rangeResult, error) {
+type copyRangeRequest struct {
+	snapshot     *SnapshotData
+	sourceCM     ChunkManager
+	sourceConfig *indexpb.StorageConfig
+	resolved     *ResolvedForeignStorage
+	targetRoot   string
+	segRange     segmentRange
+	permits      chan struct{}
+	readManifest ManifestReader
+	progress     func(int64, int64, int64)
+}
+
+func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) {
+	snapshot := req.snapshot
+	r := req.segRange
 	if r.Start < 0 || r.End <= r.Start || r.End > int64(len(snapshot.ManifestPaths)) {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid snapshot manifest range")
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
+	readManifest := req.readManifest
 	if readManifest == nil {
-		readManifest = nativeManifestReader(sourceConfig)
+		readManifest = nativeManifestReader(req.sourceConfig)
 	}
 	data := *snapshot
 	data.ManifestPaths = snapshot.ManifestPaths[r.Start:r.End]
-	result := &rangeResult{SourceMetadataURI: snapshot.MetadataPath, SnapshotID: snapshot.SnapshotInfo.GetId(), CollectionID: snapshot.SnapshotInfo.GetCollectionId(), TargetRoot: targetRoot, Range: r}
+	result := &rangeResult{
+		SourceMetadataURI: snapshot.MetadataPath,
+		SnapshotID:        snapshot.SnapshotInfo.GetId(),
+		CollectionID:      snapshot.SnapshotInfo.GetCollectionId(),
+		TargetRoot:        req.targetRoot,
+		Range:             r,
+	}
 	var mu sync.Mutex
 	var statsErr error
 	var resolvedBuildIDs map[int64]struct{}
@@ -205,25 +239,29 @@ func copyRange(ctx context.Context, snapshot *SnapshotData, sourceCM ChunkManage
 	update := func(dc, db, dt int64) {
 		mu.Lock()
 		defer mu.Unlock()
-		if db < 0 || dc < 0 || dt < 0 || db > math.MaxInt64-result.CopiedBytes || dc > math.MaxInt64-result.CopiedFiles || dt > math.MaxInt64-result.TotalFiles {
+		if db < 0 || dc < 0 || dt < 0 ||
+			db > math.MaxInt64-result.CopiedBytes ||
+			dc > math.MaxInt64-result.CopiedFiles ||
+			dt > math.MaxInt64-result.TotalFiles {
 			statsErr = merr.WrapErrDataIntegrityMsg("export statistics overflow")
 			return
 		}
 		result.CopiedFiles += dc
 		result.CopiedBytes += db
 		result.TotalFiles += dt
-		if progress != nil {
-			progress(result.CopiedFiles, result.CopiedBytes, result.TotalFiles)
+		if req.progress != nil {
+			req.progress(result.CopiedFiles, result.CopiedBytes, result.TotalFiles)
 		}
 	}
-	err := NewSnapshotReader(sourceCM, WithManifestReadPermits(permits)).visitSnapshotSegments(ctx, &data, data.oldRoot, data.newRoot, data.shouldRebase, func(ctx context.Context, one *SnapshotData) error {
+	reader := NewSnapshotReader(req.sourceCM, WithManifestReadPermits(req.permits))
+	err := reader.visitSnapshotSegments(ctx, &data, data.oldRoot, data.newRoot, data.shouldRebase, func(ctx context.Context, one *SnapshotData) error {
 		segment := one.Segments[0]
 		// The visitor already binds the Avro identity; require its native entry point.
 		if segment.GetStorageVersion() == StorageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
 			return merr.WrapErrDataIntegrityMsg("snapshot metadata is missing storage manifest for segment %d", segment.GetSegmentId())
 		}
-		bucket := sourceBucket(sourceCM, sourceConfig)
-		items, ids, retired, err := planSnapshotExportFiles(ctx, sourceCM, resolved.ForeignCM, bucket, resolved.ForeignBucket, one, targetRoot, permits, readManifest)
+		bucket := sourceBucket(req.sourceCM, req.sourceConfig)
+		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceCM, req.resolved.ForeignCM, bucket, req.resolved.ForeignBucket, one, req.targetRoot, req.permits, readManifest)
 		if err != nil {
 			return err
 		}
@@ -241,11 +279,11 @@ func copyRange(ctx context.Context, snapshot *SnapshotData, sourceCM ChunkManage
 			}
 			mu.Unlock()
 		}
-		sourceRoot, err := snapshotExportSourceRoot(one, sourceCM.RootPath())
+		sourceRoot, err := snapshotExportSourceRoot(one, req.sourceCM.RootPath())
 		if err != nil {
 			return err
 		}
-		if err := copySnapshotExportSegment(ctx, bucket, items, one, sourceRoot, NormalizeSnapshotObjectPath(targetRoot), resolved, permits, update); err != nil {
+		if err := copySnapshotExportSegment(ctx, bucket, items, one, sourceRoot, NormalizeSnapshotObjectPath(req.targetRoot), req.resolved, req.permits, update); err != nil {
 			return err
 		}
 		return nil
@@ -291,7 +329,16 @@ func prepareRanges(ctx context.Context, snapshot *SnapshotData, targetRoot strin
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Range.Start < ranges[j].Range.Start })
 	var next, totalFiles, totalBytes int64
 	for _, r := range ranges {
-		if r.SourceMetadataURI != snapshot.MetadataPath || r.SnapshotID != snapshot.SnapshotInfo.GetId() || r.CollectionID != snapshot.SnapshotInfo.GetCollectionId() || r.TargetRoot != targetRoot || r.Range.Start != next || r.Range.End <= next || r.Range.End > int64(len(snapshot.ManifestPaths)) || r.TotalFiles < r.Range.End-r.Range.Start || r.CopiedFiles != r.TotalFiles || r.CopiedBytes < 0 {
+		if r.SourceMetadataURI != snapshot.MetadataPath ||
+			r.SnapshotID != snapshot.SnapshotInfo.GetId() ||
+			r.CollectionID != snapshot.SnapshotInfo.GetCollectionId() ||
+			r.TargetRoot != targetRoot ||
+			r.Range.Start != next ||
+			r.Range.End <= next ||
+			r.Range.End > int64(len(snapshot.ManifestPaths)) ||
+			r.TotalFiles < r.Range.End-r.Range.Start ||
+			r.CopiedFiles != r.TotalFiles ||
+			r.CopiedBytes < 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("incomplete or conflicting snapshot range result")
 		}
 		if r.CopiedFiles > math.MaxInt64-totalFiles || r.CopiedBytes > math.MaxInt64-totalBytes {

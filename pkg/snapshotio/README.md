@@ -44,8 +44,9 @@ external URIs and absolute local paths. Corrupt or unsupported manifests fail;
 there is no empty-inventory or native-I/O fallback. Milvus server Export/Restore
 retain their transaction reader; normal reads and commits never use raw serde.
 
-`TargetRoot` must be a complete, credential-free URI (for example,
-`https://s3.us-west-2.amazonaws.com/backup-bucket/backups/attempt-123`). Output
+`TargetRoot` must be a complete, credential-free URI with a non-empty path prefix
+(for example, `https://s3.us-west-2.amazonaws.com/backup-bucket/backups/attempt-123`).
+Bare bucket roots (such as `s3://backup-bucket`) and `/` are rejected. Output
 and staging URIs retain its scheme, endpoint and bucket. Source and target
 storage configurations are not copy arguments; callers bind their injected
 stores to the URI locations. Target.Copy must have access to both copy endpoints;

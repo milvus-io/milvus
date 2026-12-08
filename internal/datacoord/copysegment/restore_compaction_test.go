@@ -34,7 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
-	snapshotresolver "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -351,7 +351,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 				JobId: 100, External: true, SnapshotS3Location: uri, SnapshotFingerprint: fingerprint,
 				State: datapb.CopySegmentJobState_CopySegmentJobExecuting,
 			}))
-			resolve := mockey.Mock(snapshotresolver.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm}, nil).Build()
+			resolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm}, nil).Build()
 			defer resolve.UnPatch()
 			source := &restoreSnapshotSource{}
 			externalRead := mockey.Mock((*restoreSnapshotSource).ReadExternalSnapshotDataWithChunkManager).To(

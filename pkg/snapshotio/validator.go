@@ -74,7 +74,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 			"restore snapshot metadata URI must be a complete URI with scheme and host",
 		)
 	}
-	foreignRoot, err := DeriveForeignRoot(direction, objectKey)
+	foreignRoot, err := deriveForeignRoot(direction, objectKey)
 	if err != nil {
 		return "", "", "", "", err
 	}

@@ -24,7 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -284,7 +284,7 @@ func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot
 	}); err != nil {
 		return nil, err
 	}
-	data, err := snapshotio.MarshalSegmentManifest(segment)
+	data, err := format.MarshalSegmentManifest(segment)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to encode exported snapshot manifest")
 	}

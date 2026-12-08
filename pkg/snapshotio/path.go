@@ -27,7 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -37,13 +37,13 @@ import (
 // https://host/bucket/key keep the endpoint in endpointHost and take the
 // bucket/container from the first path segment.
 func ParseForeignURI(raw string) (bucket, objectKey, endpointHost string, err error) {
-	return snapshotio.ParseObjectURI(raw, false)
+	return format.ParseObjectURI(raw, false)
 }
 
 // ParseForeignRootURI is equivalent to ParseForeignURI, but complete URIs may
 // identify the bucket/container root without an object key.
 func ParseForeignRootURI(raw string) (bucket, objectKey, endpointHost string, err error) {
-	return snapshotio.ParseObjectURI(raw, true)
+	return format.ParseObjectURI(raw, true)
 }
 
 // snapshotTargetObjectURI retains the target's transport and authority. Storage
@@ -130,9 +130,9 @@ func BuildInstanceSnapshotURI(cfg *objectstorage.Config, objectPath string) (str
 	return buildSnapshotObjectURI(cfg, bucket, objectKey)
 }
 
-// BuildStorageConfigSnapshotURI builds a credential-free URI from the
+// buildStorageConfigSnapshotURI builds a credential-free URI from the
 // resolved storage config used by an export worker.
-func BuildStorageConfigSnapshotURI(cfg *indexpb.StorageConfig, objectPath string) (string, error) {
+func buildStorageConfigSnapshotURI(cfg *indexpb.StorageConfig, objectPath string) (string, error) {
 	if cfg == nil {
 		return "", merr.WrapErrServiceInternalMsg("snapshot storage config is nil")
 	}
@@ -258,7 +258,7 @@ func effectiveAzureSnapshotEndpoint(cfg *objectstorage.Config) (string, error) {
 	return stripDefaultEndpointPort(account+".blob."+suffix, cfg.UseSSL), nil
 }
 
-func DeriveForeignRoot(direction Direction, objectKey string) (string, error) {
+func deriveForeignRoot(direction Direction, objectKey string) (string, error) {
 	objectKey = strings.Trim(objectKey, "/")
 	if direction == DirectionExport || direction == DirectionCopySource {
 		return objectKey, nil
@@ -277,7 +277,7 @@ func DeriveForeignRoot(direction Direction, objectKey string) (string, error) {
 }
 
 func deriveSnapshotBundleAnchor(objectKey string) (root string, collectionID, snapshotID int64, ok bool) {
-	return snapshotio.SnapshotBundleAnchor(objectKey)
+	return format.SnapshotBundleAnchor(objectKey)
 }
 
 // CanonicalForeignScheme returns one stable identity for supported scheme aliases.
@@ -296,7 +296,7 @@ func hasURITransportScheme(raw string) bool {
 	return strings.Contains(raw, "://")
 }
 
-func validateRawObjectKey(objectKey string) error { return snapshotio.ValidateObjectKey(objectKey) }
+func validateRawObjectKey(objectKey string) error { return format.ValidateObjectKey(objectKey) }
 
 func validateSnapshotBareMetadataKey(raw string) error {
 	if raw == "" {
@@ -319,6 +319,6 @@ func validateSnapshotBareMetadataKey(raw string) error {
 			return merr.WrapErrParameterInvalidMsg("foreign_uri object key must not contain path traversal")
 		}
 	}
-	_, err := DeriveForeignRoot(DirectionRestore, raw)
+	_, err := deriveForeignRoot(DirectionRestore, raw)
 	return err
 }

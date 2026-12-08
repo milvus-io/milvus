@@ -85,7 +85,10 @@ func copyObjectWithTimeout(
 	copyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	size, err := targetStore.Copy(copyCtx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: sourceBucket, Key: sourceObject}, Destination: objectstore.Object{Bucket: targetBucket, Key: targetObject}})
+	size, err := targetStore.Copy(copyCtx, objectstore.CopyRequest{
+		Source:      objectstore.Object{Bucket: sourceBucket, Key: sourceObject},
+		Destination: objectstore.Object{Bucket: targetBucket, Key: targetObject},
+	})
 	// Record confirmed writes before reporting size or cancellation errors.
 	// A failed size lookup must not hide a destination from failure cleanup.
 	if completed != nil {

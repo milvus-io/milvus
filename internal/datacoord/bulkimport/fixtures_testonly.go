@@ -33,7 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -67,7 +67,7 @@ func NewCapturingImportMeta(t *testing.T, saved *[]*datapb.ImportJob) ImportMeta
 
 func PatchSnapshotImportInstance(t *testing.T) {
 	t.Helper()
-	patch := mockey.Mock(snapshotstorage.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
+	patch := mockey.Mock(snapshotadapter.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
 		return &objectstorage.Config{Address: "localhost:9000", BucketName: "source", CloudProvider: "aws"}
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })

@@ -39,7 +39,7 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -400,7 +400,7 @@ func TestValidateSnapshotForeignStorageRestoreRejectsMissingSnapshotMetadataAnch
 }
 
 func TestDeriveForeignRootRestoreAtBucketRoot(t *testing.T) {
-	root, err := DeriveForeignRoot(DirectionRestore, "snapshots/1/metadata/2.json")
+	root, err := deriveForeignRoot(DirectionRestore, "snapshots/1/metadata/2.json")
 	require.NoError(t, err)
 	assert.Empty(t, root)
 }
@@ -648,7 +648,7 @@ func TestBuildStorageConfigSnapshotURIQualifiesObjectKey(t *testing.T) {
 		UseSSL:        true,
 	}, "remote")
 
-	uri, err := BuildStorageConfigSnapshotURI(cfg, "export-root/snapshots/100/metadata/1.json")
+	uri, err := buildStorageConfigSnapshotURI(cfg, "export-root/snapshots/100/metadata/1.json")
 
 	require.NoError(t, err)
 	assert.Equal(t,
@@ -688,7 +688,7 @@ func TestDeriveForeignRootRequiresTerminalCanonicalAnchor(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			root, err := DeriveForeignRoot(DirectionRestore, tt.objectKey)
+			root, err := deriveForeignRoot(DirectionRestore, tt.objectKey)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -1001,7 +1001,7 @@ func TestSnapshotExportManifest_V6PathsAndIndexMarker(t *testing.T) {
 			} else if mode == "invalid path" {
 				segment.Deltalogs[0].Binlogs[0].LogPath = "source/../outside"
 			} else if mode == "encode failure" {
-				defer mockey.Mock(snapshotio.MarshalSegmentManifest).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+				defer mockey.Mock(format.MarshalSegmentManifest).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
 			}
 			before := proto.Clone(segment)
 			data, err := marshalSnapshotExportManifest(segment, "source", "target")
@@ -1015,7 +1015,7 @@ func TestSnapshotExportManifest_V6PathsAndIndexMarker(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			exported, err := snapshotio.ParseSegmentManifest(data, snapshotio.SnapshotFormatVersion)
+			exported, err := format.ParseSegmentManifest(data, format.SnapshotFormatVersion)
 			require.NoError(t, err)
 			require.Equal(t, []string{"target/files/index", "target/files/source-sibling/index"}, exported.GetIndexFiles()[0].IndexFilePaths)
 			for _, fieldLogs := range [][]*datapb.FieldBinlog{exported.Deltalogs, exported.Statslogs, exported.Bm25Statslogs} {
@@ -1287,7 +1287,13 @@ func TestSnapshotCopyDependencyAndLocationValidation(t *testing.T) {
 	resolved, err := resolveSnapshotTarget(store, "s3://target/dest")
 	require.NoError(t, err)
 	for _, r := range []segmentRange{{Start: -1, End: 1}, {End: 0}, {End: 2}} {
-		_, err = copyRange(ctx, snapshot, nil, nil, resolved, "s3://target/dest", r, make(chan struct{}, 1), nil, nil)
+		_, err = copyRange(ctx, copyRangeRequest{
+			snapshot:   snapshot,
+			resolved:   resolved,
+			targetRoot: "s3://target/dest",
+			segRange:   r,
+			permits:    make(chan struct{}, 1),
+		})
 		require.Error(t, err)
 	}
 	_, err = publishSnapshot(ctx, resolved, publication{MetadataURI: "s3://target/dest/snapshots/100/metadata/1.json", StagingMetadataURI: "s3://other/dest/_staging/metadata.json"})
@@ -1339,7 +1345,7 @@ func TestReadManifestBytes(t *testing.T) {
 				}
 				return []byte("manifest bytes"), nil
 			}).Build().UnPatch()
-			defer mockey.Mock(DecodeManifest).To(func(data []byte, gotBase string) (*snapshotio.NativeManifestFiles, error) {
+			defer mockey.Mock(DecodeManifest).To(func(data []byte, gotBase string) (*format.NativeManifestFiles, error) {
 				decodes++
 				require.Equal(t, []byte("manifest bytes"), data)
 				require.Equal(t, base, gotBase)
@@ -1352,7 +1358,7 @@ func TestReadManifestBytes(t *testing.T) {
 				if mode == "cancel after decode" {
 					cancel()
 				}
-				return &snapshotio.NativeManifestFiles{ColumnFiles: []string{"root/segment/data"}}, nil
+				return &format.NativeManifestFiles{ColumnFiles: []string{"root/segment/data"}}, nil
 			}).Build().UnPatch()
 			files, err := readManifestBytes(ctx, cm, "source", descriptor)
 			switch mode {
@@ -1492,16 +1498,16 @@ func TestEnumerateSegmentFilesRawInventory(t *testing.T) {
 	logs := func(p string) []*datapb.FieldBinlog {
 		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: p}}}}
 	}
-	native := &snapshotio.NativeManifestFiles{
+	native := &format.NativeManifestFiles{
 		ManifestFile: "base/_metadata/manifest",
 		ColumnFiles:  []string{"s3://bucket/base/data", "base/data"}, DeltaFiles: []string{"base/delta"},
-		StatsFiles: []string{"base/stats"}, LobFiles: []snapshotio.LobFileInfo{{Path: "base/lob"}},
+		StatsFiles: []string{"base/stats"}, LobFiles: []format.LobFileInfo{{Path: "base/lob"}},
 	}
 	segment := &datapb.SegmentDescription{
 		StorageVersion: StorageV3, SegmentId: 3, NumOfRows: 1,
 		Deltalogs: logs("base/delta"), IndexFiles: []*indexpb.IndexFilePathInfo{{IndexFilePaths: []string{"base/index"}}},
 	}
-	got, err := EnumerateSegmentFiles(context.Background(), segment, func(context.Context, string) (*snapshotio.NativeManifestFiles, error) { return native, nil })
+	got, err := EnumerateSegmentFiles(context.Background(), segment, func(context.Context, string) (*format.NativeManifestFiles, error) { return native, nil })
 	require.NoError(t, err)
 	require.Same(t, native, got.Manifest)
 	paths := []string{}
@@ -1536,7 +1542,7 @@ func TestEnumerateSegmentFilesErrors(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			segment := &datapb.SegmentDescription{StorageVersion: StorageV3, NumOfRows: 1}
-			reader := ManifestReader(func(context.Context, string) (*snapshotio.NativeManifestFiles, error) {
+			reader := ManifestReader(func(context.Context, string) (*format.NativeManifestFiles, error) {
 				switch mode {
 				case "nil-inventory":
 					return nil, nil
@@ -1545,7 +1551,7 @@ func TestEnumerateSegmentFilesErrors(t *testing.T) {
 				case "cancel-during":
 					cancel()
 				}
-				return &snapshotio.NativeManifestFiles{}, nil
+				return &format.NativeManifestFiles{}, nil
 			})
 			switch mode {
 			case "nil-segment":
@@ -1687,7 +1693,7 @@ func TestSnapshotSegmentVisitorPreservesRelocationIdentity(t *testing.T) {
 			{LogPath: "s3://unrelated/root/files/foreign"},
 		}}},
 	}
-	data, err := snapshotio.MarshalSegmentManifest(segment)
+	data, err := format.MarshalSegmentManifest(segment)
 	require.NoError(t, err)
 	defer mockey.Mock((*testChunkManager).Read).Return(data, nil).Build().UnPatch()
 	reader := NewSnapshotReader(newTestChunkManager(t.TempDir()), WithManifestReadPermits(make(chan struct{}, 1)))

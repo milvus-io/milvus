@@ -33,6 +33,9 @@ import (
 // This boundary bridges package-local cgo types; it never opens, retains or frees
 // the handle. Returned Go values own their data after the caller destroys it.
 func ManifestIndexInfos(handle unsafe.Pointer, manifestPath string) ([]storagev2.ManifestIndexInfo, error) {
+	if handle == nil {
+		return nil, merr.WrapErrServiceInternalMsg("manifest %s handle is nil", manifestPath)
+	}
 	cManifest := (*C.LoonManifest)(handle)
 	numIndexes := int(cManifest.indexes.num_indexes)
 	if numIndexes == 0 {

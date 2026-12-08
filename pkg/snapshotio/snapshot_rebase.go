@@ -20,8 +20,8 @@ import (
 	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	packed "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -60,7 +60,7 @@ func (r snapshotRootRebaser) rebasePath(src string) string {
 		// A bucket-only move still needs to discard the original URI identity.
 		return normalized
 	}
-	rebased := snapshotio.RebaseObjectPath(normalized, r.oldRoot, r.newRoot)
+	rebased := format.RebaseObjectPath(normalized, r.oldRoot, r.newRoot)
 	if rebased != normalized {
 		return rebased
 	}
@@ -76,7 +76,7 @@ func (r snapshotRootRebaser) rebaseManifestPath(src string) (string, error) {
 	}
 	// StorageV3 manifest_path is a packed value whose base_path must be rebased
 	// and then marshaled back without changing the packed version.
-	basePath, version, err := packed.UnmarshalManifestPath(src)
+	basePath, version, err := native.UnmarshalManifestPath(src)
 	if err != nil {
 		return "", merr.WrapErrDataIntegrity(err, "failed to parse manifest path")
 	}

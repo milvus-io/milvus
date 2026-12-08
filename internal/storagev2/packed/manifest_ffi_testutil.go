@@ -112,6 +112,9 @@ func testManifestDeltaLogs(paths []*string, entries []uint32, count uint32) ([]*
 // Exercise the borrowed-handle bridge, including malformed native metadata.
 // The returned Go values must survive freeing all native string storage.
 func testManifestIndexProjection(fault string) ([]ManifestIndexInfo, error) {
+	if fault == "nil" {
+		return manifestIndexInfos(nil, "test-manifest")
+	}
 	value := C.CString("value")
 	defer C.free(unsafe.Pointer(value))
 	fileKeys, propertyKeys, propertyValues := []*C.char{value}, []*C.char{value}, []*C.char{value}

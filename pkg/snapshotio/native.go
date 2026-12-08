@@ -21,14 +21,16 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	native "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ReadNativeManifestFiles reads the fixed revision recorded by a snapshot.
 // It is shared by export and Restore inventory; callers need no native handle.
-var ReadNativeManifestFiles = native.ReadManifestFiles
+func ReadNativeManifestFiles(manifestPath string, config *indexpb.StorageConfig) (*format.NativeManifestFiles, error) {
+	return native.ReadManifestFiles(manifestPath, config)
+}
 
 // DecodeManifest decodes one native manifest without performing storage I/O.
 // basePath is the original segment base key, not the manifest object's directory.

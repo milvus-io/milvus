@@ -38,7 +38,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -241,7 +241,7 @@ func TestSnapshotReaderFactoryConcurrentResolution(t *testing.T) {
 			original := proto.Clone(file)
 			entered, release := make(chan struct{}), make(chan struct{})
 			var resolutions, opens atomic.Int64
-			resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).To(func(ctx context.Context, _ *objectstorage.Config, uri, spec string) (*sharedsnapshot.ResolvedForeignStorage, error) {
+			resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).To(func(ctx context.Context, _ *objectstorage.Config, uri, spec string) (*sharedsnapshot.ResolvedForeignStorage, error) {
 				assert.Same(t, taskCtx, ctx, "the initializing file must not own the shared client context")
 				assert.Equal(t, options[3].Value, uri)
 				assert.Equal(t, options[2].Value, spec)
@@ -449,7 +449,7 @@ func TestSnapshotReaderFactoryFailureAndRetry(t *testing.T) {
 	file := &internalpb.ImportFile{SnapshotSource: &internalpb.SnapshotImportSource{Version: 2, ManifestPath: packed.MarshalManifestPath("root/data/1", 7)}}
 	ctx := context.Background()
 	var resolutions int
-	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).To(func(context.Context, *objectstorage.Config, string, string) (*sharedsnapshot.ResolvedForeignStorage, error) {
+	resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).To(func(context.Context, *objectstorage.Config, string, string) (*sharedsnapshot.ResolvedForeignStorage, error) {
 		resolutions++
 		return nil, merr.ErrIoPermissionDenied
 	}).Build()
@@ -574,7 +574,7 @@ func TestSnapshotReaderFactoryReaderIsolation(t *testing.T) {
 		{Key: ExternalSpec, Value: `{"extfs":{"region":"us-east-1"}}`},
 		{Key: SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 	}
-	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{ForeignCM: storage.NewLocalChunkManager(), ForeignStorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}}, nil).Build()
+	resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{ForeignCM: storage.NewLocalChunkManager(), ForeignStorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}}, nil).Build()
 	defer resolve.UnPatch()
 	var owners []*ownedRecordReader
 	manifest := mockey.Mock(storage.NewManifestRecordReader).To(func(ctx context.Context, _ string, _ *schemapb.CollectionSchema, _ ...storage.RwOption) (storage.RecordReader, error) {
@@ -644,7 +644,7 @@ func TestSnapshotSharedL0StorageAndReader(t *testing.T) {
 		{Key: ExternalSpec, Value: `{"extfs":{"region":"us-east-1"}}`},
 		{Key: SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 	}
-	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: foreign}, nil).Build()
+	resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(&sharedsnapshot.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: foreign}, nil).Build()
 	defer resolve.UnPatch()
 	input := &internalpb.SnapshotImportL0Source{SourceChannel: "source", SourcePartitionId: 10}
 	factory := NewReaderFactory(ctx, cm, target, options, nil)
@@ -717,7 +717,7 @@ func TestSnapshotSharedL0StorageAndReader(t *testing.T) {
 func TestResolveSnapshotImportStorageRequiresFullChunkManager(t *testing.T) {
 	paramtable.Init()
 	resolved := &sharedsnapshot.ResolvedForeignStorage{ForeignCM: &struct{ sharedsnapshot.ChunkManager }{}}
-	patch := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).Return(resolved, nil).Build()
+	patch := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).Return(resolved, nil).Build()
 	defer patch.UnPatch()
 	_, _, err := ResolveSnapshotImportStorage(context.Background(), nil, nil, "s3://source/root/snapshots/1/metadata/2.json", Options{
 		{Key: BackupFlag, Value: "true"},
@@ -748,7 +748,7 @@ func TestImportNewReader_ExternalSnapshotStorage(t *testing.T) {
 		SourceCommitTimestamp: 300,
 	}}
 	var resolveErr error
-	resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).To(func(ctx context.Context, _ *objectstorage.Config,
+	resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).To(func(ctx context.Context, _ *objectstorage.Config,
 		uri, spec string,
 	) (*sharedsnapshot.ResolvedForeignStorage, error) {
 		require.Equal(t, options[3].Value, uri)

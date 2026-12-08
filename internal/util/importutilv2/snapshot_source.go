@@ -23,7 +23,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -85,8 +85,8 @@ func ResolveSnapshotImportStorage(ctx context.Context, cm storage.ChunkManager,
 		return cm, cfg, nil
 	}
 	spec, _ := funcutil.GetAttrByKeyFromRepeatedKV(ExternalSpec, options)
-	resolved, err := snapshotstorage.ResolveSnapshotReadStorage(ctx,
-		snapshotstorage.InstanceConfigFromParamtable(paramtable.Get()), metadataURI, spec)
+	resolved, err := snapshotadapter.ResolveSnapshotReadStorage(ctx,
+		snapshotadapter.InstanceConfigFromParamtable(paramtable.Get()), metadataURI, spec)
 	if err != nil {
 		return nil, nil, merr.Wrap(err, "failed to resolve snapshot import storage")
 	}

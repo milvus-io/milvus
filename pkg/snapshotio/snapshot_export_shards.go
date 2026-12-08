@@ -27,7 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	packed "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -194,10 +194,16 @@ type SnapshotExportFinalizationResult struct {
 	TotalBytes  int64
 }
 
-// FinalizeSnapshotExport prepares staging on DataCoord after all persisted
+// FinalizeSnapshotExport prepares staging on Milvus DataCoord after all persisted
 // range completions have been acknowledged and every copy worker has exited.
 // It reads top-level metadata only, never Avro/native manifests or file lists.
-func FinalizeSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyRequest, tasks []*datapb.SnapshotExportCopyTask, sourceCM ChunkManager, resolved *ResolvedForeignStorage) (*SnapshotExportFinalizationResult, error) {
+func FinalizeSnapshotExport(
+	ctx context.Context,
+	req *datapb.SnapshotExportCopyRequest,
+	tasks []*datapb.SnapshotExportCopyTask,
+	sourceCM ChunkManager,
+	resolved *ResolvedForeignStorage,
+) (*SnapshotExportFinalizationResult, error) {
 	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.GetSnapshotMetadataPath(), false)
 	if err != nil {
 		return nil, err
@@ -206,7 +212,7 @@ func FinalizeSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyR
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
 	}
 	snapshot.SnapshotInfo.S3Location = req.GetSnapshotMetadataPath()
-	targetURI, err := BuildStorageConfigSnapshotURI(resolved.ForeignStorageConfig, NormalizeSnapshotObjectPath(req.GetTargetUri()))
+	targetURI, err := buildStorageConfigSnapshotURI(resolved.ForeignStorageConfig, NormalizeSnapshotObjectPath(req.GetTargetUri()))
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +221,12 @@ func FinalizeSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyR
 	seen := make(map[int64]bool)
 	shardReq := proto.Clone(req).(*datapb.SnapshotExportCopyRequest)
 	for _, task := range tasks {
-		if task.GetTaskId() <= 0 || seen[task.GetTaskId()] || task.GetNodeId() != 0 || task.GetSegmentStart() != next || task.GetSegmentEnd() <= next || task.GetSegmentEnd() > int64(len(snapshot.ManifestPaths)) {
+		if task.GetTaskId() <= 0 ||
+			seen[task.GetTaskId()] ||
+			task.GetNodeId() != 0 ||
+			task.GetSegmentStart() != next ||
+			task.GetSegmentEnd() <= next ||
+			task.GetSegmentEnd() > int64(len(snapshot.ManifestPaths)) {
 			return nil, merr.WrapErrDataIntegrityMsg("export shards do not cover snapshot or still have active writers")
 		}
 		seen[task.GetTaskId()] = true
@@ -227,13 +238,28 @@ func FinalizeSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyR
 		}
 		r := task.GetResult()
 		next = task.GetSegmentEnd()
-		results = append(results, rangeResult{SourceMetadataURI: req.GetSnapshotMetadataPath(), SnapshotID: req.GetSnapshotId(), CollectionID: req.GetCollectionId(), TargetRoot: targetURI, Range: segmentRange{Start: task.GetSegmentStart(), End: task.GetSegmentEnd()}, CopiedFiles: r.GetCopiedFiles(), CopiedBytes: r.GetCopiedBytes(), TotalFiles: r.GetTotalFiles(), ResolvedBuildIDs: r.GetResolvedBuildIds(), RetiredBuildIDs: r.GetRetiredBuildIds()})
+		results = append(results, rangeResult{
+			SourceMetadataURI: req.GetSnapshotMetadataPath(),
+			SnapshotID:        req.GetSnapshotId(),
+			CollectionID:      req.GetCollectionId(),
+			TargetRoot:        targetURI,
+			Range:             segmentRange{Start: task.GetSegmentStart(), End: task.GetSegmentEnd()},
+			CopiedFiles:       r.GetCopiedFiles(),
+			CopiedBytes:       r.GetCopiedBytes(),
+			TotalFiles:        r.GetTotalFiles(),
+			ResolvedBuildIDs:  r.GetResolvedBuildIds(),
+			RetiredBuildIDs:   r.GetRetiredBuildIds(),
+		})
 	}
 	publication, err := prepareRanges(ctx, snapshot, targetURI, resolved, results)
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotExportFinalizationResult{MetadataURI: publication.MetadataURI, TotalFiles: publication.TotalFiles, TotalBytes: publication.TotalBytes}, nil
+	return &SnapshotExportFinalizationResult{
+		MetadataURI: publication.MetadataURI,
+		TotalFiles:  publication.TotalFiles,
+		TotalBytes:  publication.TotalBytes,
+	}, nil
 }
 
 func buildSnapshotExportMetadataPlan(snapshot *SnapshotData, sourceRoot, target string) (*SnapshotExportPlan, error) {
@@ -266,7 +292,7 @@ func buildSnapshotExportMetadataPlan(snapshot *SnapshotData, sourceRoot, target 
 	for _, entry := range snapshot.StorageManifests {
 		manifest := entry.GetManifest()
 		if strings.HasPrefix(strings.TrimSpace(manifest), "{") {
-			base, version, err := packed.UnmarshalManifestPath(manifest)
+			base, version, err := native.UnmarshalManifestPath(manifest)
 			if err != nil {
 				return nil, merr.WrapErrDataIntegrity(err, "invalid storage manifest descriptor")
 			}

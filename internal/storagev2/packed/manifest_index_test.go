@@ -21,7 +21,7 @@ import (
 )
 
 func TestManifestIndexProjection(t *testing.T) {
-	for _, fault := range []string{"empty", "valid", "minimal", "indexes", "column", "type", "path", "file keys", "property keys", "property values", "property key", "property value", "file key"} {
+	for _, fault := range []string{"nil", "empty", "valid", "minimal", "indexes", "column", "type", "path", "file keys", "property keys", "property values", "property key", "property value", "file key"} {
 		t.Run(fault, func(t *testing.T) {
 			indexes, err := testManifestIndexProjection(fault)
 			switch fault {

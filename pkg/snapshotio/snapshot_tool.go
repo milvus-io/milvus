@@ -27,8 +27,8 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	packed "github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -115,7 +115,7 @@ func (c *snapshotFileRefCollector) addSegmentSupplements(segment *datapb.Segment
 }
 
 func (c *snapshotFileRefCollector) addStorageV3ManifestRoot(segment *datapb.SegmentDescription) (string, error) {
-	basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+	basePath, _, err := native.UnmarshalManifestPath(segment.GetManifestPath())
 	if err != nil {
 		return "", merr.WrapErrDataIntegrity(err, "failed to parse manifest path for segment %d", segment.GetSegmentId())
 	}
@@ -221,7 +221,7 @@ func (c *snapshotFileRefCollector) refs() []SnapshotFileRef {
 	return refs
 }
 
-func validateStorageV3LOBFiles(segment *datapb.SegmentDescription, sourceBasePath, rewrittenBasePath, sourceRoot, targetRoot string, lobFileInfos []packed.LobFileInfo) error {
+func validateStorageV3LOBFiles(segment *datapb.SegmentDescription, sourceBasePath, rewrittenBasePath, sourceRoot, targetRoot string, lobFileInfos []native.LobFileInfo) error {
 	for _, info := range lobFileInfos {
 		// LOB files are referenced through manifest metadata rather than normal
 		// binlog lists. Validate both source and rewritten paths stay under the
@@ -229,12 +229,12 @@ func validateStorageV3LOBFiles(segment *datapb.SegmentDescription, sourceBasePat
 		context := fmt.Sprintf("storage v3 lob file segment %d field %d", segment.GetSegmentId(), info.FieldID)
 		normalizedSource := NormalizeSnapshotObjectPath(info.Path)
 		sourceLOBRoot := NormalizeSnapshotObjectPath(storageV3LOBBasePath(sourceBasePath, info.FieldID))
-		if !IsSnapshotPathUnderRoot(normalizedSource, sourceLOBRoot) {
+		if !isSnapshotPathUnderRoot(normalizedSource, sourceLOBRoot) {
 			return merr.WrapErrDataIntegrityMsg("%s %q is outside manifest LOB root %q", context, info.Path, sourceLOBRoot)
 		}
 		rewritten := exportedSnapshotPath(sourceRoot, normalizedSource, targetRoot)
 		rewrittenLOBRoot := NormalizeSnapshotObjectPath(storageV3LOBBasePath(rewrittenBasePath, info.FieldID))
-		if !IsSnapshotPathUnderRoot(NormalizeSnapshotObjectPath(rewritten), rewrittenLOBRoot) {
+		if !isSnapshotPathUnderRoot(NormalizeSnapshotObjectPath(rewritten), rewrittenLOBRoot) {
 			return merr.WrapErrDataIntegrityMsg("%s rewritten path %q is outside rewritten manifest LOB root %q", context, rewritten, rewrittenLOBRoot)
 		}
 	}
@@ -353,7 +353,7 @@ func rewriteJSONKeyIndexPaths(indexes map[int64]*datapb.JsonKeyStats, segmentID 
 }
 
 func exportedSnapshotPath(sourceRoot, src, targetRoot string) string {
-	return snapshotio.ExportedSnapshotObjectPath(NormalizeSnapshotObjectPath(sourceRoot), src, targetRoot)
+	return format.ExportedSnapshotObjectPath(NormalizeSnapshotObjectPath(sourceRoot), src, targetRoot)
 }
 
 // WithoutJSONFlatIndexFiles projects old snapshots into physical copy/export

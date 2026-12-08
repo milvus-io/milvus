@@ -40,7 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
@@ -413,7 +413,7 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			if external {
 				targetCM = storage.NewLocalChunkManager()
 				targetCfg = &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir(), BucketName: "target"}
-				resolve := mockey.Mock(snapshotstorage.ResolveSnapshotReadStorage).To(func(context.Context, *objectstorage.Config, string, string) (*sharedsnapshot.ResolvedForeignStorage, error) {
+				resolve := mockey.Mock(snapshotadapter.ResolveSnapshotReadStorage).To(func(context.Context, *objectstorage.Config, string, string) (*sharedsnapshot.ResolvedForeignStorage, error) {
 					resolutions.Add(1)
 					return &sharedsnapshot.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: storageCfg}, nil
 				}).Build()

@@ -74,7 +74,13 @@ func SanitizeSnapshotExportReason(err error, req *datapb.SnapshotExportCopyReque
 	if err == nil {
 		return ""
 	}
-	secrets := []string{req.GetExternalSpec(), req.GetSourceStorageConfig().GetAccessKeyID(), req.GetSourceStorageConfig().GetSecretAccessKey(), req.GetSourceStorageConfig().GetGcpCredentialJSON(), req.GetSourceStorageConfig().GetSslCACert()}
+	secrets := []string{
+		req.GetExternalSpec(),
+		req.GetSourceStorageConfig().GetAccessKeyID(),
+		req.GetSourceStorageConfig().GetSecretAccessKey(),
+		req.GetSourceStorageConfig().GetGcpCredentialJSON(),
+		req.GetSourceStorageConfig().GetSslCACert(),
+	}
 	var spec struct {
 		Extfs map[string]json.RawMessage `json:"extfs"`
 	}
@@ -96,10 +102,18 @@ func SanitizeSnapshotExportReason(err error, req *datapb.SnapshotExportCopyReque
 	return reason
 }
 
-// ExecuteSnapshotExport copies one segment range and returns scalar statistics.
-// Only DataCoord finalization prepares staging metadata after all writers exit.
-// The caller owns clients and supplies a copy concurrency permit pool.
-func ExecuteSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyRequest, sourceCM ChunkManager, resolved *ResolvedForeignStorage, permits chan struct{}, progress func(int64, int64, int64)) (*datapb.SnapshotExportCopyResponse, error) {
+// ExecuteSnapshotExport copies one segment range for a Milvus DataNode export
+// worker and returns scalar statistics. Only DataCoord finalization prepares
+// staging metadata after all writers exit. The caller owns clients and supplies
+// a copy concurrency permit pool.
+func ExecuteSnapshotExport(
+	ctx context.Context,
+	req *datapb.SnapshotExportCopyRequest,
+	sourceCM ChunkManager,
+	resolved *ResolvedForeignStorage,
+	permits chan struct{},
+	progress func(int64, int64, int64),
+) (*datapb.SnapshotExportCopyResponse, error) {
 	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.GetSnapshotMetadataPath(), false)
 	if err != nil {
 		return nil, err
@@ -107,13 +121,31 @@ func ExecuteSnapshotExport(ctx context.Context, req *datapb.SnapshotExportCopyRe
 	if snapshot.SnapshotInfo.GetId() != req.GetSnapshotId() || snapshot.SnapshotInfo.GetCollectionId() != req.GetCollectionId() {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
 	}
-	targetURI, err := BuildStorageConfigSnapshotURI(resolved.ForeignStorageConfig, NormalizeSnapshotObjectPath(req.GetTargetUri()))
+	targetURI, err := buildStorageConfigSnapshotURI(resolved.ForeignStorageConfig, NormalizeSnapshotObjectPath(req.GetTargetUri()))
 	if err != nil {
 		return nil, err
 	}
-	result, err := copyRange(ctx, snapshot, sourceCM, req.GetSourceStorageConfig(), resolved, targetURI, segmentRange{Start: req.GetSegmentStart(), End: req.GetSegmentEnd()}, permits, nil, progress)
+	result, err := copyRange(ctx, copyRangeRequest{
+		snapshot:     snapshot,
+		sourceCM:     sourceCM,
+		sourceConfig: req.GetSourceStorageConfig(),
+		resolved:     resolved,
+		targetRoot:   targetURI,
+		segRange:     segmentRange{Start: req.GetSegmentStart(), End: req.GetSegmentEnd()},
+		permits:      permits,
+		progress:     progress,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &datapb.SnapshotExportCopyResponse{TaskId: req.GetTaskId(), State: datapb.ImportTaskStateV2_Completed, Status: merr.Success(), CopiedFiles: result.CopiedFiles, CopiedBytes: result.CopiedBytes, TotalFiles: result.TotalFiles, ResolvedBuildIds: result.ResolvedBuildIDs, RetiredBuildIds: result.RetiredBuildIDs}, nil
+	return &datapb.SnapshotExportCopyResponse{
+		TaskId:           req.GetTaskId(),
+		State:            datapb.ImportTaskStateV2_Completed,
+		Status:           merr.Success(),
+		CopiedFiles:      result.CopiedFiles,
+		CopiedBytes:      result.CopiedBytes,
+		TotalFiles:       result.TotalFiles,
+		ResolvedBuildIds: result.ResolvedBuildIDs,
+		RetiredBuildIds:  result.RetiredBuildIDs,
+	}, nil
 }
