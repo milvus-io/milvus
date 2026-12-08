@@ -121,7 +121,7 @@ func indexSkipsRawField(schema *schemapb.CollectionSchema, field *schemapb.Field
 	isVector := typeutil.IsVectorType(field.GetDataType())
 	if hasRaw || !isVector {
 		// Nullable vectors may need the raw column for the row offset mapping.
-		return hasRaw && !(isVector && field.GetNullable()), nil
+		return hasRaw && (!isVector || !field.GetNullable()), nil
 	}
 	if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, index.GetIndexParams()); err != nil {
 		return false, err
