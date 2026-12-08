@@ -139,7 +139,7 @@ func fixtureSegment(collectionID, n int64, manifestVersion int64) LoadableSegmen
 func fixtureView(collectionID int64, version *viewpb.DataVersion, segments ...LoadableSegment) *viewpb.DataViewOfCollection {
 	view := buildEmptyDataView(collectionID, []string{fmt.Sprintf("c%d-v0", collectionID)})
 	view.DataVersion = version
-	if err := addSegments(view, segments); err != nil {
+	if err := addSegments(view, segments, 0); err != nil {
 		panic(err)
 	}
 	canonicalizeDataView(view)
