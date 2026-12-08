@@ -113,6 +113,7 @@ struct LoadIndexInfo {
           index_caps(other.index_caps),
           skipped(other.skipped),
           uri(other.uri),
+          encrypted(other.encrypted),
           index_engine_version(other.index_engine_version),
           schema(other.schema),
           index_size(other.index_size),
@@ -148,6 +149,7 @@ struct LoadIndexInfo {
             index_caps = other.index_caps;
             skipped = other.skipped;
             uri = other.uri;
+            encrypted = other.encrypted;
             index_engine_version = other.index_engine_version;
             schema = other.schema;
             index_size = other.index_size;
