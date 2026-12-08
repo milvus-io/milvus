@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -1031,4 +1032,25 @@ func TestValidateLocalFormat(t *testing.T) {
 			assert.ErrorContains(t, err, test.errorText)
 		})
 	}
+}
+
+func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
+	field := func(name, wkt string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Geometry, Nullable: true,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+		}
+	}
+	first := field("first", "POINT (1 1)")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
+	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
+	require.ErrorContains(t, err, "invalid default value for geometry field")
+
+	emptyDefault := &schemapb.FieldSchema{
+		Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err = checkFieldSchema([]*schemapb.FieldSchema{first, emptyDefault})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }

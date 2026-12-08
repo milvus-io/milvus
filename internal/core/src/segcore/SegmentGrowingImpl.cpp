@@ -13,6 +13,7 @@
 #include <folly/ScopeGuard.h>
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadAdmissionController.h"
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
@@ -1885,20 +1886,21 @@ SegmentGrowingImpl::Insert(
 void
 SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
                                   milvus::OpContext* op_ctx) {
-    // Note: op_ctx is currently unused in growing segments but kept for interface consistency
-    (void)op_ctx;
+    milvus::OpContext fallback_ctx;
+    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
     switch (infos.storage_version) {
         case STORAGE_V2:
-            load_column_group_data_internal(infos);
+            load_column_group_data_internal(infos, op_ctx);
             break;
         default:
-            load_field_data_internal(infos);
+            load_field_data_internal(infos, op_ctx);
             break;
     }
 }
 
 void
-SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
+SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
+                                             milvus::OpContext* op_ctx) {
     AssertInfo(infos.field_infos.find(TimestampFieldID.get()) !=
                    infos.field_infos.end(),
                "timestamps field data should be included");
@@ -1920,6 +1922,7 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
         });
     }
     auto reserved_offset = PreInsert(num_rows);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, infos.load_priority);
     for (auto& [id, info] : infos.field_infos) {
         auto field_id = FieldId(id);
 
@@ -1947,9 +1950,6 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
         storage::SortByPath(insert_files);
 
         auto channel = std::make_shared<FieldDataChannel>();
-        auto& pool =
-            ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
-
         int total = 0;
         for (int num : info.entries_nums) {
             total += num;
@@ -1989,7 +1989,7 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                 array_type = field_meta.get_array_type_schema();
             }
         }
-        auto load_future = folly::via(&pool,
+        auto load_future = folly::via(pool.get(),
                                       std::bind(LoadFieldDatasFromRemote,
                                                 insert_files,
                                                 channel,
@@ -2189,7 +2189,7 @@ SegmentGrowingImpl::load_field_data_common(
 
 void
 SegmentGrowingImpl::load_column_group_data_internal(
-    const LoadFieldDataInfo& infos) {
+    const LoadFieldDataInfo& infos, milvus::OpContext* op_ctx) {
     auto schema = get_schema_snapshot();
     AssertInfo(!LoadInfoHasTextField(infos, *schema),
                "TEXT growing segment cannot be loaded from StorageV2 column "
@@ -2203,6 +2203,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
     ArrowSchemaPtr arrow_schema = schema->ConvertToArrowSchema();
+    auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, infos.load_priority);
 
     std::unordered_set<FieldId> loaded_function_outputs;
     for (auto& [id, info] : infos.field_infos) {
@@ -2219,9 +2220,6 @@ SegmentGrowingImpl::load_column_group_data_internal(
             this->get_segment_id(),
             column_group_id.get(),
             num_rows);
-
-        auto& pool =
-            ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
 
         // Get all row groups for each file
         std::vector<std::vector<int64_t>> row_group_lists;
@@ -2251,7 +2249,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
             std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
 
         auto load_future =
-            folly::via(&pool, [&]() {
+            folly::via(pool.get(), [&]() {
                 return LoadWithStrategy(insert_files,
                                         column_group_info.arrow_reader_channel,
                                         DEFAULT_FIELD_MAX_MEMORY_LIMIT,
@@ -4093,7 +4091,7 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     auto manifest_path = load_info_.manifest_path();
     if (manifest_path != "") {
-        LoadColumnsGroups(manifest_path);
+        LoadColumnsGroups(manifest_path, op_ctx);
         FillAbsentFields();
         return;
     }
@@ -4130,7 +4128,7 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     // Call LoadFieldData with the converted info
     if (!field_data_info.field_infos.empty()) {
-        LoadFieldData(field_data_info);
+        LoadFieldData(field_data_info, op_ctx);
     }
 
     FillAbsentFields();
@@ -4246,7 +4244,10 @@ SegmentGrowingImpl::FillAbsentFieldsThrough(int64_t row_end) {
 }
 
 void
-SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
+SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
+                                      milvus::OpContext* op_ctx) {
+    milvus::OpContext fallback_ctx;
+    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
     LOG_INFO(
         "Loading segment {} field data with manifest {}", id_, manifest_path);
     // size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
@@ -4297,10 +4298,15 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    const auto load_priority =
+        ResolveLoadPriority(op_ctx, load_info_.priority());
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
+    load_group_futures.reserve(column_groups->size());
+    // Group tasks borrow this segment; finish them before propagating any error.
+    auto futures_guard = folly::makeGuard(
+        [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
     for (int64_t i = 0; i < column_groups->size(); ++i) {
         if (!group_has_live_field(i)) {
             LOG_INFO(
@@ -4310,27 +4316,36 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
                 id_);
             continue;
         }
+        // Keep each bound executor alive until its group's callbacks finish.
+        auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, load_priority);
+        auto async_pool = enable_async_load ? storage::ResolveLoadExecutor(
+                                                  {}, op_ctx, load_priority)
+                                            : folly::Executor::KeepAlive<>{};
         auto future =
             folly::via(
-                &pool,
+                std::move(pool),
                 [this,
                  column_groups,
                  properties,
                  i,
                  num_rows,
-                 enable_async_load] {
+                 enable_async_load,
+                 load_priority,
+                 async_pool = std::move(async_pool)] {
                     auto task = LoadColumnGroup(column_groups,
                                                 properties,
                                                 i,
                                                 num_rows,
-                                                enable_async_load);
+                                                enable_async_load,
+                                                load_priority,
+                                                async_pool.copy());
                     if (!enable_async_load) {
                         return folly::coro::blockingWait(std::move(task));
                     }
+                    // The root coroutine can outlive this callback's bound executor.
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
-                                {}, proto::common::LoadPriority::HIGH),
+                            storage::GetDefaultAsyncLoadExecutor(),
                             std::move(task)));
                 })
                 .semi();
@@ -4417,7 +4432,9 @@ SegmentGrowingImpl::LoadColumnGroup(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     int64_t index,
     int64_t row_limit,
-    bool enable_async_load) {
+    bool enable_async_load,
+    proto::common::LoadPriority load_priority,
+    folly::Executor::KeepAlive<> load_executor) {
     AssertInfo(index < column_groups->size(),
                "load column group index out of range");
     auto column_group = column_groups->at(index);
@@ -4553,13 +4570,17 @@ SegmentGrowingImpl::LoadColumnGroup(
             }
         };
     if (enable_async_load) {
-        co_await storagev2translator::ReadCellsAsync(
-            nullptr,
-            id_,
-            std::move(cells),
-            std::move(chunk_reader),
-            std::move(consume_cell),
-            {.read_window_bytes = window_bytes});
+        // Avoid duplicate KeepAlive destruction in a co_await aggregate temporary.
+        storagev2translator::AsyncLoadPipelineOptions options;
+        options.read_window_bytes = window_bytes;
+        options.load_priority = load_priority;
+        options.executor = std::move(load_executor);
+        co_await storagev2translator::ReadCellsAsync(nullptr,
+                                                     id_,
+                                                     std::move(cells),
+                                                     std::move(chunk_reader),
+                                                     std::move(consume_cell),
+                                                     std::move(options));
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         auto& admission = storage::LoadAdmissionController::GetInstance();
@@ -4572,7 +4593,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         for (size_t i = 0; i < read_batches.size(); ++i) {
             auto lease = folly::coro::blockingWait(admission.AcquireAsync(
                 {read_batches[i].batch_loading_overhead_bytes, 1},
-                storage::LoadAdmissionPriority::High));
+                storage::LoadSchedulingPriority::High));
             futures.emplace_back(
                 folly::via(&pool, [&, i, lease = std::move(lease)]() mutable {
                     // Release at task completion, even if its future stays alive.

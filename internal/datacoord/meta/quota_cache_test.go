@@ -142,7 +142,6 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 }
 
 func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
-	setQuotaTestParam(t, &Params.DataCoordCfg.SegmentIndexSummariesEnabled, "false")
 	catalog := metamocks.NewDataCoordCatalog(t)
 	segment := BuildSegment(1, 1, 1, "channel")
 	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).

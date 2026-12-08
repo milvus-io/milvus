@@ -1240,7 +1240,14 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     RuntimeResourceState* runtime,
     PublishedSegmentState* staged_state,
     StagedStateCommitter* committer) {
-    // NOTE: lock only when data is ready to avoid starvation
+    // This function does not take mutex_. It writes only to target_runtime
+    // (a private clone, or the batch-private runtime of the committer) and to
+    // staged_state. Readers cannot see these objects before publication, and
+    // the callers serialize the writes (reopen_mutex_ or
+    // StagedStateCommitter::Commit). An exclusive lock on mutex_ here would
+    // wait for the readers that hold the shared lock during Search and
+    // Retrieve, and std::shared_mutex does not stop new readers while a
+    // writer waits.
     auto field_id = FieldId(info.field_id);
     auto snapshot = CapturePublishedState();
     auto& field_meta = schema_snapshot->operator[](field_id);
@@ -1291,7 +1298,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
             info.field_id,
             id_);
         if (is_replace) {
-            std::unique_lock lck(mutex_);
             if (target_runtime == nullptr) {
                 owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
                 target_runtime = owned_runtime.get();
@@ -1305,7 +1311,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
                      })) {
                 retire_indexing(std::move(retired));
             }
-            lck.unlock();
             if (staged_state != nullptr) {
                 DropIndexFromState(*staged_state, field_id);
             } else if (owned_runtime != nullptr) {
@@ -1323,7 +1328,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
     bool has_index =
         get_bit_if_present(visible_state.index_ready_bitset, field_id);
 
-    std::unique_lock lck(mutex_);
     if (is_replace) {
         if (target_runtime == nullptr) {
             owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
@@ -1365,7 +1369,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
                     owned_runtime != nullptr
                         ? ToConstRuntimeState(std::move(owned_runtime))
                         : FreezeRuntimeResourceState(*target_runtime);
-                lck.unlock();
                 PublishIndexReadyLocked(field_id, false, published_runtime);
                 cancel_retired_indexings();
             }
@@ -1377,7 +1380,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
             } else if (owned_runtime != nullptr) {
                 auto published_runtime =
                     ToConstRuntimeState(std::move(owned_runtime));
-                lck.unlock();
                 MutatePublishedStateLocked([&](PublishedSegmentState& state) {
                     state.runtime = published_runtime;
                     SyncJsonIndexState(state, *published_runtime, field_id);
@@ -1428,7 +1430,6 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(
         info.field_id,
         id_,
         request.has_raw_data);
-    lck.unlock();
     if (staged_state != nullptr) {
         clear_bit_if_present(staged_state->published_binlog_index_ready_bitset,
                              field_id);
@@ -3043,14 +3044,15 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         tasks.size(),
         cg_field_ids.size());
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
     load_group_futures.reserve(tasks.size());
     for (auto& task : tasks) {
         const auto submitted = milvus::monitor::QueryStageClock::now();
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  submitted,
                  column_groups,
@@ -3589,7 +3591,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 packing.force_one_row_group_per_cell,
                 std::move(packing.skip_metrics_by_field));
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
         for (const auto& field_id : milvus_field_ids) {
             const auto& field_meta = field_metas.at(field_id);
@@ -6855,7 +6857,8 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer) {
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
     load_index_futures.reserve(infos.size());
     auto futures_guard = folly::makeGuard(
@@ -6867,7 +6870,7 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                    field_id.get());
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  op_ctx,
                  field_id = field_id,
@@ -10063,14 +10066,15 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         tasks.emplace_back(std::move(task));
     }
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
     load_group_futures.reserve(tasks.size());
     for (auto& task : tasks) {
         const auto submitted = milvus::monitor::QueryStageClock::now();
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  submitted,
                  column_groups,
@@ -10445,7 +10449,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             /*enable_async_load=*/enable_async_load,
             std::move(struct_projections));
     const auto chunked_column_group =
-        std::make_shared<ChunkedColumnGroup>(std::move(translator));
+        std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
     for (const auto& field_id : milvus_field_ids) {
         const auto& field_meta = field_metas.at(field_id);
@@ -10526,7 +10530,8 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
     StagedStateCommitter& committer) {
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
     load_index_futures.reserve(text_indexes_to_load.size());
 
@@ -10536,7 +10541,7 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
                    field_id.get());
         auto future =
             folly::via(
-                &pool,
+                pool.get(),
                 [this,
                  op_ctx,
                  field_id = field_id,
@@ -10585,9 +10590,15 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
     StagedStateCommitter& committer) {
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadIndexesBatch);
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
-    load_index_futures.reserve(field_id_to_index_info.size());
+    size_t index_count = 0;
+    for (const auto& [field_id, indexes] : field_id_to_index_info) {
+        index_count += indexes.size();
+    }
+    load_index_futures.reserve(index_count);
+    // Submitted tasks borrow batch metadata and the caller's committer.
+    auto futures_guard = folly::makeGuard(
+        [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
     for (auto& pair : field_id_to_index_info) {
         auto field_id = pair.first;
@@ -10598,9 +10609,16 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
         for (auto& load_index_info : index_infos) {
             auto* load_index_info_ptr = &load_index_info;
             const auto submitted = milvus::monitor::QueryStageClock::now();
+            const auto priority_it =
+                load_index_info.index_params.find(LOAD_PRIORITY);
+            auto pool = ThreadPools::GetMiddleLoadExecutor(
+                op_ctx,
+                priority_it == load_index_info.index_params.end()
+                    ? proto::common::LoadPriority::HIGH
+                    : PriorityForLoad(priority_it->second));
             auto future =
                 folly::via(
-                    &pool,
+                    pool.get(),
                     [this,
                      submitted,
                      trace_ctx,
@@ -10780,7 +10798,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         field_data_to_load.emplace_back(group_id, load_field_data_info);
     }
 
-    auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::MIDDLE);
+    auto pool = ThreadPools::GetMiddleLoadExecutor(
+        op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_field_futures;
     load_field_futures.reserve(field_data_to_load.size());
 
@@ -10789,7 +10808,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         const auto field_data = load_field_data_info;
         const auto captured_field_id = field_id;
         auto future =
-            folly::via(&pool,
+            folly::via(pool.get(),
                        [this,
                         field_data,
                         captured_field_id,

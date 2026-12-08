@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -387,6 +388,20 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false, false)
+}
+
+func checkFieldParams(params []*commonpb.KeyValuePair, kind string, allowStored bool) error {
+	if allowStored {
+		// Old snapshots may repeat identical pairs. Keep conflicting values visible to validation.
+		params = lo.UniqBy(params, func(p *commonpb.KeyValuePair) [2]string {
+			return [2]string{p.GetKey(), p.GetValue()}
+		})
+	}
+	return typeutil.CheckDupKvPairs(params, kind)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, verifiedMilvusTable bool) error {
 	for _, fieldSchema := range fieldSchemas {
 		if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
 			return err
@@ -415,6 +430,16 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
+		allowStored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
+		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", allowStored); err != nil {
+			return err
+		}
+		if err := validateLocalFormat(fieldSchema); err != nil {
+			return err
+		}
+		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", allowStored); err != nil {
+			return err
+		}
 		if fieldSchema.GetDefaultValue() != nil {
 			if fieldSchema.IsPrimaryKey {
 				msg := fmt.Sprintf("primary field not support default_value, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
@@ -430,7 +455,10 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				return checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData())
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), allowStored); err != nil {
+					return err
+				}
+				continue
 			}
 			errTypeMismatch := func(fieldName, fieldType, defaultValueType string) error {
 				msg := fmt.Sprintf("type (%s) of field (%s) is not equal to the type(%s) of default_value", fieldType, fieldName, defaultValueType)
@@ -504,17 +532,8 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 					return merr.WrapErrParameterInvalidErr(err, "invalid default json value, milvus only supports json map")
 				}
 			default:
-				panic("default value unsupport data type")
+				return merr.WrapErrParameterInvalidMsg("unsupported or empty default value for field %s", fieldSchema.GetName())
 			}
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
-			return err
-		}
-		if err := validateLocalFormat(fieldSchema); err != nil {
-			return err
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
-			return err
 		}
 	}
 

@@ -189,16 +189,15 @@ func TestDecodePayloadRetryBoundaries(t *testing.T) {
 }
 
 func TestTryDecryptPayloadPreservesTransientFailures(t *testing.T) {
-	originalCipher := cipher
-	t.Cleanup(func() { cipher = originalCipher })
 	header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10})
 	require.NoError(t, err)
 	msg := &messageImpl{payload: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
 	for _, stage := range []string{"get decryptor", "decrypt"} {
 		t.Run(stage, func(t *testing.T) {
+			resetCipher(t)
 			failure := status.Error(codes.Unavailable, "KMS unavailable")
 			calls := 0
-			cipher = &mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+			RegisterCipher(&mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
 				calls++
 				if stage == "get decryptor" {
 					return nil, failure
@@ -206,7 +205,7 @@ func TestTryDecryptPayloadPreservesTransientFailures(t *testing.T) {
 				return &mockDecryptor{decryptFunc: func([]byte) ([]byte, error) {
 					return []byte("partial result"), failure
 				}}, nil
-			}}
+			}})
 			payload, err := TryDecryptPayload(msg)
 			require.Nil(t, payload)
 			require.ErrorIs(t, err, failure)

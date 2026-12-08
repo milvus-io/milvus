@@ -361,15 +361,17 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
         // Capture the exact metadata before scheduling. The CCollection handle
         // may be released once its Go owner has joined this operation; retained
         // PublishedStates continue owning the layout independently.
+        const auto sequence_id = milvus::OpContext{}.sequence_id;
         auto future = milvus::futures::Future<bool>::async(
             milvus::futures::getLoadCPUExecutor(),
             milvus::futures::ExecutePriority::NORMAL,
             [segment,
+             sequence_id,
              info = std::move(info),
              layout = std::move(layout),
              column_groups = std::move(column_groups)](
                 folly::CancellationToken token) -> bool* {
-                milvus::OpContext ctx(token);
+                milvus::OpContext ctx(token, sequence_id);
                 segment->Reopen(&ctx, info, layout, column_groups);
                 return nullptr;
             },
@@ -409,15 +411,17 @@ AsyncReopenSegment(CTraceContext c_trace,
         auto segment =
             static_cast<milvus::segcore::SegmentInterface*>(c_segment);
 
+        const auto sequence_id = milvus::OpContext{}.sequence_id;
         auto future = milvus::futures::Future<bool>::async(
             milvus::futures::getLoadCPUExecutor(),
             milvus::futures::ExecutePriority::NORMAL,
             [c_trace,
              segment,
+             sequence_id,
              load_info = std::move(load_info),
              schema = std::move(schema)](
                 folly::CancellationToken cancel_token) -> bool* {
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(cancel_token, sequence_id);
                 segment->Reopen(&op_ctx, load_info, schema);
                 return nullptr;
             },
@@ -511,14 +515,16 @@ CFuture*
 AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
 
+    const auto sequence_id = milvus::OpContext{}.sequence_id;
     auto future = milvus::futures::Future<bool>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [c_trace, segment](folly::CancellationToken cancel_token) -> bool* {
+        [c_trace, segment, sequence_id](
+            folly::CancellationToken cancel_token) -> bool* {
             auto trace_ctx = milvus::tracer::TraceContext{
                 c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
 
-            milvus::OpContext op_ctx(cancel_token);
+            milvus::OpContext op_ctx(cancel_token, sequence_id);
             segment->Load(trace_ctx, &op_ctx);
 
             return nullptr;
@@ -717,8 +723,7 @@ AsyncSearch(CTraceContext c_trace,
             milvus::monitor::QueryStageTimer prepare_timer(
                 milvus::monitor::QueryStage::SearchPrepare);
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+            op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
             ValidateSegmentSchemaCompatibility(

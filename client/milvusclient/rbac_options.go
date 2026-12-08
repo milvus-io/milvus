@@ -125,6 +125,29 @@ func (opt *updatePasswordOption) WithDescription(description string) *updatePass
 	return opt
 }
 
+// UpdateUserOption is the option for Client.UpdateUser.
+type UpdateUserOption interface {
+	Request() *milvuspb.UpdateCredentialRequest
+}
+
+type updateUserOption struct {
+	userName    string
+	description string
+}
+
+func (opt *updateUserOption) Request() *milvuspb.UpdateCredentialRequest {
+	return &milvuspb.UpdateCredentialRequest{
+		Username:    opt.userName,
+		Description: &opt.description,
+	}
+}
+
+// NewUpdateUserOption returns an UpdateUserOption that updates a user's
+// description, matching pymilvus's update_user / the C++ SDK's UpdateUser.
+func NewUpdateUserOption(userName, description string) *updateUserOption {
+	return &updateUserOption{userName: userName, description: description}
+}
+
 type DropUserOption interface {
 	Request() *milvuspb.DeleteCredentialRequest
 }

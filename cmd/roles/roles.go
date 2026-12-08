@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	internalmetrics "github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -57,9 +58,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/gc"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	_ "github.com/milvus-io/milvus/pkg/v3/util/symbolizer" // support symbolizer and crash dump
@@ -279,6 +283,10 @@ func (mr *MilvusRoles) resolveFileResourceMode() fileresource.Mode {
 	return fileresource.ResolveMode(modes...)
 }
 
+func (mr *MilvusRoles) shouldInitCipherAtStartup() bool {
+	return mr.Local || mr.EnableQueryNode || mr.EnableStreamingNode || mr.EnableProxy || mr.EnableDataNode
+}
+
 // waitForAllComponentsReady waits for all components to be ready.
 // It will return an error if any component is not ready before closing with a fast fail strategy.
 // It will return a map of components that are ready.
@@ -443,6 +451,13 @@ func (mr *MilvusRoles) componentNum() int {
 	}, func(enabled bool) bool { return enabled })
 }
 
+func checkStartupPasswordHashAlgorithm(algorithm string) error {
+	if fips.Enabled && algorithm != crypto.PasswordHashPBKDF2SHA512 {
+		return merr.WrapErrParameterInvalidMsg("MILVUS_FIPS_ENABLED=ON requires common.security.passwordHashAlgorithm=%s", crypto.PasswordHashPBKDF2SHA512)
+	}
+	return nil
+}
+
 // Run Milvus components.
 func (mr *MilvusRoles) Run() error {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -482,6 +497,10 @@ func (mr *MilvusRoles) Run() error {
 			return nil
 		}
 		mlog.Error(ctx, "failed to initialize etcd configuration", mlog.String("errorCategory", etcd.StartupErrorCategory(err)))
+		return err
+	}
+	if err := checkStartupPasswordHashAlgorithm(paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue()); err != nil {
+		mlog.Error(ctx, "invalid startup configuration", mlog.Err(err))
 		return err
 	}
 	if mr.Local {
@@ -604,6 +623,12 @@ func (mr *MilvusRoles) Run() error {
 	// role becomes ready must leave its context usable for graceful Stop.
 	if !stopStartupCancellation() || shutdownCtx.Err() != nil {
 		return nil
+	}
+	if mr.shouldInitCipherAtStartup() {
+		// Initialize cipher before starting any component so disk encryption
+		// mounts localStorage.path ahead of component I/O and Proxy fails fast
+		// on invalid cipher config, while pure standby MixCoord stays lazy.
+		hookutil.InitOnceCipher()
 	}
 	local := mr.Local
 	componentFutureMap := make(map[string]*conc.Future[component])

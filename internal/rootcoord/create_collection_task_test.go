@@ -1804,6 +1804,68 @@ func TestPrepareSchemaMilvusTableMissingDynamicMetadata(t *testing.T) {
 	require.ErrorContains(t, err, "source")
 }
 
+func TestPrepareSchemaMilvusTableGeometryDefaults(t *testing.T) {
+	source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		{FieldID: 102, Name: "first", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "POINT (1 1)"}}},
+		{FieldID: 103, Name: "second", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "invalid WKT"}}},
+	}}
+	read := mockey.Mock(packed.ReadMilvusTableSnapshotMetadata).Return(
+		&datapb.SnapshotMetadata{Collection: &datapb.CollectionDescription{Schema: source}}, nil).Build()
+	defer read.UnPatch()
+
+	target := proto.CloneOf(source)
+	target.Name = "target"
+	target.ExternalSource = "s3://bucket/snapshot.json"
+	target.ExternalSpec = `{"format":"milvus-table","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`
+	for _, field := range target.Fields {
+		field.ExternalField = field.Name
+	}
+	prepare := func(preserve bool) error {
+		task := &createCollectionTask{
+			Req:             &milvuspb.CreateCollectionRequest{CollectionName: target.Name},
+			body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(target)},
+			preserveFieldID: preserve,
+		}
+		if err := task.prepareSchema(t.Context()); err != nil {
+			return err
+		}
+		require.True(t, proto.Equal(source.Fields[3].DefaultValue, task.body.CollectionSchema.Fields[3].DefaultValue))
+		return nil
+	}
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "invalid default value for geometry field")
+
+	dupPairs := func(v1, v2 string) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{
+			{Key: common.MmapEnabledKey, Value: v1},
+			{Key: common.MmapEnabledKey, Value: v2},
+		}
+	}
+	source.Fields[2].TypeParams = dupPairs("true", "true")
+	target.Fields[2].TypeParams = dupPairs("true", "true")
+	source.Fields[3].IndexParams = dupPairs("true", "true")
+	target.Fields[3].IndexParams = dupPairs("true", "true")
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "duplicated type param")
+
+	source.Fields[2].TypeParams = dupPairs("true", "false")
+	target.Fields[2].TypeParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated type param")
+	source.Fields[2].TypeParams = nil
+	target.Fields[2].TypeParams = nil
+
+	source.Fields[3].IndexParams = dupPairs("true", "false")
+	target.Fields[3].IndexParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated index param")
+	source.Fields[3].IndexParams = nil
+	target.Fields[3].IndexParams = nil
+
+	target.Fields[3].DefaultValue = nil
+	require.ErrorContains(t, prepare(false), "definition mismatch")
+}
+
 func TestPrepareSchemaPreservesMilvusTableDynamicDefinition(t *testing.T) {
 	for _, warmup := range []string{common.WarmupDisable, "sync"} {
 		t.Run(warmup, func(t *testing.T) {
@@ -2351,6 +2413,87 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNumPerDB.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNumPerDB.Key)
+
+	t.Run("snapshot restores historical geometry defaults", func(t *testing.T) {
+		geometry := func(id int64, name, wkt string) *schemapb.FieldSchema {
+			return &schemapb.FieldSchema{
+				FieldID: id, Name: name, DataType: schemapb.DataType_Geometry,
+				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+			}
+		}
+		schema := &schemapb.CollectionSchema{
+			Name: "restored", Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+				geometry(102, "first", "POINT (1 1)"),
+				geometry(103, "second", "invalid WKT"),
+			},
+		}
+		for _, preserve := range []bool{false, true} {
+			task := &createCollectionTask{
+				Req:             &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+				preserveFieldID: preserve,
+				body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(schema)},
+			}
+			require.ErrorContains(t, task.prepareSchema(t.Context()), "invalid default value for geometry field")
+		}
+
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
+		restore := func(external bool) (*schemapb.CollectionSchema, error) {
+			t.Helper()
+			encoded, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			body, cleanup, err := core.PrepareRestoreCollection(t.Context(), &milvuspb.CreateCollectionRequest{
+				DbName: "default", CollectionName: schema.Name, Schema: encoded,
+			}, nil, external)
+			if err != nil {
+				return nil, err
+			}
+			defer cleanup()
+			return body.GetCollection().GetCollectionSchema(), nil
+		}
+		for _, external := range []bool{false, true} {
+			restored, err := restore(external)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(schema.Fields[3], restored.GetFields()[3]))
+		}
+		schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}, {Key: common.MmapEnabledKey, Value: "true"}}
+		schema.Fields[3].IndexParams = common.CloneKeyValuePairs(schema.Fields[2].TypeParams)
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated type param")
+		_, err := restore(true)
+		require.NoError(t, err)
+		schema.Fields[2].TypeParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated type param")
+		schema.Fields[2].TypeParams = nil
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated index param")
+		schema.Fields[3].IndexParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated index param")
+		schema.Fields[3].IndexParams = nil
+		schema.Fields[3].TypeParams = []*commonpb.KeyValuePair{{Key: common.LocalFormatKey, Value: "unknown"}}
+		_, err = restore(true)
+		require.ErrorContains(t, err, "invalid local_format")
+		schema.Fields[3].TypeParams = nil
+		schema.Fields[3].DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 5}}
+		_, err = restore(true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+		schema.Fields[3] = &schemapb.FieldSchema{
+			FieldID: 103, Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+			DefaultValue: &schemapb.ValueField{},
+		}
+		task := &createCollectionTask{
+			Req:  &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+			body: &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(schema)},
+		}
+		err = task.prepareSchema(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
+		_, err = restore(true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
+	})
 
 	t.Run("failed to assign id", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
@@ -3603,7 +3746,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
 		t.Run(key+" restored from snapshot", func(t *testing.T) {
 			task := buildTask(key, true)
-			task.allowInternalStructSubFieldParams = true
+			task.fromSnapshot = true
 			require.NoError(t, task.prepareSchema(context.TODO()))
 		})
 		t.Run(key+" public create preserve=false", func(t *testing.T) {
@@ -3692,7 +3835,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 	})
 	t.Run("snapshot legacy analyzer metadata remains inactive", func(t *testing.T) {
 		task := buildTask(common.EnableMatchKey, true)
-		task.allowInternalStructSubFieldParams = true
+		task.fromSnapshot = true
 		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
 		child.TypeParams = append(child.TypeParams,
 			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
@@ -3767,7 +3910,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 	}
 	t.Run("snapshot preserves admitted child", func(t *testing.T) {
 		task := buildTask(common.EnableAnalyzerKey, true)
-		task.allowInternalStructSubFieldParams = true
+		task.fromSnapshot = true
 		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
 		child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		schemautil.MarkStructSubFieldTextMatch(child)

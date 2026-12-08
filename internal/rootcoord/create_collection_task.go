@@ -61,10 +61,10 @@ type createCollectionTask struct {
 	preserveFieldID bool
 	// Set only for a snapshot stored by this cluster, never from request properties.
 	restoreAnalyzerDefinitions bool
-	// Only snapshot restore accepts persisted provenance markers
-	// (__struct_sub_field_added__). ArrayTextMatchKey is accepted as an
-	// undocumented ops parameter on CreateCollection and validated strictly when set.
-	allowInternalStructSubFieldParams bool
+	// Only PrepareRestoreCollection sets fromSnapshot. CreateCollection can
+	// preserve field IDs but still has to validate a newly supplied schema.
+	fromSnapshot        bool
+	verifiedMilvusTable bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -162,8 +162,13 @@ func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, dbC
 	return check(maxColNumPerDB)
 }
 
-func checkGeometryDefaultValue(value string) error {
-	if _, err := common.ConvertWKTToWKB(value); err != nil {
+func checkGeometryDefaultValue(value *schemapb.ValueField, stored bool) error {
+	// Older versions could persist malformed WKT. Backfill reports it
+	// when a segment actually needs the stored default.
+	if _, isText := value.GetData().(*schemapb.ValueField_StringData); stored && isText {
+		return nil
+	}
+	if _, err := common.ConvertWKTToWKB(value.GetStringData()); err != nil {
 		mlog.Warn(context.TODO(), "invalid default value for geometry field", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("invalid default value for geometry field")
 	}
@@ -188,7 +193,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return merr.WrapErrParameterInvalid("collection name matches schema name", "don't match", msg)
 	}
 
-	if err := checkFieldSchema(schema.GetFields()); err != nil {
+	if err := validateFieldSchemas(schema.GetFields(), t.fromSnapshot, t.verifiedMilvusTable); err != nil {
 		return err
 	}
 
@@ -203,7 +208,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	if t.allowInternalStructSubFieldParams {
+	if t.fromSnapshot {
 		if err := validateRestoredStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -215,7 +220,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 	if err := schemautil.ValidateStructSubFieldsTextMatchMarker(schema.GetStructArrayFields()); err != nil {
 		return err
 	}
-	if !t.allowInternalStructSubFieldParams && !t.preserveFieldID {
+	if !t.fromSnapshot && !t.preserveFieldID {
 		if err := schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -593,7 +598,7 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
-
+	t.verifiedMilvusTable = true
 	return nil
 }
 

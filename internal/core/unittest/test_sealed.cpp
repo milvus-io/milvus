@@ -1012,6 +1012,76 @@ TEST(SealedLazyIndexSlot, ScalarArtifactStaysColdUntilPinAndRetriesCancel) {
     ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
 }
 
+TEST(SealedLoadBatch, DrainsSubmittedIndexesOnDispatchFailure) {
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[FieldId(100)].resize(2);
+    indexes[FieldId(101)].resize(2);
+    // Only the first iterated field exists; the next field fails validation
+    // after two index tasks have been submitted.
+    auto schema = std::make_shared<Schema>();
+    const auto first_field = indexes.begin()->first;
+    schema->AddField(
+        FieldName("pk"), first_field, DataType::INT64, false, std::nullopt);
+    schema->set_primary_field_id(first_field);
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    // Block all workers so the earlier tasks cannot complete before dispatch fails.
+    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<size_t> started{0};
+    std::vector<folly::SemiFuture<folly::Unit>> blockers;
+    const auto workers = pool.numThreads();
+    blockers.reserve(workers);
+    auto cleanup = folly::makeGuard([&] {
+        release.set_value();
+        storage::DrainFutures(blockers);
+    });
+    for (size_t i = 0; i < workers; ++i) {
+        blockers.emplace_back(folly::via(&pool, [&] {
+                                  ++started;
+                                  released.wait();
+                              }).semi());
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (started != workers && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(started, workers);
+    folly::CancellationSource cancelled;
+    cancelled.requestCancellation();
+    OpContext ctx(cancelled.getToken());
+    auto batch = std::async(std::launch::async, [&] {
+        EXPECT_THROW(sealed->TestLoadBatchIndexes(indexes, &ctx),
+                     std::exception);
+    });
+    // Release workers before the async future is destroyed, even if assertions fail.
+    auto release_batch = folly::makeGuard([&] {
+        release.set_value();
+        cleanup.dismiss();
+        storage::DrainFutures(blockers);
+    });
+    const auto queued_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pool.getPendingTaskCount() < 2 &&
+           batch.wait_for(std::chrono::milliseconds(0)) !=
+               std::future_status::ready &&
+           std::chrono::steady_clock::now() < queued_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(pool.getPendingTaskCount(), 2);
+    EXPECT_EQ(batch.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    release.set_value();
+    release_batch.dismiss();
+    cleanup.dismiss();
+    storage::DrainFutures(blockers);
+    batch.get();
+}
+
 TEST(SealedLazyIndexSlot, DisabledFlagOrSyncWarmupCreatesSlotBeforePin) {
     auto [schema, scalar] = MakeLazyScalarSchema();
     LazyIndexSourceFixture fixture;
