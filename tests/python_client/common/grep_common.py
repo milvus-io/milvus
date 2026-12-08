@@ -118,31 +118,40 @@ def projected_rows(*, nonmatching_id=303):
 
 
 def logical_lines(text):
-    """Yield (one-based number, UTF-8 offset, content), splitting only on LF."""
+    """Yield the one-based line, its UTF-8 byte offset and the exact source text including its LF."""
     if not text:
         return
     parts = text.split("\n")
-    if text.endswith("\n"):
-        parts.pop()
     offset = 0
     for number, line in enumerate(parts, 1):
+        if number < len(parts):
+            line += "\n"
+        elif not line:
+            break
         yield number, offset, line
-        offset += len(line.encode("utf-8")) + 1
+        offset += len(line.encode("utf-8"))
 
 
 def detail(line, number, offset, spans):
     return {
         "type": "match",
-        "content": line,
+        "text": line,
         "line_number": number,
-        "line_start_offset": offset,
+        "absolute_offset": offset,
         "starts": [start for start, _ in spans],
         "ends": [end for _, end in spans],
     }
 
 
 def context_line(line, number, offset):
-    return {"type": "context", "content": line, "line_number": number, "line_start_offset": offset}
+    return {
+        "type": "context",
+        "text": line,
+        "line_number": number,
+        "absolute_offset": offset,
+        "starts": [],
+        "ends": [],
+    }
 
 
 def literal_details(text, pattern):
@@ -150,7 +159,7 @@ def literal_details(text, pattern):
     needle = pattern.encode("utf-8")
     result = []
     for number, offset, line in logical_lines(text):
-        raw = line.encode("utf-8")
+        raw = line.removesuffix("\n").encode("utf-8")
         spans = []
         if not needle:
             spans = [(i, i) for i in range(len(raw) + 1)]
@@ -210,21 +219,22 @@ def assert_results(results, rows, expected, fields, *, count=None, match_field="
             assert_typed_value(actual[field], source[pk][field])
         if match_field is None:
             continue
-        hits = actual[match_field]
-        assert isinstance(hits, list), (pk, "SDK must decode JSON details", type(hits))
+        payload = actual[match_field]
+        assert isinstance(payload, dict) and set(payload) == {"items"}, (pk, match_field, payload)
+        hits = payload["items"]
         assert hits == expected[pk], (pk, hits, expected[pk])
         assert_typed_value(hits, expected[pk])
         lines = {number: (offset, line) for number, offset, line in logical_lines(source[pk]["content"])}
         field_bytes = source[pk]["content"].encode("utf-8")
         for hit in hits:
             offset, line = lines[hit["line_number"]]
-            assert hit["content"] == line
-            assert hit["line_start_offset"] == offset
+            assert hit["text"] == line
+            assert hit["absolute_offset"] == offset
             if hit["type"] == "context":
-                assert "starts" not in hit and "ends" not in hit
+                assert hit["starts"] == hit["ends"] == []
                 continue
-            raw = line.encode("utf-8")
-            assert len(hit["starts"]) == len(hit["ends"]) > 0
+            raw = line.removesuffix("\n").encode("utf-8")
+            assert len(hit["starts"]) == len(hit["ends"])
             previous_end = 0
             for start, end in zip(hit["starts"], hit["ends"], strict=True):
                 assert previous_end <= start <= end <= len(raw)
