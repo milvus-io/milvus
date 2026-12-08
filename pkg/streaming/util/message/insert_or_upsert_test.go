@@ -159,8 +159,7 @@ func TestCompactRowsAndDeleteReferenceAcrossReaders(t *testing.T) {
 		t.Run(map[bool]string{false: "plain", true: "encrypted"}[encrypted], func(t *testing.T) {
 			var config *CipherConfig
 			if encrypted {
-				original := cipher
-				t.Cleanup(func() { cipher = original })
+				resetCipher(t)
 				c := mock_hook.NewMockCipher(t)
 				e := mock_hook.NewMockEncryptor(t)
 				d := mock_hook.NewMockDecryptor(t)
@@ -168,7 +167,7 @@ func TestCompactRowsAndDeleteReferenceAcrossReaders(t *testing.T) {
 				d.EXPECT().Decrypt(mock.Anything).RunAndReturn(func(b []byte) ([]byte, error) { return b[3:], nil })
 				c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("key"), nil)
 				c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
-				cipher = c
+				RegisterCipher(c)
 				config = &CipherConfig{EzID: 1}
 			}
 
