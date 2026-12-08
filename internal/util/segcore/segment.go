@@ -104,8 +104,9 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
 		segLoadInfo.FieldHints = req.FieldHints
+		var manifestSizesComplete bool
 		if growingManifest {
-			segLoadInfo.FieldUncompressedSizes = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
+			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
 		}
 		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
@@ -122,7 +123,7 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
 			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
 		} else if growingManifest {
-			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native())
+			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native(), C.bool(manifestSizesComplete))
 		} else {
 			// Legacy load fields control preloading; they are not an immutable
 			// QueryView field selection. Preserve lazy loading and schema evolution.
@@ -192,15 +193,23 @@ func (s *cSegmentImpl) MemSize() int64 {
 }
 
 // GrowingFieldLogicalSizes reads a single snapshot for all requested fields.
-func GrowingFieldLogicalSizes(segment CSegment, fields []int64) (payloadBytes, validityBits map[int64]uint64) {
+func GrowingFieldLogicalSizes(segment CSegment, readCollection *CCollection, fields []int64) (payloadBytes, validityBits map[int64]uint64, err error) {
 	s, ok := segment.(*cSegmentImpl)
 	if !ok || s == nil || len(fields) == 0 {
-		return nil, nil
+		return nil, nil, nil
+	}
+	var collection C.CCollection
+	if readCollection != nil {
+		collection = readCollection.rawPointer()
 	}
 	sizes := make([]C.CFieldLogicalSize, len(fields))
-	read := C.GetGrowingFieldLogicalSizes(
-		s.ptr, (*C.int64_t)(unsafe.Pointer(&fields[0])), C.int64_t(len(fields)), &sizes[0],
+	var read C.int64_t
+	status := C.GetGrowingFieldLogicalSizes(
+		s.ptr, collection, (*C.int64_t)(unsafe.Pointer(&fields[0])), C.int64_t(len(fields)), &sizes[0], &read,
 	)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, nil, err
+	}
 	payloadBytes = make(map[int64]uint64, int(read))
 	for i, size := range sizes[:read] {
 		fieldID := fields[i]
@@ -212,7 +221,7 @@ func GrowingFieldLogicalSizes(segment CSegment, fields []int64) (payloadBytes, v
 			validityBits[fieldID] = uint64(size.validity_bits)
 		}
 	}
-	return payloadBytes, validityBits
+	return payloadBytes, validityBits, nil
 }
 
 // HasRawData checks if the segment has raw data.

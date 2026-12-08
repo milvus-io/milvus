@@ -22,10 +22,12 @@ import "C"
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -103,30 +105,48 @@ func (m *LoadManifest) Indexes() ([]ManifestIndexInfo, error) {
 	return m.indexes, m.indexErr
 }
 
-// FieldUncompressedSizes returns the input Arrow buffer bytes of complete
-// physical columns, keyed by the field IDs that read them in this schema.
-// The map remains valid after the manifest closes.
-func (m *LoadManifest) FieldUncompressedSizes(schema *schemapb.CollectionSchema, numRows int64) map[int64]uint64 {
+// FieldUncompressedSizes returns the covered Arrow buffer bytes by field ID.
+// The second result is true when a managed manifest covers every physical
+// column. That coverage proves absent schema-synthesized fields have zero
+// stored bytes. The map remains valid after the manifest closes.
+func (m *LoadManifest) FieldUncompressedSizes(schema *schemapb.CollectionSchema, numRows int64) (map[int64]uint64, bool) {
 	if m == nil || m.native == nil || schema == nil || numRows <= 0 {
-		return nil
+		return nil, false
 	}
 	groups, err := columnGroupEntriesFromC(&m.native.column_groups)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	sizes := columnUncompressedSizes(groups, numRows)
+	sizes, complete := columnUncompressedSizes(groups, numRows)
 	if len(sizes) == 0 {
-		return nil
+		return nil, false
 	}
-	fields := make(map[int64]uint64, len(sizes))
 	resolver := typeutil.NewStorageColumnResolver(schema)
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		column, stored := resolver.ManifestStoredColumnName(field)
-		if size, ok := sizes[column]; stored && ok {
-			fields[field.GetFieldID()] = size
+	complete = complete && schema.GetExternalSource() == "" && !resolver.IsMilvusTable() && !typeutil.IsExternalCollection(schema)
+	if complete {
+		for column := range sizes {
+			id, err := strconv.ParseInt(column, 10, 64)
+			if err != nil || id < 0 || strconv.FormatInt(id, 10) != column {
+				complete = false
+				break
+			}
 		}
 	}
-	return fields
+	fields := make(map[int64]uint64, len(sizes))
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		column, stored := resolver.ManifestStoredColumnName(field)
+		if !stored {
+			continue
+		}
+		id := field.GetFieldID()
+		if size, ok := sizes[column]; ok {
+			fields[id] = size
+		} else if complete && !common.IsSystemField(id) && !field.GetIsFunctionOutput() &&
+			(field.GetNullable() || field.GetDefaultValue() != nil || schemautil.IsAddedStructSubField(field)) {
+			fields[id] = 0
+		}
+	}
+	return fields, complete
 }
 
 func (m *LoadManifest) DeltaPaths() []string {

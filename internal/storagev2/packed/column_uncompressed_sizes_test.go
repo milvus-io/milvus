@@ -70,13 +70,17 @@ func TestLoadManifestColumnUncompressedSizes(t *testing.T) {
 		{FieldID: 101, Name: "text", ExternalField: "source_text"},
 		{FieldID: 102, Name: "alias", ExternalField: "source_text"},
 		{FieldID: 103, Name: "source_text"},
+		{FieldID: 104, Name: "missing", ExternalField: "source_missing", Nullable: true},
 	}}
-	require.Empty(t, manifest.FieldUncompressedSizes(collection, 3))
-	sizes := manifest.FieldUncompressedSizes(collection, 6)
+	sizes, complete := manifest.FieldUncompressedSizes(collection, 3)
+	require.Empty(t, sizes)
+	require.False(t, complete)
+	sizes, complete = manifest.FieldUncompressedSizes(collection, 6)
 	manifest.Close()
 	// The Go builder supplies a validity buffer for both columns. Each file
 	// has 1 + 3*8 int64 bytes and 1 + 4*4 + 3 string bytes.
 	require.Equal(t, map[int64]uint64{100: 50, 101: 40, 102: 40}, sizes)
+	require.False(t, complete)
 }
 
 func TestColumnUncompressedSizesCoverage(t *testing.T) {
@@ -104,10 +108,14 @@ func TestColumnUncompressedSizesCoverage(t *testing.T) {
 		group("duplicate_group", file("one", 0, 3, `{"duplicate_group":18}`)),
 		group("duplicate_group", file("two", 0, 3, `{"duplicate_group":19}`)),
 	}
-	require.Equal(t, map[string]uint64{"known_zero": 0, "100": 18}, columnUncompressedSizes(groups, 3))
-	require.Empty(t, columnUncompressedSizes([]ColumnGroupEntry{
+	sizes, complete := columnUncompressedSizes(groups, 3)
+	require.Equal(t, map[string]uint64{"known_zero": 0, "100": 18}, sizes)
+	require.False(t, complete)
+	sizes, complete = columnUncompressedSizes([]ColumnGroupEntry{
 		group("overflow", file("all", 0, math.MaxInt64, `{"overflow":1}`), file("more", 0, 1, `{"overflow":1}`)),
-	}, math.MaxInt64))
+	}, math.MaxInt64)
+	require.Empty(t, sizes)
+	require.False(t, complete)
 }
 
 func TestLoadManifestColumnUncompressedSizesMixedWriters(t *testing.T) {
@@ -134,7 +142,9 @@ func TestLoadManifestColumnUncompressedSizesMixedWriters(t *testing.T) {
 			{FieldID: 104, Name: "items[price]"},
 		}}},
 	}
-	require.Equal(t, map[int64]uint64{101: 0, 104: 18}, manifest.FieldUncompressedSizes(collection, 3))
+	sizes, complete := manifest.FieldUncompressedSizes(collection, 3)
+	require.Equal(t, map[int64]uint64{101: 0, 104: 18}, sizes)
+	require.False(t, complete)
 }
 
 func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
@@ -160,31 +170,47 @@ func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
 		}}},
 	}
 	for _, tc := range []struct {
-		name  string
-		stats string
-		want  map[int64]uint64
+		name        string
+		extraColumn string
+		stats       string
+		want        map[int64]uint64
+		complete    bool
 	}{
 		{
-			name:  "complete",
-			stats: `{"100":24,"105":18,"107":25,"108":12}`,
-			want:  map[int64]uint64{100: 24, 101: 0, 102: 0, 105: 18, 106: 0, 107: 25},
+			name:        "complete",
+			extraColumn: "108",
+			stats:       `{"100":24,"105":18,"107":25,"108":12}`,
+			want:        map[int64]uint64{100: 24, 101: 0, 102: 0, 105: 18, 106: 0, 107: 25},
+			complete:    true,
 		},
 		{
-			name:  "stored nullable missing stats",
-			stats: `{"100":24,"105":18,"108":12}`,
-			want:  map[int64]uint64{100: 24, 105: 18},
+			name:        "stored nullable missing stats",
+			extraColumn: "108",
+			stats:       `{"100":24,"105":18,"108":12}`,
+			want:        map[int64]uint64{100: 24, 105: 18},
 		},
 		{
-			name:  "dropped column missing stats",
-			stats: `{"100":24,"105":18,"107":25}`,
-			want:  map[int64]uint64{100: 24, 105: 18, 107: 25},
+			name:        "dropped column missing stats",
+			extraColumn: "108",
+			stats:       `{"100":24,"105":18,"107":25}`,
+			want:        map[int64]uint64{100: 24, 105: 18, 107: 25},
+		},
+		{
+			name:        "malformed column name",
+			extraColumn: "0101",
+			stats:       `{"100":24,"105":18,"107":25,"0101":12}`,
+			want:        map[int64]uint64{100: 24, 105: 18, 107: 25},
+		},
+		{
+			name:        "legacy manifest",
+			extraColumn: "108",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := manifestTestStorageConfig(t)
 			pointer, err := CommitManifestUpdates(MarshalManifestPath(filepath.Join(cfg.RootPath, "segment"), ManifestEarliest), cfg, &ManifestUpdates{
 				ColumnGroups: []ColumnGroupEntry{{
-					Columns: []string{"100", "105", "107", "108"}, Format: "parquet",
+					Columns: []string{"100", "105", "107", tc.extraColumn}, Format: "parquet",
 					Files: []ColumnGroupFileEntry{{
 						Path: "data", EndIndex: 3, Properties: map[string]string{columnUncompressedSizesProperty: tc.stats},
 					}},
@@ -194,7 +220,9 @@ func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
 			manifest, err := OpenLoadManifest(t.Context(), pointer, cfg)
 			require.NoError(t, err)
 			defer manifest.Close()
-			require.Equal(t, tc.want, manifest.FieldUncompressedSizes(collection, 3))
+			sizes, complete := manifest.FieldUncompressedSizes(collection, 3)
+			require.Equal(t, tc.want, sizes)
+			require.Equal(t, tc.complete, complete)
 		})
 	}
 }

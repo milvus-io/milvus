@@ -226,9 +226,13 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 
 	evolved := proto.Clone(schema).(*schemapb.CollectionSchema)
 	evolved.Version++
-	evolved.Fields = append(evolved.Fields, &schemapb.FieldSchema{
-		FieldID: 102, Name: "added", DataType: schemapb.DataType_Int64, Nullable: true,
-	})
+	evolved.Fields = append(evolved.Fields,
+		&schemapb.FieldSchema{FieldID: 102, Name: "added", DataType: schemapb.DataType_Int64, Nullable: true},
+		&schemapb.FieldSchema{
+			FieldID: 103, Name: "with_default", DataType: schemapb.DataType_Int64,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 7}},
+		},
+	)
 	readCollection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: evolved})
 	require.NoError(t, err)
 	defer readCollection.Release()
@@ -264,16 +268,17 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			require.True(t, ok)
 			require.EqualValues(t, 2+len(tc.wal), read.RowNum())
 			view := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
-				CollectionID: 1, PartitionID: 10, VChannel: "v1",
+				CollectionID: 1, PartitionID: 10, VChannel: "v1", ReadCollection: readCollection,
 			}, read)
-			usage, err := segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{view}, []int64{102})
+			usage, err := segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{view}, []int64{102, 103})
 			if !tc.known {
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 				return
 			}
 			require.NoError(t, err)
-			require.Zero(t, usage.GetDataBytes())
+			require.EqualValues(t, len(tc.wal)*8, usage.GetDataBytes())
 			require.Equal(t, tc.bits, usage.GetValidityBits()[102])
+			require.Zero(t, usage.GetValidityBits()[103])
 		})
 	}
 }

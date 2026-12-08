@@ -112,7 +112,7 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 		return nil, err
 	}
 	manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
-	read.fieldSizes = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
+	read.fieldSizes, _ = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
 	return read, nil
 }
 

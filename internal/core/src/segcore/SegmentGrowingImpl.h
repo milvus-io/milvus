@@ -154,8 +154,10 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     void
     SetLoadColumnGroups(
-        std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        bool sizes_complete) {
         load_column_groups_ = std::move(groups);
+        manifest_sizes_complete_ = sizes_complete;
     }
 
     // Test-only: inject TEXT LOB base path.
@@ -1053,6 +1055,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;
 
     std::shared_ptr<milvus_storage::api::ColumnGroups> load_column_groups_;
+    bool manifest_sizes_complete_{false};
 
     // milvus storage internal api reader instance
     std::unique_ptr<milvus_storage::api::Reader> reader_;

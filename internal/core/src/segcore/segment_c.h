@@ -70,7 +70,8 @@ NewGrowingSegmentWithManifest(CCollection collection,
                               CSegmentInterface* output,
                               const uint8_t* load_blob,
                               int64_t load_length,
-                              const void* manifest);
+                              const void* manifest,
+                              bool manifest_sizes_complete);
 
 // Borrows CCollection for this call. The explicit empty scope loads no user
 // fields except required physical dependencies. Existing constructors retain
@@ -358,11 +359,15 @@ AsyncRetrieveIdentitiesByOffsets(CTraceContext c_trace,
 int64_t
 GetMemoryUsageInBytes(CSegmentInterface c_segment);
 
-int64_t
+// read_count identifies the prefix of fields with known sizes. Collection is
+// the optional read binding used to prepare a newer growing schema.
+CStatus
 GetGrowingFieldLogicalSizes(CSegmentInterface c_segment,
+                            CCollection collection,
                             const int64_t* fields,
                             int64_t field_count,
-                            CFieldLogicalSize* sizes);
+                            CFieldLogicalSize* sizes,
+                            int64_t* read_count);
 
 int64_t
 GetRowCount(CSegmentInterface c_segment);

@@ -49,7 +49,10 @@ func CollectPlannedReadUsage(ctx context.Context, selected []Segment, fields []i
 				}
 			}
 		case *viewQueryGrowingSegment:
-			payload, validity := segcore.GrowingFieldLogicalSizes(segment.csegment, fields)
+			payload, validity, err := segcore.GrowingFieldLogicalSizes(segment.csegment, segment.info.ReadCollection, fields)
+			if err != nil {
+				return nil, err
+			}
 			for _, fieldID := range fields {
 				bytes, ok := payload[fieldID]
 				if !ok {

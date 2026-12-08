@@ -1137,7 +1137,12 @@ TEST(CApiTest, GetMemoryUsageInBytesTest) {
     const int64_t field_id = schema->get_primary_field_id()->get();
     const int64_t fields[] = {field_id, field_id, 123456};
     CFieldLogicalSize sizes[3] = {};
-    EXPECT_EQ(GetGrowingFieldLogicalSizes(segment, fields, 3, sizes), 2);
+    int64_t read_count = 0;
+    ASSERT_EQ(GetGrowingFieldLogicalSizes(
+                  segment, nullptr, fields, 3, sizes, &read_count)
+                  .error_code,
+              Success);
+    EXPECT_EQ(read_count, 2);
     EXPECT_EQ(sizes[0].payload_bytes, N * sizeof(int64_t));
     EXPECT_EQ(sizes[0].payload_bytes, sizes[1].payload_bytes);
     EXPECT_EQ(sizes[0].validity_bits, 0);
@@ -1205,7 +1210,11 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
 
     const int64_t fields[] = {nullable.get(), sparse.get(), array.get()};
     CFieldLogicalSize sizes[3] = {};
-    ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), fields, 3, sizes), 3);
+    int64_t read_count = 0;
+    const auto usage_status = GetGrowingFieldLogicalSizes(
+        segment.get(), nullptr, fields, 3, sizes, &read_count);
+    ASSERT_EQ(usage_status.error_code, Success);
+    ASSERT_EQ(read_count, 3);
     EXPECT_EQ(sizes[0].payload_bytes, sizeof(int64_t));
     EXPECT_EQ(sizes[0].validity_bits, rows);
     EXPECT_EQ(sizes[1].payload_bytes, sparse_bytes);
@@ -1220,9 +1229,10 @@ TEST(CApiTest, GrowingFieldLogicalSizesCountValuesAndValiditySeparately) {
     const auto status = LoadFieldData(recovered.get(), &load_info);
     ASSERT_EQ(status.error_code, Success);
     CFieldLogicalSize recovered_sizes[3] = {};
-    ASSERT_EQ(GetGrowingFieldLogicalSizes(
-                  recovered.get(), fields, 3, recovered_sizes),
-              3);
+    const auto recovery_usage_status = GetGrowingFieldLogicalSizes(
+        recovered.get(), nullptr, fields, 3, recovered_sizes, &read_count);
+    ASSERT_EQ(recovery_usage_status.error_code, Success);
+    ASSERT_EQ(read_count, 3);
     for (size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(recovered_sizes[i].payload_bytes, sizes[i].payload_bytes);
         EXPECT_EQ(recovered_sizes[i].validity_bits, sizes[i].validity_bits);

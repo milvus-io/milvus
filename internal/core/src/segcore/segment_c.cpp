@@ -185,7 +185,8 @@ CreateSegmentWithLoadInfo(CCollection collection,
                           bool is_sorted_by_pk,
                           const uint8_t* load_info_blob,
                           const int64_t load_info_length,
-                          const void* manifest) {
+                          const void* manifest,
+                          bool manifest_sizes_complete) {
     try {
         AssertInfo(load_info_blob, "load info is null");
         milvus::proto::segcore::SegmentLoadInfo load_info;
@@ -198,7 +199,8 @@ CreateSegmentWithLoadInfo(CCollection collection,
             CreateSegment(col, seg_type, segment_id, is_sorted_by_pk);
         if (manifest != nullptr) {
             static_cast<milvus::segcore::SegmentGrowingImpl*>(segment.get())
-                ->SetLoadColumnGroups(ImportLoadColumnGroups(manifest));
+                ->SetLoadColumnGroups(ImportLoadColumnGroups(manifest),
+                                      manifest_sizes_complete);
         }
         segment->SetLoadInfo(std::move(load_info));
         *newSegment = segment.release();
@@ -223,7 +225,8 @@ NewSegmentWithLoadInfo(CCollection collection,
                                      sorted,
                                      load_blob,
                                      load_length,
-                                     nullptr);
+                                     nullptr,
+                                     false);
 }
 
 CStatus
@@ -232,7 +235,8 @@ NewGrowingSegmentWithManifest(CCollection collection,
                               CSegmentInterface* output,
                               const uint8_t* load_blob,
                               int64_t load_length,
-                              const void* manifest) {
+                              const void* manifest,
+                              bool manifest_sizes_complete) {
     SCOPE_CGO_CALL_METRIC();
     return CreateSegmentWithLoadInfo(collection,
                                      Growing,
@@ -241,7 +245,8 @@ NewGrowingSegmentWithManifest(CCollection collection,
                                      false,
                                      load_blob,
                                      load_length,
-                                     manifest);
+                                     manifest,
+                                     manifest_sizes_complete);
 }
 
 static std::shared_ptr<milvus_storage::api::ColumnGroups>
@@ -1705,18 +1710,32 @@ GetMemoryUsageInBytes(CSegmentInterface c_segment) {
     return mem_size;
 }
 
-int64_t
+CStatus
 GetGrowingFieldLogicalSizes(CSegmentInterface c_segment,
+                            CCollection collection,
                             const int64_t* fields,
                             int64_t field_count,
-                            CFieldLogicalSize* sizes) {
+                            CFieldLogicalSize* sizes,
+                            int64_t* read_count) {
     SCOPE_CGO_CALL_METRIC();
-    auto segment = dynamic_cast<milvus::segcore::SegmentGrowingImpl*>(
-        static_cast<milvus::segcore::SegmentInterface*>(c_segment));
-    if (segment == nullptr) {
-        return 0;
+    try {
+        *read_count = 0;
+        auto segment = dynamic_cast<milvus::segcore::SegmentGrowingImpl*>(
+            static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+        if (segment != nullptr) {
+            *read_count =
+                segment->GetFieldLogicalSizes(fields, field_count, sizes);
+            if (*read_count < field_count && collection != nullptr) {
+                auto col =
+                    static_cast<milvus::segcore::Collection*>(collection);
+                segment->LazyCheckSchema(col->get_schema(), nullptr);
+                *read_count =
+                    segment->GetFieldLogicalSizes(fields, field_count, sizes);
+            }
+        }
+        return milvus::SuccessCStatus();
     }
-    return segment->GetFieldLogicalSizes(fields, field_count, sizes);
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
 
 int64_t

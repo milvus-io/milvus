@@ -431,8 +431,12 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
         ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
         const int64_t field = nested_field.get();
         CFieldLogicalSize size{};
-        ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), &field, 1, &size),
-                  1);
+        int64_t read_count = 0;
+        ASSERT_EQ(GetGrowingFieldLogicalSizes(
+                      segment.get(), nullptr, &field, 1, &size, &read_count)
+                      .error_code,
+                  Success);
+        ASSERT_EQ(read_count, 1);
         EXPECT_EQ(size.payload_bytes, uncompressed_bytes);
         EXPECT_EQ(size.validity_bits, 0);
 

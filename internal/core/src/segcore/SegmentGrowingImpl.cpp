@@ -5043,13 +5043,41 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
     int64_t recorded_end;
     {
         std::lock_guard lock(field_usage_mutex_);
-        auto [it, added] = field_usage_.try_emplace(field_id);
-        auto& usage = it->second;
-        const bool has_manifest_rows =
-            !load_info_.manifest_path().empty() && load_info_.num_of_rows() > 0;
-        if (added && has_manifest_rows) {
-            usage.published.size.reset();
+        auto it = field_usage_.find(field_id);
+        if (it == field_usage_.end()) {
+            FieldLogicalUsage usage;
+            const auto manifest_rows = load_info_.num_of_rows();
+            if (manifest_rows > 0 && !load_info_.manifest_path().empty()) {
+                const bool synthesizable =
+                    field_meta.is_nullable() || field_meta.default_value() ||
+                    (field_meta.is_element_nullable() &&
+                     GetStructNameForArrayField(field_meta).has_value());
+                const auto groups = manifest_sizes_complete_ && reader_
+                                        ? reader_->get_column_groups()
+                                        : nullptr;
+                const auto column_name = std::to_string(field_id.get());
+                const bool absent =
+                    groups &&
+                    std::none_of(
+                        groups->begin(), groups->end(), [&](const auto& group) {
+                            const auto& columns = group->columns;
+                            return std::find(columns.begin(),
+                                             columns.end(),
+                                             column_name) != columns.end();
+                        });
+                if (synthesizable && absent) {
+                    usage.pending.emplace(
+                        0,
+                        FieldLogicalUsage::Range{manifest_rows,
+                                                 CFieldLogicalSize{}});
+                    usage.PublishThrough(get_row_count());
+                } else {
+                    usage.published.size.reset();
+                }
+            }
+            it = field_usage_.emplace(field_id, std::move(usage)).first;
         }
+        const auto& usage = it->second;
         recorded_end = usage.published.size
                            ? std::min(usage.RecordedEnd(), total_row_num)
                            : total_row_num;

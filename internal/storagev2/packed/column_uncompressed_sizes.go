@@ -24,12 +24,20 @@ import (
 
 const columnUncompressedSizesProperty = "column_uncompressed_sizes"
 
-func columnUncompressedSizes(groups []ColumnGroupEntry, numRows int64) map[string]uint64 {
+func columnUncompressedSizes(groups []ColumnGroupEntry, numRows int64) (map[string]uint64, bool) {
 	result := make(map[string]uint64)
 	seen := make(map[string]struct{})
+	complete := len(groups) > 0 && numRows > 0
 	for _, group := range groups {
+		if len(group.Columns) == 0 {
+			complete = false
+		}
 		sizes := groupColumnUncompressedSizes(group, numRows)
 		for _, column := range group.Columns {
+			if column == "" {
+				complete = false
+				continue
+			}
 			if _, duplicate := seen[column]; duplicate {
 				delete(result, column)
 				continue
@@ -40,7 +48,7 @@ func columnUncompressedSizes(groups []ColumnGroupEntry, numRows int64) map[strin
 			}
 		}
 	}
-	return result
+	return result, complete && len(result) == len(seen)
 }
 
 func groupColumnUncompressedSizes(group ColumnGroupEntry, numRows int64) map[string]uint64 {
