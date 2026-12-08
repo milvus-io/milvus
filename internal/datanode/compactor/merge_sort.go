@@ -44,7 +44,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	if err != nil {
 		return nil, err
 	}
-	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
+	writer.SetSegmentMaxRows(planSegmentMaxRows(plan, compactionParams))
 
 	budget := taskcost.NewBudget(compactionReadBasis(plan))
 	writer.setWriteBudget(budget.WriteBufferBytes(1))

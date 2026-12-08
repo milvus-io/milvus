@@ -146,6 +146,34 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+// planSegmentMaxRows is the row count a writer cuts an output segment of the
+// plan at, 0 for no row cut. A mix plan carries it in MaxSegmentRows. In a
+// clustering plan that field is the estimated row budget of a bucket, which is
+// set whether or not dataCoord.segment.maxRows is, so the cut of a clustering
+// plan is params.SegmentMaxRows. The namespace compactor runs a clustering
+// plan through the mix compaction writers and must not cut at the bucket
+// budget.
+func planSegmentMaxRows(plan *datapb.CompactionPlan, params compaction.Params) int64 {
+	if plan.GetType() == datapb.CompactionType_ClusteringCompaction {
+		return max(params.SegmentMaxRows, 0)
+	}
+	return max(plan.GetMaxSegmentRows(), 0)
+}
+
+// bloomFilterRows is the row count the primary key bloom filter of a new
+// output segment is sized for. maxRows is the row count of the whole plan; a
+// writer that cuts on rows puts at most segmentMaxRows rows into one segment,
+// so sizing every output for the whole plan would multiply the bloom filter
+// bytes by the number of outputs. Only when the preallocated segment IDs run
+// out does the last segment grow past segmentMaxRows; its filter then has a
+// higher false positive rate, which costs lookups but not correctness.
+func (w *MultiSegmentWriter) bloomFilterRows() int64 {
+	if w.segmentMaxRows > 0 && w.segmentMaxRows < w.maxRows {
+		return w.segmentMaxRows
+	}
+	return w.maxRows
+}
+
 func finalizeCompactionWriter(
 	ctx context.Context,
 	writer *storage.BinlogValueWriter,
@@ -263,7 +291,7 @@ func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
 		storage.WithVersion(w.storageVersion),
 	)
 	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, segmentID,
-		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.maxRows, options...,
+		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.bloomFilterRows(), options...,
 	)
 	if err != nil {
 		return err
