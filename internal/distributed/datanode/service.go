@@ -57,7 +57,6 @@ type Server struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	etcdCli     *clientv3.Client
-	factory     dependency.Factory
 
 	serverID atomic.Int64
 }
@@ -68,7 +67,6 @@ func NewServer(ctx context.Context, factory dependency.Factory) (*Server, error)
 	s := &Server{
 		ctx:         ctx1,
 		cancel:      cancel,
-		factory:     factory,
 		grpcErrChan: make(chan error),
 	}
 

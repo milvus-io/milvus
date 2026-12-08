@@ -18,12 +18,9 @@ package msgstream
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
-	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/rest"
-	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -36,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/pulsar/pulsarlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 // PmsFactory is a pulsar msgstream factory that implemented Factory interface(msgstream.go)
@@ -145,40 +141,6 @@ func (f *PmsFactory) getAuthentication() (pulsar.Authentication, error) {
 	return auth, nil
 }
 
-func (f *PmsFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return func(channels []string, subname string) error {
-		// try to delete the old subscription
-		admin, err := pulsarmqwrapper.NewAdminClient(f.PulsarWebAddress, f.PulsarAuthPlugin, f.PulsarAuthParams)
-		if err != nil {
-			return err
-		}
-		for _, channel := range channels {
-			fullTopicName, err := pulsarmqwrapper.GetFullTopicName(f.PulsarTenant, f.PulsarNameSpace, channel)
-			if err != nil {
-				return err
-			}
-			topic, err := utils.GetTopicName(fullTopicName)
-			if err != nil {
-				mlog.Warn(ctx, "failed to get topic name", mlog.Err(err))
-				return retry.Unrecoverable(err)
-			}
-			err = admin.Subscriptions().ForceDelete(*topic, subname)
-			if err != nil {
-				pulsarErr, ok := err.(rest.Error)
-				if ok {
-					// subscription not found, ignore error
-					if strings.Contains(pulsarErr.Reason, "Subscription not found") {
-						return nil
-					}
-				}
-				mlog.Warn(ctx, "failed to clean up subscriptions", mlog.String("pulsar web", f.PulsarWebAddress),
-					mlog.String("topic", channel), mlog.String("subname", subname), mlog.Err(err))
-			}
-		}
-		return nil
-	}
-}
-
 type KmsFactory struct {
 	dispatcherFactory ProtoUDFactory
 	config            *paramtable.KafkaConfig
@@ -200,18 +162,6 @@ func (f *KmsFactory) NewTtMsgStream(ctx context.Context) (MsgStream, error) {
 		return nil, err
 	}
 	return NewMqTtMsgStream(context.Background(), f.ReceiveBufSize, f.MQBufSize, kafkaClient, f.dispatcherFactory.NewUnmarshalDispatcher())
-}
-
-func (f *KmsFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return func(channels []string, subname string) error {
-		msgstream, err := f.NewMsgStream(ctx)
-		if err != nil {
-			return err
-		}
-		msgstream.AsConsumer(ctx, channels, subname, common.SubscriptionPositionUnknown)
-		msgstream.Close()
-		return nil
-	}
 }
 
 func NewKmsFactory(config *paramtable.ServiceParam) Factory {
@@ -250,10 +200,6 @@ func (w WpmsFactory) NewMsgStream(ctx context.Context) (MsgStream, error) {
 
 func (w WpmsFactory) NewTtMsgStream(ctx context.Context) (MsgStream, error) {
 	return nil, nil
-}
-
-func (w WpmsFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return nil
 }
 
 var _ MsgStream = &WpMsgStream{}

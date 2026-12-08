@@ -31,9 +31,6 @@ import (
 func TestPmsFactory(t *testing.T) {
 	pmsFactory := NewPmsFactory(&Params.ServiceParam)
 
-	err := pmsFactory.NewMsgStreamDisposer(context.Background())([]string{"hello"}, "xx")
-	assert.NoError(t, err)
-
 	tests := []struct {
 		description   string
 		withTimeout   bool
@@ -184,9 +181,6 @@ func TestWpmsFactory(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Nil(t, ttStream)
 
-	// Test NewMsgStreamDisposer
-	disposer := wpmsFactory.NewMsgStreamDisposer(ctx)
-	assert.Nil(t, disposer)
 }
 
 func TestWpMsgStream(t *testing.T) {

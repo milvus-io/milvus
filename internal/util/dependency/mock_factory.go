@@ -117,54 +117,6 @@ func (_c *MockFactory_NewMsgStream_Call) RunAndReturn(run func(context.Context) 
 	return _c
 }
 
-// NewMsgStreamDisposer provides a mock function with given fields: ctx
-func (_m *MockFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for NewMsgStreamDisposer")
-	}
-
-	var r0 func([]string, string) error
-	if rf, ok := ret.Get(0).(func(context.Context) func([]string, string) error); ok {
-		r0 = rf(ctx)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(func([]string, string) error)
-		}
-	}
-
-	return r0
-}
-
-// MockFactory_NewMsgStreamDisposer_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewMsgStreamDisposer'
-type MockFactory_NewMsgStreamDisposer_Call struct {
-	*mock.Call
-}
-
-// NewMsgStreamDisposer is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *MockFactory_Expecter) NewMsgStreamDisposer(ctx interface{}) *MockFactory_NewMsgStreamDisposer_Call {
-	return &MockFactory_NewMsgStreamDisposer_Call{Call: _e.mock.On("NewMsgStreamDisposer", ctx)}
-}
-
-func (_c *MockFactory_NewMsgStreamDisposer_Call) Run(run func(ctx context.Context)) *MockFactory_NewMsgStreamDisposer_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *MockFactory_NewMsgStreamDisposer_Call) Return(_a0 func([]string, string) error) *MockFactory_NewMsgStreamDisposer_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockFactory_NewMsgStreamDisposer_Call) RunAndReturn(run func(context.Context) func([]string, string) error) *MockFactory_NewMsgStreamDisposer_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // NewPersistentStorageChunkManager provides a mock function with given fields: ctx
 func (_m *MockFactory) NewPersistentStorageChunkManager(ctx context.Context) (storage.ChunkManager, error) {
 	ret := _m.Called(ctx)

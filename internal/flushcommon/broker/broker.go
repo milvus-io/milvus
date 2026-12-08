@@ -3,10 +3,8 @@ package broker
 import (
 	"context"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
 // Broker is the interface for datanode to interact with other components.
@@ -31,9 +29,6 @@ func NewCoordBroker(mixc types.MixCoordClient, serverID int64) Broker {
 
 // DataCoord is the interface wraps `DataCoord` grpc call
 type DataCoord interface {
-	ReportTimeTick(ctx context.Context, msgs []*msgpb.DataNodeTtMsg) error
-	GetSegmentInfo(ctx context.Context, segmentIDs []int64) ([]*datapb.SegmentInfo, error)
 	SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPathsRequest) error
 	DropVirtualChannel(ctx context.Context, req *datapb.DropVirtualChannelRequest) (*datapb.DropVirtualChannelResponse, error)
-	ImportV2(ctx context.Context, in *internalpb.ImportRequestInternal) (*internalpb.ImportResponse, error)
 }

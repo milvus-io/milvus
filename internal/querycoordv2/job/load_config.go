@@ -107,13 +107,6 @@ type CurrentLoadConfig struct {
 	Replicas   map[int64]*meta.Replica
 }
 
-func (c *CurrentLoadConfig) GetLoadPriority() commonpb.LoadPriority {
-	for _, replica := range c.Replicas {
-		return replica.LoadPriority()
-	}
-	return commonpb.LoadPriority_HIGH
-}
-
 func (c *CurrentLoadConfig) GetFieldIndexID() map[int64]int64 {
 	return c.Collection.FieldIndexID
 }

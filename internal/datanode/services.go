@@ -162,13 +162,6 @@ func (node *DataNode) ResendSegmentStats(ctx context.Context, req *datapb.Resend
 	}, nil
 }
 
-// GetTimeTickChannel currently do nothing
-func (node *DataNode) GetTimeTickChannel(ctx context.Context, req *internalpb.GetTimeTickChannelRequest) (*milvuspb.StringResponse, error) {
-	return &milvuspb.StringResponse{
-		Status: merr.Success(),
-	}, nil
-}
-
 // GetStatisticsChannel currently do nothing
 func (node *DataNode) GetStatisticsChannel(ctx context.Context, req *internalpb.GetStatisticsChannelRequest) (*milvuspb.StringResponse, error) {
 	return &milvuspb.StringResponse{

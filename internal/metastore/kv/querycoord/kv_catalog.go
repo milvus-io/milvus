@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/cockroachdb/errors"
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -21,13 +20,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-var ErrInvalidKey = errors.New("invalid load info key")
-
 const (
 	CollectionLoadInfoPrefix = "querycoord-collection-loadinfo"
 	PartitionLoadInfoPrefix  = "querycoord-partition-loadinfo"
 	ReplicaPrefix            = "querycoord-replica"
-	CollectionMetaPrefixV1   = "queryCoord-collectionMeta"
 	ReplicaMetaPrefixV1      = "queryCoord-ReplicaMeta"
 	ResourceGroupPrefix      = "queryCoord-ResourceGroup"
 

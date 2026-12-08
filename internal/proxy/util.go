@@ -22,12 +22,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
-	"go.opentelemetry.io/otel"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -38,30 +35,23 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/function/embedding"
-	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/rbacutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -82,38 +72,6 @@ const (
 )
 
 var logger = mlog.With(mlog.String("role", typeutil.ProxyRole))
-
-// transformStructFieldNames transforms struct field names to structName[fieldName] format
-// This ensures global uniqueness while allowing same field names across different structs
-func transformStructFieldNames(schema *schemapb.CollectionSchema) error {
-	for _, structArrayField := range schema.StructArrayFields {
-		structName := structArrayField.Name
-		for _, field := range structArrayField.Fields {
-			// Create transformed name: structName[fieldName]
-			newName := typeutil.ConcatStructFieldName(structName, field.Name)
-			field.Name = newName
-		}
-	}
-
-	return nil
-}
-
-// restoreStructFieldNames restores original field names from structName[fieldName] format
-// This is used when returning schema information to users (e.g., in describe collection)
-func restoreStructFieldNames(schema *schemapb.CollectionSchema) error {
-	for _, structArrayField := range schema.StructArrayFields {
-		structName := structArrayField.Name
-		expectedPrefix := structName + "["
-
-		for _, field := range structArrayField.Fields {
-			if strings.HasPrefix(field.Name, expectedPrefix) && strings.HasSuffix(field.Name, "]") {
-				// Extract fieldName: remove "structName[" prefix and "]" suffix
-				field.Name = field.Name[len(expectedPrefix) : len(field.Name)-1]
-			}
-		}
-	}
-	return nil
-}
 
 // storedStructSubFieldName returns the flattened name of a struct-array
 // sub-field, preserving already-flattened names. Duplicated in the ddl package
@@ -159,25 +117,6 @@ func validateRunAnalyzer(req *milvuspb.RunAnalyzerRequest) error {
 		}
 	}
 
-	return nil
-}
-
-func validateLimit(limit int64, largeTopKEnabled bool) error {
-	topKLimit := Params.QuotaConfig.TopKLimit.GetAsInt64()
-	if largeTopKEnabled {
-		topKLimit = Params.QuotaConfig.LargeTopKLimit.GetAsInt64()
-	}
-	if limit <= 0 || limit > topKLimit {
-		return merr.WrapErrParameterInvalidMsg("it should be in range [1, %d], but got %d", topKLimit, limit)
-	}
-	return nil
-}
-
-func validateNQLimit(limit int64) error {
-	nqLimit := Params.QuotaConfig.NQLimit.GetAsInt64()
-	if limit <= 0 || limit > nqLimit {
-		return merr.WrapErrParameterInvalidMsg("nq (number of search vector per search request) should be in range [1, %d], but got %d", nqLimit, limit)
-	}
 	return nil
 }
 
@@ -293,15 +232,6 @@ func validateCollectionName(collName string) error {
 	return validateCollectionNameOrAlias(collName, "name")
 }
 
-func validateCollectionDescription(description string) error {
-	if len(description) > Params.ProxyCfg.MaxCollectionDescriptionLength.GetAsInt() {
-		return merr.WrapErrParameterInvalidMsg(
-			"the length of a collection description must not exceed %s bytes",
-			Params.ProxyCfg.MaxCollectionDescriptionLength.GetValue())
-	}
-	return nil
-}
-
 func validatePartitionTag(partitionTag string, strictCheck bool) error {
 	partitionTag = strings.TrimSpace(partitionTag)
 
@@ -347,74 +277,6 @@ func validateVectorFieldMetricType(field *schemapb.FieldSchema) error {
 	return merr.WrapErrParameterMissingMsg(`index param "metric_type" is not specified for index float vector %s`, field.GetName())
 }
 
-func validateDuplicatedFieldName(schema *schemapb.CollectionSchema) error {
-	names := make(map[string]bool)
-	validateFieldNames := func(name string) error {
-		_, ok := names[name]
-		if ok {
-			return merr.WrapErrParameterInvalidMsg("duplicated field name %s found", name)
-		}
-		names[name] = true
-		return nil
-	}
-	for _, field := range schema.Fields {
-		if err := validateFieldNames(field.Name); err != nil {
-			return err
-		}
-	}
-	for _, structArrayField := range schema.StructArrayFields {
-		if err := validateFieldNames(structArrayField.Name); err != nil {
-			return err
-		}
-
-		for _, field := range structArrayField.Fields {
-			if err := validateFieldNames(field.Name); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func validateFieldType(schema *schemapb.CollectionSchema) error {
-	for _, field := range schema.GetFields() {
-		if err := typeutil.ValidateFieldTypeSchema(field); err != nil {
-			return err
-		}
-		switch field.GetDataType() {
-		case schemapb.DataType_String:
-			return merr.WrapErrParameterInvalidMsg("string data type not supported yet, please use VarChar type instead")
-		case schemapb.DataType_None:
-			return merr.WrapErrParameterInvalidMsg("data type None is not valid")
-		case schemapb.DataType_Array:
-			if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-				return merr.WrapErrParameterInvalidMsg(
-					"nested array can only be in a struct array field, field name: %s",
-					field.GetName())
-			}
-			if field.GetTypeSchema() == nil {
-				if err := typeutil.ValidateArrayElementType(field.GetElementType()); err != nil {
-					return err
-				}
-			}
-		case schemapb.DataType_ArrayOfVector:
-			return merr.WrapErrParameterInvalidMsg("array of vector can only be in the struct array field, field name: %s", field.Name)
-		}
-	}
-	for _, structArrayField := range schema.StructArrayFields {
-		for _, field := range structArrayField.Fields {
-			if err := typeutil.ValidateFieldTypeSchema(field); err != nil {
-				return err
-			}
-			if field.GetDataType() != schemapb.DataType_Array && field.GetDataType() != schemapb.DataType_ArrayOfVector {
-				return merr.WrapErrParameterInvalidMsg("fields in StructArrayField must be Array or ArrayOfVector, field name = %s, field type = %s",
-					field.GetName(), field.GetDataType().String())
-			}
-		}
-	}
-	return nil
-}
-
 // ValidateFieldAutoID call after validatePrimaryKey
 func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 	idx := -1
@@ -439,121 +301,6 @@ func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 	return nil
 }
 
-func validatePrimaryKey(coll *schemapb.CollectionSchema) error {
-	idx := -1
-	for i, field := range coll.Fields {
-		if field.IsPrimaryKey {
-			if idx != -1 {
-				return merr.WrapErrParameterInvalidMsg("there are more than one primary key, field name = %s, %s", coll.Fields[idx].Name, field.Name)
-			}
-
-			// The type of the primary key field can only be int64 and varchar
-			if field.DataType != schemapb.DataType_Int64 && field.DataType != schemapb.DataType_VarChar {
-				return merr.WrapErrParameterInvalidMsg("the data type of primary key should be Int64 or VarChar")
-			}
-
-			// varchar field do not support autoID
-			// If autoID is required, it is recommended to use int64 field as the primary key
-			//if field.DataType == schemapb.DataType_VarChar {
-			//	if field.AutoID {
-			//		return merr.WrapErrParameterInvalidMsg("autoID is not supported when the VarChar field is the primary key")
-			//	}
-			//}
-
-			idx = i
-		}
-	}
-	if idx == -1 {
-		// External collections may not have a primary key
-		if !typeutil.IsExternalCollection(coll) {
-			return merr.WrapErrParameterMissingMsg("primary key is not specified")
-		}
-	}
-
-	for _, structArrayField := range coll.StructArrayFields {
-		for _, field := range structArrayField.Fields {
-			if field.IsPrimaryKey {
-				return merr.WrapErrParameterInvalidMsg("primary key is not supported for struct field, field name = %s", field.Name)
-			}
-		}
-	}
-
-	return nil
-}
-
-// validateReservedFieldNames rejects user-supplied schema fields whose name
-// collides with a system-reserved identifier (RowID, Timestamp,
-// __virtual_pk__). Must be called BEFORE server-side injection of the
-// virtual PK so the check only applies to user input. Applies to regular
-// and struct-array fields alike. Fix for issue #49314.
-func validateReservedFieldNames(schema *schemapb.CollectionSchema) error {
-	reserved := map[string]struct{}{
-		common.RowIDFieldName:     {},
-		common.TimeStampFieldName: {},
-		common.VirtualPKFieldName: {},
-	}
-	check := func(name string) error {
-		if _, ok := reserved[name]; ok {
-			return merr.WrapErrFieldNameInvalid(name,
-				fmt.Sprintf("field name %q is reserved for internal use and cannot be used in user schemas", name))
-		}
-		return nil
-	}
-	for _, f := range schema.GetFields() {
-		if err := check(f.GetName()); err != nil {
-			return err
-		}
-	}
-	for _, saf := range schema.GetStructArrayFields() {
-		if err := check(saf.GetName()); err != nil {
-			return err
-		}
-		for _, f := range saf.GetFields() {
-			if err := check(f.GetName()); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// injectVirtualPKForExternalCollection adds a virtual PK field for external collections
-// if no primary key field exists. External collections use virtual PKs in the format:
-// (segmentID << 32) | offset
-func injectVirtualPKForExternalCollection(schema *schemapb.CollectionSchema) error {
-	// Check if a primary key already exists
-	for _, field := range schema.Fields {
-		if field.IsPrimaryKey {
-			// PK already exists, nothing to inject
-			return nil
-		}
-	}
-
-	// Create virtual PK field with FieldID=0; RootCoord's assignFieldAndFunctionID
-	// will assign the actual field ID during collection creation.
-	virtualPKField := &schemapb.FieldSchema{
-		Name:         common.VirtualPKFieldName,
-		Description:  "auto-generated primary key for external collection",
-		DataType:     schemapb.DataType_Int64,
-		IsPrimaryKey: true,
-		AutoID:       true, // Virtual PKs are auto-generated
-	}
-
-	// Prepend virtual PK field to the schema fields
-	schema.Fields = append([]*schemapb.FieldSchema{virtualPKField}, schema.Fields...)
-
-	return nil
-}
-
-func validateDynamicField(coll *schemapb.CollectionSchema) error {
-	for _, field := range coll.Fields {
-		if field.IsDynamic {
-			return merr.WrapErrParameterInvalidMsg("cannot explicitly set a field as a dynamic field")
-		}
-	}
-	return nil
-}
-
 // RepeatedKeyValToMap transfer the kv pairs to map.
 func RepeatedKeyValToMap(kvPairs []*commonpb.KeyValuePair) (map[string]string, error) {
 	resMap := make(map[string]string)
@@ -565,88 +312,6 @@ func RepeatedKeyValToMap(kvPairs []*commonpb.KeyValuePair) (map[string]string, e
 		resMap[kv.Key] = kv.Value
 	}
 	return resMap, nil
-}
-
-// isVector check if dataType belongs to vector type.
-func isVector(dataType schemapb.DataType) (bool, error) {
-	switch dataType {
-	case schemapb.DataType_Bool, schemapb.DataType_Int8,
-		schemapb.DataType_Int16, schemapb.DataType_Int32,
-		schemapb.DataType_Int64,
-		schemapb.DataType_Float, schemapb.DataType_Double:
-		return false, nil
-
-	case schemapb.DataType_FloatVector, schemapb.DataType_BinaryVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector, schemapb.DataType_SparseFloatVector:
-		return true, nil
-	}
-
-	return false, merr.WrapErrParameterInvalidMsg("invalid data type: %d", dataType)
-}
-
-func validateMetricType(dataType schemapb.DataType, metricTypeStrRaw string) error {
-	metricTypeStr := strings.ToUpper(metricTypeStrRaw)
-	switch metricTypeStr {
-	case metric.L2, metric.IP, metric.COSINE:
-		if typeutil.IsFloatVectorType(dataType) {
-			return nil
-		}
-	case metric.JACCARD, metric.HAMMING, metric.SUBSTRUCTURE, metric.SUPERSTRUCTURE, metric.MHJACCARD:
-		if dataType == schemapb.DataType_BinaryVector {
-			return nil
-		}
-	}
-	return merr.WrapErrParameterInvalidMsg("data_type %s mismatch with metric_type %s", dataType.String(), metricTypeStrRaw)
-}
-
-// validateMultipleVectorFields check if schema has multiple vector fields.
-func validateMultipleVectorFields(schema *schemapb.CollectionSchema) error {
-	vecExist := false
-	var vecName string
-
-	for i := range schema.Fields {
-		name := schema.Fields[i].Name
-		dType := schema.Fields[i].DataType
-		isVec := typeutil.IsVectorType(dType)
-		if isVec && vecExist && !enableMultipleVectorFields {
-			return merr.WrapErrParameterInvalidMsg(
-				"multiple vector fields is not supported, fields name: %s, %s",
-				vecName,
-				name,
-			)
-		} else if isVec {
-			vecExist = true
-			vecName = name
-		}
-	}
-
-	// todo(Spadea): should be there any check between vectors in struct fields?
-
-	return nil
-}
-
-// parsePrimaryFieldData2IDs get IDs to fill grpc result, for example insert request, delete request etc.
-func parsePrimaryFieldData2IDs(fieldData *schemapb.FieldData) (*schemapb.IDs, error) {
-	primaryData := &schemapb.IDs{}
-	switch fieldData.Field.(type) {
-	case *schemapb.FieldData_Scalars:
-		scalarField := fieldData.GetScalars()
-		switch scalarField.Data.(type) {
-		case *schemapb.ScalarField_LongData:
-			primaryData.IdField = &schemapb.IDs_IntId{
-				IntId: scalarField.GetLongData(),
-			}
-		case *schemapb.ScalarField_StringData:
-			primaryData.IdField = &schemapb.IDs_StrId{
-				StrId: scalarField.GetStringData(),
-			}
-		default:
-			return nil, merr.WrapErrParameterInvalidMsg("currently only support DataType Int64 or VarChar as PrimaryField")
-		}
-	default:
-		return nil, merr.WrapErrParameterInvalidMsg("currently not support vector field as PrimaryField")
-	}
-
-	return primaryData, nil
 }
 
 // hasDuplicates checks if there are any duplicate values in the slice.
@@ -700,48 +365,6 @@ func CheckDuplicatePkExist(primaryFieldSchema *schemapb.FieldSchema, fieldsData 
 	default:
 		return false, merr.WrapErrParameterInvalidMsg("primary field must be scalar type")
 	}
-}
-
-// autoGenPrimaryFieldData generate primary data when autoID == true
-func autoGenPrimaryFieldData(fieldSchema *schemapb.FieldSchema, data interface{}) (*schemapb.FieldData, error) {
-	var fieldData schemapb.FieldData
-	fieldData.FieldName = fieldSchema.Name
-	fieldData.Type = fieldSchema.DataType
-	switch data := data.(type) {
-	case []int64:
-		switch fieldData.Type {
-		case schemapb.DataType_Int64:
-			fieldData.Field = &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{
-						LongData: &schemapb.LongArray{
-							Data: data,
-						},
-					},
-				},
-			}
-		case schemapb.DataType_VarChar:
-			strIDs := make([]string, len(data))
-			for i, v := range data {
-				strIDs[i] = strconv.FormatInt(v, 10)
-			}
-			fieldData.Field = &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{
-							Data: strIDs,
-						},
-					},
-				},
-			}
-		default:
-			return nil, merr.WrapErrParameterInvalidMsg("currently only support autoID for int64 and varchar PrimaryField")
-		}
-	default:
-		return nil, merr.WrapErrParameterInvalidMsg("currently only int64 is supported as the data source for the autoID of a PrimaryField")
-	}
-
-	return &fieldData, nil
 }
 
 func autoGenDynamicFieldData(schema *schemapb.CollectionSchema, data [][]byte) *schemapb.FieldData {
@@ -831,46 +454,6 @@ func ValidatePassword(password string) error {
 
 func ReplaceID2Name(oldStr string, id int64, name string) string {
 	return strings.ReplaceAll(oldStr, strconv.FormatInt(id, 10), name)
-}
-
-func parseGuaranteeTsFromConsistency(ts, tMax typeutil.Timestamp, consistency commonpb.ConsistencyLevel) typeutil.Timestamp {
-	switch consistency {
-	case commonpb.ConsistencyLevel_Strong:
-		ts = tMax
-	case commonpb.ConsistencyLevel_Bounded:
-		ratio := Params.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-		ts = tsoutil.AddPhysicalDurationOnTs(tMax, -ratio)
-	case commonpb.ConsistencyLevel_Eventually:
-		ts = 1
-	}
-	return ts
-}
-
-func parseGuaranteeTs(ts, tMax typeutil.Timestamp) typeutil.Timestamp {
-	switch ts {
-	case strongTS:
-		ts = tMax
-	case boundedTS:
-		ratio := Params.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-		ts = tsoutil.AddPhysicalDurationOnTs(tMax, -ratio)
-	}
-	return ts
-}
-
-func getMaxMvccTsFromChannels(channelsTs map[string]uint64, beginTs typeutil.Timestamp) typeutil.Timestamp {
-	maxTs := typeutil.Timestamp(0)
-	for _, ts := range channelsTs {
-		if ts > maxTs {
-			maxTs = ts
-		}
-	}
-
-	if maxTs == 0 {
-		mlog.Warn(context.TODO(), "no channel ts found, use beginTs instead")
-		return beginTs
-	}
-
-	return maxTs
 }
 
 func validateName(entity string, nameType string) error {
@@ -1166,52 +749,6 @@ func computeRecall(results *schemapb.SearchResultData, gts *schemapb.SearchResul
 	default:
 		return merr.WrapErrParameterInvalidMsg("unsupported pk type")
 	}
-}
-
-func validCharInIndexName(c byte) bool {
-	return c == '_' || c == '[' || c == ']' || isAlpha(c) || isNumber(c)
-}
-
-func validateIndexName(indexName string) error {
-	// Shared with rootcoord's bound-index prepare (indexparamcheck).
-	return indexparamcheck.ValidateIndexName(indexName)
-}
-
-func isCollectionLoaded(ctx context.Context, mc types.MixCoordClient, collID int64) (bool, error) {
-	// get all loading collections
-	resp, err := mc.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{
-		CollectionIDs: nil,
-	})
-	if err != nil {
-		return false, err
-	}
-	if resp.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
-		return false, merr.Error(resp.GetStatus())
-	}
-
-	for _, loadedCollID := range resp.GetCollectionIDs() {
-		if collID == loadedCollID {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func isPartitionLoaded(ctx context.Context, mc types.MixCoordClient, collID int64, partID int64) (bool, error) {
-	// get all loading collections
-	resp, err := mc.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
-		CollectionID: collID,
-		PartitionIDs: []int64{partID},
-	})
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		// qc returns error if partition not loaded
-		if errors.Is(err, merr.ErrPartitionNotLoaded) {
-			return false, nil
-		}
-		return false, err
-	}
-
-	return true, nil
 }
 
 func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSchema, schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg, inInsert bool) error {
@@ -1696,48 +1233,6 @@ func LackOfFieldsDataBySchema(schema *schemapb.CollectionSchema, fieldsData []*s
 	return nil
 }
 
-// for some varchar with analzyer
-// we need check char format before insert it to message queue
-// now only support utf-8
-func checkInputUtf8Compatiable(allFields []*schemapb.FieldSchema, insertMsg *msgstream.InsertMsg) error {
-	checkeFields := lo.FilterMap(allFields, func(field *schemapb.FieldSchema, _ int) (int64, bool) {
-		if field.DataType == schemapb.DataType_VarChar {
-			return field.GetFieldID(), true
-		}
-
-		if field.DataType != schemapb.DataType_Text {
-			return 0, false
-		}
-
-		for _, kv := range field.GetTypeParams() {
-			if kv.Key == common.EnableAnalyzerKey {
-				return field.GetFieldID(), true
-			}
-		}
-		return 0, false
-	})
-
-	if len(checkeFields) == 0 {
-		return nil
-	}
-
-	for _, fieldData := range insertMsg.FieldsData {
-		if !lo.Contains(checkeFields, fieldData.GetFieldId()) {
-			continue
-		}
-
-		strData := fieldData.GetScalars().GetStringData()
-		for row, data := range strData.GetData() {
-			ok := utf8.ValidString(data)
-			if !ok {
-				mlog.Warn(context.TODO(), "string field data not utf-8 format", mlog.String("messageVersion", strData.ProtoReflect().Descriptor().Syntax().GoString()))
-				return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg("input with analyzer should be utf-8 format, but row: %d not utf-8 format. data: %s", row, data))
-			}
-		}
-	}
-	return nil
-}
-
 func getCollectionProgress(
 	ctx context.Context,
 	queryCoord types.QueryCoordClient,
@@ -1836,87 +1331,6 @@ func getPartitionProgress(
 	return
 }
 
-func isPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, colName string) (bool, error) {
-	colSchema, err := metaCache.GetCollectionSchema(ctx, dbName, colName)
-	if err != nil {
-		return false, err
-	}
-
-	for _, fieldSchema := range colSchema.GetFields() {
-		if fieldSchema.IsPartitionKey {
-			return true, nil
-		}
-	}
-
-	return false, nil
-}
-
-func hasPartitionKeyModeField(schema *schemapb.CollectionSchema) bool {
-	for _, fieldSchema := range schema.GetFields() {
-		if fieldSchema.IsPartitionKey {
-			return true
-		}
-	}
-	return false
-}
-
-// getDefaultPartitionsInPartitionKeyMode only used in partition key mode
-func getDefaultPartitionsInPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, collectionName string) ([]string, error) {
-	partitions, err := metaCache.GetPartitions(ctx, dbName, collectionName)
-	if err != nil {
-		return nil, err
-	}
-
-	// Make sure the order of the partition names got every time is the same
-	partitionNames, _, err := typeutil.RearrangePartitionsForPartitionKey(partitions)
-	if err != nil {
-		return nil, err
-	}
-
-	return partitionNames, nil
-}
-
-func assignChannelsByChannel(channelID uint32, channelNames []string, insertMsg *msgstream.InsertMsg) map[string][]int {
-	insertMsg.HashValues = make([]uint32, insertMsg.NumRows)
-	for i := range insertMsg.HashValues {
-		insertMsg.HashValues[i] = channelID
-	}
-
-	channelName := channelNames[channelID]
-	channel2RowOffsets := map[string][]int{
-		channelName: make([]int, 0, insertMsg.NRows()),
-	}
-	for i := range insertMsg.HashValues {
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], i)
-	}
-	return channel2RowOffsets
-}
-
-func assignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, keys []*planpb.GenericValue) ([]string, error) {
-	partitionNames, err := metaCache.GetPartitionsIndex(ctx, dbName, collName)
-	if err != nil {
-		return nil, err
-	}
-
-	partitionKeyFieldSchema, err := typeutil.GetPartitionKeyFieldSchema(schema)
-	if err != nil {
-		return nil, err
-	}
-
-	hashedPartitionNames, err := typeutil2.HashKey2Partitions(partitionKeyFieldSchema, keys, partitionNames)
-	return hashedPartitionNames, err
-}
-
-func assignNamespacePartitionKey(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, namespace *string) ([]string, error) {
-	if namespace == nil {
-		return nil, nil
-	}
-
-	return assignPartitionKeys(ctx, metaCache, dbName, collName, schema, []*planpb.GenericValue{
-		{Val: &planpb.GenericValue_StringVal{StringVal: *namespace}},
-	})
-}
-
 func ErrWithLog(logger *mlog.Logger, msg string, err error) error {
 	wrapErr := errors.Wrap(err, msg)
 	if logger != nil {
@@ -1983,64 +1397,8 @@ func checkDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstre
 	return doCheckDynamicFieldData(schema, insertMsg, false)
 }
 
-func namespaceShardingEnabled(schema *schemapb.CollectionSchema) bool {
-	if schema == nil || !schema.GetEnableNamespace() {
-		return false
-	}
-	enabled, err := common.IsNamespaceShardingEnabled(schema.GetProperties()...)
-	return err == nil && enabled
-}
-
-func namespacePartitionKeyMode(schema *schemapb.CollectionSchema) bool {
-	return common.UsesNamespacePartitionKey(schema)
-}
-
-func namespacePartitionKeyModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return namespaceShardingEnabled(schema) && namespacePartitionKeyMode(schema)
-}
-
 func namespacePartitionModeEnabled(schema *schemapb.CollectionSchema) bool {
 	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartition(schema.GetProperties()...)
-}
-
-func namespaceShardingChannelID(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (uint32, bool, error) {
-	if namespace == nil || !namespacePartitionKeyModeEnabled(schema) {
-		return 0, false, nil
-	}
-	if len(channelNames) == 0 {
-		return 0, false, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	return typeutil.HashNamespace2Channels(*namespace, channelNames), true, nil
-}
-
-func namespaceShardingChannel(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (string, bool, error) {
-	channelID, ok, err := namespaceShardingChannelID(schema, namespace, channelNames)
-	if !ok || err != nil {
-		return "", ok, err
-	}
-	return channelNames[channelID], true, nil
-}
-
-func preferredNodeForChannel(preferredNodes map[string]int64, channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes[channel]
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
-}
-
-func preferredNodeFromConcurrentMap(preferredNodes *typeutil.ConcurrentMap[string, int64], channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes.Get(channel)
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
 }
 
 func resolveNamespacePartitionName(schema *schemapb.CollectionSchema, namespace *string, partitionName string) (string, bool, error) {
@@ -2080,80 +1438,6 @@ func resolveNamespacePartitionNames(schema *schemapb.CollectionSchema, namespace
 		return partitionNames, true, nil
 	}
 	return nil, true, merr.WrapErrParameterInvalidMsg("partition names %v mismatch namespace %q", partitionNames, namespacePartitionName)
-}
-
-func namespaceForPlan(schema *schemapb.CollectionSchema, namespace *string) *string {
-	if namespacePartitionModeEnabled(schema) {
-		return nil
-	}
-	return namespace
-}
-
-func addNamespaceData(schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg) error {
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema, insertMsg.Namespace, insertMsg.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if !schema.GetEnableNamespace() {
-		return nil
-	}
-	if namespaceAsPartition {
-		insertMsg.PartitionName = partitionName
-		return nil
-	}
-
-	// check namespace field exists
-	namespaceField := typeutil.GetFieldByName(schema, common.NamespaceFieldName)
-	if namespaceField == nil {
-		return merr.WrapErrParameterInvalidMsg("namespace field not found")
-	}
-
-	// If namespace field data is already present, validate it instead of rejecting outright.
-	for _, fieldData := range insertMsg.FieldsData {
-		if fieldData.FieldId == namespaceField.FieldID {
-			ns := ""
-			if insertMsg.Namespace != nil {
-				ns = *insertMsg.Namespace
-			}
-			scalars := fieldData.GetScalars()
-			if scalars == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			strData := scalars.GetStringData()
-			if strData == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			for _, v := range strData.GetData() {
-				if v != ns {
-					return merr.WrapErrParameterInvalidMsg("namespace field value %q mismatches namespace %q", v, ns)
-				}
-			}
-			// Values are consistent with the namespace; nothing more to do.
-			return nil
-		}
-	}
-
-	// set namespace field data
-	namespaceData := make([]string, insertMsg.NRows())
-	namespace := *insertMsg.Namespace
-	for i := range namespaceData {
-		namespaceData[i] = namespace
-	}
-	insertMsg.FieldsData = append(insertMsg.FieldsData, &schemapb.FieldData{
-		FieldName: namespaceField.Name,
-		FieldId:   namespaceField.FieldID,
-		Type:      namespaceField.DataType,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{
-						Data: namespaceData,
-					},
-				},
-			},
-		},
-	})
-	return nil
 }
 
 func GetCachedCollectionSchema(ctx context.Context, metaCache Cache, dbName string, colName string) (*schemaInfo, error) {
@@ -2480,45 +1764,6 @@ func getCollectionTTL(pairs []*commonpb.KeyValuePair) uint64 {
 		return 0
 	}
 	return uint64(ttl)
-}
-
-func getColTimezone(colInfo *collectionInfo) string {
-	timezone, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, colInfo.Properties)
-	if timezone == "" {
-		timezone = common.DefaultTimezone
-	}
-	return timezone
-}
-
-func genFunctionFields(ctx context.Context, insertMsg *msgstream.InsertMsg, schema *schemaInfo, partialUpdate bool) error {
-	functions := schema.GetFunctions()
-	allowNonBM25Outputs := common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.Properties)
-	fieldIDs := lo.Map(insertMsg.FieldsData, func(fieldData *schemapb.FieldData, _ int) int64 {
-		id, _ := schema.MapFieldID(fieldData.FieldName)
-		return id
-	})
-
-	// Since PartialUpdate is supported, the field_data here may not be complete
-	needProcessFunctions, err := typeutil.GetNeedProcessFunctions(fieldIDs, functions, allowNonBM25Outputs, partialUpdate)
-	if err != nil {
-		mlog.Warn(context.TODO(), "Check upsert field error,", mlog.String("collectionName", schema.Name), mlog.Err(err))
-		return err
-	}
-
-	if embedding.HasNonBM25AndMinHashFunctions(functions, []int64{}) {
-		ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-genFunctionFields-call-function-udf")
-		defer sp.End()
-		exec, err := embedding.NewFunctionExecutor(schema.CollectionSchema, needProcessFunctions, &models.ModelExtraInfo{ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), DBName: insertMsg.GetDbName()})
-		if err != nil {
-			return err
-		}
-		sp.AddEvent("Create-function-udf")
-		if err := exec.ProcessInsert(ctx, insertMsg); err != nil {
-			return err
-		}
-		sp.AddEvent("Call-function-udf")
-	}
-	return nil
 }
 
 func getBM25FunctionOfAnnsField(fieldID int64, functions []*schemapb.FunctionSchema) (*schemapb.FunctionSchema, bool) {

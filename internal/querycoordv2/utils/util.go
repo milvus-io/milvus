@@ -31,13 +31,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func CheckNodeAvailable(nodeID int64, info *session.NodeInfo) error {
-	if info == nil {
-		return merr.WrapErrNodeOffline(nodeID)
-	}
-	return nil
-}
-
 // In a replica, a shard is available, if and only if:
 // 1. The leader is online
 // 2. All QueryNodes in the distribution are online
@@ -189,17 +182,6 @@ func GetShardLeadersWithChannelsAndReplicaFilter(
 	}
 
 	return ret, nil
-}
-
-func GetShardLeaders(ctx context.Context,
-	m *meta.Meta,
-	targetMgr meta.TargetManagerInterface,
-	dist *meta.DistributionManager,
-	nodeMgr *session.NodeManager,
-	collectionID int64,
-	withUnserviceableShards bool,
-) ([]*querypb.ShardLeadersList, error) {
-	return GetShardLeadersWithReplicaFilter(ctx, m, targetMgr, dist, nodeMgr, collectionID, withUnserviceableShards, nil)
 }
 
 func GetShardLeadersWithReplicaFilter(ctx context.Context,

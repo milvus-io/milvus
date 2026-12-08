@@ -560,20 +560,6 @@ func (s *Server) refreshCollection(ctx context.Context, collectionID int64) erro
 	return qvresource.Resource().Refresh(ctx, collectionID)
 }
 
-func (s *Server) isStoppingNode(ctx context.Context, nodeID int64) error {
-	isStopping, err := s.nodeMgr.IsStoppingNode(nodeID)
-	if err != nil {
-		mlog.Warn(ctx, "fail to check whether the node is stopping", mlog.Int64("node_id", nodeID), mlog.Err(err))
-		return err
-	}
-	if isStopping {
-		msg := fmt.Sprintf("failed to balance due to the source/destination node[%d] is stopping", nodeID)
-		mlog.Warn(ctx, msg)
-		return merr.WrapErrServiceUnavailable(msg)
-	}
-	return nil
-}
-
 func (s *Server) LoadBalance(ctx context.Context, req *querypb.LoadBalanceRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(s.State()); err != nil {
 		return merr.Status(err), nil
@@ -862,36 +848,7 @@ func (s *Server) DescribeResourceGroup(ctx context.Context, req *querypb.Describ
 		return resp, nil
 	}
 
-	loadedReplicas, outgoingNodes, incomingNodes := make(map[int64]int32), make(map[int64]int32), make(map[int64]int32)
-	if s.qviewsRuntime != nil {
-		loadedReplicas, outgoingNodes, incomingNodes = s.qviewsResourceGroupStats(req.GetResourceGroup())
-	} else {
-		replicasInRG := s.meta.GetByResourceGroup(ctx, req.GetResourceGroup())
-		for _, replica := range replicasInRG {
-			loadedReplicas[replica.GetCollectionID()]++
-			for _, node := range replica.GetRONodes() {
-				if !s.meta.ContainsNode(ctx, replica.GetResourceGroup(), node) {
-					outgoingNodes[replica.GetCollectionID()]++
-				}
-			}
-		}
-
-		collections := s.meta.GetAll(ctx)
-		for _, collection := range collections {
-			replicas := s.meta.GetByCollection(ctx, collection)
-
-			for _, replica := range replicas {
-				if replica.GetResourceGroup() == req.GetResourceGroup() {
-					continue
-				}
-				for _, node := range replica.GetRONodes() {
-					if s.meta.ContainsNode(ctx, req.GetResourceGroup(), node) {
-						incomingNodes[collection]++
-					}
-				}
-			}
-		}
-	}
+	loadedReplicas, outgoingNodes, incomingNodes := s.qviewsResourceGroupStats(req.GetResourceGroup())
 
 	nodes := make([]*commonpb.NodeInfo, 0, len(rg.GetNodes()))
 	for _, nodeID := range rg.GetNodes() {

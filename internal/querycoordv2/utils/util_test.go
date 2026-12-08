@@ -18,7 +18,6 @@ package utils
 
 import (
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
@@ -47,7 +46,6 @@ func (suite *UtilTestSuite) setNodeAvailable(nodes ...int64) {
 			Address:  "",
 			Hostname: "localhost",
 		})
-		nodeInfo.SetLastHeartbeat(time.Now())
 		suite.nodeMgr.Add(nodeInfo)
 	}
 }

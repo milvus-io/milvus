@@ -19,7 +19,6 @@ package utils
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -50,24 +49,4 @@ func MergeMetaSegmentIntoSegmentInfo(info *querypb.SegmentInfo, segments ...*met
 	for _, segment := range segments {
 		info.NodeIds = append(info.NodeIds, segment.Node)
 	}
-}
-
-func MergeDmChannelInfo(infos []*datapb.VchannelInfo) *meta.DmChannel {
-	var dmChannel *meta.DmChannel
-
-	for _, info := range infos {
-		if dmChannel == nil {
-			dmChannel = meta.DmChannelFromVChannel(info)
-			continue
-		}
-
-		if info.SeekPosition.GetTimestamp() < dmChannel.SeekPosition.GetTimestamp() {
-			dmChannel.SeekPosition = info.SeekPosition
-		}
-		dmChannel.DroppedSegmentIds = append(dmChannel.DroppedSegmentIds, info.DroppedSegmentIds...)
-		dmChannel.UnflushedSegmentIds = append(dmChannel.UnflushedSegmentIds, info.UnflushedSegmentIds...)
-		dmChannel.FlushedSegmentIds = append(dmChannel.FlushedSegmentIds, info.FlushedSegmentIds...)
-	}
-
-	return dmChannel
 }

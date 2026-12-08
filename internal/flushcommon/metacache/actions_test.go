@@ -81,22 +81,13 @@ func (s *SegmentActionSuite) TestActions() {
 	action(info)
 	s.Equal(state, info.State())
 
-	cp := &msgpb.MsgPosition{
-		MsgID:       []byte{1, 2, 3, 4},
-		ChannelName: "channel_1",
-		Timestamp:   20000,
-	}
-	action = UpdateCheckpoint(cp)
-	action(info)
-	s.Equal(cp, info.Checkpoint())
-
 	numOfRows := int64(2048)
 	action = UpdateNumOfRows(numOfRows)
 	action(info)
 	s.Equal(numOfRows, info.NumOfRows())
 
 	info = &SegmentInfo{}
-	actions := SegmentActions(UpdateState(state), UpdateCheckpoint(cp), UpdateNumOfRows(numOfRows),
+	actions := SegmentActions(UpdateState(state), UpdateNumOfRows(numOfRows),
 		UpdateBinlogs([]*datapb.FieldBinlog{
 			{
 				FieldID: 1,
@@ -124,7 +115,6 @@ func (s *SegmentActionSuite) TestActions() {
 	)
 	actions(info)
 	s.Equal(state, info.State())
-	s.Equal(cp, info.Checkpoint())
 	s.Equal(numOfRows, info.NumOfRows())
 	s.Equal(1, len(info.Binlogs()))
 	s.Equal(1, len(info.Statslogs()))
@@ -139,13 +129,6 @@ func (s *SegmentActionSuite) TestMergeActions() {
 	state := commonpb.SegmentState_Flushed
 	actions = append(actions, UpdateState(state))
 
-	cp := &msgpb.MsgPosition{
-		MsgID:       []byte{1, 2, 3, 4},
-		ChannelName: "channel_1",
-		Timestamp:   20000,
-	}
-	actions = append(actions, UpdateCheckpoint(cp))
-
 	numOfRows := int64(2048)
 	actions = append(actions, UpdateNumOfRows(numOfRows))
 
@@ -154,7 +137,6 @@ func (s *SegmentActionSuite) TestMergeActions() {
 
 	s.Equal(state, info.State())
 	s.Equal(numOfRows, info.NumOfRows())
-	s.Equal(cp, info.Checkpoint())
 }
 
 func TestActions(t *testing.T) {

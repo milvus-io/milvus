@@ -821,14 +821,6 @@ func getPartitionKeyFieldData(fieldSchema *schemapb.FieldSchema, insertMsg *msgs
 	return nil, merr.WrapErrParameterInvalidMsg("partition key not specify when insert")
 }
 
-func assignChannelsByNamespace(namespace string, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
-	if len(channelNames) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	channelID := typeutil.HashNamespace2Channels(namespace, channelNames)
-	return assignChannelsByChannel(channelID, channelNames, insertMsg), nil
-}
-
 // check whether insertMsg has all fields in schema
 func LackOfFieldsDataBySchema(schema *schemapb.CollectionSchema, fieldsData []*schemapb.FieldData, skipPkFieldCheck bool, skipDynamicFieldCheck bool) error {
 	log := mlog.With(mlog.String("collection", schema.GetName()))
@@ -1174,22 +1166,6 @@ func GetFunctionOutputFields(collSchema *schemapb.CollectionSchema) []string {
 		fields = append(fields, fSchema.OutputFieldNames...)
 	}
 	return fields
-}
-
-func assignChannelsByChannel(channelID uint32, channelNames []string, insertMsg *msgstream.InsertMsg) map[string][]int {
-	insertMsg.HashValues = make([]uint32, insertMsg.NumRows)
-	for i := range insertMsg.HashValues {
-		insertMsg.HashValues[i] = channelID
-	}
-
-	channelName := channelNames[channelID]
-	channel2RowOffsets := map[string][]int{
-		channelName: make([]int, 0, insertMsg.NRows()),
-	}
-	for i := range insertMsg.HashValues {
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], i)
-	}
-	return channel2RowOffsets
 }
 
 func hasDuplicates[T comparable](ids []T) bool {

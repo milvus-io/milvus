@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	"github.com/prometheus/client_golang/prometheus"
@@ -923,6 +924,14 @@ func checkPartitionInMemory(t *testing.T, ctx context.Context, proxy *Proxy, dbN
 	}
 
 	return false
+}
+
+func TestProxyInitRequiresSession(t *testing.T) {
+	defer mockey.Mock(sessionutil.NewSession).Return(nil).Build().UnPatch()
+	node := &Proxy{ctx: t.Context()}
+
+	require.ErrorIs(t, node.Init(), merr.ErrServiceNotReady)
+	require.Nil(t, node.sched)
 }
 
 func TestProxy(t *testing.T) {

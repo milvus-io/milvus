@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/rgpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -326,7 +327,7 @@ func TestShardLeaderReadinessByRG_DoesNotInheritCollectionWideGate(t *testing.T)
 	// The collection-wide view: fully loaded, shard served, no error.
 	require.EqualValues(t, 100, f.meta.CalculateLoadPercentage(ctx, 200),
 		"the fixture must reproduce the state in which the collection-wide gate passes")
-	shards, err := utils.GetShardLeaders(ctx, f.meta, f.targetMgr, f.dist, f.nodeMgr, 200, false)
+	shards, err := utils.GetShardLeadersWithReplicaFilter(ctx, f.meta, f.targetMgr, f.dist, f.nodeMgr, 200, false, nil)
 	require.NoError(t, err, "the native collection-wide path must admit this state")
 	require.Len(t, shards, 1)
 	require.Equal(t, []int64{20}, shards[0].GetNodeIds(),
@@ -714,7 +715,7 @@ func TestShardLeaderReadinessByRG_LeavesNativeShardLeadersUnchanged(t *testing.T
 	// not stable across calls. Compare it keyed by channel, or this test would
 	// fail on shuffling rather than on a behavior change.
 	nativeShards := func() map[string]*querypb.ShardLeadersList {
-		lists, err := utils.GetShardLeaders(ctx, f.meta, f.targetMgr, f.dist, f.nodeMgr, 1100, false)
+		lists, err := utils.GetShardLeadersWithReplicaFilter(ctx, f.meta, f.targetMgr, f.dist, f.nodeMgr, 1100, false, nil)
 		require.NoError(t, err)
 		byChannel := make(map[string]*querypb.ShardLeadersList, len(lists))
 		for _, list := range lists {
@@ -806,4 +807,31 @@ func TestShardLeaderReadinessByRG_UnscopedNeedsNoResourceManager(t *testing.T) {
 	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 	assert.False(t, scoped.Ready)
 	assert.Equal(t, utils.ShardLeadersReasonCoordinatorNotReady, scoped.Reason)
+}
+
+func putResourceGroup(t *testing.T, m *meta.Meta, rgName string) {
+	t.Helper()
+	if m.ContainResourceGroup(context.Background(), rgName) {
+		return
+	}
+	_, err := m.AddResourceGroup(context.Background(), rgName, &rgpb.ResourceGroupConfig{
+		Requests: &rgpb.ResourceGroupLimit{NodeNum: 0},
+		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 0},
+	})
+	require.NoError(t, err)
+}
+
+func seedFailedLoadCache(t *testing.T, collectionID int64, err error) {
+	t.Helper()
+	prev := meta.GlobalFailedLoadCache
+	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
+	meta.GlobalFailedLoadCache.Put(collectionID, err)
+	t.Cleanup(func() { meta.GlobalFailedLoadCache = prev })
+}
+
+func nilFailedLoadCache(t *testing.T) {
+	t.Helper()
+	prev := meta.GlobalFailedLoadCache
+	meta.GlobalFailedLoadCache = nil
+	t.Cleanup(func() { meta.GlobalFailedLoadCache = prev })
 }

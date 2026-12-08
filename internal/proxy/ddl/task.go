@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
@@ -1494,7 +1493,6 @@ type DropCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *commonpb.Status
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *DropCollectionTask) TraceCtx() context.Context {
@@ -1572,7 +1570,6 @@ type TruncateCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *milvuspb.TruncateCollectionResponse
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *TruncateCollectionTask) TraceCtx() context.Context {

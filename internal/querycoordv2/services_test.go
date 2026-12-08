@@ -57,7 +57,6 @@ import (
 	sbalance "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
@@ -107,8 +106,6 @@ type ServiceSuite struct {
 	broker    *meta.MockBroker
 	cluster   *session.MockCluster
 	nodeMgr   *session.NodeManager
-
-	proxyManager *proxyutil.MockProxyClientManager
 
 	// Test object
 	server *Server
@@ -206,9 +203,6 @@ func (suite *ServiceSuite) SetupSuite() {
 		meta.DefaultResourceGroupName: streamingNodes,
 	}))
 
-	suite.proxyManager = proxyutil.NewMockProxyClientManager(suite.T())
-	suite.proxyManager.EXPECT().InvalidateCollectionMetaCache(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	suite.proxyManager.EXPECT().InvalidateShardLeaderCache(mock.Anything, mock.Anything).Return(nil).Maybe()
 }
 
 func (suite *ServiceSuite) SetupTest() {
@@ -272,7 +266,6 @@ func (suite *ServiceSuite) SetupTest() {
 		cluster:             suite.cluster,
 		ctx:                 context.Background(),
 		metricsRequest:      metricsinfo.NewMetricsRequest(),
-		proxyClientManager:  suite.proxyManager,
 	}
 
 	suite.server.registerMetricsRequest()
@@ -630,6 +623,11 @@ func (suite *ServiceSuite) TestResourceGroup() {
 	suite.Equal(map[int64]int32{2: 1}, resp2.GetResourceGroup().GetNumIncomingNode())
 	suite.Equal(map[int64]int32{1: 1}, resp2.GetResourceGroup().GetNumOutgoingNode())
 
+	status, err := server.DropResourceGroup(ctx, &milvuspb.DropResourceGroupRequest{ResourceGroup: "rg11"})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(status), merr.ErrParameterInvalid)
+	suite.Contains(status.GetReason(), "collection 1 loaded")
+
 	dropRG := &milvuspb.DropResourceGroupRequest{
 		ResourceGroup: "rg1",
 	}
@@ -637,6 +635,11 @@ func (suite *ServiceSuite) TestResourceGroup() {
 	resp3, err := server.DropResourceGroup(ctx, dropRG)
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_Success, resp3.ErrorCode)
+
+	// Retrying a completed drop succeeds when the group is already gone.
+	status, err = server.DropResourceGroup(ctx, dropRG)
+	suite.Require().NoError(err)
+	suite.NoError(merr.Error(status))
 
 	resp4, err := server.ListResourceGroups(ctx, listRG)
 	suite.NoError(err)
@@ -1536,7 +1539,6 @@ func (suite *ServiceSuite) TestGetShardLeaders() {
 			CollectionID: collection,
 		}
 
-		suite.fetchHeartbeats(time.Now())
 		resp, err := server.GetShardLeaders(ctx, req)
 		suite.NoError(err)
 		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
@@ -1569,7 +1571,6 @@ func (suite *ServiceSuite) TestGetShardLeadersFailed() {
 		}
 
 		// Node offline
-		suite.fetchHeartbeats(time.Now())
 		for _, node := range suite.nodes {
 			suite.nodeMgr.Remove(node)
 		}
@@ -1590,7 +1591,6 @@ func (suite *ServiceSuite) TestGetShardLeadersFailed() {
 			suite.dist.ChannelDistManager.Update(node)
 		}
 		suite.updateChannelDistWithoutSegment(ctx, collection)
-		suite.fetchHeartbeats(time.Now())
 		resp, err = server.GetShardLeaders(ctx, req)
 		suite.NoError(err)
 		suite.Equal(commonpb.ErrorCode_NoReplicaAvailable, resp.GetStatus().GetErrorCode())
@@ -1629,7 +1629,6 @@ func (suite *ServiceSuite) TestGetShardLeadersWithUnserviceableShards() {
 		// Status=Loading, LoadPercentage=0, even though existing replicas still hold data.
 		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loading)
 		suite.updateChannelDist(ctx, collection)
-		suite.fetchHeartbeats(time.Now())
 
 		// Strict path (WithUnserviceableShards=false) still rejects as before.
 		strictReq := &querypb.GetShardLeadersRequest{CollectionID: collection}
@@ -1721,7 +1720,6 @@ func (suite *ServiceSuite) loadLegacyMetadata() {
 func (suite *ServiceSuite) loadAll() {
 	ctx := context.Background()
 	for _, collection := range suite.collections {
-		suite.expectLoadMetaRPCs()
 		suite.expectGetRecoverInfo(collection)
 		if suite.loadTypes[collection] == querypb.LoadType_LoadCollection {
 			req := &querypb.LoadCollectionRequest{
@@ -1845,11 +1843,6 @@ func (suite *ServiceSuite) expectGetRecoverInfo(collection int64) {
 			Return(nil, nil).
 			Maybe()
 	}
-}
-
-func (suite *ServiceSuite) expectLoadMetaRPCs() {
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).
-		Return(nil, nil).Maybe()
 }
 
 func (suite *ServiceSuite) getAllSegments(collection int64) []int64 {
@@ -1979,13 +1972,6 @@ func (suite *ServiceSuite) updateCollectionStatus(ctx context.Context, collectio
 			partition.Status = status
 			suite.meta.PutPartition(ctx, partition)
 		}
-	}
-}
-
-func (suite *ServiceSuite) fetchHeartbeats(time time.Time) {
-	for _, node := range suite.nodes {
-		node := suite.nodeMgr.Get(node)
-		node.SetLastHeartbeat(time)
 	}
 }
 

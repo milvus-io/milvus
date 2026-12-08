@@ -20,14 +20,12 @@ import (
 	"context"
 	"path/filepath"
 	"strconv"
-	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -303,83 +301,6 @@ func GetTimestamp(msg TsMsg) uint64 {
 type Factory interface {
 	NewMsgStream(ctx context.Context) (MsgStream, error)
 	NewTtMsgStream(ctx context.Context) (MsgStream, error)
-	NewMsgStreamDisposer(ctx context.Context) func([]string, string) error
 }
 
 // Filter and parse ts message for temporary stream
-type SimpleMsgDispatcher struct {
-	stream              MsgStream
-	unmarshalDispatcher UnmarshalDispatcher
-	filter              func(ConsumeMsg) bool
-	ch                  chan *MsgPack
-	chOnce              sync.Once
-
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-}
-
-func NewSimpleMsgDispatcher(stream MsgStream, filter func(ConsumeMsg) bool) *SimpleMsgDispatcher {
-	return &SimpleMsgDispatcher{
-		stream:              stream,
-		filter:              filter,
-		unmarshalDispatcher: stream.GetUnmarshalDispatcher(),
-		closeCh:             make(chan struct{}),
-	}
-}
-
-func (p *SimpleMsgDispatcher) filterAndParase() {
-	defer func() {
-		close(p.ch)
-		p.wg.Done()
-	}()
-	for {
-		select {
-		case <-p.closeCh:
-			return
-		case marshalPack, ok := <-p.stream.Chan():
-			if !ok {
-				mlog.Warn(context.TODO(), "dispatcher fail to read delta msg")
-				return
-			}
-
-			msgPack := &MsgPack{
-				BeginTs:        marshalPack.BeginTs,
-				EndTs:          marshalPack.EndTs,
-				Msgs:           make([]TsMsg, 0),
-				StartPositions: marshalPack.StartPositions,
-				EndPositions:   marshalPack.EndPositions,
-			}
-			for _, marshalMsg := range marshalPack.Msgs {
-				if !p.filter(marshalMsg) {
-					continue
-				}
-				// unmarshal message
-				msg, err := marshalMsg.Unmarshal(p.unmarshalDispatcher)
-				if err != nil {
-					mlog.Warn(context.TODO(), "unmarshal message failed, invalid message", mlog.Err(err))
-					continue
-				}
-				msgPack.Msgs = append(msgPack.Msgs, msg)
-			}
-			p.ch <- msgPack
-		}
-	}
-}
-
-func (p *SimpleMsgDispatcher) Chan() chan *MsgPack {
-	p.chOnce.Do(func() {
-		p.ch = make(chan *MsgPack, paramtable.Get().MQCfg.ReceiveBufSize.GetAsInt64())
-		p.wg.Add(1)
-		go p.filterAndParase()
-	})
-	return p.ch
-}
-
-func (p *SimpleMsgDispatcher) Close() {
-	p.closeOnce.Do(func() {
-		p.stream.Close()
-		close(p.closeCh)
-		p.wg.Wait()
-	})
-}

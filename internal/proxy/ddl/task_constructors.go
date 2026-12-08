@@ -100,7 +100,6 @@ func NewDropCollectionTask(ctx context.Context, node taskmodel.TaskNode, request
 		Condition:             NewTaskCondition(ctx),
 		DropCollectionRequest: request,
 		mixCoord:              node.MixCoord(),
-		chMgr:                 node.ChMgr(),
 	}
 }
 
@@ -112,7 +111,6 @@ func NewTruncateCollectionTask(ctx context.Context, node taskmodel.TaskNode, req
 		Condition:                 NewTaskCondition(ctx),
 		TruncateCollectionRequest: request,
 		mixCoord:                  node.MixCoord(),
-		chMgr:                     node.ChMgr(),
 	}
 }
 
@@ -440,7 +438,6 @@ func NewFlushTask(ctx context.Context, node taskmodel.TaskNode, request *milvusp
 		Condition:    NewTaskCondition(ctx),
 		FlushRequest: request,
 		mixCoord:     node.MixCoord(),
-		chMgr:        node.ChMgr(),
 	}
 }
 

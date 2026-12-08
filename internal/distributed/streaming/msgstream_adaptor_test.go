@@ -32,15 +32,6 @@ func TestDelegatorMsgstreamFactory(t *testing.T) {
 		}
 	})
 
-	// Test NewMsgStreamDisposer
-	t.Run("NewMsgStreamDisposer", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Errorf("NewMsgStreamDisposer should panic but did not")
-			}
-		}()
-		_ = factory.NewMsgStreamDisposer(context.Background())
-	})
 }
 
 func TestDelegatorMsgstreamAdaptor(t *testing.T) {

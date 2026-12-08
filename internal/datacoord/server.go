@@ -547,7 +547,6 @@ func (s *Server) startDataCoord() {
 	// (snapshot restore pre-registration, V2 import segment allocation).
 	s.importInspector.Reload()
 	s.startServerLoop()
-	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy
 	// DataCoord; starting it earlier could skip that round as not ready.
@@ -563,8 +562,6 @@ func (s *Server) GetServerID() int64 {
 	}
 	return paramtable.GetNodeID()
 }
-
-func (s *Server) afterStart() {}
 
 func (s *Server) initCluster() error {
 	if s.nodeManager == nil {
@@ -1242,25 +1239,6 @@ func (s *Server) startTaskScheduler() {
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
-}
-
-func (s *Server) getFlushableSegmentsInfo(ctx context.Context, flushableIDs []int64) []*meta.SegmentInfo {
-	res := make([]*meta.SegmentInfo, 0, len(flushableIDs))
-	for _, id := range flushableIDs {
-		sinfo := s.meta.GetHealthySegment(ctx, id)
-		if sinfo == nil {
-			mlog.Error(ctx, "get segment from meta error", mlog.Int64("id", id))
-			continue
-		}
-		res = append(res, sinfo)
-	}
-	return res
-}
-
-func (s *Server) setLastFlushTime(segments []*meta.SegmentInfo) {
-	for _, sinfo := range segments {
-		s.meta.SetLastFlushTime(sinfo.GetID(), time.Now())
-	}
 }
 
 // start a goroutine wto watch services
