@@ -2735,11 +2735,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
 	}
-	status := finishRequest(ctx, entry, rsp.GetStatus())
-	if rsp != nil {
-		rsp.Status = status
-		reportSearchUsage(ctx, reporter, usage, rsp, hookutil.OpTypeSearch, request.GetDbName())
-	}
+	finishSearchRequest(ctx, entry, rsp, reporter, usage, hookutil.OpTypeSearch, request.GetDbName())
 	return rsp, nil
 }
 
@@ -3001,11 +2997,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
 	}
-	status := finishRequest(ctx, entry, rsp.GetStatus())
-	if rsp != nil {
-		rsp.Status = status
-		reportSearchUsage(ctx, reporter, usage, rsp, hookutil.OpTypeHybridSearch, request.GetDbName())
-	}
+	finishSearchRequest(ctx, entry, rsp, reporter, usage, hookutil.OpTypeHybridSearch, request.GetDbName())
 	return rsp, nil
 }
 

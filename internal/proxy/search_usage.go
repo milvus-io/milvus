@@ -21,6 +21,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
@@ -29,25 +30,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func reportSearchUsage(ctx context.Context, reporter hook.Extension, usage *querymeter.SearchUsage, result *milvuspb.SearchResults, op, db string) {
+func finishSearchRequest(ctx context.Context, entry *reqregistry.Entry, result *milvuspb.SearchResults, reporter hook.Extension, usage *querymeter.SearchUsage, op, db string) {
+	if result == nil {
+		finishRequest(ctx, entry, nil)
+		return
+	}
+	var bytes int64
+	if usage != nil && merr.Ok(result.GetStatus()) {
+		var err error
+		bytes, err = searchUsageBytes(ctx, usage, result)
+		if err != nil {
+			result.Status = merr.Status(err)
+		}
+	}
+
+	result.Status = finishRequest(ctx, entry, result.GetStatus())
 	if usage == nil || !merr.Ok(result.GetStatus()) {
 		return
 	}
+	user := GetCurUserFromContextOrDefault(ctx)
 	if err := ctx.Err(); err != nil {
 		result.Status = merr.Status(err)
 		return
 	}
-	returned, err := storage.LogicalSearchResultBytes(result.GetResults(), usage.ResultSchema())
-	if err != nil {
-		result.Status = merr.Status(err)
-		return
-	}
-	bytes, err := usage.Bytes(returned)
-	if err != nil {
-		result.Status = merr.Status(err)
-		return
-	}
-	user := GetCurUserFromContextOrDefault(ctx)
 	value := reporter.Report(map[string]any{
 		hookutil.OpTypeKey:   op,
 		hookutil.DatabaseKey: db,
@@ -56,4 +61,15 @@ func reportSearchUsage(ctx context.Context, reporter hook.Extension, usage *quer
 	})
 	SetReportValue(result.GetStatus(), value)
 	metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, user).Add(float64(value))
+}
+
+func searchUsageBytes(ctx context.Context, usage *querymeter.SearchUsage, result *milvuspb.SearchResults) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	returned, err := storage.LogicalSearchResultBytes(result.GetResults(), usage.ResultSchema())
+	if err != nil {
+		return 0, err
+	}
+	return usage.Bytes(returned)
 }
