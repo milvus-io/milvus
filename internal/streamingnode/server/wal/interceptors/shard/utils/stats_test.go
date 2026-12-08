@@ -151,3 +151,39 @@ func TestOversizeAlloc(t *testing.T) {
 	assert.True(t, stat.IsEmpty())
 	assert.False(t, stat.ShouldBeSealed())
 }
+
+// A message with more rows than the row limit is accepted by an empty segment,
+// which is sealed right after; a segment that already holds rows rejects it.
+func TestAllocRowsOverRowLimit(t *testing.T) {
+	now := time.Now()
+	newStat := func() *SegmentStats {
+		return &SegmentStats{MaxRows: 100, MaxBinarySize: 400, CreateTime: now, LastModifiedTime: now}
+	}
+
+	stat := newStat()
+	assert.True(t, stat.AllocRows(ModifiedMetrics{Rows: 130, BinarySize: 200}))
+	assert.Equal(t, uint64(130), stat.Modified.Rows)
+	assert.True(t, stat.ShouldBeSealed())
+	assert.False(t, stat.AllocRows(ModifiedMetrics{Rows: 1, BinarySize: 1}))
+	assert.Equal(t, uint64(130), stat.Modified.Rows)
+
+	// Rebuilt from the persisted stat (ReachLimit is runtime only), the segment
+	// has no rows left to assign and is sealed on the next allocation.
+	recovered := &SegmentStats{Modified: stat.Modified, MaxRows: 100, MaxBinarySize: 400}
+	assert.Equal(t, uint64(0), recovered.RowsCanBeAssign())
+	assert.False(t, recovered.AllocRows(ModifiedMetrics{Rows: 1, BinarySize: 1}))
+	assert.True(t, recovered.ShouldBeSealed())
+
+	// The byte limit stays hard on an empty segment.
+	stat = newStat()
+	assert.False(t, stat.AllocRows(ModifiedMetrics{Rows: 130, BinarySize: 401}))
+	assert.True(t, stat.IsEmpty())
+	assert.False(t, stat.ShouldBeSealed())
+
+	// A segment with rows does not take a message that crosses the row limit.
+	stat = newStat()
+	assert.True(t, stat.AllocRows(ModifiedMetrics{Rows: 10, BinarySize: 10}))
+	assert.False(t, stat.AllocRows(ModifiedMetrics{Rows: 130, BinarySize: 200}))
+	assert.Equal(t, uint64(10), stat.Modified.Rows)
+	assert.True(t, stat.ShouldBeSealed())
+}

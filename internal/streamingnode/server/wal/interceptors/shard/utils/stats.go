@@ -105,6 +105,16 @@ func NewProtoFromSegmentStat(stat *SegmentStats) *streamingpb.SegmentAssignmentS
 // AllocRows alloc space of rows on current segment.
 // Return true if the segment is assigned.
 func (s *SegmentStats) AllocRows(m ModifiedMetrics) bool {
+	if s.Modified.Rows == 0 && m.BinarySize <= s.BinaryCanBeAssign() && m.Rows > s.RowsCanBeAssign() {
+		// One message of narrow rows can carry more rows than the row limit
+		// (dataCoord.segment.maxRows), and a message cannot be split here. An
+		// empty segment accepts it and is sealed right after; rejecting it
+		// would fail the insert on every retry. The byte limit stays hard.
+		s.ReachLimit = true
+		s.Modified.Collect(m)
+		s.LastModifiedTime = time.Now()
+		return true
+	}
 	if m.BinarySize > s.BinaryCanBeAssign() || m.Rows > s.RowsCanBeAssign() {
 		if s.Modified.BinarySize > 0 {
 			// if the binary size is not empty, it means the segment cannot hold more data, mark it as reach limit.
@@ -142,6 +152,14 @@ func (s *SegmentStats) BinaryCanBeAssign() uint64 {
 
 // RowsCanBeAssign returns the capacity of rows can be inserted.
 func (s *SegmentStats) RowsCanBeAssign() uint64 {
+	if s.MaxRows == 0 {
+		// A stat built without a row limit.
+		return math.MaxUint64
+	}
+	if s.Modified.Rows >= s.MaxRows {
+		// A segment can hold more rows than the limit, see AllocRows.
+		return 0
+	}
 	return s.MaxRows - s.Modified.Rows
 }
 
