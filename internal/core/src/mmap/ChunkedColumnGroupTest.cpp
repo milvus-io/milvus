@@ -167,6 +167,44 @@ class ChunkedColumnGroupTest : public ::testing::Test {
     std::shared_ptr<Chunk> string_chunk;
 };
 
+TEST_F(ChunkedColumnGroupTest, EagerWarmupPreservesLoadContext) {
+    class ObservingTranslator : public TestGroupChunkTranslator {
+     public:
+        using TestGroupChunkTranslator::TestGroupChunkTranslator;
+        OpContext* observed = nullptr;
+
+        std::vector<std::pair<cid_t, std::unique_ptr<GroupChunk>>>
+        get_cells(OpContext* ctx, const std::vector<cid_t>& cids) override {
+            observed = ctx;
+            return TestGroupChunkTranslator::get_cells(ctx, cids);
+        }
+    };
+    std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
+    chunks[FieldId(1)] = int64_chunk;
+    std::vector<std::unique_ptr<GroupChunk>> groups;
+    groups.push_back(std::make_unique<GroupChunk>(chunks));
+    auto translator = std::make_unique<ObservingTranslator>(
+        1, std::vector<int64_t>{5}, "eager-warmup-context", std::move(groups));
+    translator->meta()->cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    auto* observer = translator.get();
+    OpContext ctx;
+    ChunkedColumnGroup group(std::move(translator), &ctx);
+    ASSERT_EQ(observer->observed, &ctx);
+    EXPECT_EQ(observer->observed->sequence_id, ctx.sequence_id);
+    EXPECT_EQ(group.NumRows(), 5);
+}
+
+TEST_F(ChunkedColumnGroupTest, EagerWarmupHonorsPreCancelledContext) {
+    folly::CancellationSource cancellation;
+    cancellation.requestCancellation();
+    OpContext ctx(cancellation.getToken());
+    auto translator = MakeGroupTranslator("eager-warmup-cancelled");
+    translator->meta()->cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    EXPECT_THROW(ChunkedColumnGroup(std::move(translator), &ctx), SegcoreError);
+}
+
 TEST_F(ChunkedColumnGroupTest, GroupChunk) {
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
     chunks[FieldId(1)] = int64_chunk;
@@ -456,10 +494,10 @@ TEST_F(ChunkedColumnGroupTest, DeferredScanPassesContextAndAllowsRetry) {
                 op_ctx, 1, "DeferredScanPassesContextAndAllowsRetry");
             return MakeGroupTranslator("deferred-scan-cancellation-retry");
         });
-    std::shared_ptr<ChunkedColumnInterface> column =
+    std::shared_ptr<ColumnInterface> column =
         std::make_shared<ProxyChunkColumn>(group, FieldId(1), int64_field_meta);
-    const auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        1, ChunkedColumnInterface::TargetType::Int64);
+    const auto options = ColumnInterface::ScanOptions::ForData(
+        1, ColumnInterface::TargetType::Int64);
 
     folly::CancellationSource pre_cancelled;
     pre_cancelled.requestCancellation();
@@ -482,9 +520,9 @@ TEST_F(ChunkedColumnGroupTest, DeferredScanPassesContextAndAllowsRetry) {
     EXPECT_EQ(factory_calls, 2);
     EXPECT_EQ(cursor->Position(), 1);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        5, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
     ASSERT_EQ(batch.size, 4);
     const auto* values = batch.values.data_as<int64_t>();
@@ -493,7 +531,7 @@ TEST_F(ChunkedColumnGroupTest, DeferredScanPassesContextAndAllowsRetry) {
     }
     EXPECT_EQ(cursor->Position(), 5);
     EXPECT_FALSE(cursor->Next(
-        5, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(factory_calls, 2);
 }
 
@@ -508,13 +546,13 @@ TEST_F(ChunkedColumnGroupTest, DeferredTakePassesContextAndAllowsRetry) {
                 op_ctx, 1, "DeferredTakePassesContextAndAllowsRetry");
             return MakeGroupTranslator("deferred-take-cancellation-retry");
         });
-    std::shared_ptr<ChunkedColumnInterface> column =
+    std::shared_ptr<ColumnInterface> column =
         std::make_shared<ProxyChunkColumn>(group, FieldId(1), int64_field_meta);
     const std::vector<int64_t> offsets{4, 1, 4, 0};
-    const ChunkedColumnInterface::TakeOptions options{
-        ChunkedColumnInterface::OffsetView::From(
-            offsets.data(), static_cast<int64_t>(offsets.size())),
-        ChunkedColumnInterface::TargetType::Int64};
+    const ColumnInterface::TakeOptions options{
+        ColumnInterface::OffsetView::From(offsets.data(),
+                                          static_cast<int64_t>(offsets.size())),
+        ColumnInterface::TargetType::Int64};
 
     folly::CancellationSource pre_cancelled;
     pre_cancelled.requestCancellation();

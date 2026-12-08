@@ -88,6 +88,13 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	}
 	if plan.HasField() {
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			// Admission markers belong to the prepared WAL schema. Keep the
+			// request reusable when later validation or broadcasting fails.
+			plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
+			schema := coll.ToCollectionSchemaPB()
+			if typeutil.IsExternalCollection(schema) && !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+				return merr.WrapErrParameterInvalidMsg("external collection %s does not support adding struct sub-fields", coll.Name)
+			}
 			if err := prepareAlterSchemaAddStructSubField(coll, plan); err != nil {
 				return err
 			}
@@ -128,6 +135,13 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 	schema, properties, err := buildAlterSchemaAddSchema(coll, plan)
 	if err != nil {
 		return err
+	}
+	if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+		if err := alignMilvusTableAddedStructFields(ctx, coll, schema); err != nil {
+			return err
+		}
+		properties = updateMaxFieldIDProperty(properties, maxAssignedFieldIDFromSchema(schema))
+		schema.Properties = properties
 	}
 	if err := validateSchemaEvolution(coll, schema); err != nil {
 		return err
@@ -360,17 +374,30 @@ func prepareAlterSchemaAddStructSubField(coll *model.Collection, plan *schemauti
 	if err := schemautil.FillAddedStructSubFieldMaxCapacity(model.MarshalStructArrayFieldModel(parent), field); err != nil {
 		return err
 	}
-	if err := validateAddedStructSubFieldProperties(originalName, field); err != nil {
+	validationField := field
+	if typeutil.NewStorageColumnResolver(coll.ToCollectionSchemaPB()).IsMilvusTable() {
+		parentExt := parent.ExternalField
+		if parentExt == "" {
+			parentExt = parent.Name
+		}
+		if field.GetExternalField() == "" {
+			field.ExternalField = storedRootStructSubFieldName(parentExt, originalName)
+		}
+		validationField = typeutil.Clone(field)
+		validationField.ExternalField = ""
+	}
+	if err := validateAddedStructSubFieldProperties(originalName, validationField); err != nil {
 		return err
 	}
-	if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
 		return err
 	}
 	// Only the added sub-field: stored siblings may carry these params from an
 	// earlier version, so the merged struct below is not checked for them.
-	if err := schemautil.RejectStructSubFieldTextMatch(field); err != nil {
+	if err := schemautil.ValidateStructSubFieldTextMatch(field); err != nil {
 		return err
 	}
+	schemautil.MarkStructSubFieldTextMatch(field)
 	// Segments written before this add have no column for the new sub-field;
 	// the marker keeps it from becoming the only remaining sub-field, which
 	// would leave those segments without a stored sibling (see

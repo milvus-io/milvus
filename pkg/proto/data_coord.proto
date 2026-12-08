@@ -32,6 +32,7 @@ enum SegmentLevel {
 }
 
 service DataCoord {
+  rpc GetDataViewRetention(GetDataViewRetentionRequest) returns (GetDataViewRetentionResponse) {}
   rpc GetStreamingNodeQueryViewResources(GetStreamingNodeQueryViewResourcesRequest) returns (GetStreamingNodeQueryViewResourcesResponse) {}
   rpc Flush(FlushRequest) returns (FlushResponse) {}
   // FlushAll flushes all data in the cluster.
@@ -305,12 +306,16 @@ message GetSegmentInfoRequest {
   common.MsgBase base = 1;
   repeated int64 segmentIDs = 2;
   bool includeUnHealthy =3;
+  // A nonzero collection ID requests the index resource projection for preflight checks.
+  int64 index_resource_collection_id = 4;
 }
 
 message GetSegmentInfoResponse {
   common.Status status = 1;
   repeated SegmentInfo infos = 2;
   map<string, msg.MsgPosition> channel_checkpoint = 3;
+  // An entry, including an empty one, replaces GetIndexInfos for estimation.
+  map<int64, index.SegmentInfo> index_resource_info = 4;
 }
 
 message GetInsertBinlogPathsRequest {
@@ -517,6 +522,8 @@ message SegmentIndexSummary {
   int32 vector_engine_version = 8;
   int32 scalar_engine_version = 9;
   string index_type = 10;
+  optional int64 num_rows = 11;
+  index.IndexEncryptionState encryption_state = 12;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -1396,6 +1403,7 @@ message VectorScalarIndexInfo {
   index.IndexStorePathVersion index_store_path_version = 10;
   string index_type = 11;
   optional uint64 mem_size = 12;  // Estimated memory size, independent of index_size.
+  index.IndexEncryptionState encryption_state = 13;
 }
 
 // CopySegmentResult contains the complete result of a copy segment operation
@@ -1424,7 +1432,9 @@ message CopySegmentResult {
 
   // Present on workers that rewrote (or proved empty) the copied manifest's
   // index section. The build IDs are the entries actually published there.
-  // Absence identifies an older worker and requires DataCoord read-back.
+  // Absence identifies an older worker and requires target-manifest readback.
+  // Nonempty acknowledged index sections also require readback; only an
+  // explicitly acknowledged empty section can skip it.
   optional bool manifest_index_rewritten = 11;
   repeated int64 manifest_index_build_ids = 12;
   FieldLogicalSizes field_logical_sizes = 13;
@@ -2213,6 +2223,9 @@ message SnapshotMetadata {
   repeated int64 segment_ids = 7;
   repeated int64 build_ids = 8;
   SnapshotLayout layout = 9;
+  // Build IDs not represented in the snapshot's file records resolve from the
+  // exact StorageV3 manifests selected at capture time.
+  bool index_files_from_manifest = 10;
 }
 
 message RestoreSnapshotInfo {
@@ -2386,7 +2399,7 @@ enum ExportSnapshotJobState {
   ExportSnapshotJobPublishing = 5;
 }
 
-// ExportSnapshotJob is the constant-size durable record owned by DataCoord.
+// ExportSnapshotJob stores frozen inputs and publication state, never file lists.
 // external_spec is retained only while the job is non-terminal.
 message ExportSnapshotJob {
   int64 job_id = 1;
@@ -2411,6 +2424,10 @@ message ExportSnapshotJob {
   string snapshot_metadata_uri = 20;
   int64 pin_id = 21;
   int64 total_bytes = 22;
+  SnapshotExportCopyRequest copy_request = 23;
+  bool copy_plan_complete = 24;
+  int64 copy_segment_count = 25;
+  int64 copy_segments_per_task = 26;
 }
 
 message ExportSnapshotJobInfo {
@@ -2485,4 +2502,61 @@ message SnapshotSummary {
   // Same Milvus timestamp and semantics as DescribeSnapshot.create_ts.
   int64 create_ts = 2;
   string description = 3;
+}
+
+// Supplies per-VChannel Summary retention from the oldest retained DataView of each
+// collection. A missing shard is not permission to release its history.
+message GetDataViewRetentionRequest {
+  common.MsgBase base = 1;
+  string pchannel = 2;
+}
+
+message GetDataViewRetentionResponse {
+  common.Status status = 1;
+  // Parallel arrays: entry i identifies one shard on the requested PChannel.
+  // Missing channels keep their local retention; omission never permits GC.
+  repeated int64 collection_ids = 2 [packed = true];
+  repeated uint32 vchannel_indices = 3 [packed = true];
+  repeated uint64 transform_start_after_timeticks = 4 [packed = true];
+}
+
+// One durable segment-range copy task. Results persist only at completion.
+message SnapshotExportCopyTask {
+  int64 task_id = 1;
+  int64 node_id = 2;
+  int64 segment_start = 3;
+  int64 segment_end = 4;
+  SnapshotExportCopyResponse result = 5;
+  bool retired = 6;
+}
+
+message SnapshotExportCopyRequest {
+  string cluster_id = 1;
+  int64 job_id = 2;
+  int64 task_id = 3;
+  uint64 deadline_time = 4;
+  index.StorageConfig source_storage_config = 5;
+  string target_uri = 6; // UUID-namespaced job root, shared by all range tasks.
+  string external_spec = 7;
+  string snapshot_metadata_path = 8;
+  int64 snapshot_id = 9;
+  int64 collection_id = 10;
+  int64 segment_start = 11;
+  int64 segment_end = 12;
+  // Scheduler weight frozen by DataCoord; zero defaults to one slot.
+  int64 task_slot = 13;
+}
+
+message SnapshotExportCopyResponse {
+  common.Status status = 1;
+  int64 task_id = 2;
+  ImportTaskStateV2 state = 3;
+  string reason = 4;
+  int64 copied_files = 5;
+  int64 copied_bytes = 6;
+  int64 total_files = 7;
+  // BuildIDs accounted for by this shard when exporting a summary-mode snapshot.
+  repeated int64 resolved_build_ids = 8;
+  // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
+  repeated int64 retired_build_ids = 9;
 }

@@ -1810,6 +1810,52 @@ func TestCreateCollectionTask(t *testing.T) {
 	})
 }
 
+func TestCreateCollectionTaskMilvusTableStruct(t *testing.T) {
+	ctx := context.Background()
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Array, schemapb.DataType_ArrayOfVector} {
+		for _, elementNullable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/element_nullable=%t", dataType, elementNullable), func(t *testing.T) {
+				elementType := schemapb.DataType_Int64
+				params := []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}
+				if dataType == schemapb.DataType_ArrayOfVector {
+					elementType = schemapb.DataType_FloatVector
+					params = append(params, &commonpb.KeyValuePair{Key: common.DimKey, Value: "8"})
+				}
+				schema := &schemapb.CollectionSchema{
+					Name: "milvus_table_struct", ExternalSource: "s3://bucket/snapshot.json",
+					ExternalSpec: `{"format":"milvus-table","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+					Fields: []*schemapb.FieldSchema{
+						{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "pk"},
+						{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}},
+					},
+					StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+						Name: "items", ExternalField: "items", Nullable: true,
+						Fields: []*schemapb.FieldSchema{{
+							Name: "value", DataType: dataType, ElementType: elementType,
+							ElementNullable: elementNullable, TypeParams: params,
+						}},
+					}},
+				}
+				encoded, err := proto.Marshal(schema)
+				require.NoError(t, err)
+				task := &CreateCollectionTask{
+					ctx: ctx, Condition: NewTaskCondition(ctx),
+					CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: schema.Name, Schema: encoded, ShardsNum: 1},
+				}
+				require.NoError(t, task.OnEnqueue())
+				require.NoError(t, task.PreExecute(ctx))
+				resolved := &schemapb.CollectionSchema{}
+				require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+				child := resolved.StructArrayFields[0].Fields[0]
+				require.Equal(t, "items[value]", child.Name)
+				require.Equal(t, "items[value]", child.ExternalField)
+				require.Equal(t, elementNullable, child.ElementNullable)
+				require.True(t, child.Nullable)
+			})
+		}
+	}
+}
+
 func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 	mix := NewMixCoordMock()
 	ctx := context.Background()
@@ -2004,12 +2050,13 @@ func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("struct field forbidden", func(t *testing.T) {
+	t.Run("struct field supported", func(t *testing.T) {
 		schema := buildExternalSchema()
 		schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{
 			{
-				FieldID: 3,
-				Name:    "struct_array_field",
+				FieldID:       3,
+				Name:          "struct_array_field",
+				ExternalField: "struct_array_field",
 				Fields: []*schemapb.FieldSchema{
 					{
 						FieldID:     4,
@@ -2025,7 +2072,10 @@ func TestCreateCollectionTaskExternalCollection(t *testing.T) {
 		}
 		task.Schema = marshal(schema)
 		err := task.PreExecute(ctx)
-		assert.Error(t, err)
+		require.NoError(t, err)
+		resolved := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+		require.Equal(t, "struct_array_field[nested_array]", resolved.GetStructArrayFields()[0].GetFields()[0].GetExternalField())
 	})
 }
 
@@ -6221,7 +6271,7 @@ func TestCreateCollectionTaskRejectsStructSubFieldTextMatch(t *testing.T) {
 			mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{}, nil).Maybe()
 			collectionName := "TestCreateCollectionTaskRejectsStructSubFieldTextMatch" + funcutil.GenRandomStr()
 			schema := constructCollectionSchemaWithStructArrayField(collectionName, testStructArrayField, false)
-			schema.StructArrayFields[0].Fields[0].TypeParams = append(schema.StructArrayFields[0].Fields[0].TypeParams,
+			schema.StructArrayFields[0].Fields[1].TypeParams = append(schema.StructArrayFields[0].Fields[1].TypeParams,
 				&commonpb.KeyValuePair{Key: key, Value: "true"})
 			marshaledSchema, err := proto.Marshal(schema)
 			require.NoError(t, err)
@@ -6240,9 +6290,53 @@ func TestCreateCollectionTaskRejectsStructSubFieldTextMatch(t *testing.T) {
 			require.NoError(t, task.OnEnqueue())
 			err = task.PreExecute(ctx)
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, key+" is not supported on struct sub-field sub_text_array")
+			require.ErrorContains(t, err, key+" is not supported on struct sub-field sub_int_array")
 		})
 	}
+}
+
+func TestProxyStructTextMatchParamAdmission(t *testing.T) {
+	field := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
+	}
+	require.ErrorContains(t, ValidateField(field, &schemapb.CollectionSchema{}), "is reserved")
+	parent := &schemapb.StructArrayFieldSchema{Name: "reviews", Fields: []*schemapb.FieldSchema{field}}
+	require.ErrorContains(t, validateAddStructSubFieldProperties(parent), "is reserved")
+
+	// RejectStructSubFieldOriginParams still rejects provenance while
+	// ValidateStructSubFieldTextMatchMarker allows ArrayTextMatchKey="true" on
+	// VarChar struct children when enable_analyzer=true.
+	require.NoError(t, schemautil.RejectStructSubFieldOriginParams(field))
+	require.NoError(t, schemautil.ValidateStructSubFieldTextMatchMarker(field))
+
+	withoutAnalyzer := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+	}
+	err := schemautil.ValidateStructSubFieldTextMatchMarker(withoutAnalyzer)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+	disabledAnalyzer := &schemapb.FieldSchema{
+		Name: "body", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "false"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+		},
+	}
+	err = schemautil.ValidateStructSubFieldTextMatchMarker(disabledAnalyzer)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+	bad := &schemapb.FieldSchema{
+		Name: "count", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}},
+	}
+	require.ErrorContains(t, schemautil.ValidateStructSubFieldTextMatchMarker(bad), common.ArrayTextMatchKey)
 }
 
 // TestCreateCollectionTaskPreserveFieldIDs pins the proxy side of the
@@ -6446,14 +6540,91 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrFieldInvalidName)
 	})
 
-	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
-		t.Run(key+" on a stored sub-field", func(t *testing.T) {
-			schema := baseSchema()
-			sub := schema.GetStructArrayFields()[0].GetFields()[0]
-			sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: key, Value: "true"})
-			require.NoError(t, newTask(t, schema, preserve).PreExecute(ctx))
+	t.Run("preserve_field_ids keeps marked child and leaves unmarked legacy child unmarked", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		task := newTask(t, schema, preserve)
+		require.NoError(t, task.PreExecute(ctx))
+		forwarded := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
+		require.True(t, typeutil.IsTextMatchEnabled(forwarded.GetStructArrayFields()[0].GetFields()[0]))
+
+		unmarked := baseSchema()
+		unmarkedSub := unmarked.GetStructArrayFields()[0].GetFields()[0]
+		unmarkedSub.TypeParams = append(unmarkedSub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		unmarkedTask := newTask(t, unmarked, preserve)
+		require.NoError(t, unmarkedTask.PreExecute(ctx))
+		forwardedUnmarked := &schemapb.CollectionSchema{}
+		require.NoError(t, proto.Unmarshal(unmarkedTask.Schema, forwardedUnmarked))
+		require.False(t, typeutil.IsTextMatchEnabled(forwardedUnmarked.GetStructArrayFields()[0].GetFields()[0]))
+	})
+
+	t.Run("preserve_field_ids rejects invalid marked sub-field", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "requires enable_analyzer")
+	})
+
+	for _, tc := range []struct {
+		name       string
+		properties []*commonpb.KeyValuePair
+	}{
+		{name: "public create", properties: nil},
+		{name: "preserve_field_ids=true", properties: preserve},
+	} {
+		t.Run(tc.name+" rejects ArrayTextMatchKey without enable_analyzer=true", func(t *testing.T) {
+			noAnalyzer := constructCollectionSchemaWithStructArrayField("TestMarkerNoAnalyzer"+funcutil.GenRandomStr(), testStructArrayField, false)
+			sub := noAnalyzer.GetStructArrayFields()[0].GetFields()[0]
+			sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+			err := newTask(t, noAnalyzer, tc.properties).PreExecute(ctx)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+			disabled := constructCollectionSchemaWithStructArrayField("TestMarkerDisabledAnalyzer"+funcutil.GenRandomStr(), testStructArrayField, false)
+			disabledSub := disabled.GetStructArrayFields()[0].GetFields()[0]
+			disabledSub.TypeParams = append(disabledSub.TypeParams,
+				&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "false"},
+				&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+			err = newTask(t, disabled, tc.properties).PreExecute(ctx)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
 		})
 	}
+
+	t.Run("public create accepts ArrayTextMatchKey on VarChar child and still rejects StructSubFieldAddedKey", func(t *testing.T) {
+		schema := constructCollectionSchemaWithStructArrayField("TestPublicMarker"+funcutil.GenRandomStr(), testStructArrayField, false)
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		require.NoError(t, newTask(t, schema, nil).PreExecute(ctx))
+
+		originSchema := constructCollectionSchemaWithStructArrayField("TestPublicOrigin"+funcutil.GenRandomStr(), testStructArrayField, false)
+		originSub := originSchema.GetStructArrayFields()[0].GetFields()[0]
+		originSub.TypeParams = append(originSub.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+		err := newTask(t, originSchema, nil).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.StructSubFieldAddedKey)
+	})
+
+	t.Run("legacy enable_match without enable_analyzer allowed under preserve_field_ids", func(t *testing.T) {
+		schema := baseSchema()
+		sub := schema.GetStructArrayFields()[0].GetFields()[0]
+		sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, newTask(t, schema, preserve).PreExecute(ctx))
+	})
 }
 
 // TestCreateCollectionTaskWithStructArrayField tests creating collections with StructArrayField
@@ -6467,8 +6638,12 @@ func TestCreateCollectionTaskWithStructArrayField(t *testing.T) {
 	dbName := ""
 	collectionName := prefix + funcutil.GenRandomStr()
 
-	// Test with StructArrayField
+	// Enable text matching on the VarChar child before its name is canonicalized.
 	schema := constructCollectionSchemaWithStructArrayField(collectionName, testStructArrayField, false)
+	text := schema.StructArrayFields[0].Fields[0]
+	text.TypeParams = append(text.TypeParams,
+		&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+		&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
 	marshaledSchema, err := proto.Marshal(schema)
 	assert.NoError(t, err)
 
@@ -6511,6 +6686,7 @@ func TestCreateCollectionTaskWithStructArrayField(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("%s[sub_text_array]", testStructArrayField), subFields[0].Name)
 		assert.Equal(t, schemapb.DataType_Array, subFields[0].DataType)
 		assert.Equal(t, schemapb.DataType_VarChar, subFields[0].ElementType)
+		assert.False(t, typeutil.IsTextMatchEnabled(subFields[0]), "Proxy validates raw flags; RootCoord stamps admission before committing DDL")
 
 		// sub_int_array -> testStructArrayField[sub_int_array]
 		assert.Equal(t, fmt.Sprintf("%s[sub_int_array]", testStructArrayField), subFields[1].Name)
@@ -8665,6 +8841,32 @@ func TestAlterCollectionSchemaTask_StructSubFieldAdd(t *testing.T) {
 		assert.True(t, field.GetNullable())
 		assert.Equal(t, "profile[c]", field.GetName())
 	})
+	t.Run("stored text flags do not prevent adding a sibling", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		field := schema.StructArrayFields[0].Fields[0]
+		field.ElementType = schemapb.DataType_VarChar
+		field.TypeParams = append(field.TypeParams,
+			&commonpb.KeyValuePair{Key: common.MaxLengthKey, Value: "32"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, preExecute(schema, newField("profile[c]"), nil, ""))
+	})
+	t.Run("milvus table explicit mapping", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"milvus-table"}`
+		field := newField("profile[c]")
+		field.ExternalField = "profile[c]"
+		require.NoError(t, preExecute(schema, field, nil, ""))
+		assert.Equal(t, "profile[c]", field.GetExternalField())
+	})
+	t.Run("milvus table renamed child", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"milvus-table"}`
+		field := newField("profile[c]")
+		field.ExternalField = "profile[other]"
+		require.ErrorContains(t, preExecute(schema, field, nil, ""), "must map to")
+	})
 	t.Run("non nullable parent", func(t *testing.T) {
 		field := newField("profile[c]")
 		require.NoError(t, preExecute(structSubFieldDDLTestSchema(false), field, nil, ""))
@@ -9020,4 +9222,41 @@ func withCollectionWithoutVectorDisabled(fn func()) {
 	paramtable.Get().Save(key, "false")
 	defer paramtable.Get().Reset(key)
 	fn()
+}
+
+func TestCreateCollectionTaskOrdinaryExternalStruct(t *testing.T) {
+	for _, mapping := range []string{"", "raw_items[other]"} {
+		t.Run(fmt.Sprintf("mapping=%s", mapping), func(t *testing.T) {
+			ctx := context.Background()
+			schema := &schemapb.CollectionSchema{
+				Name: "external_struct", ExternalSource: "s3://bucket/data",
+				ExternalSpec:      `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+				Fields:            []*schemapb.FieldSchema{{Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}}}},
+				StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "items", ExternalField: "raw_items", Fields: []*schemapb.FieldSchema{{Name: "score", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ExternalField: mapping, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}}}}},
+			}
+			encoded, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			task := &CreateCollectionTask{ctx: ctx, Condition: NewTaskCondition(ctx), CreateCollectionRequest: &milvuspb.CreateCollectionRequest{CollectionName: schema.Name, Schema: encoded, ShardsNum: 1}}
+			require.NoError(t, task.OnEnqueue())
+			err = task.PreExecute(ctx)
+			if mapping != "" {
+				require.ErrorContains(t, err, "must map to")
+				return
+			}
+			require.NoError(t, err)
+			resolved := &schemapb.CollectionSchema{}
+			require.NoError(t, proto.Unmarshal(task.Schema, resolved))
+			parent := resolved.GetStructArrayFields()[0]
+			child := parent.GetFields()[0]
+			require.True(t, parent.GetNullable())
+			require.True(t, child.GetNullable())
+			require.Equal(t, "raw_items", parent.GetExternalField())
+			require.Equal(t, "items[score]", child.GetName())
+			require.Equal(t, "raw_items[score]", child.GetExternalField())
+			pk, err := typeutil.GetPrimaryFieldSchema(resolved)
+			require.NoError(t, err)
+			require.Equal(t, common.VirtualPKFieldName, pk.GetName())
+			require.False(t, pk.GetNullable())
+		})
+	}
 }

@@ -43,7 +43,7 @@ class JsonStatsGroupByTestAccessor {
     AddColumn(milvus::index::JsonKeyStats& stats,
               const std::string& path,
               milvus::index::JSONType type,
-              std::shared_ptr<milvus::ChunkedColumnInterface> column) {
+              std::shared_ptr<milvus::ChunkStorage> column) {
         auto name = milvus::index::JsonKey(path, type).ToColumnName();
         stats.key_field_map_[path].insert(name);
         stats.shred_field_data_type_map_[name] = type;
@@ -97,7 +97,7 @@ class JsonColumnSegment : public segcore::ChunkedSegmentSealedImpl {
  public:
     JsonColumnSegment(SchemaPtr schema,
                       FieldId field_id,
-                      std::shared_ptr<ChunkedColumnInterface> column)
+                      std::shared_ptr<ChunkStorage> column)
         : ChunkedSegmentSealedImpl(schema,
                                    empty_index_meta,
                                    segcore::SegcoreConfig::default_config(),
@@ -111,8 +111,8 @@ class JsonColumnSegment : public segcore::ChunkedSegmentSealedImpl {
         return field_id == field_id_;
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field_id) const override {
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const override {
         return field_id == field_id_ && !hide_column ? column_ : nullptr;
     }
 
@@ -155,7 +155,7 @@ class JsonColumnSegment : public segcore::ChunkedSegmentSealedImpl {
 
  private:
     FieldId field_id_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
 };
 
 class GroupByJsonGetterTest
@@ -342,7 +342,7 @@ class GroupByJsonGetterTest
     std::vector<std::weak_ptr<ChunkMmapGuard>> chunk_lifetimes_;
     std::vector<std::optional<std::string>> expected_;
     std::shared_ptr<JsonAccessStats> stats_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     std::unique_ptr<JsonColumnSegment> segment_;
     FieldId field_id_{0};
 };
@@ -443,6 +443,16 @@ TEST_P(GroupByJsonGetterTest, ReturnedStringsOwnTheirData) {
     column_.reset();
     EXPECT_TRUE(chunk_lifetimes_[0].expired());
     EXPECT_EQ(saved, expected_[1]);
+}
+
+TEST_P(GroupByJsonGetterTest, TransientOwnedJsonSurvivesEviction) {
+    auto getter = column_->OpenGetter<Json>(
+        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    auto saved = getter.GetOwn(2);
+    ASSERT_TRUE(saved);
+    column_->ManualEvictCache();
+    EXPECT_TRUE(chunk_lifetimes_[0].expired());
+    EXPECT_EQ(saved->at<int64_t>("/value").value(), 42);
 }
 
 TEST_P(GroupByJsonGetterTest, CachedPinsProtectChunksFromEviction) {
@@ -553,8 +563,8 @@ TEST_P(GroupByJsonGetterTest, UnsupportedPathsStayRaw) {
     auto reader =
         stats->CreateShreddingReader("/value", index::JSONType::STRING, 4200);
     ASSERT_NE(reader, nullptr);
-    EXPECT_THROW(reader->Get(nullptr, -1), SegcoreError);
-    EXPECT_THROW(reader->Get(nullptr, 4200), SegcoreError);
+    EXPECT_THROW(reader->Get(-1), SegcoreError);
+    EXPECT_THROW(reader->Get(4200), SegcoreError);
 }
 
 TEST_P(GroupByJsonGetterTest, UnsupportedPathsDoNotFetchJsonStats) {

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -465,8 +466,8 @@ func validateElementNullable(field *schemapb.FieldSchema, inStruct bool) error {
 	if field.GetDataType() != schemapb.DataType_Array && field.GetDataType() != schemapb.DataType_ArrayOfVector {
 		return merr.WrapErrParameterInvalidMsg("element_nullable is only valid for Array and ArrayOfVector fields, field name = %s", field.GetName())
 	}
-	if !inStruct {
-		return merr.WrapErrParameterInvalidMsg("element_nullable is only supported for Array and ArrayOfVector sub-fields of a struct array field, field name = %s", field.GetName())
+	if !inStruct && field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		return merr.WrapErrParameterInvalidMsg("ArrayOfVector is only supported in a struct array field, field name = %s", field.GetName())
 	}
 	return nil
 }
@@ -564,6 +565,9 @@ func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 }
 
 func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) error {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+		return err
+	}
 	// validate field name
 	var err error
 	if err := validateFieldName(field.Name); err != nil {

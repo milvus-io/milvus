@@ -494,10 +494,20 @@ reconcile keeps it converged. A per-Collection failure is logged and skipped so
 one anomalous Collection cannot brick Coordinator startup.
 
 DataCoord retries SegmentMeta loading, Collection detail loading, and DataView
-recovery independently. A failure in a later phase does not repeat a successful
-manifest scan. It publishes the recovered metadata only after all phases
-succeed. `RecoverManager` starts its async worker only after recovery succeeds,
+recovery independently. It reads completed index summaries from SegmentMeta
+and publishes the recovered metadata only after all phases succeed. `RecoverManager` starts its async worker only after recovery succeeds,
 so failed attempts do not retain workers or their metadata snapshots.
+
+The first DataView listing runs concurrently with the earlier phases: no
+DataView key can change before `RecoverManager`, because every writer goes
+through the manager it builds and the DDL callbacks and RPCs that reach it wait
+for the recovery barrier. A failed attempt may have deleted or written keys, so
+retries list again. `RecoverManager` runs its per-Collection passes on a
+worker pool bounded by `metastore.readConcurrency` and the CPU count, and each
+pass completes before the next starts: besides the validation rule below,
+every deletion and live-Collection validation completes before reconciliation
+persists a snapshot. A failed pass returns the error of the lowest failing
+Collection, as a serial pass would.
 
 Recovery validates every discovered Collection against CollectionMeta before
 deleting any stale prefix. This prevents a transient validation failure from
@@ -563,6 +573,22 @@ until released, while new lookups return no DataView after the manager removes
 the Collection state. If the process crashes between the two writes, recovery
 recognizes the CollectionMeta tombstone and removes the remaining DataView keys.
 
+### WALSummary retention query
+
+`DataViewRetention(pchannel)` selects the smallest DataVersion still present in
+each Collection's version map, including temporary GC tombstones. Since each
+shard's F=min(W,A) is nondecreasing across DataVersions, this covers all retained
+versions. `GetDataViewRetention` returns a map from each matching VChannel to F;
+it does not aggregate the map into one minimum. Collections without a published
+snapshot contribute no entries. RecoveryStorage keeps those channels protected
+by their recovered creation TimeTicks (or zero if unknown).
+
+SN merges returned entries into its per-VChannel retention map before GC. An
+omission never clears a pin. Summary remains a continuous PChannel log: each
+chunk's Transform sections are checked against their own frontiers, and the
+scan stops at the first blocked chunk. The active WAL L0 materializer consumes
+retained WAL handles; durable M is not an additional Summary retirement gate.
+
 ## Removed responsibilities
 
 The manager no longer owns `SegmentStore`, loadability checks, resident/visible
@@ -625,6 +651,11 @@ Logical size follows the existing in-memory SegmentStats lifecycle; this change
 does not extend the persisted DataView protocol. After restart, absent statistics
 are initialized from the recovery projection and the current cost, using a new
 immutable entry. It does not preserve pre-restart cost estimates on disk.
+
+At native publication, each shard indexes its segments across partitions by descending
+logical size, breaking ties by ascending segment ID. The index shares the partition
+segment objects and leaves the wire order unchanged. A new native version builds its
+own index.
 
 Balancer policy consumes logical sizes exclusively: selected target baselines,
 RG demand, shard/collection concentration, fanout, candidate ordering, migration

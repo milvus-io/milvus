@@ -882,7 +882,7 @@ func (s *PackWriterV3Suite) TestWrite_SingleVersionBumpAcrossSections() {
 	s.Require().NoError(err)
 	s.Equal(int64(len(compoundBlob)), metadataMemorySize)
 
-	resolvedMemorySize, err := packed.NewStatsResolver(writtenManifestPath, s.storageConfig).BloomFilterMemorySize(100)
+	resolvedMemorySize, err := packed.NewStatsResolver(writtenManifestPath, s.storageConfig).BloomFilterMemorySize(s.T().Context(), 100)
 	s.Require().NoError(err)
 	s.Equal(int64(len(compoundBlob)), resolvedMemorySize)
 }

@@ -23,13 +23,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -39,13 +46,20 @@ import (
 // comparisons, so recovery must use the Else branch without rewriting the keys.
 type appliedRegistrationKV struct {
 	clientv3.KV
-	kvs      map[string]*mvccpb.KeyValue
-	leaseID  int64
-	txnCalls int
+	kvs         map[string]*mvccpb.KeyValue
+	leaseID     int64
+	txnCalls    int
+	lostReply   error
+	firstGetErr error
 }
 
 func (k *appliedRegistrationKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if k.firstGetErr != nil {
+		err := k.firstGetErr
+		k.firstGetErr = nil
 		return nil, err
 	}
 	resp := &clientv3.GetResponse{Header: &etcdserverpb.ResponseHeader{Revision: 20}}
@@ -115,44 +129,55 @@ func (t *appliedRegistrationTxn) Commit() (*clientv3.TxnResponse, error) {
 			Key: op.KeyBytes(), Value: op.ValueBytes(), Lease: t.kv.leaseID, ModRevision: 20, Version: 1,
 		}
 	}
-	return nil, rpctypes.ErrTimeout
+	return nil, t.kv.lostReply
 }
 
 func TestSessionProcessActiveStandBy_RecoversCommittedMixCoordTxn(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	kv := &appliedRegistrationKV{kvs: make(map[string]*mvccpb.KeyValue), leaseID: 7}
-	cli := clientv3.NewCtxClient(ctx)
-	cli.KV = kv
-	defer cli.Close()
-	leaseID := clientv3.LeaseID(kv.leaseID)
-	s := &Session{
-		ctx: ctx, etcdCli: cli, metaRoot: "review", versionKey: "review/session/version",
-		SessionRaw: SessionRaw{ServerName: typeutil.MixCoordRole, ServerID: 42, LeaseID: &leaseID},
-	}
-	defer s.updateStandby(false)
-	activated := false
-	err := s.ProcessActiveStandBy(func() error {
-		activated = true
-		return nil
-	})
-	require.NoError(t, err)
-	require.True(t, activated)
-	require.Equal(t, 2, kv.txnCalls)
-	require.Len(t, kv.kvs, 5, "MixCoord activation includes all three legacy session keys")
-	require.EqualValues(t, 20, s.GetRegisteredRevision())
-	for _, role := range []string{typeutil.RootCoordRole, typeutil.DataCoordRole, typeutil.QueryCoordRole} {
-		stored := &Session{}
-		require.NoError(t, json.Unmarshal(kv.kvs[path.Join("review/session", role)].Value, stored))
-		require.Equal(t, s.ServerID, stored.ServerID)
-		require.Equal(t, s.LeaseID, stored.LeaseID)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"etcd timeout", rpctypes.ErrTimeout},
+		{"RPC deadline", status.Error(codes.DeadlineExceeded, "transaction response lost")},
+		{"request deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			kv := &appliedRegistrationKV{kvs: make(map[string]*mvccpb.KeyValue), leaseID: 7, lostReply: tc.err}
+			cli := clientv3.NewCtxClient(ctx)
+			cli.KV = kv
+			defer cli.Close()
+			leaseID := clientv3.LeaseID(kv.leaseID)
+			s := &Session{
+				ctx: ctx, etcdCli: cli, metaRoot: "review", versionKey: "review/session/version",
+				SessionRaw: SessionRaw{ServerName: typeutil.MixCoordRole, ServerID: 42, LeaseID: &leaseID},
+			}
+			defer s.updateStandby(false)
+			activations := 0
+			err := s.ProcessActiveStandBy(func() error {
+				activations++
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, activations)
+			require.Equal(t, 2, kv.txnCalls)
+			require.Len(t, kv.kvs, 5, "MixCoord activation includes all three legacy session keys")
+			require.EqualValues(t, 20, s.GetRegisteredRevision())
+			for _, role := range []string{typeutil.RootCoordRole, typeutil.DataCoordRole, typeutil.QueryCoordRole} {
+				stored := &Session{}
+				require.NoError(t, json.Unmarshal(kv.kvs[path.Join("review/session", role)].Value, stored))
+				require.Equal(t, s.ServerID, stored.ServerID)
+				require.Equal(t, s.LeaseID, stored.LeaseID)
+			}
+		})
 	}
 }
 
 func TestSessionProcessActiveStandBy_PreservesForeignLegacySession(t *testing.T) {
 	for _, key := range []string{typeutil.RootCoordRole, typeutil.RootCoordRole + "-99"} {
 		t.Run(key, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			leaseID, foreignLeaseID := clientv3.LeaseID(7), clientv3.LeaseID(8)
 			foreignJSON, err := json.Marshal(SessionRaw{ServerName: typeutil.RootCoordRole, ServerID: 99, LeaseID: &foreignLeaseID})
@@ -167,6 +192,7 @@ func TestSessionProcessActiveStandBy_PreservesForeignLegacySession(t *testing.T)
 			activeKey := path.Join("review/session", typeutil.MixCoordRole)
 			kv.kvs[activeKey] = &mvccpb.KeyValue{Key: []byte(activeKey), Value: ownJSON, Lease: int64(leaseID), Version: 1}
 			if key != typeutil.RootCoordRole {
+				kv.firstGetErr = context.DeadlineExceeded
 				ownKey := path.Join("review/session", typeutil.RootCoordRole)
 				kv.kvs[ownKey] = &mvccpb.KeyValue{Key: []byte(ownKey), Value: ownJSON, Lease: int64(leaseID), Version: 1}
 			}
@@ -315,6 +341,133 @@ func newStoppingSession(ctx context.Context, kv clientv3.KV) (*Session, *clientv
 	cli.KV = kv
 	leaseID := clientv3.LeaseID(7)
 	return &Session{ctx: ctx, etcdCli: cli, SessionRaw: SessionRaw{ServerName: typeutil.QueryNodeRole, LeaseID: &leaseID}}, cli
+}
+
+// Capture an actual publish request and let etcd evaluate it on either side of a
+// later publication. The first caller observes a deadline in both orderings.
+func TestWALSessionLateCommit(t *testing.T) {
+	paramtable.Init()
+	shared, _ := kvfactory.GetEtcdAndPath()
+	for _, scenario := range []string{"older commits first", "newer commits first", "stopping commits first"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			type delayTxn struct{}
+			var delayed *etcdserverpb.TxnRequest
+			intercept := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == etcdserverpb.KV_Txn_FullMethodName && ctx.Value(delayTxn{}) != nil {
+					delayed = proto.CloneOf(req.(*etcdserverpb.TxnRequest))
+					return context.DeadlineExceeded
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}
+			cli, err := clientv3.New(clientv3.Config{Endpoints: shared.Endpoints(), DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(intercept)}})
+			require.NoError(t, err)
+			defer cli.Close()
+			root := funcutil.RandomString(12)
+			defer cli.Delete(context.Background(), root+"/", clientv3.WithPrefix())
+			s := NewSessionWithEtcd(ctx, root, cli, WithResueNodeID(false))
+			require.NoError(t, s.Init(typeutil.StreamingNodeRole, "localhost:1234", false))
+			s.WAL = &WALRoutes{}
+			require.NoError(t, s.Register())
+			defer s.Stop()
+
+			require.ErrorIs(t, s.PublishWALRoutes(context.WithValue(ctx, delayTxn{}, true), map[string]int64{"p": 7}), context.DeadlineExceeded)
+			require.NotNil(t, delayed)
+			commitDelayed := func(wantSuccess bool) {
+				t.Helper()
+				resp, err := etcdserverpb.NewKVClient(cli.ActiveConnection()).Txn(ctx, delayed)
+				require.NoError(t, err)
+				require.Equal(t, wantSuccess, resp.Succeeded)
+			}
+			newRoutes := map[string]int64{"p": 7, "q": 1}
+			if scenario == "older commits first" {
+				commitDelayed(true)
+			}
+			stopping := scenario == "stopping commits first"
+			if stopping {
+				require.NoError(t, s.GoingStop())
+			} else {
+				require.NoError(t, s.PublishWALRoutes(ctx, newRoutes))
+			}
+			if scenario != "older commits first" {
+				commitDelayed(false)
+			}
+
+			entry, err := cli.Get(ctx, s.getCompleteKey())
+			require.NoError(t, err)
+			require.Len(t, entry.Kvs, 1)
+			var stored SessionRaw
+			require.NoError(t, json.Unmarshal(entry.Kvs[0].Value, &stored))
+			require.Equal(t, stopping, stored.Stopping)
+			require.Equal(t, int64(*s.LeaseID), entry.Kvs[0].Lease)
+			if !stopping {
+				require.Equal(t, newRoutes, stored.WAL.WriterTerms)
+			}
+		})
+	}
+}
+
+func TestWALSessionGoingStopAfterExpiry(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	cli, _ := kvfactory.GetEtcdAndPath()
+	lease, err := cli.Grant(ctx, 30)
+	require.NoError(t, err)
+	defer cli.Revoke(context.Background(), lease.ID)
+	s := &Session{ctx: ctx, etcdCli: cli, metaRoot: funcutil.RandomString(12), SessionRaw: SessionRaw{
+		ServerName: typeutil.StreamingNodeRole, ServerID: 1, LeaseID: &lease.ID, WAL: &WALRoutes{},
+	}}
+	s.UpdateRegistered(true)
+	key := s.getCompleteKey()
+	require.Error(t, s.PublishWALRoutes(ctx, map[string]int64{"p": 1}))
+	require.NoError(t, s.GoingStop())
+	entry, err := cli.Get(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, entry.Kvs)
+
+	other, err := cli.Grant(ctx, 30)
+	require.NoError(t, err)
+	defer cli.Revoke(context.Background(), other.ID)
+	_, err = cli.Put(ctx, key, "successor", clientv3.WithLease(other.ID))
+	require.NoError(t, err)
+	require.Error(t, s.GoingStop())
+	entry, err = cli.Get(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, "successor", string(entry.Kvs[0].Value))
+}
+
+func TestStoppingWhileWALPublishIsBlocked(t *testing.T) {
+	paramtable.Init()
+	timeout := &paramtable.Get().EtcdCfg.RequestTimeout
+	old := timeout.SwapTempValue("100")
+	defer timeout.SwapTempValue(old)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s, cli := newStoppingSession(ctx, nil)
+	defer cli.Close()
+	s.WAL = &WALRoutes{}
+	s.registered.Store(true)
+	publishing := make(chan struct{})
+	var publishDeadline, stopDeadline time.Time
+	defer mockey.Mock((*Session).putWALSession).To(func(_ *Session, request context.Context, record SessionRaw) error {
+		if record.Stopping {
+			stopDeadline, _ = request.Deadline()
+			return request.Err()
+		}
+		publishDeadline, _ = request.Deadline()
+		close(publishing)
+		<-request.Done()
+		return request.Err()
+	}).Build().UnPatch()
+
+	published := make(chan error, 1)
+	go func() { published <- s.PublishWALRoutes(ctx, map[string]int64{"p": 1}) }()
+	<-publishing
+	require.NoError(t, s.GoingStop())
+	require.ErrorIs(t, <-published, context.DeadlineExceeded)
+	require.True(t, stopDeadline.Sub(publishDeadline) >= 100*time.Millisecond)
+	require.NoError(t, ctx.Err())
 }
 
 func TestSessionGoingStop_RetryTransientWrite(t *testing.T) {

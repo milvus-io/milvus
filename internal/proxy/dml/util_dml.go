@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/protobuf/proto"
 
@@ -819,61 +821,12 @@ func getPartitionKeyFieldData(fieldSchema *schemapb.FieldSchema, insertMsg *msgs
 	return nil, merr.WrapErrParameterInvalidMsg("partition key not specify when insert")
 }
 
-func assignChannelsByPK(pks *schemapb.IDs, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
-	hashValues, err := typeutil.HashPK2Channels(pks, channelNames)
-	if err != nil {
-		return nil, err
-	}
-	insertMsg.HashValues = hashValues
-
-	numChannels := len(channelNames)
-	if numChannels == 0 {
-		return nil, nil
-	}
-
-	numRows := len(insertMsg.HashValues)
-	avgCapacity := (numRows / numChannels) + 1
-
-	channel2RowOffsets := make(map[string][]int, numChannels)
-
-	for offset, channelID := range insertMsg.HashValues {
-		idx := int(channelID)
-		if idx >= numChannels {
-			continue
-		}
-
-		channelName := channelNames[idx]
-
-		if _, ok := channel2RowOffsets[channelName]; !ok {
-			channel2RowOffsets[channelName] = make([]int, 0, avgCapacity)
-		}
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], offset)
-	}
-
-	return channel2RowOffsets, nil
-}
-
 func assignChannelsByNamespace(namespace string, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
 	if len(channelNames) == 0 {
 		return nil, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
 	}
 	channelID := typeutil.HashNamespace2Channels(namespace, channelNames)
 	return assignChannelsByChannel(channelID, channelNames, insertMsg), nil
-}
-
-func getDefaultPartitionsInPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, collectionName string) ([]string, error) {
-	partitions, err := metaCache.GetPartitions(ctx, dbName, collectionName)
-	if err != nil {
-		return nil, err
-	}
-
-	// Make sure the order of the partition names got every time is the same
-	partitionNames, _, err := typeutil.RearrangePartitionsForPartitionKey(partitions)
-	if err != nil {
-		return nil, err
-	}
-
-	return partitionNames, nil
 }
 
 // check whether insertMsg has all fields in schema
@@ -1061,34 +1014,113 @@ func autoGenDynamicFieldData(schema *schemapb.CollectionSchema, data [][]byte) *
 	return fd
 }
 
+// verifyDynamicFieldDataWithUnmarshal preserves the existing encoding/json behavior for
+// invalid or uncommon inputs that cannot use the allocation-optimized path.
+func verifyDynamicFieldDataWithUnmarshal(schema *schemapb.CollectionSchema, rowData []byte, skipStaticFieldNameCheck bool) error {
+	jsonData := make(map[string]interface{})
+	if err := json.Unmarshal(rowData, &jsonData); err != nil {
+		mlog.Info(context.TODO(), "insert invalid dynamic data, milvus only support json map",
+			mlog.ByteString("data", rowData),
+			mlog.Err(err),
+		)
+		return merr.WrapErrParameterInvalidMsg("invalid dynamic field data, only json map is supported: %s", err.Error())
+	}
+	if _, ok := jsonData[common.MetaFieldName]; ok {
+		return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+	}
+	if !skipStaticFieldNameCheck {
+		for _, field := range schema.GetFields() {
+			if common.IsSystemField(field.GetFieldID()) {
+				continue
+			}
+			if _, ok := jsonData[field.GetName()]; ok {
+				mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", field.GetName()))
+				return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", field.GetName())
+			}
+		}
+	}
+	return nil
+}
+
 func verifyDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg, skipStaticFieldNameCheck bool) error {
+	var staticFieldIndexes map[string]int
+	staticFieldCount := len(schema.GetFields())
+
 	for _, field := range insertMsg.FieldsData {
 		if field.GetFieldName() == common.MetaFieldName {
 			if !schema.EnableDynamicField {
 				return merr.WrapErrParameterInvalidMsg("without dynamic schema enabled, the field name cannot be set to %s", common.MetaFieldName)
 			}
 			for _, rowData := range field.GetScalars().GetJsonData().GetData() {
-				jsonData := make(map[string]interface{})
-				if err := json.Unmarshal(rowData, &jsonData); err != nil {
-					mlog.Info(context.TODO(), "insert invalid dynamic data, milvus only support json map",
-						mlog.ByteString("data", rowData),
-						mlog.Err(err),
-					)
-					return merr.WrapErrParameterInvalidMsg("invalid dynamic field data, only json map is supported: %s", err.Error())
+				if !utf8.Valid(rowData) || !json.Valid(rowData) {
+					if err := verifyDynamicFieldDataWithUnmarshal(schema, rowData, skipStaticFieldNameCheck); err != nil {
+						return err
+					}
+					continue
 				}
-				if _, ok := jsonData[common.MetaFieldName]; ok {
-					return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+
+				jsonData := gjson.ParseBytes(rowData)
+				// Unmarshalling JSON null into a map succeeds and produces a nil map,
+				// so retain that compatibility while avoiding map materialization.
+				if jsonData.Type == gjson.Null {
+					continue
 				}
-				if !skipStaticFieldNameCheck {
-					for _, f := range schema.GetFields() {
-						if common.IsSystemField(f.GetFieldID()) {
-							continue
-						}
-						if _, ok := jsonData[f.GetName()]; ok {
-							mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", f.GetName()))
-							return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", f.GetName())
+				if !jsonData.IsObject() {
+					if err := verifyDynamicFieldDataWithUnmarshal(schema, rowData, skipStaticFieldNameCheck); err != nil {
+						return err
+					}
+					continue
+				}
+
+				containsMetaField := false
+				var keyDecodeErr error
+				staticFieldIndex := staticFieldCount
+				staticFieldName := ""
+				jsonData.ForEach(func(key, _ gjson.Result) bool {
+					fieldName := key.Str
+					// Use encoding/json's escape handling for the key alone, including
+					// replacement of malformed surrogate pairs with U+FFFD.
+					if strings.Contains(key.Raw, `\`) {
+						if err := json.Unmarshal([]byte(key.Raw), &fieldName); err != nil {
+							keyDecodeErr = err
+							return false
 						}
 					}
+					if fieldName == common.MetaFieldName {
+						containsMetaField = true
+						return true
+					}
+					if skipStaticFieldNameCheck {
+						return true
+					}
+
+					if staticFieldIndexes == nil {
+						staticFieldIndexes = make(map[string]int, staticFieldCount)
+						for index, field := range schema.GetFields() {
+							if common.IsSystemField(field.GetFieldID()) {
+								continue
+							}
+							if _, ok := staticFieldIndexes[field.GetName()]; !ok {
+								staticFieldIndexes[field.GetName()] = index
+							}
+						}
+					}
+					if index, ok := staticFieldIndexes[fieldName]; ok && index < staticFieldIndex {
+						staticFieldIndex = index
+						staticFieldName = fieldName
+					}
+					return true
+				})
+
+				if keyDecodeErr != nil {
+					return merr.WrapErrParameterInvalidErr(keyDecodeErr, "invalid dynamic field name")
+				}
+				if containsMetaField {
+					return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+				}
+				if staticFieldIndex < staticFieldCount {
+					mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", staticFieldName))
+					return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", staticFieldName)
 				}
 			}
 		}

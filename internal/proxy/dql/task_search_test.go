@@ -502,10 +502,18 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, pkType, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, schemapb.DataType_Int64, pkType)
+				assert.Equal(t, int64ToBigEndianBytes(int64(kRows-1)), pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(1), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(1), bound)
 				} else {
 					assert.Equal(t, float32(kRows), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(kRows), bound)
 				}
 			}
 		})
@@ -517,10 +525,17 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				if metric.PositivelyRelated(metricType) {
 					assert.Equal(t, float32(math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(math.MaxFloat32), bound)
 				} else {
 					assert.Equal(t, float32(-math.MaxFloat32), qt.result.Results.SearchIteratorV2Results.LastBound)
+					assert.Equal(t, float32(-math.MaxFloat32), bound)
 				}
 			}
 		})
@@ -534,7 +549,46 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
 				assert.Equal(t, kToken, qt.result.Results.SearchIteratorV2Results.Token)
+				bound, _, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(qt.result.Results.SearchIteratorV2Results.Cursor)
+				assert.True(t, ok)
+				assert.False(t, hasPK)
+				assert.Nil(t, pkBytes)
+				assert.Nil(t, elemIdx)
 				assert.Equal(t, kLastBound, qt.result.Results.SearchIteratorV2Results.LastBound)
+				assert.Equal(t, kLastBound, bound)
+			}
+		})
+
+		t.Run("test search iterator v2 preserves unrounded boundary score with round_decimal", func(t *testing.T) {
+			for _, metricType := range []string{metric.L2, metric.COSINE} {
+				qt := createIteratorSearchTask(t, metricType, 2)
+				qt.queryInfos[0].RoundDecimal = 0
+				rawScores := []float32{-1.15, -1.25}
+				expectedRounded := []float32{1, 1}
+				if metric.PositivelyRelated(metricType) {
+					rawScores = []float32{2.35, 1.25}
+					expectedRounded = []float32{2, 1}
+				}
+				resultData := &schemapb.SearchResultData{
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 20}}}},
+					Scores:     rawScores,
+					NumQueries: 1,
+				}
+				blob, err := proto.Marshal(resultData)
+				assert.NoError(t, err)
+				qt.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+				qt.resultBuf.Insert(&internalpb.SearchResults{MetricType: metricType, SlicedBlob: blob})
+
+				err = qt.PostExecute(ctx)
+				assert.NoError(t, err)
+				assert.Equal(t, expectedRounded, qt.result.GetResults().GetScores())
+				iterRes := qt.result.GetResults().GetSearchIteratorV2Results()
+				assert.Equal(t, float32(1.25), iterRes.GetLastBound())
+				bound, _, hasPK, pkBytes, _, ok := decodeSearchIterCursor(iterRes.GetCursor())
+				assert.True(t, ok)
+				assert.True(t, hasPK)
+				assert.Equal(t, float32(1.25), bound)
+				assert.Equal(t, int64ToBigEndianBytes(20), pkBytes)
 			}
 		})
 	})
@@ -3709,9 +3763,11 @@ func TestSearchTask_parseSearchInfo(t *testing.T) {
 		assert.NotNil(t, searchInfo.planInfo)
 
 		// all group_by related parameters should be aligned to parameters
-		// set by main request rather than inner sub request
+		// set by main request rather than inner sub request. The sub-search
+		// keeps group_size * proxy.hybridSearchGroupSizeFactor per group.
 		assert.Equal(t, int64(101), searchInfo.planInfo.GetGroupByFieldId())
 		assert.Equal(t, int64(3), searchInfo.planInfo.GetGroupSize())
+		assert.Equal(t, int64(9), searchInfo.planInfo.GetMaxGroupSize())
 		assert.False(t, searchInfo.planInfo.GetStrictGroupSize())
 	})
 
@@ -6070,10 +6126,14 @@ func TestSearchTask_HybridFunctionChainRerankMeta(t *testing.T) {
 	require.Len(t, task.GetSubReqs(), 2)
 	for index, subReq := range task.GetSubReqs() {
 		assert.Equal(t, int64(102), subReq.GetGroupByFieldId())
-		assert.Equal(t, int64(2), subReq.GetGroupSize())
+		// Sub-searches keep group_size * proxy.hybridSearchGroupSizeFactor
+		// entities per group; the final group_by still returns 2.
+		assert.Equal(t, int64(6), subReq.GetGroupSize())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(subReq.GetSerializedExprPlan(), plan))
+		assert.Equal(t, int64(2), plan.GetVectorAnns().GetQueryInfo().GetGroupSize())
+		assert.Equal(t, int64(6), plan.GetVectorAnns().GetQueryInfo().GetMaxGroupSize())
 		assert.Equal(t, []int64{101}, plan.GetOutputFieldIds())
 		if index == 0 {
 			require.Len(t, plan.GetQuerynodeFunctionChains(), 2)
@@ -6329,6 +6389,19 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 
 	placeholderBytes, err := proto.Marshal(placeholder)
 	require.NoError(t, err)
+
+	t.Run("ignore dormant analyzer selector for scalar highlighting", func(t *testing.T) {
+		scalar := proto.Clone(schema).(*schemapb.CollectionSchema)
+		scalar.Functions = nil
+		scalar.Fields[0].TypeParams = []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: "multi_analyzer_params", Value: "{}"},
+		}
+		id, err := mustNewSchemaInfo(scalar).GetMultiAnalyzerNameFieldID(100)
+		require.NoError(t, err)
+		require.Zero(t, id)
+	})
 
 	t.Run("lexical highlight success", func(t *testing.T) {
 		task := &SearchTask{

@@ -309,6 +309,20 @@ MakeFileManagerContext(
     auto fs = storage::InitArrowFileSystem(storage_config);
     storage::FileManagerContext context(
         field_meta, index_meta, chunk_manager, std::move(fs));
+    if (info.has_struct_text_source()) {
+        const auto& source = info.struct_text_source();
+        storage::StructTextIndexSource native_source;
+        if (source.has_sibling_field_schema()) {
+            native_source.sibling_field_schema = source.sibling_field_schema();
+        }
+        native_source.sibling_insert_files.assign(
+            source.sibling_insert_files().begin(),
+            source.sibling_insert_files().end());
+        native_source.candidate_sibling_schemas.assign(
+            source.candidate_sibling_schemas().begin(),
+            source.candidate_sibling_schemas().end());
+        context.struct_text_source = std::move(native_source);
+    }
     if (!info.stats_base_path().empty()) {
         context.set_stats_base_path(info.stats_base_path());
     }
@@ -336,8 +350,13 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
                "index-build purpose does not match field type {}",
                field_type);
     if (purpose == BuildPurpose::TextIndex) {
-        AssertInfo(IsStringDataType(field_type),
-                   "text index build requires a string field");
+        AssertInfo(IsStringDataType(field_type) ||
+                       (field_type == DataType::ARRAY &&
+                        info.field_schema().element_type() ==
+                            proto::schema::DataType::VarChar &&
+                        IsStructSubField(info.field_schema().name())),
+                   "text index build requires a string field or VarChar struct "
+                   "sub-field");
     }
 
     auto params = AdaptParams(info);
@@ -415,6 +434,11 @@ proto::cgo::IndexStats
 AdaptArtifactStats(const storage::ArtifactStats& stats) {
     proto::cgo::IndexStats result;
     result.set_mem_size(stats.MemSize());
+    if (const auto encrypted = stats.IsEncrypted(); encrypted.has_value()) {
+        result.set_encryption_state(
+            *encrypted ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
+                       : proto::index::INDEX_ENCRYPTION_PLAIN);
+    }
     for (const auto& file : stats.Files()) {
         auto* output = result.add_serialized_index_infos();
         output->set_file_name(file.file_name);

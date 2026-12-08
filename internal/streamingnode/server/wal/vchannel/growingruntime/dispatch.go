@@ -3,11 +3,12 @@ package growingruntime
 import (
 	"context"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -109,7 +110,7 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 			return nil
 		}
 		return r.applyInsertMessage(ctx, msg)
-	case message.MessageTypeTxn:
+	case message.MessageTypeUpsert, message.MessageTypeTxn:
 		if applyGrowing {
 			if err := r.applyInsertMessage(ctx, msg); err != nil {
 				return err
@@ -140,8 +141,25 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 	}
 }
 
+func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmentAssignment) bool {
+	if assignment == nil || assignment.GetSegmentAssignment() == nil {
+		// Preserve the nil-assignment error check inside applyInsertMessage.
+		return true
+	}
+	segmentID := assignment.GetSegmentAssignment().GetSegmentId()
+	if r == nil || segmentID == 0 {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed {
+		return false
+	}
+	return r.segments[segmentID] != nil || r.partitionLoaded(assignment.GetPartitionId())
+}
+
 func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
-	return walview.ForEachSegmentInsertMessage(raw, 0, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachInsertMessageMatching(ctx, raw, r.matchesInsertAssignment, func(insert walview.SegmentInsertMessage) error {
 		assignment := insert.Assignment
 		if assignment == nil || assignment.GetSegmentAssignment() == nil {
 			return merr.WrapErrServiceInternalMsg("growing insert message has nil segment assignment")
@@ -156,32 +174,38 @@ func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableM
 }
 
 func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.ImmutableMessage) error {
-	switch msg.MessageType() {
-	case message.MessageTypeDelete:
-		deleted := message.MustAsImmutableDeleteMessageV1(msg)
-		return r.applyDeleteRequest(ctx, msg.TimeTick(), deleted.MustBody())
-	case message.MessageTypeTxn:
+	apply := func(inner message.ImmutableMessage) error {
+		type deleteEffect struct {
+			partitionID int64
+			keys        *schemapb.IDs
+		}
+		var effects []deleteEffect
+		// Validation can fail after visiting effects. Borrow their keys, but
+		// apply nothing from this body until all its effects are validated.
+		err := messageutil.RangeDeleteEffects(ctx, inner, func(partitionID int64, keys *schemapb.IDs) {
+			effects = append(effects, deleteEffect{partitionID: partitionID, keys: keys})
+		})
+		if err != nil {
+			return err
+		}
+		for _, effect := range effects {
+			keys := storage.ParseIDs2PrimaryKeysBatch(effect.keys)
+			// Transaction bodies share the outer Commit visibility timestamp.
+			timestamps := repeatedTimeTicks(msg.TimeTick(), keys.Len())
+			if err := r.deleteFromSegments(ctx, effect.partitionID, keys, timestamps); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if msg.MessageType() == message.MessageTypeTxn {
 		txn := message.AsImmutableTxnMessage(msg)
 		if txn == nil {
-			return merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+			return merr.WrapErrServiceInternalMsg("invalid transaction")
 		}
-		return txn.RangeOver(func(inner message.ImmutableMessage) error {
-			if inner.MessageType() != message.MessageTypeDelete {
-				return nil
-			}
-			deleted := message.MustAsImmutableDeleteMessageV1(inner)
-			return r.applyDeleteRequest(ctx, msg.TimeTick(), deleted.MustBody())
-		})
-	default:
-		return nil
+		return txn.RangeOver(apply)
 	}
-}
-
-func (r *Runtime) applyDeleteRequest(ctx context.Context, timeTick uint64, request *msgpb.DeleteRequest) error {
-	if request == nil {
-		return nil
-	}
-	return r.deleteFromSegments(ctx, request.GetPartitionID(), storage.ParseIDs2PrimaryKeysBatch(request.GetPrimaryKeys()), deleteTimestampsFromRequest(timeTick, request))
+	return apply(msg)
 }
 
 func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb.TransformLogEntry) error {

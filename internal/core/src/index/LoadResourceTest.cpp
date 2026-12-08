@@ -29,6 +29,7 @@
 #include "monitor/Monitor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
@@ -248,7 +249,7 @@ class IndexMetadataContextTest : public ::testing::Test {
                         *source);
                 };
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         {},
                         ctx.runtime_load_priority.value_or(0) != 0
                             ? proto::common::LoadPriority::LOW
@@ -315,7 +316,7 @@ TEST_F(IndexMetadataContextTest, LowPriorityMetadataWaitIsCancellable) {
                          << packed << "/" << resource_only);
             fixture.context.use_async_load = true;
             auto held = folly::coro::blockingWait(budget.AcquireAsync(
-                {0, 1}, storage::LoadAdmissionPriority::High));
+                {0, 1}, storage::LoadSchedulingPriority::High));
             folly::CancellationSource cancel;
             OpContext ctx(cancel.getToken());
             ctx.runtime_load_priority = 1;
@@ -485,7 +486,7 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
                 };
                 expected =
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
-                        storage::ResolveAsyncLoadExecutor(
+                        storage::ResolveLoadExecutor(
                             {}, proto::common::LoadPriority::HIGH),
                         estimate()));
                 EXPECT_GT(expected.max_memory_cost, generic.max_memory_cost);
@@ -614,7 +615,7 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                                     *source);
                         };
                         folly::coro::blockingWait(folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             estimate()));
                     } else {
@@ -1079,6 +1080,39 @@ TEST(ScalarIndexV3ResourceTest, BitmapFrozenScratchIsBoundedForRunPayloads) {
         index_bytes, storage::MaxEntryStreamTaskBytes());
     EXPECT_GE(request.max_memory_cost - request.final_memory_cost - read_bytes,
               2 * kBitmapFrozenBatchBytes + 3 * frozen_bytes);
+}
+
+TEST(ScalarIndexV3ResourceTest, KnownPlainIgnoresInstalledCipherPlugin) {
+    auto cipher =
+        std::make_shared<milvus::test::CollectionBoundPlannerCipherPlugin>(1);
+    auto& plugins = storage::PluginLoader::GetInstance();
+    plugins.registerPluginForTest(cipher);
+    auto& budget = storage::LoadAdmissionController::GetInstance();
+    const auto old_bytes = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] {
+        budget.SetCapacityBytes(old_bytes);
+        plugins.unregisterPluginForTest("CipherPlugin");
+    });
+    budget.SetCapacityBytes(0);
+    constexpr uint64_t bytes = 64 * 1024 * 1024;
+    for (bool mmap : {false, true}) {
+        auto estimate = [&](std::optional<bool> encrypted) {
+            return ScalarIndexLoadResource(DataType::INT64,
+                                           0,
+                                           bytes,
+                                           V3Params(ASCENDING_SORT),
+                                           mmap,
+                                           1000,
+                                           encrypted);
+        };
+        const auto plain = estimate(false);
+        const auto encrypted = estimate(true);
+        const auto unknown = estimate(std::nullopt);
+        EXPECT_LT(plain.max_memory_cost, encrypted.max_memory_cost);
+        EXPECT_EQ(unknown.max_memory_cost, encrypted.max_memory_cost);
+        EXPECT_EQ(plain.final_memory_cost, encrypted.final_memory_cost);
+        EXPECT_EQ(plain.final_disk_cost, encrypted.final_disk_cost);
+    }
 }
 
 TEST(ScalarIndexV3ResourceTest, EncryptedEstimatesRetainFullScratch) {

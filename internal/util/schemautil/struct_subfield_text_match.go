@@ -25,15 +25,30 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// RejectStructSubFieldTextMatch rejects enable_match and enable_analyzer on a
-// struct sub-field, including the levels of a nested Array type_schema. Text
-// indexes are only built for top-level fields, so on a sub-field these params
-// would be stored and silently ignored.
-//
-// Call it only on sub-fields a user supplies: earlier versions accepted these
-// params, so a stored struct may carry them, and a snapshot restore or a
-// struct that gets a new sub-field must keep working.
-func RejectStructSubFieldTextMatch(field *schemapb.FieldSchema) error {
+// ValidateStructSubFieldTextMatch accepts text parameters on scalar VarChar
+// leaves. A nested Array has its own type schema and cannot be a text document.
+func ValidateStructSubFieldTextMatch(field *schemapb.FieldSchema) error {
+	if field.GetDataType() == schemapb.DataType_Array && field.GetElementType() == schemapb.DataType_VarChar {
+		var match, analyzer bool
+		for _, kv := range field.GetTypeParams() {
+			if kv.GetKey() != common.EnableMatchKey && kv.GetKey() != common.EnableAnalyzerKey {
+				continue
+			}
+			value, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return merr.WrapErrParameterInvalidMsg("invalid %s on struct sub-field %s", kv.GetKey(), field.GetName())
+			}
+			if kv.GetKey() == common.EnableMatchKey {
+				match = value
+			} else {
+				analyzer = value
+			}
+		}
+		if match && !analyzer {
+			return merr.WrapErrParameterInvalidMsg("struct sub-field %s with enable_match requires enable_analyzer", field.GetName())
+		}
+		return nil
+	}
 	params := [][]*commonpb.KeyValuePair{field.GetTypeParams()}
 	for node := field.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
 		params = append(params, node.GetTypeParams())
@@ -52,12 +67,92 @@ func RejectStructSubFieldTextMatch(field *schemapb.FieldSchema) error {
 	return nil
 }
 
-// RejectStructSubFieldsTextMatch applies RejectStructSubFieldTextMatch to every
+// ValidateStructSubFieldsTextMatch applies ValidateStructSubFieldTextMatch to every
 // sub-field of the given structs.
-func RejectStructSubFieldsTextMatch(schemas []*schemapb.StructArrayFieldSchema) error {
+func ValidateStructSubFieldsTextMatch(schemas []*schemapb.StructArrayFieldSchema) error {
 	for _, structField := range schemas {
 		for _, field := range structField.GetFields() {
-			if err := RejectStructSubFieldTextMatch(field); err != nil {
+			if err := ValidateStructSubFieldTextMatch(field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// MarkStructSubFieldTextMatch admits text analysis for a newly submitted scalar
+// VarChar child that turns on enable_analyzer. Stored schemas, restore and
+// WAL replay must retain their marker state instead of calling this function.
+func MarkStructSubFieldTextMatch(field *schemapb.FieldSchema) {
+	if field.GetDataType() != schemapb.DataType_Array || field.GetElementType() != schemapb.DataType_VarChar {
+		return
+	}
+	analyzer := false
+	for _, param := range field.GetTypeParams() {
+		switch param.GetKey() {
+		case common.ArrayTextMatchKey:
+			return
+		case common.EnableAnalyzerKey:
+			enabled, err := strconv.ParseBool(param.GetValue())
+			analyzer = err == nil && enabled
+		}
+	}
+	if !analyzer {
+		return
+	}
+	field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+}
+
+func MarkStructSubFieldsTextMatch(schemas []*schemapb.StructArrayFieldSchema) {
+	for _, parent := range schemas {
+		for _, field := range parent.GetFields() {
+			MarkStructSubFieldTextMatch(field)
+		}
+	}
+}
+
+// ValidateStructSubFieldTextMatchMarker checks any ArrayTextMatchKey supplied on
+// a struct sub-field and enforces text-match flag rules (including
+// enable_analyzer=true) when the marker is set.
+func ValidateStructSubFieldTextMatchMarker(field *schemapb.FieldSchema) error {
+	for node := field.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
+		for _, kv := range node.GetTypeParams() {
+			if kv.GetKey() == common.ArrayTextMatchKey {
+				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar struct child and value true, field %q", common.ArrayTextMatchKey, field.GetName())
+			}
+		}
+	}
+	marked := false
+	analyzer := false
+	for _, param := range field.GetTypeParams() {
+		switch param.GetKey() {
+		case common.ArrayTextMatchKey:
+			if param.GetValue() != "true" || field.GetDataType() != schemapb.DataType_Array || field.GetElementType() != schemapb.DataType_VarChar {
+				return merr.WrapErrParameterInvalidMsg("type param %s requires a VarChar struct child and value true, field %q", common.ArrayTextMatchKey, field.GetName())
+			}
+			marked = true
+		case common.EnableAnalyzerKey:
+			enabled, err := strconv.ParseBool(param.GetValue())
+			analyzer = err == nil && enabled
+		}
+	}
+	if marked {
+		if err := ValidateStructSubFieldTextMatch(field); err != nil {
+			return err
+		}
+		if !analyzer {
+			return merr.WrapErrParameterInvalidMsg("type param %s requires enable_analyzer=true, field %q", common.ArrayTextMatchKey, field.GetName())
+		}
+	}
+	return nil
+}
+
+// ValidateStructSubFieldsTextMatchMarker validates ArrayTextMatchKey across all
+// struct sub-fields. Unmarked legacy children stay inactive without error.
+func ValidateStructSubFieldsTextMatchMarker(schemas []*schemapb.StructArrayFieldSchema) error {
+	for _, parent := range schemas {
+		for _, field := range parent.GetFields() {
+			if err := ValidateStructSubFieldTextMatchMarker(field); err != nil {
 				return err
 			}
 		}

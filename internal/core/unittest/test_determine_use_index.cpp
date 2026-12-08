@@ -25,6 +25,7 @@
 #include "exec/expression/LogicalBinaryExpr.h"
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
+#include "index/Families.h"
 #include "plan/PlanNode.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
@@ -37,6 +38,37 @@ using namespace milvus;
 using namespace milvus::exec;
 using namespace milvus::query;
 using namespace milvus::segcore;
+
+TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
+    const FieldId field_id(101);
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .require_nested = true,
+    };
+    segcore::IndexCapabilityEntry row_entry{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = milvus::index::families::kBitmap,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true, .nested = false, .exact = true},
+    };
+    const auto rejected = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {row_entry}));
+    EXPECT_EQ(rejected.path, exec::ExprExecPath::RawData);
+    EXPECT_FALSE(rejected.key.has_value());
+
+    auto nested_entry = row_entry;
+    nested_entry.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    nested_entry.caps.nested = true;
+    nested_entry.caps.exact = false;
+    const auto accepted = exec::DetermineExecPath(
+        requirement,
+        segcore::FieldIndexCapability(field_id, {row_entry, nested_entry}));
+    EXPECT_EQ(accepted.path, exec::ExprExecPath::ScalarIndex);
+    ASSERT_TRUE(accepted.key.has_value());
+    EXPECT_TRUE(accepted.key->identity == nested_entry.key.identity);
+}
 
 class DetermineExecPathTest : public ::testing::Test {
  protected:

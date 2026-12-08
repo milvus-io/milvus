@@ -39,6 +39,7 @@
 #include "index/contracts/query/ITextMatchReader.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/LoadConfig.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/test_utils/TextPublicationTestUtils.h"
@@ -121,7 +122,7 @@ class TextMatchIndexLoaderTest : public ::testing::Test {
     TearDown() override {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_TRUE(available);
         if (available)
             admission.Release({0, 1});
@@ -514,13 +515,13 @@ TEST_F(TextMatchIndexLoaderTest,
         ASSERT_TRUE(first->WaitForCallCount(4));
         auto probe = std::make_shared<std::promise<void>>();
         auto ready = probe->get_future();
-        storage::ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::LOW)
+        storage::ResolveLoadExecutor({}, proto::common::LoadPriority::LOW)
             ->add([probe] { probe->set_value(); });
         EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

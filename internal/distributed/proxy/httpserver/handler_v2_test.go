@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -2139,6 +2140,57 @@ func TestCreateIndex(t *testing.T) {
 				assert.Equal(t, testcase.errMsg, returnBody.Message)
 			}
 		})
+	}
+}
+
+func TestCreateIndexSuccessHints(t *testing.T) {
+	paramtable.Init()
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	for _, collectionCreate := range []bool{false, true} {
+		for _, withHints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("collection=%t/hints=%t", collectionCreate, withHints), func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+					if withHints {
+						return merr.Success("JSON flat index ignored"), nil
+					}
+					return merr.Success(), nil
+				}).Twice()
+				body := map[string]interface{}{
+					"collectionName": DefaultCollectionName,
+					"indexParams": []map[string]interface{}{
+						{"fieldName": "metadata", "indexName": "metadata_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+						{"fieldName": "attributes", "indexName": "attributes_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+					},
+				}
+				path := versionalV2(IndexCategory, CreateAction)
+				if collectionCreate {
+					path = versionalV2(CollectionCategory, CreateAction)
+					mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					body["schema"] = map[string]interface{}{"fields": []map[string]interface{}{
+						{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+						{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": map[string]int{"dim": 2}},
+						{"fieldName": "metadata", "dataType": "JSON"},
+						{"fieldName": "attributes", "dataType": "JSON"},
+					}}
+				}
+				payload, err := json.Marshal(body)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				initHTTPServerV2(mp, false).ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload)))
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, int64(0), gjson.GetBytes(w.Body.Bytes(), HTTPReturnCode).Int())
+				message := gjson.GetBytes(w.Body.Bytes(), HTTPReturnMessage)
+				if withHints {
+					assert.Equal(t, `field "metadata", index "metadata_flat": JSON flat index ignored; field "attributes", index "attributes_flat": JSON flat index ignored`, message.String())
+				} else {
+					assert.False(t, message.Exists())
+				}
+			})
+		}
 	}
 }
 
@@ -4877,6 +4929,39 @@ func TestMethodDelete(t *testing.T) {
 	}
 }
 
+func TestDropRoleForce(t *testing.T) {
+	paramtable.Init()
+	// disable rate limit
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	testCases := []struct {
+		name      string
+		body      string
+		forceDrop bool
+	}{
+		{name: "default", body: `{"roleName": "r1"}`, forceDrop: false},
+		{name: "force false", body: `{"roleName": "r1", "force": false}`, forceDrop: false},
+		{name: "force true", body: `{"roleName": "r1", "force": true}`, forceDrop: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DropRole(mock.Anything, mock.MatchedBy(func(req *milvuspb.DropRoleRequest) bool {
+				return req.GetRoleName() == "r1" && req.GetForceDrop() == tc.forceDrop
+			})).Return(commonSuccessStatus, nil).Once()
+			testEngine := initHTTPServerV2(mp, false)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(RoleCategory, DropAction), bytes.NewReader([]byte(tc.body)))
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			returnBody := &ReturnErrMsg{}
+			assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody))
+			assert.EqualValues(t, 0, returnBody.Code)
+		})
+	}
+}
+
 func TestMethodPost(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -5246,11 +5331,11 @@ func TestRESTV2AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -5307,11 +5392,11 @@ func TestRESTV2AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeLoad.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -5530,6 +5615,177 @@ func TestQueryOrderByFields(t *testing.T) {
 	assert.Equal(t, []string{"word_count:desc,book_id:asc"}, orderByValues)
 }
 
+func TestRESTV2QueryDefaultLimit(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	queryDefaultLimit := &params.HTTPCfg.QueryDefaultLimit
+	quotaEnabled := &params.QuotaConfig.QuotaAndLimitsEnabled
+	originalLimit, originalQuota := queryDefaultLimit.GetValue(), quotaEnabled.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, params.Save(queryDefaultLimit.Key, originalLimit))
+		assert.NoError(t, params.Save(quotaEnabled.Key, originalQuota))
+	})
+	require.NoError(t, params.Reset(queryDefaultLimit.Key))
+	require.Equal(t, int32(-1), queryDefaultLimit.GetAsInt32())
+	require.NoError(t, params.Save(quotaEnabled.Key, "false"))
+
+	const omitted = `{"collectionName":"book","filter":"book_id > 0"}`
+	const explicit = `{"collectionName":"book","filter":"book_id > 0","limit":10}`
+	for _, tc := range []struct {
+		name         string
+		defaultLimit string
+		body         string
+		wantLimits   []string
+	}{
+		{name: "omitted by default", body: omitted},
+		{name: "omitted with default 100", defaultLimit: "100", body: omitted, wantLimits: []string{"100"}},
+		{name: "omitted with default 200", defaultLimit: "200", body: omitted, wantLimits: []string{"200"}},
+		{name: "out-of-range default", defaultLimit: "4294967396", body: omitted},
+		{name: "explicit by default", body: explicit, wantLimits: []string{"10"}},
+		{name: "explicit with default 100", defaultLimit: "100", body: explicit, wantLimits: []string{"10"}},
+		{name: "zero with default 100", defaultLimit: "100", body: `{"collectionName":"book","filter":"book_id > 0","limit":0}`},
+		{name: "count with default 100", defaultLimit: "100", body: `{"collectionName":"book","outputFields":["count(*)"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultLimit != "" {
+				require.NoError(t, params.Save(queryDefaultLimit.Key, tc.defaultLimit))
+				t.Cleanup(func() { assert.NoError(t, params.Reset(queryDefaultLimit.Key)) })
+			}
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				CollectionName: DefaultCollectionName,
+				Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+				Status:         &StatusSuccess,
+			}, nil).Once()
+			var limits []string
+			mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+				for _, param := range req.GetQueryParams() {
+					if param.GetKey() == proxy.LimitKey {
+						limits = append(limits, param.GetValue())
+					}
+				}
+				return &milvuspb.QueryResults{Status: commonSuccessStatus}, nil
+			}).Once()
+			validateTestCases(t, initHTTPServerV2(mp, false), []requestBodyTestCase{{
+				path:        QueryAction,
+				requestBody: []byte(tc.body),
+			}}, false)
+			assert.Equal(t, tc.wantLimits, limits)
+		})
+	}
+}
+
+func TestRESTV2SearchDefaultLimit(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	searchDefaultLimit := &params.HTTPCfg.SearchDefaultLimit
+	quotaEnabled := &params.QuotaConfig.QuotaAndLimitsEnabled
+	originalLimit, originalQuota := searchDefaultLimit.GetValue(), quotaEnabled.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, params.Save(searchDefaultLimit.Key, originalLimit))
+		assert.NoError(t, params.Save(quotaEnabled.Key, originalQuota))
+	})
+	require.NoError(t, params.Reset(searchDefaultLimit.Key))
+	require.Equal(t, -1, searchDefaultLimit.GetAsInt())
+	require.NoError(t, params.Save(quotaEnabled.Key, "false"))
+
+	checkLimit := func(t *testing.T, pairs []*commonpb.KeyValuePair, key, want string) {
+		t.Helper()
+		var values []string
+		for _, pair := range pairs {
+			if pair.GetKey() == key {
+				values = append(values, pair.GetValue())
+			}
+		}
+		if want == "" {
+			assert.Empty(t, values, key)
+			return
+		}
+		assert.Equal(t, []string{want}, values, key)
+	}
+	for _, tc := range []struct {
+		name         string
+		defaultLimit string
+		limit        any
+		subLimit     any
+		flatTopK     int
+		wantSearch   string
+		wantRank     string
+		wantSub      string
+	}{
+		{name: "omitted"},
+		{name: "omitted with default 100", defaultLimit: "100", wantSearch: "100", wantRank: "100"},
+		{name: "explicit with default 100", defaultLimit: "100", limit: 10, subLimit: 20, wantSearch: "10", wantRank: "10", wantSub: "20"},
+		{name: "explicit zero", defaultLimit: "100", limit: 0, subLimit: 0, wantSearch: "0", wantRank: "0", wantSub: "0"},
+		{name: "explicit negative", defaultLimit: "100", limit: -1, subLimit: -1, wantSearch: "-1", wantRank: "-1", wantSub: "-1"},
+		{name: "flat topk with default 100", defaultLimit: "100", flatTopK: 7, wantSearch: "7", wantRank: "100", wantSub: "7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultLimit != "" {
+				require.NoError(t, params.Save(searchDefaultLimit.Key, tc.defaultLimit))
+				t.Cleanup(func() { assert.NoError(t, params.Reset(searchDefaultLimit.Key)) })
+			}
+			for _, action := range []string{SearchAction, HybridSearchAction, AdvancedSearchAction} {
+				t.Run(action, func(t *testing.T) {
+					mp := mocks.NewMockProxy(t)
+					mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+						Status: commonSuccessStatus,
+						Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+					}, nil).Once()
+					body := gin.H{"collectionName": "book"}
+					if tc.limit != nil {
+						body["limit"] = tc.limit
+					}
+					vectors := [][]float32{{0.1, 0.2}}
+					result := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{}}
+					var search *milvuspb.SearchRequest
+					var hybrid *milvuspb.HybridSearchRequest
+					if action == SearchAction {
+						body["data"] = vectors
+						body["annsField"] = FieldBookIntro
+						if tc.flatTopK != 0 {
+							body["searchParams"] = gin.H{"topk": tc.flatTopK}
+						}
+						mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+							search = req
+							return result, nil
+						}).Once()
+					} else {
+						subSearch := gin.H{"data": vectors, "annsField": FieldBookIntro}
+						if tc.subLimit != nil {
+							subSearch["limit"] = tc.subLimit
+						}
+						if tc.flatTopK != 0 {
+							subSearch["params"] = gin.H{"topk": tc.flatTopK}
+						}
+						body["search"] = []gin.H{subSearch}
+						body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+						mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+							hybrid = req
+							return result, nil
+						}).Once()
+					}
+					payload, err := json.Marshal(body)
+					require.NoError(t, err)
+					validateTestCases(t, initHTTPServerV2(mp, false), []requestBodyTestCase{{
+						path:        action,
+						requestBody: payload,
+					}}, false)
+					if action == SearchAction {
+						require.NotNil(t, search)
+						checkLimit(t, search.GetSearchParams(), common.TopKKey, tc.wantSearch)
+						return
+					}
+					require.NotNil(t, hybrid)
+					checkLimit(t, hybrid.GetRankParams(), proxy.LimitKey, tc.wantRank)
+					require.Len(t, hybrid.GetRequests(), 1)
+					checkLimit(t, hybrid.GetRequests()[0].GetSearchParams(), common.TopKKey, tc.wantSub)
+				})
+			}
+		})
+	}
+}
+
 func TestQueryGroupByFields(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
@@ -5569,8 +5825,6 @@ func TestQueryGroupByFields(t *testing.T) {
 			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "outputFields": ["count(*)"], "limit": 10}`),
 		},
 		{
-			// Global mixed count aggregates keep master behavior: REST forwards its
-			// default limit and Proxy rejects count(*) pagination.
 			path:        QueryAction,
 			requestBody: []byte(`{"collectionName": "book", "filter": "book_id > 0", "outputFields": ["count(*)", "sum(word_count)"]}`),
 		},
@@ -5586,18 +5840,19 @@ func TestQueryGroupByFields(t *testing.T) {
 
 	require.Len(t, queryParams, 6)
 	assert.Equal(t, "word_count,book_id", queryParams[0][proxy.GroupByFieldsKey])
-	assert.Equal(t, "100", queryParams[0][proxy.LimitKey])
+	assert.NotContains(t, queryParams[0], proxy.LimitKey)
 	assert.Equal(t, "word_count", queryParams[1][proxy.GroupByFieldsKey])
 	assert.Equal(t, "10", queryParams[1][proxy.LimitKey])
 	assert.Equal(t, "2", queryParams[1][proxy.OffsetKey])
 	assert.NotContains(t, queryParams[2], proxy.GroupByFieldsKey)
 	assert.NotContains(t, queryParams[2], proxy.LimitKey)
 	assert.NotContains(t, queryParams[3], proxy.GroupByFieldsKey)
-	assert.Equal(t, "100", queryParams[3][proxy.LimitKey])
+	assert.NotContains(t, queryParams[3], proxy.LimitKey)
 	assert.Equal(t, "word_count", queryParams[4][proxy.GroupByFieldsKey])
 	assert.Equal(t, "10", queryParams[4][proxy.LimitKey])
 	assert.Equal(t, "word_count", queryParams[5][proxy.GroupByFieldsKey])
 	assert.Equal(t, "word_count:asc", queryParams[5][proxy.OrderByFieldsKey])
+	assert.NotContains(t, queryParams[5], proxy.LimitKey)
 }
 
 func TestSearchOrderByFields(t *testing.T) {
@@ -7153,9 +7408,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7169,15 +7422,14 @@ func TestCommitImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7190,7 +7442,6 @@ func TestCommitImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7198,11 +7449,10 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().CommitImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7326,9 +7576,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7342,15 +7590,14 @@ func TestAbortImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7363,7 +7610,6 @@ func TestAbortImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7371,11 +7617,10 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().AbortImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7484,6 +7729,24 @@ func TestBindCollectionDataMetadataRequiredData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A middleware that already read the body leaves it under gin.BodyBytesKey:
+// httpcompress.RequestBodyMiddleware does so for a decompressed one. Reading
+// the request body again would hold a second copy of an insert that can be as
+// large as proxy.grpc.serverMaxRecvSize.
+func TestBindCollectionDataMetadataReusesCachedBody(t *testing.T) {
+	body := []byte(`{"collectionName":"book","data":[{"id":1}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v2/vectordb/entities/insert",
+		iotest.ErrReader(errors.New("the request body was read a second time")))
+	c.Set(gin.BodyBytesKey, body)
+
+	req := &CollectionDataReq{}
+	require.NoError(t, bindCollectionDataMetadata(c, req))
+	require.Equal(t, "book", req.CollectionName)
+	cached, _ := c.Get(gin.BodyBytesKey)
+	require.Same(t, &body[0], &cached.([]byte)[0], "the cached bytes are used as they are, not copied")
 }
 
 func BenchmarkCollectionDataBinding(b *testing.B) {
@@ -8342,4 +8605,71 @@ func TestTopLevelResultShapeErrorResponse(t *testing.T) {
 	assert.EqualValues(t, merr.Code(merr.ErrInvalidSearchResult), resp[HTTPReturnCode])
 	assert.Equal(t, wantMessage, resp[HTTPReturnMessage])
 	assert.NotContains(t, resp, HTTPReturnData)
+}
+
+func TestInsertRejectsWriteCondition(t *testing.T) {
+	mp := &mockProxyComponent{}
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, InsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, merr.Code(merr.ErrParameterInvalid), resp.Code)
+	assert.Contains(t, resp.Message, "writeCondition is only supported for upsert")
+}
+
+func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	mp := &mockProxyComponent{}
+	describePatch := mockey.Mock((*mockProxyComponent).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionName: DefaultCollectionName,
+		Schema:         schema,
+		ShardsNum:      ShardNumDefault,
+		Status:         &StatusSuccess,
+	}, nil).Build()
+	defer describePatch.UnPatch()
+	upsertPatch := mockey.Mock((*mockProxyComponent).Upsert).To(func(_ *mockProxyComponent, _ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+		require.True(t, req.GetPartialUpdate())
+		require.NotNil(t, req.GetWriteCondition())
+		assert.Equal(t, "version", req.GetWriteCondition().GetField())
+		assert.Equal(t, milvuspb.WriteCondition_GT, req.GetWriteCondition().GetOp())
+		return &milvuspb.MutationResult{
+			Status:    commonSuccessStatus,
+			UpsertCnt: 0,
+			IDs: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{}}},
+			},
+		}, nil
+	}).Build()
+	defer upsertPatch.UnPatch()
+	testEngine := initHTTPServerV2(mp, false)
+
+	w := httptest.NewRecorder()
+	body := `{"collectionName": "book", "data": [{"id": 1, "version": 2}], "writeCondition": {"field": "version", "op": "gt"}}`
+	testEngine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, UpsertAction), strings.NewReader(body)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.EqualValues(t, merr.Code(nil), resp[HTTPReturnCode])
+	data, ok := resp[HTTPReturnData].(map[string]interface{})
+	require.True(t, ok)
+	assert.EqualValues(t, 0, data["upsertCount"])
+	assert.Equal(t, []interface{}{}, data["upsertIds"])
+	assert.Equal(t, []interface{}{}, data["succIndex"])
 }

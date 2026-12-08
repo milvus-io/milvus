@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
@@ -811,6 +812,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		defer t.features.HitAll()
 	}
 	collectCommonRequestFeatures(t.request, t.featureSink())
+	collectQueryFunctionChainFeature(t.request.GetFunctionChains(), t.featureSink())
 	t.Base.MsgType = commonpb.MsgType_Retrieve
 	t.Base.SourceID = paramtable.GetNodeID()
 
@@ -1562,7 +1564,7 @@ func (t *QueryTask) shardRequest(nodeID int64, channel string) (req *querypb.Que
 }
 
 func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	ctx = grpcclient.WithFailFastOnOverload(retry.WithMaxAttemptsContext(ctx, 1))
 	req, skip := t.shardRequest(nodeID, channel)
 	if skip {
 		return nil

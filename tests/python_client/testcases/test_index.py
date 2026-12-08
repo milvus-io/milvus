@@ -1432,26 +1432,18 @@ class TestIndexInvalid(TestcaseBase):
     @pytest.mark.tags(CaseLabel.L2)
     def test_turning_on_mmap_for_scalar_index(self):
         """
-        target: turn on mmap for scalar indexes
-        method: turn on mmap for scalar indexes
-        expected: raise exception
+        target: enable mmap on an STL_SORT index
+        method: create the index, alter its mmap property and read it back
+        expected: the index reports mmap enabled
         """
         collection_w = self.init_collection_general(prefix, is_index=False, is_all_data_type=True)[0]
-        # Trie support now
-        scalar_index = ["STL_SORT"]
-        scalar_fields = [ct.default_int16_field_name]
-        for i in range(len(scalar_fields)):
-            index_name = f"scalar_index_name_{i}"
-            scalar_index_params = {"index_type": f"{scalar_index[i]}"}
-            collection_w.create_index(scalar_fields[i], index_params=scalar_index_params, index_name=index_name)
-            assert collection_w.has_index(index_name=index_name)[0] is True
-            collection_w.alter_index(
-                index_name,
-                {"mmap.enabled": True},
-                check_task=CheckTasks.err_res,
-                check_items={ct.err_code: 65535, ct.err_msg: f"index type {scalar_index[i]} does not support mmap"},
-            )
-            collection_w.drop_index(index_name)
+        index_name = "scalar_sort_index"
+        collection_w.create_index(
+            ct.default_int16_field_name, index_params={"index_type": "STL_SORT"}, index_name=index_name
+        )
+        collection_w.alter_index(index_name, {"mmap.enabled": True})
+        assert collection_w.index(index_name=index_name)[0].params["mmap.enabled"] == "True"
+        collection_w.drop_index(index_name)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_alter_index_invalid(self):

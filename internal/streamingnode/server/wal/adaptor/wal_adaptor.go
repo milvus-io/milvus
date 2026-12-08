@@ -193,6 +193,11 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 
 	// Setup the term of wal.
 	msg = msg.WithWALTerm(w.Channel().Term)
+	// Budget cache reads and writes must be under the WAL lock, like AlterWAL
+	// invalidation. Volatile confirmations never reach the physical backend.
+	if utility.GetNotPersisted(ctx) == nil {
+		ctx = interceptors.WithRecordBudget(ctx, w.chunkPayloadSize)
+	}
 	ctx = redo.WithCallerContext(ctx)
 
 	// we need to promise the state of wal kept consistent with the memory state of streamingnode.
@@ -224,7 +229,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			}
 
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.appendWithOptionalChunking(ctx, msg)
+			msgID, err := w.appendWithOptionalChunking(ctx, msg, interceptors.RecordBudget(ctx))
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				return msgID, err
@@ -275,9 +280,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 }
 
 // appendWithOptionalChunking appends a logical message, splitting it into WAL
-// records only when streaming.splitChunkSN is enabled. During a rolling
-// upgrade, proxy.splitChunk stays enabled until every StreamingNode has been
-// upgraded and observed streaming.splitChunkSN=true.
+// records when the payload exceeds the selected backend's payload budget.
 //
 // The timetick durability barrier does not depend on record adjacency: a
 // TimeTick(T) message is only published after every message with ts <= T has
@@ -285,14 +288,17 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 // watermark over the consecutive acknowledged prefix, and a chunked message
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
-func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage, recordBudget int) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
-	if msg.MessageType() == message.MessageTypeAlterWAL || !paramtable.Get().StreamingCfg.SplitChunkSN.GetAsBool() {
+	if msg.MessageType() == message.MessageTypeAlterWAL {
 		return w.appendOne(ctx, msg)
 	}
 
-	chunkPayloadSize := w.chunkPayloadSize()
+	if err := interceptors.CheckProperties(msg, recordBudget); err != nil {
+		return nil, err
+	}
+	chunkPayloadSize := interceptors.ChunkPayloadSize(recordBudget)
 	if chunkPayloadSize <= 0 || len(msg.IntoMessageProto().GetPayload()) <= chunkPayloadSize {
 		return w.appendOne(ctx, msg)
 	}
@@ -328,12 +334,14 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 // for newly arriving appends.
 const chunkPayloadSizeRefresh = time.Second
 
-// chunkPayloadSize reports the payload-size budget per WAL record: the active
-// backend's enforced limit, or Woodpecker's configured Milvus chunk threshold,
-// minus reserve headroom for properties, cipher metadata, and the backend
-// envelope. A zero value disables chunking because no limit/threshold is
-// configured (RocksMQ or an unrecognized WAL); bounded WAL configuration is
-// normalized to at least 256 KiB before reaching this path.
+// chunkPayloadSize reports the physical record budget per WAL record: the
+// active backend's enforced limit, or Woodpecker's configured Milvus chunk
+// threshold, minus reserve headroom for framing and bounded metadata added
+// during append. interceptors.PropertiesBudget and
+// interceptors.ChunkPayloadSize partition this budget into fixed property and
+// payload shares. A zero value disables chunking because no
+// limit/threshold is configured (RocksMQ or an unrecognized WAL); bounded WAL
+// configuration is normalized to at least 256 KiB before reaching this path.
 //
 // Served from a cache refreshed at most once per chunkPayloadSizeRefresh:
 // GetConfig traverses two concurrent lookup structures plus source resolution,

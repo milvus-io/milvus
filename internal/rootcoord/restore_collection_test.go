@@ -127,8 +127,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: structSubFieldOriginTestSchema("restored"),
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID:                   true,
+			allowInternalStructSubFieldParams: true,
 		}
 		require.NoError(t, task.prepareSchema(context.TODO()))
 		subFields := task.body.CollectionSchema.GetStructArrayFields()[0].GetFields()
@@ -147,8 +147,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID:                   true,
+			allowInternalStructSubFieldParams: true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -167,8 +167,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID:                   true,
+			allowInternalStructSubFieldParams: true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -190,8 +190,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID:                   true,
+			allowInternalStructSubFieldParams: true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -210,8 +210,8 @@ func TestPrepareSchemaStructSubFieldOriginMarker(t *testing.T) {
 				CollectionName:   "restored",
 				CollectionSchema: schema,
 			},
-			preserveFieldID:                 true,
-			allowStructSubFieldOriginMarker: true,
+			preserveFieldID:                   true,
+			allowInternalStructSubFieldParams: true,
 		}
 		err := task.prepareSchema(context.TODO())
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -233,9 +233,33 @@ func TestPrepareRestoreCollectionAllowsStructSubFieldOriginMarker(t *testing.T) 
 	core := &Core{}
 	_, _, err = core.PrepareRestoreCollection(context.TODO(), &milvuspb.CreateCollectionRequest{
 		DbName: "default", CollectionName: "restored", Schema: schema,
-	}, nil)
+	}, nil, false)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.NotNil(t, captured)
 	require.True(t, captured.preserveFieldID)
-	require.True(t, captured.allowStructSubFieldOriginMarker)
+	require.True(t, captured.allowInternalStructSubFieldParams)
+	require.True(t, captured.restoreAnalyzerDefinitions)
+	_, _, err = core.PrepareRestoreCollection(context.TODO(), &milvuspb.CreateCollectionRequest{
+		DbName: "default", CollectionName: "restored", Schema: schema,
+	}, nil, true)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.False(t, captured.restoreAnalyzerDefinitions)
+}
+
+func TestRestoreCompletionInvalidatesQuotaMetadata(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", State: etcdpb.CollectionState_CollectionRestoring}
+	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, collID2Meta: map[int64]*model.Collection{10: collection}}
+	baseline := mt.readQuotaMetadata(true)
+	require.Nil(t, baseline.Collections[10].Collection, "a restoring collection is not available")
+	mt.acknowledgeQuotaMetadata(baseline)
+	require.Empty(t, mt.readQuotaMetadata(false).Collections)
+
+	patch := mockey.Mock((*kvrootcoord.Catalog).AlterCollection).Return(nil).Build()
+	defer patch.UnPatch()
+	require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 10))
+	changed := mt.readQuotaMetadata(false)
+	require.Contains(t, changed.Collections, int64(10))
+	require.NotNil(t, changed.Collections[10].Collection)
 }

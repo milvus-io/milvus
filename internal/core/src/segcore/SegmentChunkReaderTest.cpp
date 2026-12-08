@@ -21,7 +21,7 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <tuple>
+#include <variant>
 
 #include "gtest/gtest.h"
 #include "common/Common.h"
@@ -31,14 +31,15 @@
 #include "expr/ITypeExpr.h"
 #include "exec/expression/ColumnExpr.h"
 #include "exec/expression/CompareExpr.h"
+#include "exec/expression/NullExpr.h"
 #include "exec/operator/search-groupby/GroupMembership.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/plan.pb.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanNode.h"
 #include "segcore/SegcoreConfig.h"
-#include "segcore/SegmentChunkReader.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/Utils.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "mmap/ChunkedColumn.h"
 #include "test_utils/cachinglayer_test_utils.h"
@@ -47,70 +48,45 @@
 
 namespace milvus::segcore {
 
-TEST(SegmentChunkReader, NumericVariantMismatchIsSystemError) {
-    const data_access_type value = int64_t{7};
-
-    try {
-        (void)get_from_variant<int32_t>(value);
-        FAIL() << "expected a variant type mismatch";
-    } catch (const SegcoreError& error) {
-        EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
+TEST(ValueViewTest, RejectsWrongTargetAndWrongWidthIndependently) {
+    const int64_t data = 7;
+    for (const auto value :
+         {ValueView{TargetType::Double, &data, 0, sizeof(data)},
+          ValueView{TargetType::Int64, &data, 0, sizeof(int32_t)}}) {
+        SCOPED_TRACE(value.byte_width);
+        try {
+            (void)value.data_as<int64_t>();
+            FAIL() << "expected an incompatible value view to be rejected";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
+        }
     }
 }
 
-TEST(SegmentChunkReader, StringVariantMismatchIsSystemError) {
-    const data_access_type value = true;
-
-    try {
-        (void)get_from_variant<std::string>(value);
-        FAIL() << "expected a variant type mismatch";
-    } catch (const SegcoreError& error) {
-        EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
-    }
-}
-
-// MoveCursorForSingleChunk used to lack a break: once processed_rows reached
-// batch_size the condition stayed true for every remaining row, so the loops ran
-// to the end of the segment and left the cursor on the last row instead of on
-// batch_size. Compare MoveCursorForMultipleChunk (same class) and
-// MoveCursorForData (exec/expression/Expr.h), which both stop.
-TEST(SegmentChunkReader, MoveCursorForSingleChunkStopsAtBatchBoundary) {
+TEST(SegmentChunkReader, GrowingCursorStopsAtBatchBoundary) {
     auto schema = std::make_shared<Schema>();
-    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
     schema->set_primary_field_id(pk);
-    auto segment = CreateGrowingSegment(schema, empty_index_meta);
-
-    const int64_t size_per_chunk = segment->size_per_chunk();
-    ASSERT_GT(size_per_chunk, 0);
-    const int64_t active_count = 2 * size_per_chunk + 1;
-    const SegmentChunkReader reader(nullptr, segment.get(), active_count);
-
-    const int64_t num_chunk =
-        (active_count + size_per_chunk - 1) / size_per_chunk;
-    const int64_t batch_size = size_per_chunk;
-
-    int64_t chunk_id = 0;
-    int64_t chunk_pos = 0;
-    reader.MoveCursorForSingleChunk(chunk_id, chunk_pos, num_chunk, batch_size);
-
-    const int64_t absolute_offset = chunk_id * size_per_chunk + chunk_pos;
-    EXPECT_EQ(absolute_offset, batch_size)
-        << "cursor must advance by exactly batch_size";
-    EXPECT_LT(absolute_offset, active_count)
-        << "cursor was pushed to the segment end";
-
-    // A second move continues from where the first one stopped.
-    reader.MoveCursorForSingleChunk(chunk_id, chunk_pos, num_chunk, batch_size);
-    EXPECT_EQ(chunk_id * size_per_chunk + chunk_pos, 2 * batch_size);
+    InsertRecordGrowing record(*schema, 2);
+    auto column = record.get_column(pk);
+    const int64_t values[]{0, 1, 2, 3, 4};
+    auto data = CreateDataArrayFrom(values, nullptr, 5, (*schema)[pk]);
+    column->WriteRange(0, 5, *data);
+    record.ack_responder_->AddSegment(0, 5);
+    auto cursor =
+        column->Scan(nullptr, ScanOptions::ForData(0, TargetType::Int64));
+    ASSERT_TRUE(cursor);
+    ScanBatch batch;
+    for (int64_t start : {0, 2, 4}) {
+        ASSERT_TRUE(cursor->Next(2, ScanReadMode::DataAndValidity, &batch));
+        EXPECT_EQ(batch.row_id_start, start);
+        EXPECT_EQ(batch.size, std::min<int64_t>(2, 5 - start));
+        EXPECT_EQ(cursor->Position(), start + batch.size);
+    }
+    EXPECT_FALSE(cursor->Next(2, ScanReadMode::DataAndValidity, &batch));
 }
 
-// The same bug seen through the expression stack, which is what makes it a
-// correctness bug rather than a wasted scan: PhyConjunctFilterExpr skips the
-// remaining inputs of an all-false batch by calling MoveCursor() on them, so a
-// cursor left at the segment end makes the *next* batch of the skipped
-// expression read nothing. CompareExpr on a growing segment is the shortest
-// route to MoveCursorForSingleChunk -- CompareExpr.h takes it whenever the
-// segment is not chunked.
+// A conjunct that short-circuits one window must resume at the next logical row.
 TEST(SegmentChunkReader, GrowingConjunctSkipKeepsNextBatchCorrect) {
     // Both knobs are process-global. Small values keep the fixture cheap while
     // still giving several batches, and several chunks per batch so the
@@ -324,16 +300,19 @@ using ReaderFixedColumn = ReaderColumn<ChunkedColumn>;
 
 class ReaderSegment : public ChunkedSegmentSealedImpl {
  public:
-    ReaderSegment(SchemaPtr schema,
-                  std::shared_ptr<ChunkedColumnInterface> column)
+    ReaderSegment(SchemaPtr schema, std::shared_ptr<ChunkStorage> column)
         : ChunkedSegmentSealedImpl(
               schema, empty_index_meta, SegcoreConfig::default_config(), 101),
           column_(std::move(column)) {
     }
-    std::shared_ptr<ChunkedColumnInterface>
-    GetChunkedColumn(FieldId field) const override {
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field) const override {
         EXPECT_FALSE(forbid_live_column_read);
         return Column(field);
+    }
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+    GetDataScanResources(FieldId field) const override {
+        return {GetColumn(field), {}};
     }
     bool
     HasFieldData(FieldId) const override {
@@ -367,8 +346,7 @@ class ReaderSegment : public ChunkedSegmentSealedImpl {
     }
 
     void
-    SetOtherColumn(FieldId field,
-                   std::shared_ptr<ChunkedColumnInterface> column) {
+    SetOtherColumn(FieldId field, std::shared_ptr<ChunkStorage> column) {
         other_field_ = field;
         other_column_ = std::move(column);
     }
@@ -385,45 +363,25 @@ class ReaderSegment : public ChunkedSegmentSealedImpl {
     }
 
  private:
-    std::shared_ptr<ChunkedColumnInterface>
+    std::shared_ptr<ChunkStorage>
     Column(FieldId field) const {
         return field == other_field_ ? other_column_ : column_;
     }
     FieldId other_field_{-1};
-    std::shared_ptr<ChunkedColumnInterface> other_column_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> other_column_;
+    std::shared_ptr<ChunkStorage> column_;
 };
 
 class ReaderSnapshot : public SegmentReadSnapshot {
  public:
-    explicit ReaderSnapshot(std::shared_ptr<ChunkedColumnInterface> column)
+    explicit ReaderSnapshot(std::shared_ptr<ChunkStorage> column)
         : column_(std::move(column)) {
-    }
-    int64_t
-    chunk_size(FieldId, int64_t chunk, OpContext* = nullptr) const override {
-        return column_->chunk_row_nums(chunk);
-    }
-    int64_t
-    num_rows_until_chunk(FieldId,
-                         int64_t chunk,
-                         OpContext* = nullptr) const override {
-        return column_->GetNumRowsUntilChunk(chunk);
-    }
-    std::pair<int64_t, int64_t>
-    get_chunk_by_offset(FieldId,
-                        int64_t offset,
-                        OpContext* = nullptr) const override {
-        return column_->GetChunkIDByOffset(offset);
-    }
-    int64_t
-    num_chunk_data(FieldId, OpContext* = nullptr) const override {
-        return column_->num_chunks();
     }
     int64_t
     get_row_count() const override {
         return column_->NumRows();
     }
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId) const override {
         ++column_reads;
         return {column_, FieldSkipMetricsView{}};
@@ -436,21 +394,14 @@ class ReaderSnapshot : public SegmentReadSnapshot {
     mutable int64_t column_reads = 0;
 
  private:
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
 };
 
-class SegmentChunkReaderStringTest
-    : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+class SegmentChunkReaderStringTest : public ::testing::TestWithParam<bool> {
  protected:
-    bool
-    CursorOwnsPin() const {
-        return std::get<1>(GetParam());
-    }
     void
     SetUp() override {
-        SegcoreConfig::default_config().set_scan_cursor_owns_pin(
-            CursorOwnsPin());
-        const auto nullable = std::get<0>(GetParam());
+        const bool nullable = GetParam();
         auto schema = std::make_shared<Schema>();
         auto pk = schema->AddDebugField("pk", DataType::INT64);
         schema->set_primary_field_id(pk);
@@ -463,17 +414,12 @@ class SegmentChunkReaderStringTest
         ASSERT_NE(column_, nullptr);
         segment_ = std::make_unique<ReaderSegment>(schema, column_);
     }
-    void
-    TearDown() override {
-        SegcoreConfig::default_config().set_scan_cursor_owns_pin(
-            saved_cursor_owns_pin_);
-    }
     std::shared_ptr<ReaderStringColumn>
     MakeColumn(const std::vector<int64_t>& rows_per_chunk,
                const std::shared_ptr<ReaderStats>& stats,
                std::vector<std::optional<std::string>>& expected,
                bool other = false) {
-        const auto nullable = std::get<0>(GetParam());
+        const bool nullable = GetParam();
         std::vector<std::unique_ptr<Chunk>> chunks;
         int64_t row = 0;
         for (auto rows : rows_per_chunk) {
@@ -537,11 +483,10 @@ class SegmentChunkReaderStringTest
             slot, (*schema_)[other ? other_field_ : field_], stats);
     }
     void
-    Check(const data_access_type& value, int64_t row) {
+    Check(std::optional<std::string_view> value, int64_t row) {
         ASSERT_EQ(value.has_value(), expected_[row].has_value()) << row;
         if (value) {
-            EXPECT_EQ(get_from_variant<std::string>(value), *expected_[row])
-                << row;
+            EXPECT_EQ(*value, *expected_[row]) << row;
         }
     }
     std::unique_ptr<exec::PhyColumnExpr>
@@ -589,20 +534,12 @@ class SegmentChunkReaderStringTest
     std::unique_ptr<ReaderSegment> segment_;
     std::vector<std::optional<std::string>> expected_;
     std::vector<std::weak_ptr<ChunkMmapGuard>> lifetimes_;
-    const bool saved_cursor_owns_pin_ =
-        SegcoreConfig::default_config().get_scan_cursor_owns_pin();
 };
 
 template <typename Traits>
 class SegmentChunkReaderScalarTest : public ::testing::Test {
  protected:
     using T = typename Traits::NativeType;
-
-    void
-    TearDown() override {
-        SegcoreConfig::default_config().set_scan_cursor_owns_pin(
-            saved_cursor_owns_pin_);
-    }
 
     static T
     Value(int64_t row) {
@@ -656,8 +593,6 @@ class SegmentChunkReaderScalarTest : public ::testing::Test {
     }
 
     std::vector<std::weak_ptr<ChunkMmapGuard>> lifetimes_;
-    const bool saved_cursor_owns_pin_ =
-        SegcoreConfig::default_config().get_scan_cursor_owns_pin();
 };
 
 using ReaderScalarTypes = ::testing::Types<TypeTraits<DataType::BOOL>,
@@ -674,74 +609,67 @@ TYPED_TEST_SUITE(SegmentChunkReaderScalarTest, ReaderScalarTypes);
 TYPED_TEST(SegmentChunkReaderScalarTest,
            ScanAndTakeKeepSnapshotWindowsOffsetsAndNulls) {
     for (const bool nullable : {false, true}) {
-        for (const bool cursor_owns_pin : {false, true}) {
-            SegcoreConfig::default_config().set_scan_cursor_owns_pin(
-                cursor_owns_pin);
-            auto schema = std::make_shared<Schema>();
-            auto pk = schema->AddDebugField("pk", DataType::INT64);
-            schema->set_primary_field_id(pk);
-            auto field =
-                schema->AddDebugField("value", TypeParam::TypeKind, nullable);
-            auto stats = std::make_shared<ReaderStats>();
-            auto column =
-                this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
-            ASSERT_NE(column, nullptr);
-            ReaderSegment segment(schema, column);
-            ReaderSnapshot snapshot(column);
-            segment.forbid_live_column_read = true;
-            auto logical = std::make_shared<expr::ColumnExpr>(
-                expr::ColumnInfo(field, TypeParam::TypeKind));
-            exec::PhyColumnExpr expression(
-                {}, logical, "direct scalar", nullptr, &segment, 17, 4);
-            expression.SetSnapshot(&snapshot);
-            exec::EvalCtx context(nullptr);
-            const auto check = [&](int64_t start,
-                                   exec::OffsetVector* offsets = nullptr) {
-                context.set_offset_input(offsets);
-                VectorPtr result;
-                expression.Eval(context, result);
-                const auto values =
-                    std::dynamic_pointer_cast<ColumnVector>(result);
-                ASSERT_NE(values, nullptr);
-                for (int64_t i = 0; i < values->size(); ++i) {
-                    const auto row = offsets ? (*offsets)[i] : start + i;
-                    const auto valid = !nullable || (row != 6 && row != 14);
-                    EXPECT_EQ(values->ValidAt(i), valid);
-                    if (valid) {
-                        EXPECT_EQ(values->template RawAsValues<
-                                      typename TestFixture::T>()[i],
-                                  TestFixture::Value(row));
-                    }
-                }
-            };
-            for (int64_t start = 0; start < 17; start += 4) {
-                if (start == 4) {
-                    expression.MoveCursor();
-                    continue;
-                }
-                check(start);
-                if (start == 8) {
-                    exec::OffsetVector offsets{16, 6, 0, 16, 5, 14};
-                    const auto pins_before = stats->pins;
-                    check(0, &offsets);
-                    EXPECT_EQ(stats->pins - pins_before, 6);
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk);
+        auto field =
+            schema->AddDebugField("value", TypeParam::TypeKind, nullable);
+        auto stats = std::make_shared<ReaderStats>();
+        auto column = this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
+        ASSERT_NE(column, nullptr);
+        ReaderSegment segment(schema, column);
+        ReaderSnapshot snapshot(column);
+        segment.forbid_live_column_read = true;
+        auto logical = std::make_shared<expr::ColumnExpr>(
+            expr::ColumnInfo(field, TypeParam::TypeKind));
+        exec::PhyColumnExpr expression(
+            {}, logical, "direct scalar", nullptr, &segment, 17, 4);
+        expression.SetSnapshot(&snapshot);
+        exec::EvalCtx context(nullptr);
+        const auto check = [&](int64_t start,
+                               exec::OffsetVector* offsets = nullptr) {
+            context.set_offset_input(offsets);
+            VectorPtr result;
+            expression.Eval(context, result);
+            const auto values = std::dynamic_pointer_cast<ColumnVector>(result);
+            ASSERT_NE(values, nullptr);
+            for (int64_t i = 0; i < values->size(); ++i) {
+                const auto row = offsets ? (*offsets)[i] : start + i;
+                const auto valid = !nullable || (row != 6 && row != 14);
+                EXPECT_EQ(values->ValidAt(i), valid);
+                if (valid) {
+                    EXPECT_EQ(values->template RawAsValues<
+                                  typename TestFixture::T>()[i],
+                              TestFixture::Value(row));
                 }
             }
-            EXPECT_EQ(stats->scans, 1);
-            EXPECT_EQ(stats->takes, 1);
-            EXPECT_EQ(stats->seeks, 1);
-            EXPECT_EQ(stats->scanned_rows, 13);
-            EXPECT_LE(stats->largest_scan, 4);
-            EXPECT_EQ(stats->legacy_spans, 0);
-            EXPECT_EQ(stats->pins, cursor_owns_pin ? 8 : 10);
-            EXPECT_EQ(snapshot.column_reads, 1);
+        };
+        for (int64_t start = 0; start < 17; start += 4) {
+            if (start == 4) {
+                expression.MoveCursor();
+                continue;
+            }
+            check(start);
+            if (start == 8) {
+                exec::OffsetVector offsets{16, 6, 0, 16, 5, 14};
+                const auto pins_before = stats->pins;
+                check(0, &offsets);
+                EXPECT_EQ(stats->pins - pins_before, 6);
+            }
         }
+        EXPECT_EQ(stats->scans, 1);
+        EXPECT_EQ(stats->takes, 1);
+        EXPECT_EQ(stats->seeks, 1);
+        EXPECT_EQ(stats->scanned_rows, 13);
+        EXPECT_LE(stats->largest_scan, 4);
+        EXPECT_EQ(stats->legacy_spans, 0);
+        EXPECT_EQ(stats->pins, 10);
+        EXPECT_EQ(snapshot.column_reads, 1);
     }
 }
 
 TYPED_TEST(SegmentChunkReaderScalarTest,
            ContinuousScanRetainsOnlyCurrentCellWithExplicitPolicy) {
-    SegcoreConfig::default_config().set_scan_cursor_owns_pin(false);
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     schema->set_primary_field_id(pk);
@@ -795,7 +723,7 @@ TEST_P(SegmentChunkReaderStringTest, SmallWindowsDoNotRebuildWholeChunkViews) {
     EXPECT_EQ(stats_->scanned_rows, expected_.size());
     EXPECT_LE(stats_->largest_scan, 17);
     EXPECT_EQ(stats_->scans, 1);
-    EXPECT_EQ(stats_->pins, CursorOwnsPin() ? 3 : 486);
+    EXPECT_EQ(stats_->pins, 486);
 }
 
 TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
@@ -808,41 +736,38 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
     }
     Evaluate(*expression, 8192);
     Evaluate(*expression, 8194);
-    SegmentChunkReader reader(nullptr, segment_.get(), expected_.size());
-    reader.SetSnapshot(&snapshot);
-    auto chunk_accessor =
-        reader.GetChunkDataAccessor(DataType::VARCHAR, field_, 1);
-    Check(chunk_accessor(0), 8192);
+    auto getter =
+        snapshot.GetColumn(field_)->OpenGetter<std::string_view>(nullptr);
+    Check(getter.Get(8192), 8192);
     exec::OffsetVector offsets{8198, 0, 8198};
     Evaluate(*expression, 0, &offsets);
     EXPECT_EQ(snapshot.column_reads, 2);
     EXPECT_EQ(stats_->scans, 1);
 }
 
-// The pinned ApplyFieldValidData path must read the validity bitmap from the
-// frozen snapshot column, not from the live segment. A NULL row (row 16 in
-// chunk 0) must be cleared while valid rows stay set; if the write went to the
-// live segment instead, forbid_live_column_read would trip on the fallback.
-TEST_P(SegmentChunkReaderStringTest, ApplyFieldValidDataUsesBoundSnapshot) {
-    if (!std::get<0>(GetParam())) {
-        // Non-nullable columns short-circuit inside ApplyValidDataInChunk.
-        return;
-    }
+TEST_P(SegmentChunkReaderStringTest, IsNullUsesBoundSnapshot) {
+    constexpr int64_t size = 18;
+    const bool nullable = GetParam();
     ReaderSnapshot snapshot(column_);
+    auto logical = std::make_shared<expr::NullExpr>(
+        expr::ColumnInfo(field_, DataType::VARCHAR, {}, nullable),
+        proto::plan::NullExpr_NullOp_IsNull);
+    exec::PhyNullExpr expression(
+        {}, logical, "is null", nullptr, segment_.get(), size, size, 0);
+    expression.SetSnapshot(&snapshot);
     segment_->forbid_live_column_read = true;
-    SegmentChunkReader reader(nullptr, segment_.get(), expected_.size());
-    reader.SetSnapshot(&snapshot);
-
-    // chunk 0 spans rows [0, 8192); row 16 is NULL, rows 0 and 17 are valid.
-    const int64_t size = 8192;
-    TargetBitmap valid(size, true);
-    reader.ApplyFieldValidData(
-        nullptr, field_, 0, 0, size, TargetBitmapView(valid));
-
-    EXPECT_FALSE(valid[16]);
-    EXPECT_TRUE(valid[0]);
-    EXPECT_TRUE(valid[17]);
-    EXPECT_EQ(snapshot.column_reads, 1);
+    exec::EvalCtx context(nullptr);
+    VectorPtr result;
+    expression.Eval(context, result);
+    const auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+    ASSERT_NE(column, nullptr);
+    ASSERT_EQ(column->size(), size);
+    const TargetBitmapView is_null(column->GetRawData(), size);
+    for (int64_t row = 0; row < size; ++row) {
+        EXPECT_TRUE(column->ValidAt(row)) << row;
+        EXPECT_EQ(is_null[row], !expected_[row].has_value()) << row;
+    }
+    EXPECT_EQ(stats_->scanned_rows, nullable ? size : 0);
 }
 
 TEST_P(SegmentChunkReaderStringTest,
@@ -945,15 +870,6 @@ TEST_P(SegmentChunkReaderStringTest,
     EXPECT_EQ(other_stats->seeks, 2);
 }
 
-TEST_P(SegmentChunkReaderStringTest, OneAccessorCanScanAcrossManyWindows) {
-    auto expression = MakeExpression();
-    for (int64_t start = 0; start < expected_.size(); start += 17) {
-        Evaluate(*expression, start);
-    }
-    EXPECT_EQ(stats_->scanned_rows, expected_.size());
-    EXPECT_EQ(stats_->pins, CursorOwnsPin() ? 3 : 486);
-}
-
 TEST_P(SegmentChunkReaderStringTest,
        SparseTakePreservesOrderDuplicatesAndNulls) {
     auto expression = MakeExpression();
@@ -965,23 +881,22 @@ TEST_P(SegmentChunkReaderStringTest,
     EXPECT_EQ(stats_->pins, 3);
 }
 
-TEST_P(SegmentChunkReaderStringTest,
-       RandomChunkAccessorKeepsBorrowedDataPinned) {
-    SegmentChunkReader reader(nullptr, segment_.get(), expected_.size());
-    auto accessor = reader.GetChunkDataAccessor(DataType::VARCHAR, field_, 1);
-    auto value = accessor(0);
-    column_->ManualEvictCache();
-    EXPECT_FALSE(lifetimes_[1].expired());
-    Check(value, 8192);
-    Check(accessor(6), 8198);
-    EXPECT_EQ(stats_->legacy_view_rows, 0);
-    accessor = {};
+TEST_P(SegmentChunkReaderStringTest, RandomGetterKeepsBorrowedDataPinned) {
+    {
+        auto getter = column_->OpenGetter<std::string_view>(nullptr);
+        auto value = getter.Get(8192);
+        column_->ManualEvictCache();
+        EXPECT_FALSE(lifetimes_[1].expired());
+        Check(value, 8192);
+        Check(getter.Get(8198), 8198);
+        EXPECT_EQ(stats_->legacy_view_rows, 0);
+    }
     column_->ManualEvictCache();
     EXPECT_TRUE(lifetimes_[1].expired());
 }
 
 TEST_P(SegmentChunkReaderStringTest,
-       ScanPinSurvivesEvictionUntilAccessorRelease) {
+       ColumnScanReusesCursorButReleasesBatchPinsAcrossWindows) {
     auto expression = MakeExpression(2);
     for (int64_t row = 0; row < 8192; row += 2) {
         expression->MoveCursor();
@@ -989,31 +904,10 @@ TEST_P(SegmentChunkReaderStringTest,
     Evaluate(*expression, 8192);
     auto result = Evaluate(*expression, 8194);
     column_->ManualEvictCache();
-    EXPECT_EQ(lifetimes_[1].expired(), !CursorOwnsPin());
+    EXPECT_TRUE(lifetimes_[1].expired());
     EXPECT_EQ(result->RawAsValues<std::string>()[1], *expected_[8195]);
-    EXPECT_EQ(stats_->pins, CursorOwnsPin() ? 1 : 2);
-    expression.reset();
-    column_->ManualEvictCache();
-    EXPECT_TRUE(lifetimes_[1].expired());
-}
-
-TEST_P(SegmentChunkReaderStringTest,
-       PersistentScanUsesConfiguredPinLifetimeAcrossWindows) {
-    auto expression = MakeExpression(2);
-    for (int64_t row = 0; row < 8192; row += 2) {
-        expression->MoveCursor();
-    }
-    Evaluate(*expression, 8192);
-    // Scan captures its policy once, not once per expression window.
-    SegcoreConfig::default_config().set_scan_cursor_owns_pin(!CursorOwnsPin());
-    Evaluate(*expression, 8194);
-    EXPECT_EQ(stats_->pins, CursorOwnsPin() ? 1 : 2);
+    EXPECT_EQ(stats_->pins, 2);
     EXPECT_EQ(stats_->scans, 1);
-    column_->ManualEvictCache();
-    EXPECT_EQ(lifetimes_[1].expired(), !CursorOwnsPin());
-    expression.reset();
-    column_->ManualEvictCache();
-    EXPECT_TRUE(lifetimes_[1].expired());
 }
 
 TEST_P(SegmentChunkReaderStringTest, TakeOwnsItsPinAfterColumnRelease) {
@@ -1028,8 +922,8 @@ TEST_P(SegmentChunkReaderStringTest, TakeOwnsItsPinAfterColumnRelease) {
     segment_.reset();
     column_.reset();
     EXPECT_FALSE(lifetimes_[1].expired());
-    Check(value.is_valid ? data_access_type(*value.value) : std::nullopt, 8192);
-    Check(data_access_type(*items[1].value), 8193);
+    Check(value.value, 8192);
+    Check(items[1].value, 8193);
     take.reset();
     EXPECT_TRUE(lifetimes_[1].expired());
 }
@@ -1055,9 +949,8 @@ TEST_P(SegmentChunkReaderStringTest, ReadFailureKeepsItsCode) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(NullabilityAndPinPolicy,
+INSTANTIATE_TEST_SUITE_P(Nullability,
                          SegmentChunkReaderStringTest,
-                         ::testing::Combine(::testing::Bool(),
-                                            ::testing::Bool()));
+                         ::testing::Bool());
 
 }  // namespace milvus::segcore

@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -59,7 +60,7 @@ type WALMaterializer struct {
 	vchannel               string
 	materialized           uint64
 	observed               uint64
-	pending                []message.RetainedImmutableMessage
+	pending                []pendingWALMessage
 	pendingBytes           uint64
 	pendingSince           time.Time
 	flushThrough           uint64
@@ -71,6 +72,11 @@ type WALMaterializer struct {
 	onMaterialized         func(uint64)
 	task                   *walMaterializeTask
 	terminalErr            error
+}
+
+type pendingWALMessage struct {
+	message.RetainedImmutableMessage
+	charge uint64
 }
 
 func NewWALMaterializer(config WALConfig) *WALMaterializer {
@@ -93,41 +99,65 @@ func (m *WALMaterializer) MaterializedTimeTick() uint64 {
 	return m.materialized
 }
 
-func (m *WALMaterializer) ObserveMessage(retained message.RetainedImmutableMessage) {
+func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	flush := isL0FlushMessage(msg.MessageType())
 	deleted := messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete
 	m.mu.Lock()
 	if m.terminalErr != nil {
+		err := m.terminalErr
 		m.mu.Unlock()
 		if deleted || flush {
 			retained.IntoPoisoned()
 		}
-		return
+		return err
 	}
 	if msg.TimeTick() <= m.observed {
 		m.mu.Unlock()
-		return
+		return nil
+	}
+	if !deleted && !flush {
+		m.observed = msg.TimeTick()
+		m.mu.Unlock()
+		return nil
+	}
+	var charge uint64
+	if deleted {
+		var err error
+		charge, err = deleteBytes(ctx, msg)
+		if err != nil {
+			if ctx.Err() != nil {
+				m.mu.Unlock()
+				return ctx.Err()
+			}
+			m.terminalErr = err
+			pending := m.pending
+			m.pending = nil
+			m.pendingBytes = 0
+			m.pendingSince = time.Time{}
+			retained.IntoPoisoned()
+			m.mu.Unlock()
+			// The caller owns retained. Release only this consumer's queued clones.
+			// An earlier active batch keeps its task ownership and may finish normally.
+			for _, handle := range pending {
+				handle.PoisonedRelease()
+			}
+			return err
+		}
 	}
 	m.observed = msg.TimeTick()
-	if !deleted && !flush {
-		m.mu.Unlock()
-		return
-	}
 	if len(m.pending) == 0 {
 		m.pendingSince = time.Now()
 	}
-	m.pending = append(m.pending, retained.Clone())
-	if deleted {
-		// Account only Delete payloads, even for mixed Insert/Delete transactions.
-		m.pendingBytes += deleteBytes(msg)
-	}
+	m.pending = append(m.pending, pendingWALMessage{RetainedImmutableMessage: retained.Clone(), charge: charge})
+	m.pendingBytes += charge
 	if flush {
 		m.flushThrough = msg.TimeTick()
 	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
+	return nil
 }
 
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
@@ -142,21 +172,15 @@ func isL0FlushMessage(t message.MessageType) bool {
 	}
 }
 
-func deleteBytes(msg message.ImmutableMessage) uint64 {
+func deleteBytes(ctx context.Context, msg message.ImmutableMessage) (uint64, error) {
 	var size uint64
-	count := func(msg message.ImmutableMessage) error {
-		if msg.MessageType() == message.MessageTypeDelete {
-			body := message.MustAsImmutableDeleteMessageV1(msg).MustBody()
-			size += uint64(proto.Size(body.GetPrimaryKeys()) + 8*messageutil.PrimaryKeyCount(body.GetPrimaryKeys()))
-		}
-		return nil
+	err := messageutil.RangeDeleteEffects(ctx, msg, func(_ int64, keys *schemapb.IDs) {
+		size += uint64(proto.Size(keys) + 8*messageutil.PrimaryKeyCount(keys))
+	})
+	if err != nil {
+		return 0, err
 	}
-	if msg.MessageType() == message.MessageTypeTxn {
-		_ = message.AsImmutableTxnMessage(msg).RangeOver(count)
-	} else {
-		_ = count(msg)
-	}
-	return size
+	return size, nil
 }
 
 // RequestPersistThrough shares the SegmentView stall/pressure contract. A batch
@@ -212,11 +236,13 @@ func (m *WALMaterializer) scheduleLocked() *walMaterializeTask {
 		}
 	}
 	handles := m.pending[:end:end]
+	var charged uint64
+	for _, handle := range handles {
+		charged += handle.charge
+	}
 	task := &walMaterializeTask{owner: m, handles: handles, through: handles[len(handles)-1].Message().TimeTick()}
 	m.pending = m.pending[end:]
-	for _, handle := range handles {
-		m.pendingBytes -= deleteBytes(handle.Message())
-	}
+	m.pendingBytes -= charged
 	if len(m.pending) == 0 {
 		m.pending = nil
 		m.pendingSince = time.Time{}
@@ -238,7 +264,7 @@ type walMaterializeTask struct {
 	priority moduleapi.DataTaskPriority
 	mu       sync.Mutex
 	owner    *WALMaterializer
-	handles  []message.RetainedImmutableMessage
+	handles  []pendingWALMessage
 	through  uint64
 	done     bool
 	err      error
@@ -260,7 +286,14 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	var entries []*streamingpb.TransformLogEntry
 	positions := make(map[uint64]*msgpb.MsgPosition)
 	for _, handle := range t.handles {
-		entry := messageutil.BuildTransformLogEntry(handle.Message(), messageutil.TransformEntryOption{})
+		entry, err := messageutil.ReadTransformLogEntry(ctx, handle.Message(), messageutil.TransformEntryOption{})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			t.poison(ctx, err)
+			return err
+		}
 		if entry != nil && entry.GetDelete() != nil {
 			entries = append(entries, entry)
 			positions[entry.GetTimeTick()] = utility.NewMessagePosition(handle.Message(), m.vchannel)

@@ -88,3 +88,39 @@ func TestQuotaCollectionMetricRefresh(t *testing.T) {
 	q.publishRateLimitRatios(nil)
 	require.Zero(t, testutil.CollectAndCount(metrics.RootCoordRateLimitRatio))
 }
+
+func TestQuotaLocalCollectionMetricRefresh(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	metrics.RootCoordNumEntities.Reset()
+	t.Cleanup(metrics.RootCoordNumEntities.Reset)
+
+	meta := quotaMetaForTest(1)
+	meta.collID2Meta[100].DBName = "db"
+	meta.collID2Meta[100].Name = "local"
+	mix := mocks.NewMixCoord(t)
+	query := &metricsinfo.QueryCoordTopology{}
+	mix.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).Return(query, nil)
+	mix.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).Return(nil, nil)
+	source := &localQuotaTestSource{
+		MixCoord: mix,
+		values:   make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+		changes:  make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+	}
+	source.put(100, 10)
+	q := NewQuotaCenter(proxyutil.NewProxyClientManager(nil), source, nil, meta)
+	t.Cleanup(q.cancel)
+
+	// Row statistics exist even when no DataNode reports the collection for quota.
+	require.NoError(t, q.collectMetrics())
+	require.Equal(t, 12.0, testutil.ToFloat64(metrics.RootCoordNumEntities.WithLabelValues("db", "local", metrics.TotalLabel)))
+
+	// Keep the last published row count until all metric sources finish a round.
+	source.changes[100] = &metricsinfo.CollectionQuotaSnapshot{}
+	query.Cluster.Self.HasError = true
+	require.NoError(t, q.collectMetrics())
+	require.Equal(t, 12.0, testutil.ToFloat64(metrics.RootCoordNumEntities.WithLabelValues("db", "local", metrics.TotalLabel)))
+	query.Cluster.Self.HasError = false
+	require.NoError(t, q.collectMetrics())
+	require.Zero(t, testutil.CollectAndCount(metrics.RootCoordNumEntities))
+}

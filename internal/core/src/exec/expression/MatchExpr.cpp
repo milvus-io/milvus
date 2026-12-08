@@ -259,7 +259,8 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         schema->GetFirstArrayFieldInStruct(expr_->get_struct_name());
 
     auto struct_element_offsets =
-        segment_chunk_reader_.GetStructElementOffsets(field_meta.get_id());
+        snapshot_ ? snapshot_->GetStructElementOffsets(field_meta.get_id())
+                  : segment_->GetStructElementOffsets(field_meta.get_id());
     AssertInfo(struct_element_offsets != nullptr,
                "Struct element offsets not available");
 
@@ -313,7 +314,6 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // can select few elements while still requiring nearly every row.
         if (total_elements > 0 && selected_elements <= total_elements / 20 &&
             selected_row_count <= batch_rows / 20) {
-            inputs_[0]->WaitPrefetch();
             sparse_batch = inputs_[0]->CanUseOffsetsForSequentialBatch();
         }
     }
@@ -554,6 +554,20 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     ApplyStructRowValidity(
         col_vec.get(), field_meta.get_id(), input, batch_rows);
+    if (segment_->type() == SegmentType::Growing) {
+        const auto covered = inputs_[0]->GrowingTextCoveredRowEnd();
+        if (covered < active_count_) {
+            TargetBitmapView valid_view(col_vec->GetValidRawData(),
+                                        col_vec->size());
+            for (int64_t i = 0; i < batch_rows; ++i) {
+                const auto row_id = input ? (*input)[i] : current_pos_ + i;
+                if (row_id >= covered) {
+                    bitset_view[i] = false;
+                    valid_view[i] = false;
+                }
+            }
+        }
+    }
     if (!has_offset_input_) {
         current_pos_ += batch_rows;
     }
@@ -572,7 +586,8 @@ PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
                    input->size(),
                    batch_rows);
     }
-    auto offsets = segment_chunk_reader_.GetStructElementOffsets(field_id);
+    auto offsets = snapshot_ ? snapshot_->GetStructElementOffsets(field_id)
+                             : segment_->GetStructElementOffsets(field_id);
     if (offsets && offsets->HasRowValidity()) {
         for (int64_t i = 0; i < batch_rows; ++i) {
             const auto row_id = input ? (*input)[i] : current_pos_ + i;
@@ -583,36 +598,53 @@ PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
         }
         return;
     }
-    if (input != nullptr) {
-        std::vector<int64_t> row_offsets(batch_rows);
-        for (int64_t i = 0; i < batch_rows; ++i) {
-            row_offsets[i] = static_cast<int64_t>((*input)[i]);
-        }
-        segment_chunk_reader_.ApplyFieldValidDataByOffsets(
-            op_ctx_, field_id, row_offsets.data(), batch_rows, valid_view);
-    } else {
-        int64_t processed = 0;
-        int64_t row_offset = current_pos_;
-        while (processed < batch_rows) {
-            auto [chunk_id, offset_in_chunk] =
-                segment_chunk_reader_.GetChunkByOffset(field_id, row_offset);
-            auto count =
-                std::min(batch_rows - processed,
-                         segment_chunk_reader_.ChunkSize(field_id, chunk_id) -
-                             offset_in_chunk);
-            AssertInfo(count > 0,
-                       "invalid field validity range at row offset {} for "
-                       "field {}",
-                       row_offset,
+    const auto resources = snapshot_ ? snapshot_->GetDataScanResources(field_id)
+                                     : segment_->GetDataScanResources(field_id);
+    const auto& column = resources.first;
+    AssertInfo(column != nullptr,
+               "field {} column must exist when validity is requested",
+               field_id.get());
+    if (column->IsNullable() && batch_rows > 0) {
+        if (input != nullptr) {
+            TakeOptions options;
+            options.offsets = OffsetView::From(input->data(), batch_rows);
+            options.pin_policy = TakePinPolicy::Batch;
+            auto result = column->Take(op_ctx_, options);
+            AssertInfo(result != nullptr,
+                       "field {} does not support validity take",
                        field_id.get());
-            segment_chunk_reader_.ApplyFieldValidData(op_ctx_,
-                                                      field_id,
-                                                      chunk_id,
-                                                      offset_in_chunk,
-                                                      count,
-                                                      valid_view + processed);
-            processed += count;
-            row_offset += count;
+            for (int64_t i = 0; i < batch_rows; ++i) {
+                if (!result->IsValid(i)) {
+                    valid_view[i] = false;
+                }
+            }
+        } else {
+            if (!row_validity_cursor_) {
+                row_validity_column_ = column;
+                row_validity_cursor_ = column->Scan(
+                    op_ctx_,
+                    ScanOptions::ForData(current_pos_, TargetType::None));
+            }
+            auto* cursor = row_validity_cursor_.get();
+            AssertInfo(cursor != nullptr,
+                       "field {} does not support validity scan",
+                       field_id.get());
+            if (cursor->Position() != current_pos_) {
+                cursor->Seek(current_pos_);
+            }
+            int64_t processed = 0;
+            ScanBatch batch;
+            while (processed < batch_rows) {
+                const auto remaining = batch_rows - processed;
+                AssertInfo(cursor->Next(
+                               remaining, ScanReadMode::ValidityOnly, &batch) &&
+                               batch.row_id_start == current_pos_ + processed &&
+                               batch.size > 0 && batch.size <= remaining,
+                           "Incomplete field validity scan at {}",
+                           current_pos_ + processed);
+                batch.validity.ApplyMask(valid_view + processed, batch.size);
+                processed += batch.size;
+            }
         }
     }
 
