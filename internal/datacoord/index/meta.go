@@ -1523,6 +1523,22 @@ func (m *IndexMeta) getCurrentSegmentIndexTasks(segID UniqueID) []*model.Segment
 	return tasks
 }
 
+// GetSegmentIndexSlotBuildID returns the active task slot, including deleted builds.
+func (m *IndexMeta) GetSegmentIndexSlotBuildID(segID, indexID int64) int64 {
+	if m.SegmentIndexes == nil {
+		return 0
+	}
+	locks := m.getSegmentIndexMapLocks()
+	locks.Lock(segID)
+	defer locks.Unlock(segID)
+	if indexes, ok := m.SegmentIndexes.Get(segID); ok {
+		if record, ok := indexes.Get(indexID); ok {
+			return record.BuildID
+		}
+	}
+	return 0
+}
+
 // GetAllSegmentIndexSummaries returns detached inventory for active, completed and
 // deleted builds, including builds whose index definition has been deleted.
 // It performs no I/O and exposes no file metadata.
@@ -1698,6 +1714,10 @@ func (m *IndexMeta) GetLiveIndexFieldIDLocked(collectionID, indexID int64) (int6
 
 // UpdateVersion updates the version and nodeID of the index meta, whenever the task is built once, the version will be updated once.
 func (m *IndexMeta) UpdateVersion(buildID, nodeID UniqueID) error {
+	return m.updateVersion(buildID, nodeID, "")
+}
+
+func (m *IndexMeta) updateVersion(buildID, nodeID UniqueID, indexType string) error {
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 
@@ -1710,6 +1730,9 @@ func (m *IndexMeta) UpdateVersion(buildID, nodeID UniqueID) error {
 	updateFunc := func(segIdx *model.SegmentIndex) error {
 		segIdx.IndexVersion++
 		segIdx.NodeID = nodeID
+		if indexType != "" {
+			segIdx.IndexType = indexType
+		}
 		return m.alterSegmentIndexes([]*model.SegmentIndex{segIdx})
 	}
 

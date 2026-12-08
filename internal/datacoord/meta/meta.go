@@ -102,6 +102,8 @@ type Meta struct {
 	// metadata users can continue using their supplied collection snapshots.
 	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
 
+	FreezeGate NoRawDataFreezeGate
+
 	Segments *SegmentsInfo // segment id to segment info
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
 	// Onces initialize them and segmentManifestLocks for a meta built without

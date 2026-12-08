@@ -354,7 +354,6 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	t.schema.AutoID = false
 	t.schema.DbName = t.GetDbName()
-
 	if t.schema.GetEnableNamespace() {
 		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
 	}
@@ -362,6 +361,18 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	// With preserve_field_ids the schema may carry the dynamic field only for
 	// its source field ID. It is not a user field.
 	preserveFieldIDs := isPreserveFieldIDs(t.GetProperties())
+	noRawData, err := typeutil.PrepareNoRawDataCreationProperties(t.schema, t.GetProperties(), preserveFieldIDs)
+	if err != nil {
+		return err
+	}
+	if noRawData {
+		for _, field := range typeutil.GetAllFieldSchemas(t.schema) {
+			if field.GetName() == common.SourceLocationFieldName {
+				return merr.WrapErrParameterInvalidMsg("%s is reserved in no-raw-data mode", common.SourceLocationFieldName)
+			}
+		}
+	}
+
 	var preservedSystemFields []*schemapb.FieldSchema
 	if preserveFieldIDs {
 		preservedSystemFields, err = takePreservedSystemFields(t.schema, t.GetProperties())
@@ -379,6 +390,16 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	if err := validator.NormalizeFunctionOutputFields(t.schema); err != nil {
 		return err
+	}
+	if noRawData {
+		// The builtin is unavailable to user functions, including runtime validation.
+		t.schema.Fields = append(t.schema.Fields, &schemapb.FieldSchema{
+			Name:     common.SourceLocationFieldName,
+			DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{
+				Key: common.MaxLengthKey, Value: strconv.Itoa(common.SourceLocationMaxLength),
+			}},
+		})
 	}
 
 	isExternalCollection := typeutil.IsExternalCollection(t.schema)
@@ -893,6 +914,9 @@ func transformStructArrayFieldSubNames(structFieldSchema *schemapb.StructArrayFi
 // validateAddFieldRequest validates both the old schema constraints and the new field properties
 // for an AddCollectionField request. It is the single source of truth for add-field validation.
 func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *schemapb.FieldSchema) error {
+	if err := common.ValidateNoRawDataFieldMutation(schema.GetProperties(), newFieldSchema.GetName()); err != nil {
+		return err
+	}
 	// --- old schema constraints ---
 	fieldList := typeutil.NewSet[string]()
 	for _, field := range schema.GetFields() {
@@ -926,7 +950,7 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 		schemaWithNewField := proto.Clone(schema).(*schemapb.CollectionSchema)
 		schemaWithNewField.Fields = append(schemaWithNewField.GetFields(), proto.Clone(newFieldSchema).(*schemapb.FieldSchema))
 		if err := typeutil.ValidateExternalCollectionResolvedSchema(schemaWithNewField); err != nil {
-			return merr.WrapErrParameterInvalidMsg("%s", err.Error())
+			return err
 		}
 	}
 	schemaWithNewField := proto.Clone(schema).(*schemapb.CollectionSchema)
@@ -1051,6 +1075,9 @@ func (t *AlterCollectionSchemaTask) PreExecute(ctx context.Context) error {
 	if t.oldSchema == nil {
 		return merr.WrapErrParameterInvalidMsg("empty old schema in alter collection schema task")
 	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(t.oldSchema, "alter collection schema"); err != nil {
+		return err
+	}
 
 	action := t.GetAction()
 	if action == nil {
@@ -1140,6 +1167,9 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 		mergedSchema.Fields = append(mergedSchema.Fields, proto.Clone(plan.Field).(*schemapb.FieldSchema))
 	}
 	mergedSchema.Functions = append(mergedSchema.Functions, plan.Function)
+	if err := typeutil.ValidateNoRawDataCollectionSchema(mergedSchema); err != nil {
+		return err
+	}
 	if err := schemautil.ValidateAddFunctionInputNotText(mergedSchema, plan.Function); err != nil {
 		return err
 	}
@@ -1299,6 +1329,9 @@ func (t *AlterCollectionSchemaTask) PostExecute(ctx context.Context) error {
 func validateDropField(schema *schemapb.CollectionSchema, fieldName string) error {
 	if fieldName == "" {
 		return merr.WrapErrParameterInvalidMsg("field name is empty")
+	}
+	if err := common.ValidateNoRawDataFieldMutation(schema.GetProperties(), fieldName); err != nil {
+		return err
 	}
 
 	// Struct array fields share the name namespace with top-level fields.
@@ -2226,6 +2259,9 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 	if len(t.GetProperties()) > 0 && len(t.GetDeleteKeys()) > 0 {
 		return merr.WrapErrParameterInvalidMsg("cannot provide both DeleteKeys and ExtraParams")
 	}
+	if err := common.ValidateNoRawDataModeNotAltered(t.GetProperties(), t.GetDeleteKeys()); err != nil {
+		return err
+	}
 	var collInfo *collectionInfo
 	resolveCollectionInfo := func() error {
 		if collInfo != nil {
@@ -2268,6 +2304,14 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	collSchema := collInfo.Schema
+	if _, _, err := common.ParseNoRawDataFreezeAlter(collSchema.GetProperties(), t.GetProperties(), t.GetDeleteKeys()); err != nil {
+		return err
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(collSchema.CollectionSchema) {
+		if isEnableDynamic, targetValue, err := common.IsEnableDynamicSchema(t.GetProperties()); err == nil && isEnableDynamic && targetValue {
+			return merr.WrapErrParameterInvalidMsg("no-raw-data mode does not support dynamic fields")
+		}
+	}
 
 	if len(t.GetProperties()) > 0 {
 		hasMmap := hasMmapProp(t.Properties...)
@@ -2590,6 +2634,9 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 	collSchema, err := t.GetMetaCache().GetCollectionSchema(ctx, t.GetDbName(), t.CollectionName)
 	if err != nil {
+		return err
+	}
+	if err := common.ValidateNoRawDataFieldMutation(collSchema.GetProperties(), t.GetFieldName()); err != nil {
 		return err
 	}
 
@@ -3290,6 +3337,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		return err
 	}
 
+	if err := typeutil.ValidateNoRawDataFrozenForLoad(collSchema.CollectionSchema); err != nil {
+		return err
+	}
 	// check index
 	indexResponse, err := t.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
 		CollectionID: collID,
@@ -3558,6 +3608,9 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 	// prepare load field list
 	loadFields, err := collSchema.GetLoadFieldIDs(t.GetLoadFields(), t.GetSkipLoadDynamicField())
 	if err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataFrozenForLoad(collSchema.CollectionSchema); err != nil {
 		return err
 	}
 	// check index

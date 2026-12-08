@@ -141,10 +141,8 @@ PhyColumnExpr::DoEval(OffsetVector* input) {
     }
     if (!data_column_) {
         const auto field = expr_->GetColumn().field_id_;
-        data_column_ = snapshot_ ? snapshot_->GetDataScanResources(field).first
-                                 : segment_->GetColumn(field);
-        AssertInfo(
-            data_column_ != nullptr, "field {} has no column", field.get());
+        data_column_ = segcore::RequireDataColumn(
+            *segment_, snapshot_, field, "has no column");
     }
     using Value =
         std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;

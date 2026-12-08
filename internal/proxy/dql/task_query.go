@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -150,8 +151,8 @@ func (t *QueryTask) Result() *milvuspb.QueryResults {
 
 // MarkInternal flags a query the Proxy synthesizes to serve another request
 // (a search requery, an upsert read-back, the PK-search conversion). Its
-// request options and expressions are not the user's, so the query-side
-// feature counters must not see them.
+// request options and expressions are synthesized, including projection fields
+// added as internal execution dependencies.
 func (t *QueryTask) MarkInternal() {
 	t.internalTask = true
 }
@@ -271,6 +272,9 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 	if len(groupByFieldNames) == 0 {
 		return nil, nil
 	}
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil, merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
+	}
 
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema, len(schema.Fields))
 	for _, field := range schema.Fields {
@@ -381,6 +385,9 @@ func translateOrderByFields(orderByFieldSpecs []string, groupByFieldIDs []int64,
 
 	result := make([]*planpb.OrderByField, len(parsed))
 	for i, f := range parsed {
+		if typeutil.IsSourceLocationField(schema, typeutil.GetFieldByID(schema, f.FieldID)) {
+			return nil, merr.WrapErrParameterInvalidMsg("cannot order by the output-only field %s", f.FieldName)
+		}
 		result[i] = &planpb.OrderByField{
 			FieldId:    f.FieldID,
 			Ascending:  f.Ascending,
@@ -684,8 +691,18 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	}
 	// parse output fields names
-	originalOuputFields := t.request.GetOutputFields()
-	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(t.request.GetOutputFields(), t.schema, false)
+	originalOutputFields := t.request.GetOutputFields()
+	if !t.IsInternalTask() {
+		if len(originalOutputFields) == 1 && originalOutputFields[0] == "*" &&
+			requestutil.HasRESTDefaultOutputFields(ctx) &&
+			typeutil.IsExternalCollectionNoRawDataMode(schema.CollectionSchema) {
+			originalOutputFields = nil
+		}
+		if err := validateNoRawDataOutputFields(originalOutputFields, schema.CollectionSchema); err != nil {
+			return err
+		}
+	}
+	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(originalOutputFields, schema, false)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	collectQueryAggregationFeatures(t.userAggregates, t.featureSink())
 	if err != nil {
@@ -729,7 +746,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
-		aggFieldMap, err := agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
+		aggFieldMap, err := agg.NewAggregationFieldMap(originalOutputFields, t.queryParams.groupByFields, t.userAggregates)
 		if err != nil {
 			return merr.WrapErrParameterInvalidMsg(err.Error())
 		}

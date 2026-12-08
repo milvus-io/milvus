@@ -22,10 +22,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -1025,6 +1027,37 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	segIdx, ok := segIndexes[5]
 	assert.True(t, ok)
 	assert.Equal(t, "DISKANN", segIdx.IndexType)
+}
+
+type noRawDataInspectorAllocator struct{ allocator.Allocator }
+
+type noRawDataInspectorScheduler struct{ task.GlobalScheduler }
+
+func TestNoRawDataInspectorPersistsLocalOverride(t *testing.T) {
+	paramtable.Init()
+	previous := Params.KnowhereConfig.Enable.SwapTempValue("true")
+	defer Params.KnowhereConfig.Enable.SwapTempValue(previous)
+	const overrideKey = "knowhere.HNSW.build.override_index_type"
+	require.NoError(t, Params.Save(overrideKey, "FLAT"))
+	defer Params.Reset(overrideKey)
+
+	it, collection := newNoRawDataIndexTask(t, 1, true)
+	const buildID int64 = 10
+	alloc := mockey.Mock((*noRawDataInspectorAllocator).AllocID).Return(buildID, nil).Build()
+	defer alloc.UnPatch()
+	queued := mockey.Mock((*noRawDataInspectorScheduler).Enqueue).Return().Build()
+	defer queued.UnPatch()
+	inspector := &IndexInspector{
+		indexMeta: it.indexMeta, meta: it.meta, allocator: &noRawDataInspectorAllocator{},
+		scheduler: &noRawDataInspectorScheduler{}, indexEngineVersionManager: it.indexEngineVersionManager,
+	}
+	segment := it.meta.GetSegment(t.Context(), it.SegmentID)
+	require.NoError(t, inspector.createIndexForSegment(t.Context(), collection, segment, it.IndexID))
+	record, ok := it.indexMeta.GetIndexJob(buildID)
+	require.True(t, ok)
+	require.Equal(t, commonpb.IndexState_Unissued, record.IndexState)
+	require.Equal(t, "FLAT", record.IndexType)
+	require.Equal(t, 1, queued.Times())
 }
 
 func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {

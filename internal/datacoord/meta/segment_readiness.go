@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -90,12 +91,16 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Include match-enabled VarChar struct sub-fields in text readiness.
+	jsonEnabled := IsJSONKeyStatsEnabledForCollection(collection.Schema)
+	// Include match-enabled VarChar fields and JSON key stats in readiness.
+	// Unfrozen no-raw-data collections build both TextIndexJob and
+	// JsonKeyIndexJob during the mutable build phase and wait for them at
+	// Freeze; frozen collections never schedule new stats tasks.
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
-		if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		if jsonEnabled && typeutil.IsJSONType(field.GetDataType()) {
 			r.jsonKeyStatsFieldIDs = append(r.jsonKeyStatsFieldIDs, field.GetFieldID())
 		}
 	}
@@ -226,4 +231,10 @@ func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo) bool {
 // rather than wait; this predicate only reports the miss.
 func (r *segmentReadiness) SchemaReady(segment *SegmentInfo) bool {
 	return segment.GetSchemaVersion() >= r.SchemaVersion
+}
+
+// IsJSONKeyStatsEnabledForCollection includes the legacy zero-count kill switch.
+func IsJSONKeyStatsEnabledForCollection(schema *schemapb.CollectionSchema) bool {
+	return Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() != 0 &&
+		!typeutil.IsExternalCollectionNoRawDataFrozen(schema)
 }

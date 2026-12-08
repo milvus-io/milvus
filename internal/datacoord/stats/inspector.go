@@ -178,20 +178,10 @@ func (si *Inspector) warnDeprecatedThrottleConfigs() {
 			mlog.String("key", item.Key),
 			mlog.String("value", item.GetValue()))
 	}
-	if jsonShreddingDisabledByDeprecatedConfig() {
+	if Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() == 0 {
 		mlog.Warn(si.ctx, "dataCoord.jsonShreddingTriggerCount is 0, keeping JSON key index submission disabled for compatibility",
 			mlog.String("suggestion", "set common.enabledJSONShredding to false instead"))
 	}
-}
-
-// jsonShreddingDisabledByDeprecatedConfig reports whether the deprecated
-// jsonShreddingTriggerCount is still being used as a kill switch. The removed
-// limiter broke out of the loop once the submitted count reached the configured
-// value, so 0 disabled JSON key-index submission on the very first segment.
-// Silently re-enabling shredding for an operator who had set 0 would undo a
-// deliberate decision, so that one value keeps its meaning.
-func jsonShreddingDisabledByDeprecatedConfig() bool {
-	return Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() == 0
 }
 
 func (si *Inspector) Stop() {
@@ -303,7 +293,10 @@ type statsFields struct {
 
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
 	fields := statsFields{external: collection.IsExternal()}
-	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
+	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+		return fields
+	}
+	jsonEnabled := meta.IsJSONKeyStatsEnabledForCollection(collection.Schema)
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		switch {
 		case typeutil.IsTextMatchEnabled(field):
@@ -526,12 +519,20 @@ func (si *Inspector) submitStatsTask(originSegment *meta.SegmentInfo, targetSegm
 	subJobType indexpb.StatsSubJob, canRecycle bool,
 	resources []*internalpb.FileResourceInfo,
 ) error {
+	leave, ok := si.mt.FreezeGate.EnterProducer(originSegment.GetCollectionID())
+	if !ok {
+		return nil
+	}
+	defer leave()
+	coll := si.getCollection(originSegment.GetCollectionID())
+	if coll != nil && typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema) {
+		return nil
+	}
 	originSegmentID := originSegment.GetID()
-	taskID, err := si.allocator.AllocID(context.Background())
+	taskID, err := si.allocator.AllocID(si.ctx)
 	if err != nil {
 		return err
 	}
-	coll := si.getCollection(originSegment.GetCollectionID())
 	originSegmentSize := si.estimateStatsTaskSize(coll, originSegment, subJobType)
 
 	taskSlot := ctask.CalculateStatsTaskSlot(originSegmentSize)

@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "index/contracts/query/IVectorReader.h"
 
 namespace milvus::segcore {
 
@@ -88,6 +89,84 @@ IndexInventory::Entry::CancelWarmup() const {
     if (ready_.load() && resolved_->index != nullptr) {
         resolved_->index->CancelWarmup();
     }
+}
+
+void
+IndexInventory::Entry::RequireServingArtifact(
+    std::string_view expected_type) const {
+    if (has_required_serving_type_.load(std::memory_order_acquire)) {
+        if (required_serving_type_ != expected_type) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted index for field {} requires {}, expected {}",
+                      registration_.key.field_id.get(),
+                      required_serving_type_,
+                      expected_type);
+        }
+        return;
+    }
+    std::unique_lock lock(init_mutex_);
+    if (has_required_serving_type_.load(std::memory_order_relaxed)) {
+        if (required_serving_type_ != expected_type) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted index for field {} requires {}, expected {}",
+                      registration_.key.field_id.get(),
+                      required_serving_type_,
+                      expected_type);
+        }
+        return;
+    }
+    required_serving_type_ = expected_type;
+    has_required_serving_type_.store(true, std::memory_order_release);
+}
+
+void
+IndexInventory::Entry::ValidateRequiredReader(
+    milvus::OpContext* op_ctx,
+    const ResolvedData& resolved,
+    index::IIndexReaderBase& reader) const {
+    if (!has_required_serving_type_.load(std::memory_order_acquire) ||
+        IsServingArtifactValidated()) {
+        return;
+    }
+    const auto check_cancelled = [op_ctx] {
+        if (op_ctx && op_ctx->cancellation_token.isCancellationRequested()) {
+            throw SegcoreError(ErrorCode::FollyCancel,
+                               "required index validation cancelled");
+        }
+    };
+    std::unique_lock lock(validation_mutex_, std::defer_lock);
+    do {
+        check_cancelled();
+    } while (!lock.try_lock_for(std::chrono::milliseconds(10)));
+    check_cancelled();
+    if (IsServingArtifactValidated()) {
+        return;
+    }
+
+    // Creating a reader can resolve metadata only. Prefetch pins its storage
+    // with this request's context before publishing the validation result.
+    reader.Prefetch();
+    const std::string_view expected_type = required_serving_type_;
+    if (registration_.kind == IndexKind::Vector) {
+        auto* vector = dynamic_cast<const index::IVectorReader*>(&reader);
+        if (!vector || vector->KnowhereIndexType() != expected_type) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted ANN reader type mismatch for field {}",
+                      registration_.key.field_id.get());
+        }
+        if (reader.Count() <= 0 || vector->ValidCount() <= 0) {
+            ThrowInfo(DataFormatBroken,
+                      "persisted ANN index has no effective vectors for "
+                      "field {}",
+                      registration_.key.field_id.get());
+        }
+    } else if (resolved.family != expected_type) {
+        ThrowInfo(DataFormatBroken,
+                  "persisted {} index family mismatch for field {}",
+                  expected_type,
+                  registration_.key.field_id.get());
+    }
+    serving_validated_.store(true, std::memory_order_release);
 }
 
 std::shared_ptr<IndexInventory::Entry>
@@ -196,6 +275,20 @@ IndexInventory::SnapshotEntries() const {
     return result;
 }
 
+std::shared_ptr<IndexInventory::Entry>
+IndexInventory::FindEntry(const IndexKey& key) const {
+    const auto field_it = entries_.find(key.field_id);
+    if (field_it == entries_.end()) {
+        return nullptr;
+    }
+    const auto& field_entries = field_it->second;
+    const auto it = field_entries.find(key);
+    if (it == field_entries.end()) {
+        return nullptr;
+    }
+    return it->second;
+}
+
 index::IIndexReaderBasePtr
 IndexInventory::CreateIndexReader(milvus::OpContext* op_ctx,
                                   const IndexKey& key) const {
@@ -218,6 +311,7 @@ IndexInventory::CreateIndexReader(milvus::OpContext* op_ctx,
     AssertInfo(reader != nullptr, "index returned a null request reader");
     AssertInfo(SameCaps(resolved.caps, reader->Caps()),
                "index capability metadata disagrees with request reader");
+    entry->ValidateRequiredReader(op_ctx, resolved, *reader);
     return reader;
 }
 

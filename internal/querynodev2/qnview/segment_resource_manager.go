@@ -12,9 +12,11 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -429,9 +431,14 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		result, err := r.prepare(ctx, b, collection, snapshot)
 		cancel()
 		if err != nil {
-			mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation will retry", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
-			if merr.GetErrorType(err) == merr.InputError {
+			// Do not include CodeObjectNotExist (part of IsPermanentSegcoreErr)
+			// here: a newer manifest revision may have GC'd artifacts from the
+			// stale snapshot, and retry must refresh metadata before failing.
+			if merr.GetErrorType(err) == merr.InputError || merr.IsSegcoreDataFormatBroken(err) || errors.Is(err, merr.ErrDataIntegrity) {
+				mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation failed unrecoverably", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
 				m.failView(b.view, err)
+			} else {
+				mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation will retry", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
 			}
 		}
 		m.mu.Lock()
@@ -440,7 +447,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			// A preparation retry needs current metadata: a committed revision
 			// may have removed artifacts referenced by the failed load.
 			b.snapshot = nil
-			b.refreshSnapshot = b.manifest != 0 && !typeutil.IsExternalCollection(collection.Schema())
+			// A no-raw-data segment cannot serve without persisted ANN indexes;
+			// refresh cached metadata on retry so transient/stale metadata snapshots
+			// converge once the complete segment load info is visible.
+			b.refreshSnapshot = b.manifest != 0 &&
+				(!typeutil.IsExternalCollection(collection.Schema()) ||
+					(!b.view.failed && typeutil.IsExternalCollectionNoRawDataMode(collection.Schema())))
 			b.backoffLocked()
 		} else {
 			if b.manifest == 0 {
@@ -629,6 +641,75 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		info.IndexInfos = slices.DeleteFunc(info.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
 			return selected[index.GetIndexID()] == nil
 		})
+	}
+	if schema := collection.Schema(); typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		if info.GetNumOfRows() <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d has non-positive row count %d", r.id, info.GetNumOfRows())
+		}
+		presentWithArtifact := make(map[int64]bool, len(info.IndexInfos))
+		for _, segIdx := range info.IndexInfos {
+			if len(segIdx.GetIndexFilePaths()) > 0 {
+				presentWithArtifact[segIdx.GetIndexID()] = true
+			}
+		}
+		indexByField := make(map[int64][]*indexpb.IndexInfo, len(collection.IndexInfos()))
+		for _, colIdx := range collection.IndexInfos() {
+			if colIdx != nil {
+				indexByField[colIdx.GetFieldID()] = append(indexByField[colIdx.GetFieldID()], colIdx)
+			}
+		}
+		required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(schema)
+		for _, field := range required.ANNFields {
+			colIndexes := indexByField[field.GetFieldID()]
+			if len(colIndexes) == 0 {
+				return nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing ANN index definition for vector field %d (%s)", r.id, field.GetFieldID(), field.GetName())
+			}
+			for _, colIdx := range colIndexes {
+				if err := indexparamcheck.ValidateNoRawDataPersistedIndexDefinition(schema, field, colIdx.GetIndexParams(), colIdx.GetTypeParams()); err != nil {
+					return nil, merr.WrapErrDataIntegrityMsg("unsupported no-raw-data ANN index for field %d index %d: %v", colIdx.GetFieldID(), colIdx.GetIndexID(), err)
+				}
+				if !presentWithArtifact[colIdx.GetIndexID()] {
+					return nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished no-raw-data ANN index %d for field %d", r.id, colIdx.GetIndexID(), colIdx.GetFieldID())
+				}
+			}
+		}
+		if required.HasTTLField {
+			ttlField := required.TTLField
+			if ttlField.GetDataType() != schemapb.DataType_Timestamptz {
+				return nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d ttl_field %q does not reference a TIMESTAMPTZ field", r.id, required.TTLFieldName)
+			}
+			var eligible []*indexpb.IndexInfo
+			for _, colIdx := range indexByField[ttlField.GetFieldID()] {
+				if indexparamcheck.IsEligibleNoRawDataTTLIndex(colIdx.GetIndexParams(), colIdx.GetTypeParams()) {
+					eligible = append(eligible, colIdx)
+				}
+			}
+			if len(eligible) == 0 {
+				return nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing visible STL_SORT index definition for ttl_field %d (%s)", r.id, ttlField.GetFieldID(), ttlField.GetName())
+			}
+			hasArtifact := false
+			for _, colIdx := range eligible {
+				if presentWithArtifact[colIdx.GetIndexID()] {
+					hasArtifact = true
+					break
+				}
+			}
+			if !hasArtifact {
+				return nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished STL_SORT index artifact for ttl_field %d (%s)", r.id, ttlField.GetFieldID(), ttlField.GetName())
+			}
+		}
+		// Legacy/V2 segments carry TextStatsLogs directly in SegmentLoadInfo;
+		// StorageV3 segments resolve _stats/text_index.<fieldID> from the
+		// manifest in segcore.convertToSegcoreSegmentLoadInfo and validate in
+		// ValidateRequiredServingArtifactMetadata.
+		if info.GetManifestPath() == "" {
+			for _, field := range required.TextMatchFields {
+				stats := info.GetTextStatsLogs()[field.GetFieldID()]
+				if stats == nil || len(stats.GetFiles()) == 0 {
+					return nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished text index stats for enable_match field %d (%s)", r.id, field.GetFieldID(), field.GetName())
+				}
+			}
+		}
 	}
 	if m.estimator != nil {
 		reserveResourceStartedAt := time.Now()

@@ -589,12 +589,9 @@ func (cm *ChannelManager) applyAssignments(cb WatchChannelAssignmentsCallback) (
 	version := cm.version
 	cchannelAssignment := proto.Clone(cm.cchannelMeta).(*streamingpb.CChannelMeta)
 	pchannelViews := newPChannelMetaView(cm.channels)
+	replicateConfig := cm.replicateConfig.GetReplicateConfiguration()
 	cm.cond.L.Unlock()
 
-	var replicateConfig *commonpb.ReplicateConfiguration
-	if cm.replicateConfig != nil {
-		replicateConfig = cm.replicateConfig.GetReplicateConfiguration()
-	}
 	return version, cb(WatchChannelAssignmentsCallbackParam{
 		StreamingVersion: cm.streamingVersion,
 		Version:          version,

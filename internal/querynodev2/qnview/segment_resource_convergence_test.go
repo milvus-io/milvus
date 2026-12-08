@@ -15,7 +15,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -99,6 +102,436 @@ func TestSegmentResourceRetriesLoadAndReleasesReservation(t *testing.T) {
 		require.EqualValues(t, 2, attempts.Load())
 		require.Equal(t, reserved.Load(), released.Load())
 		f.drop(t, req)
+	})
+}
+
+func TestSegmentResourcePermanentSegcoreErrorFailsView(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "data_format_broken", err: merr.SegcoreError(int32(merr.CodeDataFormatBroken), "persisted ANN index has no effective vectors")},
+		{name: "data_integrity", err: merr.WrapErrDataIntegrityMsg("corrupt manifest")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("permanent segcore load error triggers OnUnrecoverable immediately", t, func() {
+				f := setupResourceTest(t, nil)
+				f.loadMock.UnPatch()
+				mockey.Mock((*resourceTestLoader).Load).Return(nil, tc.err).Build()
+				failed := make(chan struct{}, 1)
+				req := f.request(1, 1, 1)
+				req.OnUnrecoverable = func() { failed <- struct{}{} }
+				f.manager.Acquire(req)
+				select {
+				case <-failed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("permanent segcore load error did not call OnUnrecoverable")
+				}
+				require.Empty(t, f.ready)
+				f.drop(t, req)
+			})
+		})
+	}
+}
+
+func TestSegmentResourceNoRawDataRefreshesSnapshotOnRetry(t *testing.T) {
+	mockey.PatchConvey("no-raw-data segment retries refresh cached metadata snapshot", t, func() {
+		f := setupResourceTest(t, nil)
+		f.dependencyMock.UnPatch()
+		noRawSchema := &schemapb.CollectionSchema{
+			Version:    1,
+			Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+			},
+		}
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+			&fakeCollectionRuntimeGuard{
+				schemaVersion: 1,
+				schema:        noRawSchema,
+				updatedIndexes: []*indexpb.IndexInfo{{
+					IndexID:     10,
+					FieldID:     101,
+					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				}},
+			}, false, nil,
+		).Build()
+
+		var gets, loads atomic.Int32
+		f.getMock.UnPatch()
+		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			n := gets.Add(1)
+			snap := resourceSnapshot(collectionID, segmentID, 1)
+			if n >= 2 {
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{
+					FieldID:        101,
+					IndexID:        10,
+					BuildID:        100,
+					IndexFilePaths: []string{"ann.idx"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				}}
+			}
+			return snap, nil
+		}).Build()
+
+		f.loadMock.UnPatch()
+		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+			loads.Add(1)
+			return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+		}).Build()
+
+		req := f.request(1, 1, 1)
+		req.View.Partitions[0].SegmentManifestVersions = []int64{1}
+		f.manager.Acquire(req)
+		f.await(t, 1)
+		require.GreaterOrEqual(t, gets.Load(), int32(2))
+		require.Equal(t, int32(1), loads.Load(), "prepare must hold unindexed snapshot and only call Load once the ANN artifact appears")
+		f.drop(t, req)
+	})
+}
+
+func TestSegmentResourceNoRawDataRejectsInvalidIndexAndZeroRows(t *testing.T) {
+	t.Run("invalid_index_definition_is_unrecoverable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			params     []*commonpb.KeyValuePair
+			typeParams []*commonpb.KeyValuePair
+		}{
+			{name: "empty_index_type", params: nil},
+			{name: "explicit_override_flat", params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: "override_index_type", Value: "FLAT"},
+			}},
+			{
+				name:       "conflicting_type_params_flat",
+				params:     []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				typeParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mockey.PatchConvey(tc.name, t, func() {
+					f := setupResourceTest(t, nil)
+					f.dependencyMock.UnPatch()
+					noRawSchema := &schemapb.CollectionSchema{
+						Version:    1,
+						Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+						Fields: []*schemapb.FieldSchema{
+							{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+							{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+						},
+					}
+					mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+						&fakeCollectionRuntimeGuard{
+							schemaVersion: 1,
+							schema:        noRawSchema,
+							updatedIndexes: []*indexpb.IndexInfo{{
+								IndexID:     10,
+								FieldID:     101,
+								IndexParams: tc.params,
+								TypeParams:  tc.typeParams,
+							}},
+						}, false, nil,
+					).Build()
+
+					var gets, loads atomic.Int32
+					f.getMock.UnPatch()
+					mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+						gets.Add(1)
+						snap := resourceSnapshot(collectionID, segmentID, 1)
+						snap.LoadInfo.NumOfRows = 10
+						return snap, nil
+					}).Build()
+					f.loadMock.UnPatch()
+					mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+						loads.Add(1)
+						return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+					}).Build()
+
+					failed := make(chan struct{}, 1)
+					req := f.request(1, 1, 1)
+					req.View.Partitions[0].SegmentManifestVersions = []int64{1}
+					req.OnUnrecoverable = func() { failed <- struct{}{} }
+					f.manager.Acquire(req)
+					select {
+					case <-failed:
+					case <-time.After(5 * time.Second):
+						t.Fatal("expected unrecoverable failure for invalid no-raw-data index definition")
+					}
+					require.Equal(t, int32(1), gets.Load())
+					require.Zero(t, loads.Load())
+					f.drop(t, req)
+				})
+			})
+		}
+	})
+
+	t.Run("missing_vector_index_definition_is_unrecoverable", func(t *testing.T) {
+		mockey.PatchConvey("no-raw-data segment missing vector index definition fails closed", t, func() {
+			f := setupResourceTest(t, nil)
+			f.dependencyMock.UnPatch()
+			noRawSchema := &schemapb.CollectionSchema{
+				Version:    1,
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+					{FieldID: 102, Name: "vec2", DataType: schemapb.DataType_FloatVector, ExternalField: "vec2"},
+				},
+			}
+			mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+				&fakeCollectionRuntimeGuard{
+					schemaVersion: 1,
+					schema:        noRawSchema,
+					updatedIndexes: []*indexpb.IndexInfo{{
+						IndexID:     10,
+						FieldID:     101,
+						IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+					}},
+				}, false, nil,
+			).Build()
+
+			var gets, loads atomic.Int32
+			f.getMock.UnPatch()
+			mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+				gets.Add(1)
+				snap := resourceSnapshot(collectionID, segmentID, 1)
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{
+					FieldID:        101,
+					IndexID:        10,
+					BuildID:        100,
+					IndexFilePaths: []string{"ann.idx"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				}}
+				return snap, nil
+			}).Build()
+			f.loadMock.UnPatch()
+			mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+				loads.Add(1)
+				return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+			}).Build()
+
+			failed := make(chan struct{}, 1)
+			req := f.request(1, 1, 1)
+			req.View.Partitions[0].SegmentManifestVersions = []int64{1}
+			req.OnUnrecoverable = func() { failed <- struct{}{} }
+			f.manager.Acquire(req)
+			select {
+			case <-failed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("expected unrecoverable failure for missing no-raw-data vector index definition")
+			}
+			require.Equal(t, int32(1), gets.Load())
+			require.Zero(t, loads.Load())
+			f.drop(t, req)
+		})
+	})
+
+	t.Run("zero_row_segment_is_unrecoverable", func(t *testing.T) {
+		mockey.PatchConvey("zero-row no-raw-data segment fails closed with data integrity", t, func() {
+			f := setupResourceTest(t, nil)
+			f.dependencyMock.UnPatch()
+			noRawSchema := &schemapb.CollectionSchema{
+				Version:    1,
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+				},
+			}
+			mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+				&fakeCollectionRuntimeGuard{
+					schemaVersion: 1,
+					schema:        noRawSchema,
+					updatedIndexes: []*indexpb.IndexInfo{{
+						IndexID:     10,
+						FieldID:     101,
+						IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+					}},
+				}, false, nil,
+			).Build()
+
+			var gets, loads atomic.Int32
+			f.getMock.UnPatch()
+			mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+				gets.Add(1)
+				snap := resourceSnapshot(collectionID, segmentID, 1)
+				snap.LoadInfo.NumOfRows = 0
+				return snap, nil
+			}).Build()
+			f.loadMock.UnPatch()
+			mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+				loads.Add(1)
+				return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+			}).Build()
+
+			failed := make(chan struct{}, 1)
+			req := f.request(1, 1, 1)
+			req.View.Partitions[0].SegmentManifestVersions = []int64{1}
+			req.OnUnrecoverable = func() { failed <- struct{}{} }
+			f.manager.Acquire(req)
+			select {
+			case <-failed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("expected unrecoverable failure for zero-row no-raw-data segment")
+			}
+			require.Equal(t, int32(1), gets.Load())
+			require.Zero(t, loads.Load())
+			f.drop(t, req)
+		})
+	})
+
+	t.Run("missing_ttl_field_stl_sort_definition_is_unrecoverable", func(t *testing.T) {
+		mockey.PatchConvey("no-raw-data ttl_field missing STL_SORT definition fails closed", t, func() {
+			f := setupResourceTest(t, nil)
+			f.dependencyMock.UnPatch()
+			noRawSchema := &schemapb.CollectionSchema{
+				Version: 1,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.CollectionTTLFieldKey, Value: "expire_at"},
+				},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+					{FieldID: 102, Name: "expire_at", DataType: schemapb.DataType_Timestamptz, ExternalField: "expire_at", Nullable: true},
+				},
+			}
+			mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+				&fakeCollectionRuntimeGuard{
+					schemaVersion: 1,
+					schema:        noRawSchema,
+					updatedIndexes: []*indexpb.IndexInfo{{
+						IndexID:     10,
+						FieldID:     101,
+						IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+					}},
+				}, false, nil,
+			).Build()
+
+			var gets, loads atomic.Int32
+			f.getMock.UnPatch()
+			mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+				gets.Add(1)
+				snap := resourceSnapshot(collectionID, segmentID, 1)
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{
+					FieldID:        101,
+					IndexID:        10,
+					BuildID:        100,
+					IndexFilePaths: []string{"ann.idx"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				}}
+				return snap, nil
+			}).Build()
+			f.loadMock.UnPatch()
+			mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+				loads.Add(1)
+				return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+			}).Build()
+
+			failed := make(chan struct{}, 1)
+			req := f.request(1, 1, 1)
+			req.View.Partitions[0].SegmentManifestVersions = []int64{1}
+			req.OnUnrecoverable = func() { failed <- struct{}{} }
+			f.manager.Acquire(req)
+			select {
+			case <-failed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("expected unrecoverable failure for missing no-raw-data ttl_field STL_SORT definition")
+			}
+			require.Equal(t, int32(1), gets.Load())
+			require.Zero(t, loads.Load())
+			f.drop(t, req)
+		})
+	})
+
+	t.Run("ttl_field_and_v2_text_stats_retry_until_artifacts_present", func(t *testing.T) {
+		mockey.PatchConvey("no-raw-data segment waits for ttl STL_SORT and V2 text stats artifacts", t, func() {
+			f := setupResourceTest(t, nil)
+			f.dependencyMock.UnPatch()
+			noRawSchema := &schemapb.CollectionSchema{
+				Version: 1,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.CollectionTTLFieldKey, Value: "expire_at"},
+				},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+					{FieldID: 102, Name: "expire_at", DataType: schemapb.DataType_Timestamptz, ExternalField: "expire_at", Nullable: true},
+					{
+						FieldID: 103, Name: "caption", DataType: schemapb.DataType_VarChar, ExternalField: "caption", Nullable: true,
+						TypeParams: []*commonpb.KeyValuePair{
+							{Key: common.MaxLengthKey, Value: "128"},
+							{Key: common.EnableMatchKey, Value: "true"},
+							{Key: common.EnableAnalyzerKey, Value: "true"},
+						},
+					},
+				},
+			}
+			mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(
+				&fakeCollectionRuntimeGuard{
+					schemaVersion: 1,
+					schema:        noRawSchema,
+					updatedIndexes: []*indexpb.IndexInfo{
+						{
+							IndexID:     10,
+							FieldID:     101,
+							IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+						},
+						{
+							IndexID:     20,
+							FieldID:     102,
+							IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+						},
+					},
+				}, false, nil,
+			).Build()
+
+			var gets, loads atomic.Int32
+			f.getMock.UnPatch()
+			mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+				n := gets.Add(1)
+				snap := resourceSnapshot(collectionID, segmentID, 0)
+				snap.LoadInfo.StorageVersion = storage.StorageV2
+				snap.LoadInfo.ManifestPath = ""
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{
+					FieldID:        101,
+					IndexID:        10,
+					BuildID:        100,
+					IndexFilePaths: []string{"ann.idx"},
+					IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+				}}
+				if n >= 2 {
+					snap.LoadInfo.IndexInfos = append(snap.LoadInfo.IndexInfos, &querypb.FieldIndexInfo{
+						FieldID:        102,
+						IndexID:        20,
+						BuildID:        200,
+						IndexFilePaths: []string{"ttl.idx"},
+						IndexParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+					})
+				}
+				if n >= 3 {
+					snap.LoadInfo.TextStatsLogs = map[int64]*datapb.TextIndexStats{
+						103: {FieldID: 103, BuildID: 300, Version: 1, Files: []string{"text.v3"}},
+					}
+				}
+				return snap, nil
+			}).Build()
+			f.loadMock.UnPatch()
+			mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+				loads.Add(1)
+				return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
+			}).Build()
+
+			req := f.request(1, 1, 1)
+			req.View.Partitions[0].SegmentManifestVersions = []int64{0}
+			f.manager.Acquire(req)
+			f.await(t, 1)
+			require.GreaterOrEqual(t, gets.Load(), int32(3))
+			require.Equal(t, int32(1), loads.Load(), "Load must wait for both ttl STL_SORT and V2 text stats artifacts")
+			f.drop(t, req)
+		})
 	})
 }
 

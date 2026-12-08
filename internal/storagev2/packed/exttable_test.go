@@ -20,8 +20,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1010,6 +1013,118 @@ func TestExternalManifestPreservesOpaqueFileProperties(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fileInfos, 1)
 	assert.Equal(t, properties, fileInfos[0].Properties)
+}
+
+func TestNoRawDataExploreManifestPreservesPersistedKeys(t *testing.T) {
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+	keys := []string{"raw #? %20 雪.parquet", "raw #?   雪.parquet", "path//./../part.parquet"}
+	fragments := make([]Fragment, len(keys))
+	for i, key := range keys {
+		fragments[i] = Fragment{
+			FragmentID: int64(i), FilePath: "s3://endpoint:9000/bucket/" + key,
+			StartRow: 0, EndRow: 7, RowCount: 7,
+		}
+	}
+	manifest, err := CreateManifestForSegment(filepath.Join(root, "segment"), []string{"vector"}, "parquet", fragments, config)
+	require.NoError(t, err)
+	base, version, err := UnmarshalManifestPath(manifest)
+	require.NoError(t, err)
+	files, err := ReadFileInfosFromManifestPath(fmt.Sprintf("%s/_metadata/manifest-%d.avro", base, version), config, true)
+	require.NoError(t, err)
+	require.Len(t, files, len(keys))
+	for i := range keys {
+		assert.Equal(t, fragments[i].FilePath, files[i].FilePath)
+		assert.Equal(t, int64(7), files[i].NumRows)
+	}
+	normalized, skipped, err := normalizeExploreFileInfos(files, "parquet", true)
+	require.NoError(t, err)
+	require.Zero(t, skipped)
+	var decoded []string
+	for _, file := range normalized {
+		uri, err := url.Parse(file.FilePath)
+		require.NoError(t, err)
+		assert.Equal(t, "s3", uri.Scheme)
+		assert.Equal(t, "endpoint:9000", uri.Host)
+		assert.Empty(t, uri.RawQuery)
+		assert.Empty(t, uri.Fragment)
+		decoded = append(decoded, uri.Path)
+	}
+	assert.ElementsMatch(t, []string{"/bucket/" + keys[0], "/bucket/" + keys[1], "/bucket/" + keys[2]}, decoded)
+
+	// Stray non-parquet entries (e.g. bucket root marker with empty key) must be
+	// filtered out before physical URI validation so they do not fail refresh.
+	withStray := append([]FileInfo{
+		{FilePath: "s3://endpoint:9000/bucket/", NumRows: -1},
+		{FilePath: "s3://endpoint:9000/bucket/_SUCCESS", NumRows: -1},
+	}, files...)
+	filtered, skipped, err := normalizeExploreFileInfos(withStray, "parquet", true)
+	require.NoError(t, err)
+	assert.Equal(t, 2, skipped)
+	assert.Len(t, filtered, len(keys))
+}
+
+func TestNoRawDataExploreManifestInvalidBytes(t *testing.T) {
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty"},
+		{name: "truncated", data: []byte{'O', 'b', 'j', 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(root, tc.name)
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			files, err := ReadFileInfosFromManifestPath(path, config, true)
+			require.Error(t, err)
+			assert.Empty(t, files)
+		})
+	}
+	files, err := ReadFileInfosFromManifestPath(filepath.Join(root, "missing"), config, true)
+	require.Error(t, err)
+	assert.Empty(t, files)
+}
+
+func TestFetchFragmentsNoRawDataZeroRowSliceAndMaxLength(t *testing.T) {
+	ctx := context.Background()
+	cfg := &indexpb.StorageConfig{StorageType: "local"}
+
+	t.Run("all_zero_row_parquet_slice_returns_empty_without_error", func(t *testing.T) {
+		mRead := mockey.Mock(ReadFileInfosFromManifestPath).Return([]FileInfo{
+			{FilePath: "s3://endpoint:9000/bucket/empty-0.parquet", NumRows: -1},
+			{FilePath: "s3://endpoint:9000/bucket/empty-1.parquet", NumRows: -1},
+		}, nil).Build()
+		defer mRead.UnPatch()
+		mInfo := mockey.Mock(GetFileInfo).Return(&FileInfo{NumRows: 0}, nil).Build()
+		defer mInfo.UnPatch()
+
+		fragments, err := FetchFragmentsFromExternalSourceWithRange(
+			ctx, "parquet", []string{"vec"}, "s3://bucket/data", cfg, 0, 2, "/tmp/explore",
+			ExternalFetchOptions{NoRawDataMode: true},
+		)
+		require.NoError(t, err)
+		assert.Empty(t, fragments)
+	})
+
+	t.Run("overlong_source_location_rejected_before_index_build", func(t *testing.T) {
+		overlong := "s3://endpoint:9000/bucket/" + strings.Repeat("a", common.SourceLocationMaxLength) + ".parquet"
+		mRead := mockey.Mock(ReadFileInfosFromManifestPath).Return([]FileInfo{
+			{FilePath: overlong, NumRows: -1},
+		}, nil).Build()
+		defer mRead.UnPatch()
+		mInfo := mockey.Mock(GetFileInfo).Return(&FileInfo{NumRows: 10}, nil).Build()
+		defer mInfo.UnPatch()
+
+		fragments, err := FetchFragmentsFromExternalSourceWithRange(
+			ctx, "parquet", []string{"vec"}, "s3://bucket/data", cfg, 0, 1, "/tmp/explore",
+			ExternalFetchOptions{NoRawDataMode: true},
+		)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "field limit")
+		assert.Empty(t, fragments)
+	})
 }
 
 func TestMarshalUnmarshalManifestPath(t *testing.T) {
@@ -3228,6 +3343,149 @@ func TestMakePropertiesFromStorageConfig_AzureRequestCredentials(t *testing.T) {
 
 // ==================== FetchFragmentsFromExternalSourceWithRange Tests ====================
 
+func TestNoRawDataExploreManifestPositions(t *testing.T) {
+	paramtable.Init()
+	root := t.TempDir()
+	sourceDir := filepath.Join(root, "source")
+	require.NoError(t, os.Mkdir(sourceDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "fixture.parquet"), nil, 0o600))
+	config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+
+	const physicalPrefix = "s3://endpoint:9000/bucket/"
+	files := []FileInfo{
+		{FilePath: physicalPrefix + "a-.parquet", NumRows: 3},
+		{FilePath: physicalPrefix + "a?b.parquet", NumRows: 3},
+		{FilePath: physicalPrefix + "a#b?.parquet", NumRows: 3},
+		{FilePath: physicalPrefix + "a%20b.parquet", NumRows: 3},
+		{FilePath: physicalPrefix + "space 雪//./../part.parquet", NumRows: 3},
+		{FilePath: physicalPrefix + "_SUCCESS"},
+	}
+	read := mockey.Mock(ReadFileInfosFromManifestPath).To(func(_ string, _ *indexpb.StorageConfig, _ ...bool) ([]FileInfo, error) {
+		// Simulate independent reads of the same raw Loon listing.
+		return slices.Clone(files), nil
+	}).Build()
+	defer read.UnPatch()
+
+	for _, tc := range []struct {
+		name      string
+		enabled   bool
+		wantPaths []string
+		wantKeys  []string
+	}{
+		{
+			name:    "enabled",
+			enabled: true,
+			wantPaths: []string{
+				"a%23b%3F.parquet", "a%2520b.parquet", "a%3Fb.parquet", "a-.parquet", "space%20%E9%9B%AA//./../part.parquet",
+			},
+			wantKeys: []string{"a#b?.parquet", "a%20b.parquet", "a?b.parquet", "a-.parquet", "space 雪//./../part.parquet"},
+		},
+		{
+			name: "ordinary",
+			wantPaths: []string{
+				"a#b?.parquet", "a%20b.parquet", "a-.parquet", "a?b.parquet", "space 雪//./../part.parquet",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extfs := ExternalSpecContext{NoRawDataMode: tc.enabled}
+			opts := ExternalFetchOptions{RowLimit: 2, NoRawDataMode: tc.enabled}
+			explored, manifestPath, err := ExploreFilesReturnManifestPath([]string{"col1"}, "parquet", filepath.Join(root, tc.name), sourceDir, config, extfs)
+			require.NoError(t, err)
+			require.Len(t, explored, len(tc.wantPaths))
+			var retained []Fragment
+			for i, expected := range tc.wantPaths {
+				assert.Equal(t, physicalPrefix+expected, explored[i].FilePath)
+				fragments, err := FetchFragmentsFromExternalSourceWithRange(
+					t.Context(), "parquet", nil, "", config, int64(i), int64(i+1), manifestPath, opts,
+				)
+				require.NoError(t, err)
+				require.Len(t, fragments, 2)
+				assert.Equal(t, explored[i].FilePath, fragments[0].FilePath)
+				assert.Equal(t, explored[i].FilePath, fragments[1].FilePath)
+				assert.Equal(t, []int64{0, 2, 2, 3}, []int64{
+					fragments[0].StartRow, fragments[0].EndRow, fragments[1].StartRow, fragments[1].EndRow,
+				})
+				if tc.enabled {
+					retained = append(retained, fragments...)
+					uri, err := url.Parse(fragments[0].FilePath)
+					require.NoError(t, err)
+					assert.Equal(t, "/bucket/"+tc.wantKeys[i], uri.Path)
+					assert.Empty(t, uri.Fragment)
+					assert.Empty(t, uri.RawQuery)
+				}
+			}
+			if tc.enabled {
+				segmentManifest, err := CreateManifestForSegment(filepath.Join(root, "segment"), []string{"col1"}, "parquet", retained, config)
+				require.NoError(t, err)
+				readBack, err := ReadFragmentsFromManifest(segmentManifest, config, []string{"col1"})
+				require.NoError(t, err)
+				require.Len(t, readBack, len(retained))
+				for i, fragment := range retained {
+					assert.Equal(t, fragment.FilePath, readBack[i].FilePath)
+					assert.Equal(t, fragment.StartRow, readBack[i].StartRow)
+					assert.Equal(t, fragment.EndRow, readBack[i].EndRow)
+				}
+			}
+		})
+	}
+}
+
+func TestNoRawDataExploreEndpointIdentity(t *testing.T) {
+	const escapedKey = "path//./../a%23%3F%2520.parquet"
+	const endpointSpec = `{"format":"parquet","extfs":{"endpoint_url":"http://endpoint:9000"}}`
+	const volumeSpec = `{"format":"parquet","cloud_extra":{"volume_uri":"volume://namespace/source"}}`
+	for _, tc := range []struct {
+		name, source, spec, address, expectedHost string
+	}{
+		{"bucket_qualified", "s3://bucket/" + escapedKey, endpointSpec, "http://endpoint:9000", "endpoint:9000"},
+		{"endpoint_qualified", "s3://endpoint:9000/bucket/" + escapedKey, "", "http://endpoint:9000", "endpoint:9000"},
+		{"resolved_volume", "s3://endpoint:9000/bucket/" + escapedKey, volumeSpec, "http://endpoint:9000", "endpoint:9000"},
+		{"different_endpoint", "s3://other:9000/bucket/" + escapedKey, "", "http://other:9000", "other:9000"},
+		{"endpoint_equals_bucket", "s3://bucket/" + escapedKey, `{"format":"parquet","extfs":{"endpoint_url":"http://bucket"}}`, "http://bucket", "bucket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extfs := ExternalSpecContext{CollectionID: 42, Source: tc.source, Spec: tc.spec}
+			prefix := ExtfsPrefixForCollection(extfs.CollectionID)
+			props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{StorageType: "local"}, map[string]string{
+				prefix + "address": tc.address, prefix + "bucket_name": "bucket",
+			})
+			require.NoError(t, err)
+			defer FreeProperties(props)
+			physical, err := normalizeExternalSourcePath(tc.source, props, extfs)
+			require.NoError(t, err)
+			uri, err := url.Parse(physical)
+			require.NoError(t, err)
+			// Loon listing returns the decoded object key under the resolved authority.
+			files, skipped, err := normalizeExploreFileInfos([]FileInfo{{FilePath: uri.Scheme + "://" + uri.Host + uri.Path}}, "parquet", true)
+			require.NoError(t, err)
+			require.Zero(t, skipped)
+			require.Len(t, files, 1)
+			assert.Equal(t, "s3://"+tc.expectedHost+"/bucket/"+escapedKey, files[0].FilePath)
+			resolved, err := normalizeExternalResolvedPath(files[0].FilePath, props, extfs)
+			require.NoError(t, err)
+			assert.Equal(t, files[0].FilePath, resolved)
+		})
+	}
+}
+
+func TestNoRawDataExploreRejectsMalformedListing(t *testing.T) {
+	for _, path := range []string{
+		"relative/object.parquet",
+		"s3:///bucket/object.parquet",
+		"s3://endpoint//object.parquet",
+		"s3://endpoint/object.parquet",
+		"s3://user:secret@endpoint/bucket/object.parquet",
+		"s3://endpoint?signature=example/bucket/object.parquet",
+		"volume://endpoint/bucket/object.parquet",
+	} {
+		files, _, err := normalizeExploreFileInfos([]FileInfo{{FilePath: path}}, "parquet", true)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Empty(t, files)
+		assert.NotContains(t, err.Error(), path)
+	}
+}
+
 func TestFetchFragmentsFromExternalSourceWithRange_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -3451,6 +3709,57 @@ func TestFetchFragmentsFromExternalSourceWithRange_FileIndexEndClamped(t *testin
 	)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, fragments)
+}
+
+func TestFetchFragmentsFromExternalSourceWithRange_NoRawDataZeroRowParquet(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", BucketName: tmpDir, RootPath: tmpDir}
+
+	t.Run("mixed_zero_and_positive_rows_skips_empty_files", func(t *testing.T) {
+		mockRead := mockey.Mock(ReadFileInfosFromManifestPath).Return([]FileInfo{
+			{FilePath: "s3://endpoint/bucket/part-0.parquet", NumRows: 100},
+			{FilePath: "s3://endpoint/bucket/empty.parquet", NumRows: 0},
+			{FilePath: "s3://endpoint/bucket/part-1.parquet", NumRows: 200},
+		}, nil).Build()
+		defer mockRead.UnPatch()
+
+		mockGetInfo := mockey.Mock(GetFileInfo).To(func(_ string, filePath string, _ *indexpb.StorageConfig, _ ExternalSpecContext) (*FileInfo, error) {
+			return &FileInfo{FilePath: filePath, NumRows: 0}, nil
+		}).Build()
+		defer mockGetInfo.UnPatch()
+
+		fragments, err := FetchFragmentsFromExternalSourceWithRange(
+			ctx, "parquet", []string{"vec"}, "s3://endpoint/bucket", config,
+			0, 3, "/manifest.json", ExternalFetchOptions{CollectionID: 1, RowLimit: 1000, NoRawDataMode: true},
+		)
+		require.NoError(t, err)
+		require.Len(t, fragments, 2)
+		assert.Equal(t, "s3://endpoint/bucket/part-0.parquet", fragments[0].FilePath)
+		assert.Equal(t, int64(100), fragments[0].RowCount)
+		assert.Equal(t, "s3://endpoint/bucket/part-1.parquet", fragments[1].FilePath)
+		assert.Equal(t, int64(200), fragments[1].RowCount)
+	})
+
+	t.Run("all_zero_rows_skipped_for_collection_level_validation", func(t *testing.T) {
+		mockRead := mockey.Mock(ReadFileInfosFromManifestPath).Return([]FileInfo{
+			{FilePath: "s3://endpoint/bucket/empty-0.parquet", NumRows: 0},
+			{FilePath: "s3://endpoint/bucket/empty-1.parquet", NumRows: 0},
+		}, nil).Build()
+		defer mockRead.UnPatch()
+
+		mockGetInfo := mockey.Mock(GetFileInfo).To(func(_ string, filePath string, _ *indexpb.StorageConfig, _ ExternalSpecContext) (*FileInfo, error) {
+			return &FileInfo{FilePath: filePath, NumRows: 0}, nil
+		}).Build()
+		defer mockGetInfo.UnPatch()
+
+		fragments, err := FetchFragmentsFromExternalSourceWithRange(
+			ctx, "parquet", []string{"vec"}, "s3://endpoint/bucket", config,
+			0, 2, "/manifest.json", ExternalFetchOptions{CollectionID: 1, RowLimit: 1000, NoRawDataMode: true},
+		)
+		require.NoError(t, err)
+		assert.Empty(t, fragments)
+	})
 }
 
 func TestMakePropertiesFromStorageConfig_WithExtraKVs(t *testing.T) {

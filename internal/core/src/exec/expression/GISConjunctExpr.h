@@ -177,6 +177,14 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
     PrefetchRawData() override {
     }
 
+    // Coarse never reads raw geometry; it queries the R-Tree (via
+    // RunRTreeQuery) or emits an all-set candidate bitmap, deferring any raw
+    // WKB check to PhyGISRefineConjunctExpr for nonempty survivors.
+    bool
+    UsesRawDataForNoRawDataCheck() const override {
+        return false;
+    }
+
     // DELIBERATELY NOT overridden to return true. It is tempting to: this node
     // self-manages its cursor and its Eval handles a single active_count_-sized
     // batch, so it *could* run all-at-once, which would restore parity with the
@@ -272,6 +280,14 @@ class PhyGISRefineConjunctExpr : public SegmentExpr {
     void
     DetermineExecPath() override {
         exec_path_ = ExprExecPath::RawData;
+    }
+
+    // Defer no-raw-data rejection until nonempty survivors actually require
+    // WKB refinement via bulk_subscript(), preserving R-Tree and sibling
+    // indexed predicate empty-candidate pruning under GIS split fusion.
+    bool
+    UsesRawDataForNoRawDataCheck() const override {
+        return false;
     }
 
     // Refine reads only survivors -- via the geometry cache or a bulk_subscript

@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -2015,4 +2016,34 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 	s.Equal(version, st.GetVersion())
 	s.NotNil(stm.GetStatsTask(s.taskID))
+}
+
+func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsFrozenExternalStats() {
+	t := s.T()
+	mt, stm := s.newMeta()
+	seg := mt.GetSegment(t.Context(), s.segID).Clone()
+	seg.StorageVersion = storage.StorageV3
+	seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/1179", 1)
+	mt.Segments.SetSegment(s.segID, seg)
+	coll := &meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "payload", DataType: schemapb.DataType_JSON, ExternalField: "payload"}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+	}}
+	mt.AddCollection(coll)
+	job := proto.Clone(stm.GetStatsTask(s.taskID)).(*indexpb.StatsTask)
+	job.NodeID, job.State = 100, indexpb.JobState_JobStateInProgress
+	st := newStatsTask(job, 1, mt, stm, nil, nil, nil)
+	require.False(t, st.shouldDropExternalStatsTask(seg))
+	frozen := proto.Clone(coll.Schema).(*schemapb.CollectionSchema)
+	frozen.Properties = append(frozen.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: frozen})
+
+	stm.catalog = &mockeyDataCoordCatalog{}
+	defer mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).Return(nil).Build().UnPatch()
+	drop := mockey.Mock((*mockeyStatsCluster).DropStats).Return(nil).Build()
+	defer drop.UnPatch()
+	st.QueryTaskOnWorker(&mockeyStatsCluster{})
+	require.Equal(t, 1, drop.Times())
+	require.Equal(t, indexpb.JobState_JobStateNone, st.GetState())
+	require.Nil(t, stm.GetStatsTask(s.taskID))
 }

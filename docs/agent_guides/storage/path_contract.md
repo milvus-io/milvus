@@ -22,6 +22,16 @@ Explore is a separate layout: local temporary manifests live under
 `localStorage.path/__explore_temp__/`; remote manifests live under
 `__explore_temp__/` at the bucket root, without `minio.rootPath`.
 
+For Parquet collections with no-raw-data mode enabled, temporary Explore
+manifests contain resolved endpoint and bucket names followed by raw object
+keys. DataCoord and DataNode filter non-Parquet entries first, then
+percent-encode the raw paths once and sort the resulting file list. Segment
+manifests retain those encoded physical URIs verbatim, and the source locator
+appends the zero-based file row as `#row=<file row>`. Ordinary external
+collections continue to use the existing path spelling. The current S3 reader
+rejects repeated separators in object keys; retaining those bytes in the URI
+does not change that read constraint.
+
 ## Path ownership
 
 - Writers use shared layout helpers: `storage.SegmentManifestBasePath`,

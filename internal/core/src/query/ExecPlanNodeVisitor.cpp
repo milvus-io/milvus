@@ -316,6 +316,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
     RetrieveResult& tmp_retrieve_result,
     const segcore::SegmentInternalInterface* segment,
     std::shared_ptr<milvus::exec::QueryContext> query_context) {
+    tmp_retrieve_result.read_snapshot_ = query_context->get_read_snapshot();
     // Preserve element mode even when execution produces no rows.
     tmp_retrieve_result.element_level_ =
         dynamic_cast<const plan::ElementFilterBitsNode*>(
