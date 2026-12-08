@@ -5365,6 +5365,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
                            field_id.get(),
                            data_type);
                 auto* output = static_cast<Output*>(data);
+                tracer::AutoSpan span("bulk_subscript_from_state::gather",
+                                      tracer::GetRootSpan());
                 valid_map.reset();
                 for (int64_t i = 0; i < count; ++i) {
                     if constexpr (std::is_same_v<Input, Output>) {
