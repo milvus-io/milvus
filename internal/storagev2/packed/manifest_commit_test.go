@@ -21,6 +21,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,6 +30,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestLoonCommitRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int32
+		retryable bool
+	}{
+		{name: "logical error", code: 4, retryable: true},
+		{name: "access denied", code: 105, retryable: true},
+		{name: "transaction retries exhausted", code: 111, retryable: true},
+		{name: "transaction resolution failed", code: 112},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ffiErr := merr.Wrapf(ErrLoonPermanent, "FFI operation failed (code=%d)", tc.code)
+			commitErr := markLoonCommitRetryable(tc.code, ffiErr)
+			require.EqualError(t, commitErr, ffiErr.Error())
+
+			err := merr.WrapErrStorage(commitErr, "commit manifest commit")
+			require.ErrorIs(t, err, ErrLoonPermanent)
+			require.Equal(t, tc.retryable, errors.Is(err, ErrLoonCommitRetryable))
+		})
+	}
+}
 
 // manifestTestStorageConfig returns a storage config wired to a per-test
 // temp dir for use with CommitManifestUpdates / FFIPackedWriter.
@@ -568,6 +592,14 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), version,
 		"inserts + delta + stats together must bump version exactly once")
+	inventory, err := ReadManifestFiles(got, cfg)
+	require.NoError(t, err)
+	require.NotEmpty(t, inventory.ColumnFiles)
+	require.Equal(t, []string{deltaPath}, inventory.DeltaFiles)
+	require.Equal(t, []string{statPath}, inventory.StatsFiles)
+	manifestFile, err := ManifestFilePath(got)
+	require.NoError(t, err)
+	require.Equal(t, manifestFile, inventory.ManifestFile)
 }
 
 // TestCommitManifestUpdates_AddNewColumnGroups exercises the
@@ -883,4 +915,36 @@ func TestReadManifestColumnGroups(t *testing.T) {
 	require.Equal(t, dataPath, groups[0].Files[0].Path)
 	require.Equal(t, int64(0), groups[0].Files[0].StartIndex)
 	require.Equal(t, int64(5), groups[0].Files[0].EndIndex)
+}
+
+func TestReadManifestFilesPinnedRevision(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "insert_log/1/2/3")
+	firstStat := path.Join(base, "_stats/text/first")
+	first, err := CommitManifestUpdates(base, 0, cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{firstStat}}},
+	})
+	require.NoError(t, err)
+	_, version, err := UnmarshalManifestPath(first)
+	require.NoError(t, err)
+	_, err = CommitManifestUpdates(base, version, cfg, &ManifestUpdates{
+		Stats: []StatEntry{{Key: "text.101", Files: []string{path.Join(base, "_stats/text/second")}}},
+	})
+	require.NoError(t, err)
+	files, err := ReadManifestFiles(first, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{firstStat}, files.StatsFiles)
+	for _, descriptor := range []string{"invalid", MarshalManifestPath("", 1), MarshalManifestPath(base, ManifestLatest), MarshalManifestPath(base, 999)} {
+		_, err := ReadManifestFiles(descriptor, cfg)
+		require.Error(t, err)
+	}
+	corruptPath, err := ManifestFilePath(MarshalManifestPath(base, 99))
+	require.NoError(t, err)
+	require.NoError(t, WriteFile(cfg, corruptPath, []byte("invalid avro")))
+	_, err = ReadManifestFiles(MarshalManifestPath(base, 99), cfg)
+	require.Error(t, err)
+	empty, err := ReadManifestFiles(MarshalManifestPath(base, ManifestEarliest), cfg)
+	require.NoError(t, err)
+	require.Empty(t, empty.ManifestFile)
+	require.Empty(t, empty.ColumnFiles)
 }

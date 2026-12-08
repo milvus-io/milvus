@@ -364,6 +364,7 @@ func (s *Server) initQueryCoord() error {
 		s.nodeMgr,
 		s.dist,
 		s.targetMgr,
+		s.broker,
 		s.taskScheduler,
 		s.leaderCacheObserver.RegisterEvent,
 		func(collectionID int64) { s.targetObserver.TriggerUpdateCurrentTarget(collectionID) },
@@ -612,6 +613,12 @@ func (s *Server) Stop() error {
 func (s *Server) UpdateStateCode(code commonpb.StateCode) {
 	s.status.Store(int32(code))
 	mlog.Info(s.ctx, "update querycoord state", mlog.String("state", code.String()))
+}
+
+func (s *Server) IndexDefinitionsChanged(collectionID int64) {
+	if s.State() == commonpb.StateCode_Healthy {
+		s.targetObserver.IndexDefinitionsChanged(collectionID)
+	}
 }
 
 func (s *Server) State() commonpb.StateCode {

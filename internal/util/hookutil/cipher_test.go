@@ -20,7 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"strings"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -86,6 +86,9 @@ func TestWriterPluginContext(t *testing.T) {
 					} else {
 						require.Nil(t, context)
 						require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+						if tc.missingPlugin {
+							require.ErrorIs(t, err, errCipherPluginMissing)
+						}
 						require.True(t, merr.IsRetryableErr(err))
 						require.NotEqual(t, "true", merr.Status(err).GetExtraInfo()["is_input_error"])
 					}
@@ -311,7 +314,7 @@ func (s *CipherSuite) TestNewKmsConfigFields() {
 	s.NotNil(params.KmsAwsRoleARN.GetValue())
 	s.NotNil(params.KmsAwsExternalID.GetValue())
 	s.NotNil(params.RotationPeriodInHours.GetValue())
-	s.NotNil(params.UpdatePerieldInMinutes.GetValue())
+	s.NotNil(params.UpdatePeriodInMinutes.GetValue())
 
 	s.Equal("cipherPlugin.kms.defaultKey", params.DefaultRootKey.Key)
 	s.Equal("cipherPlugin.kms.credentials.aws.roleARN", params.KmsAwsRoleARN.Key)
@@ -515,16 +518,55 @@ func hasKeyValue(props []*commonpb.KeyValuePair, key, value string) bool {
 	return false
 }
 
+func unregisterCipherCallbacks() {
+	params := paramtable.GetCipherParams()
+	params.DefaultRootKey.UnregisterCallback()
+	params.KmsAwsRoleARN.UnregisterCallback()
+	params.KmsAwsExternalID.UnregisterCallback()
+	params.RotationPeriodInHours.UnregisterCallback()
+	params.UpdatePeriodInMinutes.UnregisterCallback()
+}
+
 func (s *CipherSuite) TestRegisterCallback() {
 	initCipherOnce = sync.Once{}
 	storeCipher(nil)
 	InitTestCipher()
+	defer unregisterCipherCallbacks()
 
 	registerCallback()
 
 	ctx := context.Background()
 	err := reloadCipherConfig(ctx, "test.key", "old", "new")
 	s.NoError(err)
+}
+
+type cipherInitRecorder struct {
+	testCipher
+	key    string
+	values []string
+}
+
+func (c *cipherInitRecorder) Init(config map[string]string) error {
+	c.values = append(c.values, config[c.key])
+	return nil
+}
+
+func (s *CipherSuite) TestUpdatePeriodReloadsCipher() {
+	const key = "cipherPlugin.updatePeriodInMinutes"
+	params := paramtable.GetCipherParams()
+	previous := params.UpdatePeriodInMinutes.GetValue()
+	updated := strconv.Itoa(params.UpdatePeriodInMinutes.GetAsInt() + 1)
+	c := &cipherInitRecorder{key: key}
+	defer SetTestCipher(c)()
+	defer func() {
+		s.Require().NoError(params.Save(key, previous))
+		s.Require().NoError(params.Reset(key))
+	}()
+	defer unregisterCipherCallbacks()
+
+	registerCallback()
+	s.Require().NoError(params.Save(key, updated))
+	s.Equal([]string{updated}, c.values)
 }
 
 func (s *CipherSuite) TestGetEzByCollPropertiesNotFound() {
@@ -573,39 +615,14 @@ func (s *CipherSuite) TestBackupEZKFromDBProperties() {
 	s.Contains(err.Error(), "no ezID found")
 }
 
-func (s *CipherSuite) TestImportEZ() {
-	storeCipher(nil)
-	result, err := ImportEZ("")
+func (s *CipherSuite) TestBackupZoneFromArtifact() {
+	for _, invalid := range []string{"invalid-base64", base64.StdEncoding.EncodeToString([]byte("not-json"))} {
+		_, err := GetEzIDByImportEzk(invalid)
+		s.Error(err)
+	}
+	zone, err := GetEzIDByImportEzk(base64.StdEncoding.EncodeToString([]byte(`{"ez_id":123}`)))
 	s.NoError(err)
-	s.Nil(result)
-
-	result, err = ImportEZ("some-base64-string")
-	s.NoError(err)
-	s.Nil(result)
-
-	InitTestCipher()
-	result, err = ImportEZ("invalid-base64")
-	s.Error(err)
-	s.Nil(result)
-	s.Contains(err.Error(), "failed to decode EZK")
-
-	result, err = ImportEZ(base64.StdEncoding.EncodeToString([]byte("not-json")))
-	s.Error(err)
-	s.Nil(result)
-	s.Contains(err.Error(), "failed to unmarshal EZK")
-
-	ezkJSON := `{"ez_id":123}`
-	ezkBase64 := base64.StdEncoding.EncodeToString([]byte(ezkJSON))
-	result, err = ImportEZ(ezkBase64)
-	s.NoError(err)
-	s.NotNil(result)
-	s.Equal(1, len(result))
-	s.Equal(CipherConfigUnsafeEZK, result[0].Key)
-	// Verify encoded format: "123:base64Key"
-	s.Contains(result[0].Value, ":")
-	parts := strings.Split(result[0].Value, ":")
-	s.Equal("123", parts[0])
-	s.Equal(base64.StdEncoding.EncodeToString([]byte("unsafe key")), parts[1])
+	s.EqualValues(123, zone)
 }
 
 func (s *CipherSuite) TestIsEncryptionEnabled() {
@@ -730,6 +747,7 @@ func TestExplicitTaskContextCannotBecomePlaintext(t *testing.T) {
 	t.Run("registration requires a receiver plugin", func(t *testing.T) {
 		err := RegisterEZsFromPluginContext(taskContext)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, err, errCipherPluginMissing)
 		require.True(t, merr.IsRetryableErr(err))
 		require.NoError(t, RegisterEZsFromPluginContext(nil))
 	})

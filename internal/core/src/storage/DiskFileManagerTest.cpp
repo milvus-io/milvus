@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/api.h>
 #include <arrow/result.h>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
@@ -42,20 +43,24 @@
 #include <utility>
 #include <vector>
 
+#include "common/ArrayValue.h"
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
+#include "common/FieldMeta.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
+#include "common/Schema.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "filemanager/InputStream.h"
 #include "filemanager/OutputStream.h"
+#include "folly/ScopeGuard.h"
 #include "gtest/gtest.h"
 #include "index/IndexStats.h"
 #include "index/Meta.h"
@@ -70,7 +75,9 @@
 #include "knowhere/index/index_factory.h"
 #include "knowhere/operands.h"
 #include "knowhere/sparse_utils.h"
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/packed/writer.h"
 #include "pb/cgo_msg.pb.h"
 #include "pb/common.pb.h"
 #include "pb/index_coord.pb.h"
@@ -2184,6 +2191,129 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskValidDataFile) {
     cm_->Remove(insert_file_path);
 }
 
+enum class SparseDiskBuildCase { AllNullBinlog, MixedBinlog, AllNullDataset };
+
+class NullableSparseDiskBuildTest
+    : public DiskAnnFileManagerTest,
+      public testing::WithParamInterface<SparseDiskBuildCase> {};
+
+TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
+    const auto build_case = GetParam();
+    const bool all_null = build_case != SparseDiskBuildCase::MixedBinlog;
+    const char* index_type = "SPARSE_INVERTED_INDEX_TIERED";
+    if (!knowhere::IndexFactory::GetIndexFeatures().count(index_type)) {
+        if (!all_null) {
+            GTEST_SKIP() << "Tiered sparse index unavailable";
+        }
+        // The disk wrapper handles all-null segments using only the ID map.
+        index_type = knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    }
+    constexpr int64_t logical_rows = 9;
+    constexpr int64_t dim = 30109;
+    constexpr auto type = DataType::VECTOR_SPARSE_U32_F32;
+    const int64_t segment_id = 3100 + static_cast<int>(build_case);
+    FieldDataMeta field_meta = {1, 2, segment_id, 100};
+    field_meta.field_schema.set_data_type(ToProtoDataType(type));
+    field_meta.field_schema.set_nullable(true);
+    IndexMeta index_meta = {
+        segment_id, 100, 1000, 1, "test", "sparse", type, -1};
+    storage::FileManagerContext context(field_meta, index_meta, cm_, fs_);
+    const auto version = knowhere::Version::GetMaximumVersion().VersionNumber();
+    using SparseDiskIndex =
+        milvus::index::VectorDiskAnnIndex<knowhere::sparse_u32_f32>;
+
+    const uint8_t valid[] = {static_cast<uint8_t>(all_null ? 0 : 0b10010), 0};
+    const auto path = TestLocalPath + "diskann/nullable_sparse/" +
+                      std::to_string(segment_id) + "/1";
+    std::vector<std::string> files;
+    auto cleanup = folly::makeGuard([&] {
+        if (build_case != SparseDiskBuildCase::AllNullDataset) {
+            cm_->Remove(path);
+        }
+        for (const auto& file : files) {
+            cm_->Remove(file);
+        }
+    });
+    {
+        SparseDiskIndex built(
+            DataType::NONE, index_type, knowhere::metric::IP, version, context);
+        milvus::Config config;
+        config[milvus::index::METRIC_TYPE] = knowhere::metric::IP;
+        if (build_case == SparseDiskBuildCase::AllNullDataset) {
+            auto dataset = knowhere::GenDataSet(0, 0, nullptr);
+            dataset->SetIsSparse(true);
+            dataset->SetIdMapData(
+                knowhere::IdMapData::FromValidBitmap(valid, logical_rows));
+            built.BuildWithDataset(dataset, config);
+        } else {
+            knowhere::sparse::SparseRow<float> rows[] = {
+                knowhere::sparse::SparseRow<float>(1),
+                knowhere::sparse::SparseRow<float>(1)};
+            rows[0].set_at(0, dim - 1, 1.0F);
+            rows[1].set_at(0, 2, 1.0F);
+            auto data = storage::CreateFieldData(type, DataType::NONE, true, 1);
+            data->FillFieldData(
+                all_null ? nullptr : rows, valid, logical_rows, 0);
+            auto reader = std::make_shared<storage::PayloadReader>(data);
+            storage::InsertData insert(reader);
+            insert.SetFieldDataMeta(field_meta);
+            insert.SetTimestamps(0, 100);
+            auto bytes = insert.Serialize(storage::StorageType::Remote);
+            cm_->Write(path, bytes.data(), bytes.size());
+            config[DIM_KEY] = -1;
+            config[INSERT_FILES_KEY] = std::vector<std::string>{path};
+            built.Prepare(config);
+            ASSERT_TRUE(built.TryReserveBuild(config));
+            built.Build(config);
+        }
+        if (all_null) {
+            EXPECT_EQ(built.GetDim(), 0);
+        }
+        files = built.Upload(config)->GetIndexFiles();
+    }
+    if (all_null) {
+        ASSERT_EQ(files.size(), 1);
+        EXPECT_TRUE(milvus::index::IsValidDataDiskFileSlice(files.front()));
+    }
+    knowhere::sparse::SparseRow<float> row(1);
+    row.set_at(0, dim - 1, 1.0F);
+    auto query = knowhere::GenDataSet(1, dim, &row);
+    query->SetIsSparse(true);
+    for (bool omit_dim : {false, true}) {
+        SCOPED_TRACE(omit_dim);
+        milvus::Config config;
+        config["index_files"] = files;
+        config[milvus::index::METRIC_TYPE] = knowhere::metric::IP;
+        if (!omit_dim) {
+            config[DIM_KEY] = -1;
+        }
+        SparseDiskIndex loaded(
+            DataType::NONE, index_type, knowhere::metric::IP, version, context);
+        loaded.Load(milvus::tracer::TraceContext{}, config);
+        EXPECT_EQ(loaded.GetDim(), all_null ? 0 : dim);
+        ASSERT_TRUE(loaded.HasValidData());
+        EXPECT_EQ(loaded.GetLogicalCount(), logical_rows);
+        EXPECT_EQ(loaded.GetValidCount(), all_null ? 0 : 2);
+        for (int64_t i = 0; i < logical_rows; ++i) {
+            EXPECT_EQ(loaded.IsRowValid(i), !all_null && (i == 1 || i == 4));
+        }
+        SearchInfo info;
+        info.metric_type_ = knowhere::metric::IP;
+        info.topk_ = 1;
+        SearchResult result;
+        loaded.Query(query, info, milvus::BitsetView{}, nullptr, result);
+        ASSERT_EQ(result.seg_offsets_.size(), 1);
+        EXPECT_EQ(result.seg_offsets_.front(),
+                  all_null ? INVALID_SEG_OFFSET : 1);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(NullableSegments,
+                         NullableSparseDiskBuildTest,
+                         testing::Values(SparseDiskBuildCase::AllNullBinlog,
+                                         SparseDiskBuildCase::MixedBinlog,
+                                         SparseDiskBuildCase::AllNullDataset));
+
 TEST_F(DiskAnnFileManagerTest, BuildAllNullNullableDiskVectorIndexFromDataset) {
     const int64_t collection_id = 1;
     const int64_t partition_id = 2;
@@ -3019,4 +3149,109 @@ TEST_F(DiskAnnFileManagerTest, StringIndexSortV3Roundtrip) {
         ASSERT_TRUE(val.has_value());
         EXPECT_EQ(val.value(), "str_000");
     }
+}
+
+TEST_F(DiskAnnFileManagerTest,
+       GetFieldDatasFromStorageV2ElementNullableRequiresArrayType) {
+    const std::string root =
+        "/tmp/storage-v2-elem-null-" + std::to_string(getpid()) + "-" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(root); });
+    std::filesystem::create_directories(root + "/102");
+
+    auto cfg = get_default_local_storage_config();
+    cfg.root_path = root;
+    auto fs = storage::InitArrowFileSystem(cfg);
+
+    FieldMeta meta(FieldName("reviews[body]"),
+                   FieldId(102),
+                   DataType::ARRAY,
+                   DataType::VARCHAR,
+                   /*nullable=*/true,
+                   /*element_nullable=*/true,
+                   std::nullopt);
+
+    auto strings = std::make_shared<arrow::StringBuilder>();
+    auto list_type = arrow::list(arrow::field("item", arrow::utf8(), true));
+    arrow::ListBuilder builder(
+        arrow::default_memory_pool(), strings, list_type);
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(strings->Append("new york").ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(strings->AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+
+    auto arrow_field = arrow::field("102", array->type(), true)
+                           ->WithMetadata(arrow::key_value_metadata(
+                               {milvus_storage::ARROW_FIELD_ID_KEY}, {"102"}));
+    auto arrow_schema = arrow::schema({arrow_field});
+    const std::string file_path = root + "/102/0";
+    std::vector<std::string> paths{file_path};
+    std::vector<std::vector<int>> column_groups{{0}};
+    milvus_storage::StorageConfig storage_config;
+    auto writer_res = milvus_storage::PackedRecordBatchWriter::Make(
+        fs, paths, arrow_schema, storage_config, column_groups);
+    ASSERT_TRUE(writer_res.ok()) << writer_res.status().ToString();
+    auto writer = writer_res.ValueOrDie();
+    ASSERT_TRUE(
+        writer->Write(arrow::RecordBatch::Make(arrow_schema, 4, {array})).ok());
+    ASSERT_TRUE(writer->Close().ok());
+
+    std::vector<std::vector<std::string>> remote_files{{file_path}};
+
+    // Without array_type, scalar index build still rejects element-nullable
+    // arrays with NotImplemented.
+    bool threw_not_implemented = false;
+    try {
+        (void)GetFieldDatasFromStorageV2(
+            remote_files, 102, DataType::ARRAY, DataType::VARCHAR, 1, fs);
+    } catch (const SegcoreError& e) {
+        threw_not_implemented = e.get_error_code() == ErrorCode::NotImplemented;
+    }
+    EXPECT_TRUE(threw_not_implemented);
+
+    // With array_type supplied, StorageV2 decodes FieldData<ArrayValue>.
+    auto batches = GetFieldDatasFromStorageV2(remote_files,
+                                              102,
+                                              DataType::ARRAY,
+                                              DataType::VARCHAR,
+                                              1,
+                                              fs,
+                                              meta.get_array_type_schema());
+    ASSERT_EQ(batches.size(), 1);
+    const auto& batch = batches[0];
+    ASSERT_EQ(batch->get_num_rows(), 4);
+    EXPECT_TRUE(batch->IsNullable());
+    EXPECT_TRUE(batch->is_valid(0));
+    EXPECT_TRUE(batch->is_valid(1));
+    EXPECT_TRUE(batch->is_valid(2));
+    EXPECT_FALSE(batch->is_valid(3));
+
+    const auto* row0 = static_cast<const ArrayValue*>(batch->RawValue(0));
+    ASSERT_NE(row0, nullptr);
+    const auto proto0 = row0->output_data();
+    ASSERT_EQ(proto0.string_data().data_size(), 2);
+    EXPECT_EQ(proto0.string_data().data(0), "new york");
+    ASSERT_EQ(proto0.valid_data_size(), 2);
+    EXPECT_TRUE(proto0.valid_data(0));
+    EXPECT_FALSE(proto0.valid_data(1));
+
+    const auto* row1 = static_cast<const ArrayValue*>(batch->RawValue(1));
+    ASSERT_NE(row1, nullptr);
+    const auto proto1 = row1->output_data();
+    ASSERT_EQ(proto1.string_data().data_size(), 1);
+    ASSERT_EQ(proto1.valid_data_size(), 1);
+    EXPECT_FALSE(proto1.valid_data(0));
+
+    const auto* row2 = static_cast<const ArrayValue*>(batch->RawValue(2));
+    ASSERT_NE(row2, nullptr);
+    EXPECT_EQ(row2->size(), 0);
+    const auto* row3 = static_cast<const ArrayValue*>(batch->RawValue(3));
+    ASSERT_NE(row3, nullptr);
+    EXPECT_TRUE(row3->is_null());
 }

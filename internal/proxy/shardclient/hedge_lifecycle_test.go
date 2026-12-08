@@ -44,7 +44,8 @@ func TestAttemptFeedbackCompletesBeforeOvertake(t *testing.T) {
 		a.complete(result)
 		// The result may still be queued when the hedge success is consumed.
 		a.overtaken()
-		stats := b.replicas[replicaKey{testKey, node}]
+		shard := b.shardFor(testKey)
+		stats := shard.replicas[replicaKey{testKey, node}]
 		expected := 0
 		if result == merr.ErrServiceUnavailable {
 			expected = 1
@@ -62,14 +63,15 @@ func TestAttemptFeedbackOvertakeThenComplete(t *testing.T) {
 		require.NoError(t, err)
 		a := &attemptFeedback{balancer: b, ctx: ctx, key: testKey, node: node, selected: true, start: clock.ago(time.Millisecond)}
 		a.overtaken()
-		require.Equal(t, 1, b.replicas[replicaKey{testKey, node}].failures)
+		shard := b.shardFor(testKey)
+		require.Equal(t, 1, shard.replicas[replicaKey{testKey, node}].failures)
 		clock.advance(time.Millisecond)
 		if result == context.Canceled {
 			cancel()
 		}
 		a.complete(result)
 		cancel()
-		stats := b.replicas[replicaKey{testKey, node}]
+		stats := shard.replicas[replicaKey{testKey, node}]
 		expected := 1
 		if result == nil || result == ErrAttemptSuperseded {
 			expected = 0
@@ -100,7 +102,7 @@ func TestAttemptFeedbackContextDoneBeforeOvertake(t *testing.T) {
 			// is also ready. Cancellation is not replica failure evidence;
 			// deadline expiry retains the existing failure classification.
 			a.overtaken()
-			stats := b.replicas[replicaKey{testKey, node}]
+			stats := b.shardFor(testKey).replicas[replicaKey{testKey, node}]
 			expected := 1
 			if canceled {
 				expected = 0
@@ -128,7 +130,7 @@ func TestAttemptFeedbackConcurrentCompletionAndOvertake(t *testing.T) {
 		go func() { defer workers.Done(); <-start; feedback.overtaken() }()
 		close(start)
 		workers.Wait()
-		stats := b.replicas[replicaKey{testKey, node}]
+		stats := b.shardFor(testKey).replicas[replicaKey{testKey, node}]
 		require.Equal(t, i+1, stats.failures)
 		require.Zero(t, stats.inflight)
 	}
@@ -207,9 +209,10 @@ func TestHedgeLookupDoesNotBlockPrimary(t *testing.T) {
 				t.Fatal("lookup not canceled at round end")
 			}
 			assert.Equal(t, int32(1), calls.Load())
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			for _, s := range b.replicas {
+			shard := b.shardFor(hedgeTestKey)
+			shard.mu.Lock()
+			defer shard.mu.Unlock()
+			for _, s := range shard.replicas {
 				assert.Zero(t, s.inflight)
 			}
 		})
@@ -234,26 +237,33 @@ func TestLatencyWeightedAccountingAcrossSwitch(t *testing.T) {
 			mgr := NewMockShardClientManager(t)
 			qn := mocks.NewMockQueryNodeClient(t)
 			mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-				Return([]NodeInfo{{NodeID: 1, Serviceable: true}}, nil)
-			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Run(func(context.Context, NodeInfo) {
+				Return([]NodeInfo{
+					{NodeID: 1, Serviceable: true},
+					{NodeID: 2, Serviceable: true},
+				}, nil)
+			var picked atomic.Int64
+			mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Run(func(_ context.Context, node NodeInfo) {
+				picked.Store(node.NodeID)
 				pt.Save(pt.ProxyCfg.ReplicaSelectionPolicy.Key, nextPolicy)
 			}).Return(qn, nil)
 			lb := NewLBPolicyImpl(mgr)
 			b := lb.balancerMap[LatencyWeighted].(*LatencyWeightedBalancer)
 			b.metricsMap.Insert(1, &CostMetrics{})
+			b.metricsMap.Insert(2, &CostMetrics{})
 			require.NoError(t, lb.ExecuteWithRetry(context.Background(), ChannelWorkload{Channel: hedgeTestChannel, StatsClass: hedgeTestClass, Nq: 7, Exec: func(context.Context, int64, types.QueryNodeClient, string) error { return nil }}))
-			if m, ok := b.metricsMap.Get(1); ok {
+			if m, ok := b.metricsMap.Get(picked.Load()); ok {
 				assert.Zero(t, m.executingNQ.Load())
 			}
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			for _, s := range b.replicas {
+			shard := b.shardFor(hedgeTestKey)
+			shard.mu.Lock()
+			defer shard.mu.Unlock()
+			for _, s := range shard.replicas {
 				assert.Zero(t, s.inflight)
 			}
 			if initiallyEnabled {
-				require.Contains(t, b.replicas, replicaKey{hedgeTestKey, 1})
+				require.Contains(t, shard.replicas, replicaKey{hedgeTestKey, picked.Load()})
 			} else {
-				assert.Empty(t, b.replicas)
+				assert.Empty(t, shard.replicas)
 			}
 		})
 	}
@@ -266,9 +276,10 @@ func TestHedgeTrackerScheduledCleanup(t *testing.T) {
 	tracker.cleanupInterval = 5 * time.Millisecond
 
 	tracker.ObserveRequest(hedgeTestKey, 10*time.Millisecond)
-	tracker.mu.Lock()
-	require.Len(t, tracker.keys, 1)
-	tracker.mu.Unlock()
+	shard := tracker.shardFor(hedgeTestKey)
+	shard.mu.Lock()
+	require.Len(t, shard.keys, 1)
+	shard.mu.Unlock()
 
 	now = now.Add(statsIdleTimeout + time.Minute)
 
@@ -278,8 +289,8 @@ func TestHedgeTrackerScheduledCleanup(t *testing.T) {
 	defer tracker.Close()
 
 	require.Eventually(t, func() bool {
-		tracker.mu.Lock()
-		defer tracker.mu.Unlock()
-		return len(tracker.keys) == 0
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		return len(shard.keys) == 0
 	}, time.Second, 5*time.Millisecond)
 }

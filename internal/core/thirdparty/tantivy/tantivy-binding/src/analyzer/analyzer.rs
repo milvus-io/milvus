@@ -3,7 +3,7 @@ use serde_json as json;
 use std::collections::HashMap;
 use tantivy::tokenizer::*;
 
-use super::options::{get_global_file_resource_helper, FileResourcePathHelper};
+use super::options::FileResourcePathHelper;
 use super::{build_in_analyzer::*, filter::*, tokenizers::get_builder_with_tokenizer};
 use crate::analyzer::filter::{create_filter, get_stop_words_list, get_string_list};
 use crate::error::Result;
@@ -170,17 +170,6 @@ pub fn create_analyzer_by_json(
     builder.build()
 }
 
-pub fn create_helper(extra_info: &str) -> Result<FileResourcePathHelper> {
-    if extra_info.is_empty() {
-        Ok(get_global_file_resource_helper())
-    } else {
-        Ok(FileResourcePathHelper::from_json(
-            &json::from_str::<json::Value>(&extra_info)
-                .map_err(|e| TantivyBindingError::JsonError(e))?,
-        )?)
-    }
-}
-
 pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     if params.len() == 0 {
         return Ok(standard_analyzer(vec![]));
@@ -189,7 +178,7 @@ pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, false)?;
     create_analyzer_by_json(json_params, &mut helper)
 }
 
@@ -201,7 +190,7 @@ pub fn validate_analyzer(params: &str, extra_info: &str) -> Result<Vec<i64>> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, true)?;
     create_analyzer_by_json(json_params, &mut helper)?;
     Ok(helper.get_resource_ids())
 }

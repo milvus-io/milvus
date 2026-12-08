@@ -34,10 +34,11 @@ const (
 	// statsCleanupInterval is how often unused statistics are dropped, and
 	// statsIdleTimeout how long they are kept without use.
 	statsCleanupInterval = time.Minute
-	statsIdleTimeout     = 10 * time.Minute
-	// latencyWeightedRetryInterval is the initial pause before retrying a
-	// failed attempt on another replica. The retry utility caps subsequent
-	// intervals at twice this value.
+	statsIdleTimeout     = 3 * time.Minute
+	balancerShards       = 64
+	// latencyWeightedRetryInterval is the pause before failing over a failed
+	// attempt to another untried replica. Once all replicas in a round fail,
+	// retryWithReplicaBackoff falls back to exponential backoff.
 	latencyWeightedRetryInterval = 10 * time.Millisecond
 )
 
@@ -79,12 +80,16 @@ type replicaKey struct {
 // The health check and node registration of the look-aside balancer are
 // reused and its unreachable marks honored. With the switch off it behaves as
 // look_aside.
-type LatencyWeightedBalancer struct {
-	*LookAsideBalancer
-
+type balancerShard struct {
 	mu       sync.Mutex
 	replicas map[replicaKey]*replicaStats
 	rng      *rand.Rand
+}
+
+type LatencyWeightedBalancer struct {
+	*LookAsideBalancer
+
+	shards [balancerShards]balancerShard
 
 	closeCh   chan struct{}
 	closeOnce sync.Once
@@ -95,13 +100,21 @@ type LatencyWeightedBalancer struct {
 }
 
 func NewLatencyWeightedBalancer(clientMgr ShardClientMgr) *LatencyWeightedBalancer {
-	return &LatencyWeightedBalancer{
+	b := &LatencyWeightedBalancer{
 		LookAsideBalancer: NewLookAsideBalancer(clientMgr),
-		replicas:          make(map[replicaKey]*replicaStats),
-		rng:               rand.New(rand.NewSource(time.Now().UnixNano())),
 		closeCh:           make(chan struct{}),
 		now:               time.Now,
 	}
+	baseSeed := time.Now().UnixNano()
+	for i := range b.shards {
+		b.shards[i].replicas = make(map[replicaKey]*replicaStats)
+		b.shards[i].rng = rand.New(rand.NewSource(baseSeed + int64(i)))
+	}
+	return b
+}
+
+func (b *LatencyWeightedBalancer) shardFor(key string) *balancerShard {
+	return &b.shards[hashKeyString(key)%balancerShards]
 }
 
 func (b *LatencyWeightedBalancer) Start(ctx context.Context) {
@@ -133,12 +146,15 @@ func (b *LatencyWeightedBalancer) Close() {
 // cleanup drops statistics not used for statsIdleTimeout.
 func (b *LatencyWeightedBalancer) cleanup() {
 	now := b.now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for k, s := range b.replicas {
-		if s.inflight == 0 && now.Sub(s.lastUsed) > statsIdleTimeout {
-			delete(b.replicas, k)
+	for i := range b.shards {
+		shard := &b.shards[i]
+		shard.mu.Lock()
+		for k, s := range shard.replicas {
+			if s.inflight == 0 && now.Sub(s.lastUsed) > statsIdleTimeout {
+				delete(shard.replicas, k)
+			}
 		}
+		shard.mu.Unlock()
 	}
 }
 
@@ -151,21 +167,21 @@ func (b *LatencyWeightedBalancer) SelectNode(ctx context.Context, availableNodes
 // in ObserveAttempt / ReleaseSelection.
 func (b *LatencyWeightedBalancer) CancelWorkload(node int64, nq int64) {}
 
-func (b *LatencyWeightedBalancer) replicaLocked(key string, node int64) *replicaStats {
+func (s *balancerShard) replicaLocked(key string, node int64) *replicaStats {
 	k := replicaKey{key, node}
-	s, ok := b.replicas[k]
+	st, ok := s.replicas[k]
 	if !ok {
-		s = &replicaStats{}
-		b.replicas[k] = s
+		st = &replicaStats{}
+		s.replicas[k] = st
 	}
-	return s
+	return st
 }
 
 // sharesLocked returns the share of attempts of each candidate. A candidate's
 // weight is 1 / (latency * (in-flight + 1)); a candidate without statistics
 // gets the mean latency of the others, so a new replica starts with an even
 // share; every candidate keeps at least minShare.
-func (b *LatencyWeightedBalancer) sharesLocked(now time.Time, key string, candidates []int64, cfg latencyConfig) []float64 {
+func (s *balancerShard) sharesLocked(now time.Time, key string, candidates []int64, cfg latencyConfig) []float64 {
 	n := len(candidates)
 	shares := make([]float64, n)
 	if n == 1 {
@@ -178,12 +194,12 @@ func (b *LatencyWeightedBalancer) sharesLocked(now time.Time, key string, candid
 	var knownSum time.Duration
 	knownCount := 0
 	for i, node := range candidates {
-		s, ok := b.replicas[replicaKey{key, node}]
+		st, ok := s.replicas[replicaKey{key, node}]
 		if !ok {
 			continue
 		}
-		inflight[i] = s.inflight
-		if latencies[i], known[i] = s.mean(now, cfg.decay); known[i] {
+		inflight[i] = st.inflight
+		if latencies[i], known[i] = st.mean(now, cfg.decay); known[i] {
 			knownSum += latencies[i]
 			knownCount++
 		}
@@ -198,7 +214,7 @@ func (b *LatencyWeightedBalancer) sharesLocked(now time.Time, key string, candid
 		if !known[i] {
 			latency = fallback
 		}
-		if replica := b.replicas[replicaKey{key, candidates[i]}]; replica != nil {
+		if replica := s.replicas[replicaKey{key, candidates[i]}]; replica != nil {
 			latency = max(latency, replica.currentPenalty(now, cfg.decay))
 		}
 		if latency < replicaMinLatency {
@@ -217,46 +233,53 @@ func (b *LatencyWeightedBalancer) sharesLocked(now time.Time, key string, candid
 	return shares
 }
 
+func (b *LatencyWeightedBalancer) isNodeAvailable(node int64) bool {
+	m, ok := b.metricsMap.Get(node)
+	if !ok {
+		m = &CostMetrics{}
+		// Heartbeat cleanup removes metrics but retains consecutive failures.
+		// Rediscovery must not make an unreachable node healthy again.
+		if failures, ok := b.failedHeartBeatCounter.Get(node); ok &&
+			failures.Load() >= max(int64(1), paramtable.Get().ProxyCfg.RetryTimesOnHealthCheck.GetAsInt64()) {
+			m.unavailable.Store(true)
+		}
+		m, _ = b.metricsMap.GetOrInsert(node, m)
+	}
+	return !m.unavailable.Load()
+}
+
 // SelectNodeForKey selects the node to send an attempt of key to. The
 // selection counts as in flight until ObserveAttempt (selected) or
 // ReleaseSelection.
 func (b *LatencyWeightedBalancer) SelectNodeForKey(ctx context.Context, key string, availableNodes []int64) (int64, error) {
 	candidates := make([]int64, 0, len(availableNodes))
 	for _, node := range availableNodes {
-		m, ok := b.metricsMap.Get(node)
-		if !ok {
-			m = &CostMetrics{}
-			// Heartbeat cleanup removes metrics but retains consecutive failures.
-			// Rediscovery must not make an unreachable node healthy again.
-			if failures, ok := b.failedHeartBeatCounter.Get(node); ok &&
-				failures.Load() >= max(int64(1), paramtable.Get().ProxyCfg.RetryTimesOnHealthCheck.GetAsInt64()) {
-				m.unavailable.Store(true)
-			}
-			m, _ = b.metricsMap.GetOrInsert(node, m)
+		if b.isNodeAvailable(node) {
+			candidates = append(candidates, node)
 		}
-		if m.unavailable.Load() {
-			continue
-		}
-		candidates = append(candidates, node)
 	}
 	if len(candidates) == 0 {
 		return -1, merr.WrapErrServiceUnavailable("all available nodes are unreachable")
 	}
 	cfg := loadLatencyConfig()
 	now := b.now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	shares := b.sharesLocked(now, key, candidates, cfg)
-	target := candidates[len(candidates)-1]
-	r := b.rng.Float64()
-	for i, share := range shares {
-		if r < share {
-			target = candidates[i]
-			break
+	shard := b.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	target := candidates[0]
+	if len(candidates) > 1 {
+		shares := shard.sharesLocked(now, key, candidates, cfg)
+		target = candidates[len(candidates)-1]
+		r := shard.rng.Float64()
+		for i, share := range shares {
+			if r < share {
+				target = candidates[i]
+				break
+			}
+			r -= share
 		}
-		r -= share
 	}
-	s := b.replicaLocked(key, target)
+	s := shard.replicaLocked(key, target)
 	s.begin()
 	s.lastUsed = now
 	return target, nil
@@ -264,9 +287,10 @@ func (b *LatencyWeightedBalancer) SelectNodeForKey(ctx context.Context, key stri
 
 // ReleaseSelection gives back a selection that was not used for an attempt.
 func (b *LatencyWeightedBalancer) ReleaseSelection(key string, node int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if s, ok := b.replicas[replicaKey{key, node}]; ok {
+	shard := b.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if s, ok := shard.replicas[replicaKey{key, node}]; ok {
 		s.end()
 	}
 }
@@ -282,8 +306,9 @@ func (b *LatencyWeightedBalancer) ObserveAttempt(ctx context.Context, key string
 
 func (b *LatencyWeightedBalancer) observeAttempt(ctx context.Context, key string, node int64, selected bool, now time.Time, outcome attemptOutcome, latency time.Duration, err error) {
 	cfg := loadLatencyConfig()
-	b.mu.Lock()
-	s := b.replicaLocked(key, node)
+	shard := b.shardFor(key)
+	shard.mu.Lock()
+	s := shard.replicaLocked(key, node)
 	if selected {
 		s.end()
 	}
@@ -295,7 +320,7 @@ func (b *LatencyWeightedBalancer) observeAttempt(ctx context.Context, key string
 	case attemptFailed:
 		penalized = s.fail(now, latency, cfg.decay)
 	}
-	b.mu.Unlock()
+	shard.mu.Unlock()
 	if penalized {
 		mlog.RatedInfo(ctx, 5, "replica attempts failed in a row, penalized",
 			mlog.String("key", key),
@@ -313,9 +338,10 @@ func (b *LatencyWeightedBalancer) observeAttempt(ctx context.Context, key string
 func (b *LatencyWeightedBalancer) ObserveOvertaken(ctx context.Context, key string, node int64, start time.Time) {
 	cfg := loadLatencyConfig()
 	now := b.now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	s := b.replicaLocked(key, node)
+	shard := b.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	s := shard.replicaLocked(key, node)
 	s.lastUsed = now
 	s.fail(now, attemptTimeout(ctx, start, now.Sub(start)), cfg.decay)
 }

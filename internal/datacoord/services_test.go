@@ -13,6 +13,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -57,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1692,9 +1694,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 		assert.NotNil(t, resp.GetChannels()[0].SeekPosition)
 		assert.NotEqual(t, 0, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-		assert.Len(t, resp.GetChannels()[0].GetDroppedSegmentIds(), 0)
+		assert.ElementsMatch(t, []UniqueID{9, 10, 11, 12}, resp.GetChannels()[0].GetDroppedSegmentIds())
 		// assert.ElementsMatch(t, []UniqueID{}, resp.GetChannels()[0].GetUnflushedSegmentIds())
-		// assert.ElementsMatch(t, []UniqueID{9, 10, 12}, resp.GetChannels()[0].GetFlushedSegmentIds())
+		assert.ElementsMatch(t, []UniqueID{13}, resp.GetChannels()[0].GetFlushedSegmentIds())
 	})
 
 	t.Run("with closed server", func(t *testing.T) {
@@ -7977,3 +7979,130 @@ type (
 	embeddedHandler      struct{ meta.Handler }
 	embeddedBroadcastAPI struct{ broadcaster.BroadcastAPI }
 )
+
+func TestSnapshotCreateDurationMetrics(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name                string
+		collectionID        int64
+		state               commonpb.StateCode
+		collectionMissing   bool
+		hasCollection       bool
+		startBroadcastErr   error
+		duplicateAfterLock  bool
+		broadcastErr        error
+		dropDuringBroadcast bool
+		dropOnClose         bool
+		dropDuringObserve   bool
+		wantSuccess         bool
+		wantStatus          string
+	}{
+		{name: "success", collectionID: 47097, state: commonpb.StateCode_Healthy, hasCollection: true, wantSuccess: true, wantStatus: metrics.SuccessLabel},
+		{name: "broadcast_failure", collectionID: 47098, state: commonpb.StateCode_Healthy, hasCollection: true, broadcastErr: merr.ErrServiceNotReady, wantStatus: metrics.FailLabel},
+		{name: "lock_start_failure", collectionID: 47105, state: commonpb.StateCode_Healthy, hasCollection: true, startBroadcastErr: merr.ErrServiceNotReady, wantStatus: metrics.FailLabel},
+		{name: "duplicate_after_lock", collectionID: 47106, state: commonpb.StateCode_Healthy, hasCollection: true, duplicateAfterLock: true},
+		{name: "unhealthy", collectionID: 47099, state: commonpb.StateCode_Abnormal},
+		{name: "unknown_collection", collectionID: 47100, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "zero_collection", collectionID: 0, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "dropped_before_lock", collectionID: 47101, state: commonpb.StateCode_Healthy, hasCollection: false},
+		{name: "drop_before_success_returns", collectionID: 47102, state: commonpb.StateCode_Healthy, hasCollection: true, dropDuringBroadcast: true, wantSuccess: true},
+		{name: "drop_before_failure_returns", collectionID: 47103, state: commonpb.StateCode_Healthy, hasCollection: true, dropDuringBroadcast: true, broadcastErr: merr.ErrServiceNotReady},
+		{name: "drop_on_close", collectionID: 47104, state: commonpb.StateCode_Healthy, hasCollection: true, dropOnClose: true, wantSuccess: true},
+		{name: "drop_during_observe_race", collectionID: 47109, state: commonpb.StateCode_Healthy, hasCollection: true, dropDuringObserve: true, wantSuccess: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics.DataCoordSnapshotCreateDuration.Reset()
+			t.Cleanup(metrics.DataCoordSnapshotCreateDuration.Reset)
+			lookupCalls := 0
+			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
+				lookupCalls++
+				if tc.duplicateAfterLock && lookupCalls == 2 {
+					return &datapb.SnapshotInfo{Name: "backup"}, nil
+				}
+				return nil, merr.WrapErrSnapshotNotFound("backup", "not found")
+			}).Build()
+			defer lookup.UnPatch()
+			var coll *meta.CollectionInfo
+			if !tc.collectionMissing {
+				coll = &meta.CollectionInfo{
+					ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"},
+				}
+			}
+			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
+			defer collection.UnPatch()
+			mt := &meta.Meta{Collections: typeutil.NewConcurrentMap[UniqueID, *meta.CollectionInfo]()}
+			if coll != nil {
+				mt.AddCollection(coll)
+			}
+			server := &Server{
+				snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
+				handler:         &embeddedHandler{},
+				broker:          &meta.EmbeddedBroker{},
+				meta:            mt,
+			}
+			server.stateCode.Store(tc.state)
+			exists := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(tc.hasCollection, nil).Build()
+			defer exists.UnPatch()
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				if tc.startBroadcastErr != nil {
+					return nil, tc.startBroadcastErr
+				}
+				return &embeddedBroadcastAPI{}, nil
+			}).Build()
+			defer start.UnPatch()
+			close := mockey.Mock((*embeddedBroadcastAPI).Close).To(func(_ *embeddedBroadcastAPI) {
+				if tc.dropOnClose {
+					server.meta.DropCollection(tc.collectionID)
+				}
+			}).Build()
+			defer close.UnPatch()
+			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, _ message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				// Broadcast transfers the resource locks to its task, which can
+				// release them and allow collection removal before the RPC returns.
+				if tc.dropDuringBroadcast {
+					server.meta.DropCollection(tc.collectionID)
+				}
+				return nil, tc.broadcastErr
+			}).Build()
+			defer publish.UnPatch()
+			if tc.dropDuringObserve {
+				// Simulate DropCollection completing after the pre-Observe
+				// collectionExists() check passes but before Observe() returns.
+				metaLookups := 0
+				getColl := mockey.Mock((*meta.Meta).GetCollection).To(func(_ *meta.Meta, id int64) *meta.CollectionInfo {
+					metaLookups++
+					if metaLookups >= 2 {
+						return nil
+					}
+					return &meta.CollectionInfo{ID: id}
+				}).Build()
+				defer getColl.UnPatch()
+			}
+			before := time.Now()
+			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: tc.collectionID})
+			elapsed := time.Since(before).Seconds()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSuccess, merr.Ok(status))
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(metrics.DataCoordSnapshotCreateDuration)
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			if tc.wantStatus == "" {
+				require.Empty(t, families, "invalid, duplicate, or removed collections must not leave metric series")
+				return
+			}
+			require.Len(t, families, 1)
+			require.Len(t, families[0].GetMetric(), 1, "must emit only the actual outcome series without zero-count phantom series")
+			sample := families[0].GetMetric()[0]
+			labels := make(map[string]string)
+			for _, label := range sample.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			require.Equal(t, strconv.FormatInt(tc.collectionID, 10), labels["collection_id"])
+			require.Equal(t, tc.wantStatus, labels["status"])
+			require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
+			require.Positive(t, sample.GetHistogram().GetSampleSum())
+			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
+		})
+	}
+}

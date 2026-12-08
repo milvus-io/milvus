@@ -150,9 +150,18 @@ func CommitManifestUpdates(basePath string, baseVersion int64,
 	res = C.loon_transaction_commit(handle, &commitVersion)
 	releaseManifestFFI()
 	if err := HandleLoonFFIResult(res); err != nil {
+		err = markLoonCommitRetryable(int32(res.err_code), err)
 		return "", merr.WrapErrStorage(err, "commit manifest commit")
 	}
 	return MarshalManifestPath(basePath, int64(commitVersion)), nil
+}
+
+func markLoonCommitRetryable(code int32, err error) error {
+	// Replaying the same updates cannot resolve a resolver rejection.
+	if code == int32(C.loon_errcode_txn_resolution_failed) {
+		return err
+	}
+	return merr.Mark(err, ErrLoonCommitRetryable)
 }
 
 // applyManifestUpdates stages every operation in updates onto the loon

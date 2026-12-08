@@ -271,6 +271,15 @@ func (m *CollectionManager) GetCollection(ctx context.Context, collectionID type
 	return m.collections[collectionID]
 }
 
+// GetCollectionWithLoadPercentage reads the collection and its partition progress
+// under the same lock so a concurrent load or release cannot split the reads.
+func (m *CollectionManager) GetCollectionWithLoadPercentage(ctx context.Context, collectionID typeutil.UniqueID) (*Collection, int32) {
+	m.rwmutex.RLock()
+	defer m.rwmutex.RUnlock()
+
+	return m.collections[collectionID], m.calculateLoadPercentage(collectionID)
+}
+
 func (m *CollectionManager) GetCollectionSchema(ctx context.Context, collectionID typeutil.UniqueID) *schemapb.CollectionSchema {
 	m.rwmutex.RLock()
 	defer m.rwmutex.RUnlock()

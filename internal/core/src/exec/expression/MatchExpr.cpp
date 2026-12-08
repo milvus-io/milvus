@@ -550,6 +550,20 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     ApplyStructRowValidity(
         col_vec.get(), field_meta.get_id(), input, batch_rows);
+    if (segment_->type() == SegmentType::Growing) {
+        const auto covered = inputs_[0]->GrowingTextCoveredRowEnd();
+        if (covered < active_count_) {
+            TargetBitmapView valid_view(col_vec->GetValidRawData(),
+                                        col_vec->size());
+            for (int64_t i = 0; i < batch_rows; ++i) {
+                const auto row_id = input ? (*input)[i] : current_pos_ + i;
+                if (row_id >= covered) {
+                    bitset_view[i] = false;
+                    valid_view[i] = false;
+                }
+            }
+        }
+    }
     if (!has_offset_input_) {
         current_pos_ += batch_rows;
     }

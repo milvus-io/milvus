@@ -16,6 +16,9 @@
 #include <shared_mutex>
 
 #include "index/TextMatchIndex.h"
+#include "common/ArrayTextValues.h"
+#include "common/Utils.h"
+#include "common/FieldData.h"
 #include "index/InvertedIndexUtil.h"
 #include "index/Utils.h"
 #include "storage/ThreadPools.h"
@@ -178,7 +181,8 @@ TextMatchIndex::UploadUnified(const Config& config) {
             StripTextLogPrefix(file.file_name, base_prefix), file.file_size);
     }
 
-    return IndexStats::New(stats->GetMemSize(), std::move(index_files));
+    return IndexStats::New(
+        stats->GetMemSize(), std::move(index_files), stats->IsEncrypted());
 }
 
 void
@@ -286,8 +290,81 @@ TextMatchIndex::AddTextsGrowing(size_t n,
         }
     }
     wrapper_->add_data(texts, n, offset_begin);
+    if (n > 0) {
+        added_count_.fetch_add(static_cast<int64_t>(n),
+                               std::memory_order_release);
+    }
     if (shouldTriggerCommit()) {
         Commit();
+    }
+}
+
+void
+TextMatchIndex::Build(const Config& config) {
+    if (schema_.data_type() != proto::schema::DataType::Array) {
+        InvertedIndexTantivy<std::string>::Build(config);
+        return;
+    }
+    AssertInfo(IsStructSubField(schema_.name()) &&
+                   schema_.element_type() == proto::schema::DataType::VarChar,
+               "array text index requires VarChar elements");
+    auto mem_fm = std::static_pointer_cast<MemFileManager>(this->file_manager_);
+    auto field_datas = mem_fm->CacheRawDataToMemory(config);
+    const auto expected_rows =
+        index::GetValueFromConfig<int64_t>(config, INDEX_NUM_ROWS_KEY);
+    int64_t decoded_rows = 0;
+    for (const auto& data : field_datas) {
+        decoded_rows += data->get_num_rows();
+    }
+    if (field_datas.empty() && mem_fm->HasStructTextSource()) {
+        const int64_t null_docs =
+            mem_fm->CountMissingStructTextElements(config);
+        null_offset_.reserve(null_docs);
+        for (int64_t doc = 0; doc < null_docs; ++doc) {
+            AddNullSealed(doc);
+        }
+        return;
+    }
+    if (expected_rows.has_value() && decoded_rows != *expected_rows) {
+        ThrowInfo(DataFormatBroken,
+                  "struct text field {} does not cover every segment row; "
+                  "missing row positions are unknown",
+                  schema_.fieldid());
+    }
+    BuildWithFieldData(field_datas);
+}
+
+void
+TextMatchIndex::BuildWithFieldData(
+    const std::vector<FieldDataPtr>& field_datas) {
+    if (schema_.data_type() != proto::schema::DataType::Array) {
+        InvertedIndexTantivy<std::string>::BuildWithFieldData(field_datas);
+        return;
+    }
+    AssertInfo(IsStructSubField(schema_.name()) &&
+                   schema_.element_type() == proto::schema::DataType::VarChar,
+               "array text index requires VarChar elements");
+    int64_t document = 0;
+    ArrayTextValues docs;
+    for (const auto& data : field_datas) {
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
+        for (int64_t i = 0; i < data->get_num_rows(); ++i) {
+            if (schema_.nullable() && !data->is_valid(i))
+                continue;
+            docs.Clear();
+            if (native) {
+                docs.Append(
+                    static_cast<const ArrayValue*>(data->RawValue(i))->View());
+            } else {
+                docs.Append(*static_cast<const Array*>(data->RawValue(i)));
+            }
+            for (size_t j = 0; j < docs.values.size(); ++j) {
+                AddTextSealed(docs.values[j],
+                              docs.valid.empty() || docs.valid[j],
+                              document++);
+            }
+        }
     }
 }
 
@@ -345,6 +422,17 @@ TextMatchIndex::Finish() {
 
 bool
 TextMatchIndex::shouldTriggerCommit() {
+    if (commit_interval_in_ms_ == std::numeric_limits<int64_t>::max()) {
+        return false;
+    }
+    const auto added = added_count_.load(std::memory_order_acquire);
+    const auto committed = committed_count_.load(std::memory_order_acquire);
+    if (added <= committed) {
+        return false;
+    }
+    if (committed == 0) {
+        return true;
+    }
     auto span = (std::chrono::duration<double, std::milli>(
                      stdclock::now() - last_commit_time_.load()))
                     .count();
@@ -355,7 +443,9 @@ void
 TextMatchIndex::Commit() {
     std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
     if (lck.try_lock()) {
+        const auto target = added_count_.load(std::memory_order_acquire);
         wrapper_->commit();
+        committed_count_.store(target, std::memory_order_release);
         last_commit_time_.store(stdclock::now());
     }
 }
@@ -364,7 +454,9 @@ void
 TextMatchIndex::Reload() {
     std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
     if (lck.try_lock()) {
+        const auto target = committed_count_.load(std::memory_order_acquire);
         wrapper_->reload();
+        reloaded_count_.store(target, std::memory_order_release);
     }
 }
 
@@ -383,9 +475,31 @@ TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
 // the text-index query methods so the commit/reload logic lives in one place.
 TargetBitmap
 TextMatchIndex::PrepareBitset() {
-    if (shouldTriggerCommit()) {
-        Commit();
-        Reload();
+    if (commit_interval_in_ms_ != std::numeric_limits<int64_t>::max()) {
+        const bool initial_publish =
+            reloaded_count_.load(std::memory_order_acquire) == 0 &&
+            added_count_.load(std::memory_order_acquire) > 0;
+        if (initial_publish) {
+            std::unique_lock<std::mutex> lck(mtx_);
+            const auto target = added_count_.load(std::memory_order_acquire);
+            if (committed_count_.load(std::memory_order_acquire) < target) {
+                wrapper_->commit();
+                committed_count_.store(target, std::memory_order_release);
+                last_commit_time_.store(stdclock::now());
+            }
+            const auto committed =
+                committed_count_.load(std::memory_order_acquire);
+            if (reloaded_count_.load(std::memory_order_acquire) < committed) {
+                wrapper_->reload();
+                reloaded_count_.store(committed, std::memory_order_release);
+            }
+        } else if (shouldTriggerCommit()) {
+            Commit();
+            Reload();
+        } else if (committed_count_.load(std::memory_order_acquire) >
+                   reloaded_count_.load(std::memory_order_acquire)) {
+            Reload();
+        }
     }
     return TargetBitmap{static_cast<size_t>(Count())};
 }

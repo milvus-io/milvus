@@ -18,6 +18,7 @@ package delegator
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/samber/lo"
@@ -206,18 +207,47 @@ func (d *distribution) PinReadableSegments(requiredLoadRatio float64, partitions
 	sealed, growing = current.Get(partitions...)
 	version = current.version
 	sealedRowCount = d.queryView.sealedSegmentRowCount
+	unloadedSealedSegments := d.queryView.unloadedSealedSegments
 	if d.queryView.Serviceable() {
 		// if query view is serviceable, we can use current target version to filter segments
 		targetVersion := current.GetTargetVersion()
 		filterReadable := d.readableFilter(targetVersion)
-		sealed, growing = d.filterSegments(sealed, growing, filterReadable)
+		var unreadableSealedSegments []SegmentEntry
+		// current.Get returned request-owned slices. Filter them in place and
+		// collect unavailable targets in the same pass. Readable segments need
+		// neither another allocation nor a row-count map lookup.
+		for i := range sealed {
+			entries := sealed[i].Segments
+			readable := entries[:0]
+			for _, entry := range entries {
+				if filterReadable(entry, 0) {
+					readable = append(readable, entry)
+					continue
+				}
+				if _, inTarget := sealedRowCount[entry.SegmentID]; inTarget && !entry.Offline && entry.Level != datapb.SegmentLevel_L0 {
+					// A target segment can arrive after the last sync. It is loaded,
+					// but must remain unavailable until the next target sync makes it readable.
+					unreadableSealedSegments = append(unreadableSealedSegments, SegmentEntry{
+						SegmentID: entry.SegmentID, PartitionID: entry.PartitionID, NodeID: -1,
+					})
+				}
+			}
+			clear(entries[len(readable):])
+			sealed[i].Segments = readable
+		}
+		if len(unreadableSealedSegments) > 0 {
+			// Append to the request-owned slice, never the shared query view slice.
+			unloadedSealedSegments = append(unreadableSealedSegments, unloadedSealedSegments...)
+		}
+		growing = lo.Filter(growing, filterReadable)
 	} else {
 		// if query view is not fully loaded, we need to filter segments by query view's segment list to offer partial result
 		sealed = lo.Map(sealed, func(item SnapshotItem, _ int) SnapshotItem {
 			return SnapshotItem{
 				NodeID: item.NodeID,
 				Segments: lo.Filter(item.Segments, func(entry SegmentEntry, _ int) bool {
-					return d.queryView.sealedSegmentRowCount[entry.SegmentID] > 0
+					// Offline segments are appended from unloadedSealedSegments below.
+					return !entry.Offline && d.queryView.sealedSegmentRowCount[entry.SegmentID] > 0
 				}),
 			}
 		})
@@ -226,11 +256,19 @@ func (d *distribution) PinReadableSegments(requiredLoadRatio float64, partitions
 		})
 	}
 
-	if len(d.queryView.unloadedSealedSegments) > 0 {
+	if len(partitions) > 0 {
+		unloadedSealedSegments = lo.Filter(unloadedSealedSegments, func(seg SegmentEntry, _ int) bool {
+			// SyncAction does not carry partition IDs for segments not yet loaded.
+			// Keep those unknown partitions (ID 0) in scope until their distribution
+			// arrives, preserving compatibility during rolling upgrades.
+			return seg.PartitionID == 0 || slices.Contains(partitions, seg.PartitionID)
+		})
+	}
+	if len(unloadedSealedSegments) > 0 {
 		// append distribution of unloaded segment
 		sealed = append(sealed, SnapshotItem{
 			NodeID:   -1,
-			Segments: d.queryView.unloadedSealedSegments,
+			Segments: unloadedSealedSegments,
 		})
 	}
 
@@ -261,6 +299,55 @@ func (d *distribution) filterSegments(sealed []SnapshotItem, growing []SegmentEn
 	})
 
 	return sealed, growing
+}
+
+// filterSegmentsByPartition gives each HybridSearch sub-request its own outer
+// slice for pruning. Segment entries are read-only: reuse an entire slice when
+// it matches, and allocate only enough space for retained entries otherwise.
+func filterSegmentsByPartition(sealed []SnapshotItem, growing []SegmentEntry, partitions []int64) ([]SnapshotItem, []SegmentEntry) {
+	result := slices.Clone(sealed)
+	if len(partitions) == 0 {
+		return result, growing
+	}
+	var partitionSet typeutil.Set[int64]
+	if len(partitions) > 1 {
+		partitionSet = typeutil.NewSet(partitions...)
+	}
+	contains := func(partition int64) bool {
+		// Unknown partitions on unavailable entries remain in scope.
+		if partition == 0 {
+			return true
+		}
+		if len(partitions) == 1 {
+			return partition == partitions[0]
+		}
+		return partitionSet.Contain(partition)
+	}
+	filter := func(entries []SegmentEntry) []SegmentEntry {
+		count := 0
+		for _, entry := range entries {
+			if contains(entry.PartitionID) {
+				count++
+			}
+		}
+		if count == len(entries) {
+			return entries
+		}
+		if count == 0 {
+			return nil
+		}
+		filtered := make([]SegmentEntry, 0, count)
+		for _, entry := range entries {
+			if contains(entry.PartitionID) {
+				filtered = append(filtered, entry)
+			}
+		}
+		return filtered
+	}
+	for i := range result {
+		result[i].Segments = filter(result[i].Segments)
+	}
+	return result, filter(growing)
 }
 
 // PeekAllSegments returns current snapshot without increasing inuse count
@@ -321,7 +408,11 @@ func (d *distribution) updateServiceable(triggerAction string) {
 		if entry, ok := d.sealedSegments[id]; ok && !entry.Offline {
 			loadedSealedSegments += rowCount
 		} else {
-			unloadedSealedSegments = append(unloadedSealedSegments, SegmentEntry{SegmentID: id, NodeID: -1})
+			unloaded := SegmentEntry{SegmentID: id, NodeID: -1}
+			if ok {
+				unloaded.PartitionID = entry.PartitionID
+			}
+			unloadedSealedSegments = append(unloadedSealedSegments, unloaded)
 		}
 		totalSealedRowCount += rowCount
 	}
@@ -428,28 +519,43 @@ func (d *distribution) AddGrowing(entries ...SegmentEntry) {
 	d.mut.Unlock()
 }
 
-// AddOffline set segmentIDs to offlines.
-func (d *distribution) MarkOfflineSegments(segmentIDs ...int64) {
+// MarkOfflineSegments marks sealed segments still owned by the worker whose RPC failed.
+func (d *distribution) MarkOfflineSegments(nodeID int64, segmentIDs []int64) {
+	d.markOfflineSegmentsByNode(map[int64][]int64{nodeID: segmentIDs})
+}
+
+// Publish all failures from a delete batch in the same snapshot.
+func (d *distribution) markOfflineSegmentsByNode(segmentsByNode map[int64][]int64) {
+	if len(segmentsByNode) == 0 {
+		return
+	}
 	d.mut.Lock()
 	defer d.mut.Unlock()
 
 	updated := false
-	for _, segmentID := range segmentIDs {
-		entry, ok := d.sealedSegments[segmentID]
-		if !ok {
-			continue
+	for nodeID, segmentIDs := range segmentsByNode {
+		var marked []int64
+		for _, segmentID := range segmentIDs {
+			entry, ok := d.sealedSegments[segmentID]
+			if !ok || entry.NodeID != nodeID || entry.Offline {
+				continue
+			}
+			entry.Offline = true
+			entry.Version = unreadableTargetVersion
+			entry.NodeID = -1
+			d.sealedSegments[segmentID] = entry
+			marked = append(marked, segmentID)
 		}
-		updated = true
-		entry.Offline = true
-		entry.Version = unreadableTargetVersion
-		entry.NodeID = -1
-		d.sealedSegments[segmentID] = entry
+		if len(marked) > 0 {
+			updated = true
+			mlog.Info(context.TODO(), "mark sealed segment offline from distribution",
+				mlog.String("channelName", d.channelName),
+				mlog.FieldNodeID(nodeID),
+				mlog.Int64s("segmentIDs", marked))
+		}
 	}
 
 	if updated {
-		mlog.Info(context.TODO(), "mark sealed segment offline from distribution",
-			mlog.String("channelName", d.channelName),
-			mlog.Int64s("segmentIDs", segmentIDs))
 		d.genSnapshot()
 		d.updateServiceable("MarkOfflineSegments")
 	}

@@ -755,6 +755,7 @@ func (suite *ServerSuite) hackServer() {
 		suite.server.nodeMgr,
 		suite.server.dist,
 		suite.server.targetMgr,
+		suite.server.broker,
 		suite.server.taskScheduler,
 		suite.server.leaderCacheObserver.RegisterEvent,
 		// Read the observer when triggered: it is replaced below.
@@ -785,7 +786,7 @@ func (suite *ServerSuite) hackServer() {
 		suite.server.proxyClientManager,
 	)
 
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	suite.broker.EXPECT().ListIndexesWithVersion(mock.Anything, mock.Anything).Return(nil, 1, nil).Maybe()
 	suite.broker.EXPECT().DescribeDatabase(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeDatabaseResponse{}, nil).Maybe()
 	for _, collection := range suite.collections {
 		suite.broker.EXPECT().GetPartitions(mock.Anything, collection).Return(suite.partitions[collection], nil).Maybe()
@@ -987,7 +988,7 @@ func TestHandleNodeDownMetricsCleanup(t *testing.T) {
 		ctx:                 ctx,
 		taskScheduler:       task.NewScheduler(ctx, nil, nil, nil, nil, nil, nil),
 		dist:                meta.NewDistributionManager(session.NewNodeManager()),
-		distController:      dist.NewDistController(nil, nil, nil, nil, nil, nil, nil),
+		distController:      dist.NewDistController(nil, nil, nil, nil, nil, nil, nil, nil),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
 		meta: &meta.Meta{
 			ResourceManager: meta.NewResourceManager(nil, nil),

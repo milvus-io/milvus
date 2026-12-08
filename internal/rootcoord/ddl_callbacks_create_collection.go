@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -75,7 +76,8 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 			CollectionName:   req.GetCollectionName(),
 			CollectionSchema: schema,
 		},
-		preserveFieldID: preserveFieldIDs,
+		preserveFieldID:            preserveFieldIDs,
+		restoreAnalyzerDefinitions: contextutil.IsLocalSnapshotRestore(ctx),
 	}
 	if err := createCollectionTask.Prepare(ctx); err != nil {
 		createCollectionTask.releaseFileResources()

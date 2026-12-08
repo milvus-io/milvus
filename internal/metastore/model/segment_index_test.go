@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -105,4 +106,19 @@ func TestSegmentIndex_LegacyRowDomain(t *testing.T) {
 	assert.True(t, restored.LegacyRowDomain)
 	cloned := CloneSegmentIndex(original)
 	assert.True(t, cloned.LegacyRowDomain)
+}
+
+func TestSegmentIndexEncryptionPersistence(t *testing.T) {
+	for _, state := range []indexpb.IndexEncryptionState{indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED} {
+		t.Run(state.String(), func(t *testing.T) {
+			original := &SegmentIndex{BuildID: 10, EncryptionState: state}
+			wire, err := proto.Marshal(MarshalSegmentIndexModel(original))
+			assert.NoError(t, err)
+			decoded := &indexpb.SegmentIndex{}
+			assert.NoError(t, proto.Unmarshal(wire, decoded))
+			restored := UnmarshalSegmentIndexModel(decoded)
+			assert.Equal(t, state, CloneSegmentIndex(restored).EncryptionState)
+		})
+	}
+	assert.Equal(t, indexpb.IndexEncryptionState_INDEX_ENCRYPTION_UNKNOWN, UnmarshalSegmentIndexModel(&indexpb.SegmentIndex{BuildID: 10}).EncryptionState)
 }

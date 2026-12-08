@@ -214,10 +214,24 @@ get_storage_column_mapping(
 }
 
 void
-configure_manifest_file_manager_context(
+configure_file_manager_context(
     milvus::storage::FileManagerContext& file_manager_context,
     const milvus::proto::indexcgo::BuildIndexInfo& build_index_info,
     const milvus::storage::StorageConfig& storage_config) {
+    if (build_index_info.has_struct_text_source()) {
+        const auto& source = build_index_info.struct_text_source();
+        milvus::storage::StructTextIndexSource native_source;
+        if (source.has_sibling_field_schema()) {
+            native_source.sibling_field_schema = source.sibling_field_schema();
+        }
+        native_source.sibling_insert_files.assign(
+            source.sibling_insert_files().begin(),
+            source.sibling_insert_files().end());
+        native_source.candidate_sibling_schemas.assign(
+            source.candidate_sibling_schemas().begin(),
+            source.candidate_sibling_schemas().end());
+        file_manager_context.struct_text_source = std::move(native_source);
+    }
     if (build_index_info.manifest().empty()) {
         return;
     }
@@ -366,7 +380,7 @@ CreateIndexBuilder(CIndex* res_index,
             fileManagerContext.set_stats_base_path(
                 build_index_info->stats_base_path());
         }
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -516,7 +530,7 @@ BuildJsonKeyIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -580,6 +594,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         auto storage_config =
             get_storage_config(build_index_info->storage_config());
         auto config = get_config(build_index_info);
+        config["is_text_match"] = true;
 
         // init file manager
         milvus::storage::FieldDataMeta field_meta{
@@ -608,7 +623,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {

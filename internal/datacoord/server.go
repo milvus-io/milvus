@@ -154,9 +154,10 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	factory         dependency.Factory
+	flushCh                 chan UniqueID
+	notifyIndexChan         chan UniqueID
+	indexDefinitionsChanged func(int64)
+	factory                 dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -205,6 +206,10 @@ type CollectionNameInfo struct {
 
 // Option utility function signature to set DataCoord server attributes
 type Option func(svr *Server)
+
+func WithIndexDefinitionsChanged(notify func(int64)) Option {
+	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
 	return func(svr *Server) {
@@ -432,7 +437,8 @@ func (s *Server) initDataCoord() error {
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 

@@ -64,7 +64,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "write_data_count",
-			Help:      "byte size of datanode write to object storage, including flushed size",
+			Help:      "Number of insert rows or delete entries written by flush and compaction",
 		}, []string{
 			nodeIDLabelName,
 			dataSourceLabelName,
@@ -170,11 +170,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency",
-			Help:      "latency of compaction operation",
+			Help:      "Wall time of the complete Compact call in milliseconds by outcome",
 			Buckets:   longTaskBuckets,
 		}, []string{
 			nodeIDLabelName,
 			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	DataNodeCompactionLatencyInQueue = prometheus.NewHistogramVec(
@@ -182,10 +183,12 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "compaction_latency_in_queue",
-			Help:      "latency of compaction operation in queue",
+			Help:      "Milliseconds from compaction admission to worker start or queued cancellation",
 			Buckets:   buckets,
 		}, []string{
 			nodeIDLabelName,
+			compactionTypeLabelName,
+			statusLabelName,
 		})
 
 	// DataNodeFlushReqCounter counts the num of calls of FlushSegments
@@ -600,14 +603,22 @@ func CleanupDataNodeCollectionMetrics(nodeID int64, collectionID int64, channel 
 	DataNodeCompactionMissingDeleteCount.Delete(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
+}
 
-	DataNodeWriteDataCount.Delete(prometheus.Labels{
+// CleanupDataNodeWriteMetrics removes this node's write counters for a dropped collection.
+func CleanupDataNodeWriteMetrics(nodeID, collectionID int64) {
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:       fmt.Sprint(nodeID),
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 }
 
 func CleanupDataNodeCompactionMetrics(nodeID int64) {
 	nodeIDLabel := fmt.Sprint(nodeID)
+	DataNodeWriteDataCount.DeletePartialMatch(prometheus.Labels{
+		nodeIDLabelName:     nodeIDLabel,
+		dataSourceLabelName: CompactionDataSourceLabel,
+	})
 	DataNodeCompactionLatency.DeletePartialMatch(prometheus.Labels{
 		nodeIDLabelName: nodeIDLabel,
 	})
