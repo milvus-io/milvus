@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -89,9 +88,7 @@ func TestProxy_InvalidateCollectionMetaCache_AliasScanGating(t *testing.T) {
 
 	newNode := func(t *testing.T) (*Proxy, *MockCache) {
 		cache := NewMockCache(t)
-		shard := shardclient.NewMockShardClientManager(t)
-		shard.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-		node := &Proxy{metaCache: cache, shardMgr: shard}
+		node := &Proxy{metaCache: cache}
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 		return node, cache
 	}
@@ -153,10 +150,7 @@ func TestProxy_InvalidateCollectionMetaCache_DatabaseInvalidationScope(t *testin
 	t.Run("drop database still removes all database metadata", func(t *testing.T) {
 		cache := NewMockCache(t)
 		cache.EXPECT().RemoveDatabase(mock.Anything, "db").Return().Once()
-
-		shardMgr := shardclient.NewMockShardClientManager(t)
-		shardMgr.EXPECT().RemoveDatabase("db").Return().Once()
-		node := &Proxy{metaCache: cache, shardMgr: shardMgr}
+		node := &Proxy{metaCache: cache}
 		assert.NoError(t, node.initRateCollector())
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 		status, err := node.InvalidateCollectionMetaCache(context.Background(), &proxypb.InvalidateCollMetaCacheRequest{
@@ -2144,9 +2138,6 @@ func TestProxy_InvalidateShardLeaderCache(t *testing.T) {
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 
 		// set expectations
-		mockShardClientMgr := shardclient.NewMockShardClientManager(t)
-		mockShardClientMgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return()
-		node.shardMgr = mockShardClientMgr
 
 		resp, err := node.InvalidateShardLeaderCache(context.TODO(), &proxypb.InvalidateShardLeaderCacheRequest{})
 		assert.NoError(t, err)

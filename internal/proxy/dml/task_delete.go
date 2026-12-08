@@ -2,7 +2,6 @@ package dml
 
 import (
 	"context"
-	"io"
 	"strconv"
 	"sync"
 	"time"
@@ -18,12 +17,10 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -31,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -66,9 +62,7 @@ type DeleteTask struct {
 	msgID UniqueID
 
 	// result
-	count       int64
-	allQueryCnt int64
-	storageCost segcore.StorageCost
+	count int64
 
 	sessionTS Timestamp
 }
@@ -108,16 +102,6 @@ func (dt *DeleteTask) SetTs(ts Timestamp) {
 func (dt *DeleteTask) OnEnqueue() error {
 	// The runner initializes the shared request before enqueueing. IDs and
 	// timestamps belong to each task; repacking creates independent WAL bases.
-	return nil
-}
-
-func (dt *DeleteTask) SetChannels() error {
-	// delete task routes messages by the vchannels pinned in DeleteRunner.Init and
-	// nothing reads its pchannels, so we don't need to resolve channels here.
-	return nil
-}
-
-func (dt *DeleteTask) GetChannels() []pChan {
 	return nil
 }
 
@@ -163,8 +147,6 @@ type DeleteRunner struct {
 	// for query
 	msgID           int64
 	ts              uint64
-	lb              shardclient.LBPolicy
-	count           atomic.Int64
 	viewQueryClient queryclient.Client
 	queryUsage      *querymeter.ReadUsageAccumulator
 	meterWrite      bool
@@ -173,7 +155,6 @@ type DeleteRunner struct {
 	queue *scheduler.DmTaskQueue
 
 	allQueryCnt atomic.Int64
-	sessionTS   atomic.Uint64
 	writeBytes  atomic.Int64
 
 	scannedRemoteBytes atomic.Int64
@@ -183,7 +164,7 @@ type DeleteRunner struct {
 // NewDeleteRunner constructs a delete runner. Its dependencies are passed in
 // explicitly because most of them (queue, limiter, allocators) are not part of
 // the taskmodel.TaskNode contract.
-func NewDeleteRunner(node taskmodel.TaskNode, request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, queue *scheduler.DmTaskQueue, lb shardclient.LBPolicy, limiter types.Limiter) *DeleteRunner {
+func NewDeleteRunner(node taskmodel.TaskNode, request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, queue *scheduler.DmTaskQueue, limiter types.Limiter) *DeleteRunner {
 	return &DeleteRunner{
 		req:             request,
 		node:            node,
@@ -191,7 +172,6 @@ func NewDeleteRunner(node taskmodel.TaskNode, request *milvuspb.DeleteRequest, m
 		idAllocator:     idAllocator,
 		tsoAllocatorIns: tsoAllocatorIns,
 		queue:           queue,
-		lb:              lb,
 		limiter:         limiter,
 	}
 }
@@ -400,7 +380,6 @@ func (dr *DeleteRunner) Run(ctx context.Context) error {
 }
 
 func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, partitionID UniqueID) (*DeleteTask, error) {
-	// Shard callbacks can produce tasks concurrently from the same request.
 	// Preserve lazy initialization when producing the first task.
 	dr.initRequestOnce.Do(func() {
 		if dr.req.Base == nil {
@@ -431,192 +410,13 @@ func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, 
 	return dt, nil
 }
 
-// getStreamingQueryAndDelteFunc returns the query function used by LBPolicy.
-// serializedPlan and outputFieldIDs are prepared once before fan-out and are
-// immutable for every shard callback and retry.
-func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
-	serializedPlan []byte,
-	outputFieldIDs []int64,
-) shardclient.ExecuteFunc {
-	return func(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-		log := mlog.With(
-			mlog.FieldCollectionID(dr.collectionID),
-			mlog.Int64s("partitionIDs", dr.partitionIDs),
-			mlog.String("channel", channel),
-			mlog.FieldNodeID(nodeID))
-
-		queryReq := &querypb.QueryRequest{
-			Req: &internalpb.RetrieveRequest{
-				Base: commonpbutil.NewMsgBase(
-					commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
-					commonpbutil.WithMsgID(dr.msgID),
-					commonpbutil.WithSourceID(paramtable.GetNodeID()),
-					commonpbutil.WithTargetID(nodeID),
-				),
-				MvccTimestamp:      dr.ts,
-				ReqID:              paramtable.GetNodeID(),
-				DbID:               0, // TODO
-				CollectionID:       dr.collectionID,
-				SchemaVersion:      dr.schema.GetVersion(),
-				PartitionIDs:       dr.partitionIDs,
-				SerializedExprPlan: serializedPlan,
-				OutputFieldsId:     outputFieldIDs,
-				GuaranteeTimestamp: dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
-				QueryLabel:         metrics.DeleteQueryLabel,
-			},
-			DmlChannels: []string{channel},
-			Scope:       querypb.DataScope_All,
-		}
-
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		log.Debug(ctx, "start query for delete", mlog.Int64("msgID", dr.msgID))
-		client, err := qn.QueryStream(ctx, queryReq)
-		if err != nil {
-			log.Warn(ctx, "query stream for delete create failed", mlog.Err(err))
-			return err
-		}
-
-		taskCh := make(chan *DeleteTask, 256)
-		var receiveErr error
-		go func() {
-			receiveErr = dr.receiveQueryResult(ctx, client, taskCh)
-			close(taskCh)
-		}()
-		var allQueryCnt int64
-		var scannedRemoteBytes int64
-		var scannedTotalBytes int64
-		var writeBytes int64
-		// wait all task finish
-		var sessionTS uint64
-		for task := range taskCh {
-			err := task.WaitToFinish()
-			if err != nil {
-				cancel()
-				// Join the reader before another shard attempt can start.
-				for range taskCh {
-				}
-				return err
-			}
-			dr.count.Add(task.count)
-			if dr.meterWrite {
-				writeBytes += primaryKeyBytes(task.primaryKeys)
-			}
-			allQueryCnt += task.allQueryCnt
-			scannedRemoteBytes += task.storageCost.ScannedRemoteBytes
-			scannedTotalBytes += task.storageCost.ScannedTotalBytes
-			if sessionTS < task.sessionTS {
-				sessionTS = task.sessionTS
-			}
-		}
-
-		// query or produce task failed
-		if receiveErr != nil {
-			return receiveErr
-		}
-		// A shard retry can repeat a prefix appended by a failed stream.
-		// Meter the keys in the completed stream once.
-		dr.writeBytes.Add(writeBytes)
-		dr.allQueryCnt.Add(allQueryCnt)
-		dr.sessionTS.Store(sessionTS)
-		dr.scannedRemoteBytes.Add(scannedRemoteBytes)
-		dr.scannedTotalBytes.Add(scannedTotalBytes)
-		return nil
-	}
-}
-
-func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.QueryNode_QueryStreamClient, taskCh chan *DeleteTask) error {
-	// If a complex delete tries to delete multiple partitions in the filter, use AllPartitionID
-	// otherwise use the target partitionID, which can come from partition name(UDF) or a partition key expression
-	// TODO: Get partitionID from Query results
-	msgPartitionID := common.AllPartitionsID
-	if len(dr.partitionIDs) == 1 {
-		msgPartitionID = dr.partitionIDs[0]
-	}
-
-	for {
-		result, err := client.Recv()
-		if err != nil {
-			if err == io.EOF {
-				mlog.Debug(ctx, "query stream for delete finished", mlog.Int64("msgID", dr.msgID))
-				return nil
-			}
-			return err
-		}
-
-		err = merr.Error(result.GetStatus())
-		if err != nil {
-			mlog.Warn(ctx, "query stream for delete get error status", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
-			return err
-		}
-
-		if dr.limiter != nil {
-			err := dr.limiter.Alloc(ctx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(result.GetIds()))
-			if err != nil {
-				mlog.Warn(ctx, "query stream for delete failed because rate limiter", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
-				return err
-			}
-		}
-
-		task, err := dr.produce(ctx, result.GetIds(), msgPartitionID)
-		if err != nil {
-			mlog.Warn(ctx, "produce delete task failed", mlog.Err(err))
-			return err
-		}
-		task.allQueryCnt = result.GetAllRetrieveCount()
-		task.storageCost = segcore.StorageCost{
-			ScannedRemoteBytes: result.GetScannedRemoteBytes(),
-			ScannedTotalBytes:  result.GetScannedTotalBytes(),
-		}
-
-		select {
-		case taskCh <- task:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
-func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
-	if dr.viewQueryClient != nil {
-		return dr.complexDeleteByQueryView(ctx)
-	}
-	rc := timerecord.NewTimeRecorder("QueryStreamDelete")
-
-	serializedPlan, err := dr.prepareQuery(ctx)
-	if err != nil {
-		return err
-	}
-
-	exec := dr.getStreamingQueryAndDelteFunc(serializedPlan, dr.plan.GetOutputFieldIds())
-	workload := shardclient.CollectionWorkLoad{
-		Db:             dr.req.GetDbName(),
-		CollectionName: dr.req.GetCollectionName(),
-		CollectionID:   dr.collectionID,
-		Nq:             1,
-		Exec:           exec,
-	}
-	err = dr.lb.Execute(ctx, workload)
-	dr.result.DeleteCnt = dr.count.Load()
-	dr.result.Timestamp = dr.sessionTS.Load()
-	if err != nil {
-		mlog.Warn(ctx, "fail to execute complex delete",
-			mlog.Int64("deleteCnt", dr.result.GetDeleteCnt()),
-			mlog.Duration("interval", rc.ElapseSpan()),
-			mlog.Err(err))
-		return err
-	}
-	mlog.Info(ctx, "complex delete finished", mlog.Int64("deleteCnt", dr.result.GetDeleteCnt()), mlog.Duration("interval", rc.ElapseSpan()))
-	return nil
-}
-
 // prepareQuery fixes the output fields, serialized plan and snapshot of one read.
 func (dr *DeleteRunner) prepareQuery(ctx context.Context) ([]byte, error) {
 	_, outputFieldIDs := translatePkOutputFields(dr.schema.CollectionSchema)
 	outputFieldIDs = append(outputFieldIDs, common.TimeStampField)
 	dr.plan.OutputFieldIds = outputFieldIDs
 
-	// Budget and marshal once before LB fan-out. A roaring plan can be tens of
+	// Budget and marshal once before QueryView fan-out. A roaring plan can be tens of
 	// MiB; marshaling inside each concurrent shard callback would multiply that
 	// transient buffer by shard count and repeat it on retries.
 	serializedPlan, _, err := dql.MarshalPlanWithMembershipFilterSizeLimit(dr.plan, 0)
@@ -671,7 +471,10 @@ func (dr *DeleteRunner) queryByView(ctx context.Context) (*queryclient.LegacyQue
 	return result, nil
 }
 
-func (dr *DeleteRunner) complexDeleteByQueryView(ctx context.Context) error {
+func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
+	if dr.viewQueryClient == nil {
+		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
+	}
 	queryRunner, ok := dr.node.(taskmodel.QueryRunner)
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")

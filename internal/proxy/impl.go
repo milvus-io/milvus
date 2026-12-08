@@ -168,18 +168,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 	collectionID := request.CollectionID
 	msgType := request.GetBase().GetMsgType()
 	var aliasName []string
-	// The shard leader cache is keyed by the cluster-unique collection id (issue #51533), so an
-	// alias/collection name is no longer a cache key. Evicting the affected collection id covers
-	// every name/alias that resolves to it; alias repoints and renames don't move a collection's
-	// shard leaders, so for those this is a harmless best-effort refresh. The names argument is
-	// kept only so the call sites (which still pass alias names for the meta-cache path) are
-	// untouched.
-	deprecateShardCaches := func(names ...string) {
-		if collectionID != UniqueID(0) {
-			node.shardMgr.InvalidateShardLeaderCache([]int64{collectionID})
-		}
-	}
-
 	if node.GetMetaCache() != nil {
 		switch msgType {
 		case commonpb.MsgType_DropCollection, commonpb.MsgType_RenameCollection, commonpb.MsgType_DropAlias, commonpb.MsgType_AlterAlias, commonpb.MsgType_CreateAlias:
@@ -187,7 +175,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 				msgType == commonpb.MsgType_AlterAlias || msgType == commonpb.MsgType_DropAlias
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(
 				ctx, request.GetDbName(), collectionName, collectionID, aliasOperation)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 			if aliasOperation && collectionName != "" {
 				if request.CollectionID == UniqueID(0) && msgType != commonpb.MsgType_DropAlias {
 					// An alias-DDL broadcast with no target id (id==0) means
@@ -212,7 +199,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 			// All the request from query use collectionID
 			if request.CollectionID != UniqueID(0) {
 				aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), "", collectionID, false)
-				deprecateShardCaches(aliasName...)
 			}
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		case commonpb.MsgType_CreatePartition, commonpb.MsgType_DropPartition:
@@ -227,18 +213,15 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 			node.GetMetaCache().RemovePartition(ctx, request.GetDbName(), collectionID, collectionName, request.GetPartitionName())
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		case commonpb.MsgType_DropDatabase:
-			node.shardMgr.RemoveDatabase(request.GetDbName())
 			node.GetMetaCache().RemoveDatabase(ctx, request.GetDbName())
 		case commonpb.MsgType_AlterDatabase:
 			node.GetMetaCache().RemoveDatabaseInfo(ctx, request.GetDbName())
 		case commonpb.MsgType_AlterCollection, commonpb.MsgType_AlterCollectionField:
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), collectionName, collectionID, false)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		default:
 			mlog.Warn(ctx, "receive unexpected msgType of invalidate collection meta cache", mlog.String("msgType", request.GetBase().GetMsgType().String()))
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), collectionName, collectionID, false)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 		}
 	}
 	switch msgType {
@@ -258,21 +241,15 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 	return merr.Success(), nil
 }
 
-// InvalidateCollectionMetaCache invalidate the meta cache of specific collection.
+// InvalidateShardLeaderCache acknowledges invalidations from older coordinators.
 func (node *Proxy) InvalidateShardLeaderCache(ctx context.Context, request *proxypb.InvalidateShardLeaderCacheRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
 	ctx = logutil.WithModule(ctx, moduleName)
 
-	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-InvalidateShardLeaderCache")
+	_, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-InvalidateShardLeaderCache")
 	defer sp.End()
-	mlog.Info(ctx, "received request to invalidate shard leader cache", mlog.Int64s("collectionIDs", request.GetCollectionIDs()))
-
-	node.shardMgr.InvalidateShardLeaderCache(request.GetCollectionIDs())
-
-	mlog.Info(ctx, "complete to invalidate shard leader cache", mlog.Int64s("collectionIDs", request.GetCollectionIDs()))
-
 	return merr.Success(), nil
 }
 
@@ -2455,7 +2432,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		limiter, _ = node.GetRateLimiter()
 	}
 
-	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, node.lbPolicy, limiter)
+	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, limiter)
 	dr.SetViewQueryClient(node.viewQueryClient)
 	usageReporter := extension.RequestUsageReporter()
 	if usageReporter != nil {

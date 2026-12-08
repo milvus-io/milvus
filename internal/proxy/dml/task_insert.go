@@ -39,7 +39,6 @@ type InsertTask struct {
 	idAllocator     *allocator.IDAllocator
 	chMgr           channelmgr.ChannelsMgr
 	vChannels       []vChan
-	pChannels       []pChan
 	schema          *schemapb.CollectionSchema
 	partitionKeys   *schemapb.FieldData
 	schemaTimestamp uint64
@@ -141,23 +140,6 @@ func (it *InsertTask) SetTs(ts Timestamp) {
 
 func (it *InsertTask) EndTs() Timestamp {
 	return it.insertMsg.EndTimestamp
-}
-
-func (it *InsertTask) SetChannels() error {
-	collID, err := it.GetMetaCache().GetCollectionID(it.ctx, it.insertMsg.GetDbName(), it.insertMsg.CollectionName)
-	if err != nil {
-		return err
-	}
-	channels, err := it.chMgr.GetChannels(collID)
-	if err != nil {
-		return err
-	}
-	it.pChannels = channels
-	return nil
-}
-
-func (it *InsertTask) GetChannels() []pChan {
-	return it.pChannels
 }
 
 func (it *InsertTask) OnEnqueue() error {

@@ -28,18 +28,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -56,21 +55,20 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	streamingmessage "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -348,33 +346,6 @@ func TestUpsertTask_CheckAligned(t *testing.T) {
 }
 
 func TestUpsertTask(t *testing.T) {
-	t.Run("test GetChannels", func(t *testing.T) {
-		collectionID := UniqueID(0)
-		collectionName := "col-0"
-		channels := []pChan{"mock-chan-0", "mock-chan-1"}
-		cache := NewMockCache(t)
-		cache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(collectionID, nil)
-
-		chMgr := channelmgr.NewMockChannelsMgr(t)
-		chMgr.EXPECT().GetChannels(mock.Anything).Return(channels, nil)
-		ut := UpsertTask{
-			baseTask: baseTask{MetaCache: cache},
-			ctx:      context.Background(),
-			req: &milvuspb.UpsertRequest{
-				CollectionName: collectionName,
-			},
-			chMgr: chMgr,
-		}
-		err := ut.SetChannels()
-		assert.NoError(t, err)
-		resChannels := ut.GetChannels()
-		assert.ElementsMatch(t, channels, resChannels)
-		assert.ElementsMatch(t, channels, ut.pChannels)
-	})
 }
 
 func TestUpsertTask_Function(t *testing.T) {
@@ -622,7 +593,6 @@ func createTestUpdateTask() *UpsertTask {
 		collectionID: 1001,
 		node: &mockUpsertNode{
 			mixCoord: mcClient,
-			lbPolicy: shardclient.NewLBPolicyImpl(nil),
 		},
 	}
 
@@ -4184,45 +4154,32 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			streaming.SetWALForTest(fakeWAL)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 
-			type queryClient struct{ types.QueryNodeClient }
-			var queriesMu sync.Mutex
-			var queriedChannels []string
-			rpc := mockey.Mock((*queryClient).Query).To(func(_ *queryClient, _ context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-				channel := req.GetDmlChannels()[0]
-				queriesMu.Lock()
-				queriedChannels = append(queriedChannels, channel)
-				queriesMu.Unlock()
-				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-				assert.Zero(t, req.Req.GetMvccTimestamp())
-				var plan planpb.PlanNode
-				if err := proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan); err != nil {
-					return nil, err
-				}
-				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
-				if assert.Len(t, values, 1) {
-					assert.Equal(t, originalID, values[0].GetInt64Val(), "freshly allocated IDs must not be queried again")
-				}
-				ts := channelReadTs[channel]
-				if scenario.zero && channel == destination {
-					ts = 0
-				}
-				// An empty shard still reports its executed snapshot.
-				return &internalpb.RetrieveResults{Status: merr.Success(), Ids: partialUpdateCASIDs(nil), MvccTimestamp: ts}, nil
-			}).Build()
-			t.Cleanup(func() { rpc.UnPatch() })
 			channels := vchannels
 			if scenario.missing {
 				channels = []string{source}
 			}
-			patch((*shardclient.LBPolicyImpl).GetShardLeaderList, channels, nil)
-			patch((*shardclient.LBPolicyImpl).UpdateCostMetrics)
-			dispatch := mockey.Mock((*shardclient.LBPolicyImpl).ExecuteWithRetry).To(func(_ *shardclient.LBPolicyImpl, ctx context.Context, workload shardclient.ChannelWorkload) error {
-				return workload.Exec(ctx, 1, &queryClient{}, workload.Channel)
-			}).Build()
-			t.Cleanup(func() { dispatch.UnPatch() })
 			node := task.node.(*mockUpsertNode)
-			node.lbPolicy = &shardclient.LBPolicyImpl{}
 			node.chMgr = task.chMgr
+			var queriedChannels []string
+			node.client = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+				require.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
+				require.Zero(t, req.Req.GetMvccTimestamp())
+				var plan planpb.PlanNode
+				require.NoError(t, proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan))
+				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
+				require.Len(t, values, 1)
+				require.Equal(t, originalID, values[0].GetInt64Val())
+				result := &queryclient.LegacyQueryResult{}
+				for _, channel := range channels {
+					ts := channelReadTs[channel]
+					if scenario.zero && channel == destination {
+						ts = 0
+					}
+					result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
+					queriedChannels = append(queriedChannels, channel)
+				}
+				return result, nil
+			}}
 			// Replace queue scheduling, but execute the real query preparation,
 			// fan-out, RPC snapshot collection, and result reduction.
 			queryCalls := 0
@@ -7911,8 +7868,7 @@ func TestPartialUpsertWALErrorProjection(t *testing.T) {
 						require.Zero(t, invalidations, "append accounting must precede cache invalidation")
 						vchannels, err := channels.GetVChannels(collectionID)
 						require.NoError(t, err)
-						pchannels, err := channels.GetChannels(collectionID)
-						require.NoError(t, err)
+						pchannels := lo.Map(vchannels, func(channel string, _ int) string { return funcutil.ToPhysicalChannel(channel) })
 						return channelmgr.ChannelInfo{VChans: vchannels, PChans: pchannels}, nil
 					})
 				}
@@ -8486,8 +8442,8 @@ func TestPartialUpsertAppendResultUsesPackedChannels(t *testing.T) {
 					if err != nil {
 						return channelmgr.ChannelInfo{}, err
 					}
-					pchans, err := original.GetChannels(collectionID)
-					return channelmgr.ChannelInfo{VChans: vchans, PChans: pchans}, err
+					pchans := lo.Map(vchans, func(channel string, _ int) string { return funcutil.ToPhysicalChannel(channel) })
+					return channelmgr.ChannelInfo{VChans: vchans, PChans: pchans}, nil
 				})
 				wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
 					require.True(t, task.partialState.appendAttempted)

@@ -48,7 +48,6 @@ type ImportTask struct {
 	msgID        UniqueID
 	taskTS       Timestamp
 	vchannels    []string
-	pchannels    []string
 	partitionIDs []int64
 	collectionID UniqueID
 	schema       *schemaInfo
@@ -270,16 +269,6 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 		}
 	}
 	it.partitionIDs = partitionIDs
-	return nil
-}
-
-func (it *ImportTask) SetChannels() error {
-	// import task only send message by broadcast, which didn't affect the time tick rule at proxy.
-	// so we don't need to set channels here.
-	return nil
-}
-
-func (it *ImportTask) GetChannels() []pChan {
 	return nil
 }
 

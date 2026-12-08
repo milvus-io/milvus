@@ -505,16 +505,6 @@ func (s *ImportTaskSuite) TestTaskBasicMethods() {
 	s.NoError(task.PostExecute(ctx))
 }
 
-func (s *ImportTaskSuite) TestSetChannels_ReturnsNil() {
-	task := &ImportTask{}
-	s.NoError(task.SetChannels())
-}
-
-func (s *ImportTaskSuite) TestGetChannels_ReturnsNil() {
-	task := &ImportTask{}
-	s.Nil(task.GetChannels())
-}
-
 // --------------------------------
 // DataTimestamp Verification Tests
 // --------------------------------

@@ -336,17 +336,6 @@ func (queue *DmTaskQueue) updateMetrics() {
 	metrics.ProxyQueueTaskNum.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "dml", metrics.InProgressIndexTaskLabel).Set(float64(activateTaskNum))
 }
 
-func (queue *DmTaskQueue) Enqueue(t taskmodel.Task) error {
-	dmt := t.(taskmodel.DMLTask)
-	err := dmt.SetChannels()
-	if err != nil {
-		mlog.Warn(t.TraceCtx(), "setChannels failed when Enqueue", mlog.FieldTaskID(t.ID()), mlog.Err(err))
-		return err
-	}
-
-	return queue.BaseTaskQueue.Enqueue(t)
-}
-
 // DqTaskQueue represents queue for DQL task such as search/query
 type DqTaskQueue struct {
 	// The main queue is also the admission check for external Search and Query.
