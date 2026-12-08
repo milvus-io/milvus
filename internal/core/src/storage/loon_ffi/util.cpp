@@ -428,7 +428,6 @@ MakeStorageProperties(CStorageConfig config) {
     if (config.max_connections > 0) {
         (*properties)[PROPERTY_FS_MAX_CONNECTIONS] = config.max_connections;
     }
-    (*properties)[PROPERTY_FS_S3_USE_CRT] = false;
     (*properties)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
         config.crt_queue_sizes > 0
             ? config.crt_queue_sizes
