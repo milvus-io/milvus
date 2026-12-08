@@ -19,6 +19,7 @@ package format
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -712,4 +713,59 @@ func TestMarshalSegmentManifestStableIndexOrder(t *testing.T) {
 		require.Equal(t, id, text[i].FieldID)
 		require.Equal(t, id, json[i].FieldID)
 	}
+}
+
+func TestMarshalSnapshotMetadataUsesProtoNames(t *testing.T) {
+	data, err := MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+		FormatVersion: SnapshotFormatVersion,
+		SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "s3://bucket/root/snapshots/100/metadata/1.json"},
+		Collection:    &datapb.CollectionDescription{},
+		ManifestList:  []string{"root/snapshots/100/manifests/1/10.avro"},
+		SegmentIds:    []int64{10},
+		Layout:        datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+	})
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(data, &raw))
+	require.Contains(t, raw, "format_version")
+	require.Contains(t, raw, "snapshot_info")
+	require.Contains(t, raw, "manifest_list")
+	require.Contains(t, raw, "segment_ids")
+	require.NotContains(t, raw, "formatVersion")
+	require.NotContains(t, raw, "snapshotInfo")
+	require.NotContains(t, raw, "manifestList")
+}
+
+func TestRebaseSelfContainedBareS3LocationWithFullURIManifestRefs(t *testing.T) {
+	segment := &datapb.SegmentDescription{
+		SegmentId: 10,
+		Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+			{LogPath: "s3://bucket/old-root/files/insert_log/100/1/10/1"},
+		}}},
+	}
+	err := RebaseSelfContainedSnapshotSegments(
+		[]*datapb.SegmentDescription{segment},
+		"old-root",
+		"new-root",
+		"old-root/snapshots/100/metadata/1.json",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "new-root/files/insert_log/100/1/10/1", segment.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
+}
+
+func TestSnapshotFileRefCollectorJSONStatsClassification(t *testing.T) {
+	c := NewSnapshotFileRefCollector(false)
+	c.AddLegacySegment(&datapb.SegmentDescription{
+		SegmentId: 7,
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			1: {Files: []string{"root/json-v1"}, JsonKeyStatsDataFormat: 1},
+			2: {Files: []string{"root/json-v2"}, JsonKeyStatsDataFormat: 2},
+		},
+	})
+	got := map[string]SnapshotFileType{}
+	for _, ref := range c.Refs() {
+		got[ref.NormalizedPath] = ref.Type
+	}
+	require.Equal(t, SnapshotFileTypeJSONKeyIndexFile, got["root/json-v1"])
+	require.Equal(t, SnapshotFileTypeJSONStatsFile, got["root/json-v2"])
 }

@@ -4886,7 +4886,7 @@ func TestManifestSerdePathParity(t *testing.T) {
 	ctx := context.Background()
 	base := path.Join(t.TempDir(), "segment")
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: path.Dir(base)}
-	refs := []string{path.Join(base, "_stats/owned"), "s3://lake/data/file", "/external/data/file", "../shared/file", "nested/../directory/", "s3://bucket", "file:relative"}
+	refs := []string{path.Join(base, "_stats/owned"), "s3://lake/data/file", "s3://bucket/object", "s3://bucket//object", "/external/data/file", "../shared/file", "nested/../directory/", "s3://bucket", "file:relative"}
 	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), cfg, &packed.ManifestUpdates{
 		Stats: []packed.StatEntry{{Key: "rows", Files: refs}},
 	})

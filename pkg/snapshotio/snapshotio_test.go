@@ -18,6 +18,9 @@ package snapshotio
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
 	"math"
 	"path"
 	"strings"
@@ -191,7 +194,7 @@ func TestReadManifestBytes(t *testing.T) {
 				}
 				return &format.NativeManifestFiles{ColumnFiles: []string{"root/segment/data"}}, nil
 			}).Build().UnPatch()
-			files, err := readManifestBytes(ctx, src, "source", descriptor)
+			files, err := readManifestBytes(ctx, src, "source", "", descriptor)
 			switch mode {
 			case "success":
 				require.NoError(t, err)
@@ -455,7 +458,7 @@ func TestSnapshotTargetObjectURI(t *testing.T) {
 		{"/tmp/root", "/tmp/root/a.json", "/tmp/root/a.json"},
 	} {
 		t.Run(tc.root, func(t *testing.T) {
-			got, err := snapshotTargetObjectURI(tc.root, tc.key)
+			got, err := format.SnapshotTargetObjectURI(tc.root, tc.key)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 			_, key, _, err := format.ParseObjectURI(got, false)
@@ -472,7 +475,7 @@ func TestSnapshotTargetObjectURI(t *testing.T) {
 		{"s3://bucket/root?secret=x", "a"},
 		{"https://user:secret@host/bucket/root", "a"},
 	} {
-		_, err := snapshotTargetObjectURI(tc.root, tc.key)
+		_, err := format.SnapshotTargetObjectURI(tc.root, tc.key)
 		require.Error(t, err)
 	}
 }
@@ -523,7 +526,7 @@ func TestSnapshotSegmentVisitorPreservesRelocationIdentity(t *testing.T) {
 		}},
 	}
 	reader := newSnapshotReader(srcIO, make(chan struct{}, 1))
-	snapshot, err := reader.readSnapshotFromMetadata(ctx, "s3://new/root/snapshots/1/metadata/2.json", metadata, false)
+	snapshot, err := reader.readSnapshotFromMetadata("s3://new/root/snapshots/1/metadata/2.json", metadata)
 	require.NoError(t, err)
 	require.True(t, snapshot.shouldRebase)
 	visits := 0
@@ -678,7 +681,7 @@ func TestPrepareSegmentRangesSourceRootAndBareKeyOverlap(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, "minio://minio:9000/dst-bucket/exports/out/snapshots/100/metadata/2.json", res.MetadataURI)
-		stagingBytes, ok := targetObjects[getSnapshotStagingMetadataPath("exports/out")]
+		stagingBytes, ok := targetObjects[format.GetSnapshotStagingMetadataPath("exports/out")]
 		require.True(t, ok)
 		staged := &datapb.SnapshotMetadata{}
 		require.NoError(t, protojson.Unmarshal(stagingBytes, staged))
@@ -747,7 +750,7 @@ func TestSnapshotExportFiles_BucketOverlap(t *testing.T) {
 			if mode == "data" || mode == "cross bucket" {
 				sourceRoot = path.Join(target, "files")
 			}
-			manifestDir, metadata := getSnapshotPaths(target, 100, 1)
+			manifestDir, metadata := format.GetSnapshotPaths(target, 100, 1)
 			snapshot := &snapshotData{
 				SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
 				Collection:    &datapb.CollectionDescription{},
@@ -762,7 +765,7 @@ func TestSnapshotExportFiles_BucketOverlap(t *testing.T) {
 			case "metadata", "literal metadata":
 				snapshot.MetadataPath = metadata
 			case "Avro":
-				snapshot.ManifestPaths[0] = getSegmentManifestPath(manifestDir, 1)
+				snapshot.ManifestPaths[0] = format.GetSegmentManifestPath(manifestDir, 1)
 			}
 			targetBucket := "source"
 			if mode == "cross bucket" {
@@ -906,8 +909,8 @@ func TestSnapshotExportShard_CanceledAfterManifestWrites(t *testing.T) {
 	store := newMemoryObjectStore(objects)
 	targetIO := &objectStoreIO{bucket: "dst", root: "target", store: store, reader: store}
 	snapshot := &snapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100}, Segments: []*datapb.SegmentDescription{{SegmentId: 1}}}
-	manifestDir, _ := getSnapshotPaths("target", 100, 1)
-	destination := getSegmentManifestPath(manifestDir, 1)
+	manifestDir, _ := format.GetSnapshotPaths("target", 100, 1)
+	destination := format.GetSegmentManifestPath(manifestDir, 1)
 	var original func(context.Context, []FileCopy, chan struct{}, func(context.Context, FileCopy) error) error
 	calls := 0
 	defer mockey.Mock(CopyFiles).Origin(&original).To(func(ctx context.Context, items []FileCopy, permits chan struct{}, copyFn func(context.Context, FileCopy) error) error {
@@ -988,4 +991,204 @@ func TestSnapshotSegmentVisitorCancellationWhileWaitingForPermit(t *testing.T) {
 		})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Len(t, permits, 1)
+}
+
+func TestCopySnapshotBoundaryAndCompatibilityRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CopySnapshot writes canonical snake_case metadata JSON and handles wrapped NoSuchKey / fs.ErrNotExist", func(t *testing.T) {
+		for _, missingErr := range []error{
+			fmt.Errorf("wrapped s3 read: %w", minio.ErrorResponse{Code: "NoSuchKey", Message: "missing"}),
+			fmt.Errorf("local read: %w", fs.ErrNotExist),
+		} {
+			srcObjects := make(map[string][]byte)
+			dstObjects := make(map[string][]byte)
+			metaPath := "src/snapshots/100/metadata/1.json"
+			manifestPath := "src/snapshots/100/manifests/1/10.avro"
+			segBytes, err := format.MarshalSegmentManifest(&datapb.SegmentDescription{
+				SegmentId: 10,
+				Binlogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "src/data/1"}}}},
+			})
+			require.NoError(t, err)
+			srcObjects[manifestPath] = segBytes
+			srcObjects["src/data/1"] = []byte("rows")
+			metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+				FormatVersion: format.SnapshotFormatVersion,
+				SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "s3://src-bucket/" + metaPath},
+				Collection:    &datapb.CollectionDescription{},
+				ManifestList:  []string{manifestPath},
+				SegmentIds:    []int64{10},
+				Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+			})
+			require.NoError(t, err)
+			srcObjects[metaPath] = metaBytes
+
+			target := snapshotTestStore{
+				read: func(_ context.Context, o objectstore.Object) ([]byte, error) {
+					b, ok := dstObjects[o.Key]
+					if !ok {
+						return nil, missingErr
+					}
+					return append([]byte(nil), b...), nil
+				},
+				write: func(_ context.Context, o objectstore.Object, b []byte) error {
+					dstObjects[o.Key] = append([]byte(nil), b...)
+					return nil
+				},
+				copy: func(_ context.Context, req objectstore.CopyRequest) (int64, error) {
+					b, ok := srcObjects[req.Source.Key]
+					if !ok {
+						return 0, missingErr
+					}
+					dstObjects[req.Destination.Key] = append([]byte(nil), b...)
+					return int64(len(b)), nil
+				},
+			}
+
+			res, err := CopySnapshot(ctx, newMemoryObjectStore(srcObjects), target, CopyRequest{
+				SourceMetadataURI: "s3://src-bucket/" + metaPath,
+				TargetRoot:        "s3://dst-bucket/export",
+			}, Options{Concurrency: 2})
+			require.NoError(t, err)
+			published, ok := dstObjects["export/snapshots/100/metadata/1.json"]
+			require.True(t, ok)
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(published, &raw))
+			require.Contains(t, raw, "format_version")
+			require.Contains(t, raw, "manifest_list")
+			require.NotContains(t, raw, "formatVersion")
+			require.NotContains(t, raw, "manifestList")
+			require.Equal(t, "s3://dst-bucket/export/snapshots/100/metadata/1.json", res.MetadataURI)
+		}
+	})
+
+	t.Run("CopySnapshot rejects repeated path separators in source URI before reading", func(t *testing.T) {
+		readCalled := false
+		store := snapshotTestStore{read: func(context.Context, objectstore.Object) ([]byte, error) {
+			readCalled = true
+			return nil, merr.ErrServiceInternal
+		}}
+		_, err := CopySnapshot(ctx, store, store, CopyRequest{
+			SourceMetadataURI: "s3://src-bucket/a//b/snapshots/100/metadata/1.json",
+			TargetRoot:        "s3://dst-bucket/export",
+		}, Options{Concurrency: 1})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.False(t, readCalled)
+	})
+
+	t.Run("CopySnapshot rejects full-URI binlog referencing different endpoint with same bucket", func(t *testing.T) {
+		srcObjects := make(map[string][]byte)
+		metaPath := "src/snapshots/100/metadata/1.json"
+		manifestPath := "src/snapshots/100/manifests/1/10.avro"
+		segBytes, err := format.MarshalSegmentManifest(&datapb.SegmentDescription{
+			SegmentId: 10,
+			Binlogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "minio://host-b:9000/shared-bucket/src/data/1"}}}},
+		})
+		require.NoError(t, err)
+		srcObjects[manifestPath] = segBytes
+		srcObjects["src/data/1"] = []byte("wrong-endpoint-data")
+		metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+			FormatVersion: format.SnapshotFormatVersion,
+			SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "minio://host-a:9000/shared-bucket/" + metaPath},
+			Collection:    &datapb.CollectionDescription{},
+			ManifestList:  []string{manifestPath},
+			SegmentIds:    []int64{10},
+			Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		})
+		require.NoError(t, err)
+		srcObjects[metaPath] = metaBytes
+
+		copied := false
+		target := snapshotTestStore{copy: func(context.Context, objectstore.CopyRequest) (int64, error) {
+			copied = true
+			return 1, nil
+		}}
+		_, err = CopySnapshot(ctx, newMemoryObjectStore(srcObjects), target, CopyRequest{
+			SourceMetadataURI: "minio://host-a:9000/shared-bucket/" + metaPath,
+			TargetRoot:        "minio://host-a:9000/dst-bucket/export",
+		}, Options{Concurrency: 1})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.False(t, copied)
+	})
+}
+
+func TestRangeAPIBoundaryValidation(t *testing.T) {
+	ctx := context.Background()
+	ioCalled := false
+	store := snapshotTestStore{
+		read: func(context.Context, objectstore.Object) ([]byte, error) {
+			ioCalled = true
+			return nil, merr.ErrServiceInternal
+		},
+		write: func(context.Context, objectstore.Object, []byte) error {
+			ioCalled = true
+			return merr.ErrServiceInternal
+		},
+	}
+
+	t.Run("PrepareSegmentRanges rejects TargetRoot bucket mismatch before I/O", func(t *testing.T) {
+		ioCalled = false
+		_, err := PrepareSegmentRanges(ctx, PrepareRangesRequest{
+			Source:             store,
+			Target:             store,
+			SourceBucket:       "src-bucket",
+			SourceMetadataPath: "s3://src-bucket/root/snapshots/100/metadata/1.json",
+			TargetBucket:       "bucket-b",
+			TargetRoot:         "s3://bucket-a/export",
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.False(t, ioCalled)
+	})
+
+	t.Run("CopySegmentRange rejects SourceMetadataPath bucket mismatch and nil permits before I/O", func(t *testing.T) {
+		ioCalled = false
+		_, err := CopySegmentRange(ctx, RangeCopyRequest{
+			Source:             store,
+			Target:             store,
+			SourceBucket:       "bucket-b",
+			SourceMetadataPath: "s3://bucket-a/root/snapshots/100/metadata/1.json",
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/export",
+			Permits:            make(chan struct{}, 1),
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.False(t, ioCalled)
+
+		_, err = CopySegmentRange(ctx, RangeCopyRequest{
+			Source:             store,
+			Target:             store,
+			SourceBucket:       "bucket-a",
+			SourceMetadataPath: "s3://bucket-a/root/snapshots/100/metadata/1.json",
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/export",
+			Permits:            nil,
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.False(t, ioCalled)
+	})
+
+	t.Run("PrepareSegmentRanges rejects empty external collection snapshot", func(t *testing.T) {
+		srcObjects := make(map[string][]byte)
+		metaPath := "root/snapshots/100/metadata/1.json"
+		metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+			FormatVersion: format.SnapshotFormatVersion,
+			SnapshotInfo:  &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: metaPath},
+			Collection: &datapb.CollectionDescription{
+				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "col"}}},
+			},
+			Layout: datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		})
+		require.NoError(t, err)
+		srcObjects[metaPath] = metaBytes
+		_, err = PrepareSegmentRanges(ctx, PrepareRangesRequest{
+			Source:             newMemoryObjectStore(srcObjects),
+			Target:             newMemoryObjectStore(make(map[string][]byte)),
+			SourceBucket:       "src-bucket",
+			SourceRoot:         "root",
+			SourceMetadataPath: metaPath,
+			TargetBucket:       "dst-bucket",
+			TargetRoot:         "s3://dst-bucket/export",
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
 }

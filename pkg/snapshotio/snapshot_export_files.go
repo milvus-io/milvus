@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -37,7 +38,11 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	if permits != nil && cap(permits) == 0 {
 		return nil, nil, nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
 	}
-	collector := &snapshotFileRefCollector{byPath: make(map[string]SnapshotFileRef)}
+	sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(snapshot.MetadataPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	collector := format.NewSnapshotFileRefCollector(false)
 	var resolvedBuildIDs []int64
 	var retiredBuildIDs []int64
 	var seenBuildIDs map[int64]struct{}
@@ -82,13 +87,25 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 		one := *snapshot
 		one.Segments = []*datapb.SegmentDescription{segment}
 		if snapshot.IndexFilesFromManifest {
-			var readIndexes manifestIndexReader
+			var readIndexes format.ManifestIndexReader
 			if segment.GetStorageVersion() >= storageV3 && segInventory.Manifest != nil {
 				readIndexes = func(context.Context, string) ([]storagev2.ManifestIndexInfo, error) {
 					return segInventory.Manifest.Indexes, nil
 				}
 			}
-			ids, err := resolveSnapshotShardIndexFiles(ctx, &one, sourceRoot, "", 1, readIndexes)
+			ids, err := format.ResolveManifestIndexFiles(ctx, format.ManifestIndexResolveInput{
+				MetadataPath:           one.MetadataPath,
+				Layout:                 one.Layout,
+				ManifestPaths:          one.ManifestPaths,
+				CollectionID:           one.SnapshotInfo.GetCollectionId(),
+				BuildIDs:               one.BuildIDs,
+				Indexes:                one.Indexes,
+				Segments:               one.Segments,
+				IndexFilesFromManifest: one.IndexFilesFromManifest,
+				RootPath:               sourceRoot,
+				Concurrency:            1,
+				RequireComplete:        false,
+			}, readIndexes)
 			if err != nil {
 				return err
 			}
@@ -116,19 +133,24 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 			}
 			segInventory.Files = kept
 		}
-		// Validate original URI ownership before aliases can be deduplicated.
+		// Validate original URI identity and bucket ownership before aliases can be deduplicated.
 		for _, ref := range segInventory.Files {
-			if err := validateSnapshotObjectPathForBucket("export source", ref.Path, sourceBucket); err != nil {
+			if completeSourceURI {
+				if err := format.ValidateSnapshotURIIdentity(sourceIdentity, ref.Path); err != nil {
+					return err
+				}
+			}
+			if err := format.ValidateSnapshotObjectPathForBucket("export source", ref.Path, sourceBucket); err != nil {
 				return err
 			}
 		}
 		if segment.GetStorageVersion() >= storageV3 {
-			if err := collector.addExportManifestFiles(segment, sourceRoot, targetRoot, segInventory); err != nil {
+			if err := addExportManifestFiles(collector, segment, sourceRoot, targetRoot, segInventory); err != nil {
 				return merr.Wrapf(err, "inventory segment %d", segment.GetSegmentId())
 			}
 		} else {
 			for _, ref := range segInventory.Files {
-				collector.add(ref)
+				collector.Add(ref)
 			}
 		}
 		// The outer segment visitor waits for this native read to return.
@@ -143,10 +165,10 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
-	return collector.refs(), resolvedBuildIDs, retiredBuildIDs, nil
+	return collector.Refs(), resolvedBuildIDs, retiredBuildIDs, nil
 }
 
-func (c *snapshotFileRefCollector) addExportManifestFiles(segment *datapb.SegmentDescription,
+func addExportManifestFiles(c *format.SnapshotFileRefCollector, segment *datapb.SegmentDescription,
 	sourceRoot, targetRoot string, inventory *SegmentInventory,
 ) error {
 	base, _, err := unmarshalManifestPath(segment.GetManifestPath())
@@ -154,22 +176,22 @@ func (c *snapshotFileRefCollector) addExportManifestFiles(segment *datapb.Segmen
 		return merr.Wrap(err, "parse export manifest descriptor")
 	}
 	files := inventory.Manifest
-	base = normalizeSnapshotObjectPath(base)
-	destinationBase := exportedSnapshotPath(sourceRoot, base, targetRoot)
-	c.add(SnapshotFileRef{Path: base, Type: SnapshotFileTypeStorageV3ManifestRoot, SegmentID: segment.GetSegmentId()})
+	base = format.NormalizeSnapshotObjectPath(base)
+	destinationBase := format.ExportedSnapshotPath(sourceRoot, base, targetRoot)
+	c.Add(SnapshotFileRef{Path: base, Type: SnapshotFileTypeStorageV3ManifestRoot, SegmentID: segment.GetSegmentId()})
 	add := func(file string, kind SnapshotFileType) error {
-		if err := validateSnapshotPathReference(file); err != nil {
+		if err := format.ValidateSnapshotPathReference(file); err != nil {
 			return err
 		}
-		normalized := normalizeSnapshotObjectPath(file)
-		destination := exportedSnapshotPath(sourceRoot, normalized, targetRoot)
+		normalized := format.NormalizeSnapshotObjectPath(file)
+		destination := format.ExportedSnapshotPath(sourceRoot, normalized, targetRoot)
 		// Copying the manifest unchanged must preserve each resolved relative
 		// reference, even when it walks out to partition LOBs or legacy indexes.
 		relative, err := filepath.Rel(base, normalized)
 		if err != nil || path.Join(destinationBase, filepath.ToSlash(relative)) != destination {
 			return merr.WrapErrDataIntegrityMsg("manifest reference cannot retain its relative layout: %q", file)
 		}
-		c.add(SnapshotFileRef{Path: file, Type: kind, SegmentID: segment.GetSegmentId()})
+		c.Add(SnapshotFileRef{Path: file, Type: kind, SegmentID: segment.GetSegmentId()})
 		return nil
 	}
 	for _, ref := range inventory.Files {
@@ -181,8 +203,8 @@ func (c *snapshotFileRefCollector) addExportManifestFiles(segment *datapb.Segmen
 		default:
 			// PB supplements are independent physical logs, not relative references
 			// in the native manifest. Their destination is handled by the export plan.
-			c.add(ref)
+			c.Add(ref)
 		}
 	}
-	return validateStorageV3LOBFiles(segment, base, destinationBase, sourceRoot, targetRoot, files.LobFiles)
+	return format.ValidateStorageV3LOBFiles(segment, base, destinationBase, sourceRoot, targetRoot, files.LobFiles)
 }

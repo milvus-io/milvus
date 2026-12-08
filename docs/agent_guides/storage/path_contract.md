@@ -282,7 +282,7 @@ behavior.
 
 ## Implementation and regression tests
 
-- Roots and writers: `pkg/storagev2/config.go`,
+- Roots and writers: `internal/storagev2/loon_root.go`,
   `internal/core/src/storage/loon_ffi/util.cpp`,
   `internal/storage/binlog_record_writer.go`.
 - Upgrade: `cmd/roles/local_layout.go`, `internal/storage/localmigrate/*_test.go`.

@@ -36,7 +36,7 @@ type FileCopy = sharedsnapshot.FileCopy
 
 // SnapshotExportMaxRequestBytes caps serialized SnapshotExportCopyRequest RPC
 // payloads across DataCoord and DataNode.
-const SnapshotExportMaxRequestBytes = 256 * 1024
+const SnapshotExportMaxRequestBytes = 1024 * 1024
 
 // CopySnapshotExportPlan copies files through targetStore and reports sizes
 // only after successful writes.

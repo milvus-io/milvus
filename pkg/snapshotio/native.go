@@ -59,7 +59,7 @@ func unmarshalManifestPath(descriptor string) (string, int64, error) {
 	return base, version, nil
 }
 
-func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, descriptor string) (*format.NativeManifestFiles, error) {
+func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, sourceMetadataURI, descriptor string) (*format.NativeManifestFiles, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -70,13 +70,20 @@ func readManifestBytes(ctx context.Context, src *objectStoreIO, bucket, descript
 	if base == "" || version < 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
 	}
-	if err := validateSnapshotObjectPathForBucket("native manifest base", base, bucket); err != nil {
+	if sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(sourceMetadataURI); err != nil {
+		return nil, err
+	} else if completeSourceURI {
+		if err := format.ValidateSnapshotURIIdentity(sourceIdentity, base); err != nil {
+			return nil, err
+		}
+	}
+	if err := format.ValidateSnapshotObjectPathForBucket("native manifest base", base, bucket); err != nil {
 		return nil, err
 	}
 	if version == 0 {
 		return &format.NativeManifestFiles{}, nil
 	}
-	base = normalizeSnapshotObjectPath(base)
+	base = format.NormalizeSnapshotObjectPath(base)
 	key := storagev2.ManifestObjectPath(base, version)
 	data, err := src.Read(ctx, key)
 	if err != nil {

@@ -6,7 +6,7 @@
 // "License"); you may not use this file except in compliance
 // with the License. You may obtain a copy of the License at
 //
-//	http://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package snapshotio
+package format
 
 import (
 	"context"
@@ -31,25 +31,36 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// manifestIndexReader reads the index entries of a pinned StorageV3 manifest.
-type manifestIndexReader func(context.Context, string) ([]storagev2.ManifestIndexInfo, error)
+// ManifestIndexReader reads the index entries of one pinned StorageV3 manifest.
+type ManifestIndexReader func(context.Context, string) ([]storagev2.ManifestIndexInfo, error)
 
-// resolveSnapshotShardIndexFiles resolves deferred manifest index files for a
-// subset of segments (such as one distributed export shard) against the
-// snapshot's global BuildID inventory. It returns the BuildIDs accounted for by
-// these segments so finalization can verify global completeness across all shards.
-func resolveSnapshotShardIndexFiles(ctx context.Context, snapshot *snapshotData, rootPath, storageType string, concurrency int, read manifestIndexReader) ([]int64, error) {
-	return resolveSnapshotIndexFiles(ctx, snapshot, rootPath, storageType, concurrency, read, false)
+// ManifestIndexResolveInput carries the snapshot metadata and segments needed
+// to resolve deferred manifest index files into IndexFilePathInfo records.
+type ManifestIndexResolveInput struct {
+	MetadataPath           string
+	Layout                 datapb.SnapshotLayout
+	ManifestPaths          []string
+	CollectionID           int64
+	BuildIDs               []int64
+	Indexes                []*indexpb.IndexInfo
+	Segments               []*datapb.SegmentDescription
+	IndexFilesFromManifest bool
+	RootPath               string
+	StorageType            string
+	Concurrency            int
+	RequireComplete        bool
 }
 
-func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, rootPath, storageType string, concurrency int, read manifestIndexReader, requireComplete bool) ([]int64, error) {
-	if snapshot == nil || !snapshot.IndexFilesFromManifest {
+// ResolveManifestIndexFiles fills deferred StorageV3 index file records from
+// pinned manifests and returns the sorted BuildIDs accounted for by input.Segments.
+func ResolveManifestIndexFiles(ctx context.Context, input ManifestIndexResolveInput, read ManifestIndexReader) ([]int64, error) {
+	if !input.IndexFilesFromManifest {
 		return nil, nil
 	}
 
-	pending := typeutil.NewUniqueSet(snapshot.BuildIDs...)
+	pending := typeutil.NewUniqueSet(input.BuildIDs...)
 	accounted := typeutil.NewUniqueSet()
-	for _, segment := range snapshot.Segments {
+	for _, segment := range input.Segments {
 		for _, index := range segment.GetIndexFiles() {
 			if pending.Contain(index.GetBuildID()) {
 				pending.Remove(index.GetBuildID())
@@ -82,8 +93,8 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, root
 	}
 	var sources []source
 	var refs []SnapshotFileRef
-	checkSourceRoot := hasURITransportScheme(snapshot.MetadataPath)
-	for _, segment := range snapshot.Segments {
+	checkSourceRoot := HasURITransportScheme(input.MetadataPath)
+	for _, segment := range input.Segments {
 		if !segment.GetManifestHasIndex() || segment.GetStorageVersion() != storageV3 {
 			continue
 		}
@@ -91,7 +102,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, root
 		if err != nil || revision.ManifestVersion <= storagev2.ManifestEarliest || revision.BasePath == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot segment %d has no valid pinned manifest revision", segment.GetSegmentId())
 		}
-		base, err := normalizeSnapshotPathReference(revision.BasePath)
+		base, err := NormalizeSnapshotPathReference(revision.BasePath)
 		if err != nil {
 			return nil, merr.Wrapf(err, "resolve manifest path for snapshot segment %d", segment.GetSegmentId())
 		}
@@ -100,31 +111,31 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, root
 		}
 		sources = append(sources, source{
 			segment: segment,
-			path:    storagev2.CommittedManifestPath(base, revision.ManifestVersion, revision.Size, storageType),
+			path:    storagev2.CommittedManifestPath(base, revision.ManifestVersion, revision.Size, input.StorageType),
 		})
 	}
 	if checkSourceRoot {
-		if err := validateExternalSnapshotPaths(snapshot.MetadataPath, snapshot, refs); err != nil {
+		if err := ValidateExternalSnapshotPaths(input.MetadataPath, input.Layout, input.ManifestPaths, refs); err != nil {
 			return nil, err
 		}
 	}
 
-	definitions := make(map[int64]*indexpb.IndexInfo, len(snapshot.Indexes))
-	for _, index := range snapshot.Indexes {
+	definitions := make(map[int64]*indexpb.IndexInfo, len(input.Indexes))
+	for _, index := range input.Indexes {
 		definitions[index.GetIndexID()] = index
 	}
 	if len(sources) > 0 {
 		if read == nil {
 			return nil, merr.WrapErrServiceInternalMsg("snapshot manifest index reader is not configured")
 		}
-		limit := max(1, min(len(sources), max(1, concurrency)))
+		limit := max(1, min(len(sources), max(1, input.Concurrency)))
 		group, readCtx := errgroup.WithContext(ctx)
 		group.SetLimit(limit)
 		for i := range sources {
 			group.Go(func() error {
 				source := &sources[i]
-				files, err := readSnapshotManifestIndexes(readCtx, rootPath, read,
-					snapshot.SnapshotInfo.GetCollectionId(), source.segment, source.path, pending, definitions)
+				files, err := readSnapshotManifestIndexes(readCtx, input.RootPath, read,
+					input.CollectionID, source.segment, source.path, pending, definitions)
 				source.files = files
 				return err
 			})
@@ -143,7 +154,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, root
 			accounted.Insert(file.GetBuildID())
 		}
 	}
-	if requireComplete {
+	if input.RequireComplete {
 		for id := range pending {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot build %d is missing from the pinned manifests", id)
 		}
@@ -156,7 +167,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, root
 	return ids, nil
 }
 
-func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read manifestIndexReader, collectionID int64,
+func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read ManifestIndexReader, collectionID int64,
 	segment *datapb.SegmentDescription, manifestPath string, pending typeutil.UniqueSet, definitions map[int64]*indexpb.IndexInfo,
 ) ([]*indexpb.IndexFilePathInfo, error) {
 	if err := ctx.Err(); err != nil {

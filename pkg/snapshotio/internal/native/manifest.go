@@ -23,6 +23,7 @@ import "C"
 import (
 	"net/url"
 	"path"
+	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -74,11 +75,22 @@ func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Serde returns paths exactly as stored. Match Manifest::ToAbsolutePaths:
-	// preserve URIs and absolute local paths, expand relative references using
-	// each native section's directory (LOBs live at partition level).
+	// Serde returns paths exactly as stored. Match Manifest::ToAbsolutePaths
+	// (milvus-storage StorageUri::Parse with default include_address=true):
+	// preserve URIs that carry a scheme, non-empty bucket segment, and slash
+	// separating key path; preserve absolute local paths; expand relative
+	// references using each native section's directory (LOBs live at partition level).
+	isNativeStorageURI := func(value string) bool {
+		uri, err := url.Parse(value)
+		if err != nil || uri.Scheme == "" {
+			return false
+		}
+		p := strings.TrimPrefix(uri.Path, "/")
+		slashPos := strings.IndexByte(p, '/')
+		return slashPos > 0
+	}
 	resolve := func(value, directory string) string {
-		if uri, err := url.Parse(value); err == nil && uri.Scheme != "" && uri.Host != "" && len(uri.Path) > 1 {
+		if isNativeStorageURI(value) {
 			return value
 		}
 		if path.IsAbs(value) {

@@ -75,20 +75,20 @@ func planSnapshotExportFiles(
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
-	if err := validateSnapshotObjectPathForBucket("target_s3_path", targetPath, targetIO.bucket); err != nil {
+	if err := format.ValidateSnapshotObjectPathForBucket("target_s3_path", targetPath, targetIO.bucket); err != nil {
 		return nil, nil, nil, err
 	}
-	targetRoot := strings.TrimSuffix(normalizeSnapshotObjectPath(targetPath), "/")
+	targetRoot := strings.TrimSuffix(format.NormalizeSnapshotObjectPath(targetPath), "/")
 	if targetRoot == "" {
 		return nil, nil, nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
 	}
 
-	_, metadataObjectPath := getSnapshotPaths(
+	_, metadataObjectPath := format.GetSnapshotPaths(
 		targetRoot,
 		snapshot.SnapshotInfo.GetCollectionId(),
 		snapshot.SnapshotInfo.GetId(),
 	)
-	_, err := snapshotTargetObjectURI(targetPath, metadataObjectPath)
+	_, err := format.SnapshotTargetObjectURI(targetPath, metadataObjectPath)
 	if err != nil {
 		return nil, nil, nil, merr.Wrap(err, "failed to build snapshot metadata URI")
 	}
@@ -102,6 +102,10 @@ func planSnapshotExportFiles(
 	}
 	if len(snapshot.ManifestPaths) != len(snapshot.Segments) {
 		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
+	}
+	sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(snapshot.MetadataPath)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	sameBucket := strings.TrimSpace(sourceIO.bucket) == strings.TrimSpace(targetIO.bucket)
 	items := make([]FileCopy, 0, len(refs)+len(snapshot.ManifestPaths))
@@ -118,20 +122,25 @@ func planSnapshotExportFiles(
 			return nil, nil, nil, err
 		}
 	}
-	manifestDir, _ := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	manifestDir, _ := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
 	for i, src := range snapshot.ManifestPaths {
-		if err := validateSnapshotObjectPathForBucket("snapshot manifest", src, sourceIO.bucket); err != nil {
+		if completeSourceURI {
+			if err := format.ValidateSnapshotURIIdentity(sourceIdentity, src); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		if err := format.ValidateSnapshotObjectPathForBucket("snapshot manifest", src, sourceIO.bucket); err != nil {
 			return nil, nil, nil, err
 		}
-		dst := getSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
-		items = append(items, FileCopy{SourcePath: normalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
+		dst := format.GetSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
+		items = append(items, FileCopy{SourcePath: format.NormalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
 	}
 	// Include the Avro manifests as well as data/index files in the shared
 	// destination check. A conflicting plan must fail before any provider write.
 	items, err = PlanFileCopies(items, func(file FileCopy) (FileCopy, error) {
 		// Generated Avro destinations were assigned from the segment identity.
 		if file.DestinationPath == "" {
-			file.DestinationPath = exportedSnapshotPath(sourceRoot, file.SourcePath, targetRoot)
+			file.DestinationPath = format.ExportedSnapshotPath(sourceRoot, file.SourcePath, targetRoot)
 		}
 		return file, nil
 	})
@@ -165,8 +174,8 @@ func copySnapshotExportSegment(
 	// with retired JSON flat index entries excluded.
 	filtered, _ := withoutJSONFlatIndexFiles(snapshot)
 	segment := filtered.Segments[0]
-	manifestDir, _ := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
-	manifest := FileCopy{DestinationPath: getSegmentManifestPath(manifestDir, segment.GetSegmentId())}
+	manifestDir, _ := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	manifest := FileCopy{DestinationPath: format.GetSegmentManifestPath(manifestDir, segment.GetSegmentId())}
 	files := slices.DeleteFunc(items, func(file FileCopy) bool {
 		return file.DestinationPath == manifest.DestinationPath
 	})
@@ -196,7 +205,7 @@ func copySnapshotExportSegment(
 }
 
 func snapshotExportManifestSegmentID(manifest string) (int64, error) {
-	name := path.Base(normalizeSnapshotObjectPath(manifest))
+	name := path.Base(format.NormalizeSnapshotObjectPath(manifest))
 	id, err := strconv.ParseInt(strings.TrimSuffix(name, ".avro"), 10, 64)
 	if err != nil || id <= 0 || name != strconv.FormatInt(id, 10)+".avro" {
 		return 0, merr.WrapErrDataIntegrityMsg("snapshot manifest has no canonical segment identity: %s", manifest)
@@ -205,9 +214,9 @@ func snapshotExportManifestSegmentID(manifest string) (int64, error) {
 }
 
 func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target string) (*snapshotExportPlan, error) {
-	targetRoot := strings.TrimSuffix(normalizeSnapshotObjectPath(target), "/")
-	manifestDir, metadata := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
-	uri, err := snapshotTargetObjectURI(target, metadata)
+	targetRoot := strings.TrimSuffix(format.NormalizeSnapshotObjectPath(target), "/")
+	manifestDir, metadata := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	uri, err := format.SnapshotTargetObjectURI(target, metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -223,12 +232,12 @@ func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target 
 			return nil, err
 		}
 		segments = append(segments, &datapb.SegmentDescription{SegmentId: id})
-		plan.ManifestPaths = append(plan.ManifestPaths, getSegmentManifestPath(manifestDir, id))
+		plan.ManifestPaths = append(plan.ManifestPaths, format.GetSegmentManifestPath(manifestDir, id))
 	}
-	if err := validateSnapshotSegmentIDs(snapshot.SegmentIDs, segments); err != nil {
+	if err := format.ValidateSnapshotSegmentIDs(snapshot.SegmentIDs, segments); err != nil {
 		return nil, err
 	}
-	if err := applyStorageManifestPaths(snapshot.StorageManifests, segments); err != nil {
+	if err := format.ApplyStorageManifestPaths(snapshot.StorageManifests, segments); err != nil {
 		return nil, err
 	}
 	for _, entry := range snapshot.StorageManifests {
@@ -238,9 +247,9 @@ func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target 
 			if err != nil {
 				return nil, merr.WrapErrDataIntegrity(err, "invalid storage manifest descriptor")
 			}
-			manifest = storagev2.MarshalManifestPath(exportedSnapshotPath(sourceRoot, normalizeSnapshotObjectPath(base), targetRoot), version)
+			manifest = storagev2.MarshalManifestPath(format.ExportedSnapshotPath(sourceRoot, format.NormalizeSnapshotObjectPath(base), targetRoot), version)
 		} else {
-			manifest = exportedSnapshotPath(sourceRoot, normalizeSnapshotObjectPath(manifest), targetRoot)
+			manifest = format.ExportedSnapshotPath(sourceRoot, format.NormalizeSnapshotObjectPath(manifest), targetRoot)
 		}
 		plan.StorageManifests = append(plan.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: entry.GetSegmentId(), Manifest: manifest})
 	}
@@ -271,7 +280,7 @@ func prepareSnapshotExportMetadata(
 		BuildIds:              snapshot.BuildIDs,
 		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
 	}
-	return newSnapshotWriter(targetIO).prepareMetadataWithStaging(ctx, metadata, plan.MetadataURI, getSnapshotStagingMetadataPath(plan.TargetRoot))
+	return newSnapshotWriter(targetIO).prepareMetadataWithStaging(ctx, metadata, plan.MetadataURI, format.GetSnapshotStagingMetadataPath(plan.TargetRoot))
 }
 
 func rejectExportObjectOverlap(
@@ -283,7 +292,7 @@ func rejectExportObjectOverlap(
 ) error {
 	sourceObjects := make(map[string]struct{}, len(refs)+len(snapshot.ManifestPaths)+1)
 	addSource := func(objectPath string) {
-		if normalized := normalizeSnapshotObjectPath(objectPath); normalized != "" {
+		if normalized := format.NormalizeSnapshotObjectPath(objectPath); normalized != "" {
 			sourceObjects[normalized] = struct{}{}
 		}
 	}
@@ -301,7 +310,7 @@ func rejectExportObjectOverlap(
 	}
 
 	checkTarget := func(objectPath string) error {
-		normalized := normalizeSnapshotObjectPath(objectPath)
+		normalized := format.NormalizeSnapshotObjectPath(objectPath)
 		if normalized == "" {
 			return nil
 		}
@@ -316,18 +325,18 @@ func rejectExportObjectOverlap(
 	if err := checkTarget(metadataURI); err != nil {
 		return err
 	}
-	manifestDir, _ := getSnapshotPaths(
+	manifestDir, _ := format.GetSnapshotPaths(
 		targetRoot,
 		snapshot.SnapshotInfo.GetCollectionId(),
 		snapshot.SnapshotInfo.GetId(),
 	)
 	for _, segment := range snapshot.Segments {
-		if err := checkTarget(getSegmentManifestPath(manifestDir, segment.GetSegmentId())); err != nil {
+		if err := checkTarget(format.GetSegmentManifestPath(manifestDir, segment.GetSegmentId())); err != nil {
 			return err
 		}
 	}
 	for _, ref := range refs {
-		if err := checkTarget(exportedSnapshotPath(sourceRoot, ref.NormalizedPath, targetRoot)); err != nil {
+		if err := checkTarget(format.ExportedSnapshotPath(sourceRoot, ref.NormalizedPath, targetRoot)); err != nil {
 			return err
 		}
 	}
@@ -338,11 +347,11 @@ func rejectExportObjectOverlap(
 // Loaded self-contained paths are already rebased to the current bundle.
 func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string, error) {
 	if snapshot.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		bundleRoot, found := deriveSnapshotRootPath(snapshot.MetadataPath)
+		bundleRoot, found := format.DeriveSnapshotRootPath(snapshot.MetadataPath)
 		if !found {
 			return "", merr.WrapErrDataIntegrityMsg("self-contained export source has no bundle root")
 		}
-		return path.Join(bundleRoot, exportedSnapshotFilesPath), nil
+		return path.Join(bundleRoot, format.ExportedSnapshotFilesPath), nil
 	}
 	return sourceRoot, nil
 }
@@ -362,15 +371,15 @@ func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot
 			segment.ManifestHasIndex = proto.Bool(true)
 		}
 	}
-	if err := rewriteSegmentFilePaths(segment, includeManifestOwned, includeManifestOwned, func(src, _ string) (string, error) {
+	if err := format.RewriteSegmentFilePaths(segment, includeManifestOwned, includeManifestOwned, func(src, _ string) (string, error) {
 		if src == "" {
 			return "", nil
 		}
-		normalized, err := normalizeSnapshotPathReference(src)
+		normalized, err := format.NormalizeSnapshotPathReference(src)
 		if err != nil {
 			return "", err
 		}
-		return exportedSnapshotPath(sourceRoot, normalized, targetRoot), nil
+		return format.ExportedSnapshotPath(sourceRoot, normalized, targetRoot), nil
 	}); err != nil {
 		return nil, err
 	}

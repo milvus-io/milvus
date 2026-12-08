@@ -887,3 +887,7 @@ func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "outside snapshot data root")
 }
+
+func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
+	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
+}

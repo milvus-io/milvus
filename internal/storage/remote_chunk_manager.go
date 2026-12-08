@@ -39,7 +39,7 @@ import (
 // ChunkObjectWalkFunc is the callback function for walking objects.
 // If return false, WalkWithObjects will stop.
 // Otherwise, WalkWithObjects will continue until reach the last object.
-type ChunkObjectWalkFunc = objectstorage.ChunkObjectWalkFunc
+type ChunkObjectWalkFunc func(chunkInfo *ChunkObjectInfo) bool
 
 type sizedObjectStorage interface {
 	CopyObjectCrossBucketAndGetSize(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) (int64, error)

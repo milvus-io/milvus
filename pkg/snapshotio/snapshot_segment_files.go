@@ -44,10 +44,10 @@ func EnumerateSegmentFiles(ctx context.Context, segment *datapb.SegmentDescripti
 	if segment == nil {
 		return nil, merr.WrapErrServiceInternalMsg("segment is nil")
 	}
-	collector := &snapshotFileRefCollector{raw: true}
+	collector := format.NewSnapshotFileRefCollector(true)
 	if segment.GetStorageVersion() < storageV3 {
-		collector.addLegacySegment(segment)
-		return &SegmentInventory{Files: collector.refs()}, nil
+		collector.AddLegacySegment(segment)
+		return &SegmentInventory{Files: collector.Refs()}, nil
 	}
 	if readManifest == nil {
 		return nil, merr.WrapErrServiceInternalMsg("manifest reader is nil")
@@ -67,13 +67,13 @@ func EnumerateSegmentFiles(ctx context.Context, segment *datapb.SegmentDescripti
 	}
 	for _, paths := range [][]string{files.ColumnFiles, files.DeltaFiles, files.StatsFiles} {
 		for _, file := range paths {
-			collector.add(SnapshotFileRef{Path: file, Type: SnapshotFileTypeStorageV3ManifestObject, SegmentID: segment.GetSegmentId()})
+			collector.Add(SnapshotFileRef{Path: file, Type: SnapshotFileTypeStorageV3ManifestObject, SegmentID: segment.GetSegmentId()})
 		}
 	}
-	collector.add(SnapshotFileRef{Path: files.ManifestFile, Type: SnapshotFileTypeStorageV3ManifestFile, SegmentID: segment.GetSegmentId()})
+	collector.Add(SnapshotFileRef{Path: files.ManifestFile, Type: SnapshotFileTypeStorageV3ManifestFile, SegmentID: segment.GetSegmentId()})
 	for _, lob := range files.LobFiles {
-		collector.add(SnapshotFileRef{Path: lob.Path, Type: SnapshotFileTypeStorageV3LOBFile, SegmentID: segment.GetSegmentId()})
+		collector.Add(SnapshotFileRef{Path: lob.Path, Type: SnapshotFileTypeStorageV3LOBFile, SegmentID: segment.GetSegmentId()})
 	}
-	collector.addSegmentSupplements(segment)
-	return &SegmentInventory{Files: collector.refs(), Manifest: files}, nil
+	collector.AddSegmentSupplements(segment)
+	return &SegmentInventory{Files: collector.Refs(), Manifest: files}, nil
 }

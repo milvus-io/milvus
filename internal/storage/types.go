@@ -18,8 +18,6 @@ import (
 	"time"
 
 	"golang.org/x/exp/mmap"
-
-	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 )
 
 type StatsLogType int64
@@ -45,7 +43,10 @@ type FileReader interface {
 }
 
 // ChunkObjectInfo is to store object info.
-type ChunkObjectInfo = objectstorage.ChunkObjectInfo
+type ChunkObjectInfo struct {
+	FilePath   string
+	ModifyTime time.Time
+}
 
 // ChunkManager is to manager chunks.
 // Include Read, Write, Remove chunks.

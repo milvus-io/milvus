@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -48,7 +49,7 @@ func DeduplicateFileCopies(items []FileCopy) ([]FileCopy, error) {
 	byDestination := make(map[string]string, len(items))
 	unique := items[:0]
 	for _, item := range items {
-		source := normalizeSnapshotObjectPath(item.SourcePath)
+		source := format.NormalizeSnapshotObjectPath(item.SourcePath)
 		if previous, exists := byDestination[item.DestinationPath]; exists {
 			if previous != source {
 				return nil, merr.WrapErrDataIntegrityMsg("copy plan maps different source objects to one destination")
@@ -168,15 +169,15 @@ func CopyObjectFiles(
 				classified,
 				"failed to copy snapshot object %q/%q to %q/%q",
 				sourceBucket,
-				redactSnapshotObjectPath(file.SourcePath),
+				format.RedactSnapshotObjectPath(file.SourcePath),
 				targetBucket,
-				redactSnapshotObjectPath(file.DestinationPath),
+				format.RedactSnapshotObjectPath(file.DestinationPath),
 			)
 		}
 		if size < 0 {
 			return FileCopyOutcome{}, merr.WrapErrDataIntegrityMsg(
 				"copied snapshot file %s returned negative size %d",
-				redactSnapshotObjectPath(file.DestinationPath),
+				format.RedactSnapshotObjectPath(file.DestinationPath),
 				size,
 			)
 		}

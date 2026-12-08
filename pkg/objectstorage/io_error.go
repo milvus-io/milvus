@@ -18,6 +18,7 @@ package objectstorage
 
 import (
 	"io"
+	"io/fs"
 	"net/http"
 	"syscall"
 
@@ -78,9 +79,9 @@ func ToMilvusIoError(fileName string, err error) error {
 		return err
 	}
 
-	switch err := err.(type) {
-	case *azcore.ResponseError:
-		switch err.ErrorCode {
+	var azErr *azcore.ResponseError
+	if errors.As(err, &azErr) {
+		switch azErr.ErrorCode {
 		case azureBlobNotFound:
 			return merr.WrapErrIoKeyNotFound(fileName, err.Error())
 		case azureServerBusy:
@@ -98,8 +99,11 @@ func ToMilvusIoError(fileName string, err error) error {
 		default:
 			return merr.WrapErrIoFailed(fileName, err)
 		}
-	case minio.ErrorResponse:
-		switch err.Code {
+	}
+
+	var minioErr minio.ErrorResponse
+	if errors.As(err, &minioErr) {
+		switch minioErr.Code {
 		case minioNoSuchKey:
 			return merr.WrapErrIoKeyNotFound(fileName, err.Error())
 		case minioSlowDown, minioTooMany:
@@ -119,8 +123,11 @@ func ToMilvusIoError(fileName string, err error) error {
 		default:
 			return merr.WrapErrIoFailed(fileName, err)
 		}
-	case *googleapi.Error:
-		switch err.Code {
+	}
+
+	var gcsErr *googleapi.Error
+	if errors.As(err, &gcsErr) {
+		switch gcsErr.Code {
 		case http.StatusNotFound:
 			return merr.WrapErrIoKeyNotFound(fileName, err.Error())
 		case http.StatusTooManyRequests:
@@ -149,11 +156,15 @@ func ToMilvusIoError(fileName string, err error) error {
 		return merr.WrapErrIoBucketNotFound(fileName, err)
 	}
 
+	if errors.Is(err, fs.ErrNotExist) {
+		return merr.WrapErrIoKeyNotFound(fileName, err.Error())
+	}
+
 	// syscall.ECONNRESET is typically triggered by rate limiting
 	if errors.Is(err, syscall.ECONNRESET) {
 		return merr.WrapErrIoTooManyRequests(fileName, err)
 	}
-	if err == io.ErrUnexpectedEOF {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return merr.WrapErrIoUnexpectEOF(fileName, err)
 	}
 	return merr.WrapErrIoFailed(fileName, err)
