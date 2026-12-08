@@ -5,10 +5,13 @@ These cases use fixed expected IDs instead of only comparing raw and indexed
 results, because raw and index paths can otherwise be wrong in the same way.
 """
 
+import json
+
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from milvus_client.expressions.expression_test_utils import wait_for_materialized_index
 from pymilvus import DataType
 
 default_dim = 8
@@ -441,10 +444,12 @@ class TestJsonFilteringIndexedUnknownSemantics(JsonFilteringUnknownMixin, TestMi
       UNKNOWN assertions.
     """
 
-    def _create_sealed_collection(self, client, collection_name, json_indexes=None, total_rows=indexed_total_rows):
+    def _create_sealed_collection(
+        self, client, collection_name, json_indexes=None, total_rows=indexed_total_rows, rows=None
+    ):
         schema = self._create_schema(client)
         self.create_collection(client, collection_name, schema=schema)
-        self.insert(client, collection_name, _rows(total_rows))
+        self.insert(client, collection_name, _rows(total_rows) if rows is None else rows)
         self.flush(client, collection_name)
 
         index_params = self.prepare_index_params(client)[0]
@@ -595,3 +600,65 @@ class TestJsonFilteringIndexedUnknownSemantics(JsonFilteringUnknownMixin, TestMi
 
         self._assert_query_and_search_cases(client, raw_collection, cases)
         self._assert_query_and_search_cases(client, indexed_collection, cases)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize(
+        "cast,needle,other,wrong",
+        [
+            ("ARRAY_DOUBLE", 1.25, 2.5, "bad"),
+            ("ARRAY_BOOL", True, False, "bad"),
+            ("ARRAY_VARCHAR", "needle", "other", 3),
+        ],
+    )
+    def test_json_array_path_negation_and_reload(self, cast, needle, other, wrong):
+        """Empty/mixed arrays remain comparable; missing/null/non-array paths do not."""
+        client = self._client()
+        rows = _rows(indexed_total_rows)
+        payloads = [
+            None,
+            {},
+            {"arr": None},
+            {"arr": wrong},
+            {"arr": []},
+            {"arr": [needle]},
+            {"arr": [other]},
+            {"arr": [needle, other]},
+            {"arr": [needle, needle]},
+            {"arr": [wrong, None, needle]},
+            {"arr": [None]},
+            {"arr": [wrong]},
+        ]
+        for i, row in enumerate(rows):
+            row[json_field] = payloads[i] if i < len(payloads) else {"pad": i}
+        path = f'{json_field}["arr"]'
+        contains = f"json_contains({path}, {json.dumps(needle)})"
+        contains_any = f"json_contains_any({path}, {json.dumps([needle, other])})"
+        contains_all = f"json_contains_all({path}, {json.dumps([needle, other])})"
+        cases = [
+            (contains, [5, 7, 8, 9]),
+            (f"not ({contains})", [4, 6, 10, 11]),
+            (contains_any, [5, 6, 7, 8, 9]),
+            (f"not ({contains_any})", [4, 10, 11]),
+            (contains_all, [7]),
+            (f"not ({contains_all})", [4, 5, 6, 8, 9, 10, 11]),
+        ]
+        for indexed in (False, True):
+            name = self._collection_name("array_reload", cast, str(indexed))
+            indexes = (
+                [
+                    {
+                        "index_name": "idx_array",
+                        "index_type": "INVERTED",
+                        "params": {"json_cast_type": cast, "json_path": path},
+                    }
+                ]
+                if indexed
+                else None
+            )
+            self._create_sealed_collection(client, name, json_indexes=indexes, rows=rows)
+            if indexed:
+                wait_for_materialized_index(self, client, name, "idx_array", indexed_total_rows, json_field, "INVERTED")
+            self._assert_query_and_search_cases(client, name, cases)
+            self.release_collection(client, name)
+            self.load_collection(client, name)
+            self._assert_query_and_search_cases(client, name, cases)

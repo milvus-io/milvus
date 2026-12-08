@@ -1436,6 +1436,44 @@ class TestMilvusClientTextLOBIndependent(TestMilvusClientV2Base):
         assert {row[ID_FIELD] for row in after_rows} == expected_ids
 
     @pytest.mark.tags(CaseLabel.L1)
+    def test_text_lob_phrase_and_fuzzy_after_long_prefix(self):
+        """Check positions near a LOB's end and after a dropped oversized token."""
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        prefix = make_text(96 * 1024, "phrase-prefix") + " "
+        rows = [
+            build_row(2800, "phrase_adjacent", prefix + "tailneedle tailmarker"),
+            build_row(2801, "phrase_gap", prefix + "tailneedle gap tailmarker"),
+            build_row(2802, "phrase_null", None),
+            build_row(2803, "phrase_empty", ""),
+            # Tantivy drops tokens above 65,530 bytes but preserves their position gap.
+            build_row(2804, "phrase_oversized_token", "leadneedle " + "x" * 65531 + " tailneedle tailmarker"),
+        ]
+        self.create_text_lob_collection(client, collection_name, rows=rows, load=True)
+        cases = [
+            (f'phrase_match({CONTENT_FIELD}, "tailneedle tailmarker", 0)', {2800, 2804}),
+            (f'phrase_match({CONTENT_FIELD}, "tailneedle tailmarker", 1)', {2800, 2801, 2804}),
+            (f'phrase_match({CONTENT_FIELD}, "tailmarker tailneedle", 0)', set()),
+            (f'phrase_match({CONTENT_FIELD}, "leadneedle tailneedle", 0)', set()),
+            (f'phrase_match({CONTENT_FIELD}, "leadneedle tailneedle", 1)', {2804}),
+            (f'text_match_fuzzy({CONTENT_FIELD}, "tailneedlf", max_edit_distance=1)', {2800, 2801, 2804}),
+            (f'text_match_fuzzy({CONTENT_FIELD}, "tailneedlf", max_edit_distance=0)', set()),
+        ]
+        for reloaded in (False, True):
+            if reloaded:
+                self.release_collection(client, collection_name)
+                self.load_collection(client, collection_name)
+            for expression, expected_ids in cases:
+                result, _ = self.query(
+                    client,
+                    collection_name,
+                    filter=expression,
+                    output_fields=[ID_FIELD],
+                    consistency_level="Strong",
+                )
+                assert {row[ID_FIELD] for row in result} == expected_ids, (reloaded, expression, result)
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_text_lob_bm25_sparse_wand_index(self):
         """
         target: verify BM25 generated sparse vectors work with SPARSE_WAND index
