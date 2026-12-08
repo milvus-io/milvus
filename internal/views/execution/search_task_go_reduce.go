@@ -413,7 +413,9 @@ func (t *Search) materializeAndAssignResult(
 }
 
 func (t *Search) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
+	fastReduceTimer := taskFastReduce.Begin()
 	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
+	fastReduceTimer.End(err)
 	if err != nil {
 		return err
 	}

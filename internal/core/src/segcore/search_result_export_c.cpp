@@ -2132,8 +2132,7 @@ ReduceSearchResultsFast(CTraceContext trace,
         }
         auto surviving = original;
         milvus::OpContext op_ctx(token);
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
         milvus::tracer::TraceContext trace_ctx{
             trace.traceID, trace.spanID, trace.traceFlags};
         for (int64_t s = 0; s < num_slices; ++s) {

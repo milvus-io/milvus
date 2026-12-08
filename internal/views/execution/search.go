@@ -392,6 +392,7 @@ var (
 	taskSearchPrepare = stage.New("queryNode", "search_task", "prepare_request")
 	taskSegmentSearch = stage.New("queryNode", "search_task", "segment_search")
 	taskReduceTotal   = stage.New("queryNode", "search_task", "reduce_total")
+	taskFastReduce    = stage.New("queryNode", "search_task", "fast_reduce")
 	taskPrepareExport = stage.New("queryNode", "search_task", "prepare_export")
 	taskArrowExport   = stage.New("queryNode", "search_task", "arrow_export")
 	taskL0Rerank      = stage.New("queryNode", "search_task", "l0_rerank")

@@ -59,6 +59,7 @@
 #include "segcore/Utils.h"
 #include "segcore/reduce/Reduce.h"
 #include "segcore/search_result_export_c.h"
+#include "storage/LoadPriority.h"
 #include "storage/ThreadPools.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/output_field_test_utils.h"
@@ -5157,6 +5158,9 @@ TEST(SearchResultExport, FastReduceRefillBatchSizes) {
         FillPrimaryKeys(const query::Plan* plan,
                         SearchResult& result,
                         OpContext* ctx) const override {
+            ASSERT_NE(ctx, nullptr);
+            EXPECT_EQ(ctx->runtime_load_priority,
+                      milvus::kUrgentRuntimeLoadPriority);
             batches.push_back(result.seg_offsets_.size());
             InstrumentedGrowingSearchSegment::FillPrimaryKeys(
                 plan, result, ctx);
