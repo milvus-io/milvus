@@ -15,6 +15,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <arrow/util/key_value_metadata.h>
@@ -28,6 +29,269 @@
 #include "pb/schema.pb.h"
 
 using namespace milvus;
+
+namespace {
+milvus::proto::schema::CollectionSchema
+NoRawDataTestSchema() {
+    milvus::proto::schema::CollectionSchema schema;
+    schema.set_external_source("s3://bucket/path");
+    schema.set_external_spec(R"({"format":"parquet"})");
+    auto* mode = schema.add_properties();
+    mode->set_key("external.no_raw_data_mode");
+    mode->set_value("true");
+    auto* pk = schema.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("__virtual_pk__");
+    pk->set_data_type(milvus::proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    pk->set_autoid(true);
+    auto* vec = schema.add_fields();
+    vec->set_fieldid(101);
+    vec->set_name("vec");
+    vec->set_external_field("embedding");
+    vec->set_data_type(milvus::proto::schema::DataType::FloatVector);
+    vec->set_nullable(true);
+    auto* dim = vec->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("16");
+    auto* locator = schema.add_fields();
+    locator->set_fieldid(102);
+    locator->set_name("__source_location__");
+    locator->set_data_type(milvus::proto::schema::DataType::VarChar);
+    auto* length = locator->add_type_params();
+    length->set_key("max_length");
+    length->set_value("8192");
+    return schema;
+}
+}  // namespace
+
+TEST(SchemaNoRawData, MissingBuiltinRejected) {
+    auto proto = NoRawDataTestSchema();
+    proto.mutable_fields()->RemoveLast();
+    EXPECT_THROW(Schema::ParseFrom(proto), std::exception);
+}
+
+TEST(SchemaNoRawData, InvalidBooleanRejected) {
+    auto proto = NoRawDataTestSchema();
+    for (const auto* value : {"invalid", "TRUE", " false", "1", ""}) {
+        proto.mutable_properties(0)->set_value(value);
+        EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+    }
+}
+
+TEST(SchemaNoRawData, DuplicateBooleanRejected) {
+    auto proto = NoRawDataTestSchema();
+    *proto.add_properties() = proto.properties(0);
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+}
+
+TEST(SchemaNoRawData, RejectsInvalidExternalContext) {
+    auto proto = NoRawDataTestSchema();
+    for (const auto* source : {"",
+                               "volume://bucket/path",
+                               "s3://user:secret@bucket/path",
+                               "s3://bucket/path?signature=secret",
+                               "s3://bucket/path#"}) {
+        auto invalid = proto;
+        invalid.set_external_source(source);
+        EXPECT_THROW(Schema::ParseFrom(invalid), SegcoreError);
+    }
+
+    for (const auto* spec : {"", "{", "[]", R"({"format":"vortex"})"}) {
+        auto invalid = proto;
+        invalid.set_external_spec(spec);
+        EXPECT_THROW(Schema::ParseFrom(invalid), SegcoreError);
+    }
+    auto no_mapped_source = proto;
+    no_mapped_source.mutable_fields(1)->clear_external_field();
+    EXPECT_THROW(Schema::ParseFrom(no_mapped_source), SegcoreError);
+
+    auto malformed_spec = proto;
+    malformed_spec.set_external_spec(
+        R"({"extfs":{"access_key_value":secret}})");
+    try {
+        static_cast<void>(Schema::ParseFrom(malformed_spec));
+        ADD_FAILURE() << "malformed spec was accepted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        EXPECT_EQ(std::string(error.what()).find("secret"), std::string::npos);
+    }
+    // Empty ttl_field still fails because no field in schema has empty name.
+    auto* ttl = proto.add_properties();
+    ttl->set_key("ttl_field");
+    ttl->set_value("");
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+}
+
+TEST(SchemaNoRawData, AcceptsValidTimestamptzTTLField) {
+    auto proto = NoRawDataTestSchema();
+    auto* ttl_col = proto.add_fields();
+    ttl_col->set_fieldid(103);
+    ttl_col->set_name("expire_at");
+    ttl_col->set_data_type(proto::schema::Timestamptz);
+    ttl_col->set_nullable(true);
+    ttl_col->set_external_field("expire_at");
+    auto* ttl_prop = proto.add_properties();
+    ttl_prop->set_key("ttl_field");
+    ttl_prop->set_value("expire_at");
+    const auto schema = Schema::ParseFrom(proto);
+    ASSERT_NE(schema, nullptr);
+    EXPECT_TRUE(schema->is_no_raw_data_mode());
+    ASSERT_TRUE(schema->get_ttl_field_id().has_value());
+    EXPECT_EQ(*schema->get_ttl_field_id(), FieldId(103));
+}
+
+TEST(SchemaNoRawData, RejectsInvalidBuiltinDefinition) {
+    using Field = proto::schema::FieldSchema;
+    const auto wire = NoRawDataTestSchema();
+    const auto mutations = {
+        +[](Field& field) { field.set_fieldid(99); },
+        +[](Field& field) { field.set_data_type(proto::schema::Int64); },
+        +[](Field& field) { field.set_nullable(true); },
+        +[](Field& field) { field.set_external_field("locator"); },
+        +[](Field& field) { field.mutable_default_value(); },
+        +[](Field& field) { field.set_is_primary_key(true); },
+        +[](Field& field) { field.set_autoid(true); },
+        +[](Field& field) { field.set_is_partition_key(true); },
+        +[](Field& field) { field.set_is_clustering_key(true); },
+        +[](Field& field) { field.set_is_dynamic(true); },
+        +[](Field& field) { field.set_is_function_output(true); },
+    };
+    for (const auto mutate : mutations) {
+        auto invalid = wire;
+        mutate(*invalid.mutable_fields(2));
+        EXPECT_THROW(Schema::ParseFrom(invalid), SegcoreError);
+    }
+    auto duplicate = wire;
+    *duplicate.add_fields() = wire.fields(2);
+    duplicate.mutable_fields(3)->set_fieldid(103);
+    EXPECT_THROW(Schema::ParseFrom(duplicate), SegcoreError);
+}
+
+TEST(SchemaNoRawData, BuiltinAcceptsRuntimeDeliveryHints) {
+    for (const bool mmap : {true, false}) {
+        auto wire = NoRawDataTestSchema();
+        auto* field = wire.mutable_fields(2);
+        auto* warmup = field->add_type_params();
+        warmup->set_key(WARMUP_KEY);
+        warmup->set_value("sync");
+        auto* setting = field->add_type_params();
+        setting->set_key(MMAP_ENABLED_KEY);
+        setting->set_value(mmap ? "true" : "false");
+        field->mutable_type_params()->SwapElements(0, 2);
+        const auto schema = Schema::ParseFrom(wire);
+        const FieldId locator(102);
+        ASSERT_TRUE(schema->IsSourceLocationField(locator));
+        EXPECT_EQ(schema->MmapEnabled(locator), std::make_pair(true, mmap));
+        EXPECT_EQ(schema->WarmupPolicy(locator, false, false),
+                  std::make_pair(true, std::string("sync")));
+    }
+}
+
+TEST(SchemaNoRawData, BuiltinRejectsInvalidTypeParameters) {
+    using Params = std::vector<std::pair<std::string, std::string>>;
+    for (const Params& params :
+         {Params{{WARMUP_KEY, "sync"}},
+          Params{{MAX_LENGTH, "8191"}},
+          Params{{MAX_LENGTH, "8192"}, {MAX_LENGTH, "8192"}},
+          Params{{MAX_LENGTH, "8192"}, {"enable_match", "true"}},
+          Params{{MAX_LENGTH, "8192"}, {"enable_analyzer", "true"}},
+          Params{{MAX_LENGTH, "8192"}, {"unknown", "value"}}}) {
+        auto wire = NoRawDataTestSchema();
+        auto* field = wire.mutable_fields(2);
+        field->clear_type_params();
+        for (const auto& [key, value] : params) {
+            auto* param = field->add_type_params();
+            param->set_key(key);
+            param->set_value(value);
+        }
+        SCOPED_TRACE(field->ShortDebugString());
+        try {
+            (void)Schema::ParseFrom(wire);
+            FAIL() << "accepted invalid builtin type parameters";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+}
+
+TEST(SchemaNoRawData, RejectsFunctionReferencesByNameOrId) {
+    auto proto = NoRawDataTestSchema();
+    auto* function = proto.add_functions();
+    function->add_input_field_names("__source_location__");
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+    function->clear_input_field_names();
+    function->add_output_field_names("__source_location__");
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+    function->clear_output_field_names();
+    function->add_input_field_ids(102);
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+    function->clear_input_field_ids();
+    function->add_output_field_ids(102);
+    EXPECT_THROW(Schema::ParseFrom(proto), SegcoreError);
+}
+
+TEST(SchemaNoRawData, PolicySurvivesCopyAndAssignment) {
+    const auto schema = Schema::ParseFrom(NoRawDataTestSchema());
+    Schema copy(*schema);
+    Schema assigned{};
+    assigned = *schema;
+    for (const auto* candidate : {&copy, &assigned}) {
+        EXPECT_TRUE(candidate->is_no_raw_data_mode());
+        EXPECT_EQ(candidate->get_source_location_field_id(), FieldId(102));
+        EXPECT_TRUE(candidate->IsSourceLocationField(FieldId(102)));
+        EXPECT_FALSE(candidate->ShouldLoadRawField(FieldId(102)));
+    }
+    assigned = Schema{};
+    EXPECT_FALSE(assigned.is_no_raw_data_mode());
+    EXPECT_FALSE(assigned.IsSourceLocationField(FieldId(102)));
+}
+
+TEST(SchemaNoRawData, ReconstructedSchemaRetainsSourceOwnership) {
+    auto proto = NoRawDataTestSchema();
+    auto* generated = proto.add_fields();
+    generated->set_name("generated");
+    generated->set_fieldid(103);
+    generated->set_data_type(proto::schema::Int64);
+    generated->set_is_function_output(true);
+    const auto schema = Schema::ParseFrom(proto);
+    const auto saved = schema->ToProto();
+    const auto restored = Schema::ParseFrom(saved);
+    EXPECT_EQ(restored->get_external_source(), proto.external_source());
+    EXPECT_EQ(restored->get_external_spec(), proto.external_spec());
+    EXPECT_EQ(restored->get_source_location_field_id(), FieldId(102));
+    EXPECT_TRUE(restored->IsExternalDataField(FieldId(101)));
+    EXPECT_EQ(restored->GetPhysicalColumnName(FieldId(101)), "embedding");
+    EXPECT_TRUE(restored->is_function_output(FieldId(103)));
+    EXPECT_TRUE(restored->IsExternalManifestStoredField(FieldId(103)));
+}
+
+TEST(SchemaNoRawData, BuiltinDoesNotLoadRawData) {
+    auto schema = Schema::ParseFrom(NoRawDataTestSchema());
+    EXPECT_FALSE(schema->ShouldLoadRawField(FieldId(102)));
+    EXPECT_FALSE(schema->IsExternalDataField(FieldId(102)));
+    EXPECT_FALSE(schema->IsExternalManifestStoredField(FieldId(102)));
+}
+
+TEST(SchemaNoRawData, DisabledFieldRetainsPhysicalMeaning) {
+    auto proto = NoRawDataTestSchema();
+    proto.mutable_properties(0)->set_value("false");
+    proto.mutable_fields(2)->set_external_field("locator");
+    auto schema = Schema::ParseFrom(proto);
+    EXPECT_FALSE(schema->is_no_raw_data_mode());
+    EXPECT_FALSE(schema->IsSourceLocationField(FieldId(102)));
+    // Mapped fields use the external manifest loader, not raw binlog loading.
+    EXPECT_FALSE(schema->ShouldLoadRawField(FieldId(102)));
+    EXPECT_TRUE(schema->IsExternalDataField(FieldId(102)));
+    EXPECT_TRUE(schema->IsExternalManifestStoredField(FieldId(102)));
+
+    proto.clear_properties();
+    proto.mutable_fields(2)->clear_external_field();
+    schema = Schema::ParseFrom(proto);
+    EXPECT_FALSE(schema->IsSourceLocationField(FieldId(102)));
+    EXPECT_TRUE(schema->ShouldLoadRawField(FieldId(102)));
+    EXPECT_TRUE(schema->ToProto().external_source().empty());
+}
 
 class SchemaTest : public ::testing::Test {
  protected:

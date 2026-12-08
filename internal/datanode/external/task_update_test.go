@@ -3335,6 +3335,36 @@ func (s *RefreshExternalCollectionTaskSuite) TestBuildFakeBinlogs_NilSchema() {
 	s.Equal(int64(500), binlogs[0].GetBinlogs()[0].GetEntriesNum())
 }
 
+func (s *RefreshExternalCollectionTaskSuite) TestBuildFakeBinlogs_SourceLocation() {
+	for _, tc := range []struct {
+		mode string
+		ids  []int64
+	}{
+		{mode: "true", ids: []int64{100, 101, 102}},
+		{mode: "false", ids: []int64{100, 101, 102, 103}},
+	} {
+		s.Run(tc.mode, func() {
+			schema := &schemapb.CollectionSchema{
+				ExternalSource: "s3://bucket/data/",
+				ExternalSpec:   `{"format":"parquet"}`,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+					{FieldID: 101, Name: "text", ExternalField: "text_col"},
+					{FieldID: 102, Name: "generated", IsFunctionOutput: true},
+					{
+						FieldID: 103, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+						TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+					},
+				},
+			}
+			binlogs := buildFakeBinlogs(999, 1000, 512000, schema, "parquet")
+			s.Require().Len(binlogs, 1)
+			s.Equal(tc.ids, binlogs[0].GetChildFields())
+		})
+	}
+}
+
 func (s *RefreshExternalCollectionTaskSuite) TestSumFieldSizes() {
 	schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{
@@ -4999,4 +5029,112 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsSamplesEverySeg
 	_, err := task.organizeSegments(ctx, currentFragments, allFragments)
 	s.Require().NoError(err)
 	s.Equal(int32(2), sampleCalls.Load(), "segments with missing physical columns must each be sampled individually")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestNoRawDataMixedZeroRowParquetFragments() {
+	paramtable.Init()
+	ctx := context.Background()
+	noRawSchema := &schemapb.CollectionSchema{
+		ExternalSource: "s3://bucket/data/",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+		},
+	}
+
+	s.Run("organize_drops_zero_row_fragments_when_mixed_with_positive", func() {
+		req := &datapb.RefreshExternalCollectionTaskRequest{
+			CollectionID:           s.collectionID,
+			TaskID:                 s.taskID,
+			PreAllocatedSegmentIds: &datapb.IDRange{Begin: 100, End: 200},
+			StorageConfig:          &indexpb.StorageConfig{StorageType: "local"},
+			ExternalSource:         "s3://bucket/data/",
+			ExternalSpec:           `{"format":"parquet"}`,
+			Schema:                 noRawSchema,
+		}
+		task := s.newTask(ctx, req)
+		task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+		task.nextAllocID = task.preallocatedIDRange.Begin
+		task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+
+		var manifestFragments []packed.Fragment
+		m1 := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).
+			To(func(ctx context.Context, basePath, format string, columns []string, fragments []packed.Fragment, storageConfig *indexpb.StorageConfig, extfs packed.ExternalSpecContext) (string, error) {
+				manifestFragments = append([]packed.Fragment(nil), fragments...)
+				return fmt.Sprintf("%s/manifest.json", basePath), nil
+			}).Build()
+		defer m1.UnPatch()
+
+		m2 := mockey.Mock(packed.SampleExternalFieldSizes).
+			Return(map[string]int64{"vec": 32}, nil).Build()
+		defer m2.UnPatch()
+
+		fragments := []packed.Fragment{
+			{FragmentID: 1, FilePath: "s3://bucket/data/part-0.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+			{FragmentID: 2, FilePath: "s3://bucket/data/empty.parquet", StartRow: 0, EndRow: 0, RowCount: 0},
+		}
+		result, err := task.organizeSegments(ctx, packed.SegmentFragments{}, fragments)
+		s.NoError(err)
+		s.Len(result, 1)
+		s.Equal(int64(100), result[0].GetNumOfRows())
+		s.Len(manifestFragments, 1)
+		s.Equal("s3://bucket/data/part-0.parquet", manifestFragments[0].FilePath)
+		s.Equal(int64(100), manifestFragments[0].RowCount)
+	})
+
+	s.Run("organize_all_zero_row_slice_succeeds_with_no_segments", func() {
+		req := &datapb.RefreshExternalCollectionTaskRequest{
+			CollectionID:   s.collectionID,
+			TaskID:         s.taskID,
+			ExternalSource: "s3://bucket/data/",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Schema:         noRawSchema,
+		}
+		task := s.newTask(ctx, req)
+		task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+
+		result, err := task.organizeSegments(ctx, packed.SegmentFragments{}, []packed.Fragment{
+			{FragmentID: 1, FilePath: "s3://bucket/data/empty-0.parquet", StartRow: 0, EndRow: 0, RowCount: 0},
+			{FragmentID: 2, FilePath: "s3://bucket/data/empty-1.parquet", StartRow: 0, EndRow: 0, RowCount: 0},
+		})
+		s.NoError(err)
+		s.Empty(result)
+		s.Empty(task.GetKeptSegmentIDs())
+		s.Empty(task.GetUpdatedSegments())
+	})
+
+	s.Run("organize_incremental_refresh_keeps_segment_without_zero_row_orphan_error", func() {
+		validFrag := packed.Fragment{
+			FragmentID: 1, FilePath: "s3://bucket/data/part-0.parquet", StartRow: 0, EndRow: 100, RowCount: 100,
+		}
+		zeroFrag := packed.Fragment{
+			FragmentID: 2, FilePath: "s3://bucket/data/empty.parquet", StartRow: 0, EndRow: 0, RowCount: 0,
+		}
+		req := &datapb.RefreshExternalCollectionTaskRequest{
+			CollectionID:   s.collectionID,
+			TaskID:         s.taskID,
+			ExternalSource: "s3://bucket/data/",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Schema:         noRawSchema,
+			CurrentSegments: []*datapb.SegmentInfo{{
+				ID:           1,
+				CollectionID: s.collectionID,
+				NumOfRows:    100,
+				Binlogs:      []*datapb.FieldBinlog{{FieldID: 101}},
+			}},
+		}
+		task := s.newTask(ctx, req)
+		task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+
+		result, err := task.organizeSegments(ctx, packed.SegmentFragments{1: {validFrag}}, []packed.Fragment{validFrag, zeroFrag})
+		s.Require().NoError(err)
+		s.Equal([]int64{1}, task.GetKeptSegmentIDs())
+		s.Empty(task.GetUpdatedSegments())
+		s.Require().Len(result, 1)
+		s.Equal(int64(1), result[0].GetID())
+	})
 }

@@ -279,6 +279,15 @@ PhyCompareFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     auto input = context.get_offset_input();
     SetHasOffsetInput((input != nullptr));
+    const auto* segment = segment_chunk_reader_.segment_;
+    if (segment->type() == SegmentType::Sealed) {
+        if (!left_use_index_data_ && !segment->HasFieldData(left_field_)) {
+            segcore::ThrowIfNoRawDataExternalField(*segment, left_field_);
+        }
+        if (!right_use_index_data_ && !segment->HasFieldData(right_field_)) {
+            segcore::ThrowIfNoRawDataExternalField(*segment, right_field_);
+        }
+    }
     // For segment both fields has no index, can use SIMD to speed up.
     // Avoiding too much call stack that blocks SIMD.
     if (CanUseBothDataFastPath()) {

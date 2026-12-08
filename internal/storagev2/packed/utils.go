@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -94,8 +95,9 @@ func SplitFileToFragments(
 // ExternalFetchOptions groups per-collection external table parameters
 // to keep function signatures clean.
 type ExternalFetchOptions struct {
-	CollectionID int64
-	ExternalSpec string // raw external_spec JSON (C++ derives extfs + format props)
+	CollectionID  int64
+	ExternalSpec  string // raw external_spec JSON (C++ derives extfs + format props)
+	NoRawDataMode bool
 	// RowLimit caps rows per fragment when splitting large files. Zero (or
 	// negative) falls back to DefaultFragmentRowLimit.
 	RowLimit int64
@@ -203,21 +205,17 @@ func FetchFragmentsFromExternalSourceWithRange(
 	if isMilvusTableFormat(format) {
 		fileInfos, err = readMilvusTableExploreManifest(exploreManifestPath, storageConfig)
 	} else {
-		fileInfos, err = ReadFileInfosFromManifestPath(exploreManifestPath, storageConfig)
+		fileInfos, err = ReadFileInfosFromManifestPath(exploreManifestPath, storageConfig, opts.NoRawDataMode && format == specutil.FormatParquet)
 	}
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to read explore manifest")
 	}
 	rawCount := len(fileInfos)
-	// Apply the same sort+format-filter that DataCoord used to derive
-	// fileIndexBegin/End. The manifest persists the raw arrow listing
-	// (Spark `_SUCCESS`, `.crc`, README, etc.) so slicing it directly
-	// against DataCoord's filtered indices would pick the wrong files —
-	// either a non-parquet stray triggering "Invalid parquet magic", or
-	// a real parquet getting silently dropped. NormalizeFileInfos must
-	// stay byte-for-byte identical to the DataCoord-side call so both
-	// indexed views agree.
-	fileInfos, skipped := NormalizeFileInfos(fileInfos, format)
+	// Reproduce the indexed file list used by DataCoord before slicing.
+	fileInfos, skipped, err := normalizeExploreFileInfos(fileInfos, format, opts.NoRawDataMode)
+	if err != nil {
+		return nil, err
+	}
 	mlog.Info(ctx, "Read file list from explore manifest",
 		mlog.String("manifestPath", exploreManifestPath),
 		mlog.Int("rawFileCount", rawCount),
@@ -257,10 +255,27 @@ func FetchFragmentsFromExternalSourceWithRange(
 		mlog.Int("totalFiles", len(fileInfos)),
 		mlog.Duration("getFileInfoDuration", time.Since(getFileInfoStart)))
 
+	skipZeroRowParquet := opts.NoRawDataMode && format == specutil.FormatParquet
+	skippedZeroRowFiles := 0
 	rowLimit := opts.rowLimitOrDefault()
 	fragmentIDGenerator := NewFragmentIDGenerator(0)
 	var fragments []Fragment
 	for i, fi := range fileInfos {
+		if skipZeroRowParquet && rowCounts[i] == 0 {
+			skippedZeroRowFiles++
+			continue
+		}
+		if skipZeroRowParquet && rowCounts[i] > 0 {
+			const rowSuffixLen = len("#row=")
+			maxRowDigits := len(strconv.FormatInt(rowCounts[i]-1, 10))
+			if len(fi.FilePath) > common.SourceLocationMaxLength-rowSuffixLen-maxRowDigits {
+				return nil, merr.WrapErrParameterInvalidMsg(
+					"source location (path length %d bytes) exceeds the %d-byte field limit",
+					len(fi.FilePath),
+					common.SourceLocationMaxLength,
+				)
+			}
+		}
 		if isMilvusTableFormat(format) {
 			fragments = append(fragments, Fragment{
 				FragmentID: fragmentIDGenerator(),
@@ -274,13 +289,14 @@ func FetchFragmentsFromExternalSourceWithRange(
 		}
 		fragments = append(fragments, SplitFileToFragments(fi.FilePath, rowCounts[i], rowLimit, fi.Properties, fragmentIDGenerator)...)
 	}
-	if len(fragments) == 0 {
+	if len(fragments) == 0 && (!skipZeroRowParquet || skippedZeroRowFiles == 0) {
 		return nil, merr.WrapErrServiceInternalMsg("no data files in range [%d, %d)", fileIndexBegin, fileIndexEnd)
 	}
 
 	mlog.Info(ctx, "Created fragments from file range",
 		mlog.Int("totalFragments", len(fragments)),
 		mlog.Int("fileCount", len(fileInfos)),
+		mlog.Int("skippedZeroRowFiles", skippedZeroRowFiles),
 		mlog.Int64("fileIndexBegin", fileIndexBegin),
 		mlog.Int64("fileIndexEnd", fileIndexEnd))
 

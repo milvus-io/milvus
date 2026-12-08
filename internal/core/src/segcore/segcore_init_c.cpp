@@ -46,6 +46,11 @@ SegcoreSetChunkRows(const int64_t value) {
 }
 
 extern "C" void
+SegcoreSetMaxOutputSize(int64_t bytes) {
+    SegcoreConfig::set_max_output_size(bytes);
+}
+
+extern "C" void
 SegcoreSetEnableInterminSegmentIndex(const bool value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
