@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"sort"
 
 	"github.com/samber/lo"
 	"go.uber.org/zap"
@@ -391,6 +392,8 @@ func (s *Server) TransferSegment(ctx context.Context, req *querypb.TransferSegme
 	}
 
 	replicas := s.meta.GetByNode(ctx, req.GetSourceNodeID())
+	var blockedReplicas []int64
+	var lastErr error
 	for _, replica := range replicas {
 		// when no dst node specified, default to use all other nodes in same
 		dstNodeSet := typeutil.NewUniqueSet()
@@ -438,9 +441,18 @@ func (s *Server) TransferSegment(ctx context.Context, req *querypb.TransferSegme
 		err := s.balanceSegments(ctx, replica.GetCollectionID(), replica, srcNode, dstNodeSet.Collect(), toBalance.Collect(), false, req.GetCopyMode())
 		if err != nil {
 			msg := "failed to balance segments"
-			log.Warn(msg, zap.Error(err))
-			return merr.Status(merr.Wrapf(err, "%s", msg)), nil
+			log.Warn(msg, zap.Int64("replicaID", replica.GetID()), zap.Error(err))
+			if !req.GetTransferAll() {
+				return merr.Status(merr.Wrapf(err, "%s", msg)), nil
+			}
+			blockedReplicas = append(blockedReplicas, replica.GetID())
+			lastErr = err
+			continue
 		}
+	}
+	if len(blockedReplicas) > 0 {
+		sort.Slice(blockedReplicas, func(i, j int) bool { return blockedReplicas[i] < blockedReplicas[j] })
+		return merr.Status(merr.Wrapf(lastErr, "failed to balance segments for replicas %v", blockedReplicas)), nil
 	}
 	return merr.Success(), nil
 }
@@ -470,6 +482,8 @@ func (s *Server) TransferChannel(ctx context.Context, req *querypb.TransferChann
 	}
 
 	replicas := s.meta.GetByNode(ctx, req.GetSourceNodeID())
+	var blockedReplicas []int64
+	var lastErr error
 	for _, replica := range replicas {
 		// when no dst node specified, default to use all other nodes in same
 		dstNodeSet := typeutil.NewUniqueSet()
@@ -512,9 +526,18 @@ func (s *Server) TransferChannel(ctx context.Context, req *querypb.TransferChann
 		err := s.balanceChannels(ctx, replica.GetCollectionID(), replica, srcNode, dstNodeSet.Collect(), toBalance.Collect(), false, req.GetCopyMode())
 		if err != nil {
 			msg := "failed to balance channels"
-			log.Warn(msg, zap.Error(err))
-			return merr.Status(merr.Wrapf(err, "%s", msg)), nil
+			log.Warn(msg, zap.Int64("replicaID", replica.GetID()), zap.Error(err))
+			if !req.GetTransferAll() {
+				return merr.Status(merr.Wrapf(err, "%s", msg)), nil
+			}
+			blockedReplicas = append(blockedReplicas, replica.GetID())
+			lastErr = err
+			continue
 		}
+	}
+	if len(blockedReplicas) > 0 {
+		sort.Slice(blockedReplicas, func(i, j int) bool { return blockedReplicas[i] < blockedReplicas[j] })
+		return merr.Status(merr.Wrapf(lastErr, "failed to balance channels for replicas %v", blockedReplicas)), nil
 	}
 	return merr.Success(), nil
 }

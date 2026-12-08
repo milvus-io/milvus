@@ -19,7 +19,9 @@ package querycoordv2
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -977,6 +979,236 @@ func (suite *OpsServiceSuite) TestTransferChannel() {
 	})
 	suite.NoError(err)
 	suite.True(merr.Ok(resp))
+}
+
+func (suite *OpsServiceSuite) setupPenalizedTransferTarget(ctx context.Context) {
+	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for _, node := range []int64{1, 2} {
+		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   node,
+			Address:  "localhost",
+			Hostname: "localhost",
+		}))
+	}
+	suite.meta.Put(ctx, utils.CreateTestReplica(1, 1, []int64{1, 2}))
+	suite.meta.PutCollection(ctx, utils.CreateTestCollection(1, 1), utils.CreateTestPartition(1, 1))
+	channel := &datapb.VchannelInfo{CollectionID: 1, ChannelName: "channel-1"}
+	segment := &datapb.SegmentInfo{
+		ID:            10,
+		CollectionID:  1,
+		PartitionID:   1,
+		InsertChannel: "channel-1",
+		NumOfRows:     1,
+	}
+	suite.broker.EXPECT().GetRecoveryInfoV2(mock.Anything, int64(1)).
+		Return([]*datapb.VchannelInfo{channel}, []*datapb.SegmentInfo{segment}, nil).Maybe()
+	suite.targetMgr.UpdateCollectionNextTarget(ctx, 1)
+	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, 1)
+	suite.dist.SegmentDistManager.Update(1,
+		&meta.Segment{SegmentInfo: segment, Node: 1},
+		&meta.Segment{SegmentInfo: &datapb.SegmentInfo{
+			ID:            11,
+			CollectionID:  1,
+			PartitionID:   1,
+			InsertChannel: "channel-1",
+			NumOfRows:     1,
+		}, Node: 1},
+	)
+	suite.dist.ChannelDistManager.Update(1,
+		&meta.DmChannel{VchannelInfo: channel, Node: 1},
+		&meta.DmChannel{VchannelInfo: &datapb.VchannelInfo{CollectionID: 1, ChannelName: "channel-untracked"}, Node: 1},
+	)
+
+	suite.nodeMgr.MarkResourceExhaustion(2, time.Minute)
+	policyFactory := assign.NewAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	policyFactoryMock := mockey.Mock(assign.GetGlobalAssignPolicyFactory).Return(policyFactory).Build()
+	balancerFactory := balance.NewBalancerFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	balancerFactoryMock := mockey.Mock(balance.GetGlobalBalancerFactory).Return(balancerFactory).Build()
+	suite.T().Cleanup(func() {
+		balancerFactoryMock.UnPatch()
+		policyFactoryMock.UnPatch()
+	})
+}
+
+func (suite *OpsServiceSuite) TestTransferSegmentRejectsPenalizedTarget() {
+	ctx := context.Background()
+	suite.setupPenalizedTransferTarget(ctx)
+
+	resp, err := suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		SegmentID:    10,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		SegmentID:    11,
+	})
+	suite.Require().NoError(err)
+	suite.True(merr.Ok(resp))
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+}
+
+func (suite *OpsServiceSuite) TestTransferChannelRejectsPenalizedTarget() {
+	ctx := context.Background()
+	suite.setupPenalizedTransferTarget(ctx)
+
+	resp, err := suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		ChannelName:  "channel-1",
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+
+	resp, err = suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TargetNodeID: 2,
+		ChannelName:  "channel-untracked",
+	})
+	suite.Require().NoError(err)
+	suite.True(merr.Ok(resp))
+	suite.taskScheduler.AssertNotCalled(suite.T(), "Add", mock.Anything)
+}
+
+func (suite *OpsServiceSuite) setupMultiReplicaTransferWithPartialPenalty(ctx context.Context) {
+	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for _, node := range []int64{1, 2, 3, 4} {
+		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			NodeID:   node,
+			Address:  "localhost",
+			Hostname: "localhost",
+		}))
+	}
+
+	replicas := []struct {
+		replicaID    int64
+		collectionID int64
+		peerNode     int64
+		segmentID    int64
+		channelName  string
+	}{
+		{101, 1, 2, 1001, "ch-1"},
+		{102, 2, 3, 1002, "ch-2"},
+		{103, 3, 4, 1003, "ch-3"},
+	}
+
+	var segs []*meta.Segment
+	var chs []*meta.DmChannel
+	for _, r := range replicas {
+		suite.meta.Put(ctx, utils.CreateTestReplica(r.replicaID, r.collectionID, []int64{1, r.peerNode}))
+		suite.meta.PutCollection(ctx, utils.CreateTestCollection(r.collectionID, 1), utils.CreateTestPartition(r.collectionID, r.collectionID))
+		segs = append(segs, &meta.Segment{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:            r.segmentID,
+				CollectionID:  r.collectionID,
+				PartitionID:   r.collectionID,
+				InsertChannel: r.channelName,
+				NumOfRows:     1,
+			},
+			Node: 1,
+		})
+		chs = append(chs, &meta.DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{
+				CollectionID: r.collectionID,
+				ChannelName:  r.channelName,
+			},
+			Node: 1,
+		})
+	}
+	suite.dist.SegmentDistManager.Update(1, segs...)
+	suite.dist.ChannelDistManager.Update(1, chs...)
+
+	suite.nodeMgr.MarkResourceExhaustion(2, time.Minute)
+	suite.nodeMgr.MarkResourceExhaustion(4, time.Minute)
+
+	suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).
+		Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
+	suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
+
+	policyFactory := assign.NewAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	policyFactoryMock := mockey.Mock(assign.GetGlobalAssignPolicyFactory).Return(policyFactory).Build()
+	balancerFactory := balance.NewBalancerFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
+	balancerFactoryMock := mockey.Mock(balance.GetGlobalBalancerFactory).Return(balancerFactory).Build()
+	suite.T().Cleanup(func() {
+		balancerFactoryMock.UnPatch()
+		policyFactoryMock.UnPatch()
+	})
+}
+
+func (suite *OpsServiceSuite) TestTransferSegmentContinuesAcrossReplicasWhenOneBlocked() {
+	ctx := context.Background()
+	suite.setupMultiReplicaTransferWithPartialPenalty(ctx)
+
+	var enqueued []task.Task
+	suite.taskScheduler.EXPECT().Add(mock.Anything).RunAndReturn(func(t task.Task) error {
+		enqueued = append(enqueued, t)
+		return nil
+	}).Once()
+
+	resp, err := suite.server.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.Contains(resp.GetReason(), "[101 103]")
+	suite.NotContains(resp.GetReason(), "102")
+	suite.Require().Len(enqueued, 1)
+	suite.Equal(int64(102), enqueued[0].ReplicaID())
+	suite.Equal(int64(3), enqueued[0].Actions()[0].Node())
+	suite.Equal(int64(1), enqueued[0].Actions()[1].Node())
+	suite.taskScheduler.AssertExpectations(suite.T())
+}
+
+func (suite *OpsServiceSuite) TestTransferChannelContinuesAcrossReplicasWhenOneBlocked() {
+	ctx := context.Background()
+	suite.setupMultiReplicaTransferWithPartialPenalty(ctx)
+
+	var enqueued []task.Task
+	suite.taskScheduler.EXPECT().Add(mock.Anything).RunAndReturn(func(t task.Task) error {
+		enqueued = append(enqueued, t)
+		return nil
+	}).Once()
+
+	resp, err := suite.server.TransferChannel(ctx, &querypb.TransferChannelRequest{
+		SourceNodeID: 1,
+		TransferAll:  true,
+		ToAllNodes:   true,
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrServiceUnavailable)
+	suite.Contains(resp.GetReason(), "[101 103]")
+	suite.NotContains(resp.GetReason(), "102")
+	suite.Require().Len(enqueued, 1)
+	suite.Equal(int64(102), enqueued[0].ReplicaID())
+	suite.Equal(int64(3), enqueued[0].Actions()[0].Node())
+	suite.Equal(int64(1), enqueued[0].Actions()[1].Node())
+	suite.taskScheduler.AssertExpectations(suite.T())
 }
 
 func TestOpsService(t *testing.T) {
