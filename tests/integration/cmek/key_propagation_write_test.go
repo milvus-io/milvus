@@ -269,10 +269,6 @@ func importStageStarted(tasks map[int64]propagationImportTask) bool {
 // Completed task cleanup can erase the worker identity before the test polls.
 // In that case check the cipher operation on an eligible process, without
 // claiming an exact task-to-process association or cold-node coverage.
-func (s *propagationImportSuite) assertStageRegistration(tasks map[int64]propagationImportTask, eligible []int64, ezID, collectionID int64) {
-	s.assertStageNativeCipherOperation(tasks, eligible, ezID, collectionID, "register")
-}
-
 func (s *propagationImportSuite) assertStageNativeCipherOperation(tasks map[int64]propagationImportTask, eligible []int64, ezID, collectionID int64, operation string) {
 	nodes := make(map[int64]bool)
 	for _, task := range tasks {
@@ -518,12 +514,12 @@ func (s *propagationImportSuite) TestBackup() {
 			if blocked != nil {
 				s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "write_keyset")
 				if stage == "import" && s.protocol == 3 {
-					s.fixture.assertRegistration(s.T(), nodeID, s.ezID, collectionID)
+					s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "read_keyset")
 				}
 			} else {
 				s.assertStageNativeCipherOperation(completed, stageNodes, s.ezID, collectionID, "write_keyset")
 				if stage == "import" && s.protocol == 3 {
-					s.assertStageRegistration(completed, stageNodes, s.ezID, collectionID)
+					s.assertStageNativeCipherOperation(completed, stageNodes, s.ezID, collectionID, "read_keyset")
 				}
 			}
 		}
