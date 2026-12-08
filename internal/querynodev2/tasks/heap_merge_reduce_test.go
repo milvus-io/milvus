@@ -21,6 +21,7 @@ package tasks
 import (
 	"container/heap"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
