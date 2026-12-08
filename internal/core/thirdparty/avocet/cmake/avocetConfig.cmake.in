@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(milvus-common CONFIG REQUIRED)
+find_dependency(re2 CONFIG REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET avocet::aio)
+    find_library(AVOCET_AIO_LIBRARY NAMES aio REQUIRED)
+    add_library(avocet::aio UNKNOWN IMPORTED)
+    set_target_properties(avocet::aio PROPERTIES
+        IMPORTED_LOCATION "${AVOCET_AIO_LIBRARY}")
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/avocetTargets.cmake")
+check_required_components(avocet)

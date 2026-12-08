@@ -1,0 +1,180 @@
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -25,6 +25,7 @@
+ #include <cstddef>
+ #include <exception>
+ #include <flat_hash_map/flat_hash_map.hpp>
++#include <limits>
+ #include <memory>
+ #include <numeric>
+ #include <optional>
+@@ -61,6 +62,18 @@
+ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+  public:
+     static constexpr bool supports_fallible_release = true;
++
++    /** @brief Owned slot/cell storage plus Translator::metadata_bytes().
++     * Excludes payloads, allocator/control-block overhead, separately allocated slot
++     * metrics and in-flight load/pin state. Immutable after construction; no lock
++     * or resource reservation is needed. Overflow saturates.
++     */
++    uint64_t
++    MetadataBytes() const noexcept {
++        const auto slot_bytes = sizeof(CacheSlot) + uint64_t{cells_.size()} * sizeof(CacheCell) +
++                                uint64_t{cells_.capacity()} * sizeof(std::unique_ptr<CacheCell>);
++        return slot_bytes + std::min(translator_->metadata_bytes(), std::numeric_limits<uint64_t>::max() - slot_bytes);
++    }
+ 
+     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
+     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,
+diff --git a/include/cachinglayer/Translator.h b/include/cachinglayer/Translator.h
+--- a/include/cachinglayer/Translator.h
++++ b/include/cachinglayer/Translator.h
+@@ -13,6 +13,7 @@
+ 
+ #include <folly/coro/Task.h>
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -69,6 +70,15 @@
+  public:
+     using value_type = CellT;
+ 
++    // Bytes owned by the concrete translator, including its object and Meta storage.
++    // Exclude cell payloads, loading scratch and shared resources charged by another owner.
++    // Overrides must be allocation-free, thread-safe and stable while owned by a CacheSlot.
++    // Zero preserves existing translators' accounting until they opt in.
++    virtual uint64_t
++    metadata_bytes() const noexcept {
++        return 0;
++    }
++
+     virtual size_t
+     num_cells() const = 0;
+     virtual cid_t
+diff --git a/test/test_cachinglayer/test_cache_slot.cpp b/test/test_cachinglayer/test_cache_slot.cpp
+--- a/test/test_cachinglayer/test_cache_slot.cpp
++++ b/test/test_cachinglayer/test_cache_slot.cpp
+@@ -11,6 +11,7 @@
+ #include <chrono>
+ #include <functional>
+ #include <future>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <random>
+@@ -483,6 +484,78 @@
+         dlist_.reset();
+     }
+ };
++
++TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
++    using Slot = CacheSlot<TestCell>;
++    const auto metadata = cache_slot_->MetadataBytes();
++    EXPECT_GT(metadata, sizeof(Slot) + NUM_UNIQUE_CIDS * sizeof(ListNode));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    {
++        auto pins = cache_slot_->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
++        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
++        EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
++    }
++    EXPECT_TRUE(cache_slot_->ManualEvictAll());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
++}
++
++TEST_F(CacheSlotTest, MetadataBytesIncludeTranslatorWithoutChargingPayloadBudget) {
++    class MetadataTranslator : public MockTranslator {
++     public:
++        using MockTranslator::MockTranslator;
++
++        uint64_t
++        metadata_bytes() const noexcept override {
++            return sizeof(*this) + extra_metadata.capacity();
++        }
++
++        std::vector<char> extra_metadata = std::vector<char>(4096);
++    };
++    auto translator =
++        std::make_unique<MetadataTranslator>(cell_sizes_, uid_to_cid_map_, "metadata", StorageType::MEMORY);
++    const auto translator_bytes = translator->metadata_bytes();
++    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist_.get(), true, true, false,
++                                                      std::chrono::milliseconds(100000), std::chrono::milliseconds(0));
++    EXPECT_EQ(translator_->metadata_bytes(), 0);
++    const auto expected = cache_slot_->MetadataBytes() + translator_bytes;
++    EXPECT_EQ(slot->MetadataBytes(), expected);
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    {
++        auto pins = slot->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
++        EXPECT_EQ(slot->MetadataBytes(), expected);
++        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
++    }
++    EXPECT_TRUE(slot->ManualEvictAll());
++    EXPECT_EQ(slot->MetadataBytes(), expected);
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, MetadataBytesSupportEmptySlot) {
++    using Slot = CacheSlot<TestCell>;
++    auto empty = std::make_shared<Slot>(
++        std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{},
++                                         std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
++        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++    EXPECT_EQ(empty->MetadataBytes(), sizeof(Slot));
++}
++
++TEST_F(CacheSlotTest, MetadataBytesSaturateWhenTranslatorReportsMaximum) {
++    class SaturatedTranslator : public MockTranslator {
++     public:
++        using MockTranslator::MockTranslator;
++
++        uint64_t
++        metadata_bytes() const noexcept override {
++            return std::numeric_limits<uint64_t>::max();
++        }
++    };
++    auto slot = std::make_shared<CacheSlot<TestCell>>(
++        std::make_unique<SaturatedTranslator>(cell_sizes_, uid_to_cid_map_, "saturated", StorageType::MEMORY),
++        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++    EXPECT_EQ(slot->MetadataBytes(), std::numeric_limits<uint64_t>::max());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
+ 
+ TEST_F(CacheSlotTest, Initialization) {
+     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
+diff --git a/docs/design-docs/20260723-loading-overhead-management-and-accounting.md b/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
+--- a/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
++++ b/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
+@@ -205,6 +205,29 @@
+ 
+ When migrating from the old pair, move temporary allocations to private overhead unless their entire lifetime is covered by the configured runtime limiter. For example, a complete bitmap sidecar retained while constructing the index is private; download scratch held only under a global admission lease can be shared. Changing this common interface does not classify downstream Milvus allocations automatically.
+ 
++### Slot metadata owned outside loaded cells
++
++`slot.MetadataBytes()` reports the constructed slot object, per-cell management
++objects, actual pointer-array capacity and `translator.metadata_bytes()`.
++The total saturates at `UINT64_MAX` on overflow. There is no pre-construction estimate
++or separate admission for this metadata.
++
++`Translator::metadata_bytes()` defaults to zero so existing subclasses retain their
++accounting behavior. Overrides include the concrete translator object and exclusively
++owned dynamic metadata. Inline `Meta` storage is already part of the object size;
++separately allocated Meta storage and its owned dynamic allocations also count.
++Shared resources belong to their accounting owner. Overrides must not allocate or
++throw, must support concurrent calls, and must remain stable while owned by a slot.
++The slot total excludes cell payloads, loading scratch, allocator/shared-pointer
++overhead, separately allocated slot metrics or in-flight load/pin state.
++
++Metadata reporting does not reserve or charge resources. Small management objects
++are reported without separate admission; large metadata should be stored as payload
++in a separate CacheSlot so normal loading, accounting and eviction apply. Do not
++include those separately cached payloads again in the translator's metadata size.
++Adding the virtual translator method requires consumers to rebuild with matching
++headers and library; it preserves source, not binary, compatibility.
++
+ ### 4.2 Group Creation
+ 
+ A Group is explicitly created by the Policy owner through Manager/DList before any CacheSlot registers membership:

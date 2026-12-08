@@ -1,0 +1,238 @@
+From 7081d9e68313a389e1c01822392c99316236a703 Mon Sep 17 00:00:00 2001
+From: Shawn Wang <shawn.wang@zilliz.com>
+Date: Sun, 15 Nov 2026 21:14:48 +0000
+Subject: [PATCH] fix: report local output stream write and close failures
+
+Check open, write, tell and explicit close before reporting success. Preserve typed file errors, reject oversized writes before memory access, and route fd copies through checked writes while accepting short reads and retrying EINTR. Keep successful close idempotent and destruction best effort.
+
+Five regressions fail on the old implementation. All 344 common tests pass in Release and ASan/UBSan with leak detection, including real /dev/full write and buffered-close failures, short reads, invalid fd, early EOF and closed streams. EINTR is inspected but not fault-injected; no fsync durability guarantee is added.
+
+Signed-off-by: Shawn Wang <shawn.wang@zilliz.com>
+---
+ include/filemanager/impl/LocalOutputStream.h |  2 +
+ src/filemanager/impl/LocalOutputStream.cpp   | 47 +++++++---
+ test/StreamTest.cpp                          | 92 ++++++++++++++++++++
+ 3 files changed, 131 insertions(+), 10 deletions(-)
+
+diff --git a/include/filemanager/impl/LocalOutputStream.h b/include/filemanager/impl/LocalOutputStream.h
+index be6db2b..59d3af2 100644
+--- a/include/filemanager/impl/LocalOutputStream.h
++++ b/include/filemanager/impl/LocalOutputStream.h
+@@ -26,6 +26,8 @@ class LocalOutputStream : public OutputStream {
+     size_t
+     Write(int fd, size_t size) override;
+ 
++    // Explicit close reports buffered write failures; destruction is best effort.
++    // Successful close is idempotent. A failed output must not be published/reused.
+     void
+     Close() override;
+ 
+diff --git a/src/filemanager/impl/LocalOutputStream.cpp b/src/filemanager/impl/LocalOutputStream.cpp
+index 4c69c05..319dd18 100644
+--- a/src/filemanager/impl/LocalOutputStream.cpp
++++ b/src/filemanager/impl/LocalOutputStream.cpp
+@@ -3,14 +3,18 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cerrno>
++#include <limits>
+ #include <vector>
+ 
++#include "common/EasyAssert.h"
++
+ namespace milvus {
+ 
+ LocalOutputStream::LocalOutputStream(const std::string& filename) : filename_(filename) {
+     stream_.open(filename_, std::ios::binary | std::ios::out);
+     if (!stream_.is_open()) {
+-        throw std::runtime_error("Failed to open file: " + filename_);
++        throw SegcoreError(FileOpenFailed, "Failed to open output file: " + filename_);
+     }
+ }
+ 
+@@ -20,18 +24,36 @@ LocalOutputStream::~LocalOutputStream() {
+ 
+ size_t
+ LocalOutputStream::Tell() const {
+-    return stream_.tellp();
++    const auto position = stream_.tellp();
++    if (position < 0) {
++        throw SegcoreError(FileWriteFailed, "Failed to tell output position: " + filename_);
++    }
++    return static_cast<size_t>(position);
+ }
+ 
+ size_t
+ LocalOutputStream::Write(const void* ptr, size_t size) {
+-    stream_.write(static_cast<const char*>(ptr), size);
++    if (size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
++        throw SegcoreError(Unsupported, "Output write exceeds streamsize: " + filename_);
++    }
++    if (!stream_.is_open() || !stream_) {
++        throw SegcoreError(FileWriteFailed, "Output stream is closed or failed: " + filename_);
++    }
++    stream_.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(size));
++    if (!stream_) {
++        throw SegcoreError(FileWriteFailed, "Failed to write output file: " + filename_);
++    }
+     return size;
+ }
+ 
+ void
+ LocalOutputStream::Close() {
+-    stream_.close();
++    if (stream_.is_open()) {
++        stream_.close();
++    }
++    if (!stream_) {
++        throw SegcoreError(FileWriteFailed, "Failed to close output file: " + filename_);
++    }
+ }
+ 
+ size_t
+@@ -44,13 +66,18 @@ LocalOutputStream::Write(int fd, size_t size) {
+ 
+     while (remain_size > 0) {
+         size_t write_size = std::min(remain_size, buffer_size);
+-        size_t read_size = ::read(fd, buffer.data(), write_size);
+-        if (read_size != write_size) {
+-            throw std::runtime_error("Read from fd " + std::to_string(fd) + " failed");
++        const auto read_size = ::read(fd, buffer.data(), write_size);
++        if (read_size < 0 && errno == EINTR) {
++            continue;
++        }
++        if (read_size <= 0) {
++            throw SegcoreError(FileReadFailed, "Read from fd " + std::to_string(fd) +
++                                                   (read_size == 0 ? " reached EOF during copy" : " failed"));
+         }
+-        stream_.write(buffer.data(), write_size);
+-        total_write_size += write_size;
+-        remain_size -= write_size;
++        const auto count = static_cast<size_t>(read_size);
++        Write(buffer.data(), count);
++        total_write_size += count;
++        remain_size -= count;
+     }
+ 
+     return total_write_size;
+diff --git a/test/StreamTest.cpp b/test/StreamTest.cpp
+index aee353e..1a09c4c 100644
+--- a/test/StreamTest.cpp
++++ b/test/StreamTest.cpp
+@@ -1,6 +1,11 @@
+ #include <gtest/gtest.h>
+ 
+ #include <algorithm>
++#include <limits>
++#include <memory>
++#ifdef __linux__
++#include <sys/socket.h>
++#endif
+ #include <cstdio>
+ #include <cstring>
+ #include <fstream>
+@@ -10,6 +15,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "common/EasyAssert.h"
+ #include "filemanager/impl/LocalFileManager.h"
+ #include "filemanager/impl/LocalInputStream.h"
+ #include "filemanager/impl/LocalOutputStream.h"
+@@ -136,6 +142,92 @@ TEST_F(StreamTest, LocalOutputStream_InvalidPath) {
+     EXPECT_THROW(LocalOutputStream("/nonexistent/path/file.bin"), std::runtime_error);
+ }
+ 
++namespace {
++template <class Action>
++void
++ExpectStreamError(Action&& action, ErrorCode code) {
++    try {
++        action();
++        FAIL() << "stream operation unexpectedly succeeded";
++    } catch (const SegcoreError& error) {
++        EXPECT_EQ(error.get_error_code(), code);
++    }
++}
++}  // namespace
++
++TEST_F(StreamTest, LocalOutputStream_TypedOpenAndClosedFailures) {
++    ExpectStreamError([&] { LocalOutputStream out(temp_file_ + "/missing"); }, FileOpenFailed);
++    LocalOutputStream out(temp_file_);
++    EXPECT_EQ(out.Write("", 0), 0);
++    out.Close();
++    EXPECT_NO_THROW(out.Close());
++    ExpectStreamError([&] { out.Tell(); }, FileWriteFailed);
++    ExpectStreamError([&] { out.Write("x", 1); }, FileWriteFailed);
++}
++
++TEST_F(StreamTest, LocalOutputStream_ReadFailureAndOversizedWrite) {
++    LocalOutputStream out(temp_file_);
++    ExpectStreamError([&] { out.Write(-1, 10); }, FileReadFailed);
++    ExpectStreamError([&] { out.Write("", std::numeric_limits<size_t>::max()); }, Unsupported);
++    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
++    ASSERT_TRUE(input);
++    ASSERT_EQ(std::fwrite("abc", 1, 3, input.get()), 3);
++    std::rewind(input.get());
++    ExpectStreamError([&] { out.Write(fileno(input.get()), 4); }, FileReadFailed);
++    out.Close();
++}
++
++#ifdef __linux__
++TEST_F(StreamTest, LocalOutputStream_DeviceFullReportsWriteAndClose) {
++    LocalOutputStream buffered("/dev/full");
++    EXPECT_EQ(buffered.Write("x", 1), 1);
++    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
++    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
++    LocalOutputStream direct("/dev/full");
++    const auto data = GenerateTestData(65536);
++    ExpectStreamError([&] { direct.Write(data.data(), data.size()); }, FileWriteFailed);
++    ExpectStreamError([&] { direct.Tell(); }, FileWriteFailed);
++    ExpectStreamError([&] { direct.Close(); }, FileWriteFailed);
++    // Destructor remains safe after failed explicit close and during unwinding.
++    EXPECT_THROW(([] {
++                     LocalOutputStream out("/dev/full");
++                     out.Write("x", 1);
++                     throw std::runtime_error("unwind");
++                 }()),
++                 std::runtime_error);
++}
++
++TEST_F(StreamTest, LocalOutputStream_FdCopyUsesCheckedWrites) {
++    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
++    ASSERT_TRUE(input);
++    const auto data = GenerateTestData(65536);
++    ASSERT_EQ(std::fwrite(data.data(), 1, data.size(), input.get()), data.size());
++    std::rewind(input.get());
++    LocalOutputStream out("/dev/full");
++    ExpectStreamError([&] { out.Write(fileno(input.get()), data.size()); }, FileWriteFailed);
++}
++
++TEST_F(StreamTest, LocalOutputStream_FdCopyAcceptsShortReads) {
++    struct Sockets {
++        int fd[2]{-1, -1};
++        ~Sockets() {
++            for (auto f : fd)
++                if (f >= 0)
++                    ::close(f);
++        }
++    } sockets;
++    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets.fd), 0);
++    ASSERT_EQ(::write(sockets.fd[0], "abc", 3), 3);
++    ASSERT_EQ(::write(sockets.fd[0], "defg", 4), 4);
++    LocalOutputStream out(temp_file_);
++    EXPECT_EQ(out.Write(sockets.fd[1], 7), 7);
++    EXPECT_EQ(out.Tell(), 7);
++    out.Close();
++    std::ifstream file(temp_file_, std::ios::binary);
++    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}), "abcdefg");
++}
++#endif
++
+ // ============================================================================
+ // LocalInputStream Tests
+ // ============================================================================
+-- 
+2.34.1
+

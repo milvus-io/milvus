@@ -1,0 +1,2 @@
+# Preserve immutable unified-diff context and trailing separators.
+patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

@@ -1,0 +1,1384 @@
+diff --git a/README.md b/README.md
+index 98bbe68..ff3a312 100644
+--- a/README.md
++++ b/README.md
+@@ -8,6 +8,9 @@ Milvus Common is a core component library that serves as a bridge between Milvus
+ 
+ ### Caching Layer
+ 
++[Already-loaded cache pins](docs/cache-warm-pin.md) describes immediate pin
++results, cold-load behavior and verification limits.
++
+ ### Common Utilities
+ - `Monitor`: Metrics collection and monitoring
+ 
+diff --git a/docs/cache-cell-reclamation.md b/docs/cache-cell-reclamation.md
+new file mode 100644
+index 0000000..9b0dc02
+--- /dev/null
++++ b/docs/cache-cell-reclamation.md
+@@ -0,0 +1,29 @@
++# Fallible cache-cell reclamation
++
++A cell may own sparse-file pages that cannot always be reclaimed. Destroying its
++wrapper does not prove those pages were freed. Refunding the cell's resource
++charge after a failed release can admit new loads beyond the cache budget.
++
++A CellT may implement `bool TryRelease() noexcept`. CacheSlot calls this only
++while the cell is unpinned and locked for manual or automatic eviction:
++
++- `true` permits immediate destruction and refund of CellByteSize. Destruction
++  must be safe after successful release.
++- `false` retains the cell, its state and its resource charge. Later eviction
++  attempts may retry. A failed operation must not expose invalid payload bytes;
++  a cell whose release can partially invalidate data must reject subsequent use.
++- Types without this method keep their existing destruction behavior.
++
++The hook runs under cache locks. It must not call back into pinning, reservation
++or eviction APIs, and must not throw. Final slot destruction is not vetoable and
++continues to rely on CellT's destructor and resource-owner lifetime for cleanup.
++
++DList counts only successful reclamations. If one candidate refuses release, it
++tries later candidates. Partial progress is possible when a later release fails;
++reservation and limit-change callers recheck actual usage instead of assuming
++that a nonzero eviction met the requested target. A failed limit decrease keeps
++the previous limit, although successful reclamations remain effective.
++
++Tests cover manual refusal and retry, automatic admission refusal, partial
++reclamation, alternate victims, and a failed limit decrease. Existing cache
++pinning, load-failure, cancellation and resource-estimation tests remain enabled.
+diff --git a/docs/cache-pin-admission-timeout.md b/docs/cache-pin-admission-timeout.md
+new file mode 100644
+index 0000000..f466b8d
+--- /dev/null
++++ b/docs/cache-pin-admission-timeout.md
+@@ -0,0 +1,33 @@
++# Per-call admission timeout for asynchronous pins
++
++Avocet can retain one entry's pins while another entry awaits cache resources.
++With the host's infinite resource-wait default, that batch can wait for its own
++pins indefinitely. Do not change the global policy or cancel shared reads with
++one request's context.
++
++`CacheSlot::PinCells` now accepts the same optional admission timeout as
++`PinCellsDirect`. Omission preserves the slot setting. Zero rejects unavailable
++resources with the existing `InsufficientResource` error. The value controls only
++new loads claimed by this call; it is not an I/O deadline and does not override
++an existing shared load. Ready pins, lazy cold work and lifetime handling stay
++on their existing paths. No new error category or stored state is introduced.
++
++Validation (2026-11-23): first add the optional argument without consuming it.
++Two behavioral tests fail: zero override still queues and positive override
++still fails immediately. The omitted-override control passes. Forwarding the
++selected value makes all 218 cachinglayer tests pass (7.719 s). The three new
++tests also pass 30 shuffled repetitions. Tests verify queue presence, exact
++resource error, release/retry, ready pins preventing eviction and zero remaining
++loaded/loading charges. The initial test asserted manual eviction despite a
++concurrent automatic eviction; corrected before the final RED run, without
++changing the queue/result assertions.
++
++Evidence: ~/.cache/avocet-evidence/avocet-batch-admission-fix/common-red2.xml,
++common-green.xml and common-repeat.log. Builds use Ninja at 16 jobs and the
++Milvus pinned dependencies. Runtime library selection explicitly prepends the
++new common build; an initial launch using the old Conan library was rejected
++by a missing SyncPoint symbol and does not count as a behavioral test.
++
++Milvus integration and the new Conan package are separate validation steps;
++this common commit alone does not fix Avocet's call site. No sanitizer run or
++production latency improvement is claimed for this change.
+diff --git a/docs/cache-warm-pin.md b/docs/cache-warm-pin.md
+new file mode 100644
+index 0000000..c6b52e3
+--- /dev/null
++++ b/docs/cache-warm-pin.md
+@@ -0,0 +1,89 @@
++# Already-loaded cache pins
++
++Already-loaded evictable cells should not require executor dispatch merely
++to acquire a pin. The cache hit path can return a ready future while retaining
++the cell under its eviction lock. Missing or mixed requests still use the
++existing deferred load path, preserving resource admission and scheduling.
++This avoids unnecessary coroutine and executor work for cache hits without
++changing the lifetime or release requirements of the returned pins.
++
++Implement the smallest safe hit path without changing cold-load scheduling:
++
++1. Add tests requiring already-loaded PinCells results to be ready immediately,
++   retain the slot/pins, and release pins when an unconsumed future is dropped.
++   A mixed loaded/missing request must still start no I/O before being driven;
++   abandoning it must not leave a cell in LOADING or retain speculative pins.
++2. Add an internal ListNode operation that checks loaded state and pins under
++   the same lock as eviction. Share the existing loaded pin/freeze operation.
++   A miss must not claim a load or create a waiting promise.
++3. Try this operation for all resolved cells in PinCells. Return the existing
++   CellAccessor through a ready future on success; release partial pins and keep
++   the existing deferred coroutine on a miss. Preserve hit metrics and usage
++   accounting; allocation/accounting failures must release acquired pins.
++4. Run focused tests, the complete caching-layer suite, sanitizer checks and
++   the isolated probe. Then update Avocet's pinned dependency. Verify that its
++   already-ready combined result needs no executor submission. Cold reads must
++   retain the executor, concurrent entry loads and failure draining.
++
++Do not use IsCached followed by pinning: eviction can occur between those steps.
++Do not use Folly's viaInlineUnsafe with the host pool from an arbitrary query
++thread: it requires the caller to already run on that executor.
++No new resident cache, borrowed unpinned pointer or per-index executor is needed.
++
++## Verification
++
++- RED: `/tmp/avocet-warm-pin-red.log` has two failing loaded-future tests
++  (`isReady()` is false); the mixed lazy-load test already passes. The final
++  tests also exercise each possible missing cell, independently of resolved-ID
++  iteration order, and a translator accounting exception after acquiring pins.
++- Release: 214 caching-layer tests pass in 7.597 seconds, including concurrent
++  access with eviction, shared loads/failures, retry, resource admission and
++  reclamation failure. Logs/XML: `/tmp/avocet-warm-pin-common-full.log` and `.xml`.
++- ASan/UBSan with leak detection and halt-on-error: the same 214 tests pass in
++  8.542 seconds. Logs/XML: `/tmp/avocet-warm-pin-sanitize.log` and `.xml`.
++  This is not a ThreadSanitizer run. Pressure/error-injection cases still emit
++  reservation/eviction diagnostics; passing tests do not establish warning-free
++  admission behavior under every concurrent schedule.
++- The first GREEN invocation mistakenly selected the older Conan shared library
++  through LD_LIBRARY_PATH and failed with an undefined `try_pin_loaded` symbol.
++  The corrected run puts the new build directory first, checks ldd, and passes.
++  The new header must be packaged with the matching library; the old library
++  cannot satisfy this added symbol. No Conan cache files were edited.
++- Changed-line clang-format-15 and `git diff --check` pass.
++
++The probe compiles the unchanged Avocet `cached_storage.cpp` against the new
++common headers/library, linking the remaining existing native objects. It does
++not alter Avocet's collectAll/via/get path. `paired.py` alternates old/new binaries
++for three process pairs, five 20,000-operation batches per mode and process;
++all operations check the returned byte. ldd verifies each library selection.
++`paired.json` retains all measurements. Fifteen-batch wall-time medians:
++
++| Prepare mode | Before us | After us | Executor submissions per call, before / after |
++| --- | ---: | ---: | ---: |
++| No executor | 4.07617 | 1.18631 | 0 / 0 |
++| Two-worker executor | 37.82590 | 0.939193 | 2 / 0 |
++
++Thus no extra Avocet ready-result branch is necessary: its existing combination
++of ready futures already avoids scheduling. These numbers measure a warmed,
++evictable memory cell, not complete search, cold I/O, mmap or concurrent throughput.
++Process-wide CPU accounting in the probe includes other threads and shows startup
++noise; it is not attributed to individual queries.
++
++perf remains denied by perf_event_paranoid=4. gperftools produced CPU samples,
++but `go tool pprof` did not yield reliable C++ function attribution; diagnostic
++stacks showed its DWARF symbol reader consuming time. Only the two owned pprof
++analysis processes were terminated with SIGQUIT to record those stacks. Timing
++and exact executor-submission counts, rather than those incomplete reports,
++support the scheduling finding.
++
++Call-site inspection finds Milvus scalar/vector Readers, chunked columns,
++Vortex groups and sealed-segment callers immediately drive PinCells through
++SemiInlineGet; Avocet collects the futures before driving them. Loaded pins now
++become effective when PinCells returns, including before an unconsumed future
++is destroyed. Missing-cell loads remain lazy. The owning accessor retains the
++slot, and failed allocation/accounting releases acquired pins through RAII;
++the accounting failure is explicitly injected, allocator exhaustion is traced
++through the local vector/shared-pointer ownership rather than fault-injected.
++
++Milvus's pinned Conan recipe and real Reader validation have not been updated
++by this common-library change. They remain required integration work.
+diff --git a/docs/design-docs/20260723-loading-overhead-management-and-accounting.md b/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
+index 34ea673962..1a0cf4538e 100644
+--- a/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
++++ b/docs/design-docs/20260723-loading-overhead-management-and-accounting.md
+@@ -205,6 +205,30 @@ All estimates must be non-negative and conservative from successful reservation
+ 
+ When migrating from the old pair, move temporary allocations to private overhead unless their entire lifetime is covered by the configured runtime limiter. For example, a complete bitmap sidecar retained while constructing the index is private; download scratch held only under a global admission lease can be shared. Changing this common interface does not classify downstream Milvus allocations automatically.
+ 
++### Slot metadata owned outside loaded cells
++
++`slot.MetadataBytes()` reports the constructed slot object, per-cell management
++objects, actual pointer-array capacity and `translator.metadata_bytes()`.
++The total saturates at `UINT64_MAX` on overflow. There is no pre-construction estimate
++or separate admission for this metadata.
++
++`Translator::metadata_bytes()` defaults to zero so existing subclasses retain their
++accounting behavior. Overrides include the concrete translator object and exclusively
++owned dynamic metadata. Inline `Meta` storage is already part of the object size;
++separately allocated Meta storage and its owned dynamic allocations also count.
++Shared resources belong to their accounting owner. Overrides must not allocate or
++throw, must support concurrent calls, and must remain stable while owned by a slot.
++The slot total excludes cell payloads, loading scratch, allocator/shared-pointer
++overhead, separately allocated slot metrics or in-flight load/pin state.
++
++Metadata reporting does not reserve or charge resources. Small management objects
++are reported without separate admission; large metadata should be stored as payload
++in a separate CacheSlot so normal loading, accounting and eviction apply. Do not
++include those separately cached payloads again in the translator's metadata size.
++Adding the virtual translator method requires consumers to rebuild with matching
++headers and library; it preserves source, not binary, compatibility.
++
++
+ ### 4.2 Group Creation
+ 
+ A Group is explicitly created by the Policy owner through Manager/DList before any CacheSlot registers membership:
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+index bb3b3e620a..9c4dfe1b9d 100644
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -25,6 +25,7 @@
+ #include <cstddef>
+ #include <exception>
+ #include <flat_hash_map/flat_hash_map.hpp>
++#include <limits>
+ #include <memory>
+ #include <numeric>
+ #include <optional>
+@@ -52,10 +53,28 @@ class CellAccessor;
+  * Pin and warmup tasks retain the slot and own their ID arguments before starting.
+  * The caller keeps the borrowed OpContext and DList alive until completion.
+  * Returned accessors retain the slot and prevent eviction of their pinned cells.
++ * CellT may provide bool TryRelease() noexcept for fallible reclamation. False
++ * retains the cell and its charge; true permits destruction. The hook must be
++ * retryable after failure and make subsequent destruction safe after success.
++ * Final slot destruction still relies on CellT's destructor to clean up.
+  */
+ template <typename CellT>
+ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+  public:
++    static constexpr bool supports_fallible_release = true;
++
++    /** @brief Owned slot/cell storage plus Translator::metadata_bytes().
++     * Excludes payloads, allocator/control-block overhead, separately allocated slot
++     * metrics and in-flight load/pin state. Immutable after construction; no lock
++     * or resource reservation is needed. Overflow saturates.
++     */
++    uint64_t
++    MetadataBytes() const noexcept {
++        const auto slot_bytes = sizeof(CacheSlot) + uint64_t{cells_.size()} * sizeof(CacheCell) +
++                                uint64_t{cells_.capacity()} * sizeof(std::unique_ptr<CacheCell>);
++        return slot_bytes + std::min(translator_->metadata_bytes(), std::numeric_limits<uint64_t>::max() - slot_bytes);
++    }
++
+     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
+     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,
+                   "CellT must have a CellByteSize() method that returns a ResourceUsage "
+@@ -159,16 +178,26 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+     }
+ 
+     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
+-    /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
++    /// Loaded cells return ready pins; missing cells load only when the future is driven.
++    /// ctx is borrowed until completion.
++    /// timeout_override controls resource admission for loads claimed by this call only;
++    /// it does not time out I/O or change an existing shared load. Omitted uses the slot default.
+     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
+-    PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
++    PinCells(OpContext* ctx, const std::vector<uid_t>& uids,
++             std::optional<std::chrono::milliseconds> timeout_override = std::nullopt) {
+         if (skip_pin_.load(std::memory_order_acquire)) {
+             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
+                                                          std::vector<internal::ListNode::NodePin>());
+         }
+         return folly::makeSemiFutureWith([&] {
+             RecordAccessEvent();
+-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
++            auto cids = ResolveCellIds(uids);
++            if (auto pins = TryPinLoadedCells(ctx, cids)) {
++                return folly::makeSemiFuture(std::move(pins));
++            }
++            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids),
++                                timeout_override.value_or(loading_timeout_))
++                .semi();
+         });
+     }
+ 
+@@ -296,6 +325,34 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+  private:
+     friend class CellAccessor<CellT>;
+ 
++    // Pin loaded cells under their eviction locks, or release partial pins on a miss.
++    std::shared_ptr<CellAccessor<CellT>>
++    TryPinLoadedCells(OpContext* ctx, const std::vector<cid_t>& cids) {
++        for (const auto cid : cids) {
++            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
++                ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
++                          translator_->key());
++            }
++        }
++        std::vector<internal::ListNode::NodePin> pins;
++        pins.reserve(cids.size());
++        for (const auto cid : cids) {
++            auto pin = cells_[cid]->try_pin_loaded();
++            if (!pin) {
++                return nullptr;
++            }
++            pins.push_back(std::move(*pin));
++        }
++        for (const auto cid : cids) {
++            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
++                .Increment(cells_[cid]->local_storage_bytes());
++        }
++        if (ctx && storage_usage_tracking_enabled_) {
++            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
++        }
++        return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(pins));
++    }
++
+     // Normalize borrowed UIDs before creating a task so it only retains unique cell IDs.
+     [[nodiscard]] std::vector<cid_t>
+     ResolveCellIds(const std::vector<uid_t>& uids) const {
+@@ -522,10 +579,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+ 
+         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
+ 
+-        auto run_load_internal = [&]() -> folly::coro::Task<void> {
++        auto check_cancelled = [ctx] {
+             if (ctx && ctx->cancellation_token.isCancellationRequested()) {
+                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
+             }
++        };
++        auto run_load_internal = [&]() -> folly::coro::Task<void> {
++            check_cancelled();
+             start = std::chrono::steady_clock::now();
+             auto results = co_await translator_->get_cells_async(ctx, loading_cids);
+             auto latency =
+@@ -546,7 +606,15 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+ 
+         const auto essential_count = loading_cids.size();
+         loading_cids.insert(loading_cids.end(), bonus_cids.begin(), bonus_cids.end());
+-        auto usage = translator_->estimated_loading_usage(loading_cids);
++        check_cancelled();
++        const auto* async_estimator = dynamic_cast<const AsyncLoadingEstimator*>(translator_.get());
++        LoadingResourceUsage usage;
++        if (async_estimator) {
++            usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
++        } else {
++            usage = translator_->estimated_loading_usage(loading_cids);
++        }
++        check_cancelled();
+ 
+         // Zero-resource cells are charged by set_cell() after loading.
+         if (!usage.resident.AnyGTZero() && !usage.private_overhead.AnyGTZero() && !usage.shared_overhead.AnyGTZero()) {
+@@ -596,7 +664,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+                 "essential loading resource");
+             loading_cids.resize(essential_count);
+             // Batch peaks need not be additive, so estimate the actual retry request.
+-            usage = translator_->estimated_loading_usage(loading_cids);
++            check_cancelled();
++            if (async_estimator) {
++                usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
++            } else {
++                usage = translator_->estimated_loading_usage(loading_cids);
++            }
++            check_cancelled();
+             reservation =
+                 co_await dlist_->ReserveLoadingResourceWithTimeout(usage, loadingOverheadConfig(), timeout, ctx);
+             actual_dlist_reserve = reservation.reserved;
+@@ -727,6 +801,16 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+         }
+ 
+      protected:
++        bool
++        try_release() noexcept override {
++            if constexpr (requires(CellT& cell) { cell.TryRelease(); }) {
++                static_assert(std::is_same_v<decltype(std::declval<CellT&>().TryRelease()), bool>);
++                static_assert(noexcept(std::declval<CellT&>().TryRelease()));
++                return !cell_ || cell_->TryRelease();
++            }
++            return true;
++        }
++
+         void
+         clear_data() {
+             if (cell_) {
+diff --git a/include/cachinglayer/Translator.h b/include/cachinglayer/Translator.h
+index bed6b29b73..b483a6f3d7 100644
+--- a/include/cachinglayer/Translator.h
++++ b/include/cachinglayer/Translator.h
+@@ -13,6 +13,7 @@
+ 
+ #include <folly/coro/Task.h>
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -64,11 +65,40 @@ struct Meta {
+     }
+ };
+ 
++/** @brief Optional cold-load dependency estimation without changing Translator's vtable. */
++class AsyncLoadingEstimator {
++ public:
++    /**
++     * @brief Estimate a cold load after awaiting independently admitted dependencies.
++     * @param ctx Borrowed until completion; may be null.
++     * @param cids Borrowed requested batch; may be retried without bonus cells.
++     * @note No resources for this batch are reserved while awaiting this method.
++     * Do not load this batch's payload here or introduce cyclic cache dependencies.
++     * Overrides must support concurrent batches, drain issued work on failure, and
++     * keep the estimate valid through get_cells_async completion. Warmup uses the
++     * same path. A translator without this interface retains synchronous estimation.
++     */
++    virtual folly::coro::Task<LoadingResourceUsage>
++    estimated_loading_usage_async(OpContext* ctx, const std::vector<cid_t>& cids) const = 0;
++
++    virtual ~AsyncLoadingEstimator() = default;
++};
++
+ template <typename CellT>
+ class Translator {
+  public:
+     using value_type = CellT;
+ 
++    // Bytes owned by the concrete translator, including its object and Meta storage.
++    // Exclude cell payloads, loading scratch and shared resources charged by another owner.
++    // Overrides must be allocation-free, thread-safe and stable while owned by a CacheSlot.
++    // Zero preserves existing translators' accounting until they opt in.
++    virtual uint64_t
++    metadata_bytes() const noexcept {
++        return 0;
++    }
++
++
+     virtual size_t
+     num_cells() const = 0;
+     virtual cid_t
+diff --git a/include/cachinglayer/lrucache/DList.h b/include/cachinglayer/lrucache/DList.h
+index 291c819..aab5bc1 100644
+--- a/include/cachinglayer/lrucache/DList.h
++++ b/include/cachinglayer/lrucache/DList.h
+@@ -122,8 +122,8 @@ class DList : public std::enable_shared_from_this<DList> {
+         }
+     }
+ 
+-    // If after evicting all unpinned items, the used_resources_ is still larger than new_limit, false will be returned
+-    // and no eviction will be done.
++    // Returns false and preserves the limit if unpinned cells cannot reclaim enough.
++    // Successful reclamations remain effective even if another cell fails to release.
+     // Will throw if new_limit is negative.
+     bool
+     UpdateMaxLimit(const ResourceUsage& new_limit);
+@@ -332,7 +332,8 @@ class DList : public std::enable_shared_from_this<DList> {
+ 
+     // Try to evict some items so that the resources of evicted items are larger than expected_eviction.
+     // If we cannot achieve the goal, but we can evict min_eviction, we will still perform eviction.
+-    // If we cannot even evict min_eviction, nothing will be evicted and false will be returned.
++    // Returns zero if candidates cannot cover min_eviction. Reclamation failures
++    // can produce a smaller nonzero result; callers must recheck actual usage.
+     // Must be called under the lock of list_mtx_.
+     // Returns the logical amount of resources that are evicted. 0 means no eviction happened.
+     ResourceUsage
+diff --git a/include/cachinglayer/lrucache/ListNode.h b/include/cachinglayer/lrucache/ListNode.h
+index cf01313..4d48f9b 100644
+--- a/include/cachinglayer/lrucache/ListNode.h
++++ b/include/cachinglayer/lrucache/ListNode.h
+@@ -72,6 +72,11 @@ class ListNode {
+     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
+     pin();
+ 
++    // Atomically pin loaded data against eviction; a miss neither starts nor joins a load.
++    // The caller keeps this node alive until the returned pin is released.
++    std::optional<NodePin>
++    try_pin_loaded();
++
+     const ResourceUsage&
+     loaded_size() const;
+ 
+@@ -109,6 +114,13 @@ class ListNode {
+     enum class State { NOT_LOADED, LOADING, LOADED, CACHED };
+ 
+  protected:
++    // Called with the node locked and unpinned. Failure retains the node and
++    // its resource charge; success is immediately followed by unload().
++    virtual bool
++    try_release() noexcept {
++        return true;
++    }
++
+     // called by DList during eviction. must be called under the lock of mtx_.
+     // Made virtual for mock testing.
+     virtual void
+@@ -211,6 +223,10 @@ class ListNode {
+     void
+     unpin();
+ 
++    // Requires mtx_ and LOADED/CACHED state; freezes the first pin against eviction.
++    NodePin
++    pin_loaded();
++
+     // must be called under the lock of mtx_.
+     void
+     touch_to_dlist(bool update_evictable_size);
+diff --git a/include/common/OpContext.h b/include/common/OpContext.h
+--- a/include/common/OpContext.h
++++ b/include/common/OpContext.h
+@@ -16,11 +16,15 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "common/Tracer.h"
+ 
+ namespace milvus {
++
++using IndexSearchOptions = std::unordered_map<std::string, std::string>;
+ 
+ /**
+  * @brief Operation context for tracking operation-specific metadata and resources.
+@@ -107,6 +111,12 @@
+         return op_context != nullptr ? op_context->GetTraceSpan() : nullptr;
+     }
+ 
++    // Immutable request snapshot, assigned before execution and shared with
++    // per-worker contexts when needed. Index implementations interpret their own
++    // keys; no prefix filtering or query-state mutation belongs here. Null means
++    // no index search options. Never store this on a shared index/cache resource.
++    std::shared_ptr<const IndexSearchOptions> index_search_options;
++
+     OpContext() = default;
+     // Pass an existing OpContext's sequence ID to continue its operation, or omit it to start a new one.
+     OpContext(const folly::CancellationToken& cancellation_token,
+diff --git a/include/filemanager/impl/LocalOutputStream.h b/include/filemanager/impl/LocalOutputStream.h
+index be6db2b..59d3af2 100644
+--- a/include/filemanager/impl/LocalOutputStream.h
++++ b/include/filemanager/impl/LocalOutputStream.h
+@@ -26,6 +26,8 @@ class LocalOutputStream : public OutputStream {
+     size_t
+     Write(int fd, size_t size) override;
+ 
++    // Explicit close reports buffered write failures; destruction is best effort.
++    // Successful close is idempotent. A failed output must not be published/reused.
+     void
+     Close() override;
+ 
+diff --git a/src/cachinglayer/lrucache/DList.cpp b/src/cachinglayer/lrucache/DList.cpp
+index d1b9d41..535c263 100644
+--- a/src/cachinglayer/lrucache/DList.cpp
++++ b/src/cachinglayer/lrucache/DList.cpp
+@@ -485,8 +485,7 @@ DList::reserveResourceInternalWithOverhead(const LoadingResourceUsage& usage, co
+ std::pair<bool, ResourceUsage>
+ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void()> rollback) {
+     TEST_SYNC_POINT("DList::ReserveResourceInternal");
+-    const auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
+-    const auto required_resources = using_resources + size;
++    auto required_resources = total_loaded_size_.load() + total_loading_size_.load() + size;
+ 
+     // Combined logical and physical memory limit check
+     bool logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
+@@ -546,16 +545,15 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
+             return {false, {}};
+         }
+ 
+-        // Successful eviction freed at least min_eviction, so the logical quota is now sufficient.
+-        // Further rounds must use the newly read physical deficit, not the original logical deficit.
+-        logical_limit_exceeded = false;
++        required_resources = total_loaded_size_.load() + total_loading_size_.load() + size;
++        logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
+         if (physical_eviction_needed.AnyGTZero()) {
+             physical_eviction_needed = checkPhysicalMemoryLimit(size);
+             waiting_for_physical_memory_ |= physical_eviction_needed.AnyGTZero();
+         }
+     }
+ 
+-    if (physical_eviction_needed.AnyGTZero()) {
++    if (logical_limit_exceeded || physical_eviction_needed.AnyGTZero()) {
+         rollback();
+         return {false, {}};
+     }
+@@ -831,14 +829,40 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
+     }
+ 
+     cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
+-    for (auto* list_node : to_evict) {
+-        popItem(list_node);   // must succeed, otherwise the node is not in the list
+-        list_node->unload();  // NOTE: after unload(), the node's loaded_size() is reset to {0, 0} and state_ is reset
+-                              // to NOT_LOADED.
+-        // if this cell is evicted, loaded, pinned and unpinned within a single refresh window,
+-        // the cell should be inserted into the LRU list again.
++    ResourceUsage reclaimed;
++    auto release_node = [&](ListNode* list_node) {
++        if (!list_node->try_release()) {
++            return;
++        }
++        const auto size = list_node->loaded_size();
++        popItem(list_node);
++        list_node->unload();
++        reclaimed += size;
+         list_node->last_touch_ = std::chrono::steady_clock::now() - 2 * eviction_config_.cache_touch_window;
++    };
++    for (auto* list_node : to_evict) {
++        release_node(list_node);
++    }
++    // Failed candidates remain locked above. Try later victims without retrying
++    // those failures or blocking on a concurrently pinned node.
++    if (!reclaimed.CanHold(expected_eviction)) {
++        std::sort(to_evict.begin(), to_evict.end(), std::less<ListNode*>{});
++    }
++    for (auto* node = tail_; node && !reclaimed.CanHold(expected_eviction);) {
++        auto* next = node->next_;
++        if (std::binary_search(to_evict.begin(), to_evict.end(), node, std::less<ListNode*>{})) {
++            node = next;
++            continue;
++        }
++        std::unique_lock lock(node->mtx_, std::try_to_lock);
++        if (lock.owns_lock() && node->pin_count_ == 0 &&
++            ((reclaimed.memory_bytes < expected_eviction.memory_bytes && node->loaded_size().memory_bytes > 0) ||
++             (reclaimed.file_bytes < expected_eviction.file_bytes && node->loaded_size().file_bytes > 0))) {
++            release_node(node);
++        }
++        node = next;
+     }
++    size_to_evict = reclaimed;
+     // Refund logically evicted resources manually, waiting requests notification is left to caller.
+     total_loaded_size_ -= size_to_evict;
+     evictable_size_ -= size_to_evict;
+@@ -871,7 +895,7 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
+     {
+         std::unique_lock<std::mutex> list_lock(list_mtx_);
+         auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
+-        if (!new_limit.CanHold(using_resources)) {
++        while (!new_limit.CanHold(using_resources)) {
+             // positive means amount owed
+             auto deficit = using_resources - new_limit;
+             // deficit is the hard limit of eviction, if we cannot evict deficit, we give
+@@ -879,6 +903,7 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
+             if (!tryEvict(deficit, deficit).AnyGTZero()) {
+                 return false;
+             }
++            using_resources = total_loaded_size_.load() + total_loading_size_.load();
+         }
+         LOG_INFO("[MCL] UpdateMaxLimit: from {} to {}", max_resource_limit_.load().ToString(), new_limit.ToString());
+         max_resource_limit_ = new_limit;
+diff --git a/src/cachinglayer/lrucache/ListNode.cpp b/src/cachinglayer/lrucache/ListNode.cpp
+index 0f13eb3..188636c 100644
+--- a/src/cachinglayer/lrucache/ListNode.cpp
++++ b/src/cachinglayer/lrucache/ListNode.cpp
+@@ -28,7 +28,7 @@
+ namespace milvus::cachinglayer::internal {
+ 
+ ListNode::NodePin::NodePin(ListNode* node) : node_(node) {
+-    // The pin_count_ is incremented in ListNode::pin() before this constructor is called.
++    // The node increments pin_count_ before constructing a pin.
+ }
+ 
+ ListNode::NodePin::~NodePin() {
+@@ -62,11 +62,7 @@ bool
+ ListNode::manual_evict() {
+     std::unique_lock<std::shared_mutex> lock(mtx_);
+     switch (state_) {
+-        case State::CACHED: {
+-            // even if pin_count_ > 0, removeItem is still ok since it can be readded to dlist_ when pin_count_ == 0.
+-            dlist_->removeItem(this, loaded_size_);
+-            // fall through
+-        }
++        case State::CACHED:
+         case State::LOADED: {
+             if (pin_count_.load() > 0) {
+                 LOG_ERROR(
+@@ -76,6 +72,12 @@ ListNode::manual_evict() {
+                     key());
+                 return false;
+             }
++            if (!try_release()) {
++                return false;
++            }
++            if (state_ == State::CACHED) {
++                dlist_->removeItem(this, loaded_size_);
++            }
+             auto saved_loaded_size = loaded_size_;
+             unload();
+             lock.unlock();
+@@ -103,25 +105,36 @@ ListNode::is_loaded_or_cached() const {
+     return state_ == State::LOADED || state_ == State::CACHED;
+ }
+ 
++std::optional<ListNode::NodePin>
++ListNode::try_pin_loaded() {
++    std::shared_lock<std::shared_mutex> lock(mtx_);
++    if (state_ != State::LOADED && state_ != State::CACHED) {
++        return std::nullopt;
++    }
++    return pin_loaded();
++}
++
++ListNode::NodePin
++ListNode::pin_loaded() {
++    const auto old_pin_count = pin_count_.fetch_add(1);
++    if (state_ == State::CACHED && old_pin_count == 0) {
++        dlist_->freezeItem(this, loaded_size_);
++    }
++    return NodePin(this);
++}
++
+ std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
+ ListNode::pin() {
+     // must be called with lock acquired, and state must not be NOT_LOADED.
+     auto read_op = [this]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
+-        // pin the cell now so that we can avoid taking the lock again in deferValue.
+-        auto old_pin_count = pin_count_.fetch_add(1);
+         switch (state_) {
+-            case State::CACHED: {
+-                if (old_pin_count == 0) {
+-                    // node became inevictable, freeze it if it is in dlist
+-                    dlist_->freezeItem(this, loaded_size_);
+-                }
+-                // fall through
+-            }
++            case State::CACHED:
+             case State::LOADED: {
+-                auto p = NodePin(this);
+-                return std::make_pair(false, std::move(p));
++                return std::make_pair(false, pin_loaded());
+             }
+             case State::LOADING: {
++                // Pin now to avoid taking the lock again in deferValue.
++                pin_count_.fetch_add(1);
+                 auto p = NodePin(this);
+                 return std::make_pair(false, load_promise_->getSemiFuture().deferValue(
+                                                  [p = std::move(p)](auto&&) mutable { return std::move(p); }));
+diff --git a/src/filemanager/impl/LocalOutputStream.cpp b/src/filemanager/impl/LocalOutputStream.cpp
+index 4c69c05..319dd18 100644
+--- a/src/filemanager/impl/LocalOutputStream.cpp
++++ b/src/filemanager/impl/LocalOutputStream.cpp
+@@ -3,14 +3,18 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cerrno>
++#include <limits>
+ #include <vector>
+ 
++#include "common/EasyAssert.h"
++
+ namespace milvus {
+ 
+ LocalOutputStream::LocalOutputStream(const std::string& filename) : filename_(filename) {
+     stream_.open(filename_, std::ios::binary | std::ios::out);
+     if (!stream_.is_open()) {
+-        throw std::runtime_error("Failed to open file: " + filename_);
++        throw SegcoreError(FileOpenFailed, "Failed to open output file: " + filename_);
+     }
+ }
+ 
+@@ -20,18 +24,36 @@ LocalOutputStream::~LocalOutputStream() {
+ 
+ size_t
+ LocalOutputStream::Tell() const {
+-    return stream_.tellp();
++    const auto position = stream_.tellp();
++    if (position < 0) {
++        throw SegcoreError(FileWriteFailed, "Failed to tell output position: " + filename_);
++    }
++    return static_cast<size_t>(position);
+ }
+ 
+ size_t
+ LocalOutputStream::Write(const void* ptr, size_t size) {
+-    stream_.write(static_cast<const char*>(ptr), size);
++    if (size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
++        throw SegcoreError(Unsupported, "Output write exceeds streamsize: " + filename_);
++    }
++    if (!stream_.is_open() || !stream_) {
++        throw SegcoreError(FileWriteFailed, "Output stream is closed or failed: " + filename_);
++    }
++    stream_.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(size));
++    if (!stream_) {
++        throw SegcoreError(FileWriteFailed, "Failed to write output file: " + filename_);
++    }
+     return size;
+ }
+ 
+ void
+ LocalOutputStream::Close() {
+-    stream_.close();
++    if (stream_.is_open()) {
++        stream_.close();
++    }
++    if (!stream_) {
++        throw SegcoreError(FileWriteFailed, "Failed to close output file: " + filename_);
++    }
+ }
+ 
+ size_t
+@@ -44,13 +66,18 @@ LocalOutputStream::Write(int fd, size_t size) {
+ 
+     while (remain_size > 0) {
+         size_t write_size = std::min(remain_size, buffer_size);
+-        size_t read_size = ::read(fd, buffer.data(), write_size);
+-        if (read_size != write_size) {
+-            throw std::runtime_error("Read from fd " + std::to_string(fd) + " failed");
++        const auto read_size = ::read(fd, buffer.data(), write_size);
++        if (read_size < 0 && errno == EINTR) {
++            continue;
++        }
++        if (read_size <= 0) {
++            throw SegcoreError(FileReadFailed, "Read from fd " + std::to_string(fd) +
++                                                   (read_size == 0 ? " reached EOF during copy" : " failed"));
+         }
+-        stream_.write(buffer.data(), write_size);
+-        total_write_size += write_size;
+-        remain_size -= write_size;
++        const auto count = static_cast<size_t>(read_size);
++        Write(buffer.data(), count);
++        total_write_size += count;
++        remain_size -= count;
+     }
+ 
+     return total_write_size;
+diff --git a/test/StreamTest.cpp b/test/StreamTest.cpp
+index aee353e..1a09c4c 100644
+--- a/test/StreamTest.cpp
++++ b/test/StreamTest.cpp
+@@ -1,6 +1,11 @@
+ #include <gtest/gtest.h>
+ 
+ #include <algorithm>
++#include <limits>
++#include <memory>
++#ifdef __linux__
++#include <sys/socket.h>
++#endif
+ #include <cstdio>
+ #include <cstring>
+ #include <fstream>
+@@ -10,6 +15,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "common/EasyAssert.h"
+ #include "filemanager/impl/LocalFileManager.h"
+ #include "filemanager/impl/LocalInputStream.h"
+ #include "filemanager/impl/LocalOutputStream.h"
+@@ -136,6 +142,92 @@ TEST_F(StreamTest, LocalOutputStream_InvalidPath) {
+     EXPECT_THROW(LocalOutputStream("/nonexistent/path/file.bin"), std::runtime_error);
+ }
+ 
++namespace {
++template <class Action>
++void
++ExpectStreamError(Action&& action, ErrorCode code) {
++    try {
++        action();
++        FAIL() << "stream operation unexpectedly succeeded";
++    } catch (const SegcoreError& error) {
++        EXPECT_EQ(error.get_error_code(), code);
++    }
++}
++}  // namespace
++
++TEST_F(StreamTest, LocalOutputStream_TypedOpenAndClosedFailures) {
++    ExpectStreamError([&] { LocalOutputStream out(temp_file_ + "/missing"); }, FileOpenFailed);
++    LocalOutputStream out(temp_file_);
++    EXPECT_EQ(out.Write("", 0), 0);
++    out.Close();
++    EXPECT_NO_THROW(out.Close());
++    ExpectStreamError([&] { out.Tell(); }, FileWriteFailed);
++    ExpectStreamError([&] { out.Write("x", 1); }, FileWriteFailed);
++}
++
++TEST_F(StreamTest, LocalOutputStream_ReadFailureAndOversizedWrite) {
++    LocalOutputStream out(temp_file_);
++    ExpectStreamError([&] { out.Write(-1, 10); }, FileReadFailed);
++    ExpectStreamError([&] { out.Write("", std::numeric_limits<size_t>::max()); }, Unsupported);
++    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
++    ASSERT_TRUE(input);
++    ASSERT_EQ(std::fwrite("abc", 1, 3, input.get()), 3);
++    std::rewind(input.get());
++    ExpectStreamError([&] { out.Write(fileno(input.get()), 4); }, FileReadFailed);
++    out.Close();
++}
++
++#ifdef __linux__
++TEST_F(StreamTest, LocalOutputStream_DeviceFullReportsWriteAndClose) {
++    LocalOutputStream buffered("/dev/full");
++    EXPECT_EQ(buffered.Write("x", 1), 1);
++    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
++    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
++    LocalOutputStream direct("/dev/full");
++    const auto data = GenerateTestData(65536);
++    ExpectStreamError([&] { direct.Write(data.data(), data.size()); }, FileWriteFailed);
++    ExpectStreamError([&] { direct.Tell(); }, FileWriteFailed);
++    ExpectStreamError([&] { direct.Close(); }, FileWriteFailed);
++    // Destructor remains safe after failed explicit close and during unwinding.
++    EXPECT_THROW(([] {
++                     LocalOutputStream out("/dev/full");
++                     out.Write("x", 1);
++                     throw std::runtime_error("unwind");
++                 }()),
++                 std::runtime_error);
++}
++
++TEST_F(StreamTest, LocalOutputStream_FdCopyUsesCheckedWrites) {
++    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
++    ASSERT_TRUE(input);
++    const auto data = GenerateTestData(65536);
++    ASSERT_EQ(std::fwrite(data.data(), 1, data.size(), input.get()), data.size());
++    std::rewind(input.get());
++    LocalOutputStream out("/dev/full");
++    ExpectStreamError([&] { out.Write(fileno(input.get()), data.size()); }, FileWriteFailed);
++}
++
++TEST_F(StreamTest, LocalOutputStream_FdCopyAcceptsShortReads) {
++    struct Sockets {
++        int fd[2]{-1, -1};
++        ~Sockets() {
++            for (auto f : fd)
++                if (f >= 0)
++                    ::close(f);
++        }
++    } sockets;
++    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets.fd), 0);
++    ASSERT_EQ(::write(sockets.fd[0], "abc", 3), 3);
++    ASSERT_EQ(::write(sockets.fd[0], "defg", 4), 4);
++    LocalOutputStream out(temp_file_);
++    EXPECT_EQ(out.Write(sockets.fd[1], 7), 7);
++    EXPECT_EQ(out.Tell(), 7);
++    out.Close();
++    std::ifstream file(temp_file_, std::ios::binary);
++    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}), "abcdefg");
++}
++#endif
++
+ // ============================================================================
+ // LocalInputStream Tests
+ // ============================================================================
+diff --git a/test/test_cachinglayer/test_cache_slot.cpp b/test/test_cachinglayer/test_cache_slot.cpp
+index 4439bfdcb7..c8df1399c5 100644
+--- a/test/test_cachinglayer/test_cache_slot.cpp
++++ b/test/test_cachinglayer/test_cache_slot.cpp
+@@ -11,6 +11,7 @@
+ #include <chrono>
+ #include <functional>
+ #include <future>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <random>
+@@ -57,6 +58,12 @@ struct TestCell {
+     int data;
+     cid_t cid;
+     ResourceUsage size;
++    bool release_allowed = true;
++
++    bool
++    TryRelease() noexcept {
++        return release_allowed;
++    }
+ 
+     TestCell(int d, cid_t id, ResourceUsage s) : data(d), cid(id), size(s) {
+     }
+@@ -267,7 +274,7 @@ class MockTranslator : public Translator<TestCell> {
+     bool for_concurrent_test_ = false;
+ };
+ 
+-class BatchEstimateTranslator : public MockTranslator {
++class BatchEstimateTranslator : public MockTranslator, public AsyncLoadingEstimator {
+  public:
+     BatchEstimateTranslator()
+         : MockTranslator({{0, 10}, {1, 20}, {2, 100}}, {{0, 0}, {1, 1}, {2, 2}}, "batch_estimate",
+@@ -286,6 +293,13 @@ class BatchEstimateTranslator : public MockTranslator {
+         return usage;
+     }
+ 
++    folly::coro::Task<LoadingResourceUsage>
++    estimated_loading_usage_async(milvus::OpContext*, const std::vector<cid_t>& cids) const override {
++        async_estimated_batches.push_back(cids);
++        co_return estimated_loading_usage(cids);
++    }
++
++    mutable std::vector<std::vector<cid_t>> async_estimated_batches;
+     mutable std::vector<std::vector<cid_t>> estimated_batches;
+ };
+ 
+@@ -331,6 +345,7 @@ TEST_F(CacheSlotBatchEstimateTest, ReestimatesEssentialBatchAfterBonusReservatio
+         [&] { EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), (ResourceUsage{70, 10})); });
+     auto cell = slot->PinOneCellDirect(nullptr, 0);
+     EXPECT_EQ(translator->estimated_batches, (std::vector<std::vector<cid_t>>{{0, 2}, {0}}));
++    EXPECT_EQ(translator->async_estimated_batches, translator->estimated_batches);
+     EXPECT_EQ(translator->GetRequestedCids(), (std::vector<std::vector<cid_t>>{{0}}));
+     EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{10, 0}));
+@@ -478,10 +493,151 @@ class CacheSlotTest : public ::testing::Test {
+     }
+ };
+ 
++TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
++    using Slot = CacheSlot<TestCell>;
++    const auto metadata = cache_slot_->MetadataBytes();
++    EXPECT_GT(metadata, sizeof(Slot) + NUM_UNIQUE_CIDS * sizeof(ListNode));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    {
++        auto pins = cache_slot_->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
++        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
++        EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
++    }
++    EXPECT_TRUE(cache_slot_->ManualEvictAll());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
++}
++
++TEST_F(CacheSlotTest, MetadataBytesIncludeTranslatorWithoutChargingPayloadBudget) {
++    class MetadataTranslator : public MockTranslator {
++     public:
++        using MockTranslator::MockTranslator;
++
++        uint64_t
++        metadata_bytes() const noexcept override {
++            return sizeof(*this) + extra_metadata.capacity();
++        }
++
++        std::vector<char> extra_metadata = std::vector<char>(4096);
++    };
++    auto translator =
++        std::make_unique<MetadataTranslator>(cell_sizes_, uid_to_cid_map_, "metadata", StorageType::MEMORY);
++    const auto translator_bytes = translator->metadata_bytes();
++    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist_.get(), true, true, false,
++                                                      std::chrono::milliseconds(100000), std::chrono::milliseconds(0));
++    EXPECT_EQ(translator_->metadata_bytes(), 0);
++    const auto expected = cache_slot_->MetadataBytes() + translator_bytes;
++    EXPECT_EQ(slot->MetadataBytes(), expected);
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    {
++        auto pins = slot->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
++        EXPECT_EQ(slot->MetadataBytes(), expected);
++        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
++    }
++    EXPECT_TRUE(slot->ManualEvictAll());
++    EXPECT_EQ(slot->MetadataBytes(), expected);
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, MetadataBytesSupportEmptySlot) {
++    using Slot = CacheSlot<TestCell>;
++    auto empty = std::make_shared<Slot>(
++        std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{},
++                                         std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
++        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++    EXPECT_EQ(empty->MetadataBytes(), sizeof(Slot));
++}
++
++TEST_F(CacheSlotTest, MetadataBytesSaturateWhenTranslatorReportsMaximum) {
++    class SaturatedTranslator : public MockTranslator {
++     public:
++        using MockTranslator::MockTranslator;
++
++        uint64_t
++        metadata_bytes() const noexcept override {
++            return std::numeric_limits<uint64_t>::max();
++        }
++    };
++    auto slot = std::make_shared<CacheSlot<TestCell>>(
++        std::make_unique<SaturatedTranslator>(cell_sizes_, uid_to_cid_map_, "saturated", StorageType::MEMORY),
++        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++    EXPECT_EQ(slot->MetadataBytes(), std::numeric_limits<uint64_t>::max());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
+ TEST_F(CacheSlotTest, Initialization) {
+     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
+ }
+ 
++TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
++    cache_slot_->PinCellsDirect(nullptr, {10, 20});
++    const auto loads = translator_->GetCellsCallCount();
++    milvus::OpContext ctx;
++    {
++        auto ready = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
++        EXPECT_TRUE(ready.isReady());
++        EXPECT_FALSE(cache_slot_->ManualEvict(0));
++        EXPECT_FALSE(cache_slot_->ManualEvict(1));
++        EXPECT_EQ(translator_->GetCellsCallCount(), loads);
++        EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
++        EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
++    }
++    EXPECT_TRUE(cache_slot_->ManualEvict(0));
++    EXPECT_TRUE(cache_slot_->ManualEvict(1));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, LoadedFutureOwnsSlotUntilAccessorIsReleased) {
++    cache_slot_->PinCellsDirect(nullptr, {10});
++    std::weak_ptr<CacheSlot<TestCell>> weak = cache_slot_;
++    auto ready = cache_slot_->PinCells(nullptr, {10});
++    ASSERT_TRUE(ready.isReady());
++    cache_slot_.reset();
++    EXPECT_FALSE(weak.expired());
++    auto cells = std::move(ready).get();
++    EXPECT_EQ(cells->get_cell_of(10)->data, 0);
++    cells.reset();
++    EXPECT_TRUE(weak.expired());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, MixedFutureRemainsLazyAndDroppedPinsDoNotBlockRetry) {
++    // Exercise a miss before and after a hit, independent of resolved-ID iteration order.
++    for (cid_t missing : {0, 1}) {
++        cache_slot_->PinCellsDirect(nullptr, {10, 20});
++        ASSERT_TRUE(cache_slot_->ManualEvict(missing));
++        const auto loads = translator_->GetCellsCallCount();
++        {
++            auto deferred = cache_slot_->PinCells(nullptr, {10, 20});
++            EXPECT_FALSE(deferred.isReady());
++            EXPECT_EQ(translator_->GetCellsCallCount(), loads);
++            EXPECT_TRUE(cache_slot_->ManualEvict(1 - missing));
++            EXPECT_FALSE(cache_slot_->IsCached(missing));
++        }
++        auto cells = folly::coro::blockingWait(cache_slot_->PinCells(nullptr, {10, 20}));
++        EXPECT_EQ(cells->get_cell_of(10)->data, 0);
++        EXPECT_EQ(cells->get_cell_of(20)->data, 10);
++        EXPECT_EQ(translator_->GetCellsCallCount(), loads + 1);
++    }
++}
++
++TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
++    cache_slot_->PinCellsDirect(nullptr, {10, 20});
++    translator_->SetCellsStorageBytesThrowOnCid(1);
++    milvus::OpContext ctx;
++    auto failed = cache_slot_->PinCells(&ctx, {10, 20});
++    ASSERT_TRUE(failed.isReady());
++    EXPECT_THROW(std::move(failed).get(), std::runtime_error);
++    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
++    EXPECT_TRUE(cache_slot_->ManualEvict(0));
++    EXPECT_TRUE(cache_slot_->ManualEvict(1));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    translator_->SetCellsStorageBytesThrowOnCid(-1);
++    auto cells = folly::coro::blockingWait(cache_slot_->PinCells(&ctx, {10, 20}));
++    EXPECT_EQ(cells->get_cell_of(20)->data, 10);
++    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
++}
++
+ #ifdef __linux__
+ TEST_F(CacheSlotTest, LoadTaskAllocationFailureAllowsRetry) {
+     // Sweep coroutine-frame failures through direct, co_await and synchronous Future callers.
+@@ -596,6 +752,88 @@ class CoroutineCacheTest : public ::testing::Test {
+     }
+ };
+ 
++TEST_F(CoroutineCacheTest, AsyncEstimatePrecedesAdmissionAndCanRetry) {
++    class EstimatingTranslator : public MockTranslator, public AsyncLoadingEstimator {
++     public:
++        EstimatingTranslator(std::shared_ptr<CacheLoadGate> gate, DList* list)
++            : MockTranslator({{0, 100}}, {{0, 0}}, "async_estimate", StorageType::MEMORY),
++              gate(std::move(gate)),
++              list(list) {
++        }
++
++        folly::coro::Task<LoadingResourceUsage>
++        estimated_loading_usage_async(milvus::OpContext* ctx, const std::vector<cid_t>& cids) const override {
++            EXPECT_EQ(ctx->runtime_load_priority, 1);
++            EXPECT_EQ(cids, (std::vector<cid_t>{0}));
++            if (gate->calls.fetch_add(1) == 0)
++                gate->entered.set_value();
++            co_await gate->finish;
++            if (gate->fail)
++                throw std::runtime_error("estimate dependency failed");
++            co_return LoadingResourceUsage{{100, 0}, {300, 0}, {}};
++        }
++
++        std::vector<std::pair<cid_t, std::unique_ptr<TestCell>>>
++        get_cells(milvus::OpContext* ctx, const std::vector<cid_t>& cids) override {
++            ++loads;
++            EXPECT_EQ(DListTestFriend::get_loading_memory(*list), (ResourceUsage{400, 0}));
++            return MockTranslator::get_cells(ctx, cids);
++        }
++
++        std::shared_ptr<CacheLoadGate> gate;
++        DList* list;
++        std::atomic<int> loads{0};
++    };
++    for (const int outcome : {0, 1, 2}) {
++        SCOPED_TRACE(outcome);
++        auto gate = std::make_shared<CacheLoadGate>();
++        gate->fail = outcome == 1;
++        auto translator = std::make_unique<EstimatingTranslator>(gate, dlist.get());
++        auto* observed = translator.get();
++        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, true,
++                                                          std::chrono::seconds(5), std::chrono::seconds(5));
++        folly::CancellationSource cancellation;
++        milvus::OpContext ctx(cancellation.getToken());
++        ctx.runtime_load_priority = 1;
++        folly::CPUThreadPoolExecutor executor(1);
++        auto unblock = folly::makeGuard([gate] { gate->finish.post(); });
++        auto pending =
++            folly::coro::co_withExecutor(folly::getKeepAliveToken(&executor), AwaitPin(slot->PinCells(&ctx, {0})))
++                .start();
++        ASSERT_EQ(gate->started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
++        ExpectExecutorProgress(executor);
++        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++        EXPECT_EQ(observed->loads, 0);
++        if (outcome == 2)
++            cancellation.requestCancellation();
++        gate->finish.post();
++        if (outcome == 0) {
++            auto pin = std::move(pending).get();
++            EXPECT_NE(pin->get_cell_of(0), nullptr);
++        } else {
++            if (outcome == 1) {
++                EXPECT_THROW(std::move(pending).get(), std::runtime_error);
++            } else {
++                try {
++                    std::move(pending).get();
++                    FAIL() << "cancelled estimate must not load";
++                } catch (const milvus::SegcoreError& error) {
++                    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
++                }
++            }
++            EXPECT_EQ(observed->loads, 0);
++            EXPECT_FALSE(slot->IsCached(0));
++            gate->fail = false;
++            ctx.cancellation_token = {};
++            EXPECT_NE(folly::coro::blockingWait(slot->PinCells(&ctx, {0})), nullptr);
++            EXPECT_EQ(gate->calls, 2);
++        }
++        EXPECT_EQ(observed->loads, 1);
++        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++        EXPECT_TRUE(slot->ManualEvict(0));
++    }
++}
++
+ TEST_F(CoroutineCacheTest, LegacyTranslatorAsyncFallbackBorrowsInputs) {
+     class LegacyTranslator : public MockTranslator {
+      public:
+@@ -3498,3 +3736,143 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
+         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
+     }
+ }
++
++class CacheSlotReleaseTest : public ::testing::Test {
++ protected:
++    void
++    SetUp() override {
++        const ResourceUsage capacity{100, 0};
++        dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
++        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 40}, {1, 40}},
++                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
++                                                           "release_failure", StorageType::MEMORY);
++        slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
++                                                     std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++        auto first = slot->PinOneCellDirect(nullptr, 0);
++        cells[0] = first->get_cell_of(0);
++        first.reset();
++        auto second = slot->PinOneCellDirect(nullptr, 1);
++        cells[1] = second->get_cell_of(1);
++    }
++    bool
++    Reserve(int64_t bytes) {
++        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({bytes, 0}, std::chrono::milliseconds(0)));
++    }
++    std::shared_ptr<DList> dlist;
++    std::shared_ptr<CacheSlot<TestCell>> slot;
++    TestCell* cells[2];
++};
++
++TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
++    cells[0]->release_allowed = false;
++    ASSERT_FALSE(slot->ManualEvict(0));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
++    auto pin = slot->PinOneCellDirect(nullptr, 0);
++    EXPECT_EQ(pin->get_cell_of(0), cells[0]);
++    cells[0]->release_allowed = true;
++    pin.reset();
++    EXPECT_TRUE(slot->ManualEvict(0));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++}
++
++TEST_F(CacheSlotReleaseTest, AutomaticFailureCannotAdmitUnreclaimedBytes) {
++    cells[0]->release_allowed = false;
++    cells[1]->release_allowed = false;
++    EXPECT_FALSE(Reserve(80));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
++    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++}
++
++TEST_F(CacheSlotReleaseTest, PartialReclamationStillChecksAdmissionLimit) {
++    cells[0]->release_allowed = false;
++    ASSERT_FALSE(Reserve(90));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++    cells[0]->release_allowed = true;
++    ASSERT_TRUE(Reserve(90));
++    dlist->ReleaseLoadingResource({90, 0});
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
++}
++
++TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
++    cells[0]->release_allowed = false;
++    ASSERT_TRUE(Reserve(50));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
++    dlist->ReleaseLoadingResource({50, 0});
++}
++
++TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
++    cells[0]->release_allowed = false;
++    dlist->UpdateLowWatermark({0, 0});
++    dlist->UpdateHighWatermark({0, 0});
++    ASSERT_FALSE(dlist->UpdateMaxLimit({30, 0}));
++    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    cells[0]->release_allowed = true;
++    EXPECT_TRUE(dlist->UpdateMaxLimit({30, 0}));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
++}
++
++// Pinning another cell must let the caller choose resource waiting without changing the slot default.
++class CacheSlotAdmissionTimeoutTest : public ::testing::Test {
++ protected:
++    void
++    Check(std::chrono::milliseconds slot_timeout, std::optional<std::chrono::milliseconds> override_timeout,
++          bool expect_wait) {
++        const ResourceUsage capacity{100, 0};
++        auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
++        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 60}, {1, 60}},
++                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
++                                                           "admission_timeout", StorageType::MEMORY);
++        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
++                                                          slot_timeout, std::chrono::milliseconds(0));
++        auto held = slot->PinOneCellDirect(nullptr, 0);
++        auto pending = std::async(std::launch::async, [&] {
++            try {
++                auto pin = SemiInlineGet(slot->PinCells(nullptr, {1}, override_timeout));
++                return pin->get_cell_of(1)->cid == 1;
++            } catch (const milvus::SegcoreError& error) {
++                EXPECT_EQ(error.get_error_code(), milvus::InsufficientResource);
++                return false;
++            }
++        });
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
++        while (DListTestFriend::get_waiting_request_count(*dlist) == 0 &&
++               pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
++               std::chrono::steady_clock::now() < deadline) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        const bool queued = DListTestFriend::get_waiting_request_count(*dlist) != 0;
++        const bool completed = pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
++        // Release on both success and failure so a broken override cannot hang the test.
++        held.reset();
++        (void)slot->ManualEvict(0);
++        EXPECT_EQ(queued, expect_wait);
++        EXPECT_EQ(completed, !expect_wait);
++        EXPECT_EQ(pending.get(), expect_wait);
++        EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 0);
++        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++        auto retry = SemiInlineGet(slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0)));
++        EXPECT_EQ(retry->get_cell_of(1)->cid, 1);
++        auto warm = slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0));
++        EXPECT_TRUE(warm.isReady());
++        EXPECT_FALSE(slot->ManualEvict(1));
++        retry.reset();
++        warm = folly::SemiFuture<std::shared_ptr<CellAccessor<TestCell>>>::makeEmpty();
++        EXPECT_TRUE(slot->ManualEvict(1));
++        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
++    }
++};
++
++TEST_F(CacheSlotAdmissionTimeoutTest, ZeroOverrideRejectsInsteadOfWaiting) {
++    Check(std::chrono::milliseconds(-1), std::chrono::milliseconds(0), false);
++}
++
++TEST_F(CacheSlotAdmissionTimeoutTest, PositiveOverrideWaitsDespiteZeroDefault) {
++    Check(std::chrono::milliseconds(0), std::chrono::milliseconds(5000), true);
++}
++
++TEST_F(CacheSlotAdmissionTimeoutTest, OmittedOverridePreservesInfiniteWait) {
++    Check(std::chrono::milliseconds(-1), std::nullopt, true);
++}

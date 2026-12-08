@@ -1,0 +1,367 @@
+From 006b8cc6939671664a0bf0dad918d9135320ba4c Mon Sep 17 00:00:00 2001
+From: Shawn Wang <shawn.wang@zilliz.com>
+Date: Sun, 15 Nov 2026 17:58:59 +0000
+Subject: [PATCH] fix: retain cache charges when cell reclamation fails
+
+Add an optional retryable TryRelease hook before manual and automatic eviction. Keep failed cells charged, try alternate victims, and check actual usage before admitting loads or lowering limits.
+
+Verified: 339 common tests in Release and ASan/UBSan; Avocet memory/file cache fault injection against this source build. Package publication and host dependency update remain pending.
+Signed-off-by: Shawn Wang <shawn.wang@zilliz.com>
+---
+ docs/cache-cell-reclamation.md             | 29 ++++++++
+ include/cachinglayer/CacheSlot.h           | 16 +++++
+ include/cachinglayer/lrucache/DList.h      |  7 +-
+ include/cachinglayer/lrucache/ListNode.h   |  7 ++
+ src/cachinglayer/lrucache/DList.cpp        | 56 ++++++++++-----
+ src/cachinglayer/lrucache/ListNode.cpp     | 12 ++--
+ test/test_cachinglayer/test_cache_slot.cpp | 83 ++++++++++++++++++++++
+ 7 files changed, 184 insertions(+), 26 deletions(-)
+ create mode 100644 docs/cache-cell-reclamation.md
+
+diff --git a/docs/cache-cell-reclamation.md b/docs/cache-cell-reclamation.md
+new file mode 100644
+index 0000000..9b0dc02
+--- /dev/null
++++ b/docs/cache-cell-reclamation.md
+@@ -0,0 +1,29 @@
++# Fallible cache-cell reclamation
++
++A cell may own sparse-file pages that cannot always be reclaimed. Destroying its
++wrapper does not prove those pages were freed. Refunding the cell's resource
++charge after a failed release can admit new loads beyond the cache budget.
++
++A CellT may implement `bool TryRelease() noexcept`. CacheSlot calls this only
++while the cell is unpinned and locked for manual or automatic eviction:
++
++- `true` permits immediate destruction and refund of CellByteSize. Destruction
++  must be safe after successful release.
++- `false` retains the cell, its state and its resource charge. Later eviction
++  attempts may retry. A failed operation must not expose invalid payload bytes;
++  a cell whose release can partially invalidate data must reject subsequent use.
++- Types without this method keep their existing destruction behavior.
++
++The hook runs under cache locks. It must not call back into pinning, reservation
++or eviction APIs, and must not throw. Final slot destruction is not vetoable and
++continues to rely on CellT's destructor and resource-owner lifetime for cleanup.
++
++DList counts only successful reclamations. If one candidate refuses release, it
++tries later candidates. Partial progress is possible when a later release fails;
++reservation and limit-change callers recheck actual usage instead of assuming
++that a nonzero eviction met the requested target. A failed limit decrease keeps
++the previous limit, although successful reclamations remain effective.
++
++Tests cover manual refusal and retry, automatic admission refusal, partial
++reclamation, alternate victims, and a failed limit decrease. Existing cache
++pinning, load-failure, cancellation and resource-estimation tests remain enabled.
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+index 792e6d9..68ef2e9 100644
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -52,10 +52,16 @@ class CellAccessor;
+  * Pin and warmup tasks retain the slot and own their ID arguments before starting.
+  * The caller keeps the borrowed OpContext and DList alive until completion.
+  * Returned accessors retain the slot and prevent eviction of their pinned cells.
++ * CellT may provide bool TryRelease() noexcept for fallible reclamation. False
++ * retains the cell and its charge; true permits destruction. The hook must be
++ * retryable after failure and make subsequent destruction safe after success.
++ * Final slot destruction still relies on CellT's destructor to clean up.
+  */
+ template <typename CellT>
+ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+  public:
++    static constexpr bool supports_fallible_release = true;
++
+     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
+     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,
+                   "CellT must have a CellByteSize() method that returns a ResourceUsage "
+@@ -726,6 +732,16 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+         }
+ 
+      protected:
++        bool
++        try_release() noexcept override {
++            if constexpr (requires(CellT& cell) { cell.TryRelease(); }) {
++                static_assert(std::is_same_v<decltype(std::declval<CellT&>().TryRelease()), bool>);
++                static_assert(noexcept(std::declval<CellT&>().TryRelease()));
++                return !cell_ || cell_->TryRelease();
++            }
++            return true;
++        }
++
+         void
+         clear_data() {
+             if (cell_) {
+diff --git a/include/cachinglayer/lrucache/DList.h b/include/cachinglayer/lrucache/DList.h
+index d96da19..0376154 100644
+--- a/include/cachinglayer/lrucache/DList.h
++++ b/include/cachinglayer/lrucache/DList.h
+@@ -126,8 +126,8 @@ class DList : public std::enable_shared_from_this<DList> {
+         }
+     }
+ 
+-    // If after evicting all unpinned items, the used_resources_ is still larger than new_limit, false will be returned
+-    // and no eviction will be done.
++    // Returns false and preserves the limit if unpinned cells cannot reclaim enough.
++    // Successful reclamations remain effective even if another cell fails to release.
+     // Will throw if new_limit is negative.
+     bool
+     UpdateMaxLimit(const ResourceUsage& new_limit);
+@@ -335,7 +335,8 @@ class DList : public std::enable_shared_from_this<DList> {
+ 
+     // Try to evict some items so that the resources of evicted items are larger than expected_eviction.
+     // If we cannot achieve the goal, but we can evict min_eviction, we will still perform eviction.
+-    // If we cannot even evict min_eviction, nothing will be evicted and false will be returned.
++    // Returns zero if candidates cannot cover min_eviction. Reclamation failures
++    // can produce a smaller nonzero result; callers must recheck actual usage.
+     // Must be called under the lock of list_mtx_.
+     // Returns the logical amount of resources that are evicted. 0 means no eviction happened.
+     ResourceUsage
+diff --git a/include/cachinglayer/lrucache/ListNode.h b/include/cachinglayer/lrucache/ListNode.h
+index cf01313..1b50be3 100644
+--- a/include/cachinglayer/lrucache/ListNode.h
++++ b/include/cachinglayer/lrucache/ListNode.h
+@@ -109,6 +109,13 @@ class ListNode {
+     enum class State { NOT_LOADED, LOADING, LOADED, CACHED };
+ 
+  protected:
++    // Called with the node locked and unpinned. Failure retains the node and
++    // its resource charge; success is immediately followed by unload().
++    virtual bool
++    try_release() noexcept {
++        return true;
++    }
++
+     // called by DList during eviction. must be called under the lock of mtx_.
+     // Made virtual for mock testing.
+     virtual void
+diff --git a/src/cachinglayer/lrucache/DList.cpp b/src/cachinglayer/lrucache/DList.cpp
+index 290a57b..b945e40 100644
+--- a/src/cachinglayer/lrucache/DList.cpp
++++ b/src/cachinglayer/lrucache/DList.cpp
+@@ -455,8 +455,7 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
+     auto physical_eviction_needed = checkPhysicalMemoryLimit(size);
+ 
+     // If either limit is exceeded, attempt unified eviction
+-    // we attempt eviction based on logical limit once, but multiple times on physical limit
+-    // because physical eviction may not be accurate.
++    // Reclamation can fail for individual cells, so recheck both limits after each pass.
+     while (logical_limit_exceeded || physical_eviction_needed.AnyGTZero()) {
+         ResourceUsage eviction_target;
+         ResourceUsage min_eviction;
+@@ -501,18 +500,12 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
+             return {false, {}};
+         }
+ 
+-        using_resources -= evicted_size;
+-        // logical limit is accurate, thus we can guarantee after one successful eviction, logical limit is satisfied.
++        using_resources = total_loaded_size_.load() + total_loading_size_.load();
+         required_resources = using_resources + size;
+         logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
+ 
+-        if (!physical_eviction_needed.AnyGTZero()) {
+-            // we only need to evict for logical limit and we have succeeded.
+-            break;
+-        }
+-
+-        if (physical_eviction_needed = checkPhysicalMemoryLimit(size); !physical_eviction_needed.AnyGTZero()) {
+-            // if after eviction we no longer need to evict, we can break.
++        physical_eviction_needed = checkPhysicalMemoryLimit(size);
++        if (!logical_limit_exceeded && !physical_eviction_needed.AnyGTZero()) {
+             break;
+         }
+         // else perform another round of eviction.
+@@ -717,14 +710,40 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
+     }
+ 
+     cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
+-    for (auto* list_node : to_evict) {
+-        popItem(list_node);   // must succeed, otherwise the node is not in the list
+-        list_node->unload();  // NOTE: after unload(), the node's loaded_size() is reset to {0, 0} and state_ is reset
+-                              // to NOT_LOADED.
+-        // if this cell is evicted, loaded, pinned and unpinned within a single refresh window,
+-        // the cell should be inserted into the LRU list again.
++    ResourceUsage reclaimed;
++    auto release_node = [&](ListNode* list_node) {
++        if (!list_node->try_release()) {
++            return;
++        }
++        const auto size = list_node->loaded_size();
++        popItem(list_node);
++        list_node->unload();
++        reclaimed += size;
+         list_node->last_touch_ = std::chrono::steady_clock::now() - 2 * eviction_config_.cache_touch_window;
++    };
++    for (auto* list_node : to_evict) {
++        release_node(list_node);
++    }
++    // Failed candidates remain locked above. Try later victims without retrying
++    // those failures or blocking on a concurrently pinned node.
++    if (!reclaimed.CanHold(expected_eviction)) {
++        std::sort(to_evict.begin(), to_evict.end(), std::less<ListNode*>{});
++    }
++    for (auto* node = tail_; node && !reclaimed.CanHold(expected_eviction);) {
++        auto* next = node->next_;
++        if (std::binary_search(to_evict.begin(), to_evict.end(), node, std::less<ListNode*>{})) {
++            node = next;
++            continue;
++        }
++        std::unique_lock lock(node->mtx_, std::try_to_lock);
++        if (lock.owns_lock() && node->pin_count_ == 0 &&
++            ((reclaimed.memory_bytes < expected_eviction.memory_bytes && node->loaded_size().memory_bytes > 0) ||
++             (reclaimed.file_bytes < expected_eviction.file_bytes && node->loaded_size().file_bytes > 0))) {
++            release_node(node);
++        }
++        node = next;
+     }
++    size_to_evict = reclaimed;
+     // Refund logically evicted resources manually, waiting requests notification is left to caller.
+     total_loaded_size_ -= size_to_evict;
+     evictable_size_ -= size_to_evict;
+@@ -759,7 +778,7 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
+     {
+         std::unique_lock<std::mutex> list_lock(list_mtx_);
+         auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
+-        if (!new_limit.CanHold(using_resources)) {
++        while (!new_limit.CanHold(using_resources)) {
+             // positive means amount owed
+             auto deficit = using_resources - new_limit;
+             // deficit is the hard limit of eviction, if we cannot evict deficit, we give
+@@ -767,6 +786,7 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
+             if (!tryEvict(deficit, deficit).AnyGTZero()) {
+                 return false;
+             }
++            using_resources = total_loaded_size_.load() + total_loading_size_.load();
+         }
+         LOG_INFO("[MCL] UpdateMaxLimit: from {} to {}", max_resource_limit_.load().ToString(), new_limit.ToString());
+         max_resource_limit_ = new_limit;
+diff --git a/src/cachinglayer/lrucache/ListNode.cpp b/src/cachinglayer/lrucache/ListNode.cpp
+index 0f13eb3..811677d 100644
+--- a/src/cachinglayer/lrucache/ListNode.cpp
++++ b/src/cachinglayer/lrucache/ListNode.cpp
+@@ -62,11 +62,7 @@ bool
+ ListNode::manual_evict() {
+     std::unique_lock<std::shared_mutex> lock(mtx_);
+     switch (state_) {
+-        case State::CACHED: {
+-            // even if pin_count_ > 0, removeItem is still ok since it can be readded to dlist_ when pin_count_ == 0.
+-            dlist_->removeItem(this, loaded_size_);
+-            // fall through
+-        }
++        case State::CACHED:
+         case State::LOADED: {
+             if (pin_count_.load() > 0) {
+                 LOG_ERROR(
+@@ -76,6 +72,12 @@ ListNode::manual_evict() {
+                     key());
+                 return false;
+             }
++            if (!try_release()) {
++                return false;
++            }
++            if (state_ == State::CACHED) {
++                dlist_->removeItem(this, loaded_size_);
++            }
+             auto saved_loaded_size = loaded_size_;
+             unload();
+             lock.unlock();
+diff --git a/test/test_cachinglayer/test_cache_slot.cpp b/test/test_cachinglayer/test_cache_slot.cpp
+index 359bb42..0f92d9e 100644
+--- a/test/test_cachinglayer/test_cache_slot.cpp
++++ b/test/test_cachinglayer/test_cache_slot.cpp
+@@ -57,6 +57,12 @@ struct TestCell {
+     int data;
+     cid_t cid;
+     ResourceUsage size;
++    bool release_allowed = true;
++
++    bool
++    TryRelease() noexcept {
++        return release_allowed;
++    }
+ 
+     TestCell(int d, cid_t id, ResourceUsage s) : data(d), cid(id), size(s) {
+     }
+@@ -3454,3 +3460,80 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
+         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
+     }
+ }
++
++class CacheSlotReleaseTest : public ::testing::Test {
++ protected:
++    void
++    SetUp() override {
++        const ResourceUsage capacity{100, 0};
++        dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
++        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 40}, {1, 40}},
++                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
++                                                           "release_failure", StorageType::MEMORY);
++        slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
++                                                     std::chrono::milliseconds(0), std::chrono::milliseconds(0));
++        auto first = slot->PinOneCellDirect(nullptr, 0);
++        cells[0] = first->get_cell_of(0);
++        first.reset();
++        auto second = slot->PinOneCellDirect(nullptr, 1);
++        cells[1] = second->get_cell_of(1);
++    }
++    bool
++    Reserve(int64_t bytes) {
++        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({bytes, 0}, std::chrono::milliseconds(0)));
++    }
++    std::shared_ptr<DList> dlist;
++    std::shared_ptr<CacheSlot<TestCell>> slot;
++    TestCell* cells[2];
++};
++
++TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
++    cells[0]->release_allowed = false;
++    ASSERT_FALSE(slot->ManualEvict(0));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
++    auto pin = slot->PinOneCellDirect(nullptr, 0);
++    EXPECT_EQ(pin->get_cell_of(0), cells[0]);
++    cells[0]->release_allowed = true;
++    pin.reset();
++    EXPECT_TRUE(slot->ManualEvict(0));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++}
++
++TEST_F(CacheSlotReleaseTest, AutomaticFailureCannotAdmitUnreclaimedBytes) {
++    cells[0]->release_allowed = false;
++    cells[1]->release_allowed = false;
++    EXPECT_FALSE(Reserve(80));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
++    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++}
++
++TEST_F(CacheSlotReleaseTest, PartialReclamationStillChecksAdmissionLimit) {
++    cells[0]->release_allowed = false;
++    ASSERT_FALSE(Reserve(90));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++    cells[0]->release_allowed = true;
++    ASSERT_TRUE(Reserve(90));
++    dlist->ReleaseLoadingResource({90, 0});
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
++}
++
++TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
++    cells[0]->release_allowed = false;
++    ASSERT_TRUE(Reserve(50));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
++    dlist->ReleaseLoadingResource({50, 0});
++}
++
++TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
++    cells[0]->release_allowed = false;
++    dlist->UpdateLowWatermark({0, 0});
++    dlist->UpdateHighWatermark({0, 0});
++    ASSERT_FALSE(dlist->UpdateMaxLimit({30, 0}));
++    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
++    cells[0]->release_allowed = true;
++    EXPECT_TRUE(dlist->UpdateMaxLimit({30, 0}));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
++}
+-- 
+2.34.1
+

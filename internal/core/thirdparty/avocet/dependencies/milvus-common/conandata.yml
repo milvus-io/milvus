@@ -1,0 +1,179 @@
+sources:
+  1.0.0-a88c21f-avocet4:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-a88c21f-avocet3:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-a88c21f-avocet2:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-a88c21f-avocet1:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-60f998e:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-60f998e.tar.gz
+    sha256: c454805f20cf16b2a15038d77c0bffe4590bfd84435c7260ccf5fd08f131b492
+  1.0.0-a88c21f:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-78f2c29:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-78f2c29.tar.gz
+    sha256: 9b75fb4c8d75f8d11369d86176ccccdbe552e4fedcb59df87158f4615155e24e
+  1.0.0-156ad89:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-156ad89.tar.gz
+    sha256: f4a9aa6f503d7d805289a69ae7786d74c3b5da87929011440f73290396c57f34
+  1.0.0-c627fd2:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-c627fd2.tar.gz
+    sha256: a4ca919da6ab360b2bb565b225adb18de89cf7bdda200a443f5c082fa64b0464
+  1.0.0-45fca32:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-45fca32.tar.gz
+    sha256: d508b483e83d4c66d30e25f5366b00c260c2d014fdbf94b2e36e83ae96624e3e
+  1.0.0-87b2221:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-87b2221.tar.gz
+    sha256: 314475f26949314428e3a51695c9e67b736c8a4a90247f651e6a4e56f142cd9f
+  1.0.0-491dd13:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-491dd13.tar.gz
+    sha256: 95f3446abb50ec499809902e1349386612894f217ec91d8c53977dbed6469af6
+  1.0.0-3515a8b:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-3515a8b.tar.gz
+    sha256: b43fafa73edc3eee02b96bd37b5c584d75d2a74b2dd47be5d74cba4301cd25f3
+  1.0.0-fe62001:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-fe62001.tar.gz
+    sha256: 1eef114916924b3bf3b5624dda7714c8f96a5fd2afe62f8c4819af3051ed8180
+  1.0.0-7d67e14:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-7d67e14.tar.gz
+    sha256: f203cffb4beca5dbfd2834ad7f3d30ffa12d286deda1f4172fae1cf8422f0ac8
+  1.0.0-b589c5a:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-b589c5a.tar.gz
+    sha256: 14603525f725dd8bd5eb0ec6164270bde35aeb864cce5799eb78c7db0c573489
+  1.0.0-1fd1160:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-1fd1160.tar.gz
+    sha256: a76af483b5ec099353546eac2968afbb897a30d35a62781f94537b9cf37658c1
+  1.0.0-5d2aec9:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-5d2aec9.tar.gz
+    sha256: 2997aa821e41f7d7441ace464681811bc463414b17f00cfe3fc1a0f557a1264d
+  1.0.0-6b16d93:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-6b16d93.tar.gz
+    sha256: 24908deae72a172e5045adde67260877b6b6180d0416c1220bde3102515a9b04
+  1.0.0-5b3ac69:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-5b3ac69.tar.gz
+    sha256: eeb1554e6f57f829a31cf3f2ef4864a83987bd769d5c4c52a9fb0e95aa6a667a
+  1.0.0-a3299ca:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a3299ca.tar.gz
+    sha256: 14cbecc5af67711443f4c2b236740962c663800db43be56ae7d5f96bdfec1105
+  1.0.0-60a563c:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-60a563c.tar.gz
+    sha256: d29768c21daf76762fe79d6ca8a17a54ffcabd7cdb0213d9744d23d7225eaac7
+  1.0.0-ae43d5c:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-ae43d5c.tar.gz
+    sha256: cda491524717e8c088037f75afc0724c249aa2befefbd24aefcc9c4233e7a9a9
+  1.0.0-3039f35:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-3039f35.tar.gz
+    sha256: 40bf1f71c3daafafb8737e3898fb062d3d4b3ac847db17253b171d212f6b2db6
+  1.0.0-3a5f4d4:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-3a5f4d4.tar.gz
+    sha256: 04b28208673ec6a25443568921a1b1ac40a7b3a7e94cbc1c580d6b6e5fa2cf03
+  1.0.0-835fcd0:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-835fcd0.tar.gz
+    sha256: c679267779a5934758f40be30007be8eff17dfc8cd82742c3cc2c1485b5967f3
+  1.0.0-4f41e32:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-4f41e32.tar.gz
+    sha256: 911352cc886fb6f6b79715c9d11bc98c272fb6b6e7b1646b151dbd6b62096f79
+  1.0.0-45bff01:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-45bff01.tar.gz
+    sha256: c9cda97ec5bea80ca4a850a5458e8719efed555baf36481c4786758ffa77b2a1
+  1.0.0-860f9a7:
+    url: https://github.com/zilliztech/milvus-common/archive/860f9a74ec61e0fa413612b4bb5a5e2a6b92759a.tar.gz
+    sha256: b423f1376a5481c4d9ab45f2a1b90302c2358589ab62d1a167f63e244a1639e0
+  1.0.0-a88c21f-avocet5:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+  1.0.0-a88c21f-avocet6:
+    url: https://github.com/zilliztech/milvus-common/archive/refs/tags/v1.0.0-a88c21f.tar.gz
+    sha256: 812680f88e49a8d61e4568865ca99055d54dfe83021dabb960b521985223c6e0
+patches:
+  1.0.0-a88c21f-avocet4:
+  - &id001
+    patch_file: patches/0001-fallible-cache-release.patch
+    patch_description: Retain cache charges when cell reclamation fails
+    patch_type: bugfix
+  - &id002
+    patch_file: patches/0002-local-output-errors.patch
+    patch_description: Report local output write and close failures
+    patch_type: bugfix
+  - &id003
+    patch_file: patches/0003-cache-slot-metadata.patch
+    patch_description: Report cache slot metadata storage bytes
+    patch_type: enhancement
+  - &id004
+    patch_file: patches/0004-ready-cache-pins.patch
+    patch_description: Return ready futures for already-loaded evictable cells
+    patch_type: enhancement
+  - &id005
+    patch_file: patches/0005-pin-admission-timeout.patch
+    patch_description: Allow per-call resource admission timeout for asynchronous
+      pins
+    patch_type: enhancement
+  1.0.0-a88c21f-avocet3:
+  - patch_file: patches/0001-fallible-cache-release.patch
+    patch_description: Retain cache charges when cell reclamation fails
+    patch_type: bugfix
+  - patch_file: patches/0002-local-output-errors.patch
+    patch_description: Report local output write and close failures
+    patch_type: bugfix
+  - patch_file: patches/0003-cache-slot-metadata.patch
+    patch_description: Report cache slot metadata storage bytes
+    patch_type: enhancement
+  - patch_file: patches/0004-ready-cache-pins.patch
+    patch_description: Return ready futures for already-loaded evictable cells
+    patch_type: enhancement
+  1.0.0-a88c21f-avocet2:
+  - patch_file: patches/0001-fallible-cache-release.patch
+    patch_description: Retain cache charges when cell reclamation fails
+    patch_type: bugfix
+  - patch_file: patches/0002-local-output-errors.patch
+    patch_description: Report local output write and close failures
+    patch_type: bugfix
+  - patch_file: patches/0003-cache-slot-metadata.patch
+    patch_description: Report cache slot metadata storage bytes
+    patch_type: enhancement
+  1.0.0-a88c21f-avocet1:
+  - patch_file: patches/0001-fallible-cache-release.patch
+    patch_description: Retain cache charges when cell reclamation fails
+    patch_type: bugfix
+  - patch_file: patches/0002-local-output-errors.patch
+    patch_description: Report local output write and close failures
+    patch_type: bugfix
+  1.0.0-a88c21f-avocet5:
+  - *id001
+  - *id002
+  - *id003
+  - *id004
+  - *id005
+  - patch_file: patches/0006-async-loading-estimates.patch
+    patch_description: Await dependent cache estimates before resource admission
+    patch_type: enhancement
+  1.0.0-a88c21f-avocet6:
+  - patch_file: patches/0001-fallible-cache-release.patch
+    patch_description: Retain cache charges when cell reclamation fails
+    patch_type: bugfix
+  - patch_file: patches/0002-local-output-errors.patch
+    patch_description: Report local output write and close failures
+    patch_type: bugfix
+  - patch_file: patches/0003-cache-slot-metadata.patch
+    patch_description: Report cache slot metadata storage bytes
+    patch_type: enhancement
+  - patch_file: patches/0004-ready-cache-pins.patch
+    patch_description: Return ready futures for already-loaded evictable cells
+    patch_type: enhancement
+  - patch_file: patches/0005-pin-admission-timeout.patch
+    patch_description: Allow per-call resource admission timeout for asynchronous
+      pins
+    patch_type: enhancement
+  - patch_file: patches/0006-async-loading-estimates.patch
+    patch_description: Await dependent cache estimates before resource admission
+    patch_type: enhancement
+  - patch_file: patches/0007-index-search-options.patch
+    patch_description: Carry immutable request-owned index search options
+    patch_type: enhancement

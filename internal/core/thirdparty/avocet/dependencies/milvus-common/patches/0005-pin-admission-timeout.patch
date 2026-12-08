@@ -1,0 +1,28 @@
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+index 036599b..dd9bf49 100644
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -194,8 +194,11 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
+     /// Loaded cells return ready pins; missing cells load only when the future is driven.
+     /// ctx is borrowed until completion.
++    /// timeout_override controls resource admission for loads claimed by this call only;
++    /// it does not time out I/O or change an existing shared load. Omitted uses the slot default.
+     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
+-    PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
++    PinCells(OpContext* ctx, const std::vector<uid_t>& uids,
++             std::optional<std::chrono::milliseconds> timeout_override = std::nullopt) {
+         if (skip_pin_.load(std::memory_order_acquire)) {
+             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
+                                                          std::vector<internal::ListNode::NodePin>());
+@@ -206,7 +209,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+             if (auto pins = TryPinLoadedCells(ctx, cids)) {
+                 return folly::makeSemiFuture(std::move(pins));
+             }
+-            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids), loading_timeout_).semi();
++            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids),
++                                timeout_override.value_or(loading_timeout_))
++                .semi();
+         });
+     }
+ 

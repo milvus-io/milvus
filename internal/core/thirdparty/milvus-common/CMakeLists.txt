@@ -22,10 +22,14 @@ message(STATUS "milvus-common version: ${MILVUS-COMMON-VERSION}")
 message(STATUS "Building milvus-common-${MILVUS-COMMON-VERSION} from source")
 message(STATUS ${CMAKE_BUILD_TYPE})
 
+find_package(Git REQUIRED)
+
 FetchContent_Declare(
         milvus-common
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${MILVUS-COMMON-VERSION}
+        PATCH_COMMAND   "${CMAKE_COMMAND}" -DGIT_EXECUTABLE=${GIT_EXECUTABLE}
+                        -P "${CMAKE_CURRENT_SOURCE_DIR}/apply-avocet-cache.cmake"
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-build
         DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )

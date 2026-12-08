@@ -1,0 +1,205 @@
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+index dd9bf49..478e791 100644
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -592,10 +592,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+ 
+         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
+ 
+-        auto run_load_internal = [&]() -> folly::coro::Task<void> {
++        auto check_cancelled = [ctx] {
+             if (ctx && ctx->cancellation_token.isCancellationRequested()) {
+                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
+             }
++        };
++        auto run_load_internal = [&]() -> folly::coro::Task<void> {
++            check_cancelled();
+             start = std::chrono::steady_clock::now();
+             auto results = co_await translator_->get_cells_async(ctx, loading_cids);
+             auto latency =
+@@ -616,7 +619,15 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+ 
+         const auto essential_count = loading_cids.size();
+         loading_cids.insert(loading_cids.end(), bonus_cids.begin(), bonus_cids.end());
+-        auto usage = translator_->estimated_loading_usage(loading_cids);
++        check_cancelled();
++        const auto* async_estimator = dynamic_cast<const AsyncLoadingEstimator*>(translator_.get());
++        LoadingResourceUsage usage;
++        if (async_estimator) {
++            usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
++        } else {
++            usage = translator_->estimated_loading_usage(loading_cids);
++        }
++        check_cancelled();
+ 
+         // Zero-resource cells are charged by set_cell() after loading.
+         if (!usage.resident.AnyGTZero() && !usage.private_overhead.AnyGTZero() && !usage.shared_overhead.AnyGTZero()) {
+@@ -666,7 +677,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+                 "essential loading resource");
+             loading_cids.resize(essential_count);
+             // Batch peaks need not be additive, so estimate the actual retry request.
+-            usage = translator_->estimated_loading_usage(loading_cids);
++            check_cancelled();
++            if (async_estimator) {
++                usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
++            } else {
++                usage = translator_->estimated_loading_usage(loading_cids);
++            }
++            check_cancelled();
+             reservation =
+                 co_await dlist_->ReserveLoadingResourceWithTimeout(usage, loadingOverheadConfig(), timeout, ctx);
+             actual_dlist_reserve = reservation.reserved;
+diff --git a/include/cachinglayer/Translator.h b/include/cachinglayer/Translator.h
+index bed6b29..65b43b4 100644
+--- a/include/cachinglayer/Translator.h
++++ b/include/cachinglayer/Translator.h
+@@ -64,6 +64,25 @@ struct Meta {
+     }
+ };
+ 
++/** @brief Optional cold-load dependency estimation without changing Translator's vtable. */
++class AsyncLoadingEstimator {
++ public:
++    /**
++     * @brief Estimate a cold load after awaiting independently admitted dependencies.
++     * @param ctx Borrowed until completion; may be null.
++     * @param cids Borrowed requested batch; may be retried without bonus cells.
++     * @note No resources for this batch are reserved while awaiting this method.
++     * Do not load this batch's payload here or introduce cyclic cache dependencies.
++     * Overrides must support concurrent batches, drain issued work on failure, and
++     * keep the estimate valid through get_cells_async completion. Warmup uses the
++     * same path. A translator without this interface retains synchronous estimation.
++     */
++    virtual folly::coro::Task<LoadingResourceUsage>
++    estimated_loading_usage_async(OpContext* ctx, const std::vector<cid_t>& cids) const = 0;
++
++    virtual ~AsyncLoadingEstimator() = default;
++};
++
+ template <typename CellT>
+ class Translator {
+  public:
+diff --git a/test/test_cachinglayer/test_cache_slot.cpp b/test/test_cachinglayer/test_cache_slot.cpp
+index d7f241d..424bab6 100644
+--- a/test/test_cachinglayer/test_cache_slot.cpp
++++ b/test/test_cachinglayer/test_cache_slot.cpp
+@@ -274,7 +274,7 @@ class MockTranslator : public Translator<TestCell> {
+     bool for_concurrent_test_ = false;
+ };
+ 
+-class BatchEstimateTranslator : public MockTranslator {
++class BatchEstimateTranslator : public MockTranslator, public AsyncLoadingEstimator {
+  public:
+     BatchEstimateTranslator()
+         : MockTranslator({{0, 10}, {1, 20}, {2, 100}}, {{0, 0}, {1, 1}, {2, 2}}, "batch_estimate",
+@@ -293,6 +293,13 @@ class BatchEstimateTranslator : public MockTranslator {
+         return usage;
+     }
+ 
++    folly::coro::Task<LoadingResourceUsage>
++    estimated_loading_usage_async(milvus::OpContext*, const std::vector<cid_t>& cids) const override {
++        async_estimated_batches.push_back(cids);
++        co_return estimated_loading_usage(cids);
++    }
++
++    mutable std::vector<std::vector<cid_t>> async_estimated_batches;
+     mutable std::vector<std::vector<cid_t>> estimated_batches;
+ };
+ 
+@@ -338,6 +345,7 @@ TEST_F(CacheSlotBatchEstimateTest, ReestimatesEssentialBatchAfterBonusReservatio
+         [&] { EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), (ResourceUsage{70, 10})); });
+     auto cell = slot->PinOneCellDirect(nullptr, 0);
+     EXPECT_EQ(translator->estimated_batches, (std::vector<std::vector<cid_t>>{{0, 2}, {0}}));
++    EXPECT_EQ(translator->async_estimated_batches, translator->estimated_batches);
+     EXPECT_EQ(translator->GetRequestedCids(), (std::vector<std::vector<cid_t>>{{0}}));
+     EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{10, 0}));
+@@ -700,6 +708,88 @@ class CoroutineCacheTest : public ::testing::Test {
+     }
+ };
+ 
++TEST_F(CoroutineCacheTest, AsyncEstimatePrecedesAdmissionAndCanRetry) {
++    class EstimatingTranslator : public MockTranslator, public AsyncLoadingEstimator {
++     public:
++        EstimatingTranslator(std::shared_ptr<CacheLoadGate> gate, DList* list)
++            : MockTranslator({{0, 100}}, {{0, 0}}, "async_estimate", StorageType::MEMORY),
++              gate(std::move(gate)),
++              list(list) {
++        }
++
++        folly::coro::Task<LoadingResourceUsage>
++        estimated_loading_usage_async(milvus::OpContext* ctx, const std::vector<cid_t>& cids) const override {
++            EXPECT_EQ(ctx->runtime_load_priority, 1);
++            EXPECT_EQ(cids, (std::vector<cid_t>{0}));
++            if (gate->calls.fetch_add(1) == 0)
++                gate->entered.set_value();
++            co_await gate->finish;
++            if (gate->fail)
++                throw std::runtime_error("estimate dependency failed");
++            co_return LoadingResourceUsage{{100, 0}, {300, 0}, {}};
++        }
++
++        std::vector<std::pair<cid_t, std::unique_ptr<TestCell>>>
++        get_cells(milvus::OpContext* ctx, const std::vector<cid_t>& cids) override {
++            ++loads;
++            EXPECT_EQ(DListTestFriend::get_loading_memory(*list), (ResourceUsage{400, 0}));
++            return MockTranslator::get_cells(ctx, cids);
++        }
++
++        std::shared_ptr<CacheLoadGate> gate;
++        DList* list;
++        std::atomic<int> loads{0};
++    };
++    for (const int outcome : {0, 1, 2}) {
++        SCOPED_TRACE(outcome);
++        auto gate = std::make_shared<CacheLoadGate>();
++        gate->fail = outcome == 1;
++        auto translator = std::make_unique<EstimatingTranslator>(gate, dlist.get());
++        auto* observed = translator.get();
++        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, true,
++                                                          std::chrono::seconds(5), std::chrono::seconds(5));
++        folly::CancellationSource cancellation;
++        milvus::OpContext ctx(cancellation.getToken());
++        ctx.runtime_load_priority = 1;
++        folly::CPUThreadPoolExecutor executor(1);
++        auto unblock = folly::makeGuard([gate] { gate->finish.post(); });
++        auto pending =
++            folly::coro::co_withExecutor(folly::getKeepAliveToken(&executor), AwaitPin(slot->PinCells(&ctx, {0})))
++                .start();
++        ASSERT_EQ(gate->started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
++        ExpectExecutorProgress(executor);
++        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++        EXPECT_EQ(observed->loads, 0);
++        if (outcome == 2)
++            cancellation.requestCancellation();
++        gate->finish.post();
++        if (outcome == 0) {
++            auto pin = std::move(pending).get();
++            EXPECT_NE(pin->get_cell_of(0), nullptr);
++        } else {
++            if (outcome == 1) {
++                EXPECT_THROW(std::move(pending).get(), std::runtime_error);
++            } else {
++                try {
++                    std::move(pending).get();
++                    FAIL() << "cancelled estimate must not load";
++                } catch (const milvus::SegcoreError& error) {
++                    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
++                }
++            }
++            EXPECT_EQ(observed->loads, 0);
++            EXPECT_FALSE(slot->IsCached(0));
++            gate->fail = false;
++            ctx.cancellation_token = {};
++            EXPECT_NE(folly::coro::blockingWait(slot->PinCells(&ctx, {0})), nullptr);
++            EXPECT_EQ(gate->calls, 2);
++        }
++        EXPECT_EQ(observed->loads, 1);
++        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
++        EXPECT_TRUE(slot->ManualEvict(0));
++    }
++}
++
+ TEST_F(CoroutineCacheTest, LegacyTranslatorAsyncFallbackBorrowsInputs) {
+     class LegacyTranslator : public MockTranslator {
+      public:

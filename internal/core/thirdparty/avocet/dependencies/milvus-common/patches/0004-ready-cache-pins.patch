@@ -1,0 +1,360 @@
+From 6e6e3f98730f1f0ab058a47493b4fd03eceb2dd0 Mon Sep 17 00:00:00 2001
+From: Shawn Wang <shawn.wang@zilliz.com>
+Date: Tue, 17 Nov 2026 20:51:56 +0000
+Subject: [PATCH] enhance: return ready futures for cached cells
+
+Pin already-loaded cells under their eviction locks. Keep mixed and missing loads deferred, and release speculative pins before falling back to the existing coroutine.
+
+Signed-off-by: Shawn Wang <shawn.wang@zilliz.com>
+---
+ README.md                                  |  3 +
+ docs/cache-warm-pin.md                     | 89 ++++++++++++++++++++++
+ include/cachinglayer/CacheSlot.h           | 37 ++++++++-
+ include/cachinglayer/lrucache/ListNode.h   |  9 +++
+ src/cachinglayer/lrucache/ListNode.cpp     | 35 ++++++---
+ test/test_cachinglayer/test_cache_slot.cpp | 69 +++++++++++++++++
+ 6 files changed, 228 insertions(+), 14 deletions(-)
+ create mode 100644 docs/cache-warm-pin.md
+
+diff --git a/README.md b/README.md
+index 98bbe68..ff3a312 100644
+--- a/README.md
++++ b/README.md
+@@ -8,6 +8,9 @@ Milvus Common is a core component library that serves as a bridge between Milvus
+ 
+ ### Caching Layer
+ 
++[Already-loaded cache pins](docs/cache-warm-pin.md) describes immediate pin
++results, cold-load behavior and verification limits.
++
+ ### Common Utilities
+ - `Monitor`: Metrics collection and monitoring
+ 
+diff --git a/docs/cache-warm-pin.md b/docs/cache-warm-pin.md
+new file mode 100644
+index 0000000..c6b52e3
+--- /dev/null
++++ b/docs/cache-warm-pin.md
+@@ -0,0 +1,89 @@
++# Already-loaded cache pins
++
++Already-loaded evictable cells should not require executor dispatch merely
++to acquire a pin. The cache hit path can return a ready future while retaining
++the cell under its eviction lock. Missing or mixed requests still use the
++existing deferred load path, preserving resource admission and scheduling.
++This avoids unnecessary coroutine and executor work for cache hits without
++changing the lifetime or release requirements of the returned pins.
++
++Implement the smallest safe hit path without changing cold-load scheduling:
++
++1. Add tests requiring already-loaded PinCells results to be ready immediately,
++   retain the slot/pins, and release pins when an unconsumed future is dropped.
++   A mixed loaded/missing request must still start no I/O before being driven;
++   abandoning it must not leave a cell in LOADING or retain speculative pins.
++2. Add an internal ListNode operation that checks loaded state and pins under
++   the same lock as eviction. Share the existing loaded pin/freeze operation.
++   A miss must not claim a load or create a waiting promise.
++3. Try this operation for all resolved cells in PinCells. Return the existing
++   CellAccessor through a ready future on success; release partial pins and keep
++   the existing deferred coroutine on a miss. Preserve hit metrics and usage
++   accounting; allocation/accounting failures must release acquired pins.
++4. Run focused tests, the complete caching-layer suite, sanitizer checks and
++   the isolated probe. Then update Avocet's pinned dependency. Verify that its
++   already-ready combined result needs no executor submission. Cold reads must
++   retain the executor, concurrent entry loads and failure draining.
++
++Do not use IsCached followed by pinning: eviction can occur between those steps.
++Do not use Folly's viaInlineUnsafe with the host pool from an arbitrary query
++thread: it requires the caller to already run on that executor.
++No new resident cache, borrowed unpinned pointer or per-index executor is needed.
++
++## Verification
++
++- RED: `/tmp/avocet-warm-pin-red.log` has two failing loaded-future tests
++  (`isReady()` is false); the mixed lazy-load test already passes. The final
++  tests also exercise each possible missing cell, independently of resolved-ID
++  iteration order, and a translator accounting exception after acquiring pins.
++- Release: 214 caching-layer tests pass in 7.597 seconds, including concurrent
++  access with eviction, shared loads/failures, retry, resource admission and
++  reclamation failure. Logs/XML: `/tmp/avocet-warm-pin-common-full.log` and `.xml`.
++- ASan/UBSan with leak detection and halt-on-error: the same 214 tests pass in
++  8.542 seconds. Logs/XML: `/tmp/avocet-warm-pin-sanitize.log` and `.xml`.
++  This is not a ThreadSanitizer run. Pressure/error-injection cases still emit
++  reservation/eviction diagnostics; passing tests do not establish warning-free
++  admission behavior under every concurrent schedule.
++- The first GREEN invocation mistakenly selected the older Conan shared library
++  through LD_LIBRARY_PATH and failed with an undefined `try_pin_loaded` symbol.
++  The corrected run puts the new build directory first, checks ldd, and passes.
++  The new header must be packaged with the matching library; the old library
++  cannot satisfy this added symbol. No Conan cache files were edited.
++- Changed-line clang-format-15 and `git diff --check` pass.
++
++The probe compiles the unchanged Avocet `cached_storage.cpp` against the new
++common headers/library, linking the remaining existing native objects. It does
++not alter Avocet's collectAll/via/get path. `paired.py` alternates old/new binaries
++for three process pairs, five 20,000-operation batches per mode and process;
++all operations check the returned byte. ldd verifies each library selection.
++`paired.json` retains all measurements. Fifteen-batch wall-time medians:
++
++| Prepare mode | Before us | After us | Executor submissions per call, before / after |
++| --- | ---: | ---: | ---: |
++| No executor | 4.07617 | 1.18631 | 0 / 0 |
++| Two-worker executor | 37.82590 | 0.939193 | 2 / 0 |
++
++Thus no extra Avocet ready-result branch is necessary: its existing combination
++of ready futures already avoids scheduling. These numbers measure a warmed,
++evictable memory cell, not complete search, cold I/O, mmap or concurrent throughput.
++Process-wide CPU accounting in the probe includes other threads and shows startup
++noise; it is not attributed to individual queries.
++
++perf remains denied by perf_event_paranoid=4. gperftools produced CPU samples,
++but `go tool pprof` did not yield reliable C++ function attribution; diagnostic
++stacks showed its DWARF symbol reader consuming time. Only the two owned pprof
++analysis processes were terminated with SIGQUIT to record those stacks. Timing
++and exact executor-submission counts, rather than those incomplete reports,
++support the scheduling finding.
++
++Call-site inspection finds Milvus scalar/vector Readers, chunked columns,
++Vortex groups and sealed-segment callers immediately drive PinCells through
++SemiInlineGet; Avocet collects the futures before driving them. Loaded pins now
++become effective when PinCells returns, including before an unconsumed future
++is destroyed. Missing-cell loads remain lazy. The owning accessor retains the
++slot, and failed allocation/accounting releases acquired pins through RAII;
++the accounting failure is explicitly injected, allocator exhaustion is traced
++through the local vector/shared-pointer ownership rather than fault-injected.
++
++Milvus's pinned Conan recipe and real Reader validation have not been updated
++by this common-library change. They remain required integration work.
+diff --git a/include/cachinglayer/CacheSlot.h b/include/cachinglayer/CacheSlot.h
+index bb8c9fa..036599b 100644
+--- a/include/cachinglayer/CacheSlot.h
++++ b/include/cachinglayer/CacheSlot.h
+@@ -192,7 +192,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+     }
+ 
+     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
+-    /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
++    /// Loaded cells return ready pins; missing cells load only when the future is driven.
++    /// ctx is borrowed until completion.
+     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
+     PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
+         if (skip_pin_.load(std::memory_order_acquire)) {
+@@ -201,7 +202,11 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+         }
+         return folly::makeSemiFutureWith([&] {
+             RecordAccessEvent();
+-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
++            auto cids = ResolveCellIds(uids);
++            if (auto pins = TryPinLoadedCells(ctx, cids)) {
++                return folly::makeSemiFuture(std::move(pins));
++            }
++            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids), loading_timeout_).semi();
+         });
+     }
+ 
+@@ -329,6 +334,34 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
+  private:
+     friend class CellAccessor<CellT>;
+ 
++    // Pin loaded cells under their eviction locks, or release partial pins on a miss.
++    std::shared_ptr<CellAccessor<CellT>>
++    TryPinLoadedCells(OpContext* ctx, const std::vector<cid_t>& cids) {
++        for (const auto cid : cids) {
++            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
++                ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
++                          translator_->key());
++            }
++        }
++        std::vector<internal::ListNode::NodePin> pins;
++        pins.reserve(cids.size());
++        for (const auto cid : cids) {
++            auto pin = cells_[cid]->try_pin_loaded();
++            if (!pin) {
++                return nullptr;
++            }
++            pins.push_back(std::move(*pin));
++        }
++        for (const auto cid : cids) {
++            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
++                .Increment(cells_[cid]->local_storage_bytes());
++        }
++        if (ctx && storage_usage_tracking_enabled_) {
++            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
++        }
++        return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(pins));
++    }
++
+     // Normalize borrowed UIDs before creating a task so it only retains unique cell IDs.
+     [[nodiscard]] std::vector<cid_t>
+     ResolveCellIds(const std::vector<uid_t>& uids) const {
+diff --git a/include/cachinglayer/lrucache/ListNode.h b/include/cachinglayer/lrucache/ListNode.h
+index 1b50be3..4d48f9b 100644
+--- a/include/cachinglayer/lrucache/ListNode.h
++++ b/include/cachinglayer/lrucache/ListNode.h
+@@ -72,6 +72,11 @@ class ListNode {
+     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
+     pin();
+ 
++    // Atomically pin loaded data against eviction; a miss neither starts nor joins a load.
++    // The caller keeps this node alive until the returned pin is released.
++    std::optional<NodePin>
++    try_pin_loaded();
++
+     const ResourceUsage&
+     loaded_size() const;
+ 
+@@ -218,6 +223,10 @@ class ListNode {
+     void
+     unpin();
+ 
++    // Requires mtx_ and LOADED/CACHED state; freezes the first pin against eviction.
++    NodePin
++    pin_loaded();
++
+     // must be called under the lock of mtx_.
+     void
+     touch_to_dlist(bool update_evictable_size);
+diff --git a/src/cachinglayer/lrucache/ListNode.cpp b/src/cachinglayer/lrucache/ListNode.cpp
+index 811677d..188636c 100644
+--- a/src/cachinglayer/lrucache/ListNode.cpp
++++ b/src/cachinglayer/lrucache/ListNode.cpp
+@@ -28,7 +28,7 @@
+ namespace milvus::cachinglayer::internal {
+ 
+ ListNode::NodePin::NodePin(ListNode* node) : node_(node) {
+-    // The pin_count_ is incremented in ListNode::pin() before this constructor is called.
++    // The node increments pin_count_ before constructing a pin.
+ }
+ 
+ ListNode::NodePin::~NodePin() {
+@@ -105,25 +105,36 @@ ListNode::is_loaded_or_cached() const {
+     return state_ == State::LOADED || state_ == State::CACHED;
+ }
+ 
++std::optional<ListNode::NodePin>
++ListNode::try_pin_loaded() {
++    std::shared_lock<std::shared_mutex> lock(mtx_);
++    if (state_ != State::LOADED && state_ != State::CACHED) {
++        return std::nullopt;
++    }
++    return pin_loaded();
++}
++
++ListNode::NodePin
++ListNode::pin_loaded() {
++    const auto old_pin_count = pin_count_.fetch_add(1);
++    if (state_ == State::CACHED && old_pin_count == 0) {
++        dlist_->freezeItem(this, loaded_size_);
++    }
++    return NodePin(this);
++}
++
+ std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
+ ListNode::pin() {
+     // must be called with lock acquired, and state must not be NOT_LOADED.
+     auto read_op = [this]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
+-        // pin the cell now so that we can avoid taking the lock again in deferValue.
+-        auto old_pin_count = pin_count_.fetch_add(1);
+         switch (state_) {
+-            case State::CACHED: {
+-                if (old_pin_count == 0) {
+-                    // node became inevictable, freeze it if it is in dlist
+-                    dlist_->freezeItem(this, loaded_size_);
+-                }
+-                // fall through
+-            }
++            case State::CACHED:
+             case State::LOADED: {
+-                auto p = NodePin(this);
+-                return std::make_pair(false, std::move(p));
++                return std::make_pair(false, pin_loaded());
+             }
+             case State::LOADING: {
++                // Pin now to avoid taking the lock again in deferValue.
++                pin_count_.fetch_add(1);
+                 auto p = NodePin(this);
+                 return std::make_pair(false, load_promise_->getSemiFuture().deferValue(
+                                                  [p = std::move(p)](auto&&) mutable { return std::move(p); }));
+diff --git a/test/test_cachinglayer/test_cache_slot.cpp b/test/test_cachinglayer/test_cache_slot.cpp
+index 2ff6de0..7b9a4bc 100644
+--- a/test/test_cachinglayer/test_cache_slot.cpp
++++ b/test/test_cachinglayer/test_cache_slot.cpp
+@@ -517,6 +517,75 @@ TEST_F(CacheSlotTest, Initialization) {
+     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
+ }
+ 
++TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
++    cache_slot_->PinCellsDirect(nullptr, {10, 20});
++    const auto loads = translator_->GetCellsCallCount();
++    milvus::OpContext ctx;
++    {
++        auto ready = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
++        EXPECT_TRUE(ready.isReady());
++        EXPECT_FALSE(cache_slot_->ManualEvict(0));
++        EXPECT_FALSE(cache_slot_->ManualEvict(1));
++        EXPECT_EQ(translator_->GetCellsCallCount(), loads);
++        EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
++        EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
++    }
++    EXPECT_TRUE(cache_slot_->ManualEvict(0));
++    EXPECT_TRUE(cache_slot_->ManualEvict(1));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, LoadedFutureOwnsSlotUntilAccessorIsReleased) {
++    cache_slot_->PinCellsDirect(nullptr, {10});
++    std::weak_ptr<CacheSlot<TestCell>> weak = cache_slot_;
++    auto ready = cache_slot_->PinCells(nullptr, {10});
++    ASSERT_TRUE(ready.isReady());
++    cache_slot_.reset();
++    EXPECT_FALSE(weak.expired());
++    auto cells = std::move(ready).get();
++    EXPECT_EQ(cells->get_cell_of(10)->data, 0);
++    cells.reset();
++    EXPECT_TRUE(weak.expired());
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++}
++
++TEST_F(CacheSlotTest, MixedFutureRemainsLazyAndDroppedPinsDoNotBlockRetry) {
++    // Exercise a miss before and after a hit, independent of resolved-ID iteration order.
++    for (cid_t missing : {0, 1}) {
++        cache_slot_->PinCellsDirect(nullptr, {10, 20});
++        ASSERT_TRUE(cache_slot_->ManualEvict(missing));
++        const auto loads = translator_->GetCellsCallCount();
++        {
++            auto deferred = cache_slot_->PinCells(nullptr, {10, 20});
++            EXPECT_FALSE(deferred.isReady());
++            EXPECT_EQ(translator_->GetCellsCallCount(), loads);
++            EXPECT_TRUE(cache_slot_->ManualEvict(1 - missing));
++            EXPECT_FALSE(cache_slot_->IsCached(missing));
++        }
++        auto cells = folly::coro::blockingWait(cache_slot_->PinCells(nullptr, {10, 20}));
++        EXPECT_EQ(cells->get_cell_of(10)->data, 0);
++        EXPECT_EQ(cells->get_cell_of(20)->data, 10);
++        EXPECT_EQ(translator_->GetCellsCallCount(), loads + 1);
++    }
++}
++
++TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
++    cache_slot_->PinCellsDirect(nullptr, {10, 20});
++    translator_->SetCellsStorageBytesThrowOnCid(1);
++    milvus::OpContext ctx;
++    auto failed = cache_slot_->PinCells(&ctx, {10, 20});
++    ASSERT_TRUE(failed.isReady());
++    EXPECT_THROW(std::move(failed).get(), std::runtime_error);
++    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
++    EXPECT_TRUE(cache_slot_->ManualEvict(0));
++    EXPECT_TRUE(cache_slot_->ManualEvict(1));
++    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
++    translator_->SetCellsStorageBytesThrowOnCid(-1);
++    auto cells = folly::coro::blockingWait(cache_slot_->PinCells(&ctx, {10, 20}));
++    EXPECT_EQ(cells->get_cell_of(20)->data, 10);
++    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
++}
++
+ #ifdef __linux__
+ TEST_F(CacheSlotTest, LoadTaskAllocationFailureAllowsRetry) {
+     // Sweep coroutine-frame failures through direct, co_await and synchronous Future callers.
+-- 
+2.34.1
+

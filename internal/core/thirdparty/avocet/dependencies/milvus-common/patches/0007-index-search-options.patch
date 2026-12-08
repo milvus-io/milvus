@@ -1,0 +1,34 @@
+diff --git a/include/common/OpContext.h b/include/common/OpContext.h
+index 6f4fafa..abc3c2e 100644
+--- a/include/common/OpContext.h
++++ b/include/common/OpContext.h
+@@ -16,12 +16,16 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "common/Tracer.h"
+ 
+ namespace milvus {
+ 
++using IndexSearchOptions = std::unordered_map<std::string, std::string>;
++
+ /**
+  * @brief Operation context for tracking operation-specific metadata and resources.
+  *
+@@ -103,6 +107,12 @@ struct OpContext {
+         return op_context != nullptr ? op_context->GetTraceSpan() : nullptr;
+     }
+ 
++    // Immutable request snapshot, assigned before execution and shared with
++    // per-worker contexts when needed. Index implementations interpret their own
++    // keys; no prefix filtering or query-state mutation belongs here. Null means
++    // no index search options. Never store this on a shared index/cache resource.
++    std::shared_ptr<const IndexSearchOptions> index_search_options;
++
+     OpContext() = default;
+     OpContext(const folly::CancellationToken& cancellation_token) : cancellation_token(cancellation_token) {
+     }
