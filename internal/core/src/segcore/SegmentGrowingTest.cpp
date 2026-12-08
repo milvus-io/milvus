@@ -808,6 +808,41 @@ TEST(Growing, InsertRejectsTruncatedGeometryBeforeWritingSegmentData) {
     });
 }
 
+TEST(Growing, ReopenFillsMissingGeometryWithWkb) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int64_t rows = 2;
+    auto data = DataGen(schema, rows);
+    auto offset = segment->PreInsert(rows);
+    segment->Insert(offset,
+                    rows,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.SharedRaw());
+
+    auto next = std::make_shared<Schema>(*schema);
+    next->set_schema_version(2);
+    DefaultValueType value;
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    value.set_bytes_data(expected);
+    auto geo =
+        next->AddDebugFieldWithDefaultValue("geo", DataType::GEOMETRY, value);
+    segment->Reopen(next);
+
+    const int64_t offsets[] = {0, 1};
+    auto result = segment->bulk_subscript(nullptr, geo, offsets, rows);
+    const auto& geometries = result->scalars().geometry_data().data();
+    ASSERT_EQ(geometries.size(), rows);
+    for (int i = 0; i < rows; ++i) {
+        EXPECT_TRUE(GetFieldDataRowValidData(*result).Get(i));
+        EXPECT_EQ(geometries[i], expected);
+    }
+}
+
 TEST(Growing, MissingStructElementOffsetsReturnsEmptyForOldRows) {
     auto old_schema = std::make_shared<Schema>();
     old_schema->set_schema_version(1);

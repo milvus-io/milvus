@@ -110,6 +110,9 @@ CreateArrowBuilder(DataType data_type,
                    int dim,
                    bool nullable = false);
 
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value);
+
 /// \brief Utility function to create arrow:Scalar from FieldMeta.default_value
 ///
 /// Construct a arrow::Scalar based on input field meta
