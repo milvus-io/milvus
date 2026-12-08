@@ -156,61 +156,17 @@ func TestDeduplicate_DeterministicSerializationAgreement(t *testing.T) {
 // share the exact same hash bucket key, proto.Equal must prevent them from being
 // mistakenly treated as duplicates.
 func TestDeduplicate_HashCollisionSafety(t *testing.T) {
-	col := &planpb.ColumnInfo{
-		FieldId:  101,
-		DataType: schemapb.DataType_Int64,
+	makeValue := func(value int64) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_ValueExpr{ValueExpr: &planpb.ValueExpr{
+			Value: &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: value}},
+		}}}
 	}
-
-	expr1 := &planpb.Expr{
-		Expr: &planpb.Expr_UnaryRangeExpr{
-			UnaryRangeExpr: &planpb.UnaryRangeExpr{
-				ColumnInfo: col,
-				Op:         planpb.OpType_Equal,
-				Value:      &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 1}},
-			},
-		},
-	}
-	expr2 := &planpb.Expr{
-		Expr: &planpb.Expr_UnaryRangeExpr{
-			UnaryRangeExpr: &planpb.UnaryRangeExpr{
-				ColumnInfo: col,
-				Op:         planpb.OpType_Equal,
-				Value:      &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 2}},
-			},
-		},
-	}
-	expr1Dup := proto.Clone(expr1).(*planpb.Expr)
-
-	require.False(t, proto.Equal(expr1, expr2), "expr1 and expr2 are different")
-	require.True(t, proto.Equal(expr1, expr1Dup), "expr1 and expr1Dup are equal")
-
-	// We construct a mock collision scenario by verifying that if buckets
-	// map had expr1 under key H, probing expr2 under the same key H does not match.
-	buckets := make(map[uint64][]*planpb.Expr)
-	var collisionKey uint64 = 0xdeadbeef
-
-	// Insert expr1
-	buckets[collisionKey] = append(buckets[collisionKey], expr1)
-
-	// Probe expr2 under collisionKey: should NOT match expr1
-	found := false
-	for _, cand := range buckets[collisionKey] {
-		if proto.Equal(cand, expr2) {
-			found = true
-			break
-		}
-	}
-	require.False(t, found, "proto.Equal must distinguish distinct expressions sharing the same hash key")
-
-	// Probe expr1Dup under collisionKey: MUST match expr1
-	foundDup := false
-	for _, cand := range buckets[collisionKey] {
-		if proto.Equal(cand, expr1Dup) {
-			foundDup = true
-			break
-		}
-	}
-	require.True(t, foundDup, "proto.Equal must recognize identical expression under collision key")
+	first, second := makeValue(1), makeValue(2)
+	parts := []*planpb.Expr{first, second, makeValue(2), makeValue(1)}
+	got := deduplicateIdenticalExprs(parts, func([]byte) uint64 { return 0 })
+	require.Len(t, got, 2)
+	require.Same(t, first, got[0])
+	require.Same(t, second, got[1])
 }
 
 // TestDeduplicate_SafetyExclusions verifies canDeduplicate correctly excludes:

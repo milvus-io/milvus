@@ -114,7 +114,7 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 // mergeOrParts applies the OR rules to visited operands: same-column merges
 // first, then common-factor extraction over the merged operands.
 func (v *visitor) mergeOrParts(parts []*planpb.Expr) *planpb.Expr {
-	parts = v.deduplicateIdenticalExprs(parts)
+	parts = deduplicateIdenticalExprs(parts, fnv1a64)
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
 	parts = v.combineOrEqualsToIn(parts)
 	parts = v.combineOrTextMatchToMerged(parts)
@@ -123,7 +123,7 @@ func (v *visitor) mergeOrParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = v.combineOrInWithIn(parts)
 	parts = v.combineOrInWithNotEqual(parts)
 	parts = v.combineOrInWithEqual(parts)
-	parts = v.deduplicateIdenticalExprs(parts)
+	parts = deduplicateIdenticalExprs(parts, fnv1a64)
 	// Constant operands are resolved before factoring: an AlwaysTrue operand
 	// decides the OR, and an AlwaysFalse one must not block a factor that
 	// every other operand shares.
@@ -171,7 +171,7 @@ func dropLogicalConstants(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) (
 // same-column merges first, then common-factor extraction over the OR clauses
 // of the merged operands.
 func (v *visitor) mergeAndParts(parts []*planpb.Expr) *planpb.Expr {
-	parts = v.deduplicateIdenticalExprs(parts)
+	parts = deduplicateIdenticalExprs(parts, fnv1a64)
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAll)
 	parts = v.combineAndRangePredicates(parts)
 	parts = v.combineAndBinaryRanges(parts)
@@ -180,7 +180,7 @@ func (v *visitor) mergeAndParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = v.combineAndInWithRange(parts)
 	parts = v.combineAndInWithEqual(parts)
 	parts = v.combineAndNotEqualsToNotIn(parts)
-	parts = v.deduplicateIdenticalExprs(parts)
+	parts = deduplicateIdenticalExprs(parts, fnv1a64)
 	// As for OR: an AlwaysFalse operand decides the AND. An AlwaysTrue one is
 	// dropped as well; it cannot block a factor here, since only the clauses
 	// that contain the factor are grouped, but it would still count against
@@ -283,7 +283,7 @@ func fnv1a64(b []byte) uint64 {
 	return h
 }
 
-func (v *visitor) deduplicateIdenticalExprs(parts []*planpb.Expr) []*planpb.Expr {
+func deduplicateIdenticalExprs(parts []*planpb.Expr, hash func([]byte) uint64) []*planpb.Expr {
 	if len(parts) <= 1 {
 		return parts
 	}
@@ -302,7 +302,7 @@ func (v *visitor) deduplicateIdenticalExprs(parts []*planpb.Expr) []*planpb.Expr
 			out = append(out, e)
 			continue
 		}
-		h := fnv1a64(buf)
+		h := hash(buf)
 		candidates := buckets[h]
 		found := false
 		for _, cand := range candidates {
