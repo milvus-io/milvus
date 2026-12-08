@@ -41,6 +41,7 @@ namespace exec {
 void
 PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     WaitPrefetch();
+    AdmitGrowingIndexForQuery();
     tracer::AutoSpan span("PhyNullExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
 
@@ -145,7 +146,7 @@ PhyNullExpr::DetermineExecPath() {
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
     req.value_type = expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
+    SelectAndCreateIndexReader(req, expr_->column_.nullable_);
     if (SelectedIndexIsNested()) {
         ClearSelectedIndex();
         exec_path_ = ExprExecPath::RawData;

@@ -235,10 +235,12 @@ ResolveGrowingBuildThreadNum(const SegcoreConfig& segcore_config) {
 GrowingIndexSet::Appender::Appender(FieldId field_id,
                                     index::ReaderCaps reader_caps,
                                     std::unique_ptr<index::IGrowingIndex> value,
-                                    bool source_backed_value)
+                                    bool source_backed_value,
+                                    FeedMode feed_mode_value)
     : caps(reader_caps),
       owner(std::move(value)),
       source_backed(source_backed_value),
+      feed_mode(feed_mode_value),
       capability(MakeCapability(field_id, reader_caps, owner.get())) {
 }
 
@@ -273,7 +275,9 @@ GrowingIndexSet::StageAppender(const Schema& schema,
                                const IndexMetaPtr& index_meta,
                                const SegcoreConfig& segcore_config,
                                int64_t segment_id,
-                               const VectorBase* field_raw_data) const {
+                               const VectorBase* field_raw_data,
+                               std::shared_ptr<ThreadSafeValidData> validity,
+                               bool allow_lazy_scalar) const {
     const auto& field_meta = schema[field_id];
     if (IsStringDataType(field_meta.get_data_type()) &&
         field_meta.enable_match()) {
@@ -291,10 +295,10 @@ GrowingIndexSet::StageAppender(const Schema& schema,
 
     // Primary keys already have their own growing PK-to-offset mapping.
     const auto primary_field = schema.get_primary_field_id();
-    if (field_id.get() >= START_USER_FIELDID &&
+    if (allow_lazy_scalar && field_id.get() >= START_USER_FIELDID &&
         (!primary_field || primary_field->get() != field_id.get()) &&
-        field_meta.get_data_type() == DataType::VARCHAR &&
-        field_meta.enable_growing_index() &&
+        field_meta.get_data_type() == DataType::VARCHAR && index_meta &&
+        index_meta->HasField(field_id) &&
         segcore_config.get_enable_growing_string_index()) {
         const auto* raw =
             dynamic_cast<const ConcurrentVector<std::string>*>(field_raw_data);
@@ -305,7 +309,7 @@ GrowingIndexSet::StageAppender(const Schema& schema,
             return std::nullopt;
         }
         auto owner = index::CreateSortedArrayGrowingIndex(
-            MakeGrowingStringSource(field_raw_data),
+            MakeGrowingStringSource(field_raw_data, std::move(validity)),
             {static_cast<size_t>(
                  segcore_config.get_growing_string_index_rebuild_rows()),
              segment_id,
@@ -316,7 +320,8 @@ GrowingIndexSet::StageAppender(const Schema& schema,
             field_id,
             index::ReaderCaps{.predicate = true, .pattern_match = true},
             std::move(owner),
-            true);
+            true,
+            FeedMode::RawReady);
     }
 
     if (field_meta.get_data_type() == DataType::GEOMETRY &&
@@ -474,6 +479,22 @@ GrowingIndexSet::Has(FieldId field_id) const {
     return appenders_.find(field_id) != appenders_.end();
 }
 
+bool
+GrowingIndexSet::NeedsBatchFeed(FieldId field_id) const {
+    std::shared_lock lock(mutex_);
+    const auto it = appenders_.find(field_id);
+    return it != appenders_.end() && it->second.feed_mode == FeedMode::Batch;
+}
+
+void
+GrowingIndexSet::OnRawDataReady(int64_t row_end) noexcept {
+    std::shared_lock lock(mutex_);
+    for (auto& [field, appender] : appenders_) {
+        if (appender.feed_mode == FeedMode::RawReady)
+            appender.owner->OnRawDataReady(row_end);
+    }
+}
+
 size_t
 GrowingIndexSet::ResidentBytes() const {
     std::shared_lock lock(mutex_);
@@ -514,6 +535,8 @@ GrowingIndexSet::FlushAll() {
 
 void
 GrowingIndexSet::Flush(Appender& appender, FieldId field_id) {
+    if (appender.feed_mode == FeedMode::RawReady)
+        return;
     AssertInfo(appender.owner != nullptr,
                "growing field {} has no index owner to flush",
                field_id.get());

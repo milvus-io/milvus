@@ -23,6 +23,7 @@
 #include "common/Json.h"
 #include "common/Consts.h"
 #include "common/Schema.h"
+#include "common/IndexMeta.h"
 #include "common/Utils.h"
 
 namespace milvus::query {
@@ -55,6 +56,7 @@ struct Plan {
 
  public:
     SchemaPtr schema_;
+    IndexMetaPtr read_index_meta_;
     std::unique_ptr<VectorPlanNode> plan_node_;
     std::map<std::string, FieldId> tag2field_;  // PlaceholderName -> FieldId
     // Requested output fields, kept in request order for result materialization.
@@ -127,6 +129,7 @@ struct RetrievePlan {
 
  public:
     SchemaPtr schema_;
+    IndexMetaPtr read_index_meta_;
     std::unique_ptr<RetrievePlanNode> plan_node_;
     // Requested output fields, kept in request order for retrieve results.
     // access_entries_ also includes them for external manifest checks.

@@ -50,6 +50,7 @@
 #include "common/SystemProperty.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/IndexMeta.h"
 #include "exec/expression/ExprCacheGeneration.h"
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
@@ -317,6 +318,14 @@ class SegmentInterface {
     // initialization failures propagate. The reader retains its Index version.
     virtual index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext* op_ctx, const IndexKey& key) const = 0;
+
+    // Optional query-demand admission; existing owners retain their physical
+    // segment lifetime independently of later request metadata changes.
+    virtual void
+    PrepareGrowingIndexForQuery(milvus::OpContext*,
+                                FieldId,
+                                const IndexMetaPtr&) const {
+    }
 
     // Growing publication is independent from sealed reader creation. One pin
     // binds an immutable reader generation to its contiguous covered row end.

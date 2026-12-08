@@ -224,6 +224,7 @@ SegmentInternalInterface::Search(
                                        entity_ttl_physical_time_us,
                                        std::move(trace_span));
     visitor.SetReadSchema(plan->schema_);
+    visitor.SetReadIndexMeta(plan->read_index_meta_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
     auto results = std::make_unique<SearchResult>();
@@ -303,6 +304,7 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                        collection_ttl,
                                        entity_ttl_physical_time_us);
     visitor.SetReadSchema(plan->schema_);
+    visitor.SetReadIndexMeta(plan->read_index_meta_);
     if (candidates) {
         visitor.SetRetrieveCandidateBudget(limit_size);
     }

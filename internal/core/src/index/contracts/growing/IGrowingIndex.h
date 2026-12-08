@@ -102,15 +102,20 @@ class IGrowingIndex {
     CommitIfNeeded() {
     }
 
+    // Optional raw-backed accelerators observe an already visible prefix.
+    // This notification must neither wait for a build nor fail the write.
+    virtual void
+    OnRawDataReady(int64_t row_end) noexcept {
+    }
+
     // For an already-built owner, force every successfully accepted row into a
     // published read record before returning. Load/reopen use this stronger
     // boundary; interval-based query commits continue to use CommitIfNeeded().
     // An owner below its build threshold may remain unbuilt with an empty pin.
-    // An asynchronous sorted-string owner may also remain cold while its first
-    // build is pending or allocation failed: complete raw fallback stays live.
-    // Its existing generation covers accepted rows through a raw tail; Flush
-    // requests a rebuild but never waits for sorting. Only optional build
-    // allocation failures use fallback; other maintenance errors propagate.
+    // Optional raw-backed sorted owners remain cold while a background build
+    // is pending/failed. Flush requests a rebuild without waiting; request pins
+    // cover the visible boundary with sorted prefix plus raw tail. Their build
+    // failures do not propagate through write visibility or query maintenance.
     // A vector owner whose first cold Build fails may do the same even at or
     // above the threshold, but only while no engine was ever published and the
     // complete raw source remains available for query fallback and a later
@@ -122,7 +127,7 @@ class IGrowingIndex {
 
     // Pin a published version and create a request reader without index I/O.
     // op_ctx is borrowed until this pin and all its copies are released.
-    GrowingIndexSnapshotPin
+    virtual GrowingIndexSnapshotPin
     PinSnapshot(milvus::OpContext* op_ctx = nullptr,
                 std::optional<int64_t> query_row_end = std::nullopt) const {
         AssertInfo(!query_row_end || *query_row_end >= 0,
@@ -151,6 +156,17 @@ class IGrowingIndex {
     }
 
  protected:
+    static GrowingIndexSnapshotPin
+    MakeSnapshotPin(IndexPtr index,
+                    int64_t covered_row_end,
+                    milvus::OpContext* op_ctx) {
+        return GrowingIndexSnapshotPin(
+            std::make_shared<const GrowingIndexSnapshotPin::Snapshot>(
+                std::move(index), covered_row_end),
+            op_ctx,
+            covered_row_end);
+    }
+
     // The writer must serialize append/publication work and supply an Index
     // record whose Count, validity/offset mapping, dependency lifetime and
     // Segment coverage are fixed together. Completing a higher reserved range

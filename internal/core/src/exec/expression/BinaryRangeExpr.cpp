@@ -53,6 +53,7 @@ namespace exec {
 void
 PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     WaitPrefetch();
+    AdmitGrowingIndexForQuery();
     tracer::AutoSpan span(
         "PhyBinaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
@@ -1218,7 +1219,7 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
 
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndCreateIndexReader(req);
+    SelectAndCreateIndexReader(req, true);
     if (exec_path_ != ExprExecPath::ScalarIndex) {
         return;
     }

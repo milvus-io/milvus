@@ -87,6 +87,7 @@
 #include "segcore/DeletedRecord.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "index/growing/SortedArrayGrowingIndex.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
@@ -893,7 +894,7 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
                    raw_ready_end);
 
         for (const auto& [field_id, field_meta] : schema->get_fields()) {
-            if (growing_indexes_.Has(field_id)) {
+            if (growing_indexes_.NeedsBatchFeed(field_id)) {
                 FeedGrowingIndexRange(
                     field_meta, growing_index_feed_cursor_, batch_end);
             }
@@ -942,6 +943,7 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
     }
 
     const auto published_end = insert_record_.ack_responder_.GetAck();
+    growing_indexes_.OnRawDataReady(published_end);
     for (auto it = pending_vector_inputs_.begin();
          it != pending_vector_inputs_.end() &&
          it->second.row_end <= published_end;) {
@@ -3738,6 +3740,57 @@ SegmentGrowingImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
         bitset.resize(size, false);
         bitset_chunk |= bitset;
     }
+}
+
+void
+SegmentGrowingImpl::PrepareGrowingIndexForQuery(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const IndexMetaPtr& read_index_meta) const {
+    if (!segcore_config_.get_enable_growing_string_index() ||
+        growing_indexes_.Has(field_id) || !read_index_meta ||
+        !read_index_meta->HasField(field_id) ||
+        get_row_count() < index::kMinSortedArrayStringRows)
+        return;
+    const auto schema = get_schema_snapshot();
+    if (!schema->has_field(field_id))
+        return;
+    const auto& field = (*schema)[field_id];
+    if (field.get_data_type() != DataType::VARCHAR || field.enable_match() ||
+        field_id.get() < START_USER_FIELDID ||
+        schema->get_primary_field_id() == field_id)
+        return;
+
+    // Registration shares the existing reopen/feed serialization. A busy
+    // append or a failed optional allocation simply leaves this query on raw.
+    index::IGrowingIndex* admitted = nullptr;
+    int64_t end = 0;
+    try {
+        std::unique_lock lock(growing_index_feed_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || growing_indexes_.Has(field_id))
+            return;
+        end = get_row_count();
+        auto staged = growing_indexes_.StageAppender(
+            *schema,
+            field_id,
+            read_index_meta,
+            segcore_config_,
+            id_,
+            insert_record_.get_data_base(field_id),
+            field.is_nullable() ? insert_record_.get_valid_data(field_id)
+                                : nullptr,
+            true);
+        if (!staged)
+            return;
+        admitted = staged->owner.get();
+        GrowingIndexSet::AppenderMap batch;
+        batch.emplace(field_id, std::move(*staged));
+        growing_indexes_.RegisterBatch(std::move(batch));
+    } catch (...) {
+        return;
+    }
+    // Never sort, enumerate raw values, or wait for LOW under the feed lock.
+    admitted->OnRawDataReady(end);
 }
 
 void

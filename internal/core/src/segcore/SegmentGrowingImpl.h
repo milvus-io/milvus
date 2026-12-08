@@ -541,6 +541,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return growing_indexes_.PinSnapshot(op_ctx, field_id, query_row_end);
     }
 
+    void
+    PrepareGrowingIndexForQuery(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const IndexMetaPtr& read_index_meta) const override;
+
     bool
     HasFieldData(FieldId field_id) const override {
         if (SystemProperty::Instance().IsSystem(field_id)) {
@@ -953,7 +959,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // collection out and lets the last pin holder free it. Reclamation and
     // reads no longer exclude each other in either direction.
 
-    GrowingIndexSet growing_indexes_;
+    mutable GrowingIndexSet growing_indexes_;
     std::once_flag function_output_indexes_once_;
     AckResponder growing_raw_ready_;
     mutable std::mutex growing_index_feed_mutex_;

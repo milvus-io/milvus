@@ -15,6 +15,9 @@
 #include <thread>
 #include <algorithm>
 #include <array>
+#include <future>
+#include <folly/futures/Future.h>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -63,6 +66,9 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "test_utils/GenExprProto.h"
 #include "segcore/ConcurrentVector.h"
+#include "segcore/Collection.h"
+#include "segcore/plan_c.h"
+#include "storage/ThreadPools.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/IndexConfigGenerator.h"
 #include "segcore/InsertRecord.h"
@@ -1517,27 +1523,6 @@ TEST_P(GrowingIndexTest, GetVector) {
 // Exercise the same factory and reader path used by Expr, including an old
 // query inside the sorted prefix and a latest query spanning the raw tail.
 namespace {
-FieldId
-AddOptInString(Schema& schema, const char* name, bool nullable) {
-    int64_t next_id = START_USER_FIELDID;
-    for (auto id : schema.get_field_ids())
-        next_id = std::max(next_id, id.get() + 1);
-    const FieldId field_id(next_id);
-    proto::schema::FieldSchema field;
-    field.set_fieldid(next_id);
-    field.set_name(name);
-    field.set_data_type(proto::schema::VarChar);
-    field.set_nullable(nullable);
-    auto* length = field.add_type_params();
-    length->set_key(MAX_LENGTH);
-    length->set_value("65535");
-    auto* option = field.add_type_params();
-    option->set_key(ENABLE_GROWING_INDEX);
-    option->set_value("true");
-    schema.AddField(FieldMeta::ParseFrom(field));
-    return field_id;
-}
-
 bool
 AwaitGrowingString(SegmentGrowingImpl& segment, FieldId field) {
     const auto deadline =
@@ -1563,7 +1548,7 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
     });
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
-    auto name = AddOptInString(*schema, "name", true);
+    auto name = schema->AddDebugField("name", DataType::VARCHAR, true);
     schema->set_primary_field_id(pk);
     std::vector<proto::plan::Expr> cases;
     for (auto op : {proto::plan::Equal,
@@ -1622,8 +1607,7 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
     for (const int64_t n : {99999, 100000, 100163}) {
         auto data = DataGen(schema, n, 42);
         for (int64_t i = 0; i < n; ++i) data.timestamps_[i] = 1000 + i;
-        // n=100163 builds at 100096 and leaves a 67-row raw tail. Give its
-        // final row a unique membership hit and ensure offset 0 is NULL.
+        // Give the final row a unique membership hit and make offset 0 NULL.
         for (auto& field : *data.raw_->mutable_fields_data()) {
             if (field.field_id() != name.get())
                 continue;
@@ -1651,6 +1635,12 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
                             data.timestamps_.data(),
                             data.SharedRaw());
             ASSERT_FALSE(growing->PinGrowingIndex(nullptr, pk));
+            auto eligible = std::make_shared<CollectionIndexMeta>(
+                1024,
+                std::map<FieldId, FieldIndexMeta>{
+                    {name,
+                     FieldIndexMeta(name, {{"index_type", "INVERTED"}}, {})}});
+            growing->PrepareGrowingIndexForQuery(nullptr, name, eligible);
             if (mode != 0 && n >= 100000)
                 ASSERT_TRUE(AwaitGrowingString(*growing, name));
             EXPECT_EQ(bool(growing->PinGrowingIndex(nullptr, name)),
@@ -1697,9 +1687,19 @@ TEST(GrowingScalarIntegration, SortedStringQueryBoundsAndColdReopen) {
             }
             if (mode != 0) {
                 auto expanded = std::make_shared<Schema>(*schema);
-                auto added = AddOptInString(*expanded, "added", true);
+                auto added =
+                    expanded->AddDebugField("added", DataType::VARCHAR, true);
                 expanded->set_schema_version(schema->get_schema_version() + 1);
                 growing->Reopen(expanded);
+                EXPECT_FALSE(growing->HasIndex(added));
+                auto added_meta = std::make_shared<CollectionIndexMeta>(
+                    1024,
+                    std::map<FieldId, FieldIndexMeta>{
+                        {added,
+                         FieldIndexMeta(
+                             added, {{"index_type", "INVERTED"}}, {})}});
+                growing->PrepareGrowingIndexForQuery(
+                    nullptr, added, added_meta);
                 if (n >= 100000)
                     ASSERT_TRUE(AwaitGrowingString(*growing, added));
                 auto pin = growing->PinGrowingIndex(nullptr, added, n);
@@ -1721,17 +1721,277 @@ TEST(GrowingScalarIntegration, SortedStringLeavesMmapAndPrimaryKeyOnRawPath) {
     config.set_growing_string_index(true);
     Schema schema;
     auto pk = schema.AddDebugField("pk", DataType::VARCHAR);
-    auto name = AddOptInString(schema, "name", false);
+    auto name = schema.AddDebugField("name", DataType::VARCHAR);
     schema.set_primary_field_id(pk);
     GrowingIndexSet indexes;
     ConcurrentVector<std::string> heap(16);
-    EXPECT_FALSE(
-        indexes.StageAppender(schema, pk, empty_index_meta, config, 0, &heap));
+    auto meta = std::make_shared<CollectionIndexMeta>(
+        1024,
+        std::map<FieldId, FieldIndexMeta>{
+            {pk, FieldIndexMeta(pk, {{"index_type", "INVERTED"}}, {})},
+            {name, FieldIndexMeta(name, {{"index_type", "INVERTED"}}, {})}});
+    EXPECT_FALSE(indexes.StageAppender(
+        schema, pk, meta, config, 0, &heap, nullptr, true));
     auto manager = storage::MmapManager::GetInstance().GetMmapChunkManager();
     auto descriptor = manager->Register();
     ConcurrentVector<std::string> raw(16, descriptor);
-    EXPECT_FALSE(
-        indexes.StageAppender(schema, name, empty_index_meta, config, 0, &raw));
+    EXPECT_FALSE(indexes.StageAppender(
+        schema, name, meta, config, 0, &raw, nullptr, true));
     EXPECT_THROW(MakeGrowingStringSource(&raw), SegcoreError);
     manager->UnRegister(descriptor);
+}
+
+namespace {
+IndexMetaPtr
+StringReadMeta(FieldId field, FieldId vector, bool include_string) {
+    std::map<FieldId, FieldIndexMeta> fields;
+    fields.emplace(
+        vector,
+        FieldIndexMeta(
+            vector, {{"index_type", "FLAT"}, {"metric_type", "L2"}}, {}));
+    if (include_string)
+        fields.emplace(field,
+                       FieldIndexMeta(field, {{"index_type", "INVERTED"}}, {}));
+    return std::make_shared<CollectionIndexMeta>(1024, std::move(fields));
+}
+
+proto::plan::Expr
+StringEqual(FieldId field, proto::plan::OpType op = proto::plan::Equal) {
+    proto::plan::Expr expression;
+    auto* unary = expression.mutable_unary_range_expr();
+    unary->set_op(op);
+    unary->mutable_value()->set_string_val("alpha");
+    unary->set_allocated_column_info(
+        test::GenColumnInfo(field.get(), proto::schema::VarChar, false, false));
+    return expression;
+}
+
+void
+InsertStringRows(SegmentGrowingImpl& segment,
+                 SchemaPtr schema,
+                 FieldId field,
+                 int64_t rows) {
+    auto data = DataGen(schema, rows, 42);
+    const auto begin = segment.PreInsert(rows);
+    for (int64_t row = 0; row < rows; ++row) {
+        data.row_ids_[row] = begin + row;
+        data.timestamps_[row] = begin + row + 1;
+    }
+    for (auto& column : *data.raw_->mutable_fields_data()) {
+        if (column.field_id() == field.get()) {
+            auto* values = column.mutable_scalars()->mutable_string_data();
+            values->clear_data();
+            for (int64_t row = 0; row < rows; ++row) values->add_data("alpha");
+        }
+    }
+    segment.Insert(begin,
+                   rows,
+                   data.row_ids_.data(),
+                   data.timestamps_.data(),
+                   data.SharedRaw());
+}
+
+int64_t
+ReadStringView(SegmentGrowingImpl& segment,
+               Collection& collection,
+               FieldId vector,
+               const proto::plan::Expr* expr,
+               bool search) {
+    proto::plan::PlanNode wire;
+    if (search) {
+        auto* anns = wire.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vector.get());
+        auto* info = anns->mutable_query_info();
+        info->set_topk(1);
+        info->set_round_decimal(-1);
+        info->set_metric_type("L2");
+        info->set_search_params("{}");
+        if (expr)
+            *anns->mutable_predicates() = *expr;
+        auto bytes = wire.SerializeAsString();
+        CSearchPlan output = nullptr;
+        auto status = ::CreateSearchPlanByExpr(
+            &collection, bytes.data(), bytes.size(), &output);
+        EXPECT_EQ(status.error_code, Success) << status.error_msg;
+        if (status.error_code != Success) {
+            free(const_cast<char*>(status.error_msg));
+            return -1;
+        }
+        std::unique_ptr<query::Plan> plan(static_cast<query::Plan*>(output));
+        EXPECT_EQ(plan->read_index_meta_, collection.get_index_meta());
+        auto result = segment.Search(plan.get(),
+                                     nullptr,
+                                     MAX_TIMESTAMP,
+                                     folly::CancellationToken(),
+                                     0,
+                                     0,
+                                     0,
+                                     true,
+                                     false,
+                                     nullptr);
+        return result->valid_count_;
+    }
+    auto* query = wire.mutable_query();
+    auto* count = query->add_aggregates();
+    count->set_op(proto::plan::count);
+    count->set_field_id(0);
+    if (expr)
+        *query->mutable_predicates() = *expr;
+    auto bytes = wire.SerializeAsString();
+    CRetrievePlan output = nullptr;
+    auto status = ::CreateRetrievePlanByExpr(
+        &collection, bytes.data(), bytes.size(), &output);
+    EXPECT_EQ(status.error_code, Success) << status.error_msg;
+    if (status.error_code != Success) {
+        free(const_cast<char*>(status.error_msg));
+        return -1;
+    }
+    std::unique_ptr<query::RetrievePlan> plan(
+        static_cast<query::RetrievePlan*>(output));
+    EXPECT_EQ(plan->read_index_meta_, collection.get_index_meta());
+    auto result = segment.Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, 1024 * 1024, false);
+    EXPECT_EQ(result->fields_data_size(), 1);
+    if (result->fields_data_size() != 1)
+        return -1;
+    const auto& counts = result->fields_data(0).scalars().long_data();
+    EXPECT_EQ(counts.data_size(), 1);
+    return counts.data_size() == 1 ? counts.data(0) : -1;
+}
+}  // namespace
+
+TEST(GrowingScalarIntegration,
+     LazyAdmissionUsesRequestMetadataForSearchAndRetrieve) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    const auto cache = exec::ExprResCacheManager::IsEnabled();
+    exec::ExprResCacheManager::SetEnabled(false);
+    auto restore_cache = std::shared_ptr<void>(nullptr, [cache](void*) {
+        exec::ExprResCacheManager::SetEnabled(cache);
+    });
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto name = schema->AddDebugField("name", DataType::VARCHAR);
+    auto vec = schema->AddDebugField("vec", DataType::VECTOR_FLOAT, 2, "L2");
+    schema->set_primary_field_id(pk);
+    auto indexed = StringReadMeta(name, vec, true);
+    Collection v1(schema), v2(schema);
+    v1.set_index_meta(indexed);
+    v2.set_index_meta(StringReadMeta(name, vec, false));
+    auto equal = StringEqual(name);
+    for (bool search : {false, true}) {
+        config.set_growing_string_index(true);
+        auto owned = CreateGrowingSegment(schema, indexed);
+        auto& segment = dynamic_cast<SegmentGrowingImpl&>(*owned);
+        InsertStringRows(segment, schema, name, 99999);
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &equal, search), 99999);
+        EXPECT_FALSE(segment.HasIndex(name));
+        InsertStringRows(segment, schema, name, 1);
+        // G1 still has I in its construction metadata. V2 must not admit it.
+        EXPECT_EQ(ReadStringView(segment, v2, vec, &equal, search), 100000);
+        EXPECT_FALSE(segment.HasIndex(name));
+        config.set_growing_string_index(false);
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &equal, search), 100000);
+        EXPECT_FALSE(segment.HasIndex(name));
+        config.set_growing_string_index(true);
+        EXPECT_EQ(ReadStringView(segment, v1, vec, nullptr, search), 100000);
+        EXPECT_FALSE(segment.HasIndex(name));
+        for (auto op : {proto::plan::PostfixMatch,
+                        proto::plan::InnerMatch,
+                        proto::plan::Match}) {
+            auto unsupported = StringEqual(name, op);
+            EXPECT_EQ(ReadStringView(segment, v1, vec, &unsupported, search),
+                      100000);
+            EXPECT_FALSE(segment.HasIndex(name));
+        }
+        proto::plan::Expr empty;
+        empty.mutable_term_expr()->set_allocated_column_info(
+            test::GenColumnInfo(
+                name.get(), proto::schema::VarChar, false, false));
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &empty, search), 0);
+        EXPECT_FALSE(segment.HasIndex(name));
+        proto::plan::Expr unused;
+        auto* conjunction = unused.mutable_binary_expr();
+        conjunction->set_op(proto::plan::BinaryExpr::LogicalAnd);
+        *conjunction->mutable_left() = empty;
+        *conjunction->mutable_right() = equal;
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &unused, search), 0);
+        EXPECT_FALSE(segment.HasIndex(name));
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &equal, search), 100000);
+        ASSERT_TRUE(segment.HasIndex(name));
+        ASSERT_TRUE(AwaitGrowingString(segment, name));
+        // DROP affects eligibility before admission, never this existing owner.
+        InsertStringRows(segment, schema, name, 73000);
+        EXPECT_EQ(ReadStringView(segment, v2, vec, &equal, search), 173000);
+        ASSERT_TRUE(segment.HasIndex(name));
+        EXPECT_EQ(segment.IndexRegistrations(name).size(), 1);
+        EXPECT_EQ(ReadStringView(segment, v1, vec, &equal, search), 173000);
+    }
+}
+
+TEST(GrowingScalarIntegration, OptionalBuildDoesNotGateSegmentVisibility) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore restore(config);
+    config.set_growing_string_index(true);
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto name = schema->AddDebugField("name", DataType::VARCHAR);
+    auto vec = schema->AddDebugField("vec", DataType::VECTOR_FLOAT, 2, "L2");
+    schema->set_primary_field_id(pk);
+    auto indexed = StringReadMeta(name, vec, true);
+    auto owned = CreateGrowingSegment(schema, empty_index_meta);
+    auto& segment = dynamic_cast<SegmentGrowingImpl&>(*owned);
+    InsertStringRows(segment, schema, name, 100000);
+    EXPECT_FALSE(segment.HasIndex(name));
+
+    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t entered = 0;
+    bool release = false;
+    const auto workers = pool.numThreads();
+    std::vector<folly::SemiFuture<folly::Unit>> blockers;
+    for (size_t i = 0; i < workers; ++i) {
+        blockers.push_back(folly::via(&pool, [&] {
+                               std::unique_lock lock(mutex);
+                               ++entered;
+                               cv.notify_all();
+                               cv.wait(lock, [&] { return release; });
+                           }).semi());
+    }
+    auto unblock = std::shared_ptr<void>(nullptr, [&](void*) {
+        {
+            std::lock_guard lock(mutex);
+            release = true;
+        }
+        cv.notify_all();
+        for (auto& blocker : blockers) std::move(blocker).get();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+            return entered == workers;
+        }));
+    }
+    // Concurrent first requests share registration; all return without LOW.
+    std::vector<std::future<void>> requests;
+    for (int i = 0; i < 8; ++i)
+        requests.push_back(std::async(std::launch::async, [&] {
+            segment.PrepareGrowingIndexForQuery(nullptr, name, indexed);
+        }));
+    for (auto& request : requests) request.get();
+    ASSERT_EQ(segment.IndexRegistrations(name).size(), 1);
+    EXPECT_FALSE(segment.PinGrowingIndex(nullptr, name));
+    InsertStringRows(segment, schema, name, 73000);
+    EXPECT_EQ(segment.get_row_count(), 173000);
+    Collection dropped(schema);
+    dropped.set_index_meta(StringReadMeta(name, vec, false));
+    auto equal = StringEqual(name);
+    EXPECT_EQ(ReadStringView(segment, dropped, vec, &equal, false), 173000);
+    EXPECT_FALSE(segment.PinGrowingIndex(nullptr, name));
+    unblock.reset();
+    ASSERT_TRUE(AwaitGrowingString(segment, name));
+    EXPECT_EQ(ReadStringView(segment, dropped, vec, &equal, false), 173000);
 }

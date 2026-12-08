@@ -27,6 +27,7 @@
 
 #include "common/Common.h"
 #include "common/Types.h"
+#include "common/IndexMeta.h"
 #include "common/Exception.h"
 #include "common/StructElementOffsets.h"
 #include "common/OpContext.h"
@@ -371,6 +372,16 @@ class QueryContext : public Context {
         read_schema_ = std::move(schema);
     }
 
+    void
+    set_read_index_meta(IndexMetaPtr meta) {
+        read_index_meta_ = std::move(meta);
+    }
+
+    const IndexMetaPtr&
+    get_read_index_meta() const {
+        return read_index_meta_;
+    }
+
     SchemaPtr
     get_read_schema() const {
         AssertInfo(read_schema_ || !segment_->RequiresExplicitReadSchema(),
@@ -433,6 +444,7 @@ class QueryContext : public Context {
     // is the single owner for the whole ExecuteTask.
     std::shared_ptr<const segcore::SegmentReadSnapshot> read_snapshot_{nullptr};
     SchemaPtr read_schema_;
+    IndexMetaPtr read_index_meta_;
 
     // MVCC fast path: set true when sealed + no-filter + no-delete + no-TTL
     bool all_rows_visible_{false};

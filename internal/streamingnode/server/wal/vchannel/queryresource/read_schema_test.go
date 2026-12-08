@@ -133,6 +133,40 @@ func TestReadSchemaLoadScopesIsolateIndexMetadata(t *testing.T) {
 	}
 }
 
+func TestReadSchemaVarcharIndexDropKeepsOldBinding(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Name: "varchar-index", Version: 1, Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "name", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "256"}}},
+	}}
+	module := &readSchemas{pool: &readSchemaPool{resources: make(map[collectionSchemaKey]*readSchema)}, capture: func(_ *viewpb.QueryViewMeta, fn func(walview.VChannelWALView)) bool {
+		fn(walview.VChannelWALView{CollectionID: 7885, Schema: schema})
+		return true
+	}}
+	provider := fakeLoadInfoProvider{}
+	patch := mockey.Mock(fakeLoadInfoProvider.QueryViewLoadInfo).To(func(_ fakeLoadInfoProvider, _ context.Context, _ int64, version uint64) (QueryViewLoadInfo, error) {
+		info := QueryViewLoadInfo{}
+		if version == 19 {
+			info.IndexInfos = []*indexpb.IndexInfo{{CollectionID: 7885, FieldID: 101, IndexID: 10, IndexParams: []*commonpb.KeyValuePair{{Key: "index_type", Value: "INVERTED"}}}}
+		}
+		return info, nil
+	}).Build()
+	defer patch.UnPatch()
+	old := module.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, LoadInfoVersion: 19}).(*readSchemaBinding)
+	dropped := module.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, LoadInfoVersion: 7}).(*readSchemaBinding)
+	defer old.Release()
+	defer dropped.Release()
+	require.NoError(t, old.Prepare(t.Context(), provider))
+	require.NoError(t, dropped.Prepare(t.Context(), provider))
+	require.NotSame(t, old.schema, dropped.schema)
+	require.Len(t, old.schema.collection.IndexMeta().GetIndexMetas(), 1)
+	require.EqualValues(t, 101, old.schema.collection.IndexMeta().GetIndexMetas()[0].GetFieldID())
+	require.Empty(t, dropped.schema.collection.IndexMeta().GetIndexMetas())
+	// A load-version identity does not rewrite the earlier View's CCollection.
+	require.NoError(t, old.Prepare(t.Context(), provider))
+	require.Len(t, old.schema.collection.IndexMeta().GetIndexMetas(), 1)
+}
+
 func TestReadSchemaFailedPreparationDoesNotRetainOwnership(t *testing.T) {
 	paramtable.Init()
 	schema := mock_segcore.GenTestCollectionSchema("failed-binding", schemapb.DataType_Int64, false)

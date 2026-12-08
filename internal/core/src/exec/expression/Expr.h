@@ -544,6 +544,10 @@ class Expr : public std::enable_shared_from_this<Expr> {
     virtual double
     PrefetchWaitMicros() const;
 
+    virtual void
+    SetReadIndexMeta(IndexMetaPtr meta) {
+    }
+
     // Bind the request-scoped sealed read snapshot to this expression.
     // Called right after construction by the expression compiler; the pointer
     // is borrowed from the owning QueryContext and stays valid for the whole
@@ -702,6 +706,11 @@ class SegmentExpr : public Expr {
             (namespace_field.has_value() &&
              namespace_field.value() == field_id_);
         feature_recorder_ = internal ? nullptr : recorder;
+    }
+
+    void
+    SetReadIndexMeta(IndexMetaPtr meta) override {
+        read_index_meta_ = std::move(meta);
     }
 
     void
@@ -3808,8 +3817,20 @@ class SegmentExpr : public Expr {
         num_index_chunk_ = 0;
     }
 
+    // Prefetch may prepare branches which short-circuit without evaluation.
+    // Admit only on actual filter evaluation; this request may keep its raw path.
+    void
+    AdmitGrowingIndexForQuery() {
+        if (std::exchange(allow_growing_admission_, false)) {
+            segment_->PrepareGrowingIndexForQuery(
+                op_ctx_, field_id_, read_index_meta_);
+        }
+    }
+
     bool
-    SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
+    SelectAndCreateIndexReader(const ExprIndexRequirement& req,
+                               bool allow_growing_admission = false) {
+        allow_growing_admission_ |= allow_growing_admission;
         auto capabilities =
             segment_->ResolveIndexCapability(op_ctx_, field_id_);
         auto decision = exec::DetermineExecPath(req, capabilities);
@@ -4530,6 +4551,8 @@ class SegmentExpr : public Expr {
     }
 
     const segcore::SegmentInternalInterface* segment_;
+    IndexMetaPtr read_index_meta_;
+    bool allow_growing_admission_{false};
     // Request-scoped sealed read snapshot, borrowed from the owning
     // QueryContext. Null for growing segments and non-pinned paths.
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};

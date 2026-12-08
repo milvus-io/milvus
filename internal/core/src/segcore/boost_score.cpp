@@ -197,6 +197,7 @@ ComputeScorerScoresOnPreparedChunks(
     // The operation pins the plan's schema, independently of the shared
     // physical segment. Both synchronous and asynchronous scoring use it.
     query_context->set_read_schema(plan->schema_);
+    query_context->set_read_index_meta(plan->read_index_meta_);
     query_context->set_read_snapshot(segment->CaptureReadSnapshot());
     query_context->set_search_info(plan->plan_node_->search_info_);
 

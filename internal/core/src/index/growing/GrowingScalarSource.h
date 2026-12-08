@@ -39,6 +39,10 @@ class GrowingStringSource {
         VisitRange(int64_t begin,
                    int64_t end,
                    const Visitor& visitor) const = 0;
+        virtual bool
+        IsNullable() const noexcept = 0;
+        virtual void
+        CopyValidity(int64_t begin, int64_t count, bool* out) const = 0;
     };
 
     virtual ~GrowingStringSource() = default;

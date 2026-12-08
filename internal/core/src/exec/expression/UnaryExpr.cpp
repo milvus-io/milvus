@@ -173,6 +173,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         SetHasOffsetInput(true);
     }
     WaitPrefetch();
+    AdmitGrowingIndexForQuery();
     SetHasOffsetInput(input != nullptr);
     tracer::AutoSpan span(
         "PhyUnaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
@@ -2178,7 +2179,9 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         ClearSelectedIndex();
         req.reader = RequiredReader::PatternMatch;
     }
-    SelectAndCreateIndexReader(req);
+    SelectAndCreateIndexReader(req,
+                               IsCompareOp(expr_->op_type_) ||
+                                   expr_->op_type_ == proto::plan::PrefixMatch);
     if (exec_path_ != ExprExecPath::ScalarIndex) {
         return;
     }

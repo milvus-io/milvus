@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -29,7 +30,6 @@
 #include "cachinglayer/Manager.h"
 #include "log/Log.h"
 #include "storage/ThreadPools.h"
-#include "index/SharedValidityBitmap.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
@@ -105,10 +105,10 @@ struct SortedStringGeneration {
     SortedStringGeneration(
         std::shared_ptr<const GrowingStringSource::View> source,
         size_t end,
-        ValidityView validity,
-        const std::shared_ptr<SortedArrayMemory>& memory)
+        const std::shared_ptr<SortedArrayMemory>& memory,
+        const SortedStringArraySnapshot* previous)
         : charge(memory, sizeof(*this)),
-          sorted(std::move(source), end, validity, memory) {
+          sorted(std::move(source), end, {}, memory, previous) {
     }
     SortedArrayCharge charge;
     SortedStringArraySnapshot sorted;
@@ -118,20 +118,17 @@ struct SortedStringReadState {
     SortedStringReadState(
         std::shared_ptr<const GrowingStringSource::View> source,
         std::shared_ptr<const SortedStringGeneration> generation,
-        SharedValidityBitmap::Snapshot validity,
-        std::shared_ptr<SortedArrayCharge> validity_charge,
+        size_t row_end,
         const std::shared_ptr<SortedArrayMemory>& memory)
         : charge(memory, sizeof(*this)),
           source(std::move(source)),
           generation(std::move(generation)),
-          validity(std::move(validity)),
-          validity_charge(std::move(validity_charge)) {
+          row_end(row_end) {
     }
     SortedArrayCharge charge;
     const std::shared_ptr<const GrowingStringSource::View> source;
     const std::shared_ptr<const SortedStringGeneration> generation;
-    const SharedValidityBitmap::Snapshot validity;
-    const std::shared_ptr<SortedArrayCharge> validity_charge;
+    const size_t row_end;
 };
 
 class SortedStringReader final
@@ -142,8 +139,7 @@ class SortedStringReader final
  public:
     SortedStringReader(std::shared_ptr<const SortedStringReadState> state,
                        size_t end)
-        : state_(std::move(state)),
-          count_(std::min(end, state_->validity.Count())) {
+        : state_(std::move(state)), count_(std::min(end, state_->row_end)) {
     }
     ReaderCaps
     Caps() const override {
@@ -239,7 +235,21 @@ class SortedStringReader final
     }
     TargetBitmap
     IsNotNull() const override {
-        return state_->validity.ToBitmap(count_);
+        auto result = state_->generation->sorted.IsNotNull(count_);
+        const auto begin = result.size();
+        result.resize(count_, true);
+        if (state_->source->IsNullable() && begin < count_) {
+            std::array<bool, 4096> valid;
+            for (size_t row = begin; row < count_;) {
+                const auto n = std::min(valid.size(), count_ - row);
+                state_->source->CopyValidity(row, n, valid.data());
+                for (size_t i = 0; i < n; ++i)
+                    if (!valid[i])
+                        result.reset(row + i);
+                row += n;
+            }
+        }
+        return result;
     }
     TargetBitmap
     IsNull() const override {
@@ -282,7 +292,7 @@ class SortedStringReader final
     }
     TargetBitmap
     ValidOnly(TargetBitmap result) const {
-        if (!state_->validity.AllValid())
+        if (state_->source->IsNullable())
             result &= IsNotNull();
         return result;
     }
@@ -301,12 +311,11 @@ class SortedStringPublication final : public IIndex {
         return {{.predicate = true, .pattern_match = true},
                 Domain::Row,
                 DataType::VARCHAR,
-                static_cast<int64_t>(state_->validity.Count())};
+                static_cast<int64_t>(state_->row_end)};
     }
     IIndexReaderBasePtr
     CreateReader(milvus::OpContext*) const override {
-        return std::make_unique<SortedStringReader>(state_,
-                                                    state_->validity.Count());
+        return std::make_unique<SortedStringReader>(state_, state_->row_end);
     }
     IIndexReaderBasePtr
     CreateReaderForRows(milvus::OpContext*, int64_t end) const override {
@@ -322,15 +331,13 @@ class SortedStringPublication final : public IIndex {
     const std::shared_ptr<const SortedStringReadState> state_;
 };
 
-class SortedStringGrowingIndex final : public IGrowingIndex,
-                                       public IAppendable<TextBatch> {
+class SortedStringGrowingIndex final : public IGrowingIndex {
  public:
     SortedStringGrowingIndex(std::shared_ptr<const GrowingStringSource> source,
                              SortedArrayOptions options)
         : memory_(std::make_shared<SortedArrayMemory>()),
           source_(std::move(source)),
-          options_(options),
-          validity_(64) {
+          options_(options) {
         AssertInfo(
             source_ && options_.rebuild_rows > 0,
             "sorted string source and positive rebuild threshold are required");
@@ -339,10 +346,50 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
         cancellation_.requestCancellation();
     }
     void
-    CommitIfNeeded() override {
-        std::unique_lock lock(writer_mutex_, std::try_to_lock);
-        if (lock.owns_lock())
-            Complete(false);
+    OnRawDataReady(int64_t end) noexcept override {
+        if (end < 0 || static_cast<uint64_t>(end) > UINT32_MAX)
+            return;
+        auto current = completed_end_.load(std::memory_order_relaxed);
+        while (current < end &&
+               !completed_end_.compare_exchange_weak(current, end)) {
+        }
+        CommitIfNeeded();
+    }
+    void
+    CommitIfNeeded() noexcept override {
+        Maintain(false);
+    }
+    void
+    Flush() override {
+        Maintain(true);
+    }
+    GrowingIndexSnapshotPin
+    PinSnapshot(milvus::OpContext* op_ctx,
+                std::optional<int64_t> query_row_end) const override {
+        const auto end = query_row_end.value_or(completed_end_.load());
+        AssertInfo(end >= 0 && static_cast<uint64_t>(end) <= UINT32_MAX,
+                   "invalid sorted string query row bound");
+        auto generation = std::atomic_load(&generation_);
+        if (!generation)
+            return {};
+        // Invalid raw bounds remain errors. Only allocation failure of this
+        // optional request reader falls back to the ordinary raw evaluator.
+        std::shared_ptr<const GrowingStringSource::View> source;
+        try {
+            source = source_->Pin(end);
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
+        try {
+            auto state = std::make_shared<SortedStringReadState>(
+                std::move(source), std::move(generation), end, memory_);
+            return MakeSnapshotPin(
+                std::make_shared<SortedStringPublication>(std::move(state)),
+                end,
+                op_ctx);
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
     }
     DataType
     ValueType() const override {
@@ -356,169 +403,80 @@ class SortedStringGrowingIndex final : public IGrowingIndex,
     MemoryUsage() const override {
         return memory_->Bytes();
     }
-    void
-    Flush() override {
-        std::lock_guard lock(writer_mutex_);
-        Complete(true);
-    }
-    void
-    Append(int64_t begin, const TextBatch& batch) override {
-        AssertInfo(begin >= 0 &&
-                       static_cast<uint64_t>(begin) <=
-                           std::numeric_limits<uint32_t>::max() &&
-                       batch.row_count <= std::numeric_limits<uint32_t>::max() -
-                                              static_cast<uint64_t>(begin),
-                   "sorted string append exceeds uint32 row domain");
-        const size_t end = begin + batch.row_count;
-        std::lock_guard lock(writer_mutex_);
-        if (settled_end_ != accepted_end_)
-            Complete(false);
-        if (end <= accepted_end_) {
-            Complete(false);
-            return;
-        }
-        AssertInfo(
-            static_cast<size_t>(begin) == accepted_end_ && batch.values,
-            "sorted string append must provide the next raw-ready range");
-        const bool has_null =
-            batch.valid &&
-            std::find(batch.valid, batch.valid + batch.row_count, false) !=
-                batch.valid + batch.row_count;
-        std::shared_ptr<SortedArrayCharge> replacement;
-        validity_.PrepareAppend(end, has_null, [&](size_t bytes) {
-            replacement = std::make_shared<SortedArrayCharge>(memory_, bytes);
-        });
-        if (replacement)
-            validity_charge_ = std::move(replacement);
-        if (has_null)
-            for (size_t i = 0; i < batch.row_count; ++i)
-                if (!batch.valid[i])
-                    validity_.AppendNull(begin + i);
-        validity_.FinishAppend(end);
-        accepted_end_ = end;
-        Complete(false);
-    }
 
  private:
     using BuildFuture =
         folly::SemiFuture<std::shared_ptr<const SortedStringGeneration>>;
 
     void
-    Complete(bool force) {
+    Maintain(bool force) noexcept {
+        // A notifier never waits for another query/notifier or a worker.
+        std::unique_lock lock(writer_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+            return;
+        const auto end = static_cast<size_t>(completed_end_.load());
         if (force)
-            flush_end_ = accepted_end_;
-        // A failed publication leaves the ready result available for retry.
-        auto next = generation_;
-        const bool ready = pending_.valid() && pending_.isReady();
-        if (ready) {
+            flush_end_ = end;
+        if (pending_.valid() && pending_.isReady()) {
+            // Remove even an exceptional future before observing its value.
+            auto ready = std::move(pending_);
+            pending_ = BuildFuture::makeEmpty();
             try {
-                next = pending_.value();
-            } catch (const std::bad_alloc&) {
-                // Executor submission can store allocation failure in the
-                // future before our worker runs. Other exceptions propagate.
-                next.reset();
-            }
-            if (!next) {
-                next = generation_;
+                auto next = std::move(ready).get();
+                if (next)
+                    std::atomic_store(&generation_, std::move(next));
+                else
+                    failed_end_ = build_end_;
+            } catch (...) {
                 failed_end_ = build_end_;
             }
         }
-        if (next && (next != generation_ || settled_end_ != accepted_end_)) {
-            auto state = std::make_shared<SortedStringReadState>(
-                source_->Pin(accepted_end_),
-                next,
-                validity_.Freeze(),
-                validity_charge_,
-                memory_);
-            auto publication =
-                std::make_shared<SortedStringPublication>(std::move(state));
-            PublishSnapshot(std::move(publication), accepted_end_);
-            generation_ = std::move(next);
-        }
-        // Cold owners retain complete raw fallback while their first build runs.
-        settled_end_ = accepted_end_;
-        if (ready) {
-            pending_ = BuildFuture::makeEmpty();
-            try {
-                LOG_INFO(
-                    "growing sorted string build completed: segment={}, "
-                    "field={}, build_end={}, sorted_end={}, accepted_end={}",
-                    options_.segment_id,
-                    options_.field_id,
-                    build_end_,
-                    generation_ ? generation_->sorted.Count() : 0,
-                    accepted_end_);
-            } catch (const std::bad_alloc&) {
-                // Diagnostics must not fail a completed publication.
-            }
-        }
-        const size_t sorted_end = generation_ ? generation_->sorted.Count() : 0;
-        if (pending_.valid() || accepted_end_ < kMinSortedArrayStringRows ||
-            sorted_end == accepted_end_ ||
-            (!force && failed_end_ == accepted_end_) ||
-            (generation_ && sorted_end >= flush_end_ &&
-             accepted_end_ - sorted_end < options_.rebuild_rows))
+        auto generation = std::atomic_load(&generation_);
+        const auto sorted_end = generation ? generation->sorted.Count() : 0;
+        if (pending_.valid() || end < kMinSortedArrayStringRows ||
+            end <= sorted_end || (!force && failed_end_ == end) ||
+            (generation && sorted_end >= flush_end_ &&
+             end - sorted_end < options_.rebuild_rows))
             return;
-
-        // Capture only owned inputs. The worker never accesses this publisher.
-        build_end_ = accepted_end_;
+        build_end_ = end;
         try {
-            auto source = source_->Pin(build_end_);
-            auto frozen = validity_.Freeze();
             auto* executor = options_.build_executor;
             if (!executor)
                 executor = &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+            // Raw pinning, validity collection and sorting all run on LOW.
+            // The job retains its inputs and never accesses the index owner.
             pending_ =
                 folly::via(
                     executor,
-                    [source = std::move(source),
-                     frozen = std::move(frozen),
-                     validity_charge = validity_charge_,
+                    [source = source_,
                      memory = memory_,
-                     end = build_end_,
+                     generation,
+                     end,
                      token = cancellation_.getToken()]()
                         -> std::shared_ptr<const SortedStringGeneration> {
                         if (token.isCancellationRequested())
                             return {};
-                        try {
-                            TargetBitmap valid;
-                            ValidityView view;
-                            std::optional<SortedArrayCharge> scratch;
-                            if (!frozen.AllValid()) {
-                                scratch.emplace(memory,
-                                                ((frozen.Count() + 63) / 64) *
-                                                    sizeof(uint64_t));
-                                valid = frozen.ToBitmap();
-                                view = ValidityView::FromPacked(
-                                    reinterpret_cast<const uint8_t*>(
-                                        valid.data()));
-                            }
-                            auto built =
-                                std::make_shared<SortedStringGeneration>(
-                                    source, end, view, memory);
-                            if (token.isCancellationRequested())
-                                return {};
-                            return built;
-                        } catch (const std::bad_alloc&) {
-                            // Optional optimization: keep raw/old-prefix
-                            // service and retry on a later append or Flush.
+                        auto pinned = source->Pin(end);
+                        auto built = std::make_shared<SortedStringGeneration>(
+                            pinned,
+                            end,
+                            memory,
+                            generation ? &generation->sorted : nullptr);
+                        if (token.isCancellationRequested())
                             return {};
-                        }
+                        return built;
                     })
                     .semi();
-        } catch (const std::bad_alloc&) {
-            failed_end_ = build_end_;
+        } catch (...) {
+            failed_end_ = end;
         }
     }
     const std::shared_ptr<SortedArrayMemory> memory_;
     const std::shared_ptr<const GrowingStringSource> source_;
     const SortedArrayOptions options_;
     std::mutex writer_mutex_;
-    SharedValidityBitmap validity_;
-    std::shared_ptr<SortedArrayCharge> validity_charge_;
+    std::atomic<int64_t> completed_end_{0};
     std::shared_ptr<const SortedStringGeneration> generation_;
-    size_t accepted_end_{0};
-    size_t settled_end_{0};
     size_t build_end_{0};
     size_t failed_end_{0};
     size_t flush_end_{0};

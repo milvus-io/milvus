@@ -61,7 +61,8 @@ class SortedStringArraySnapshot {
         std::shared_ptr<const GrowingStringSource::View> source,
         size_t row_end,
         ValidityView validity,
-        std::shared_ptr<std::pmr::memory_resource> memory = {});
+        std::shared_ptr<std::pmr::memory_resource> memory = {},
+        const SortedStringArraySnapshot* previous = nullptr);
 
     size_t
     Count() const {

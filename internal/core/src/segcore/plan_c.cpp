@@ -46,6 +46,7 @@ CreateSearchPlanByExpr(CCollection c_col,
         auto res = milvus::query::CreateSearchPlanByExpr(
             schema, serialized_expr_plan, size);
         auto col_index_meta = col->get_index_meta();
+        res->read_index_meta_ = col_index_meta;
         auto field_id = milvus::query::GetFieldID(res.get());
         // A collection loaded while it had no vector field and no index
         // carries no index meta at all. Once a vector field is added to it,
@@ -221,6 +222,7 @@ CreateRetrievePlanByExpr(CCollection c_col,
     try {
         auto res = milvus::query::CreateRetrievePlanByExpr(
             col->get_schema(), serialized_expr_plan, size);
+        res->read_index_meta_ = col->get_index_meta();
 
         auto status = CStatus();
         status.error_code = milvus::Success;

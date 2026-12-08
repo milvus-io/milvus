@@ -17,6 +17,7 @@
 #include "index/growing/SortedArrayGrowingIndex.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <tuple>
 
@@ -30,7 +31,8 @@ SortedStringArraySnapshot::SortedStringArraySnapshot(
     std::shared_ptr<const GrowingStringSource::View> source,
     size_t row_end,
     ValidityView validity,
-    std::shared_ptr<std::pmr::memory_resource> memory)
+    std::shared_ptr<std::pmr::memory_resource> memory,
+    const SortedStringArraySnapshot* previous)
     : memory_(std::move(memory)),
       source_(std::move(source)),
       rows_(row_end),
@@ -38,34 +40,68 @@ SortedStringArraySnapshot::SortedStringArraySnapshot(
       validity_(entries_.get_allocator().resource()) {
     AssertInfo(source_ && rows_ <= std::numeric_limits<uint32_t>::max(),
                "invalid sorted string source or row domain");
-    size_t non_null = rows_;
-    if (validity) {
-        non_null = 0;
-        for (size_t row = 0; row < rows_; ++row) non_null += validity[row];
+    const auto begin = previous ? previous->Count() : 0;
+    AssertInfo(begin <= rows_, "sorted string rebuild must extend its prefix");
+    const bool nullable = validity || source_->IsNullable() ||
+                          (previous && !previous->validity_.empty());
+    if (nullable) {
+        validity_.resize((rows_ + 63) / 64, ~uint64_t{0});
+        if (previous && !previous->validity_.empty())
+            std::copy(previous->validity_.begin(),
+                      previous->validity_.end(),
+                      validity_.begin());
+        std::array<bool, 4096> batch;
+        for (size_t row = begin; row < rows_;) {
+            const auto n = std::min(batch.size(), rows_ - row);
+            if (!validity)
+                source_->CopyValidity(row, n, batch.data());
+            for (size_t i = 0; i < n; ++i) {
+                const auto offset = row + i;
+                const auto mask = uint64_t{1} << (offset % 64);
+                if (validity ? validity[offset] : batch[i])
+                    validity_[offset / 64] |= mask;
+                else
+                    validity_[offset / 64] &= ~mask;
+            }
+            row += n;
+        }
     }
-    entries_.reserve(non_null);
-    if (non_null != rows_)
-        validity_.resize((rows_ + 63) / 64, 0);
-    source_->VisitRange(0, rows_, [&](int64_t begin, auto values) {
+    auto is_valid = [&](size_t row) {
+        return validity_.empty() ||
+               (validity_[row / 64] & (uint64_t{1} << (row % 64))) != 0;
+    };
+    size_t non_null = 0;
+    for (size_t row = begin; row < rows_; ++row) non_null += is_valid(row);
+    std::pmr::vector<Entry> tail(entries_.get_allocator().resource());
+    auto& added = previous ? tail : entries_;
+    added.reserve(non_null);
+    source_->VisitRange(begin, rows_, [&](int64_t start, auto values) {
         for (size_t i = 0; i < values.size(); ++i) {
-            const auto row = begin + i;
-            if (!validity || validity[row]) {
+            const auto row = start + i;
+            if (is_valid(row)) {
                 AssertInfo(
                     values[i].size() <= std::numeric_limits<uint32_t>::max(),
                     "sorted string length exceeds uint32 domain");
-                entries_.push_back({values[i].data(),
-                                    static_cast<uint32_t>(values[i].size()),
-                                    static_cast<uint32_t>(row)});
-                if (!validity_.empty())
-                    validity_[row / 64] |= uint64_t{1} << (row % 64);
+                added.push_back({values[i].data(),
+                                 static_cast<uint32_t>(values[i].size()),
+                                 static_cast<uint32_t>(row)});
             }
         }
     });
-    std::sort(
-        entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
-            return std::tuple(a.Value(), a.offset) <
-                   std::tuple(b.Value(), b.offset);
-        });
+    auto less = [](const Entry& a, const Entry& b) {
+        return std::tuple(a.Value(), a.offset) <
+               std::tuple(b.Value(), b.offset);
+    };
+    std::sort(added.begin(), added.end(), less);
+    if (previous) {
+        entries_.reserve(previous->entries_.size() + tail.size());
+        std::merge(previous->entries_.begin(),
+                   previous->entries_.end(),
+                   tail.begin(),
+                   tail.end(),
+                   std::back_inserter(entries_),
+                   less);
+    }
 }
 
 size_t

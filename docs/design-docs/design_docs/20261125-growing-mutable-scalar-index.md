@@ -8,10 +8,10 @@
 - Keep one sorted-single layout: a contiguous array of `(const char*, uint32 length, uint32 offset)`.
   Entries occupy 16 bytes on the supported 64-bit ABI. No grouped postings, frequency map, automatic layout selection, B-tree, or INT64
   backend is included in this extracted feature.
-- Build only from 100,000 accepted rows. Rebuild the complete prefix after another
+- Build only from 100,000 completed rows. Rebuild the complete prefix after another
   50,000 rows by default. Smaller segments use raw evaluation.
 - Keep sorted-prefix plus raw-tail execution inside the reader, behind the existing
-  `IGrowingIndex`, `IAppendable<TextBatch>` and scalar reader interfaces.
+  `IGrowingIndex` and scalar reader interfaces.
 
 ## Existing conventions and reuse
 
@@ -40,16 +40,24 @@ Both settings require restart. `rebuildRows` must be in `[1, 4294967295]`.
 The first-build minimum is fixed at 100,000 rows. Invalid configuration fails
 initialization before updating the C++ configuration.
 
-## Field opt-in
+## Query-lazy admission
 
-- Set `enable_growing_index=true` in field type parameters; absent means false.
-  The global `growingStringIndex.enabled` switch is an additional operational gate.
-- V0 accepts non-PK top-level VARCHAR without `enable_match`. Analyzer-only fields
-  may opt in; `enable_analyzer` alone never creates this scalar index.
-- Creation and field-property ALTER use existing schema validation, metadata and
-  schema WAL/CDC. Dropping the property restores false. New physical Growing
-  owners use the new setting; existing readers/owners retire normally after the
-  existing schema-change fence/flush lifecycle, with no immediate hot replacement.
+An owner is created only when the global switch is enabled, the requesting
+QueryView includes a persistent index for the field, the segment has at least
+100,000 completed rows, and a supported filter actually needs that field.
+Missing request metadata does not fall back to the segment's construction metadata.
+There is no new field schema property or WAL/CDC state.
+
+V0 accepts heap-backed, non-PK top-level VARCHAR without text match. Analyzer-only
+fields follow the same four gates; `enable_analyzer` alone does not enable this
+index. Output-only fields, empty IN, constant NULL checks, and unsupported patterns
+must not create an owner.
+
+Before admission, a View observing DROP cannot create an owner from stale physical
+segment metadata. After admission, the owner follows the physical GrowingSegment:
+DROP does not revoke it, stop tail coverage, or disable later rebuilds. An older
+retained View keeps its own metadata. This reuses the existing Growing lifetime
+rather than introducing hot retirement or metadata mutation.
 
 ## Ownership and append
 
@@ -60,27 +68,32 @@ Segment raw VARCHAR chunks ─────────────────�
 GrowingIndexSet → sorted-string owner
                        │
                        ├─ immutable sorted prefix: (pointer, length, row offset)[]
-                       ├─ pinned raw tail: [sorted_end, accepted_end)
-                       └─ frozen validity + coverage
+                       ├─ pinned raw tail: [sorted_end, query_row_end)
+                       └─ raw validity + query coverage
                                       │
                                query-bound reader
                                       ▼
                          existing Expr bitmap execution
 ```
 
-- Segment feeds contiguous raw-ready batches through its existing text-batch path.
-  Non-nullable feeds allocate no temporary validity array.
-- Below the first-build minimum, append accepts rows without publishing an index;
-  Flush/reopen also respects that minimum. Raw data remains available.
-- Once built, each append publishes coverage through its accepted end. The sorted
-  generation is reused until the accumulated tail reaches the rebuild threshold.
-- A rebuild sorts `[0, accepted_end)` into a replacement generation, then publishes
-  it atomically with the latest raw tail and validity. Work runs on the shared
-  LOW executor with at most one queued/running build per field owner. Append
-  never waits for sorting; queries collect ready results through CommitIfNeeded.
-  Build boundaries use the actual accepted prefix, not rounded 50k multiples.
-  Cold pending owners use raw evaluation; old readers retain their generation.
-  The shared LOW pool can contend with other loads; no dedicated pool is added.
+- The existing mandatory index feed and visibility ACK remain authoritative.
+  Sorted owners do not consume TextBatch or maintain append-time validity copies.
+  After ACK, notification supplies only the completed end and never waits for LOW.
+- Before lazy admission there is no sorted owner, per-row index state, or build job.
+  Admission and maintenance coalesce with try-locks; busy or failed optional work
+  leaves raw evaluation available. Existing vector/text/spatial feed is unchanged.
+- The shared LOW executor permits at most one queued/running build per field.
+  A job retains owned sources and cancellation state, never a Segment/owner raw
+  pointer. Raw pinning and value/validity enumeration run in the worker.
+- The first generation sorts the full captured prefix. A rebuild sorts only
+  `[old_sorted_end, build_end)` and linearly merges it with old entries into a new
+  immutable generation. Equal values retain every original row offset. Validity
+  reuses the old prefix and reads only the added tail. The new generation pins all
+  raw chunks but does not retain a chain of previous sorted arrays.
+- Build boundaries use actual completed rows, not rounded multiples: building
+  173k while rows reach 230k yields 173k sorted plus a 57k raw tail. Queries collect
+  ready results; pending first builds use raw. Shared LOW load contention remains
+  possible; no dedicated pool or priority change is introduced.
 - Raw character payload remains owned by pinned chunks. Index entries and tail
   readers reference it; raw data is also retained for output and unsupported predicates.
 - The physical Growing lifetime governs ownership. No persistence, new WAL/CDC
@@ -91,8 +104,9 @@ GrowingIndexSet → sorted-string owner
 - Expr passes its existing completed visible-row boundary (`active_count`) through
   `PinGrowingIndex` to `CreateReaderForRows`. Other families use the default reader
   factory and retain their current behavior.
-- The reader fixes `Count=min(published_count, query_row_end)`. Publication coverage
-  remains the full accepted prefix and is checked by the existing Expr selection.
+- Each request pin covers its proven query-visible row end, independently of
+  a missed/coalesced append notification. The sorted generation may be older or
+  newer than that bound; raw-tail coverage is fixed for this request.
 - IN/NOT IN, comparisons, binary range, NULL and literal prefix produce row bitmaps.
   Unsupported string patterns use existing raw fallback through `ShouldUseForOp`.
 - Sorted entries are selected by value and filtered by their original row offsets.
@@ -111,13 +125,16 @@ GrowingIndexSet → sorted-string owner
 - `IGrowingIndex::MemoryUsage` reports available tracked bytes; other owners return
   `nullopt`. `GrowingIndexSet` aggregates these reports for segment reporting without
   charging them again through the segment's raw-data estimate. This is not process RSS.
-- Construction failure destroys unpublished allocations and preserves the previous
-  publication. Accepted-but-unpublished rows are retried before accepting another
-  range. Duplicate append retries do not duplicate rows.
-- A failed initial build leaves an empty pin and the raw path available. Exceptions
-  other than optional build allocation failure propagate through maintenance.
-  Allocation failure is retried on a later append boundary or explicit Flush,
-  not once per query. A ready result survives publication failure for retry.
+- Optional submission/build failures clear the failed future and retain the old
+  generation or all-raw fallback. They cannot fail Append, stall ACK, or poison
+  later queries. The same failed boundary is not retried on every query; a later
+  completed boundary or explicit Flush can retry. Request-publication allocation
+  failure uses raw without discarding an already built generation.
+- Actual raw evaluation errors and invalid query bounds still propagate. The
+  optional-work failure boundary does not swallow errors from the raw evaluator.
+- Incremental merge reduces repeated comparisons to
+  `O(delta log delta + prefix + delta)`, but still allocates a complete output;
+  old/new arrays and tail scratch can overlap. No delta-only memory claim is made.
 - A retained pin keeps raw chunks, sorted entries and validity alive after the owner
   is destroyed. Releases refund their corresponding allocations.
 - Mmap storage is excluded because its descriptor can retire blocks before the final
@@ -128,7 +145,10 @@ GrowingIndexSet → sorted-string owner
 Focused tests cover raw-versus-indexed Expr results, NULL/logical composition,
 explicit offsets, older query boundaries, first-build/rebuild thresholds, source
 lifetime, schema reopen, unsupported patterns, PK/mmap exclusion, concurrent append
-with retained readers, allocation rollback, retry and final memory refund.
+with retained readers, allocation rollback, retry and final memory refund. Tests
+also exercise actual CCollection-to-Search/Retrieve metadata, DROP before/after
+admission, concurrent first queries, blocked LOW workers with advancing ACK, and
+tail-only merge source visits. These are validation targets, not performance claims.
 
 Performance reports from the earlier experimental branch motivated this extraction;
 they do not certify performance of this standalone branch. Re-run E2E performance

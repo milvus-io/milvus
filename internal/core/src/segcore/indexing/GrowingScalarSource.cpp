@@ -23,8 +23,10 @@ namespace {
 class ChunkedGrowingStringSource final : public index::GrowingStringSource {
  public:
     explicit ChunkedGrowingStringSource(
-        const ConcurrentVector<std::string>& raw)
+        const ConcurrentVector<std::string>& raw,
+        ThreadSafeValidDataPtr validity)
         : storage_(raw.share_chunk_storage()),
+          validity_(std::move(validity)),
           rows_per_chunk_(raw.get_size_per_chunk()) {
         AssertInfo(!raw.is_mmap() && !raw.is_mapping_storage() &&
                        raw.elements_per_row() == 1 && rows_per_chunk_ > 0,
@@ -33,16 +35,19 @@ class ChunkedGrowingStringSource final : public index::GrowingStringSource {
 
     std::shared_ptr<const View>
     Pin(int64_t row_end) const override {
-        return std::make_shared<PinnedView>(storage_, rows_per_chunk_, row_end);
+        return std::make_shared<PinnedView>(
+            storage_, validity_, rows_per_chunk_, row_end);
     }
 
  private:
     class PinnedView final : public View {
      public:
         PinnedView(std::shared_ptr<ChunkVectorBase<std::string>> storage,
+                   ThreadSafeValidDataPtr validity,
                    int64_t rows_per_chunk,
                    int64_t row_end)
             : storage_(std::move(storage)),
+              validity_(std::move(validity)),
               snapshot_(storage_->acquire()),
               rows_per_chunk_(rows_per_chunk),
               row_end_(row_end) {
@@ -54,6 +59,22 @@ class ChunkedGrowingStringSource final : public index::GrowingStringSource {
                                    storage_->get_chunk_size(snapshot_, last),
                            "sorted string source bound exceeds raw chunks");
             }
+        }
+
+        bool
+        IsNullable() const noexcept override {
+            return validity_ != nullptr;
+        }
+
+        void
+        CopyValidity(int64_t begin, int64_t count, bool* out) const override {
+            AssertInfo(begin >= 0 && count >= 0 && begin <= row_end_ &&
+                           count <= row_end_ - begin && (count == 0 || out),
+                       "invalid sorted string validity range");
+            if (validity_)
+                validity_->bulk_is_valid_range(begin, count, out);
+            else
+                std::fill_n(out, count, true);
         }
 
         void
@@ -80,22 +101,26 @@ class ChunkedGrowingStringSource final : public index::GrowingStringSource {
 
      private:
         const std::shared_ptr<ChunkVectorBase<std::string>> storage_;
+        const ThreadSafeValidDataPtr validity_;
         const ChunkSnapshot snapshot_;
         const int64_t rows_per_chunk_;
         const int64_t row_end_;
     };
     const std::shared_ptr<ChunkVectorBase<std::string>> storage_;
+    const ThreadSafeValidDataPtr validity_;
     const int64_t rows_per_chunk_;
 };
 
 }  // namespace
 
 std::shared_ptr<const index::GrowingStringSource>
-MakeGrowingStringSource(const VectorBase* raw) {
+MakeGrowingStringSource(const VectorBase* raw,
+                        ThreadSafeValidDataPtr validity) {
     const auto* typed = dynamic_cast<const ConcurrentVector<std::string>*>(raw);
     AssertInfo(typed != nullptr,
                "sorted string source requires VARCHAR raw storage");
-    return std::make_shared<ChunkedGrowingStringSource>(*typed);
+    return std::make_shared<ChunkedGrowingStringSource>(*typed,
+                                                        std::move(validity));
 }
 
 }  // namespace milvus::segcore

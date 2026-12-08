@@ -150,6 +150,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     }
 
     void
+    SetReadIndexMeta(IndexMetaPtr meta) {
+        read_index_meta_ = std::move(meta);
+    }
+
+    void
     SetFilterOnly(bool filter_only) {
         filter_only_ = filter_only;
     }
@@ -205,6 +210,7 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     std::optional<int64_t> retrieve_candidate_budget_;
     bool enable_expr_cache_ = false;
     SchemaPtr read_schema_;
+    IndexMetaPtr read_index_meta_;
     milvus::tracer::SpanPtr trace_span_ = nullptr;
 };
 

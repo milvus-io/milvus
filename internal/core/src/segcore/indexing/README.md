@@ -160,17 +160,20 @@ uses it to bound both the indexed prefix and borrowed raw-tail scan internally;
 other families retain their existing reader factory and consumer-side clipping.
 No prefix/tail decision is made by Expr.
 
-`queryNode.segcore.growingStringIndex.enabled` selects the sorted string owner for
-heap-backed, non-PK VARCHAR fields with `enable_growing_index=true` and without
-text match, including schema-reopen
-backfill. Below 100,000 accepted rows the owner has no publication and Expr uses
-raw evaluation. The shared LOW pool builds immutable sorted-single generations in the background,
-with one pending task per owner. Rebuilds sort the complete accepted prefix after
-`rebuildRows` newly appended rows (default 50,000), without rounding the boundary.
-`CommitIfNeeded` collects ready results; the reader combines each prefix with a
-borrowed raw tail. `Flush` requests a final prefix without waiting for sorting or
-bypassing the first-build gate. Cold owners retain raw fallback while pending;
-optional build allocation failure preserves service, while other errors propagate.
+`queryNode.segcore.growingStringIndex.enabled` permits query-lazy sorted owners
+for heap-backed, non-PK VARCHAR without text match. First admission also requires
+100,000 completed rows, a persistent field index in the requesting View metadata,
+and a supported filter. No field property or append-time TextBatch is required.
+Before admission, DROP prevents creation in Views observing its metadata; an
+existing owner continues with the physical segment, including later rebuilds.
+
+The shared LOW pool builds immutable sorted-single generations, one job per owner.
+First build sorts all captured rows; rebuild sorts only the added tail and merges
+with the old array after `rebuildRows` completed rows (default 50,000), without
+rounding. ACK precedes raw-ready notification and never waits for the optional job.
+A request pin covers its own visible row bound using sorted prefix plus raw tail;
+cold/pending/failed builds fall back to raw. Failed optional work is cleared and
+retried at a later boundary, while actual raw evaluation errors still propagate.
 
 Mmap columns retain raw evaluation: descriptor unregistration can retire their
 blocks before the last reader pin. Other field types and specialized owners keep
