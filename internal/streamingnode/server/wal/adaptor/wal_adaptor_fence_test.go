@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -254,7 +255,7 @@ func newFenceTestAlterWALMessage() message.MutableMessage {
 
 func finishFenceTestAppend(ctx context.Context, id int64) message.MessageID {
 	messageID := walimplstest.NewTestMessageID(id)
-	utility.ReplaceAppendResultTimeTick(ctx, uint64(id))
+	utility.ReplaceAppendResultTimeTick(ctx, tsoutil.ComposeTSByTime(time.Now())+uint64(id))
 	utility.ReplaceAppendResultLastConfirmedMessageID(ctx, messageID)
 	return messageID
 }

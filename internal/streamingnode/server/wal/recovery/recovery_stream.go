@@ -150,12 +150,15 @@ func (r *recoveryStorageImpl) buildInitialRecoverySnapshot() *RecoverySnapshot {
 	return snapshot
 }
 
-// buildIdempotencySnapshots restores only the newest retained keyed facts within
-// the PChannel's TTL and size budget. Process-local access refreshes and soft
-// per-VChannel floors are deliberately not recovery promises.
+// Stream directly into the prepared window at WAL open. Callers without a
+// restore sink retain the bounded snapshot API.
 func (r *recoveryStorageImpl) buildIdempotencySnapshots(ctx context.Context) (*idempotencyview.RecoverySnapshot, error) {
 	if r.summaryManager == nil {
 		return nil, nil
+	}
+	if r.restoreIdempotency != nil {
+		err := r.summaryManager.RangeIdempotencyRecovery(ctx, time.Now(), idempotencyview.CurrentTTL(), r.restoreIdempotency)
+		return nil, merr.Wrap(err, "failed to read the idempotency summary")
 	}
 	snapshots, err := r.summaryManager.ReadIdempotencyRecovery(ctx, idempotencyview.LoadRetentionConfig(), time.Now())
 	if err != nil {

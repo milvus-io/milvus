@@ -27,7 +27,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -118,8 +117,9 @@ type ManagerConfig struct {
 	MaxRetentionDuration time.Duration
 	GCInterval           time.Duration
 	OrphanGCInterval     time.Duration
-	IdempotencyRetention idempotencyview.RetentionConfig
-	Logger               *mlog.Logger
+	// IdempotencyTTL supplies the current retry lifetime. A nil function disables protection.
+	IdempotencyTTL func() time.Duration
+	Logger         *mlog.Logger
 	// OnFatal marks the owning WAL unavailable. It must not close or wait for
 	// this manager's tasks; the callback runs on the failing task's goroutine.
 	OnFatal func(error)

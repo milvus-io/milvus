@@ -373,3 +373,10 @@ owns bundle layouts, credentials and relocation.
   its safety window. Disabling it can retain orphan LOBs.
 - Export worker removal never deletes copied objects. Failed/abandoned attempt
   prefixes are not reclaimed by generic orphan GC.
+
+## StreamingNode idempotency spill
+
+The StreamingNode idempotency spill database uses
+`<localStorage.path>/idempotency`. Its Pebble directory is local to the node.
+PChannel, assignment term and open generation identify each WAL's key range.
+Summary and WAL rebuild this transient state after restart or migration.

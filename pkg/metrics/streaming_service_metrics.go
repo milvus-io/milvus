@@ -529,6 +529,15 @@ var (
 		Help: "Current retained idempotency key entries in idempotency window",
 	}, WALVChannelLabelName)
 
+	WALIdempotencyHotBytes = newWALGaugeVec(prometheus.GaugeOpts{
+		Name: "idempotency_hot_bytes",
+		Help: "Estimated bytes of committed idempotency records in memory",
+	}, WALChannelLabelName, WALChannelTermLabelName)
+	WALIdempotencySpillOperations = newWALCounterVec(prometheus.CounterOpts{
+		Name: "idempotency_spill_operations_total",
+		Help: "Idempotency spill operations by kind (write, probe or hit)",
+	}, WALChannelLabelName, WALChannelTermLabelName, "operation")
+
 	WALIdempotencyWindowInflight = newWALGaugeVec(prometheus.GaugeOpts{
 		Name: "idempotency_window_inflight",
 		Help: "Current inflight idempotency key entries in idempotency window",
@@ -759,6 +768,7 @@ func registerWAL(registry *prometheus.Registry) {
 	registry.MustRegister(WALRecoveryInconsistentEventTotal)
 	registry.MustRegister(WALRecoveryIsOnPersisting)
 	registry.MustRegister(WALIdempotencyWindowEntries)
+	registry.MustRegister(WALIdempotencyHotBytes, WALIdempotencySpillOperations)
 	registry.MustRegister(WALIdempotencyWindowInflight)
 	registry.MustRegister(WALIdempotencyDuplicateTotal)
 	registry.MustRegister(WALIdempotencyEvictionTotal)

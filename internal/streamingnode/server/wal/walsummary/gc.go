@@ -25,6 +25,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -303,23 +304,19 @@ func (m *Manager) computeRetentionLocked(now time.Time) []*streamingpb.PChannelS
 	if !m.retentionTriggeredLocked(now) {
 		return nil
 	}
-	// Use exactly the durable selection shared with idempotency recovery. Do not
-	// credit pending/sealed records against history needed after a crash.
-	protected := m.planDurableIdempotencyRecoveryLocked(idempotencyCutoff(now, m.cfg.IdempotencyRetention.TTL), uint64(max(0, m.cfg.IdempotencyRetention.MaxSize)))
-	limit := len(m.manifest.Chunks)
-	if len(protected) > 0 {
-		first := protected[0].chunk.GetGeneration()
-		for i, chunk := range m.manifest.Chunks {
-			if chunk.Generation == first {
-				limit = i
-				break
-			}
-		}
+	var expiry uint64
+	if m.cfg.IdempotencyTTL != nil {
+		expiry = idempotencyview.Cutoff(now, m.cfg.IdempotencyTTL())
 	}
 	retained := m.retainedBytesLocked()
 	cutoff := now.Add(-m.cfg.MaxRetentionDuration)
 	var released []*streamingpb.PChannelSummaryChunkRef
-	for _, chunk := range m.manifest.Chunks[:limit] {
+	for _, chunk := range m.manifest.Chunks {
+		if m.cfg.IdempotencyTTL != nil && chunk.GetEndTimetick() > expiry && slices.ContainsFunc(chunk.GetVchannels(), func(vc *streamingpb.VChannelSummaryChunkIndex) bool {
+			return vc.GetIdempotency() != nil && vc.GetEndTimetick() > expiry
+		}) {
+			break
+		}
 		if retained <= m.cfg.MaxRetentionBytes || retained-chunk.ObjectSize < m.cfg.MaxRetentionBytes ||
 			!tsoutil.PhysicalTime(chunk.EndTimetick).Before(cutoff) || !m.chunkReleasedLocked(chunk) {
 			break

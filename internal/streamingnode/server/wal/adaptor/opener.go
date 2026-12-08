@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -9,7 +10,9 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
@@ -236,6 +239,19 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 	if err != nil {
 		return nil, merr.Wrap(err, "load streaming node query views")
 	}
+	scopedBuilders := slices.Clone(o.interceptorBuilders)
+	var restore func(string, *idempotencyview.Record) error
+	for idx, builder := range scopedBuilders {
+		if b, ok := builder.(*idempotency.Builder); ok {
+			prepared, err := b.Prepare(opt.Channel, roWAL.markUnavailable)
+			if err != nil {
+				return nil, err
+			}
+			scopedBuilders[idx] = prepared
+			resources.idempotency = prepared.Close
+			restore = prepared.Restore
+		}
+	}
 	liveReady := make(chan struct{})
 	builder := newRecoveryStreamBuilder(roWAL, nil, liveReady)
 	rs, snapshot, err := recovery.RecoverRecoveryStorage(
@@ -244,6 +260,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		cp,
 		firstBarrier,
 		recovery.WithWriterCatalog(catalog),
+		recovery.WithIdempotencyRestore(restore),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
 		recovery.WithConsumedThrough(func(tt uint64) {
 			// Bounded recovery precedes WAB construction. Live input starts only
@@ -301,7 +318,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 	for vchannel := range snapshot.WritePathRecovery.VChannels {
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
-	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
+	wal := adaptImplsToRWWAL(roWAL, scopedBuilders, param)
 	wal.queryViewHandler = resources.queryViewHandler
 	wal.viewResourceManager = rs.VChannelManager()
 	close(liveReady)

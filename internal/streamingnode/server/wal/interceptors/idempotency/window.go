@@ -27,6 +27,8 @@ type WindowConfig struct {
 	TTL          time.Duration
 	MaxSize      int
 	MinCount     int
+	MaxCount     int
+	ttlNow       func() time.Duration
 	MaxKeyLength int
 	Now          func() time.Time
 }
@@ -114,8 +116,8 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 	now := w.manager.config.Now()
 	w.manager.expireLocked(now, 256)
 	if entry, ok := w.entries[key]; ok {
-		if !w.manager.expired(entry, now) {
-			w.manager.touchLocked(entry, now)
+		if !w.manager.expired(entry.SourceTimeTick, now) {
+			w.manager.touchLocked(entry)
 			observeWindowDuplicate(vchannelOf(msg))
 			return BeginResult{Decision: BeginDecisionDuplicate, Entry: entry.Record}
 		}
@@ -124,6 +126,29 @@ func (w *Window) Begin(key IdempotencyKey, msg message.MutableMessage) BeginResu
 
 	if pending, ok := w.inflight[key]; ok {
 		return BeginResult{Decision: BeginDecisionWait, Pending: pending}
+	}
+	if w.manager.storageErr != nil {
+		return BeginResult{Err: w.manager.storageErr}
+	}
+	if w.manager.spill != nil && w.manager.spill.MayContain(w.vchannel) {
+		if w.manager.metrics != nil {
+			w.manager.metrics.probes.Inc()
+		}
+		entry, err := w.manager.spill.Get(w.vchannel, string(key), idempotencyview.Cutoff(now, w.manager.ttl()))
+		if err != nil {
+			w.manager.storageFailure(err)
+			return BeginResult{Err: w.manager.storageErr}
+		}
+		if entry != nil {
+			if w.manager.metrics != nil {
+				w.manager.metrics.hits.Inc()
+			}
+			// Drop may already have retired a cold-only channel's counters.
+			if w.hadRecords {
+				observeWindowDuplicate(w.vchannel)
+			}
+			return BeginResult{Decision: BeginDecisionDuplicate, Entry: entry}
+		}
 	}
 
 	pending := &PendingEntry{
@@ -166,6 +191,7 @@ func (w *Window) Record(key IdempotencyKey, result CommitResult, msg message.Mut
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.forgetColdLocked(key)
 	_, evicted := w.storeLocked(key, result)
 	observeWindowEntries(vchannelOf(msg), len(w.entries))
 	return evicted
@@ -183,6 +209,15 @@ func (w *Window) Forget(key IdempotencyKey) {
 	if old := w.entries[key]; old != nil {
 		w.manager.removeLocked(old)
 	}
+	if w.manager.spill != nil {
+		w.manager.storageFailure(w.manager.spill.Forget(w.vchannel, string(key)))
+	}
+}
+
+func (w *Window) forgetColdLocked(key IdempotencyKey) {
+	if w.manager.spill != nil && w.entries[key] == nil {
+		w.manager.storageFailure(w.manager.spill.Forget(w.vchannel, string(key)))
+	}
 }
 
 func (w *Window) storeLocked(key IdempotencyKey, result CommitResult) (*idempotencyview.Record, int) {
@@ -194,8 +229,7 @@ func (w *Window) storeLocked(key IdempotencyKey, result CommitResult) (*idempote
 		InsertResult:           result.IdempotentResult,
 	}
 	now := w.manager.config.Now()
-	w.manager.addLocked(w, entry, now)
-	return entry, w.manager.evictLocked(now)
+	return entry, w.manager.admitLocked(w, entry, now)
 }
 
 func (w *Window) Fail(pending *PendingEntry, err error, msg message.MutableMessage) bool {
