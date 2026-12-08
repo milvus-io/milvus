@@ -265,6 +265,41 @@ TEST_F(StringIndexSortTest, ReverseLookupMmap) {
     }
 }
 
+TEST_F(StringIndexSortTest, DirectReverseLookupMemoryAndMmap) {
+    const std::vector<std::string> values{
+        "", "short", std::string(256, 'x'), std::string("a\0b", 3), "null"};
+    const bool valid[] = {true, true, true, true, false};
+    auto source = milvus::index::CreateStringIndexSort({});
+    source->Build(values.size(), values.data(), valid);
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        auto binary = source->Serialize({});
+        Config config;
+        auto path = TestLocalPath + "direct_reverse_lookup.idx";
+        if (mmap) {
+            config[MMAP_FILE_PATH] = path;
+        }
+        auto index = milvus::index::CreateStringIndexSort({});
+        index->Load(binary, config);
+        for (size_t offset : {3, 1, 3, 0, 2, 4}) {
+            std::string output = "unchanged";
+            EXPECT_EQ(index->Reverse_Lookup(offset, output), valid[offset]);
+            EXPECT_EQ(output, valid[offset] ? values[offset] : "unchanged");
+            auto legacy = index->Reverse_Lookup(offset);
+            EXPECT_EQ(legacy.has_value(), valid[offset]);
+            if (legacy.has_value()) {
+                EXPECT_EQ(*legacy, values[offset]);
+            }
+        }
+        std::string output = "unchanged";
+        EXPECT_FALSE(index->Reverse_Lookup(values.size() + 100, output));
+        EXPECT_EQ(output, "unchanged");
+        if (mmap) {
+            std::remove(path.c_str());
+        }
+    }
+}
+
 TEST_F(StringIndexSortTest, SerializeDeserializeMemory) {
     Config config;
     auto index = milvus::index::CreateStringIndexSort({});
