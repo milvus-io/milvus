@@ -225,23 +225,32 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	takeAllowed := requestAllowsTakeForOutput(resultCount)
 	searchReq.Plan().SetTakeForOutputAllowed(takeAllowed)
 
+	filterOnly := searchReq.FilterOnly()
+	collectReadUsage := selected != nil && req.GetReq().GetCollectSearchReadUsage()
+	var plan *planpb.PlanNode
+	if !filterOnly || collectReadUsage {
+		plan, err = extractPlanWithScorers(req.GetReq().GetSerializedExprPlan())
+		if err != nil {
+			if filterOnly {
+				return merr.Wrap(err, "parse search plan for read metering")
+			}
+			return merr.WrapErrServiceInternalErr(err, "querynode function chain: failed to parse search plan")
+		}
+	}
+
 	// Validate before ANN so invalid chains fail even when there are no local
 	// segments. Filter-only requests only collect statistics for two-stage search.
 	var preparedChains *preparedQueryNodeFunctionChains
-	if !searchReq.FilterOnly() {
-		preparedChains, err = prepareQueryNodeFunctionChains(req.GetReq().GetSerializedExprPlan(), t.collection.Schema())
+	if !filterOnly {
+		preparedChains, err = prepareQueryNodeFunctionChainsFromPlan(plan, t.collection.Schema())
 		if err != nil {
 			return err
 		}
 	}
 	var readUsage *internalpb.QueryReadUsage
-	if selected != nil && req.GetReq().GetCollectSearchReadUsage() {
-		plan, err := extractPlanWithScorers(req.GetReq().GetSerializedExprPlan())
-		if err != nil {
-			return merr.Wrap(err, "parse search plan for read metering")
-		}
-		fields := querymeter.SearchFieldIDs(plan, searchReq.FilterOnly())
-		if !searchReq.FilterOnly() {
+	if collectReadUsage {
+		fields := querymeter.SearchFieldIDs(plan, filterOnly)
+		if !filterOnly {
 			fields = append(fields, req.GetReq().GetSearchReadFieldIds()...)
 			if preparedChains.l0 != nil {
 				fields = append(fields, preparedChains.l0.inputPlan.PhysicalFieldIDs()...)
@@ -300,7 +309,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	// In filter-only mode, extract filter statistics and return early.
 	// This supports two-stage search: stage-1 collects per-segment valid
 	// counts so the delegator can optimize search params for stage-2.
-	if searchReq.FilterOnly() {
+	if filterOnly {
 		if len(results) != len(searchedSegments) {
 			return merr.WrapErrServiceInternalMsg("filter-only search: result count %d != segment count %d", len(results), len(searchedSegments))
 		}

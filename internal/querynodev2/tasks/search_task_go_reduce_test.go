@@ -1295,18 +1295,19 @@ func TestExecuteFilterOnly(t *testing.T) {
 
 	ctx := context.Background()
 
-	queryReq, searchReqFilterOnly, err := mock_segcore.GenFilterOnlySearchRequests(
+	queryReq, err := mock_segcore.GenQueryRequest(
 		ts.collection.GetCCollection(), ts.segIDs, nq, topK, testCollectionID)
 	require.NoError(t, err)
-	defer searchReqFilterOnly.Delete()
-
-	prepare := mockey.Mock(prepareQueryNodeFunctionChains).Return((*preparedQueryNodeFunctionChains)(nil), merr.ErrServiceInternal).Build()
-	defer prepare.UnPatch()
+	queryReq.FilterOnly = true
+	plan := &planpb.PlanNode{}
+	require.NoError(t, proto.Unmarshal(queryReq.GetReq().GetSerializedExprPlan(), plan))
+	plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{l0FunctionChainForTest()}
+	queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
+	require.NoError(t, err)
 
 	task := NewSearchTask(ctx, ts.collection, ts.manager, queryReq, 1)
 	require.NoError(t, task.PreExecute())
 	require.NoError(t, task.Execute())
-	assert.Zero(t, prepare.Times())
 
 	result := task.SearchResult()
 	require.NotNil(t, result)
