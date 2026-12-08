@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
@@ -3224,6 +3225,64 @@ func TestGetStorageCost(t *testing.T) {
 		assert.Equal(t, int64(456), total)
 		assert.InDelta(t, 0.27, ratio, 1e-9)
 		assert.True(t, ok)
+	})
+}
+
+func TestSetStorageCost(t *testing.T) {
+	old := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("true")
+	defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(old)
+
+	cost := segcore.StorageCost{
+		ScannedRemoteBytes: 25,
+		ScannedTotalBytes:  100,
+	}
+
+	t.Run("nil extra info initializes report_value default", func(t *testing.T) {
+		st := merr.Success()
+		SetStorageCost(st, cost)
+		require.NotNil(t, st.ExtraInfo)
+		assert.Equal(t, "0", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("non-nil extra info without report_value backfills default", func(t *testing.T) {
+		st := merr.Success()
+		st.ExtraInfo = map[string]string{"custom_key": "custom_val"}
+		SetReportValue(st, 0)
+		SetStorageCost(st, cost)
+		assert.Equal(t, "custom_val", st.ExtraInfo["custom_key"])
+		assert.Equal(t, "0", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("existing report_value is preserved", func(t *testing.T) {
+		st := merr.Success()
+		SetReportValue(st, 42)
+		SetStorageCost(st, cost)
+		assert.Equal(t, "42", st.ExtraInfo["report_value"])
+		assert.Equal(t, "25", st.ExtraInfo["scanned_remote_bytes"])
+		assert.Equal(t, "100", st.ExtraInfo["scanned_total_bytes"])
+		assert.Equal(t, "0.75", st.ExtraInfo["cache_hit_ratio"])
+	})
+
+	t.Run("skips when disabled or zero bytes or non-ok status", func(t *testing.T) {
+		stZero := merr.Success()
+		SetStorageCost(stZero, segcore.StorageCost{ScannedTotalBytes: 0})
+		assert.Nil(t, stZero.ExtraInfo)
+
+		stErr := merr.Status(merr.ErrServiceInternal)
+		SetStorageCost(stErr, cost)
+		assert.Nil(t, stErr.ExtraInfo)
+
+		prev := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("false")
+		defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(prev)
+		stDisabled := merr.Success()
+		SetStorageCost(stDisabled, cost)
+		assert.Nil(t, stDisabled.ExtraInfo)
 	})
 }
 
