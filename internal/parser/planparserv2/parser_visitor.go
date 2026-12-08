@@ -96,6 +96,13 @@ func (v *ParserVisitor) translateIdentifier(identifier string) (*ExprWithType, e
 	return v.translateIdentifierWithText(identifier, false)
 }
 
+func validateSourceLocationReference(schema *typeutil.SchemaHelper, field *schemapb.FieldSchema) error {
+	if schema.IsSourceLocationField(field) {
+		return merr.WrapErrParameterInvalidMsg("%s is an output-only field", field.GetName())
+	}
+	return nil
+}
+
 func (v *ParserVisitor) translateIdentifierWithText(identifier string, allowText bool) (*ExprWithType, error) {
 	identifier = decodeUnicode(identifier)
 	if strings.EqualFold(identifier, "null") {
@@ -108,6 +115,9 @@ func (v *ParserVisitor) translateIdentifierWithText(identifier string, allowText
 	}
 	field, err := v.schema.GetFieldFromNameDefaultJSON(identifier)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSourceLocationReference(v.schema, field); err != nil {
 		return nil, err
 	}
 	var nestedPath []string
@@ -2575,6 +2585,9 @@ func (v *ParserVisitor) getColumnInfoFromJSONIdentifier(identifier string) (*pla
 	nestedPath := make([]string, 0)
 	field, err := v.schema.GetFieldFromNameDefaultJSON(fieldName)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSourceLocationReference(v.schema, field); err != nil {
 		return nil, err
 	}
 	if field.GetDataType() != schemapb.DataType_JSON &&

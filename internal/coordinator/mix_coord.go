@@ -227,6 +227,9 @@ func (s *mixCoordImpl) initInternal() error {
 		mlog.Error(s.ctx, "rootCoord init failed", mlog.Err(err))
 		return err
 	}
+	if err := s.rootcoordServer.ValidateRecoveredNoRawDataReplication(s.ctx); err != nil {
+		return err
+	}
 	s.fileResourceObserver.InitProxy(s.rootcoordServer.GetProxyClientManager())
 
 	// RootCoord's MetaTable, loaded in Init, owns collection metadata.
@@ -539,6 +542,13 @@ func (s *mixCoordImpl) initStreamingCoord() {
 		WithMetaKV(s.metaKVCreator()).
 		WithSession(s.session).
 		WithMixCoordClient(fMixcoord).
+		WithNoRawDataCollectionCheck(func(ctx context.Context) (bool, error) {
+			// Recovered WAL callbacks can start before RootCoord initializes its meta table.
+			if err := merr.CheckHealthy(s.rootcoordServer.GetStateCode()); err != nil {
+				return false, err
+			}
+			return s.rootcoordServer.HasNoRawDataCollections(ctx)
+		}).
 		Build()
 }
 
@@ -1621,6 +1631,15 @@ func (s *mixCoordImpl) ListRefreshExternalCollectionJobs(ctx context.Context, re
 
 func (s *mixCoordImpl) GetQueryViewLoadInfo(ctx context.Context, req *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
 	return s.queryCoordServer.GetQueryViewLoadInfo(ctx, req)
+}
+
+// AcquireNoRawDataFreezeFence checks QueryCoord (unloaded) and DataCoord (non-empty
+// data + all active indexes finished) under the caller's collection lock.
+func (s *mixCoordImpl) AcquireNoRawDataFreezeFence(ctx context.Context, collectionID int64) (func(), error) {
+	if s.queryCoordServer != nil && s.queryCoordServer.IsCollectionLoaded(ctx, collectionID) {
+		return nil, merr.WrapErrParameterInvalidMsg("collection %d must be released before freezing no-raw-data mode", collectionID)
+	}
+	return s.datacoordServer.AcquireNoRawDataFreezeFence(ctx, collectionID)
 }
 
 // QueryViewCollectionIndexInfos supplies current index descriptors to the load-info

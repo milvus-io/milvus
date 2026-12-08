@@ -53,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -78,8 +79,9 @@ type SearchTask struct {
 	ctx context.Context
 	*internalpb.SearchRequest
 
-	result  *milvuspb.SearchResults
-	request *milvuspb.SearchRequest
+	result         *milvuspb.SearchResults
+	request        *milvuspb.SearchRequest
+	hybridRequests []*milvuspb.SearchRequest
 
 	tr                     *timerecord.TimeRecorder
 	collectionName         string
@@ -239,12 +241,14 @@ func (t *SearchTask) ResultSchema() *schemapb.CollectionSchema {
 
 // NewHybridSearchTask constructs a search task for a HybridSearchRequest. Unlike
 // ConvertHybridSearchToSearch followed by NewSearchTask, it keeps each
-// sub-request's function_score so the sub-search plan can apply it. It also
+// sub-request's function_score so the sub-search plan can apply it, and retains
+// the original sub-requests for schema-aware no-raw-data validation. It also
 // returns the converted SearchRequest the task runs.
 func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest, optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest) {
 	searchRequest, subSearches := convertHybridSearch(request)
 	task := NewSearchTask(ctx, node, sched, searchRequest, optimizedSearch, false, tr)
 	task.hybridSubSearches = subSearches
+	task.hybridRequests = request.GetRequests()
 	return task, searchRequest
 }
 
@@ -422,6 +426,9 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		return err
 	}
 	if err := ValidateNoBlobField(t.schema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := t.validateNoRawDataRequest(); err != nil {
 		return err
 	}
 	t.largeTopKEnabled = collectionInfo.QueryMode == common.QueryModeLargeTopK
@@ -615,6 +622,138 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		mlog.Any("consistency level", consistencyLevel),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
 		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+	return nil
+}
+
+// ValidateNoRawDataSearchPreflight checks no-raw-data request restrictions
+// before any internal QueryTask (e.g. SearchByPK) or Nq==0 early return runs.
+func ValidateNoRawDataSearchPreflight(req *milvuspb.SearchRequest, schema *schemapb.CollectionSchema, schemaHelper *typeutil.SchemaHelper) error {
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil
+	}
+	if err := validateNoRawDataSearchRequestCommon(req, schema, schemaHelper, true, true); err != nil {
+		return err
+	}
+	if len(searchGroupByFieldNames(req.GetSearchParams())) > 0 {
+		return merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
+	}
+	if _, err := parseOrderByFields(req.GetSearchParams(), schema); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveNoRawDataVisitorTimezone(searchParams, collectionProps []*commonpb.KeyValuePair) (string, error) {
+	if tz, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, searchParams); ok && tz != "" {
+		if !timestamptz.IsTimezoneValid(tz) {
+			return "", merr.WrapErrParameterInvalidMsg("unknown or invalid IANA Time Zone ID: %s", tz)
+		}
+		return tz, nil
+	}
+	if tz, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, collectionProps); ok && tz != "" {
+		return tz, nil
+	}
+	return common.DefaultTimezone, nil
+}
+
+func validateNoRawDataFunctionScoreInputs(functionScore *schemapb.FunctionScore, schema *schemapb.CollectionSchema) error {
+	if functionScore == nil {
+		return nil
+	}
+	var locatorID int64
+	for _, field := range schema.GetFields() {
+		if typeutil.IsSourceLocationField(schema, field) {
+			locatorID = field.GetFieldID()
+			break
+		}
+	}
+	for _, fn := range functionScore.GetFunctions() {
+		for _, name := range fn.GetInputFieldNames() {
+			if name == common.SourceLocationFieldName {
+				return merr.WrapErrParameterInvalidMsg("%s is an output-only field", common.SourceLocationFieldName)
+			}
+		}
+		if locatorID != 0 {
+			for _, id := range fn.GetInputFieldIds() {
+				if id == locatorID {
+					return merr.WrapErrParameterInvalidMsg("%s is an output-only field", common.SourceLocationFieldName)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateNoRawDataSearchRequestCommon(req *milvuspb.SearchRequest, schema *schemapb.CollectionSchema, schemaHelper *typeutil.SchemaHelper, checkScorer, checkDSL bool) error {
+	if err := validateNoRawDataOutputFields(req.GetOutputFields(), schema); err != nil {
+		return err
+	}
+	if req.GetSearchAggregation() != nil {
+		return merr.WrapErrParameterInvalidMsg("search aggregation is not supported in no-raw-data mode")
+	}
+	if req.GetHighlighter() != nil {
+		return merr.WrapErrParameterInvalidMsg("highlighting is not supported in no-raw-data mode")
+	}
+	if err := validateNoRawDataFunctionChains(req.GetFunctionChains(), schema); err != nil {
+		return err
+	}
+	if err := validateNoRawDataFunctionScoreInputs(req.GetFunctionScore(), schema); err != nil {
+		return err
+	}
+	needScorer := checkScorer && req.GetFunctionScore() != nil && schemaHelper != nil
+	needDSL := checkDSL && req.GetDsl() != "" && schemaHelper != nil
+	if !needScorer && !needDSL {
+		return nil
+	}
+	tz, err := resolveNoRawDataVisitorTimezone(req.GetSearchParams(), schema.GetProperties())
+	if err != nil {
+		return err
+	}
+	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: tz, MembershipBudget: planparserv2.NewMembershipPreflightBudget()}
+	if needScorer {
+		if _, _, err := planparserv2.CreateSearchScorers(schemaHelper, req.GetFunctionScore(), req.GetExprTemplateValues(), visitorArgs); err != nil {
+			return WrapPlanCreationError(err, "failed to create search scorers")
+		}
+	}
+	if needDSL {
+		if _, err := planparserv2.CreateRetrievePlanArgs(schemaHelper, req.GetDsl(), req.GetExprTemplateValues(), visitorArgs); err != nil {
+			return WrapPlanCreationError(err, "failed to create query plan")
+		}
+	}
+	return nil
+}
+
+func (t *SearchTask) validateNoRawDataRequest() error {
+	schema := t.schema.CollectionSchema
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil
+	}
+	if err := validateNoRawDataSearchRequestCommon(t.request, schema, t.schema.SchemaHelper, false, false); err != nil {
+		return err
+	}
+	for i, sub := range t.request.GetSubReqs() {
+		if err := validateNoRawDataFunctionChains(sub.GetFunctionChains(), schema); err != nil {
+			return merr.Wrapf(err, "sub-search[%d] function chains", i)
+		}
+	}
+	for i, sub := range t.hybridRequests {
+		// Validate only fields dropped during SubSearchRequest conversion;
+		// FunctionChains are already checked via t.request.SubReqs and
+		// FunctionScore is parsed by initAdvancedSearchRequest with the
+		// shared MembershipPreflightBudget and RankParams timezone.
+		if err := validateNoRawDataOutputFields(sub.GetOutputFields(), schema); err != nil {
+			return merr.Wrapf(err, "sub-search[%d]", i)
+		}
+		if sub.GetSearchAggregation() != nil {
+			return merr.WrapErrParameterInvalidMsg("sub-search[%d]: search aggregation is not supported in no-raw-data mode", i)
+		}
+		if sub.GetHighlighter() != nil {
+			return merr.WrapErrParameterInvalidMsg("sub-search[%d]: highlighting is not supported in no-raw-data mode", i)
+		}
+		if err := validateNoRawDataFunctionScoreInputs(sub.GetFunctionScore(), schema); err != nil {
+			return merr.Wrapf(err, "sub-search[%d]", i)
+		}
+	}
 	return nil
 }
 

@@ -208,6 +208,23 @@ SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
     return false;
 }
 
+std::string
+ResolveIndexWarmupPolicy(const std::string& index_warmup_policy,
+                         bool is_vector,
+                         const SealedFieldLayout& fields,
+                         FieldId field_id) {
+    if (!fields.ShouldPreload(field_id)) {
+        return "disable";
+    }
+    if (!index_warmup_policy.empty()) {
+        return index_warmup_policy;
+    }
+    // An empty collection policy delegates to the node's index warmup setting.
+    auto [has_policy, policy] =
+        fields.CollectionWarmupPolicy(is_vector, /*index=*/true);
+    return has_policy ? policy : std::string{};
+}
+
 LoadIndexInfo
 SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     const proto::segcore::FieldIndexInfo* field_index_info,
@@ -278,17 +295,14 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
             // Accept the boolean aliases allowed by Go index validation.
             use_mmap = lower == "true" || lower == "1" || lower == "t";
         }
-        // Extract warmup policy from index params
-        if (kv_pair.key() == "warmup") {
-            load_index_info.warmup_policy = kv_pair.value();
-        }
         load_index_info.index_params[kv_pair.key()] = kv_pair.value();
     }
 
-    // Register every required index, but do not prewarm unhinted fields.
-    if (!fields->ShouldPreload(field_id)) {
-        load_index_info.warmup_policy = "disable";
-    }
+    load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
+        IndexParamOrEmpty(load_index_info, index::WARMUP),
+        IsVectorDataType(load_index_info.field_type),
+        *fields,
+        field_id);
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();
@@ -442,9 +456,17 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         if (!new_info.HasFieldInSchema(field_id)) {
             continue;
         }
+        const auto& ann = new_info.GetRequiredANNIndexes(field_id);
+        const auto& ttl = new_info.GetRequiredTTLIndexes(field_id);
+        const bool required_build_changed =
+            (!ann.empty() && ann != GetRequiredANNIndexes(field_id)) ||
+            (!ttl.empty() && ttl != GetRequiredTTLIndexes(field_id));
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
-                current_index_ids.end()) {
+                    current_index_ids.end() ||
+                required_build_changed) {
+                // Required artifact validation must inspect the new build even
+                // when it retains the collection's catalog index ID.
                 auto& actions = current_indexed_fields.contains(field_id)
                                     ? diff.indexes_to_replace[field_id]
                                     : diff.indexes_to_load[field_id];
@@ -1208,6 +1230,9 @@ SegmentLoadInfo::ComputeInterimIndexes(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& fields,
     const LoadDiffInputState& existing) const {
+    if (fields && fields->is_no_raw_data_mode()) {
+        return;
+    }
     auto eligible = [&](FieldId field_id, bool column_replaced) {
         if (!HasFieldInSchema(field_id) || !fields->has_field(field_id) ||
             field_index_id_cache_.contains(field_id) ||

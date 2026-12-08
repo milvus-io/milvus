@@ -143,6 +143,11 @@ type ExternalCollectionRefreshManager interface {
 	// handler to surface duplicate refresh requests synchronously instead of
 	// allocating a fresh jobID that the WAL ack callback will silently drop.
 	GetActiveJobByCollectionID(collectionID int64) *datapb.ExternalCollectionRefreshJob
+
+	// HasPendingSchemaPublish reports whether the latest applied/finished refresh
+	// job for collectionID still owes an external schema publish notification
+	// that differs from currentSource/currentSpec.
+	HasPendingSchemaPublish(collectionID int64, currentSource, currentSpec string) (int64, bool)
 }
 
 var _ ExternalCollectionRefreshManager = (*Manager)(nil)
@@ -186,8 +191,8 @@ type Manager struct {
 	closeChan chan struct{}
 	wg        sync.WaitGroup
 
-	// notifiedJobs tracks jobs whose schema-update callback has already been
-	// delivered. It guards against repeated invocations of handleJobFinished:
+	// notifiedJobs records in-flight (false) and delivered (true) schema updates.
+	// Either entry guards against repeated invocations of handleJobFinished:
 	// each pass reads collection.Schema before calling schemaUpdater, so
 	// without this dedup a later pass could observe a stale snapshot (before
 	// the WAL broadcast propagates back into the DataCoord cache) and
@@ -205,7 +210,7 @@ type Manager struct {
 	// in the same processJob pass would commit its segments and never publish
 	// the refreshed source/spec. Both maps are guarded by notifiedMu.
 	notifiedMu   sync.Mutex
-	notifiedJobs map[int64]struct{}
+	notifiedJobs map[int64]bool
 	cleanedJobs  map[int64]struct{}
 
 	// initJobsInFlight tracks jobs whose async task-creation (Phase B) is
@@ -249,7 +254,7 @@ func NewExternalCollectionRefreshManager(
 		chunkManager:     chunkManager,
 		notifyIndexChan:  notifyIndexChan,
 		closeChan:        closeChan,
-		notifiedJobs:     make(map[int64]struct{}),
+		notifiedJobs:     make(map[int64]bool),
 		cleanedJobs:      make(map[int64]struct{}),
 		initJobsInFlight: make(map[int64]struct{}),
 	}
@@ -266,6 +271,7 @@ func NewExternalCollectionRefreshManager(
 	m.inspector = newRefreshInspector(ctx, refreshMeta, scheduler, closeChan)
 	m.checker = NewRefreshChecker(ctx, mt, indexMeta, refreshMeta, closeChan, m.handleJobFinished, m.applyFinishedJobSegments, m.handleJobFailed, m.forgetJob, m.ensureTasksForInitJob)
 	m.checker.publishJobInfo = m.publishRefreshJob
+	m.checker.canGCJob = m.canGCJob
 	m.inspector.wrapTask = m.wrapTask
 
 	return m
@@ -659,7 +665,7 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 		m.notifiedMu.Unlock()
 		return
 	}
-	m.notifiedJobs[job.GetJobId()] = struct{}{}
+	m.notifiedJobs[job.GetJobId()] = false
 	mapSize := len(m.notifiedJobs)
 	m.notifiedMu.Unlock()
 	if mapSize > 1000 {
@@ -684,11 +690,12 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 	// wait and leave the refresh to run out its timeout.
 	published := false
 	defer func() {
-		if published {
-			return
-		}
 		m.notifiedMu.Lock()
-		delete(m.notifiedJobs, job.GetJobId())
+		if !published {
+			delete(m.notifiedJobs, job.GetJobId())
+		} else {
+			m.notifiedJobs[job.GetJobId()] = true
+		}
 		m.notifiedMu.Unlock()
 	}()
 
@@ -697,6 +704,14 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 	// reached here after handleJobFailed already reclaimed it does not repeat
 	// the object-store round trip.
 	defer m.cleanupExploreTempOnce(job.GetJobId())
+
+	if latest, _ := m.refreshMeta.latestApplied(job.GetCollectionId()); latest != nil && job.GetJobId() < latest.GetJobId() {
+		mlog.Info(ctx, "skipping schema update for superseded external refresh job",
+			mlog.FieldCollectionID(job.GetCollectionId()), mlog.FieldJobID(job.GetJobId()),
+			mlog.Int64("latestAppliedJobID", latest.GetJobId()))
+		published = true
+		return
+	}
 
 	// Get current collection info
 	collection, err := m.collectionGetter(ctx, job.GetCollectionId())
@@ -711,6 +726,14 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),
 			mlog.Err(err))
+		return
+	}
+
+	if typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+		mlog.Warn(ctx, "skipping external schema update after refresh because collection is already frozen",
+			mlog.FieldJobID(job.GetJobId()),
+			mlog.FieldCollectionID(job.GetCollectionId()))
+		published = true
 		return
 	}
 
@@ -1267,6 +1290,42 @@ func (m *Manager) GetActiveJobByCollectionID(collectionID int64) *datapb.Externa
 	return m.refreshMeta.GetActiveJobByCollectionID(collectionID)
 }
 
+func (m *Manager) canGCJob(job *datapb.ExternalCollectionRefreshJob) bool {
+	latest, appliedCount := m.refreshMeta.latestApplied(job.GetCollectionId())
+	if latest == nil || latest.GetJobId() != job.GetJobId() {
+		return true
+	}
+	// Dropping the winner before a superseded job would let recovery republish the old schema.
+	if appliedCount > 1 {
+		return false
+	}
+	// Read the committed collection view, the same source Freeze validates.
+	collection := m.mt.GetCollection(job.GetCollectionId())
+	if collection == nil || typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
+		return true
+	}
+	if collection.Schema == nil {
+		return false
+	}
+	id, pending := m.HasPendingSchemaPublish(collection.ID, collection.Schema.GetExternalSource(), collection.Schema.GetExternalSpec())
+	return !pending || id != job.GetJobId()
+}
+
+// HasPendingSchemaPublish reports whether the latest applied refresh still owes
+// an update to the collection's external source or spec.
+func (m *Manager) HasPendingSchemaPublish(collectionID int64, currentSource, currentSpec string) (int64, bool) {
+	job := m.refreshMeta.GetLatestAppliedJob(collectionID)
+	if job == nil || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
+		return 0, false
+	}
+	m.notifiedMu.Lock()
+	defer m.notifiedMu.Unlock()
+	if m.notifiedJobs[job.GetJobId()] {
+		return 0, false
+	}
+	return job.GetJobId(), true
+}
+
 // exploreExternalFiles runs one DataCoord-side Explore for the current planning
 // attempt and returns its full file list and shared manifest path.
 func (m *Manager) exploreExternalFiles(
@@ -1303,6 +1362,7 @@ func (m *Manager) exploreExternalFiles(
 		CollectionID:      job.GetCollectionId(),
 		Source:            job.GetExternalSource(),
 		Spec:              job.GetExternalSpec(),
+		NoRawDataMode:     typeutil.IsExternalCollectionNoRawDataMode(collInfo.Schema),
 		MilvusTablePKMode: packed.MilvusTablePrimaryKeyModeFromSchema(collInfo.Schema),
 	}
 

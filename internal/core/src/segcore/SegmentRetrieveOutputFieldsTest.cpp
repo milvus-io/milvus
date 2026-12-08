@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <new>
 #include <thread>
@@ -594,6 +595,45 @@ TEST_F(RetrieveOutputFieldsTest, SplitArrowReadsCheckCombinedBudgetBeforeIO) {
     EXPECT_EQ(second->read_snapshot_captures.load(), 0);
 }
 
+TEST_F(RetrieveOutputFieldsTest, OrderedArrowPreflightRejectsSizeOverflow) {
+    const auto large = schema->AddDebugField("large", DataType::VARCHAR);
+    segment->set_field_avg_size(large, 1, std::numeric_limits<int64_t>::max());
+    segment->before_fetch = [](FieldId, milvus::OpContext*) {
+        ADD_FAILURE() << "unexpected output read after overflowing the budget";
+    };
+    const int32_t indices[] = {0, 0, 0};
+    CSegmentInterface c_segment = segment.get();
+
+    for (const auto& fields :
+         {std::vector<FieldId>{large, pk}, std::vector<FieldId>{large}}) {
+        plan->field_ids_ = fields;
+        ArrowSchema out_schema{};
+        ArrowArray out_array{};
+        auto status =
+            FillRetrieveFieldsOrdered(&c_segment,
+                                      1,
+                                      plan.get(),
+                                      indices,
+                                      offsets.data(),
+                                      offsets.size(),
+                                      std::numeric_limits<int64_t>::max(),
+                                      &out_schema,
+                                      &out_array,
+                                      nullptr);
+        EXPECT_EQ(status.error_code, InvalidParameter);
+        auto cleanup = folly::makeGuard([&] {
+            if (out_array.release) {
+                out_array.release(&out_array);
+            }
+            if (out_schema.release) {
+                out_schema.release(&out_schema);
+            }
+            if (status.error_code != Success) {
+                free(const_cast<char*>(status.error_msg));
+            }
+        });
+    }
+}
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
     AssertCompletesInChild([&] {
         auto* search = milvus::futures::getSearchCPUExecutor();

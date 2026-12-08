@@ -15,17 +15,21 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cctype>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 
 #include "Schema.h"
 #include "arrow/type.h"
 #include "arrow/util/key_value_metadata.h"
+#include "arrow/util/uri.h"
 #include "common/Consts.h"
 #include "common/FieldMeta.h"
 #include "common/SystemProperty.h"
@@ -77,7 +81,147 @@ IsMilvusTableExternalSpec(const std::string& external_spec) {
     }
 }
 
+bool
+IsNoRawDataExternalUri(const std::string& text) {
+    const auto separator = text.find("://");
+    if (separator == std::string::npos ||
+        text.find_first_of("?#") != std::string::npos) {
+        return false;
+    }
+    const auto host_begin = separator + 3;
+    const auto path_begin = text.find('/', host_begin);
+    const auto authority =
+        std::string_view(text).substr(host_begin, path_begin - host_begin);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return false;
+    }
+    arrow::util::Uri uri;
+    if (!uri.Parse(text).ok() || uri.host().empty()) {
+        return false;
+    }
+    auto scheme = uri.scheme();
+    std::transform(
+        scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+    // Keep aligned with externalspec.ValidateExternalSource.
+    constexpr std::array<std::string_view, 10> schemes{
+        "s3", "s3a", "aws", "minio", "oss", "cos", "obs", "gs", "gcs", "azure"};
+    return std::find(schemes.begin(), schemes.end(), scheme) != schemes.end();
+}
+
 namespace {
+
+constexpr auto no_raw_data_mode_key = "external.no_raw_data_mode";
+constexpr auto source_location_field_name = "__source_location__";
+
+bool
+IsParquetSpec(const std::string& text) {
+    const auto spec = nlohmann::json::parse(text, nullptr, false);
+    // Go accepts null and a missing or empty format as the Parquet default.
+    if (spec.is_null()) {
+        return true;
+    }
+    if (!spec.is_object()) {
+        return false;
+    }
+    const auto format = spec.find("format");
+    return format == spec.end() || format->is_null() || *format == "" ||
+           *format == "parquet";
+}
+
+bool
+HasSourceLocationTypeParams(const proto::schema::FieldSchema& field) {
+    bool has_max_length = false;
+    for (const auto& param : field.type_params()) {
+        // QueryCoord may add field-level delivery settings to the wire schema.
+        if (param.key() == MMAP_ENABLED_KEY || param.key() == WARMUP_KEY) {
+            continue;
+        }
+        if (param.key() != MAX_LENGTH || has_max_length ||
+            param.value() != std::to_string(SOURCE_LOCATION_MAX_LENGTH)) {
+            return false;
+        }
+        has_max_length = true;
+    }
+    return has_max_length;
+}
+
+std::optional<FieldId>
+ParseSourceLocationField(const proto::schema::CollectionSchema& schema) {
+    std::optional<bool> enabled;
+    for (const auto& property : schema.properties()) {
+        if (property.key() == no_raw_data_mode_key) {
+            if (enabled.has_value() ||
+                (property.value() != "true" && property.value() != "false")) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid or duplicate no-raw-data mode");
+            }
+            enabled = property.value() == "true";
+        }
+    }
+    if (!enabled.value_or(false)) {
+        return std::nullopt;
+    }
+    if (!IsNoRawDataExternalUri(schema.external_source()) ||
+        !IsParquetSpec(schema.external_spec())) {
+        ThrowInfo(DataFormatBroken,
+                  "no-raw-data mode requires an explicit Parquet external "
+                  "source and spec");
+    }
+
+    std::optional<FieldId> source_location;
+    bool has_mapped_source = false;
+    for (const auto& field : schema.fields()) {
+        if (field.name() != source_location_field_name) {
+            has_mapped_source |= field.fieldid() >= START_USER_FIELDID &&
+                                 field.name() != VIRTUAL_PK_FIELD_NAME &&
+                                 !field.is_function_output() &&
+                                 !field.external_field().empty();
+            continue;
+        }
+        if (source_location.has_value() ||
+            field.fieldid() < START_USER_FIELDID ||
+            field.data_type() != proto::schema::VarChar || field.nullable() ||
+            !field.external_field().empty() || field.has_default_value() ||
+            field.is_primary_key() || field.autoid() ||
+            field.is_partition_key() || field.is_clustering_key() ||
+            field.is_dynamic() || field.is_function_output() ||
+            !HasSourceLocationTypeParams(field)) {
+            ThrowInfo(DataFormatBroken,
+                      "invalid __source_location__ builtin definition");
+        }
+        source_location = FieldId(field.fieldid());
+    }
+    if (!source_location) {
+        ThrowInfo(DataFormatBroken,
+                  "no-raw-data mode requires the __source_location__ builtin");
+    }
+    if (!has_mapped_source) {
+        ThrowInfo(DataFormatBroken,
+                  "no-raw-data mode requires mapped source fields");
+    }
+
+    for (const auto& function : schema.functions()) {
+        auto references_builtin = [&](const auto& values, const auto& value) {
+            return std::find(values.begin(), values.end(), value) !=
+                   values.end();
+        };
+        if (references_builtin(function.input_field_names(),
+                               source_location_field_name) ||
+            references_builtin(function.output_field_names(),
+                               source_location_field_name) ||
+            references_builtin(function.input_field_ids(),
+                               source_location->get()) ||
+            references_builtin(function.output_field_ids(),
+                               source_location->get())) {
+            ThrowInfo(
+                DataFormatBroken,
+                "functions cannot reference the __source_location__ builtin");
+        }
+    }
+    return source_location;
+}
 
 bool
 IsMilvusTableExternalDataField(FieldId field_id,
@@ -153,7 +297,8 @@ Schema::Schema(const Schema& other)
       external_source_(other.external_source_),
       external_spec_(other.external_spec_),
       function_output_field_ids_(other.function_output_field_ids_),
-      is_milvus_table_external_(other.is_milvus_table_external_) {
+      is_milvus_table_external_(other.is_milvus_table_external_),
+      source_location_field_id_(other.source_location_field_id_) {
 }
 
 Schema&
@@ -192,6 +337,7 @@ Schema::operator=(const Schema& other) {
     std::swap(external_spec_, copied.external_spec_);
     std::swap(function_output_field_ids_, copied.function_output_field_ids_);
     std::swap(is_milvus_table_external_, copied.is_milvus_table_external_);
+    std::swap(source_location_field_id_, copied.source_location_field_id_);
     std::atomic_store(&loon_arrow_lob_schema_cache_, ArrowSchemaPtr{});
     return *this;
 }
@@ -199,6 +345,7 @@ Schema::operator=(const Schema& other) {
 std::shared_ptr<Schema>
 Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
     auto schema = std::make_shared<Schema>();
+    schema->source_location_field_id_ = ParseSourceLocationField(schema_proto);
     // schema->set_auto_id(schema_proto.autoid());
 
     // NOTE: only two system
@@ -390,10 +537,29 @@ Schema::ToProto() const {
     proto::schema::CollectionSchema schema_proto;
     schema_proto.set_enable_dynamic_field(dynamic_field_id_opt_.has_value());
 
+    if (is_no_raw_data_mode()) {
+        auto* mode = schema_proto.add_properties();
+        mode->set_key(no_raw_data_mode_key);
+        mode->set_value("true");
+        schema_proto.set_external_source(external_source_);
+        schema_proto.set_external_spec(external_spec_);
+    }
     for (const auto& field_id : field_ids_) {
         const auto& meta = fields_.at(field_id);
         auto* field_proto = schema_proto.add_fields();
         *field_proto = meta.ToProto();
+
+        if (is_no_raw_data_mode()) {
+            field_proto->set_external_field(meta.get_external_field());
+            field_proto->set_is_function_output(is_function_output(field_id));
+            if (IsSourceLocationField(field_id)) {
+                // FieldMeta serializes default analyzer settings for strings.
+                field_proto->clear_type_params();
+                auto* length = field_proto->add_type_params();
+                length->set_key(MAX_LENGTH);
+                length->set_value(std::to_string(SOURCE_LOCATION_MAX_LENGTH));
+            }
+        }
 
         if (primary_field_id_opt_.has_value() &&
             field_id == primary_field_id_opt_.value()) {

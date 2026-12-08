@@ -204,8 +204,8 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
         if (gathered) {
             return nullptr;
         }
-        const auto column = CaptureDataColumn(field_id);
-        AssertInfo(column != nullptr, "field {} has no column", field_id.get());
+        const auto column = segcore::RequireDataColumn(
+            *segment_, snapshot_, field_id, "has no column");
         auto take = DispatchCompareType(data_type, [&]<typename T>() {
             return column->Take(
                 op_ctx_,
@@ -535,6 +535,15 @@ PhyCompareFilterExpr::ExecCompareRightType(EvalCtx& context) {
         }
         processed_cursor += size;
     };
+    auto reject_no_raw_data_if_missing = [&]() {
+        if (segment_->type() == SegmentType::Sealed) {
+            for (auto fid : {left_field_, right_field_}) {
+                if (CaptureDataColumn(fid) == nullptr) {
+                    segcore::ThrowIfNoRawDataExternalField(*segment_, fid);
+                }
+            }
+        }
+    };
     int64_t processed_size;
     if (has_offset_input_) {
         processed_size = ProcessBothDataByOffsetsByTake<T, U>(
@@ -545,6 +554,9 @@ PhyCompareFilterExpr::ExecCompareRightType(EvalCtx& context) {
                                                         res,
                                                         valid_res,
                                                         processed_cursor);
+    }
+    if (processed_size < 0) {
+        reject_no_raw_data_if_missing();
     }
     AssertInfo(processed_size >= 0,
                "Compare Column {} unavailable for fields {} and {}",

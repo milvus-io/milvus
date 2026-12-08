@@ -1694,3 +1694,34 @@ func TestExternalCollectionRefreshMeta_AggregateJobStateFromTasks(t *testing.T) 
 		})
 	}
 }
+
+func TestLatestAppliedJobFollowsDurableState(t *testing.T) {
+	m := createMetaTestRefreshMeta(t, []*datapb.ExternalCollectionRefreshJob{
+		{JobId: 5, CollectionId: 1, State: indexpb.JobState_JobStateFailed, IndexWaitStartedTime: 1},
+		{JobId: 3, CollectionId: 1, State: indexpb.JobState_JobStateFinished, StartTime: 999},
+		{JobId: 7, CollectionId: 1, State: indexpb.JobState_JobStateInProgress},
+		{JobId: 9, CollectionId: 2, SegmentsApplied: true},
+	}, nil)
+	assert.Nil(t, m.GetLatestAppliedJob(3))
+	latest := m.GetLatestAppliedJob(1)
+	assert.EqualValues(t, 5, latest.GetJobId())
+	latest.JobId = 123
+	assert.EqualValues(t, 5, m.GetLatestAppliedJob(1).GetJobId())
+	_, err := m.BeginPublication(7, nil)
+	assert.NoError(t, err)
+	assert.EqualValues(t, 7, m.GetLatestAppliedJob(1).GetJobId())
+	_, err = m.UpdateJobState(7, indexpb.JobState_JobStateFailed, "index wait failed")
+	assert.NoError(t, err)
+	assert.EqualValues(t, 7, m.GetLatestAppliedJob(1).GetJobId())
+	assert.NoError(t, m.DropJob(t.Context(), 7))
+	assert.EqualValues(t, 5, m.GetLatestAppliedJob(1).GetJobId())
+	assert.EqualValues(t, 9, m.GetLatestAppliedJob(2).GetJobId())
+	assert.NoError(t, m.AddJob(&datapb.ExternalCollectionRefreshJob{JobId: 8, CollectionId: 1, State: indexpb.JobState_JobStateInProgress}))
+	_, err = m.BeginIndexWait(8, nil)
+	assert.NoError(t, err)
+	assert.EqualValues(t, 8, m.GetLatestAppliedJob(1).GetJobId())
+	assert.Positive(t, m.GetLatestAppliedJob(1).GetIndexWaitStartedTime())
+	_, err = m.UpdateJobState(8, indexpb.JobState_JobStateFinished, "")
+	assert.NoError(t, err)
+	assert.Equal(t, indexpb.JobState_JobStateFinished, m.GetLatestAppliedJob(1).GetState())
+}

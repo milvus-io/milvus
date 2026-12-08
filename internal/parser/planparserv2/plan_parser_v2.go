@@ -3,6 +3,7 @@ package planparserv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -335,6 +336,9 @@ func CreateSearchPlanArgs(schema *typeutil.SchemaHelper, exprStr string, vectorF
 		mlog.Info(context.TODO(), "CreateSearchPlan failed", mlog.Err(err))
 		return nil, err
 	}
+	if err := validateSourceLocationReference(schema, vectorField); err != nil {
+		return nil, err
+	}
 	// plan ok with schema, check ann field
 	fieldID := vectorField.FieldID
 	dataType := vectorField.DataType
@@ -434,6 +438,9 @@ func prepareBoostRandomParams(schema *typeutil.SchemaHelper, bytes string) ([]*c
 			if err != nil {
 				return nil, merr.WrapErrFieldNotFound(value, "random seed field not found")
 			}
+			if err := validateSourceLocationReference(schema, field); err != nil {
+				return nil, err
+			}
 
 			if field.DataType != schemapb.DataType_Int64 {
 				return nil, merr.WrapErrParameterInvalidMsg("only support int64 field as random seed, but got %s", field.DataType.String())
@@ -471,6 +478,15 @@ func setBoostType(schema *typeutil.SchemaHelper, scorer *planpb.ScoreFunction, p
 }
 
 func CreateSearchScorer(schema *typeutil.SchemaHelper, function *schemapb.FunctionSchema, exprTemplateValues map[string]*schemapb.TemplateValue, visitorArgs *ParserVisitorArgs) (*planpb.ScoreFunction, error) {
+	if function == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("function in function_score is nil")
+	}
+	builtin, _ := schema.GetFieldFromName(common.SourceLocationFieldName)
+	if schema.IsSourceLocationField(builtin) &&
+		(slices.Contains(function.GetInputFieldNames(), builtin.GetName()) ||
+			(builtin.GetFieldID() != 0 && slices.Contains(function.GetInputFieldIds(), builtin.GetFieldID()))) {
+		return nil, merr.WrapErrParameterInvalidMsg("%s is an output-only field", builtin.GetName())
+	}
 	rerankerName := rerank.GetRerankName(function)
 	switch rerankerName {
 	case rerank.BoostName:

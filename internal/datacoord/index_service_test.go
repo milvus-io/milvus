@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
@@ -55,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -70,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -150,6 +154,155 @@ func initStreamingSystem(t *testing.T) {
 func TestServerId(t *testing.T) {
 	s := &Server{session: &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 0}}}
 	assert.Equal(t, int64(0), s.serverID())
+}
+
+type noRawDataCreateIndexBroadcast struct{ broadcaster.BroadcastAPI }
+
+type noRawDataCreateIndexAllocator struct{ allocator.Allocator }
+
+type noRawDataIndexAdmissionHandler struct{ meta.Handler }
+
+func TestCreateIndexNoRawDataAdmission(t *testing.T) {
+	const collectionID, vectorID, locatorID, binaryID int64 = 1, 101, 102, 103
+	store := metacache.NewMetaStore(nil)
+	store.PutCollection(&meta.CollectionInfo{
+		ID: collectionID,
+		Schema: &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: vectorID, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+				{FieldID: binaryID, Name: "bits", DataType: schemapb.DataType_BinaryVector, ExternalField: "bits"},
+				{
+					FieldID: locatorID, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: strconv.Itoa(common.SourceLocationMaxLength)}},
+				},
+			},
+			Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		},
+	})
+	s := &Server{
+		meta:        &meta.Meta{MetaStore: store},
+		domainMetas: domainMetas{indexMeta: index.NewSegmentIndexMeta(nil)},
+		ddl:         &ddl.Callbacks{},
+		allocator:   &noRawDataCreateIndexAllocator{},
+	}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	start := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noRawDataCreateIndexBroadcast{}, nil).Build()
+	defer start.UnPatch()
+	close := mockey.Mock((*noRawDataCreateIndexBroadcast).Close).Return().Build()
+	defer close.UnPatch()
+	alloc := mockey.Mock((*noRawDataCreateIndexAllocator).AllocID).Return(int64(0), merr.ErrServiceUnavailable).Build()
+	defer alloc.UnPatch()
+
+	for _, tc := range []struct {
+		name        string
+		fieldID     int64
+		indexTypes  []string
+		typeParam   string
+		override    string
+		wantMessage string
+	}{
+		{name: "locator", fieldID: locatorID, indexTypes: []string{"INVERTED"}, wantMessage: common.SourceLocationFieldName},
+		{name: "hnsw", fieldID: vectorID, indexTypes: []string{"HNSW"}},
+		{name: "hnsw-sq", fieldID: vectorID, indexTypes: []string{"HNSW_SQ"}},
+		{name: "ivf-flat", fieldID: vectorID, indexTypes: []string{"IVF_FLAT"}},
+		{name: "ivf-sq8", fieldID: vectorID, indexTypes: []string{"IVF_SQ8"}},
+		{name: "ivf-pq", fieldID: vectorID, indexTypes: []string{"IVF_PQ"}},
+		{name: "diskann", fieldID: vectorID, indexTypes: []string{"DISKANN"}},
+		{name: "matching-explicit-override", fieldID: vectorID, indexTypes: []string{"HNSW"}, typeParam: "IVF_FLAT", override: "IVF_FLAT"},
+		{name: "flat", fieldID: vectorID, indexTypes: []string{"FLAT"}, wantMessage: "FLAT"},
+		{name: "bin-ivf-flat", fieldID: binaryID, indexTypes: []string{"BIN_IVF_FLAT"}},
+		{name: "unresolved-auto", fieldID: vectorID, indexTypes: []string{"AUTOINDEX"}, wantMessage: "AUTOINDEX"},
+		{name: "excluded-final-type", fieldID: vectorID, indexTypes: []string{"HNSW", "GPU_BRUTE_FORCE"}, wantMessage: "GPU_BRUTE_FORCE"},
+		{name: "conflicting-type-params", fieldID: vectorID, indexTypes: []string{"HNSW"}, typeParam: "FLAT", wantMessage: "FLAT"},
+		{name: "unknown-override", fieldID: vectorID, indexTypes: []string{"HNSW"}, override: "UNKNOWN_ANN", wantMessage: "UNKNOWN_ANN"},
+		{name: "excluded-explicit-override", fieldID: vectorID, indexTypes: []string{"HNSW"}, override: "FLAT", wantMessage: "FLAT"},
+		{name: "conflict-with-explicit-override", fieldID: vectorID, indexTypes: []string{"HNSW"}, typeParam: "HNSW", override: "IVF_FLAT", wantMessage: "HNSW"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &indexpb.CreateIndexRequest{CollectionID: collectionID, FieldID: tc.fieldID, IndexName: "vector_index"}
+			for _, typ := range tc.indexTypes {
+				req.IndexParams = append(req.IndexParams, &commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: typ})
+			}
+			if tc.typeParam != "" {
+				req.TypeParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: tc.typeParam}}
+			}
+			if tc.override != "" {
+				req.IndexParams = append(req.IndexParams, &commonpb.KeyValuePair{Key: paramtable.OverrideIndexTypeKey, Value: tc.override})
+			}
+			status, err := s.CreateIndex(t.Context(), req)
+			err = merr.CheckRPCCall(status, err)
+			if tc.wantMessage == "" {
+				require.ErrorIs(t, err, merr.ErrServiceUnavailable, "accepted definition reaches ID allocation")
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.wantMessage)
+		})
+	}
+
+	t.Run("config_override_FLAT", func(t *testing.T) {
+		paramtable.Init()
+		pt := paramtable.Get()
+		prevEnable := pt.KnowhereConfig.Enable.SwapTempValue("true")
+		defer pt.KnowhereConfig.Enable.SwapTempValue(prevEnable)
+		const overrideKey = "knowhere.HNSW.build.override_index_type"
+		require.NoError(t, pt.Save(overrideKey, "FLAT"))
+		defer pt.Reset(overrideKey)
+
+		status, err := s.CreateIndex(t.Context(), &indexpb.CreateIndexRequest{
+			CollectionID: collectionID, FieldID: vectorID, IndexName: "vector_index",
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		})
+		err = merr.CheckRPCCall(status, err)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "FLAT")
+	})
+}
+
+func TestAlterIndexNoRawDataAdmission(t *testing.T) {
+	const collectionID, fieldID int64 = 1, 101
+	collection := &meta.CollectionInfo{
+		ID: collectionID,
+		Schema: &schemapb.CollectionSchema{
+			Name: "external_vectors",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: fieldID, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
+			},
+			Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		},
+	}
+	indexMeta := index.NewSegmentIndexMeta(nil)
+	indexMeta.Indexes[collectionID] = map[int64]*model.Index{
+		2: {
+			IndexID: 2, IndexName: "vec_idx", FieldID: fieldID, CollectionID: collectionID,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		},
+	}
+	s := &Server{
+		ddl: &ddl.Callbacks{}, handler: &noRawDataIndexAdmissionHandler{},
+		domainMetas: domainMetas{indexMeta: indexMeta},
+	}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	lookup := mockey.Mock((*noRawDataIndexAdmissionHandler).GetCollection).Return(collection, nil).Build()
+	defer lookup.UnPatch()
+	start := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noRawDataCreateIndexBroadcast{}, nil).Build()
+	defer start.UnPatch()
+	close := mockey.Mock((*noRawDataCreateIndexBroadcast).Close).Return().Build()
+	defer close.UnPatch()
+	appendDDL := mockey.Mock((*noRawDataCreateIndexBroadcast).Broadcast).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer appendDDL.UnPatch()
+
+	for _, key := range []string{common.IndexTypeKey, paramtable.OverrideIndexTypeKey} {
+		t.Run(key, func(t *testing.T) {
+			status, err := s.AlterIndex(t.Context(), &indexpb.AlterIndexRequest{
+				CollectionID: collectionID, IndexName: "vec_idx",
+				Params: []*commonpb.KeyValuePair{{Key: key, Value: "FLAT"}},
+			})
+			err = merr.CheckRPCCall(status, err)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable, "AlterIndex defers no-raw-data index type rejection to Freeze")
+		})
+	}
+	require.Equal(t, 2, appendDDL.Times())
 }
 
 func TestServer_CreateIndex(t *testing.T) {

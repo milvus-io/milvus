@@ -143,6 +143,22 @@ class SealedFieldLayout {
         return has_field(id) && schema_->IsBM25FunctionOutput(id);
     }
     bool
+    is_no_raw_data_mode() const {
+        return schema_->is_no_raw_data_mode();
+    }
+    std::optional<FieldId>
+    get_source_location_field_id() const {
+        return schema_->get_source_location_field_id();
+    }
+    bool
+    IsSourceLocationField(FieldId id) const {
+        return schema_->IsSourceLocationField(id);
+    }
+    const Schema&
+    logical_schema() const {
+        return *schema_;
+    }
+    bool
     is_function_output(FieldId id) const {
         return has_field(id) && schema_->is_function_output(id);
     }
@@ -229,6 +245,11 @@ class SealedFieldLayout {
     bool
     IsExternalDataField(FieldId id) const {
         return has_field(id) && schema_->IsExternalDataField(id);
+    }
+    bool
+    RequiresPersistedTextIndex(FieldId id) const {
+        return is_no_raw_data_mode() && IsExternalDataField(id) &&
+               (*schema_)[id].enable_match();
     }
     bool
     IsExternalManifestStoredField(FieldId id) const {
@@ -318,6 +339,9 @@ class SealedFieldLayout {
         auto schema = std::make_shared<Schema>();
         for (auto id : field_ids_) {
             schema->AddField(FieldMeta((*schema_)[id]));
+            if (is_no_raw_data_mode() && schema_->is_function_output(id)) {
+                schema->add_function_output_field_id(id);
+            }
         }
         if (auto primary = get_primary_field_id()) {
             schema->set_primary_field_id(*primary);
@@ -335,6 +359,7 @@ class SealedFieldLayout {
         schema->set_schema_version(get_schema_version());
         schema->set_external_source(get_external_source());
         schema->set_external_spec(get_external_spec());
+        schema->source_location_field_id_ = get_source_location_field_id();
         return schema;
     }
 

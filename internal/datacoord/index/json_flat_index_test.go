@@ -426,7 +426,7 @@ func TestJSONFlatFilterInIndexedSegments(t *testing.T) {
 			assert.Equal(t, !forceAll || !withScalar, len(FilterInIndexedSegments(context.Background(), handler, im, false, segment)) == 1)
 			if !withScalar {
 				// No allocator or scheduler: any new placeholder/build is a failure.
-				inspector := &IndexInspector{indexMeta: im, Handler: handler}
+				inspector := &IndexInspector{meta: &meta.Meta{}, indexMeta: im, Handler: handler}
 				require.NoError(t, inspector.createIndexesForSegment(context.Background(), segment))
 				assert.Empty(t, im.GetAllSegmentIndexSummaries(segment.ID))
 				continue
@@ -578,7 +578,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
 			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
 			scheduler.EXPECT().Enqueue(mock.Anything).Return().Maybe()
-			inspector := NewIndexInspector(context.Background(), nil, nil, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
+			inspector := NewIndexInspector(context.Background(), nil, &meta.Meta{}, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
 			require.True(t, im.GetUnIndexedSegmentIDsForIndexTask(1, []int64{100}).Contain(100))
 			inspector.processIndexSegmentsForCollection(context.Background(), 1, []*meta.SegmentInfo{segment})
@@ -686,7 +686,7 @@ func TestJSONFlatInspectorDeduplicatesCompletedSummaryWithColdSchema(t *testing.
 		schema = jsonFlatTestSchema()
 		return &meta.CollectionInfo{ID: 1, Schema: schema}, nil
 	}).Maybe()
-	inspector := &IndexInspector{indexMeta: im, Handler: handler}
+	inspector := &IndexInspector{meta: &meta.Meta{}, indexMeta: im, Handler: handler}
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
 	require.NoError(t, inspector.createIndexesForSegment(context.Background(), segment))
 	assert.Empty(t, im.getCurrentSegmentIndexTasks(100), "a completed summary must not create a replacement task")
