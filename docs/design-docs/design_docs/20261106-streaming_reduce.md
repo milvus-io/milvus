@@ -98,9 +98,9 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 | Server YAML key | Default | Notes |
 | --- | --- | --- |
-| `proxy.queryView.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`) use unary adaptive execution. |
-| `proxy.queryView.reduceStream.chunkBytes` | `262144` | |
-| `proxy.queryView.reduceStream.preAllocFactor` | `1` | |
+| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`) use unary adaptive execution. |
+| `proxy.reduceStream.chunkBytes` | `262144` | |
+| `proxy.reduceStream.preAllocFactor` | `1` | |
 
 The previous keys `proxy.queryView.enableReduceStream` and
 `proxy.queryView.reduceStreamChunkBytes` remain supported. The allocation factor
@@ -915,9 +915,10 @@ Sources: [reserved messages](../../../pkg/proto/view.proto#L450),
 
 ```yaml
 proxy:
-  queryView:
-    enableReduceStream: true
-    reduceStreamChunkBytes: 262144
+  reduceStream:
+    enabled: true
+    chunkBytes: 262144
+    preAllocFactor: 1
 ```
 
 Both ParamItems are refreshable. Proxy snapshots enablement and bytes before its

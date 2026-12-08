@@ -247,21 +247,38 @@ func TestProxyQueryViewStreamingConfig(t *testing.T) {
 	assert.False(t, config.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 128, config.ReduceStreamChunkBytes.GetAsInt())
 
-	t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "false")
-	t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
-	envBase := NewBaseTable(SkipRemote(true))
-	t.Cleanup(envBase.mgr.Close)
-	envConfig := proxyConfig{}
-	envConfig.init(envBase)
-	assert.False(t, envConfig.EnableReduceStream.GetAsBool())
-	assert.Equal(t, 256, envConfig.ReduceStreamChunkBytes.GetAsInt())
+	t.Run("legacy_fallback_env", func(t *testing.T) {
+		t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "false")
+		t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
+		envBase := NewBaseTable(SkipRemote(true))
+		t.Cleanup(envBase.mgr.Close)
+		envConfig := proxyConfig{}
+		envConfig.init(envBase)
+		assert.False(t, envConfig.EnableReduceStream.GetAsBool())
+		assert.Equal(t, 256, envConfig.ReduceStreamChunkBytes.GetAsInt())
+	})
+
+	t.Run("new_env_overrides_legacy", func(t *testing.T) {
+		t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "true")
+		t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
+		t.Setenv("PROXY_REDUCESTREAM_ENABLED", "false")
+		t.Setenv("PROXY_REDUCESTREAM_CHUNKBYTES", "512")
+		t.Setenv("PROXY_REDUCESTREAM_PREALLOCFACTOR", "0.5")
+		envBase := NewBaseTable(SkipRemote(true))
+		t.Cleanup(envBase.mgr.Close)
+		envConfig := proxyConfig{}
+		envConfig.init(envBase)
+		assert.False(t, envConfig.EnableReduceStream.GetAsBool())
+		assert.Equal(t, 512, envConfig.ReduceStreamChunkBytes.GetAsInt())
+		assert.Equal(t, 0.5, envConfig.ReduceStreamPreAllocFactor.GetAsFloat())
+	})
 }
 
 func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MILVUSCONF", dir)
 	path := filepath.Join(dir, "milvus.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("proxy:\n  queryView:\n    enableReduceStream: true\n    reduceStreamChunkBytes: 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte("proxy:\n  queryView:\n    enableReduceStream: false\n    reduceStreamChunkBytes: 512\n"), 0o600))
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"milvus.yaml"}), Interval(10*time.Millisecond))
 	t.Cleanup(base.mgr.Close)
 	cfg := proxyConfig{}
@@ -271,14 +288,14 @@ func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, "true", field.Tag.Get("refreshable"))
 	}
-	require.True(t, cfg.EnableReduceStream.GetAsBool())
-	require.Equal(t, 256*1024, cfg.ReduceStreamChunkBytes.GetAsInt())
+	require.False(t, cfg.EnableReduceStream.GetAsBool())
+	require.Equal(t, 512, cfg.ReduceStreamChunkBytes.GetAsInt())
 	for _, tc := range []struct {
 		enabled   bool
 		bytes     string
 		wantBytes int
-	}{{true, "64", 64}, {true, "256KB", 256 * 1024}, {true, "128", 128}, {true, "-1", 256 * 1024}, {false, "256", 256}} {
-		body := fmt.Sprintf("proxy:\n  queryView:\n    reduceStream:\n      enabled: %t\n      chunkBytes: %s\n      preAllocFactor: 0.25\n", tc.enabled, tc.bytes)
+	}{{true, "0", 256 * 1024}, {true, "64", 64}, {true, "256KB", 256 * 1024}, {true, "128", 128}, {true, "-1", 256 * 1024}, {false, "256", 256}} {
+		body := fmt.Sprintf("proxy:\n  reduceStream:\n    enabled: %t\n    chunkBytes: %s\n    preAllocFactor: 0.25\n", tc.enabled, tc.bytes)
 		require.NoError(t, os.WriteFile(path+".tmp", []byte(body), 0o600))
 		require.NoError(t, os.Rename(path+".tmp", path))
 		require.Eventually(t, func() bool {
