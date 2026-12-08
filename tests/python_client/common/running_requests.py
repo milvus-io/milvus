@@ -1134,7 +1134,8 @@ def prepare_indexed_search(path, resources, target, operator):
     target.load_collection(collection, timeout=120)
     segments = target.list_loaded_segments(collection, timeout=10)
     assert segments and all(segment.state_name == "Sealed" and segment.index_id > 0 for segment in segments), (
-        path, segments
+        path,
+        segments,
     )
 
     def invoke(client, data, *, filter_expr="", limit=TOPK):

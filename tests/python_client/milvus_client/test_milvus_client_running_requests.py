@@ -560,8 +560,7 @@ class TestRunningRequestsClientExit:
                 sleep(0.02)
             else:
                 pytest.fail(
-                    f"Requests remained registered after {exit_kind}: "
-                    f"{[item.request_id for item in remaining]}"
+                    f"Requests remained registered after {exit_kind}: {[item.request_id for item in remaining]}"
                 )
 
 
@@ -754,8 +753,13 @@ class TestRunningRequestsDQL:
                     fused = {}
                     for field in fields:
                         (branch,) = app.search(
-                            collection, vectors[:1], anns_field=field, filter=control_expr,
-                            limit=TOPK, search_params={"metric_type": "L2"}, timeout=90,
+                            collection,
+                            vectors[:1],
+                            anns_field=field,
+                            filter=control_expr,
+                            limit=TOPK,
+                            search_params={"metric_type": "L2"},
+                            timeout=90,
                         )
                         assert len(branch) == len({hit["id"] for hit in branch}) == TOPK
                         for rank, hit in enumerate(branch, start=1):
@@ -832,6 +836,7 @@ class TestRunningRequestsDQL:
             )
             positive = stub.Search(request, timeout=20)
             assert positive.status.code == 0 and positive.status.error_code == 0, positive.status
+
             def list_snapshot():
                 result = operator.list_running_requests(collection_name=collection, timeout=10)
                 assert result.complete and result.node_results, result
@@ -974,9 +979,7 @@ class TestRunningRequestsIndexes:
         indirect=True,
     )
     @pytest.mark.parametrize("query_transport", ["python", "rest"])
-    def test_rest_manage_indexed_search(
-        self, running_requests_endpoint, indexed_search, query_transport, token
-    ):
+    def test_rest_manage_indexed_search(self, running_requests_endpoint, indexed_search, query_transport, token):
         return check_rest_manage_indexed_search(
             running_requests_endpoint=running_requests_endpoint,
             indexed_search=indexed_search,
