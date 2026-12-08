@@ -1840,6 +1840,8 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 		info.BinlogPaths = binlogPaths
 		info.Deltalogs = nil
 		info.Statslogs = nil
+		info.TextStatsLogs = nil
+		info.JsonKeyStatsLogs = nil
 		return info
 	})
 	resourceInfo := lo.Filter(indexInfo, func(info *querypb.SegmentLoadInfo, _ int) bool { return len(info.GetIndexInfos()) > 0 })

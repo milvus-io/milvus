@@ -50,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/syncutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 func TestDeltaReplayAdmission(t *testing.T) {
@@ -106,6 +107,58 @@ func TestDeltaReplayAdmission(t *testing.T) {
 
 	deltas[0].Binlogs[0].MemorySize = 1024 * mib
 	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info.GetDeltalogs()), merr.ErrSegmentRequestResourceFailed)
+}
+
+func TestIndexLoadExcludesTextAndJSONStats(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldTiered := cfg.TieredEvictionEnabled.SwapTempValue("false")
+	defer cfg.TieredEvictionEnabled.SwapTempValue(oldTiered)
+	oldScalarMmap := cfg.MmapScalarField.SwapTempValue("true")
+	defer cfg.MmapScalarField.SwapTempValue(oldScalarMmap)
+	oldJSONMmap := cfg.MmapJSONStats.SwapTempValue("true")
+	defer cfg.MmapJSONStats.SwapTempValue(oldJSONMmap)
+	oldCapacity := cfg.DiskCapacityLimit.SwapTempValue("1073741824") // 1 GiB
+	defer cfg.DiskCapacityLimit.SwapTempValue(oldCapacity)
+
+	const mib = 1 << 20
+	const indexBytes = 4 * mib
+	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 * mib)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build().UnPatch()
+	defer mockey.Mock(loadresource.EstimateIndexLoadResourceWithRunner).
+		Return(loadresource.IndexResourceUsage{MaxDiskBytes: indexBytes}, nil).Build().UnPatch()
+	defer mockey.Mock((*LocalSegment).LoadIndex).Return(nil).Build().UnPatch()
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
+		{FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON},
+	}}
+	collections := NewMockCollectionManager(t)
+	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
+	loader := &segmentLoader{
+		manager:                   &Manager{Collection: collections, Segment: NewSegmentManager()},
+		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
+		duf:                       NewDiskUsageFetcher(ctx),
+		committedResourceNotifier: syncutil.NewVersionedNotifier(),
+	}
+	// The disk budget has room for exactly one index.
+	limit := uint64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	loader.duf.usage.Store(int64(limit - indexBytes))
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		SegmentID:    3,
+		IndexInfos: []*querypb.FieldIndexInfo{{
+			FieldID: 100, IndexFilePaths: []string{"index"},
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED}},
+		}},
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{101: {MemorySize: mib}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{102: {MemorySize: mib}},
+	}
+	seg := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	require.NoError(t, loader.LoadIndex(ctx, seg, info, 0))
+	require.EqualValues(t, indexBytes, loader.pendingDiskReservationBytes)
 }
 
 func TestDiskReservationUntilSample(t *testing.T) {
