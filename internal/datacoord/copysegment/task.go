@@ -253,7 +253,7 @@ func (t *Task) GetTaskState() taskcommon.State {
 
 // GetTaskResource: copy tasks stream objects and hold little of them.
 func (t *Task) GetTaskResource() taskcommon.Resource {
-	return taskresource.Lightweight()
+	return taskresource.CopySegment()
 }
 
 // GetTaskSlot returns the number of task slots this task consumes.
@@ -593,6 +593,11 @@ func WrapCopySegmentTaskLog(task CopySegmentTask, fields ...mlog.Field) []mlog.F
 func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*datapb.CopySegmentRequest, error) {
 	t := task.(*Task)
 	ctx := t.Ctx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if job == nil {
 		return nil, merr.WrapErrServiceInternalMsg(
 			"copy segment job %d not found while assembling task %d",

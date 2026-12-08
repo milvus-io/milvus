@@ -196,9 +196,10 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 	// A restored collection (preserveFieldID) keeps its stored schema: on 3.0,
 	// RestoreSnapshot calls RootCoord CreateCollection directly (bypassing
 	// proxy) with preserve_field_ids=true, so added struct sub-fields must keep
-	// their origin marker for copied old segments and the sub-field drop rule,
-	// and stored sub-fields may carry enable_match or enable_analyzer from an
-	// earlier version. Client CreateCollection requests are rejected in proxy.
+	// their origin marker for copied old segments and the sub-field drop rule.
+	// Client CreateCollection origin markers are rejected in proxy.
+	// ArrayTextMatchKey is accepted as an undocumented ops parameter on
+	// CreateCollection and validated strictly when present.
 	if t.preserveFieldID {
 		if err := validateRestoredStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
 			return err
@@ -207,9 +208,15 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		if err := rejectStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
-		if err := schemautil.RejectStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
+	}
+	if err := schemautil.ValidateStructSubFieldsTextMatchMarker(schema.GetStructArrayFields()); err != nil {
+		return err
+	}
+	if !t.preserveFieldID {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
+		schemautil.MarkStructSubFieldsTextMatch(schema.GetStructArrayFields())
 	}
 	if err := checkStructArrayFieldSchema(schema.GetStructArrayFields()); err != nil {
 		return err
@@ -874,12 +881,27 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
-		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesPreUpgradePreservedCollection(existedCollInfo, newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
+		existedColl := withoutInternalStructSubFieldParams(existedCollInfo)
+		newColl := withoutInternalStructSubFieldParams(newCollInfo)
+		if !existedColl.Equal(*newColl) && !t.matchesPreUpgradePreservedCollection(existedColl, newColl) && !t.matchesExistingMilvusTable(existedColl, newColl) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
 		}
 		return errIgnoredCreateCollection
 	}
 	return nil
+}
+
+func withoutInternalStructSubFieldParams(coll *model.Collection) *model.Collection {
+	if coll == nil || len(coll.StructArrayFields) == 0 {
+		return coll
+	}
+	clone := coll.Clone()
+	for _, structField := range clone.StructArrayFields {
+		for _, field := range structField.Fields {
+			field.TypeParams = schemautil.StripStructSubFieldComparisonParams(field.TypeParams)
+		}
+	}
+	return clone
 }
 
 func (t *createCollectionTask) matchesExistingMilvusTable(existing, candidate *model.Collection) bool {
@@ -991,7 +1013,7 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 
 func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.AnalyzerInfo, error) {
 	analyzerInfos := make([]*querypb.AnalyzerInfo, 0)
-	for _, field := range collSchema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(collSchema) {
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {
 			return nil, err
 		}

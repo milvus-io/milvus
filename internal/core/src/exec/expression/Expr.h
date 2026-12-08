@@ -382,6 +382,19 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return result_cache_allowed_;
     }
 
+    // Minimum segment row end covered by any evaluated growing text index in
+    // this subtree, or max() when none left an uncommitted tail.
+    virtual int64_t
+    GrowingTextCoveredRowEnd() const {
+        int64_t covered = std::numeric_limits<int64_t>::max();
+        for (const auto& input : inputs_) {
+            if (input) {
+                covered = std::min(covered, input->GrowingTextCoveredRowEnd());
+            }
+        }
+        return covered;
+    }
+
     virtual bool
     CanUseNestedIndex() const {
         return false;
@@ -3435,6 +3448,13 @@ class SegmentExpr : public Expr {
         return false;
     }
 
+    // Ordinary scalar indexes return parent rows. A leaf with its own
+    // element-document index can select that reader instead.
+    virtual bool
+    RequiresRawArrayElements() const {
+        return IsElementLevelExpression();
+    }
+
     size_t
     ComputeRawDataPrefetchStartChunk() const {
         auto first_chunk = current_data_chunk_;
@@ -3609,12 +3629,15 @@ IsLikeExpr(std::shared_ptr<Expr> expr);
 void
 OptimizeCompiledExprs(ExecContext* context, const std::vector<ExprPtr>& exprs);
 
+enum class ExprScope { Row, Element };
+
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& logical_exprs,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_cadidates =
                        std::unordered_set<std::string>(),
-                   bool enable_constant_folding = false);
+                   bool enable_constant_folding = false,
+                   ExprScope scope = ExprScope::Row);
 
 std::vector<ExprPtr>
 CompileInputs(const expr::TypedExprPtr& expr,
@@ -3635,9 +3658,10 @@ class ExprSet {
     // active sets early. See Expr::MarkNullRejecting.
     explicit ExprSet(const std::vector<expr::TypedExprPtr>& logical_exprs,
                      ExecContext* exec_ctx,
-                     bool null_rejecting = false)
+                     bool null_rejecting = false,
+                     ExprScope scope = ExprScope::Row)
         : exec_ctx_(exec_ctx) {
-        exprs_ = CompileExpressions(logical_exprs, exec_ctx);
+        exprs_ = CompileExpressions(logical_exprs, exec_ctx, {}, false, scope);
         if (null_rejecting) {
             for (auto& compiled_expr : exprs_) {
                 compiled_expr->MarkNullRejecting();

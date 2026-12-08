@@ -731,7 +731,7 @@ func TestValidateSchemaEvolutionKeepsOriginalStructSubField(t *testing.T) {
 		oldSchema := evolutionSchemaWithStruct()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
 		child := evolutionStructChild(108, "profile[extra]", true)
-		child.TypeParams = StripStructSubFieldOriginMarker(child.TypeParams)
+		child.TypeParams = StripInternalStructSubFieldParams(child.TypeParams)
 		newSchema.StructArrayFields[0].Fields = append(newSchema.StructArrayFields[0].Fields, child)
 		setMaxFieldID(newSchema, 108)
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "has no origin marker")
@@ -741,7 +741,7 @@ func TestValidateSchemaEvolutionKeepsOriginalStructSubField(t *testing.T) {
 		oldSchema := withAdded()
 		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
 		added := newSchema.StructArrayFields[0].Fields[1]
-		added.TypeParams = StripStructSubFieldOriginMarker(added.TypeParams)
+		added.TypeParams = StripInternalStructSubFieldParams(added.TypeParams)
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "origin marker")
 		MarkAddedStructSubField(newSchema.StructArrayFields[0].Fields[0])
 		added.TypeParams = oldSchema.StructArrayFields[0].Fields[1].TypeParams

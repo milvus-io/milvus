@@ -152,7 +152,7 @@ func assertIndexGCReadinessInvalidated(t *testing.T, s *Server, idx *model.Index
 	require.Empty(t, s.indexMeta.GetSegmentIndexes(1, 1))
 	require.Nil(t, s.indexMeta.GetSegmentsIndexStates(1, []int64{1})[1][10])
 	require.Len(t, s.indexMeta.GetAllSegmentIndexes(1), 1, "GC retains the durable retry record")
-	require.ElementsMatch(t, []int64{1, 2}, indexServingQueryIDs(s), "legacy query recovery can retain raw parents, but deleted indexes cannot cover the request")
+	require.Equal(t, []int64{3}, indexServingQueryIDs(s), "marking one parent's index deleted makes recovery select the compacted segment")
 	assertIndexServingState(t, s, idx, commonpb.IndexState_InProgress)
 	progress, err := s.GetIndexBuildProgress(context.Background(), &indexpb.GetIndexBuildProgressRequest{CollectionID: 1, IndexName: idx.IndexName})
 	require.NoError(t, err)
@@ -176,6 +176,7 @@ func TestIndexGCReadinessMarkerFailurePreventsFiles(t *testing.T) {
 
 func TestIndexGCReadinessFileFailureLeavesMarkedRecord(t *testing.T) {
 	s, idx, catalog := newIndexGCReadinessServer(t, false)
+	require.ElementsMatch(t, []int64{1, 2}, indexServingQueryIDs(s))
 	patchIndexGCReadinessExternalIO(t, s, catalog, true)
 	gcx := &gc.GarbageCollector{Meta: s.meta, Option: gc.GcOption{IndexMeta: s.indexMeta}}
 	gcx.RecycleDroppedSegment(context.Background(), 1, s.meta.Segments.GetSegment(1))
@@ -186,6 +187,7 @@ func TestIndexGCReadinessFileFailureLeavesMarkedRecord(t *testing.T) {
 
 func TestIndexGCReadinessMetaFailureSurvivesRestart(t *testing.T) {
 	s, idx, catalog := newIndexGCReadinessServer(t, false)
+	require.ElementsMatch(t, []int64{1, 2}, indexServingQueryIDs(s))
 	catalog.dropFailure = true
 	patchIndexGCReadinessExternalIO(t, s, catalog, false)
 	gcx := &gc.GarbageCollector{Meta: s.meta, Option: gc.GcOption{IndexMeta: s.indexMeta}}

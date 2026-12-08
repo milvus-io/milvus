@@ -75,12 +75,13 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 	}
 	// Sub-fields of a whole struct added here are original sub-fields of that
 	// struct: they get no origin marker, and users cannot supply one.
-	if err := rejectStructSubFieldOriginMarkers([]*schemapb.StructArrayFieldSchema{structArrayField}); err != nil {
+	if err := rejectInternalStructSubFieldParams([]*schemapb.StructArrayFieldSchema{structArrayField}); err != nil {
 		return err
 	}
-	if err := schemautil.RejectStructSubFieldsTextMatch([]*schemapb.StructArrayFieldSchema{structArrayField}); err != nil {
+	if err := schemautil.ValidateStructSubFieldsTextMatch([]*schemapb.StructArrayFieldSchema{structArrayField}); err != nil {
 		return err
 	}
+	schemautil.MarkStructSubFieldsTextMatch([]*schemapb.StructArrayFieldSchema{structArrayField})
 	if err := checkStructArrayFieldSchema([]*schemapb.StructArrayFieldSchema{structArrayField}); err != nil {
 		return errors.Wrap(err, "failed to check struct array field schema")
 	}
@@ -116,6 +117,11 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 		return err
 	}
 
+	addedFileResourceIds, err := c.prepareAlterCollectionAnalyzerFileResources(ctx, coll, schema)
+	if err != nil {
+		return err
+	}
+
 	msg := message.NewAlterCollectionMessageBuilderV2().
 		WithHeader(&messagespb.AlterCollectionMessageHeader{
 			DbId:         coll.DBID,
@@ -134,6 +140,7 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 		WithBroadcast(coll.VirtualChannelNames).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
+		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)
 		return err
 	}
 	return nil

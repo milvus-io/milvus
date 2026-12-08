@@ -836,7 +836,6 @@ func (sm *Manager) RestoreExternalSnapshot(
 		resolved.ForeignCM,
 		snapshotS3Location,
 		true,
-		resolved.ForeignStorageConfig,
 	)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read external snapshot data")
@@ -1333,7 +1332,6 @@ func (sm *Manager) restoreData(
 			resolved.ForeignCM,
 			snapshotS3Location,
 			true,
-			resolved.ForeignStorageConfig,
 		)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)

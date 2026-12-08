@@ -25,12 +25,15 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -66,6 +69,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -2872,6 +2876,46 @@ func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {
 	suite.Equal(int64(0), shardDelegator.Version())
 }
 
+func TestDeleteBatchWaitsForAllSegments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the worker goroutines inside the synctest bubble.
+		pool := conc.NewPool[struct{}](2)
+		defer pool.Release()
+		patch := mockey.Mock(segments.GetDeletePool).IncludeCurrentGoRoutine().Return(pool).Build()
+		defer patch.UnPatch()
+
+		first, second := segments.NewMockSegment(t), segments.NewMockSegment(t)
+		first.EXPECT().ID().Return(101)
+		second.EXPECT().ID().Return(102)
+		first.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).Return(merr.ErrSegcore).Once()
+		releaseSecond := make(chan struct{})
+		second.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).
+			Run(func(context.Context, storage.PrimaryKeys, []uint64) { <-releaseSecond }).
+			Return(merr.ErrSegcore).Once()
+
+		manager := segments.NewMockSegmentManager(t)
+		manager.EXPECT().GetBy(mock.Anything, mock.Anything).Return([]segments.Segment{first, second}).Once()
+		node := &QueryNode{
+			lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy),
+			manager:  &segments.Manager{Segment: manager},
+		}
+		go func() {
+			synctest.Wait() // The first segment has finished, the second is still in Delete.
+			close(releaseSecond)
+		}()
+		resp, err := node.DeleteBatch(t.Context(), &querypb.DeleteBatchRequest{
+			Scope:       querypb.DataScope_Historical,
+			SegmentIds:  []int64{101, 102},
+			PrimaryKeys: storage.ParsePrimaryKeys2IDs([]storage.PrimaryKey{storage.NewInt64PrimaryKey(7)}),
+			Timestamps:  []uint64{1},
+		})
+		<-releaseSecond
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.ElementsMatch(t, []int64{101, 102}, resp.GetFailedIds())
+	})
+}
+
 func (suite *ServiceSuite) TestDelete_Int64() {
 	ctx := context.Background()
 	// prepare
@@ -3576,6 +3620,57 @@ func (m *gatedChannelPipelineManager) Add(collectionID int64, channel string) (p
 		return nil, err
 	}
 	return m.Manager.Add(collectionID, channel)
+}
+
+func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
+	interval := &paramtable.Get().QueryNodeCfg.CleanExcludeSegInterval
+	previous := interval.SwapTempValue("1")
+	defer interval.SwapTempValue(previous)
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return 0, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := suite.node.pipelineManager
+	suite.node.pipelineManager = &gatedChannelPipelineManager{
+		Manager: manager,
+		beforeAdd: func() error {
+			select {
+			case <-started:
+				cancel()
+			case <-time.After(10 * time.Second):
+				suite.T().Fatal("watch did not start tombstone maintenance")
+			}
+			return nil
+		},
+	}
+	const retiredID = int64(901)
+	first := suite.channelWatchRequest(100)
+	first.Infos[0].DroppedSegmentIds = []int64{retiredID}
+	status, err := suite.node.WatchDmChannels(ctx, first)
+	suite.Require().Error(merr.CheckRPCCall(status, err))
+	select {
+	case <-stopped:
+	default:
+		suite.T().Fatal("watch returned before stopping its tombstone worker")
+	}
+
+	suite.node.pipelineManager = manager
+	suite.node.SetTimestampAllocator(func(context.Context) (uint64, error) { return 1000, nil })
+	status, err = suite.node.WatchDmChannels(context.Background(), suite.channelWatchRequest(200))
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	current, found := suite.node.delegators.Get(suite.vchannel)
+	suite.Require().True(found)
+	suite.True(current.VerifyExcludedSegments(retiredID, 2000))
 }
 
 func (suite *ServiceSuite) TestWatchWaitsForInitialWatchSuccess() {

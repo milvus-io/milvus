@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -49,6 +50,18 @@ func testResourceSchema() *schemapb.CollectionSchema {
 	}
 }
 
+func TestCopySegmentMemory(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.DataCoordCfg.TaskResourceCopySegmentMemory.Key
+	t.Cleanup(func() { params.Reset(key) })
+
+	params.Save(key, "2g")
+	assert.EqualValues(t, 2*testGiB, CopySegment().Memory)
+	params.Save(key, "1")
+	assert.Equal(t, params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
+}
+
 func TestTaskResource_Formulas(t *testing.T) {
 	paramtable.Init()
 	defaultCPU := paramtable.Get().DataCoordCfg.TaskResourceDefaultCPU.GetAsInt64()
@@ -62,7 +75,7 @@ func TestTaskResource_Formulas(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
 	// The targets' stats logs are loaded in full on top of the scaled deltas.
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2*testGiB + 100*testMiB}, L0Compaction(testGiB, 100*testMiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Lightweight())
+	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: testGiB}, CopySegment())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 1 << 30}, ExternalRefresh())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Default())
 
@@ -133,11 +146,22 @@ func TestStatsTargetFields(t *testing.T) {
 			{FieldID: 105, Name: "json2", DataType: schemapb.DataType_JSON},
 			{FieldID: 106, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
 		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 107, Name: "reviews", Fields: []*schemapb.FieldSchema{{
+				FieldID: 108, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: "enable_analyzer", Value: "true"},
+					{Key: "enable_match", Value: "true"},
+					{Key: common.ArrayTextMatchKey, Value: "true"},
+					{Key: common.StructSubFieldAddedKey, Value: "true"},
+				},
+			}},
+		}},
 		Functions: []*schemapb.FunctionSchema{{
 			Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{102}, OutputFieldIds: []int64{106},
 		}},
 	}
-	assert.Equal(t, []int64{102}, StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob))
+	assert.Equal(t, []int64{102, 108}, StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob))
 	// Every JSON field gets json key stats, so both are read.
 	assert.Equal(t, []int64{104, 105}, StatsTargetFields(schema, indexpb.StatsSubJob_JsonKeyIndexJob))
 	assert.Equal(t, []int64{106}, StatsTargetFields(schema, indexpb.StatsSubJob_BM25Job))
@@ -153,12 +177,13 @@ func TestStatsTargetFields(t *testing.T) {
 		ID: 1, NumOfRows: 1000,
 		Binlogs: []*datapb.FieldBinlog{
 			{FieldID: 102, Binlogs: []*datapb.Binlog{{MemorySize: 7000}}},
+			{FieldID: 108, Binlogs: []*datapb.Binlog{{MemorySize: 2000}}},
 			{FieldID: 104, Binlogs: []*datapb.Binlog{{MemorySize: 9000}}},
 			{FieldID: 105, Binlogs: []*datapb.Binlog{{MemorySize: 1000}}},
 		},
 		Stats: &datapb.Statistics{InsertBinlogSize: 100000},
 	}}
-	assert.Equal(t, int64(7000), StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	assert.Equal(t, int64(9000), StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
 	assert.Equal(t, int64(10000), StatsInputSize(segment, schema, indexpb.StatsSubJob_JsonKeyIndexJob))
 	assert.Equal(t, int64(100000), StatsInputSize(segment, schema, indexpb.StatsSubJob_Sort))
 	assert.Equal(t, int64(100000), StatsInputSize(segment, nil, indexpb.StatsSubJob_TextIndexJob))

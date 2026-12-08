@@ -2,6 +2,7 @@ package planparserv2
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"sync"
@@ -1708,6 +1709,42 @@ func TestExpr_BinaryArith(t *testing.T) {
 	}
 	for _, exprStr := range unsupported {
 		assertInvalidExpr(t, helper, exprStr)
+	}
+}
+
+// TestExpr_DivModByMinusOne covers integer division/modulo by -1: folding
+// MinInt64 / -1 overflows and is rejected (Go would silently wrap it back to
+// MinInt64), x % -1 folds to 0, and a field divided by -1 is left to the
+// QueryNode, which rejects only the MinInt64 row.
+func TestExpr_DivModByMinusOne(t *testing.T) {
+	schema := newTestSchema(true)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	assert.NoError(t, err)
+
+	assertInvalidExpr(t, helper, `Int64Field == (-9223372036854775808 / -1)`)
+	assertInvalidExpr(t, helper, `(-9223372036854775808 / -1) == Int64Field`)
+
+	for _, exprStr := range []string{
+		`Int64Field == (-9223372036854775808 % -1)`,
+		`Int64Field == (7 % -1)`,
+	} {
+		expr, err := ParseExpr(helper, exprStr, nil)
+		assert.NoError(t, err, exprStr)
+		assert.Equal(t, int64(0), expr.GetUnaryRangeExpr().GetValue().GetInt64Val(), exprStr)
+	}
+
+	expr, err := ParseExpr(helper, `Int64Field == (-9223372036854775807 / -1)`, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), expr.GetUnaryRangeExpr().GetValue().GetInt64Val())
+
+	for _, exprStr := range []string{
+		`Int64Field / -1 == 0`,
+		`Int64Field % -1 == 0`,
+		`Int8Field / -1 == 0`,
+		`JSONField["A"] / -1 == 0`,
+		`ArrayField[0] % -1 == 0`,
+	} {
+		assertValidExpr(t, helper, exprStr)
 	}
 }
 
@@ -6040,4 +6077,68 @@ func TestExpr_ElementLevelLikeAndRegex(t *testing.T) {
 	// An invalid regex is a query-plan error.
 	_, err = ParseExpr(helper, `MATCH_ANY(struct_array, $[en_str] =~ "a(")`, nil)
 	require.ErrorIs(t, err, merr.ErrQueryPlan)
+}
+
+func TestStructTextMatchOperand(t *testing.T) {
+	schema := newTestSchema(false)
+	field := schema.StructArrayFields[0].Fields[0]
+	field.ElementNullable = true
+	field.TypeParams = []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}, {Key: common.EnableAnalyzerKey, Value: "true"}}
+	field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	for _, filter := range []string{
+		`ELEMENT_FILTER(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
+		`ELEMENT_FILTER(struct_array, PHRASE_MATCH($[sub_str], "a b", 2))`,
+		`MATCH_ANY(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
+		`MATCH_EXACT(struct_array, PHRASE_MATCH($[sub_str], "a b", 2), threshold=1)`,
+	} {
+		plan, err := ParseExpr(helper, filter, nil)
+		require.NoError(t, err)
+		predicate := plan.GetMatchExpr().GetPredicate()
+		if ef := plan.GetElementFilterExpr(); ef != nil {
+			predicate = ef.GetElementExpr()
+		}
+		leaf := predicate.GetUnaryRangeExpr()
+		require.Equal(t, field.FieldID, leaf.GetColumnInfo().GetFieldId())
+		require.True(t, leaf.GetColumnInfo().GetIsElementLevel())
+		require.True(t, leaf.GetColumnInfo().GetNullable())
+		require.EqualValues(t, 2, leaf.GetExtraValues()[0].GetInt64Val())
+	}
+	for _, filter := range []string{
+		`ELEMENT_FILTER(struct_array, TEXT_MATCH_FUZZY($[sub_str], "yrok", max_edit_distance=1))`,
+		`MATCH_ANY(struct_array, TEXT_MATCH_FUZZY($[sub_str], "yrok", max_edit_distance=1))`,
+	} {
+		plan, err := ParseExpr(helper, filter, nil)
+		require.NoError(t, err)
+		predicate := plan.GetMatchExpr().GetPredicate()
+		if ef := plan.GetElementFilterExpr(); ef != nil {
+			predicate = ef.GetElementExpr()
+		}
+		leaf := predicate.GetUnaryRangeExpr()
+		require.Equal(t, planpb.OpType_TextMatchFuzzy, leaf.GetOp())
+		require.Equal(t, field.FieldID, leaf.GetColumnInfo().GetFieldId())
+		require.True(t, leaf.GetColumnInfo().GetIsElementLevel())
+		require.True(t, leaf.GetColumnInfo().GetNullable())
+		require.EqualValues(t, 1, leaf.GetExtraValues()[0].GetInt64Val())
+	}
+	for _, filter := range []string{
+		`TEXT_MATCH($[sub_str], "x")`, `TEXT_MATCH(StringArrayField, "x")`,
+		`TEXT_MATCH_FUZZY($[sub_str], "x", max_edit_distance=1)`,
+		`MATCH_ANY(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
+		`MATCH_ANY(struct_array, TEXT_MATCH_FUZZY($[sub_int], "x", max_edit_distance=1))`,
+		`element_filter(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
+		`element_filter(struct_array, TEXT_MATCH($[missing], "x"))`,
+		`MATCH_ANY(StringArrayField, TEXT_MATCH($, "x"))`,
+	} {
+		_, err := ParseExpr(helper, filter, nil)
+		require.Error(t, err, filter)
+	}
+	_, err = ParseExpr(newTestSchemaHelper(t), `ELEMENT_FILTER(struct_array, TEXT_MATCH($[sub_str], "x"))`, nil)
+	require.ErrorContains(t, err, "does not enable match")
+	field.TypeParams = field.TypeParams[:2]
+	legacyHelper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	_, err = ParseExpr(legacyHelper, `MATCH_ANY(struct_array, TEXT_MATCH($[sub_str], "x"))`, nil)
+	require.ErrorContains(t, err, "does not enable match", "formerly ignored flags do not activate legacy children")
 }

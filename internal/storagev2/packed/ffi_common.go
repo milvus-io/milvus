@@ -44,9 +44,12 @@ var ErrLoonTransient = errors.New("loon FFI transient error")
 
 // ErrLoonPermanent marks a loon FFI failure whose err_code the producer
 // itself reports as non-retryable (loon_ffi_is_retryable_errcode == 0):
-// access denied, malformed input, corrupt data. Retrying cannot succeed;
-// callers' retry guards must terminate on it.
+// access denied, malformed input, corrupt data.
 var ErrLoonPermanent = errors.New("loon FFI permanent error")
+
+// ErrLoonCommitRetryable marks a native transaction commit failure eligible
+// for the StorageV3 manifest retry policy.
+var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (

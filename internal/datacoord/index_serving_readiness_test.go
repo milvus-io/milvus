@@ -158,7 +158,7 @@ func TestIndexServingReadinessRequestedIndexFrontier(t *testing.T) {
 		{name: "selected parents cover requested scalar", childVector: commonpb.IndexState_InProgress, parentScalar: commonpb.IndexState_Finished, wantIDs: []int64{1, 2}, want: commonpb.IndexState_Finished},
 		{name: "selected parents need same scalar index", childVector: commonpb.IndexState_InProgress, parentScalar: commonpb.IndexState_InProgress, wantIDs: []int64{1, 2}, want: commonpb.IndexState_InProgress},
 		{name: "force all indexes selects scalar ready parents", childVector: commonpb.IndexState_Finished, parentScalar: commonpb.IndexState_Finished, forceAll: true, wantIDs: []int64{1, 2}, want: commonpb.IndexState_Finished},
-		{name: "force all indexes retains partial scalar parents", childVector: commonpb.IndexState_Finished, parentScalar: commonpb.IndexState_InProgress, forceAll: true, wantIDs: []int64{1, 2}, want: commonpb.IndexState_InProgress},
+		{name: "force all indexes rejects partial scalar parents", childVector: commonpb.IndexState_Finished, parentScalar: commonpb.IndexState_InProgress, forceAll: true, wantIDs: []int64{3}, want: commonpb.IndexState_InProgress},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s, _ := newIndexReadinessTestServer([]*datapb.SegmentInfo{
@@ -177,7 +177,7 @@ func TestIndexServingReadinessRequestedIndexFrontier(t *testing.T) {
 			assertIndexServingState(t, s, index, test.want)
 		})
 	}
-	t.Run("raw query parents cover the requested vector", func(t *testing.T) {
+	t.Run("another vector field prevents parent selection", func(t *testing.T) {
 		s, index := newIndexReadinessTestServer([]*datapb.SegmentInfo{
 			newIndexLineageSegment(1, 100, commonpb.SegmentState_Dropped), newIndexLineageSegment(2, 100, commonpb.SegmentState_Dropped),
 			newIndexLineageSegment(3, 150, commonpb.SegmentState_Flushed, 1, 2),
@@ -190,9 +190,28 @@ func TestIndexServingReadinessRequestedIndexFrontier(t *testing.T) {
 			addIndexServingTask(s, id, 30, commonpb.IndexState_InProgress)
 		}
 		addIndexServingTask(s, 3, 30, commonpb.IndexState_Finished)
-		require.ElementsMatch(t, []int64{1, 2}, indexServingQueryIDs(s))
-		assertIndexServingState(t, s, index, commonpb.IndexState_Finished)
+		require.ElementsMatch(t, []int64{3}, indexServingQueryIDs(s))
+		assertIndexServingState(t, s, index, commonpb.IndexState_InProgress)
 	})
+}
+
+func TestIndexServingReadinessAfterAddingNullableVector(t *testing.T) {
+	raw := newIndexLineageSegment(1, 100000, commonpb.SegmentState_Dropped)
+	sorted := newIndexLineageSegment(2, 100000, commonpb.SegmentState_Dropped, 1)
+	sorted.IsSorted = true
+	current := newIndexLineageSegment(3, 118935, commonpb.SegmentState_Flushed, 2)
+	current.IsSorted = true
+	s, index := newIndexReadinessTestServer([]*datapb.SegmentInfo{raw, sorted, current},
+		map[int64]commonpb.IndexState{2: commonpb.IndexState_Finished, 3: commonpb.IndexState_Finished})
+	require.Equal(t, []int64{3}, indexServingQueryIDs(s))
+
+	schema := s.meta.GetCollection(1).Schema
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 30, Name: "new_vector", DataType: schemapb.DataType_FloatVector, Nullable: true,
+	})
+	schema.Version++
+	require.Equal(t, []int64{3}, indexServingQueryIDs(s))
+	assertIndexServingState(t, s, index, commonpb.IndexState_Finished)
 }
 
 func TestIndexServingReadinessLineageFrontier(t *testing.T) {
@@ -204,18 +223,18 @@ func TestIndexServingReadinessLineageFrontier(t *testing.T) {
 		want     commonpb.IndexState
 	}{
 		{
-			name: "recursive query frontier selects finished grandparents", segments: []*datapb.SegmentInfo{
+			name: "unready intermediate cannot recursively recover finished grandparents", segments: []*datapb.SegmentInfo{
 				newIndexLineageSegment(1, 100, commonpb.SegmentState_Dropped), newIndexLineageSegment(2, 100, commonpb.SegmentState_Dropped),
 				newIndexLineageSegment(3, 180, commonpb.SegmentState_Dropped, 1, 2), newIndexLineageSegment(4, 150, commonpb.SegmentState_Flushed, 3),
 			},
-			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 2: commonpb.IndexState_Finished}, wantIDs: []int64{1, 2}, want: commonpb.IndexState_Finished,
+			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 2: commonpb.IndexState_Finished}, wantIDs: []int64{4}, want: commonpb.IndexState_InProgress,
 		},
 		{
 			name: "growing intermediate remains outside indexed fallback", segments: []*datapb.SegmentInfo{
 				newIndexLineageSegment(1, 100, commonpb.SegmentState_Dropped), newIndexLineageSegment(2, 180, commonpb.SegmentState_Growing, 1),
 				newIndexLineageSegment(3, 150, commonpb.SegmentState_Flushed, 2),
 			},
-			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 2: commonpb.IndexState_Finished}, wantIDs: []int64{1}, want: commonpb.IndexState_InProgress,
+			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 2: commonpb.IndexState_Finished}, wantIDs: []int64{3}, want: commonpb.IndexState_InProgress,
 		},
 		{
 			name: "L0 intermediate remains outside indexed fallback", segments: []*datapb.SegmentInfo{
@@ -223,7 +242,7 @@ func TestIndexServingReadinessLineageFrontier(t *testing.T) {
 				{ID: 2, CollectionID: 1, NumOfRows: 180, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, CompactionFrom: []int64{1}, StartPosition: &msgpb.MsgPosition{Timestamp: 50}},
 				newIndexLineageSegment(3, 150, commonpb.SegmentState_Flushed, 2),
 			},
-			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished}, wantIDs: []int64{1}, want: commonpb.IndexState_InProgress,
+			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished}, wantIDs: []int64{3}, want: commonpb.IndexState_InProgress,
 		},
 		{
 			name: "M:N overlap chooses complete parent frontier", segments: []*datapb.SegmentInfo{
@@ -237,7 +256,7 @@ func TestIndexServingReadinessLineageFrontier(t *testing.T) {
 				newIndexLineageSegment(1, 100, commonpb.SegmentState_Dropped), newIndexLineageSegment(2, 100, commonpb.SegmentState_Dropped),
 				newIndexLineageSegment(3, 80, commonpb.SegmentState_Flushed, 1, 2), newIndexLineageSegment(4, 90, commonpb.SegmentState_Flushed, 1, 2),
 			},
-			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 3: commonpb.IndexState_Finished, 4: commonpb.IndexState_InProgress}, wantIDs: []int64{1, 2}, want: commonpb.IndexState_InProgress,
+			states: map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 3: commonpb.IndexState_Finished, 4: commonpb.IndexState_InProgress}, wantIDs: []int64{3, 4}, want: commonpb.IndexState_InProgress,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

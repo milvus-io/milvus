@@ -339,10 +339,12 @@ func ImportV3(workingSet int64) taskcommon.Resource {
 	}
 }
 
-// Lightweight prices copy-segment tasks, which stream data and hold
-// little of it.
-func Lightweight() taskcommon.Resource {
-	return Default()
+// CopySegment returns the shared scheduling budget for export and restore copies.
+func CopySegment() taskcommon.Resource {
+	return taskcommon.Resource{
+		CPU:    DefaultCPU(),
+		Memory: ClampMemory(paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemory.GetAsSize()),
+	}
 }
 
 // ExternalRefresh prices a refresh-external-collection task at a fixed
@@ -420,7 +422,7 @@ func StatsTargetFields(schema *schemapb.CollectionSchema, subJob indexpb.StatsSu
 	var fields []int64
 	switch subJob {
 	case indexpb.StatsSubJob_TextIndexJob:
-		for _, field := range schema.GetFields() {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
 			if typeutil.IsTextMatchEnabled(field) {
 				fields = append(fields, field.GetFieldID())
 			}

@@ -67,7 +67,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 	}
 	parsedURI, err := url.Parse(foreignURI)
 	if err != nil {
-		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri: %s", err.Error())
+		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri")
 	}
 	if direction == DirectionRestore && (parsedURI.Scheme == "" || parsedURI.Host == "") {
 		return "", "", "", "", merr.WrapErrParameterInvalidMsg(
