@@ -83,36 +83,26 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
-	legacy := decoded.PkType <= 0
-	if legacy {
+	if decoded.PkType <= 0 {
 		decoded.PkType = int64(schemapb.DataType_Int64)
 	}
 
-	var min, max *int64
 	minMessage, maxMessage := messageMap["minPk"], messageMap["maxPk"]
 	switch schemapb.DataType(decoded.PkType) {
 	case schemapb.DataType_Int64:
-		if value := messageMap["min"]; value != nil {
-			if err := json.Unmarshal(*value, &min); err != nil {
-				return err
-			}
+		// Compatible with versions that only support int64 type primary keys.
+		minPK, maxPK := messageMap["min"], messageMap["max"]
+		if minPK == nil || maxPK == nil {
+			return merr.WrapErrServiceInternalMsg("missing int64 PK bounds in PK stats")
 		}
-		if value := messageMap["max"]; value != nil {
-			if err := json.Unmarshal(*value, &max); err != nil {
-				return err
-			}
+		if err := json.Unmarshal(*maxPK, &decoded.Max); err != nil {
+			return err
 		}
-		// Deprecated fields provide bounds only in records without a valid pkType.
-		if minMessage != nil {
-			decoded.MinPk = &Int64PrimaryKey{}
-		} else if legacy && min != nil {
-			decoded.MinPk = NewInt64PrimaryKey(*min)
+		if err := json.Unmarshal(*minPK, &decoded.Min); err != nil {
+			return err
 		}
-		if maxMessage != nil {
-			decoded.MaxPk = &Int64PrimaryKey{}
-		} else if legacy && max != nil {
-			decoded.MaxPk = NewInt64PrimaryKey(*max)
-		}
+		decoded.MaxPk = NewInt64PrimaryKey(decoded.Max)
+		decoded.MinPk = NewInt64PrimaryKey(decoded.Min)
 	case schemapb.DataType_VarChar:
 		if minMessage != nil {
 			decoded.MinPk = &VarCharPrimaryKey{}
@@ -153,12 +143,6 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		decoded.BF = bf
 	}
 
-	if min != nil {
-		decoded.Min = *min
-	}
-	if max != nil {
-		decoded.Max = *max
-	}
 	*stats = decoded
 
 	return nil
