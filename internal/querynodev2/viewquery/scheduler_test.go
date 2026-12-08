@@ -160,7 +160,7 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 		queue.Stop()
 	})
 	newHeldTask := func() holdReadTask {
-		return holdReadTask{Task: tasks.NewQueryTask(ctx, nil, nil, &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{}}), release: release}
+		return holdReadTask{Task: tasks.NewQueryTask(ctx, nil, nil, &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{}}, 1), release: release}
 	}
 	require.NoError(t, queue.Add(newHeldTask()))
 	// Once the first task reaches PreExecute, the second becomes the waiting head.
@@ -173,7 +173,7 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 	cfg.Save(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key, "0.1")
 
 	handle := &releaseCountingHandle{fakeSealedSegmentHandle: fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}}}
-	executor := NewDirectSegmentTaskExecutor(1, func(task readscheduler.Task) error {
+	executor := NewDirectSegmentTaskExecutor(func() int64 { return 1 }, func(task readscheduler.Task) error {
 		if err := queue.Add(task); err != nil {
 			return err
 		}
@@ -204,7 +204,7 @@ func TestViewReadsAlwaysScheduledWhenQueueWaitDisabled(t *testing.T) {
 	sentinel := errors.New("scheduled via read queue")
 	scheduled := 0
 	handle := &releaseCountingHandle{fakeSealedSegmentHandle: fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}}}
-	executor := NewDirectSegmentTaskExecutor(1, func(task readscheduler.Task) error {
+	executor := NewDirectSegmentTaskExecutor(func() int64 { return 1 }, func(task readscheduler.Task) error {
 		scheduled++
 		return sentinel
 	})

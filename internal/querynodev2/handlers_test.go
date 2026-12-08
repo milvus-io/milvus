@@ -181,11 +181,15 @@ func TestQueryChannelReportsExecutedSnapshot(t *testing.T) {
 	type collectionTarget struct{ segments.CollectionManager }
 	type delegatorTarget struct{ delegator.ShardDelegator }
 	paramtable.Init()
-	for _, name := range []string{"rows", "empty", "query_error", "reduce_error", "channel_missing", "collection_missing", "remote_cost", "worker_cost"} {
+	for _, name := range []string{"rows", "empty", "query_error", "reduce_error", "channel_missing", "collection_missing", "remote_cost", "worker_cost", "instance_node_id_cost"} {
 		t.Run(name, func(t *testing.T) {
 			manager := &collectionTarget{}
 			sd := &delegatorTarget{}
-			node := &QueryNode{manager: &segments.Manager{Collection: manager}, delegators: typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()}
+			node := &QueryNode{
+				serverID:   paramtable.GetNodeID() + 77,
+				manager:    &segments.Manager{Collection: manager},
+				delegators: typeutil.NewConcurrentMap[string, delegator.ShardDelegator](),
+			}
 			if name != "channel_missing" {
 				node.delegators.Insert("ch0", sd)
 			}
@@ -207,7 +211,13 @@ func TestQueryChannelReportsExecutedSnapshot(t *testing.T) {
 					return nil, nil
 				}
 				if name == "remote_cost" {
-					return []*internalpb.RetrieveResults{{Base: &commonpb.MsgBase{SourceID: paramtable.GetNodeID() + 1}, CostAggregation: &internalpb.CostAggregation{TotalRelatedDataSize: 1}}}, nil
+					return []*internalpb.RetrieveResults{{Base: &commonpb.MsgBase{SourceID: node.GetNodeID() + 1}, CostAggregation: &internalpb.CostAggregation{TotalRelatedDataSize: 1}}}, nil
+				}
+				if name == "instance_node_id_cost" {
+					return []*internalpb.RetrieveResults{
+						{Base: &commonpb.MsgBase{SourceID: paramtable.GetNodeID()}, CostAggregation: &internalpb.CostAggregation{ResponseTime: 99, TotalRelatedDataSize: 10}},
+						{Base: &commonpb.MsgBase{SourceID: node.GetNodeID()}, CostAggregation: &internalpb.CostAggregation{ResponseTime: 11, TotalRelatedDataSize: 20}},
+					}, nil
 				}
 				return []*internalpb.RetrieveResults{{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}}}, nil
 			}).Build()
@@ -233,6 +243,10 @@ func TestQueryChannelReportsExecutedSnapshot(t *testing.T) {
 				require.EqualValues(t, 80, result.GetMvccTimestamp())
 				if name == "empty" {
 					require.Nil(t, result.GetIds())
+				}
+				if name == "instance_node_id_cost" {
+					require.EqualValues(t, 11, result.GetCostAggregation().GetResponseTime())
+					require.EqualValues(t, 30, result.GetCostAggregation().GetTotalRelatedDataSize())
 				}
 			}
 		})

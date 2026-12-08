@@ -270,7 +270,7 @@ func (node *QueryNode) queryChannel(ctx context.Context, req *querypb.QueryReque
 		func(result *internalpb.RetrieveResults) (int64, *internalpb.CostAggregation) {
 			return result.GetBase().GetSourceID(), result.GetCostAggregation()
 		},
-		paramtable.GetNodeID(),
+		node.GetNodeID(),
 		paramtable.Get().QueryNodeCfg.EnableWorkerSQCostMetrics.GetAsBool())
 	tr.CtxElapse(ctx, fmt.Sprintf("do query with channel done , vChannel = %s, segmentIDs = %v",
 		channel,

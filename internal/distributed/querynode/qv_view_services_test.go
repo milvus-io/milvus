@@ -6,17 +6,26 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	qn "github.com/milvus-io/milvus/internal/querynodev2"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
+	qnviewquery "github.com/milvus-io/milvus/internal/querynodev2/viewquery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	readscheduler "github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type distributedQueryNodeTaskFunc func(context.Context) error
@@ -128,4 +137,74 @@ func TestLazyQNSegmentManagerCloseDoesNotInitialize(t *testing.T) {
 		m.Close()
 		require.EqualValues(t, 1, closed.Times())
 	})
+}
+
+type stubReadableSegment struct {
+	qnview.TransformSegment
+	qnview.ReadableSealedSegment
+}
+
+func (stubReadableSegment) VChannel() string                 { return "v1" }
+func (stubReadableSegment) Collection() *segments.Collection { return nil }
+func (stubReadableSegment) QuerySegment() segments.Segment   { return nil }
+
+type stubSealedHandle struct {
+	qnview.SealedSegmentHandle
+}
+
+func (stubSealedHandle) ID() int64                        { return 1 }
+func (stubSealedHandle) Segment() qnview.TransformSegment { return stubReadableSegment{} }
+
+func TestRegisterQueryViewServersResolvesServerIDAfterInit(t *testing.T) {
+	paramtable.Init()
+
+	var capturedExecutor qnviewquery.SegmentTaskExecutor
+	patchRegister := mockey.Mock(registerQueryViewQueryServer).To(
+		func(_ *grpc.Server, _ sharedviewquery.TaskProvider, executor qnviewquery.SegmentTaskExecutor) {
+			capturedExecutor = executor
+		},
+	).Build()
+	defer patchRegister.UnPatch()
+
+	node := &qn.QueryNode{}
+	srv := &Server{
+		grpcServer: grpc.NewServer(),
+		querynode:  node,
+	}
+	// Register before Init sets s.serverID (s.serverID is 0 here).
+	srv.registerQueryViewServers()
+	require.NotNil(t, capturedExecutor)
+
+	wantServerID := paramtable.GetNodeID() + 333
+	srv.serverID.Store(wantServerID)
+
+	sentinel := errors.New("captured scheduled task")
+	var scheduledTasks []readscheduler.Task
+	patchSchedule := mockey.Mock((*qn.QueryNode).ScheduleQueryViewRead).To(
+		func(_ *qn.QueryNode, task readscheduler.Task) error {
+			scheduledTasks = append(scheduledTasks, task)
+			return sentinel
+		},
+	).Build()
+	defer patchSchedule.UnPatch()
+
+	mvcc := &viewpb.QueryPlanMVCC{TransformingTimetick: 10}
+	_, err := capturedExecutor.Query(t.Context(), []qnview.QNQuerySegmentTask{
+		{Handle: stubSealedHandle{}, Request: &internalpb.RetrieveRequest{CollectionID: 1}, MVCC: mvcc},
+	})
+	require.ErrorIs(t, err, sentinel)
+
+	_, err = capturedExecutor.Search(t.Context(), []qnview.QNSearchSegmentTask{
+		{Handle: stubSealedHandle{}, Request: &internalpb.SearchRequest{CollectionID: 1, Nq: 1}, MVCC: mvcc},
+	})
+	require.ErrorIs(t, err, sentinel)
+
+	require.Len(t, scheduledTasks, 2)
+	queryTask, ok := scheduledTasks[0].(*tasks.QueryTask)
+	require.True(t, ok)
+	assert.Equal(t, wantServerID, queryTask.GetNodeID())
+
+	searchTask, ok := scheduledTasks[1].(*tasks.SearchTask)
+	require.True(t, ok)
+	assert.Equal(t, wantServerID, searchTask.GetNodeID())
 }

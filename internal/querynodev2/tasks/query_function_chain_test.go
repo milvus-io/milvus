@@ -57,7 +57,7 @@ func TestQueryTaskChecksChainExecution(t *testing.T) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{SerializedExprPlan: data}}
-		task := NewQueryTask(context.Background(), &segments.Collection{}, nil, req)
+		task := NewQueryTask(context.Background(), &segments.Collection{}, nil, req, 1)
 		defer task.scheduleSpan.End()
 		return task.PreExecute()
 	}

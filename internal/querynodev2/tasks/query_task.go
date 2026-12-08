@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -35,6 +34,7 @@ func NewQueryTask(ctx context.Context,
 	collection *segments.Collection,
 	manager *segments.Manager,
 	req *querypb.QueryRequest,
+	serverID int64,
 ) *QueryTask {
 	ctx, span := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "schedule")
 	return &QueryTask{
@@ -43,6 +43,7 @@ func NewQueryTask(ctx context.Context,
 		segmentManager: manager,
 		plan:           &planpb.PlanNode{},
 		req:            req,
+		serverID:       serverID,
 		notifier:       make(chan error, 1),
 		tr:             timerecord.NewTimeRecorderWithTrace(ctx, "queryTask"),
 		scheduleSpan:   span,
@@ -56,8 +57,9 @@ func NewMaterializeTask(ctx context.Context,
 	collection *segments.Collection,
 	manager *segments.Manager,
 	req *querypb.QueryRequest,
+	serverID int64,
 ) *QueryTask {
-	t := NewQueryTask(ctx, collection, manager, req)
+	t := NewQueryTask(ctx, collection, manager, req, serverID)
 	t.materialize = true
 	return t
 }
@@ -68,6 +70,7 @@ type QueryTask struct {
 	segmentManager *segments.Manager
 	selected       []segments.Segment // pinned by the QueryView caller until Wait returns
 	req            *querypb.QueryRequest
+	serverID       int64
 	plan           *planpb.PlanNode // used by RunQNQueryPipeline for reduce
 	queryChain     *chain.QueryChainPlan
 	result         *internalpb.RetrieveResults
@@ -87,6 +90,10 @@ func (t *QueryTask) Username() string {
 	return t.req.Req.GetUsername()
 }
 
+func (t *QueryTask) GetNodeID() int64 {
+	return t.serverID
+}
+
 func (t *QueryTask) IsGpuIndex() bool {
 	return false
 }
@@ -98,7 +105,7 @@ func (t *QueryTask) Context() context.Context {
 // PreExecute the task, only call once.
 func (t *QueryTask) PreExecute() error {
 	// Update task wait time metric before execute
-	nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
+	nodeID := strconv.FormatInt(t.GetNodeID(), 10)
 	inQueueDuration := t.tr.ElapseSpan()
 	inQueueDurationMS := inQueueDuration.Seconds() * 1000
 
@@ -143,8 +150,8 @@ func (t *QueryTask) SearchResult() *internalpb.SearchResults {
 }
 
 // NewQueryTaskOnSegments binds execution to the caller's pinned view.
-func NewQueryTaskOnSegments(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.QueryRequest) *QueryTask {
-	t := NewQueryTask(ctx, collection, nil, req)
+func NewQueryTaskOnSegments(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.QueryRequest, serverID int64) *QueryTask {
+	t := NewQueryTask(ctx, collection, nil, req, serverID)
 	t.selected = selected
 	return t
 }
@@ -241,7 +248,7 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 	}
 
 	metrics.QueryNodeReduceLatency.WithLabelValues(
-		paramtable.GetStringNodeID(),
+		strconv.FormatInt(t.GetNodeID(), 10),
 		contextutil.GetQueryLabel(t.ctx),
 		metrics.ReduceSegments,
 		metrics.BatchReduce,
@@ -277,7 +284,7 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 
 	t.result = &internalpb.RetrieveResults{
 		Base: &commonpb.MsgBase{
-			SourceID: paramtable.GetNodeID(),
+			SourceID: t.GetNodeID(),
 		},
 		Status:             merr.Success(),
 		ComputedResults:    reducedResult.GetComputedResults(),
@@ -301,7 +308,7 @@ func (t *QueryTask) execute(selected []segments.Segment) error {
 func (t *QueryTask) buildMaterializeResult(reduced *segcorepb.RetrieveResults, sel *queryutil.ArrowSelection, cost *internalpb.CostAggregation) error {
 	header := &internalpb.MaterializeHeader{
 		Status:             merr.Success(),
-		SourceId:           paramtable.GetNodeID(),
+		SourceId:           t.GetNodeID(),
 		AllRetrieveCount:   reduced.GetAllRetrieveCount(),
 		ScannedRemoteBytes: reduced.GetScannedRemoteBytes(),
 		ScannedTotalBytes:  reduced.GetScannedTotalBytes(),
