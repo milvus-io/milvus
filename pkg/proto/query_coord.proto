@@ -1134,11 +1134,15 @@ message AnalyzerInfo{
     string params = 1;
     string field = 2;
     string name = 3;
+    // Set by RootCoord for an unchanged definition from the stored schema.
+    bool previously_admitted = 4;
 }
 
 message ValidateAnalyzerRequest{
     common.MsgBase base = 1;
     repeated AnalyzerInfo analyzer_infos = 2;
+    // Recorded names and IDs available to previously admitted definitions.
+    repeated internal.FileResourceInfo admitted_resources = 3;
 }
 
 message ValidateAnalyzerResponse{
