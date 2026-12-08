@@ -169,22 +169,59 @@ SegmentLoadInfo::BuildCache(const SealedFieldLayoutPtr& fields) {
     // Convert index infos to LoadIndexInfo and build per-field cache
     converted_field_index_cache_.clear();
     field_index_id_cache_.clear();
+    required_ann_indexes_.clear();
+    required_ttl_indexes_.clear();
     field_index_has_raw_data_.clear();
     // per field: {number of indexes, number of them that can provide raw data}
     std::unordered_map<FieldId, std::pair<size_t, size_t>> raw_data_counts;
     const auto pk_fid = fields->get_primary_field_id().value_or(FieldId(-1));
     for (int i = 0; i < info_.index_infos_size(); i++) {
         const auto& index_info = info_.index_infos(i);
-        if (index_info.index_file_paths_size() == 0) {
-            continue;
-        }
         auto field_id = FieldId(index_info.fieldid());
         if (!HasFieldInSchema(field_id)) {
+            continue;
+        }
+        const bool has_artifact_file = std::any_of(
+            index_info.index_file_paths().begin(),
+            index_info.index_file_paths().end(),
+            [](const std::string& file_path) {
+                const size_t last_slash = file_path.find_last_of('/');
+                const auto filename =
+                    last_slash != std::string::npos
+                        ? std::string_view(file_path).substr(last_slash + 1)
+                        : std::string_view(file_path);
+                return filename != "indexParams";
+            });
+        if (!has_artifact_file) {
+            if (fields->is_no_raw_data_mode() &&
+                IsVectorDataType(
+                    fields->operator[](field_id).get_data_type())) {
+                ThrowInfo(DataFormatBroken,
+                          "no-raw-data vector field {} index {} has no "
+                          "index artifact files",
+                          field_id.get(),
+                          index_info.indexid());
+            }
             continue;
         }
         field_index_id_cache_[field_id].push_back(index_info.indexid());
         auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
             &index_info, info_.segmentid(), fields);
+        if (fields->is_no_raw_data_mode()) {
+            const bool is_vector =
+                IsVectorDataType(load_index_info.field_type);
+            if (is_vector ||
+                fields->logical_schema().get_ttl_field_id() == field_id) {
+                auto& required = is_vector ? required_ann_indexes_
+                                           : required_ttl_indexes_;
+                required[field_id].push_back(
+                    {load_index_info.index_id,
+                     load_index_info.index_build_id,
+                     load_index_info.index_version,
+                     IndexParamOrEmpty(load_index_info, index::INDEX_TYPE),
+                     IndexParamOrEmpty(load_index_info, index::WARMUP)});
+            }
+        }
         // Use metadata-only estimates for capabilities, not as an override
         // of the translator's file-aware loading resource estimate.
         auto request = milvus::index::IndexLoadResource(
@@ -292,6 +329,23 @@ SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
     return false;
 }
 
+std::string
+ResolveIndexWarmupPolicy(const std::string& index_warmup_policy,
+                         bool is_vector,
+                         const SealedFieldLayout& fields,
+                         FieldId field_id) {
+    if (!fields.ShouldPreload(field_id)) {
+        return "disable";
+    }
+    if (!index_warmup_policy.empty()) {
+        return index_warmup_policy;
+    }
+    // An empty collection policy delegates to the node's index warmup setting.
+    auto [has_policy, policy] =
+        fields.CollectionWarmupPolicy(is_vector, /*index=*/true);
+    return has_policy ? policy : std::string{};
+}
+
 LoadIndexInfo
 SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     const proto::segcore::FieldIndexInfo* field_index_info,
@@ -362,17 +416,14 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
             // Accept the boolean aliases allowed by Go index validation.
             use_mmap = lower == "true" || lower == "1" || lower == "t";
         }
-        // Extract warmup policy from index params
-        if (kv_pair.key() == "warmup") {
-            load_index_info.warmup_policy = kv_pair.value();
-        }
         load_index_info.index_params[kv_pair.key()] = kv_pair.value();
     }
 
-    // Register every required index, but do not prewarm unhinted fields.
-    if (!fields->ShouldPreload(field_id)) {
-        load_index_info.warmup_policy = "disable";
-    }
+    load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
+        IndexParamOrEmpty(load_index_info, index::WARMUP),
+        IsVectorDataType(load_index_info.field_type),
+        *fields,
+        field_id);
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();
@@ -513,9 +564,19 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         if (!new_info.HasFieldInSchema(field_id)) {
             continue;
         }
+        const auto& ann = new_info.GetRequiredANNIndexes(field_id);
+        const auto& ttl = new_info.GetRequiredTTLIndexes(field_id);
+        const bool required_build_changed =
+            (!ann.empty() && ann != GetRequiredANNIndexes(field_id)) ||
+            (!ttl.empty() && ttl != GetRequiredTTLIndexes(field_id));
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
-                current_index_ids.end()) {
+                    current_index_ids.end() ||
+                required_build_changed) {
+                // Required artifact validation must inspect the new build even
+                // when it retains the collection's catalog index ID. Scalar
+                // indexes always use indexes_to_load so sibling multi-indexes
+                // on the same field are never displaced.
                 auto& actions = (IsVectorDataType(load_index_info.field_type) &&
                                  current_indexed_fields.contains(field_id))
                                     ? diff.indexes_to_replace[field_id]
@@ -1374,6 +1435,9 @@ SegmentLoadInfo::ComputeInterimIndexes(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& fields,
     const LoadDiffInputState& existing) const {
+    if (fields && fields->is_no_raw_data_mode()) {
+        return;
+    }
     auto eligible = [&](FieldId field_id, bool column_replaced) {
         // A retained interim index binds the column it was built from. A
         // replaced column invalidates that binding, so the build must be

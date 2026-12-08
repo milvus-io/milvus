@@ -100,6 +100,7 @@ func (s *indexTaskSuite) SetupSuite() {
 		Segments:  segments,
 	}
 	s.mt.IndexCatalog = s.im
+	s.mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{}})
 }
 
 func (s *indexTaskSuite) TestBasicTaskOperations() {

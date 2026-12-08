@@ -17,6 +17,7 @@
 package datacoord
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -2363,7 +2364,8 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+	lockedColl := s.meta.GetCollection(req.GetCollectionId())
+	if !lockedColl.IsCreated() {
 		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
@@ -2373,6 +2375,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	if index.HasLivePKIndex(s.indexMeta, req.GetCollectionId()) {
 		recordDuration = false
 		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(lockedColl.Schema) {
+		recordDuration = false
+		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot is not supported for no-raw-data collections")), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.
@@ -2435,6 +2441,9 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		mlog.Warn(ctx, "BatchUpdateManifest failed to get collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(coll.Schema, "batch update manifest"); err != nil {
+		return merr.Status(err), nil
+	}
 	dbName := coll.DatabaseName
 	collectionName := coll.Schema.GetName()
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
@@ -2446,6 +2455,16 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+
+	// Re-check under the collection resource lock to serialize against Freeze.
+	coll, err = s.meta.GetCollectionOrNotFound(req.GetCollectionId())
+	if err != nil {
+		mlog.Warn(ctx, "BatchUpdateManifest failed to re-check collection after lock", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(coll.Schema, "batch update manifest"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	// Every item must name a segment of req.CollectionId, the collection the
 	// proxy resolved and authorized this request for. DataCoord cannot check
@@ -3082,20 +3101,30 @@ func (s *Server) RefreshExternalCollection(ctx context.Context, req *datapb.Refr
 		}, nil
 	}
 
-	// Pre-allocate JobID for idempotency (ensures same JobID even if retry after failure)
-	allocatedJobID, err := s.allocator.AllocID(ctx)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to allocate job ID", mlog.Err(err))
-		return &datapb.RefreshExternalCollectionResponse{
-			Status: merr.Status(err),
-		}, nil
-	}
-	mlog.Info(context.TODO(), "pre-allocated job ID for refresh", mlog.Int64("jobID", allocatedJobID))
-
 	collection, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
 		return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
 	}
+	if typeutil.IsExternalCollectionNoRawDataMode(collection.Schema) {
+		if err := typeutil.ValidateNoRawDataNotFrozen(collection.Schema, "refresh external collection"); err != nil {
+			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+		}
+		source := cmp.Or(req.GetExternalSource(), collection.Schema.GetExternalSource())
+		spec := cmp.Or(req.GetExternalSpec(), collection.Schema.GetExternalSpec())
+		if err := typeutil.ValidateNoRawDataExternalSourceAndSpec(source, spec); err != nil {
+			return &datapb.RefreshExternalCollectionResponse{Status: merr.Status(err)}, nil
+		}
+	}
+
+	// Pre-allocate JobID for idempotency (ensures same JobID even if retry after failure)
+	allocatedJobID, err := s.allocator.AllocID(ctx)
+	if err != nil {
+		mlog.Warn(ctx, "failed to allocate job ID", mlog.Err(err))
+		return &datapb.RefreshExternalCollectionResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
+	mlog.Info(ctx, "pre-allocated job ID for refresh", mlog.Int64("jobID", allocatedJobID))
 
 	// Advance the target shards' Transform MVCC before publishing refreshed data.
 	msg := message.NewRefreshExternalCollectionMessageBuilderV2().

@@ -493,7 +493,7 @@ func (h *HandlersV1) query(c *gin.Context) {
 		Limit:        100,
 		OutputFields: []string{DefaultOutputFields},
 	}
-	if err := c.ShouldBindWith(&httpReq, binding.JSON); err != nil {
+	if err := c.ShouldBindBodyWith(&httpReq, binding.JSON); err != nil {
 		mlog.Warn(c.Request.Context(), "high level restful api, the parameter of query is incorrect", mlog.Any("request", httpReq), mlog.Err(err))
 		HTTPAbortReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
@@ -534,7 +534,8 @@ func (h *HandlersV1) query(c *gin.Context) {
 			})
 			return nil, err
 		}
-		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
+		queryReq := req.(*milvuspb.QueryRequest)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == RestRequestInterceptorErr {
 		return
@@ -614,7 +615,7 @@ func (h *HandlersV1) get(c *gin.Context) {
 		}
 		queryReq.Expr = filter
 		queryReq.ExprTemplateValues = idTemplateValues
-		return h.proxy.Query(reqCtx, queryReq)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == RestRequestInterceptorErr {
 		return

@@ -42,6 +42,13 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 	if err != nil {
 		return 0, err
 	}
+	schema := collMeta.ToCollectionSchemaPB()
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema, "create partition"); err != nil {
+		return 0, err
+	}
+	if typeutil.IsExternalCollection(schema) {
+		return 0, merr.WrapErrParameterInvalidMsg("create partition operation is not supported for external collection %s", collMeta.Name)
+	}
 	if err := checkGeneralCapacity(ctx, 0, 1, 0, c); err != nil {
 		return 0, err
 	}

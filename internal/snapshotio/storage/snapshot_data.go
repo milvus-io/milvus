@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -78,6 +79,21 @@ func (s *SnapshotData) InlineV3Segments() map[int64]*datapb.SnapshotSegmentMeta 
 		return nil
 	}
 	return snapshotio.InlineV3Segments(s.StorageManifests)
+}
+
+// ValidateSnapshotSourceNoRawDataMode checks both places that can carry the
+// creation property in a snapshot used for restore or import.
+func ValidateSnapshotSourceNoRawDataMode(collection *datapb.CollectionDescription) error {
+	for _, properties := range [][]*commonpb.KeyValuePair{collection.GetProperties(), collection.GetSchema().GetProperties()} {
+		mode, err := common.GetExternalCollectionNoRawDataMode(properties)
+		if err != nil {
+			return err
+		}
+		if mode == "true" {
+			return merr.WrapErrParameterInvalidMsg("no-raw-data collection snapshots cannot be restored or imported")
+		}
+	}
+	return nil
 }
 
 // SnapshotWriter writes snapshot metadata and segment manifests.

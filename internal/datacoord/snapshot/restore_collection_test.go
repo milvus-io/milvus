@@ -36,6 +36,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -44,6 +45,50 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestNoRawDataRestoreSnapshotAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		collection string
+		schema     string
+		external   bool
+		wantErr    error
+	}{
+		{name: "internal_top_level", collection: "true", wantErr: merr.ErrParameterInvalid},
+		{name: "internal_nested_only", schema: "true", wantErr: merr.ErrParameterInvalid},
+		{name: "external_both", collection: "true", schema: "true", external: true, wantErr: merr.ErrParameterInvalid},
+		{name: "external_conflicting_flags", collection: "false", schema: "true", external: true, wantErr: merr.ErrParameterInvalid},
+		{name: "internal_ordinary", wantErr: merr.ErrIoFailed},
+		{name: "external_disabled", collection: "false", schema: "false", external: true, wantErr: merr.ErrIoFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(nil, merr.ErrIoFailed).Build()
+			defer start.UnPatch()
+			properties := func(mode string) []*commonpb.KeyValuePair {
+				if mode == "" {
+					return nil
+				}
+				return []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: mode}}
+			}
+			data := &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{
+					Properties: properties(tc.collection),
+					Schema:     &schemapb.CollectionSchema{Properties: properties(tc.schema)},
+				},
+			}
+			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
+			job, err := sm.finishRestoreSnapshot(t.Context(), mlog.With(), data, "snapshot", 100, "target", "default",
+				0, tc.external, "", "", nil, nil, nil, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Zero(t, job)
+			if tc.wantErr == merr.ErrParameterInvalid {
+				require.Zero(t, start.Times())
+			} else {
+				require.Equal(t, 1, start.Times())
+			}
+		})
+	}
+}
 
 func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 	mockey.PatchConvey("one durable creation recipe", t, func() {

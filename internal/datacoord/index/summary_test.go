@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -70,6 +71,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	ctx := context.Background()
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3})))
 	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
