@@ -164,3 +164,20 @@ func TestFillOutputFieldsOrdered_NilResultInSlice(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "nil search result at index 0")
 }
+
+func TestFastReduceValidationAndNativeFailure(t *testing.T) {
+	plan := segcore.NewDummySearchPlanForTest(t)
+	placeholder := segcore.NewDummyPlaceholderGroupForTest()
+	_, err := segcore.ReduceSearchResultsFast(t.Context(), nil, nil, nil, nil, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = segcore.ReduceSearchResultsFast(ctx, plan, placeholder, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = segcore.ReduceSearchResultsFast(t.Context(), plan, placeholder, []*segcore.SearchResult{nil}, []int64{1}, []int64{1})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	// An empty C result is rejected by the native read-lease check before the
+	// plan is dereferenced. Preserve the native failure across the wrapper.
+	_, err = segcore.ReduceSearchResultsFast(t.Context(), plan, placeholder, []*segcore.SearchResult{{}}, []int64{1}, []int64{1})
+	require.ErrorContains(t, err, "null search result")
+}
