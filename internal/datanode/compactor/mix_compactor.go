@@ -142,7 +142,7 @@ func (t *mixCompactionTask) preCompact() error {
 	}
 
 	t.estimatedOutputSegmentCount = int64(math.Ceil(float64(currSize) / float64(t.targetSize)))
-	if maxSegmentRows := t.plan.GetMaxSegmentRows(); maxSegmentRows > 0 {
+	if maxSegmentRows := planSegmentMaxRows(t.plan, t.compactionParams); maxSegmentRows > 0 {
 		// The writer also cuts an output segment on rows, so one input can
 		// split into several outputs while its bytes stay under targetSize.
 		t.estimatedOutputSegmentCount = max(t.estimatedOutputSegmentCount,
@@ -230,7 +230,7 @@ func (t *mixCompactionTask) mergeSplit(
 	if err != nil {
 		return nil, err
 	}
-	mWriter.SetSegmentMaxRows(t.plan.GetMaxSegmentRows())
+	mWriter.SetSegmentMaxRows(planSegmentMaxRows(t.plan, t.compactionParams))
 
 	deletedRowCount := int64(0)
 	expiredRowCount := int64(0)
