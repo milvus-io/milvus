@@ -377,14 +377,19 @@ func (c *Collection) GetCCollection() *segcore.CCollection {
 	return c.ccollection
 }
 
-func (c *Collection) GetIndexType(fieldID int64) string {
+// indexMetaSnapshot returns the immutable definition list installed by QueryCoord.
+// Updates replace the whole list under mu, so callers can validate after unlocking.
+func (c *Collection) indexMetaSnapshot() *segcorepb.CollectionIndexMeta {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
-	if c.ccollection == nil || c.ccollection.IndexMeta() == nil {
-		return ""
+	if c.ccollection == nil {
+		return nil
 	}
-	for _, indexMeta := range c.ccollection.IndexMeta().GetIndexMetas() {
+	return c.ccollection.IndexMeta()
+}
+
+func (c *Collection) GetIndexType(fieldID int64) string {
+	for _, indexMeta := range c.indexMetaSnapshot().GetIndexMetas() {
 		if indexMeta.GetFieldID() == fieldID {
 			return common.GetIndexType(indexMeta.GetIndexParams())
 		}

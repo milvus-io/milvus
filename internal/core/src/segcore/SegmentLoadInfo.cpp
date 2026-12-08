@@ -92,6 +92,23 @@ SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
     return false;
 }
 
+std::string
+ResolveIndexWarmupPolicy(const std::string& index_warmup_policy,
+                         bool is_vector,
+                         const Schema& fields,
+                         FieldId field_id) {
+    if (!fields.ShouldPreload(field_id)) {
+        return "disable";
+    }
+    if (!index_warmup_policy.empty()) {
+        return index_warmup_policy;
+    }
+    // An empty collection policy delegates to the node's index warmup setting.
+    auto [has_policy, policy] =
+        fields.CollectionWarmupPolicy(is_vector, /*index=*/true);
+    return has_policy ? policy : std::string{};
+}
+
 LoadIndexInfo
 SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     const proto::segcore::FieldIndexInfo* field_index_info,
@@ -150,12 +167,14 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
                            ::tolower);
             use_mmap = (lower == "true");
         }
-        // Extract warmup policy from index params
-        if (kv_pair.key() == "warmup") {
-            load_index_info.warmup_policy = kv_pair.value();
-        }
         load_index_info.index_params[kv_pair.key()] = kv_pair.value();
     }
+
+    load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
+        IndexParamOrEmpty(load_index_info, index::WARMUP),
+        IsVectorDataType(load_index_info.field_type),
+        *schema_,
+        field_id);
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();
@@ -175,6 +194,11 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
             .GetChunkManager()
             ->GetRootPath();
     load_index_info.enable_mmap = use_mmap;
+    load_index_info.no_raw_data_mode = schema_->is_no_raw_data_mode();
+    auto ttl_field = schema_->get_ttl_field_id();
+    load_index_info.no_raw_data_ttl =
+        load_index_info.no_raw_data_mode && ttl_field.has_value() &&
+        field_id == *ttl_field && schema_->IsExternalDataField(*ttl_field);
 
     return load_index_info;
 }
@@ -307,10 +331,17 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         if (!new_info.HasFieldInSchema(field_id)) {
             continue;
         }
+        const auto& ann = new_info.GetRequiredANNIndexes(field_id);
+        const auto& ttl = new_info.GetRequiredTTLIndexes(field_id);
+        const bool required_build_changed =
+            (!ann.empty() && ann != GetRequiredANNIndexes(field_id)) ||
+            (!ttl.empty() && ttl != GetRequiredTTLIndexes(field_id));
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
-                current_index_ids.end()) {
-                // New index_id: check if field already has an index loaded
+                    current_index_ids.end() ||
+                required_build_changed) {
+                // Required artifact validation must inspect the new build even
+                // when it retains the collection's catalog index ID.
                 if (current_indexed_fields.find(field_id) !=
                     current_indexed_fields.end()) {
                     diff.indexes_to_replace[field_id].push_back(
@@ -921,7 +952,6 @@ JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
 void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info) {
-    std::unordered_set<FieldId> new_text_indexed;
     for (const auto& [field_id, stats] : new_info.GetTextStatsLogs()) {
         const auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
@@ -931,7 +961,6 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
             continue;
         }
-        new_text_indexed.insert(fid);
         const auto* current =
             HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
         if (current == nullptr || HasTextIndexCreated(fid) ||
@@ -948,7 +977,7 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             continue;
         }
         // Skip if has pre-built index in new_info
-        if (new_text_indexed.find(field_id) != new_text_indexed.end()) {
+        if (new_info.HasTextStatsLog(field_id.get())) {
             continue;
         }
         // Skip if already created from raw data

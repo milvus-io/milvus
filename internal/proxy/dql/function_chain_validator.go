@@ -16,6 +16,7 @@
 package dql
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -23,7 +24,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type functionChainRerankMeta struct {
@@ -47,6 +50,29 @@ func hasFunctionRerank(request *milvuspb.SearchRequest) bool {
 func validateFunctionChainSearchRequest(request *milvuspb.SearchRequest, _ bool) error {
 	if request.GetFunctionScore() != nil && len(request.GetFunctionChains()) > 0 {
 		return merr.WrapErrParameterInvalidMsg("function_score and function_chains cannot be used together")
+	}
+	return nil
+}
+
+func validateNoRawDataFunctionChains(chains []*schemapb.FunctionChain, schema *schemapb.CollectionSchema) error {
+	if len(chains) == 0 {
+		return nil
+	}
+	builtin := typeutil.GetFieldByName(schema, common.SourceLocationFieldName)
+	hasBuiltin := typeutil.IsSourceLocationField(schema, builtin)
+	for i, pb := range chains {
+		repr, err := chain.ProtoChainToRepr(pb)
+		if err != nil {
+			return merr.Wrapf(err, "function chain[%d]", i)
+		}
+		for _, op := range repr.Operators {
+			if op.Type == chaintypes.OpTypeGroupBy {
+				return merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
+			}
+			if hasBuiltin && (slices.Contains(op.Inputs, builtin.GetName()) || slices.Contains(op.Outputs, builtin.GetName())) {
+				return merr.WrapErrParameterInvalidMsg("%s is an output-only field", builtin.GetName())
+			}
+		}
 	}
 	return nil
 }

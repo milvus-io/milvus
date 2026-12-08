@@ -1184,6 +1184,10 @@ func (m *IndexMeta) IsIndexExist(collID, indexID UniqueID) bool {
 
 // UpdateVersion updates the version and nodeID of the index meta, whenever the task is built once, the version will be updated once.
 func (m *IndexMeta) UpdateVersion(buildID, nodeID UniqueID) error {
+	return m.updateVersion(buildID, nodeID, "")
+}
+
+func (m *IndexMeta) updateVersion(buildID, nodeID UniqueID, indexType string) error {
 	m.KeyLock.Lock(buildID)
 	defer m.KeyLock.Unlock(buildID)
 
@@ -1196,6 +1200,9 @@ func (m *IndexMeta) UpdateVersion(buildID, nodeID UniqueID) error {
 	updateFunc := func(segIdx *model.SegmentIndex) error {
 		segIdx.IndexVersion++
 		segIdx.NodeID = nodeID
+		if indexType != "" {
+			segIdx.IndexType = indexType
+		}
 		return m.alterSegmentIndexes([]*model.SegmentIndex{segIdx})
 	}
 

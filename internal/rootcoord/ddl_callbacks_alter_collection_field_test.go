@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -27,10 +28,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -491,4 +495,98 @@ func assertFieldProperties(t *testing.T, ctx context.Context, core *Core, dbName
 			}
 		}
 	}
+}
+
+func broadcastNoRawDataFieldAlter(t *testing.T, coll *model.Collection, req *milvuspb.AlterCollectionFieldRequest) (*schemapb.CollectionSchema, error) {
+	t.Helper()
+	api := &createAdmissionBroadcaster{}
+	defer mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(api, nil).Build().UnPatch()
+	defer mockey.Mock((*createAdmissionBroadcaster).Close).Return().Build().UnPatch()
+	defer mockey.Mock((*noRawDataScanMeta).GetCollectionByName).Return(coll, nil).Build().UnPatch()
+	defer mockey.Mock((*Core).getCacheExpireForCollection).Return(nil, nil).Build().UnPatch()
+	var schema *schemapb.CollectionSchema
+	publish := mockey.Mock((*createAdmissionBroadcaster).Broadcast).To(func(_ *createAdmissionBroadcaster, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		schema = message.MustAsMutableAlterCollectionMessageV2(msg).MustBody().GetUpdates().GetSchema()
+		return &types.BroadcastAppendResult{}, nil
+	}).Build()
+	defer publish.UnPatch()
+
+	core := &Core{meta: &noRawDataScanMeta{}}
+	err := core.broadcastAlterCollectionV2ForAlterCollectionField(t.Context(), req)
+	return schema, err
+}
+
+func TestNoRawDataRootCoordRejectsAlterBuiltin(t *testing.T) {
+	coll := &model.Collection{
+		VirtualChannelNames: []string{"p_1v0"},
+		Name:                "test", Properties: []*commonpb.KeyValuePair{
+			{Key: common.MaxFieldIDKey, Value: "102"},
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+		Fields: []*model.Field{{
+			FieldID: 102, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+		}},
+	}
+	req := &milvuspb.AlterCollectionFieldRequest{
+		CollectionName: coll.Name, FieldName: common.SourceLocationFieldName,
+		Properties: []*commonpb.KeyValuePair{{Key: common.FieldDescriptionKey, Value: "new description"}},
+	}
+	_, err := broadcastNoRawDataFieldAlter(t, coll, req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.SourceLocationFieldName)
+	coll.Properties = coll.Properties[:1]
+	_, err = broadcastNoRawDataFieldAlter(t, coll, req)
+	require.NoError(t, err)
+}
+
+func TestNoRawDataRootCoordEnableMatchAlterGatedByFreeze(t *testing.T) {
+	coll := &model.Collection{
+		VirtualChannelNames: []string{"p_1v0"},
+		Name:                "test",
+		ExternalSource:      "s3://bucket/data",
+		ExternalSpec:        `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.MaxFieldIDKey, Value: "103"},
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+		Fields: []*model.Field{
+			{
+				FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64,
+				IsPrimaryKey: true, AutoID: true,
+			},
+			{
+				FieldID: 101, Name: "caption", DataType: schemapb.DataType_VarChar, ExternalField: "caption", Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.MaxLengthKey, Value: "128"},
+					{Key: common.EnableAnalyzerKey, Value: "true"},
+				},
+			},
+			{
+				FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec", Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+			},
+			{
+				FieldID: 103, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+			},
+		},
+	}
+	req := &milvuspb.AlterCollectionFieldRequest{
+		CollectionName: coll.Name,
+		FieldName:      "caption",
+		Properties:     []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
+	}
+	updated, err := broadcastNoRawDataFieldAlter(t, coll, req)
+	require.NoError(t, err)
+	require.True(t, typeutil.IsTextMatchEnabled(updated.GetFields()[1]))
+
+	// Once frozen, all field schema mutations (including enable_match) are rejected.
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{
+		Key:   common.ExternalCollectionNoRawDataFrozenKey,
+		Value: "true",
+	})
+	_, err = broadcastNoRawDataFieldAlter(t, coll, req)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "read-only")
 }

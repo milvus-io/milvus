@@ -19,6 +19,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,6 +48,19 @@ struct ManifestFieldMetadata {
     std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
     std::shared_ptr<const ExternalStructBindings> struct_bindings;
 };
+
+std::string
+ResolveIndexWarmupPolicy(const std::string& index_warmup_policy,
+                         bool is_vector,
+                         const Schema& fields,
+                         FieldId field_id);
+
+inline bool
+RequiresPersistedTextIndex(const Schema& schema, FieldId field) {
+    return schema.is_no_raw_data_mode() && schema.IsExternalDataField(field) &&
+           schema[field].enable_match();
+}
+
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
  *       used for reopening segments.
@@ -446,6 +460,8 @@ class SegmentLoadInfo {
           schema_(other.schema_),
           converted_field_index_cache_(other.converted_field_index_cache_),
           field_index_id_cache_(other.field_index_id_cache_),
+          required_ann_indexes_(other.required_ann_indexes_),
+          required_ttl_indexes_(other.required_ttl_indexes_),
           json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
           fields_filled_with_default_(other.fields_filled_with_default_),
@@ -464,6 +480,8 @@ class SegmentLoadInfo {
           converted_field_index_cache_(
               std::move(other.converted_field_index_cache_)),
           field_index_id_cache_(std::move(other.field_index_id_cache_)),
+          required_ann_indexes_(std::move(other.required_ann_indexes_)),
+          required_ttl_indexes_(std::move(other.required_ttl_indexes_)),
           json_index_path_cache_(std::move(other.json_index_path_cache_)),
           field_index_has_raw_data_(std::move(other.field_index_has_raw_data_)),
           fields_filled_with_default_(
@@ -486,6 +504,8 @@ class SegmentLoadInfo {
             schema_ = other.schema_;
             converted_field_index_cache_ = other.converted_field_index_cache_;
             field_index_id_cache_ = other.field_index_id_cache_;
+            required_ann_indexes_ = other.required_ann_indexes_;
+            required_ttl_indexes_ = other.required_ttl_indexes_;
             json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
             manifest_metadata_ = other.manifest_metadata_;
@@ -508,6 +528,8 @@ class SegmentLoadInfo {
             converted_field_index_cache_ =
                 std::move(other.converted_field_index_cache_);
             field_index_id_cache_ = std::move(other.field_index_id_cache_);
+            required_ann_indexes_ = std::move(other.required_ann_indexes_);
+            required_ttl_indexes_ = std::move(other.required_ttl_indexes_);
             json_index_path_cache_ = std::move(other.json_index_path_cache_);
             field_index_has_raw_data_ =
                 std::move(other.field_index_has_raw_data_);
@@ -693,6 +715,36 @@ class SegmentLoadInfo {
             return it->second;
         }
         return {};
+    }
+
+    // Retain only identity and actual type after manifest load-info compaction.
+    // Schema-only reopen must revalidate the same artifact without keeping paths.
+    struct RequiredANNIndex {
+        int64_t index_id;
+        int64_t build_id;
+        int64_t version;
+        std::string type;
+        std::string index_warmup_policy;
+
+        bool
+        operator==(const RequiredANNIndex& other) const {
+            return index_id == other.index_id && build_id == other.build_id &&
+                   version == other.version && type == other.type;
+        }
+    };
+
+    const std::vector<RequiredANNIndex>&
+    GetRequiredANNIndexes(FieldId field_id) const {
+        static const std::vector<RequiredANNIndex> empty;
+        auto found = required_ann_indexes_.find(field_id);
+        return found == required_ann_indexes_.end() ? empty : found->second;
+    }
+
+    const std::vector<RequiredANNIndex>&
+    GetRequiredTTLIndexes(FieldId field_id) const {
+        static const std::vector<RequiredANNIndex> empty;
+        auto found = required_ttl_indexes_.find(field_id);
+        return found == required_ttl_indexes_.end() ? empty : found->second;
     }
 
     /**
@@ -1262,6 +1314,8 @@ class SegmentLoadInfo {
 
         prune_map(converted_field_index_cache_);
         prune_map(field_index_id_cache_);
+        prune_map(required_ann_indexes_);
+        prune_map(required_ttl_indexes_);
         prune_map(json_index_path_cache_);
         prune_set(field_index_has_raw_data_);
         prune_set(fields_filled_with_default_);
@@ -1279,6 +1333,12 @@ class SegmentLoadInfo {
         }
     }
 
+    static std::string
+    IndexParamOrEmpty(const LoadIndexInfo& info, const std::string& key) {
+        const auto it = info.index_params.find(key);
+        return it == info.index_params.end() ? std::string{} : it->second;
+    }
+
     void
     BuildCache() {
         BuildFieldBinlogCache();
@@ -1286,20 +1346,56 @@ class SegmentLoadInfo {
         // Convert index infos to LoadIndexInfo and build per-field cache
         converted_field_index_cache_.clear();
         field_index_id_cache_.clear();
+        required_ann_indexes_.clear();
+        required_ttl_indexes_.clear();
         json_index_path_cache_.clear();
         field_index_has_raw_data_.clear();
         for (int i = 0; i < info_.index_infos_size(); i++) {
             const auto& index_info = info_.index_infos(i);
-            if (index_info.index_file_paths_size() == 0) {
-                continue;
-            }
             auto field_id = FieldId(index_info.fieldid());
             if (!HasFieldInSchema(field_id)) {
+                continue;
+            }
+            const bool has_artifact_file = std::any_of(
+                index_info.index_file_paths().begin(),
+                index_info.index_file_paths().end(),
+                [](const std::string& file_path) {
+                    const size_t last_slash = file_path.find_last_of('/');
+                    const auto filename =
+                        last_slash != std::string::npos
+                            ? std::string_view(file_path).substr(last_slash + 1)
+                            : std::string_view(file_path);
+                    return !filename.empty() && filename != "indexParams";
+                });
+            if (!has_artifact_file) {
+                if (schema_->is_no_raw_data_mode() &&
+                    IsVectorDataType(
+                        schema_->operator[](field_id).get_data_type())) {
+                    ThrowInfo(DataFormatBroken,
+                              "no-raw-data vector field {} index {} has no "
+                              "index artifact files",
+                              field_id.get(),
+                              index_info.indexid());
+                }
                 continue;
             }
             field_index_id_cache_[field_id].push_back(index_info.indexid());
             auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
                 &index_info, info_.segmentid());
+            if (schema_->is_no_raw_data_mode()) {
+                const bool is_vector =
+                    IsVectorDataType(load_index_info.field_type);
+                if (is_vector || schema_->get_ttl_field_id() == field_id) {
+                    auto& required = is_vector ? required_ann_indexes_
+                                               : required_ttl_indexes_;
+                    required[field_id].push_back(
+                        {load_index_info.index_id,
+                         load_index_info.index_build_id,
+                         load_index_info.index_version,
+                         IndexParamOrEmpty(load_index_info, index::INDEX_TYPE),
+                         IndexParamOrEmpty(load_index_info, index::WARMUP)});
+                }
+            }
             auto index_type_it =
                 load_index_info.index_params.find(milvus::index::INDEX_TYPE);
             auto scalar_version_it = load_index_info.index_params.find(
@@ -1389,6 +1485,10 @@ class SegmentLoadInfo {
     // can drop converted_field_index_cache_ after load, but reopen diff still
     // needs to know which index ids are already present per field.
     std::unordered_map<FieldId, std::vector<int64_t>> field_index_id_cache_;
+    std::unordered_map<FieldId, std::vector<RequiredANNIndex>>
+        required_ann_indexes_;
+    std::unordered_map<FieldId, std::vector<RequiredANNIndex>>
+        required_ttl_indexes_;
 
     // Lightweight JSON index identity retained after manifest load-info
     // compaction so reopen can drop one nested path without affecting sibling

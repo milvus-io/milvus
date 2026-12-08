@@ -881,3 +881,111 @@ func (s *statsInspectorSuite) TestStructTextStatsUseChildFieldID() {
 	}}
 	s.Equal([]int64{303}, statsTaskFieldIDs(schema, indexpb.StatsSubJob_TextIndexJob))
 }
+
+func (s *statsInspectorSuite) TestNoRawDataBuildsStatsUntilFrozen() {
+	const (
+		noRawCollID = UniqueID(88)
+		noRawSegID  = UniqueID(8801)
+		ordCollID   = UniqueID(89)
+	)
+	baseFields := []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, Nullable: true, ExternalField: "pk"},
+		{
+			FieldID: 101, Name: "caption", DataType: schemapb.DataType_VarChar, Nullable: true, ExternalField: "caption",
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "128"},
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+			},
+		},
+		{FieldID: 102, Name: "payload", DataType: schemapb.DataType_JSON, Nullable: true, ExternalField: "payload"},
+	}
+	noRawColl := &meta.CollectionInfo{
+		ID: noRawCollID,
+		Schema: &schemapb.CollectionSchema{
+			ExternalSource: "s3://bucket/prefix/",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Fields:         baseFields,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		},
+	}
+	ordColl := &meta.CollectionInfo{
+		ID: ordCollID,
+		Schema: &schemapb.CollectionSchema{
+			ExternalSource: "s3://bucket/prefix/",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Fields:         baseFields,
+		},
+	}
+
+	s.mt.AddCollection(noRawColl)
+	s.mt.AddCollection(ordColl)
+	seg := &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             noRawSegID,
+			CollectionID:   noRawCollID,
+			PartitionID:    1,
+			NumOfRows:      100,
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest.json",
+		},
+	}
+	s.mt.Segments.SetSegment(noRawSegID, seg)
+
+	const ordinarySegmentID = 8901
+	ordinary := seg.Clone()
+	ordinary.ID = ordinarySegmentID
+	ordinary.CollectionID = ordCollID
+	s.mt.Segments.SetSegment(ordinarySegmentID, ordinary)
+	s.inspector.triggerTextStatsTask()
+	s.inspector.triggerJSONKeyIndexStatsTask()
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(ordinarySegmentID, indexpb.StatsSubJob_TextIndexJob))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(ordinarySegmentID, indexpb.StatsSubJob_JsonKeyIndexJob))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(noRawSegID, indexpb.StatsSubJob_TextIndexJob))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(noRawSegID, indexpb.StatsSubJob_JsonKeyIndexJob))
+
+	s.NoError(s.inspector.SubmitStatsTask(noRawSegID, noRawSegID, indexpb.StatsSubJob_JsonKeyIndexJob, true, nil))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(noRawSegID, indexpb.StatsSubJob_JsonKeyIndexJob))
+	s.NoError(s.inspector.SubmitStatsTask(noRawSegID, noRawSegID, indexpb.StatsSubJob_TextIndexJob, true, nil))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(noRawSegID, indexpb.StatsSubJob_TextIndexJob))
+
+	// Frozen no-raw-data collections must skip both automatic discovery and explicit
+	// submission for ALL stats sub-jobs because external Parquet may be deleted.
+	const (
+		frozenCollID = UniqueID(90)
+		frozenSegID  = UniqueID(9001)
+	)
+	frozenColl := &meta.CollectionInfo{
+		ID: frozenCollID,
+		Schema: &schemapb.CollectionSchema{
+			ExternalSource: "s3://bucket/prefix/",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Fields:         baseFields,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+				{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+			},
+		},
+	}
+	s.mt.AddCollection(frozenColl)
+	frozenSeg := &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             frozenSegID,
+			CollectionID:   frozenCollID,
+			PartitionID:    1,
+			NumOfRows:      100,
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest.json",
+		},
+	}
+	s.mt.Segments.SetSegment(frozenSegID, frozenSeg)
+
+	s.inspector.triggerTextStatsTask()
+	s.inspector.triggerJSONKeyIndexStatsTask()
+	s.NoError(s.inspector.SubmitStatsTask(frozenSegID, frozenSegID, indexpb.StatsSubJob_TextIndexJob, true, nil))
+	s.NoError(s.inspector.SubmitStatsTask(frozenSegID, frozenSegID, indexpb.StatsSubJob_JsonKeyIndexJob, true, nil))
+	s.Nil(s.stm.GetStatsTaskBySegmentID(frozenSegID, indexpb.StatsSubJob_TextIndexJob))
+	s.Nil(s.stm.GetStatsTaskBySegmentID(frozenSegID, indexpb.StatsSubJob_JsonKeyIndexJob))
+}

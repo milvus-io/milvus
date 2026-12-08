@@ -23,12 +23,45 @@
 #include <utility>
 #include <variant>
 
+#include "common/OpContext.h"
 #include "common/Types.h"
 #include "index/Index.h"
 #include "index/VectorIndex.h"
 #include "segcore/Utils.h"
 
 namespace milvus::segcore {
+
+// Snapshots share validation only while they share the same immutable slot.
+class ServingArtifactValidation {
+ public:
+    template <typename Validate>
+    void
+    ValidateOnce(OpContext* op_ctx, Validate validate) {
+        if (validated_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto check_cancelled = [op_ctx] {
+            if (op_ctx &&
+                op_ctx->cancellation_token.isCancellationRequested()) {
+                ThrowInfo(FollyCancel, "required index validation cancelled");
+            }
+        };
+        std::unique_lock lock(mutex_, std::defer_lock);
+        do {
+            check_cancelled();
+        } while (!lock.try_lock_for(std::chrono::milliseconds(10)));
+        check_cancelled();
+        if (!validated_.load(std::memory_order_relaxed)) {
+            validate();
+            check_cancelled();
+            validated_.store(true, std::memory_order_release);
+        }
+    }
+
+ private:
+    std::timed_mutex mutex_;
+    std::atomic<bool> validated_{false};
+};
 
 // Snapshots copy the handle. Only cold slots need a shared initializer, and
 // replacing an index never changes the handle held by a running query.
@@ -43,6 +76,18 @@ class SealedIndexSlot {
     }
     SealedIndexSlot(int64_t segment_id, Factory factory)
         : state_(std::make_shared<Pending>(segment_id, std::move(factory))) {
+    }
+
+    explicit operator bool() const {
+        if (auto* slot = std::get_if<Slot>(&state_)) {
+            return *slot != nullptr;
+        }
+        return std::get<std::shared_ptr<Pending>>(state_) != nullptr;
+    }
+
+    const std::shared_ptr<ServingArtifactValidation>&
+    Validation() const {
+        return validation_;
     }
 
     const Slot&
@@ -163,6 +208,8 @@ class SealedIndexSlot {
     };
 
     std::variant<Slot, std::shared_ptr<Pending>> state_;
+    std::shared_ptr<ServingArtifactValidation> validation_ =
+        std::make_shared<ServingArtifactValidation>();
 };
 
 using IndexSlot = SealedIndexSlot<index::IndexBase>;
@@ -170,6 +217,8 @@ using IndexSlot = SealedIndexSlot<index::IndexBase>;
 struct SealedIndexingEntry {
     MetricType metric_type_;
     IndexSlot indexing_;
+    std::shared_ptr<ServingArtifactValidation> validation_ =
+        std::make_shared<ServingArtifactValidation>();
 };
 
 using SealedIndexingEntryPtr = std::shared_ptr<SealedIndexingEntry>;

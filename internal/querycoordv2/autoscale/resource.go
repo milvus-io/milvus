@@ -18,11 +18,13 @@ package autoscale
 
 import (
 	"context"
+	"slices"
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -100,27 +102,45 @@ func EstimateSegmentsLoadResource(ctx context.Context, schema *schemapb.Collecti
 }
 
 func EstimateSegmentsLoadResourceForLoadConfig(ctx context.Context, schema *schemapb.CollectionSchema, segments []*datapb.SegmentInfo, indexes map[int64][]*querypb.FieldIndexInfo, loadFields []int64, options EstimateOptions) (ResourceUsage, error) {
+	indexFields := loadFields
+	var requiredStatsFields []int64
+	if len(loadFields) > 0 && typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(schema)
+		indexFields = slices.Concat(loadFields, required.ANNFieldIDs)
+		if required.HasTTLField {
+			if required.TTLField.GetDataType() != schemapb.DataType_Timestamptz {
+				return ResourceUsage{}, merr.WrapErrDataIntegrityMsg("no-raw-data collection %q ttl_field %q does not reference a TIMESTAMPTZ field", schema.GetName(), required.TTLFieldName)
+			}
+			indexFields = append(indexFields, required.TTLFieldID)
+		}
+		requiredStatsFields = slices.Concat(required.TextMatchFieldIDs, required.JSONFieldIDs)
+	}
 	return EstimateSegmentsLoadResource(
 		ctx,
 		schema,
-		FilterSegmentsByLoadFields(segments, loadFields),
-		FilterIndexesByLoadFields(indexes, loadFields),
+		FilterSegmentsByLoadFields(segments, loadFields, requiredStatsFields...),
+		FilterIndexesByLoadFields(indexes, indexFields),
 		options,
 	)
 }
 
-func FilterSegmentsByLoadFields(segments []*datapb.SegmentInfo, loadFields []int64) []*datapb.SegmentInfo {
+func FilterSegmentsByLoadFields(segments []*datapb.SegmentInfo, loadFields []int64, requiredStatsFields ...int64) []*datapb.SegmentInfo {
 	if len(loadFields) == 0 {
 		return segments
 	}
 	loadFieldSet := typeutil.NewSet(loadFields...)
+	statsFieldSet := loadFieldSet
+	if len(requiredStatsFields) > 0 {
+		statsFieldSet = loadFieldSet.Clone()
+		statsFieldSet.Insert(requiredStatsFields...)
+	}
 	return lo.Map(segments, func(segment *datapb.SegmentInfo, _ int) *datapb.SegmentInfo {
 		filtered := proto.Clone(segment).(*datapb.SegmentInfo)
 		filtered.Binlogs = filterFieldBinlogsByLoadFields(filtered.GetBinlogs(), loadFieldSet)
 		filtered.Statslogs = filterFieldBinlogsByLoadFields(filtered.GetStatslogs(), loadFieldSet)
 		filtered.Bm25Statslogs = filterFieldBinlogsByLoadFields(filtered.GetBm25Statslogs(), loadFieldSet)
-		filtered.JsonKeyStats = filterMapByLoadFields(filtered.GetJsonKeyStats(), loadFieldSet)
-		filtered.TextStatsLogs = filterMapByLoadFields(filtered.GetTextStatsLogs(), loadFieldSet)
+		filtered.JsonKeyStats = filterMapByLoadFields(filtered.GetJsonKeyStats(), statsFieldSet)
+		filtered.TextStatsLogs = filterMapByLoadFields(filtered.GetTextStatsLogs(), statsFieldSet)
 		filterLoadResourceStatisticsByLoadFields(filtered.GetStats(), loadFieldSet)
 		return filtered
 	})

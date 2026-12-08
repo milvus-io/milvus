@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -91,11 +92,12 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 			vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 		}
 	}
+	jsonEnabled := IsJSONKeyStatsEnabledForCollection(collection.Schema)
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
-		if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		if jsonEnabled && typeutil.IsJSONType(field.GetDataType()) {
 			r.jsonKeyStatsFieldIDs = append(r.jsonKeyStatsFieldIDs, field.GetFieldID())
 		}
 	}
@@ -224,4 +226,10 @@ func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo, allowUnso
 // rather than wait; this predicate only reports the miss.
 func (r *segmentReadiness) SchemaReady(segment *SegmentInfo) bool {
 	return segment.GetSchemaVersion() >= r.SchemaVersion
+}
+
+// IsJSONKeyStatsEnabledForCollection includes the legacy zero-count kill switch.
+func IsJSONKeyStatsEnabledForCollection(schema *schemapb.CollectionSchema) bool {
+	return Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && Params.DataCoordCfg.JSONStatsTriggerCount.GetAsInt() != 0 &&
+		!typeutil.IsExternalCollectionNoRawDataFrozen(schema)
 }

@@ -234,7 +234,7 @@ func (si *Inspector) canSubmitStatsTask(subJobType indexpb.StatsSubJob) bool {
 func (si *Inspector) triggerTextStatsTask() {
 	collections := si.mt.GetCollections()
 	for _, collection := range collections {
-		if collection == nil {
+		if collection == nil || typeutil.IsExternalCollectionNoRawDataFrozen(collection.Schema) {
 			continue
 		}
 		if !si.canSubmitStatsTask(indexpb.StatsSubJob_TextIndexJob) {
@@ -290,15 +290,15 @@ func (si *Inspector) triggerJSONKeyIndexStatsTask() {
 	}
 	collections := si.mt.GetCollections()
 	for _, collection := range collections {
-		if collection == nil {
+		if collection == nil || !meta.IsJSONKeyStatsEnabledForCollection(collection.Schema) {
 			continue
 		}
 		if !si.canSubmitStatsTask(indexpb.StatsSubJob_JsonKeyIndexJob) {
 			return
 		}
 		needTriggerFieldIDs := make([]UniqueID, 0)
-		for _, field := range collection.Schema.GetFields() {
-			if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+			if typeutil.IsJSONType(field.GetDataType()) {
 				needTriggerFieldIDs = append(needTriggerFieldIDs, field.GetFieldID())
 			}
 		}
@@ -411,7 +411,16 @@ func (si *Inspector) SubmitStatsTask(originSegmentID, targetSegmentID int64,
 	if originSegment == nil {
 		return merr.WrapErrSegmentNotFound(originSegmentID)
 	}
-	if si.isExternalCollection(originSegment.GetCollectionID()) {
+	leave, ok := si.mt.FreezeGate.EnterProducer(originSegment.GetCollectionID())
+	if !ok {
+		return nil
+	}
+	defer leave()
+	coll := si.getCollection(originSegment.GetCollectionID())
+	if coll != nil && typeutil.IsExternalCollectionNoRawDataFrozen(coll.Schema) {
+		return nil
+	}
+	if coll != nil && coll.IsExternal() {
 		if subJobType == indexpb.StatsSubJob_JsonKeyIndexJob && !meta.CanBuildExternalJSONKeyIndex(originSegment) {
 			mlog.Info(si.ctx,
 				"skip submit external json stats task without v3 manifest",
@@ -445,7 +454,6 @@ func (si *Inspector) SubmitStatsTask(originSegmentID, targetSegmentID int64,
 	if err != nil {
 		return err
 	}
-	coll := si.getCollection(originSegment.GetCollectionID())
 	originSegmentSize := si.estimateStatsTaskSize(coll, originSegment, subJobType)
 
 	taskSlot := ctask.CalculateStatsTaskSlot(originSegmentSize)
@@ -577,9 +585,4 @@ func (si *Inspector) getCollection(collectionID int64) *meta.CollectionInfo {
 		return nil
 	}
 	return si.mt.GetCollection(collectionID)
-}
-
-func (si *Inspector) isExternalCollection(collectionID int64) bool {
-	coll := si.getCollection(collectionID)
-	return coll != nil && coll.IsExternal()
 }

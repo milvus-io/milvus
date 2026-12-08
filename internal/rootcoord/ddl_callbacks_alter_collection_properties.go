@@ -47,6 +47,9 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	if err := validateReservedCollectionProperties(req.GetProperties(), req.GetDeleteKeys()); err != nil {
 		return err
 	}
+	if err := common.ValidateNoRawDataModeNotAltered(req.GetProperties(), req.GetDeleteKeys()); err != nil {
+		return err
+	}
 
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
@@ -91,6 +94,18 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
 		return err
+	}
+	freezeTransition, idempotentFrozenNoOp, err := common.ParseNoRawDataFreezeAlter(coll.Properties, req.GetProperties(), req.GetDeleteKeys())
+	if err != nil {
+		return err
+	}
+	if idempotentFrozenNoOp {
+		return errIgnoredAlterCollection
+	}
+	if freezeTransition {
+		if err := typeutil.ValidateNoRawDataCollectionSchema(coll.ToCollectionSchemaPB()); err != nil {
+			return err
+		}
 	}
 
 	cacheExpirations, err := c.getCacheExpireForCollection(ctx, req.GetDbName(), req.GetCollectionName())
@@ -144,6 +159,20 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	}
 	for _, deleteKey := range req.GetDeleteKeys() {
 		delete(newProperties, deleteKey)
+	}
+
+	noRawDataMode, _ := common.GetExternalCollectionNoRawDataMode(coll.Properties)
+	if noRawDataMode == "true" && udpates.Schema != nil {
+		source, spec := coll.ExternalSource, coll.ExternalSpec
+		if value := udpates.Schema.GetExternalSource(); value != "" {
+			source = value
+		}
+		if value := udpates.Schema.GetExternalSpec(); value != "" {
+			spec = value
+		}
+		if err := typeutil.ValidateNoRawDataExternalSourceAndSpec(source, spec); err != nil {
+			return err
+		}
 	}
 
 	// Check if the properties are changed.
@@ -212,6 +241,19 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		}).
 		WithBroadcast(coll.VirtualChannelNames).
 		MustBuildBroadcast()
+	if freezeTransition {
+		release, err := c.acquireNoRawDataFreezeFence(ctx, coll.CollectionID)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once enqueued, the WAL task survives client cancellation. Keep its local
+		// fence until the ack callback finishes or the broadcaster shuts down.
+		ctx = context.WithoutCancel(ctx)
+	}
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		return err
 	}
@@ -260,6 +302,9 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	if err := common.ValidateNoRawDataPropsNotFrozen(coll.Properties, "alter dynamic field"); err != nil {
+		return err
+	}
 	if coll.EnableDynamicField == targetValue {
 		return errIgnoredAlterCollection
 	}
@@ -279,6 +324,9 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	if err := common.ValidateNoRawDataPropsNotFrozen(coll.Properties, "alter dynamic field"); err != nil {
+		return err
+	}
 	if coll.EnableDynamicField == targetValue {
 		return errIgnoredAlterCollection
 	}
@@ -286,6 +334,9 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 	// Disable dynamic field: remove $meta field from schema.
 	if !targetValue {
 		return c.broadcastDisableDynamicField(ctx, req, coll, broadcaster)
+	}
+	if mode, _ := common.GetExternalCollectionNoRawDataMode(coll.Properties); mode == "true" {
+		return merr.WrapErrParameterInvalidMsg("no-raw-data mode does not support dynamic fields")
 	}
 
 	// convert to add $meta json field, nullable, default value `{}`
@@ -510,6 +561,16 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 	}
 
 	return c.ExpireCaches(ctx, header)
+}
+
+func (c *Core) acquireNoRawDataFreezeFence(ctx context.Context, collectionID int64) (func(), error) {
+	validator, ok := c.mixCoord.(interface {
+		AcquireNoRawDataFreezeFence(context.Context, int64) (func(), error)
+	})
+	if !ok {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d no-raw-data freeze validator is unavailable", collectionID)
+	}
+	return validator.AcquireNoRawDataFreezeFence(ctx, collectionID)
 }
 
 // applyBoundFieldIndexesInline creates the index meta bound to a newly added

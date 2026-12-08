@@ -10,6 +10,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
@@ -24,12 +25,168 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
+
+func newTestAssignmentService() streamingpb.StreamingCoordAssignmentServiceServer {
+	return NewAssignmentService(func(context.Context) (bool, error) { return false, nil })
+}
+
+type (
+	noRawDataAssignmentBalancer    struct{ balancer.Balancer }
+	noRawDataAssignmentBroadcaster struct{ broadcaster.BroadcastAPI }
+)
+
+func TestNoRawDataUpdateReplicateConfigurationAdmission(t *testing.T) {
+	paramtable.Init()
+	prefix := &paramtable.Get().CommonCfg.ClusterPrefix
+	oldPrefix := prefix.SwapTempValue("by-dev")
+	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
+	for _, tc := range []struct {
+		name          string
+		enabled       bool
+		checkErr      error
+		missingHook   bool
+		configApplied bool
+	}{
+		{name: "enabled_collection", enabled: true},
+		{name: "ordinary_collection"},
+		{name: "missing_checker", missingHook: true, checkErr: merr.ErrServiceNotReady},
+		{name: "metadata_error", checkErr: merr.ErrIoFailed},
+		{name: "typed_streaming_error", checkErr: status.NewInvalidArgument("explicit streaming rejection")},
+		{name: "same_config", configApplied: true, enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &commonpb.ReplicateConfiguration{
+				Clusters: []*commonpb.MilvusCluster{
+					{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: "local"}},
+					{ClusterId: "remote", Pchannels: []string{"remote-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://remote:19530", Token: "remote"}},
+				},
+				CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "by-dev", TargetClusterId: "remote"}},
+			}
+			var current *commonpb.ReplicateConfiguration
+			if tc.configApplied {
+				current = config
+			}
+			getBalance := mockey.Mock(balance.GetWithContext).Return(&noRawDataAssignmentBalancer{}, nil).Build()
+			defer getBalance.UnPatch()
+			assignment := mockey.Mock((*noRawDataAssignmentBalancer).GetLatestChannelAssignment).
+				Return(&balancer.WatchChannelAssignmentsCallbackParam{ReplicateConfiguration: current}, nil).Build()
+			defer assignment.UnPatch()
+			channels := mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{
+				Channels: []string{"by-dev-1"}, ControlChannel: "by-dev-1_vcchan",
+			}).Build()
+			defer channels.UnPatch()
+			inLock := false
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				require.Equal(t, []message.ResourceKey{message.NewExclusiveClusterResourceKey()}, keys)
+				inLock = true
+				return &noRawDataAssignmentBroadcaster{}, nil
+			}).Build()
+			defer start.UnPatch()
+			close := mockey.Mock((*noRawDataAssignmentBroadcaster).Close).To(func(*noRawDataAssignmentBroadcaster) {
+				inLock = false
+			}).Build()
+			defer close.UnPatch()
+			publish := mockey.Mock((*noRawDataAssignmentBroadcaster).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+			defer publish.UnPatch()
+			checks := 0
+			s := &assignmentServiceImpl{}
+			if !tc.missingHook {
+				s.hasNoRawDataCollections = func(context.Context) (bool, error) {
+					require.True(t, inLock)
+					require.Equal(t, 2, assignment.Times())
+					checks++
+					return tc.enabled, tc.checkErr
+				}
+			}
+
+			resp, err := s.UpdateReplicateConfiguration(t.Context(), &streamingpb.UpdateReplicateConfigurationRequest{Configuration: config})
+			switch {
+			case tc.configApplied:
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				require.Zero(t, checks)
+				require.Zero(t, publish.Times())
+			case tc.checkErr != nil:
+				require.Error(t, err)
+				se := status.AsStreamingError(err)
+				require.NotNil(t, se)
+				var wantSE *status.StreamingError
+				if errors.As(tc.checkErr, &wantSE) {
+					require.Equal(t, wantSE.Code, se.Code)
+				} else {
+					require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, se.Code)
+				}
+				require.ErrorContains(t, err, tc.checkErr.Error())
+				require.Nil(t, resp)
+				require.Zero(t, publish.Times())
+			case tc.enabled:
+				require.Error(t, err)
+				require.True(t, status.AsStreamingError(err).IsInvalidArgument())
+				require.Nil(t, resp)
+				require.Zero(t, publish.Times())
+			default:
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				require.Equal(t, 1, publish.Times())
+			}
+			require.False(t, inLock)
+		})
+	}
+}
+
+func TestNoRawDataReplicateConfigurationWALAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		topology bool
+		enabled  bool
+		wantErr  error
+	}{
+		{name: "reject_existing_enabled_collection", topology: true, enabled: true, wantErr: merr.ErrDataIntegrity},
+		{name: "apply_topology", topology: true},
+		{name: "allow_topology_removal", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &commonpb.ReplicateConfiguration{
+				Clusters: []*commonpb.MilvusCluster{{ClusterId: "local"}},
+			}
+			if tc.topology {
+				config.CrossClusterTopology = []*commonpb.CrossClusterTopology{{SourceClusterId: "remote", TargetClusterId: "local"}}
+			}
+			getBalance := mockey.Mock(balance.GetWithContext).Return(&noRawDataAssignmentBalancer{}, nil).Build()
+			defer getBalance.UnPatch()
+			update := mockey.Mock((*noRawDataAssignmentBalancer).UpdateReplicateConfiguration).Return(nil).Build()
+			defer update.UnPatch()
+			s := &assignmentServiceImpl{
+				hasNoRawDataCollections: func(context.Context) (bool, error) {
+					require.True(t, tc.topology, "standalone updates do not enumerate collection metadata")
+					return tc.enabled, nil
+				},
+			}
+			msg := message.NewAlterReplicateConfigMessageBuilderV2().
+				WithHeader(&message.AlterReplicateConfigMessageHeader{ReplicateConfiguration: config}).
+				WithBody(&message.AlterReplicateConfigMessageBody{}).
+				WithBroadcast([]string{"local-1_vcchan"}).MustBuildBroadcast()
+			err := s.alterReplicateConfiguration(t.Context(), message.BroadcastResultAlterReplicateConfigMessageV2{
+				Message: message.MustAsBroadcastAlterReplicateConfigMessageV2(msg),
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr != nil {
+				require.Zero(t, update.Times())
+			} else {
+				require.Equal(t, 1, update.Times())
+			}
+		})
+	}
+}
 
 func TestAssignmentService(t *testing.T) {
 	resource.InitForTest()
@@ -70,7 +227,7 @@ func TestAssignmentService(t *testing.T) {
 	broadcast.Register(mb)
 
 	// Test assignment discover
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	ss := mock_streamingpb.NewMockStreamingCoordAssignmentService_AssignmentDiscoverServer(t)
 	ss.EXPECT().Context().Return(context.Background()).Maybe()
 	ss.EXPECT().Recv().Return(nil, io.EOF).Maybe()
@@ -281,7 +438,7 @@ func TestForcePromoteOnPrimaryCluster(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 
 	// Force promote on a primary cluster should fail - use empty config
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
@@ -348,7 +505,7 @@ func TestForcePromoteSuccess(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 
 	// Force promote with config specifying only the current cluster (no topology)
 	resp, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
@@ -420,7 +577,7 @@ func TestForcePromoteIdempotent(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 
 	// Force promote with config specifying only the current cluster (no topology)
 	resp, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
@@ -460,7 +617,7 @@ func TestAlterReplicateConfigCallbackForcePromote(t *testing.T) {
 	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
 	streaming.SetWALForTest(mw)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	_ = as
 
 	cfg := &commonpb.ReplicateConfiguration{
@@ -517,7 +674,7 @@ func TestAlterReplicateConfigCallbackIgnore(t *testing.T) {
 	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
 	streaming.SetWALForTest(mw)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	_ = as
 
 	cfg := &commonpb.ReplicateConfiguration{
@@ -571,7 +728,7 @@ func TestForcePromoteBroadcastOtherError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with empty config
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{},
@@ -627,7 +784,7 @@ func TestForcePromoteBroadcastAppendError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with config specifying only the current cluster (no topology)
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
@@ -666,7 +823,7 @@ func TestAlterReplicateConfigCallbackErrors(t *testing.T) {
 		mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
 		streaming.SetWALForTest(mw)
 
-		as := NewAssignmentService()
+		as := newTestAssignmentService()
 		_ = as
 
 		cfg := &commonpb.ReplicateConfiguration{
@@ -726,7 +883,7 @@ func TestUpdateReplicateConfigNonPrimaryBroadcastError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	cfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
 			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: "by-dev"}},
@@ -786,7 +943,7 @@ func TestUpdateReplicateConfigBroadcastError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	cfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
 			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: "by-dev"}},
@@ -873,7 +1030,7 @@ func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	resp, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: cfg,
 	})
@@ -895,7 +1052,7 @@ func TestAssignmentDiscoverBalanceError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
@@ -921,7 +1078,7 @@ func TestUpdateWALBalancePolicyError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately so GetWithContext fails
@@ -973,7 +1130,7 @@ func TestHandleForcePromoteBalanceError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1016,7 +1173,7 @@ func TestHandleForcePromoteGetAssignmentError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with config specifying only the current cluster (no topology)
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
@@ -1084,7 +1241,7 @@ func TestHandleForcePromoteSameConfigAfterBroadcasterCheck(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with config specifying only the current cluster (no topology)
 	resp, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
@@ -1147,7 +1304,7 @@ func TestHandleForcePromoteValidatorError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with config specifying only the current cluster (no topology)
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
@@ -1198,7 +1355,7 @@ func TestHandleForcePromoteNoCurrentConfig(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
 			Clusters: []*commonpb.MilvusCluster{
@@ -1253,7 +1410,7 @@ func TestHandleForcePromoteClusterNotFound(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
 			Clusters: []*commonpb.MilvusCluster{
@@ -1317,7 +1474,7 @@ func TestSecondValidateNonSameError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	cfg := &commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{
 			{ClusterId: "by-dev", Pchannels: []string{"by-dev-1"}, ConnectionParam: &commonpb.ConnectionParam{Uri: "http://test:19530", Token: "by-dev"}},
@@ -1349,7 +1506,7 @@ func TestAlterReplicateConfigCallbackBalanceError(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	_ = as
 
 	cfg := &commonpb.ReplicateConfiguration{
@@ -1426,7 +1583,7 @@ func TestForcePromoteMultiplePChannels(t *testing.T) {
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
 
-	as := NewAssignmentService()
+	as := newTestAssignmentService()
 	// Force promote with config specifying only the current cluster (no topology)
 	resp, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		Configuration: &commonpb.ReplicateConfiguration{
