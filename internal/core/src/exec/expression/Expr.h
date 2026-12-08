@@ -670,9 +670,19 @@ class SegmentExpr : public Expr {
 
     bool
     HasChunkedFieldDataForSampling() const {
-        return segment_ != nullptr && segment_->type() == SegmentType::Sealed &&
-               !is_pk_field_ && !segment_->HasIndex(field_id_) &&
-               has_field_data_at_init_ && num_data_chunk_ > 0;
+        if (segment_ == nullptr || segment_->type() != SegmentType::Sealed ||
+            is_pk_field_ || !has_field_data_at_init_ || num_data_chunk_ <= 0) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        return path == ExprExecPath::RawData ||
+               (path == ExprExecPath::ScalarIndex &&
+                IsLinearScanScalarIndexPath());
+    }
+
+    virtual bool
+    IsLinearScanScalarIndexPath() const {
+        return false;
     }
 
     int64_t

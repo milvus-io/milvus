@@ -13,6 +13,17 @@
 
 namespace milvus::exec {
 namespace {
+void
+BindOffsetInputRecursive(Expr* expr) {
+    if (expr == nullptr) {
+        return;
+    }
+    expr->SetHasOffsetInput(true);
+    for (const auto& child : expr->GetInputsRef()) {
+        BindOffsetInputRecursive(child.get());
+    }
+}
+
 bool
 CollectSegmentSources(Expr* expr,
                       std::vector<const SegmentExpr*>& out_sources) {
@@ -49,6 +60,7 @@ struct OffsetPredicate::Worker {
           root(CompileExpression(owner.predicate_, query.get(), {}, false)) {
         AssertInfo(root != nullptr && root->SupportOffsetInput(),
                    "offset predicate is not supported");
+        BindOffsetInputRecursive(root.get());
         root->MarkNullRejecting();
     }
 
@@ -153,11 +165,15 @@ OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
         return std::nullopt;
     }
 
-    Worker worker(*this);
+    auto check_query = query_->MakeOffsetContext();
+    auto check_root =
+        CompileExpression(predicate_, check_query.get(), {}, false);
     std::vector<const SegmentExpr*> sources;
-    if (!CollectSegmentSources(worker.root.get(), sources)) {
+    if (check_root == nullptr ||
+        !CollectSegmentSources(check_root.get(), sources)) {
         return std::nullopt;
     }
+    Worker worker(*this);
     const auto num_chunks = sources.front()->NumSamplingChunks(active);
     if (num_chunks <= 0) {
         return std::nullopt;
