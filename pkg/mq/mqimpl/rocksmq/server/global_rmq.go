@@ -28,31 +28,32 @@ import (
 // Rmq is global rocksmq instance that will be initialized only once
 var Rmq *rocksmq
 
-// once is used to init global rocksmq
-var once sync.Once
+// Each WAL opener observes the result of the same initialization attempt.
+var (
+	once    sync.Once
+	initErr error
+)
 
 // InitRocksMQ init global rocksmq single instance
 func InitRocksMQ(path string) error {
-	var finalErr error
 	once.Do(func() {
 		mlog.Debug(context.TODO(), "initializing global rmq", mlog.String("path", path))
 		var fi os.FileInfo
-		fi, finalErr = os.Stat(path)
-		if os.IsNotExist(finalErr) {
-			finalErr = os.MkdirAll(path, os.ModePerm)
-			if finalErr != nil {
+		fi, initErr = os.Stat(path)
+		if os.IsNotExist(initErr) {
+			initErr = os.MkdirAll(path, os.ModePerm)
+			if initErr != nil {
 				return
 			}
-		} else {
-			if !fi.IsDir() {
-				errMsg := "can't create a directory because there exists a file with the same name"
-				finalErr = merr.WrapErrServiceInternal(errMsg)
-				return
-			}
+		} else if initErr != nil {
+			return
+		} else if !fi.IsDir() {
+			initErr = merr.WrapErrServiceInternal("can't create a directory because there exists a file with the same name")
+			return
 		}
-		Rmq, finalErr = NewRocksMQ(path)
+		Rmq, initErr = NewRocksMQ(path)
 	})
-	return finalErr
+	return initErr
 }
 
 // CloseRocksMQ is used to close global rocksmq

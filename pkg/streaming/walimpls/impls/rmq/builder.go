@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func init() {
@@ -25,6 +26,9 @@ func (b *builderImpl) Name() message.WALName {
 
 // Build build a wal instance.
 func (b *builderImpl) Build() (walimpls.OpenerImpls, error) {
+	if err := server.InitRocksMQ(paramtable.Get().RocksmqCfg.Path.GetValue()); err != nil {
+		return nil, err
+	}
 	c, err := client.NewClient(client.Options{
 		Server: server.Rmq,
 	})

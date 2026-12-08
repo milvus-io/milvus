@@ -51,4 +51,5 @@ func Test_InitRocksMQError(t *testing.T) {
 	assert.NoError(t, err)
 	err = InitRocksMQ(dummyPath)
 	assert.Error(t, err)
+	assert.Equal(t, err, InitRocksMQ(dummyPath))
 }

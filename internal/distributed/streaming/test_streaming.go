@@ -236,16 +236,6 @@ func (n *noopWALAccesser) UpdateReplicateConfiguration(ctx context.Context, req 
 	return nil
 }
 
-func (n *noopWALAccesser) ForwardService() ForwardService {
-	return &noopForwardService{}
-}
-
-type noopForwardService struct{}
-
-func (n *noopForwardService) ForwardLegacyProxy(ctx context.Context, request any, opts ...ForwardOption) (any, error) {
-	return nil, ErrForwardDisabled
-}
-
 type noopScanner struct{}
 
 func (n *noopScanner) Done() <-chan struct{} {
