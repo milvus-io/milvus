@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -27,10 +28,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -64,10 +67,11 @@ func (b *orderedOutputBuffer) isEmpty() bool {
 }
 
 type orderedChildBuffer struct {
-	units    []searchReduceUnit
-	cursor   int
-	groupKey func(int) (uint64, []any)
-	sizeRow  func(int64) int64 // Sizes fields and group keys in the current source Chunk.
+	decodeLatency time.Duration // Time spent decoding the last accepted serialized chunk.
+	units         []searchReduceUnit
+	cursor        int
+	groupKey      func(int) (uint64, []any)
+	sizeRow       func(int64) int64 // Sizes fields and group keys in the current source Chunk.
 }
 
 // reducibleByteSize counts a Unit's payload while its source Chunk is still buffered.
@@ -111,9 +115,16 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 }
 
 func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
+	var start time.Time
+	if chunk.GetResultData() == nil && len(chunk.GetSlicedBlob()) > 0 {
+		start = time.Now()
+	}
 	data, err := decodeChunk(chunk, nq, topK)
 	if err != nil {
 		return nil, err
+	}
+	if !start.IsZero() {
+		b.decodeLatency = time.Since(start)
 	}
 
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
@@ -507,6 +518,9 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 			data, err := s.childBuffers[childIndex].accept(chunk, s.nq, s.topK)
 			if err != nil {
 				return merr.Wrapf(err, "child stream %d returned an invalid Chunk", childIndex)
+			}
+			if chunk.GetResultData() == nil && len(chunk.GetSlicedBlob()) > 0 {
+				metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(s.childBuffers[childIndex].decodeLatency) / float64(time.Millisecond))
 			}
 			if len(s.groupByFieldIDs) > 0 && s.childBuffers[childIndex].hasUnit() {
 				iters := make([]func(int) any, len(s.groupByFieldIDs))
