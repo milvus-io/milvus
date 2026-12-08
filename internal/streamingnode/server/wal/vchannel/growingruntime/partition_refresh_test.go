@@ -254,7 +254,7 @@ func TestPreparePartitionsCancellationDuringCatchup(t *testing.T) {
 		defer cancel()
 		r := newRuntime()
 		defer r.Close()
-		view := walview.VChannelWALView{PartitionIDs: []int64{10}, CaptureQueryView: func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+		view := walview.VChannelWALView{PartitionIDs: []int64{10}, CaptureQueryView: func(_ context.Context, _ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
 			install(walview.VChannelWALView{BaseGrowingTimeTick: 10})
 			return true
 		}}

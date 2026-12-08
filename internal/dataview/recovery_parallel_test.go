@@ -541,7 +541,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	for message, want := range map[proto.Message][]protoreflect.Name{
 		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version"},
 		&viewpb.DataViewOfShard{}: {
-			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick",
+			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version",
 		},
 		&viewpb.DataViewOfPartition{}: {
 			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
@@ -574,6 +574,9 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"compacted":  func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
 		"stats":      func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
 		"manifest":   func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
+			v.Shards[0].RequiredStreamingVersion++
+		},
 		"segment-transform": func(v *viewpb.DataViewOfCollection) {
 			partition(v).SegmentTransformStartAfterTimeticks[1]++
 		},

@@ -371,7 +371,10 @@ func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
 	}).Build()
 	defer application.UnPatch()
 	view.RequiredFields = testRequiredFields(view.Schema)
-	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool { install(view); return true }
+	view.CaptureQueryView = func(_ context.Context, _ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+		install(view)
+		return true
+	}
 	require.NoError(t, r.Prepare(t.Context(), view))
 	binding := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: view.SegmentSnapshot.DataVersion.IntoProto()}}).(*viewBinding)
 	defer binding.Release()
