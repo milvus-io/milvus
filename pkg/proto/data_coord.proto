@@ -391,19 +391,6 @@ message SegmentMsg{
   SegmentInfo segment = 2;
 }
 
-// PKIndexType identifies the index implementation backing a pk_indexed
-// segment. The zero value is reserved as UNKNOWN: proto3 deserializes any
-// segment that never set pk_index_type to 0, so UNKNOWN must never be a
-// functional implementation — a bug or a legacy segment cannot silently
-// fall back to a real index. STL_SORT reuses the in-repo STL_SORT scalar
-// index (ASCENDING_SORT); OTHER is a reserved placeholder that must provide
-// operators equivalent to data_sorted / pk_indexed.
-enum PKIndexType {
-  PK_INDEX_TYPE_UNKNOWN = 0;
-  STL_SORT = 1;
-  OTHER = 2;
-}
-
 message SegmentInfo {
   int64 ID = 1;
   int64 collectionID = 2;
@@ -940,14 +927,15 @@ message CompactionPlan {
   IDRange pre_allocated_logIDs = 21;
   string json_params = 22;
   int32 current_scalar_index_version = 23;
-  // pk_index_type is the DataCoord -> DataNode plan-level directive for this
-  // compaction's output segments: which PK lookup index implementation to
-  // build. UNKNOWN (the zero value) means "do not build": the output is
-  // data_sorted or carries no lookup index. DataNode has no catalog access and
-  // cannot infer the collection's PK index type from segment index meta, so
-  // this is the only channel by which it learns the strategy for a pk_indexed
-  // output.
-  PKIndexType pk_index_type = 24;
+  // build_pk_index is the DataCoord -> DataNode plan-level directive for this
+  // compaction's output segments: whether to build the segment-local PK lookup
+  // index for pk_indexed outputs. The implementation is fixed to the in-repo
+  // STL_SORT scalar index (ASCENDING_SORT); false (the zero value) means "do
+  // not build": the output is data_sorted or carries no lookup index. DataNode
+  // has no catalog access and cannot infer the collection's PK index type from
+  // segment index meta, so this is the only channel by which it learns the
+  // strategy for a pk_indexed output.
+  bool build_pk_index = 24;
   repeated common.KeyValuePair plugin_context = 29;
   repeated internal.FileResourceInfo file_resources = 30;
   repeated schema.FunctionSchema functions = 31;

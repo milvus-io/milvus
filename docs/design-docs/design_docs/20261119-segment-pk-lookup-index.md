@@ -1,4 +1,4 @@
-# Segment-local Primary Key Lookup — the data_sorted Layout Policy and an Optional STL_SORT / OTHER PK Lookup Index
+# Segment-local Primary Key Lookup — the data_sorted Layout Policy and an Optional STL_SORT PK Lookup Index
 
 - **Created:** 2026-11-19
 - **Author(s):** TBD
@@ -23,7 +23,6 @@ rather than treating SORTED as a "virtual index":
 |---|---|---|---|---|
 | `data_sorted` | physically PK-ordered | **none** — the PK column *is* the access path; offset implied by position | 0 | layout strategy (today's behavior) |
 | `pk_indexed` (`STL_SORT`) | insert-order (heap) | **the in-repo STL_SORT scalar index** (`ASCENDING_SORT`, built through the indexbuild scalar pipeline) | int64: 16 B/row; varchar: full key | index strategy: reuse the in-repo scalar index; no new data structure |
-| `pk_indexed` (`OTHER`) | insert-order (heap) | other index implementation (reserved placeholder) | implementation-defined | index strategy: **must provide operators equivalent to `data_sorted` / `pk_indexed`** (point, batch, range, order-by, delete replay, Go PK-order merge) |
 
 `data_sorted` and `pk_indexed` are two independent strategies: **sorting is a
 physical layout fact, not an index type**. The strategy is selected per
@@ -33,6 +32,9 @@ write amplification is paid on every flush-sized batch regardless of query
 pattern, so the index strategy is the steady-state default; `data_sorted`
 remains an explicit option for deployments that prefer the zero-index, zero-
 memory layout. The two can coexist (readiness by OR, see the readiness gate).
+The PK lookup index has **exactly one implementation, `STL_SORT`** (fixed-type
+decision 2026-12-08: the earlier `OTHER` placeholder and its equivalence
+guarantee are removed from this design).
 
 The default flip lands in two steps so readiness never regresses (see the
 PK-ready policy section): the `auto` readiness policy turns
@@ -79,14 +81,13 @@ strategy is implemented.
 ### Goals
 
 - Define **two strategies**: `data_sorted` (layout strategy, today's behavior)
-  and `pk_indexed` (index strategy, STL_SORT/OTHER implementations) + a
+  and `pk_indexed` (index strategy, `STL_SORT` implementation) + a
   **readiness contract** (`PKLookupReady`) — decoupling "physical sorting" from
   "index": sorting is a layout fact, not an index type.
-- Make `pk_indexed` (`STL_SORT`/`OTHER`) functionally equivalent to `data_sorted`
+- Make `pk_indexed` (`STL_SORT`) functionally equivalent to `data_sorted`
   across **every existing operator** (point, batch, range, order-by, delete
-  replay, Go-side PK-order merge) — **an `OTHER` implementation must provide
-  operators equivalent to `data_sorted` / `pk_indexed`** (equivalence
-  guarantee).
+  replay, Go-side PK-order merge) — `STL_SORT` reuses the in-repo scalar-index
+  operators, so equivalence is inherited from the in-repo surface.
 - Register the index through the existing index channel — etcd-backed
   `SegmentIndex` row by default, manifest `_index/` artifact when
   `writeSegmentIndexToManifest` is on — so lifetime, GC, replication, and
@@ -118,18 +119,16 @@ SegmentInfo:
 
 PK index fact — segment index meta is the ONLY authoritative carrier (R1):
   etcd track:    SegmentIndex row, system IndexID = -(pkFieldID), State=Finished,
-                 IndexParams[pk_index_type] = "STL_SORT" | "OTHER"
-  manifest track: _index/ entry, Properties[pk_index_type] = "STL_SORT" | "OTHER"
+                 IndexParams[pk_index_type] = "STL_SORT"
+  manifest track: _index/ entry, Properties[pk_index_type] = "STL_SORT"
 
 Wire contract (R3 — only irreducible cross-component signals):
-  CompactionPlan.pk_index_type      // DataCoord -> DataNode: which impl to build; UNKNOWN = do not build
+  CompactionPlan.build_pk_index     // DataCoord -> DataNode: whether to build the fixed STL_SORT index; false = do not build
   CompactionSegment.pk_index_ready  // DataNode -> DataCoord handshake: artifact persisted
 
 segmentReadiness.PKLookupReady(segment):  // dispatch shell over the old SortReady
   DataSorted           -> segment.GetIsSorted() || segment.GetIsSortedByNamespace()   // legacy logic, unchanged
   PKIndexed (STL_SORT) -> index catalog: finished SegmentIndex row IndexID=-(pkFieldID) with pk_index_type marker
-  PKIndexed (OTHER)    -> same catalog check; marker value OTHER
-  PKIndexed (UNKNOWN)  -> false for the pk_indexed branch (reserved zero: bug/legacy must not fall back; data_sorted gate applies)
   neither              -> true (lazy-build fallback, today's unsorted behavior)
   both (DataSorted && PKIndexed) -> ready if either branch is true (OR)
 
@@ -137,12 +136,10 @@ segcore lookup dispatch:   // replaces 13 x if (is_sorted_by_pk_); DataSorted ta
   DataSorted           -> column binary search (today's sorted paths, unchanged)
   PKIndexed (STL_SORT) -> IPkLookupReader<T> interface: Contain / In(K) / Range×2 / FindFirstN
                          (STL_SORT implements it on the in-repo scalar-index surface)
-  PKIndexed (OTHER)    -> equivalence guarantee: same operator set as data_sorted / pk_indexed,
-                         delivered through the same IPkLookupReader interface
   neither              -> PinPkIndex lazy build (today's fallback, unchanged)
 ```
 
-Every PK lookup implementation — STL_SORT today, OTHER later — is a
+The PK lookup implementation — `STL_SORT` — is an
 `IPkLookupReader<T>` (`index/contracts/query/IPkLookupReader.h`): a pure mixin
 that extends `IScalarPredicateReader<T>` (In/NotIn/Range) with two PK-specific
 operators, `Contain(const T&)` (O(log n) point membership, no row bitmap) and
@@ -150,18 +147,23 @@ operators, `Contain(const T&)` (O(log n) point membership, no row bitmap) and
 SORTED-segment order-by contract). The predicate surface is inherited, so
 consumers keep using the existing In/Range operators through the interface.
 
-The interface is what keeps `STL_SORT` and a future `OTHER` **operator-set
-equivalent to `data_sorted`**: segcore dispatches against `IPkLookupReader`,
-not against the concrete STL_SORT reader. Cross-casting to `IPkLookupReader`
+Segcore dispatches against `IPkLookupReader`, not against the concrete
+STL_SORT reader: the interface is what keeps `STL_SORT` (and any future
+implementation) **operator-set equivalent to `data_sorted`** on the shared
+surface. Cross-casting to `IPkLookupReader`
 never selects a user scalar index on the PK field: a user INVERTED/Trie index
 satisfies `IScalarPredicateReader` but never `IPkLookupReader`.
 
 The **pk_indexed fact** travels from DataCoord to segcore as a
 system-reserved index-param key `index::PK_INDEX_TYPE` (`"pk_index_type"`,
-values `STL_SORT`/`OTHER`): `MakeSealedIndexRegistration` maps it onto
+value `"STL_SORT"`): `MakeSealedIndexRegistration` maps it onto
 `IndexRegistration::pk_index_type`, and `HasPkIndex`/`CreatePkIndexReader`
-accept only registrations whose type is not `UNKNOWN`. User scalar indexes on
-the PK field never carry the key, so they stay invisible to the PK lookup path.
+accept only registrations whose type is not `UNKNOWN`. The implementation is
+**fixed to `STL_SORT`** (fixed-type decision 2026-12-08; the earlier `OTHER`
+placeholder is removed). `UNKNOWN` stays reserved as the marker's zero value:
+a user scalar index on the PK field never carries the key, so it stays
+invisible to the PK lookup path, and a bug or a legacy segment cannot silently
+fall back to a real index.
 
 `DataSorted` and `PKIndexed` are **orthogonal and coexisting**: `DataSorted` is
 a physical layout fact (not an index); `PKIndexed` is the access-path contract.
@@ -176,7 +178,6 @@ path (cheaper, 0 memory).
 |---|---|---|---|---|
 | `data_sorted` | column binary search / two-pointer merge | natural (offset order == PK order) | sequential span | 0 |
 | `pk_indexed` (`STL_SORT`) | in-repo STL_SORT scalar-index operators | natural (index sorted by pk) | in-repo range operators | int64 16 B/row; varchar full key |
-| `pk_indexed` (`OTHER`) | equivalence guarantee | equivalence guarantee | equivalence guarantee | implementation-defined |
 
 ### Manifest registration (opt-in track)
 
@@ -191,7 +192,7 @@ manifest and is described in the next subsection:
   path relative to `_index/`.
 - `GetManifestIndexInfos` — read all registered artifacts.
 
-Only `pk_indexed` (`STL_SORT`/`OTHER`) registers index files; `data_sorted`
+Only `pk_indexed` (`STL_SORT`) registers index files; `data_sorted`
 registers **no index artifact** — it is not an index; the offset is implied by
 physical position, and readiness reads `IsSorted` directly. This makes "has a
 PK lookup index" a manifest predicate that applies only to `pk_indexed`.
@@ -213,7 +214,7 @@ root** (build-rooted layout, `IndexStorePathVersion` zero value), not under
 the segment manifest base. The PK lookup index follows this default track:
 
 - **Build**: `PKIndexBuilder` writes the artifact to the index store root
-  (STL_SORT/OTHER index files only; `data_sorted` registers nothing — it is not
+  (STL_SORT index files only; `data_sorted` registers nothing — it is not
   an index). **`STL_SORT` reuses the in-repo scalar-index build pipeline (the
   indexbuild scalar channel); the artifact is the in-repo STL_SORT index — no
   new data structure.** DataCoord records a `SegmentIndex` row keyed by (segment, PK
@@ -297,7 +298,7 @@ shell `PKLookupReady`; `Ready()` (the five-way AND at :126) keeps its shape and
 all consumers (`Predicate`, `dist_handler`) are unchanged. The `DataSorted`
 branch keeps the legacy `GetIsSorted() || GetIsSortedByNamespace()` logic
 verbatim — old collections observe zero behavior change. The `pk_indexed`
-(STL_SORT/OTHER) branch reads its readiness source per track: a manifest artifact
+(`STL_SORT`) branch reads its readiness source per track: a manifest artifact
 entry on the manifest track, or a `SegmentIndex` row with `State=Finished` on
 the etcd-backed track (see StorageV2 subsection). Segments with neither
 strategy are ready (true, today's unsorted lazy-build fallback behavior);
@@ -331,30 +332,28 @@ over-permits readiness); external collections are always exempt.
 Replace the 13 `if (is_sorted_by_pk_)` branch points with priority dispatch —
 `DataSorted` before `PKIndexed` (column binary search is cheaper, 0 memory):
 
-| # | Operator | Location | data_sorted | pk_indexed (STL_SORT) | pk_indexed (OTHER) |
-|---|---|---|---|---|---|
-| 1 | `Contain` | `cpp:1071` | column binary search | `IPkLookupReader::Contain` (O(log n)) | equivalence guarantee |
-| 2 | `search_pks` | `cpp:5026` | two-pointer merge | `IPkLookupReader::In(K)` — one batch membership | equivalence guarantee |
-| 3 | `search_batch_pks` | `cpp:5198` | sorted scan + ts | one `In(K)` over dedup'd keys + per-offset value lookup, then the same insert-ts filter (review #56179: no per-key N-bit bitmap) | equivalence guarantee |
-| 4 | `pk_range` | `cpp:5491` | sorted range | `IPkLookupReader::Range` (single-sided) | equivalence guarantee |
-| 5 | `pk_binary_range` | `cpp:5594` | sorted range | `IPkLookupReader::Range` (two-sided) | equivalence guarantee |
-| 6 | `find_first_n` | `cpp:5705` | bitset order scan | `IPkLookupReader::FindFirstN` (PK-ordered offsets) | equivalence guarantee |
-| 7 | `find_first_n_element` | `cpp:5769` | + cursor restore | lazy pk2offset (PK-ordered, equivalent) | equivalence guarantee |
-| 8 | Go PK-order merge | `schema.go:4203` | PK order | PK-ordered output via lazy pk2offset | equivalence guarantee |
+| # | Operator | Location | data_sorted | pk_indexed (STL_SORT) |
+|---|---|---|---|---|
+| 1 | `Contain` | `cpp:1071` | column binary search | `IPkLookupReader::Contain` (O(log n)) |
+| 2 | `search_pks` | `cpp:5026` | two-pointer merge | `IPkLookupReader::In(K)` — one batch membership |
+| 3 | `search_batch_pks` | `cpp:5198` | sorted scan + ts | one `In(K)` over dedup'd keys + per-offset value lookup, then the same insert-ts filter (review #56179: no per-key N-bit bitmap) |
+| 4 | `pk_range` | `cpp:5491` | sorted range | `IPkLookupReader::Range` (single-sided) |
+| 5 | `pk_binary_range` | `cpp:5594` | sorted range | `IPkLookupReader::Range` (two-sided) |
+| 6 | `find_first_n` | `cpp:5705` | bitset order scan | `IPkLookupReader::FindFirstN` (PK-ordered offsets) |
+| 7 | `find_first_n_element` | `cpp:5769` | + cursor restore | lazy pk2offset (PK-ordered, equivalent) |
+| 8 | Go PK-order merge | `schema.go:4203` | PK order | PK-ordered output via lazy pk2offset |
 
-**Equivalence guarantee (`OTHER`)**: `OTHER` is a reserved placeholder (the
-slot left by the removed SPARSE scheme; see
-[Appendix B](#appendix-b-the-sparse-scheme-removed-mechanism-record-and-why-not-a-full-btree)). Any
-`OTHER` implementation must provide a **functionally equivalent** path for each
-operator above — point, batch, range, order-by, delete replay, Go PK-order
-merge; none may be missing, or the implementation must not land. The contract is
-the `IPkLookupReader` interface, not the concrete reader: segcore dispatches
-through `dynamic_cast<const index::IPkLookupReader<T>*>`, so `STL_SORT` today
-and `OTHER` later are interchangeable at every call site. `STL_SORT` implements
+**Fixed implementation (`STL_SORT`)**: the in-repo STL_SORT scalar index is the
+single PK lookup implementation (fixed-type decision 2026-12-08; the earlier
+`OTHER` placeholder and its equivalence guarantee are removed). `STL_SORT`
+implements
 the interface on the in-repo scalar-index surface (registered via
 `SortedIndexLoader`, `index/scalar/sort/SortedIndexLoader.cpp:1126`), adding
 only the two PK-specific operators (`Contain`, `FindFirstN`) — no changes to the
-existing In/Range operators.
+existing In/Range operators. Operator-set equivalence with `data_sorted` is
+inherited from the in-repo surface: segcore dispatches
+through `dynamic_cast<const index::IPkLookupReader<T>*>`, so every operator
+above runs on the same in-repo reader.
 
 **Bonus**: the `LoadScalarIndex` skip (`cpp:1262`), today gated on
 `is_sorted_by_pk_`, generalizes to "skip user PK scalar index when the segment
@@ -370,7 +369,7 @@ inherits a memory saving that only `data_sorted` had.
 - `pk_indexed` outputs (physically unsorted) → `mergeSplit` (data merged
   without reorder) + **rebuild the PK lookup index** on the merged segment.
   DataNode learns the strategy from the plan-level directive
-  `CompactionPlan.pk_index_type` (it has no catalog access) and reports
+  `CompactionPlan.build_pk_index` (it has no catalog access) and reports
   persistence through the only handshake bit, `CompactionSegment.pk_index_ready`.
 - **Default** (decision 2026-12-03): new collections resolve to `pk_indexed` —
   `mergeSplit` + rebuild. This branch's dispatch flip ships with the artifact
@@ -381,11 +380,10 @@ inherits a memory saving that only `data_sorted` had.
 Introduce the **`PKIndexBuilder`** abstraction (needed only by `pk_indexed`):
 
 ```
-input:  merged segment + target index type (only pk_indexed needs it)
+input:  merged segment + whether the output is pk_indexed (only pk_indexed needs it)
 output: PK lookup index artifact (_index/ file(s) + manifest entry)
 data_sorted            -> no builder (layout already sorted; column is the access path)
 pk_indexed (STL_SORT)  -> in-repo scalar-index build pipeline (indexbuild scalar channel); artifact is the in-repo STL_SORT index
-pk_indexed (OTHER)     -> equivalence guarantee: the build must provide the same operators as data_sorted / pk_indexed
 ```
 
 Write amplification: `pk_indexed` pays only the index-build write (via the
@@ -409,10 +407,10 @@ Migration rules:
   applies → lazy-build fallback — identical to today. Zero re-write of existing
   data.
 - New artifacts are only produced by compaction/import jobs that understand
-  `pk_index_type` (only `pk_indexed`); nothing backfills historical segments.
-  `PK_INDEX_TYPE_UNKNOWN` (0) is the reserved proto3 default: a segment whose
+  `build_pk_index` (only `pk_indexed`); nothing backfills historical segments.
+  `build_pk_index` defaults to false (the proto3 zero value): a segment whose
   segment-index meta never carries the system key has no usable implementation,
-  so a bug or a legacy segment cannot silently fall back to STL_SORT/OTHER.
+  so a bug or a legacy segment cannot silently fall back to the STL_SORT index.
 - The `IsSorted`/`IsSortedByNamespace` fields keep their meaning (physical
   reorder facts) so existing consumers (`canMergeSort`, `dist_handler`) do not
   need to change.
@@ -429,7 +427,7 @@ document directory or the `pkindex`/`PKIndexCoordService` names:
 | Scope | per-vchannel LSM tree (cross-segment) | per-segment (segment-local) |
 | Writer | streamingnode (with WAL) | datanode (compaction) |
 | Question answered | "which segment holds this pk" | "which row (offset) holds this pk" |
-| Data structure | LSM / SST | in-repo STL_SORT scalar index / OTHER (reserved) |
+| Data structure | LSM / SST | in-repo STL_SORT scalar index |
 
 Naming in this design: `pk_lookup_index` for fields/proto (avoiding
 `pk_index`/`pkindex` collisions); the readiness predicate has the internal name
@@ -466,12 +464,12 @@ like any local physical layout).
 
 ## Open questions
 
-1. Is the `PKIndexBuilder` `STL_SORT` (reusing the in-repo scalar-index
-   pipeline) and `OTHER` implementation in scope of this
+1. Is the `PKIndexBuilder` `STL_SORT` implementation (reusing the in-repo
+   scalar-index pipeline) in scope of this
    design, or a follow-up? (This document defines the contract; implementation
    may land in a second phase.)
 2. ~~Does the `SORTED` meta-only file share the manifest entry type with
-   `STL_SORT`/`OTHER` (a `type` discriminator in the entry)?~~ — void: `data_sorted`
+   `STL_SORT` (a `type` discriminator in the entry)?~~ — void: `data_sorted`
    is not an index and registers no artifact (see the Manifest subsection).
 3. Default strategy confirmed as `data_sorted`? — **superseded 2026-12-03: the
    default strategy is `pk_indexed`** (write amplification is paid on every
@@ -485,7 +483,7 @@ like any local physical layout).
    pipeline, or generalized to any scalar field? (Currently reusing per PK
    field; no new operators.) — confirm.
 5. System identity for the auto-built PK lookup index on the etcd track (only
-   `pk_indexed` (STL_SORT/OTHER)): a `SegmentIndex` row requires an `IndexID`;
+   `pk_indexed` (`STL_SORT`)): a `SegmentIndex` row requires an `IndexID`;
    reserve a system ID per PK field (mirroring the `SystemIndexTranslator`
    estimate key). — **resolved 2026-12-03 (option A): deterministic
    system-reserved negative `IndexID` = `-(pkFieldID)`, with
@@ -579,11 +577,10 @@ before it is either free (append) or in-memory (growing-segment index).
 |---|---|---|
 | `data_sorted` | Sort-on-Write | the sorted column *is* the access path; 0 memory; sequential ranges |
 | `pk_indexed` (`STL_SORT`) | Index-on-Heap | in-repo STL_SORT scalar index — explicit mapping for the PK field, reusing in-repo operators |
-| `pk_indexed` (`OTHER`) | Index-on-Heap | other index implementation (reserved); must provide operators equivalent to `data_sorted` / `pk_indexed` |
 
 Choosing per collection therefore chooses between the two schools on the
 trade-off triangle of write amplification / memory / range-scan locality.
-`pk_indexed` (STL_SORT/OTHER) is the **default** (decision 2026-12-03: the
+`pk_indexed` (`STL_SORT`) is the **default** (decision 2026-12-03: the
 steady-state choice for write-amplification-sensitive, point-lookup-dominated
 workloads); `data_sorted` stays an explicit option for the zero-index,
 zero-memory layout. Existing collections keep their current behavior — the
@@ -593,9 +590,9 @@ policy section).
 ## Appendix B: the SPARSE scheme (removed) — mechanism record and why not a full B+Tree
 
 **Removal decision**: SPARSE (barrier + pages + leaf links) has been removed
-from the main scheme; its former slot is now the `OTHER` index, which must
-provide operators equivalent to `data_sorted` / `pk_indexed` (see the
-equivalence guarantee in the
+from the main scheme; the slot it would have occupied is closed — the
+fixed-type decision (2026-12-08) removed the `OTHER` placeholder, and
+`STL_SORT` is the single PK lookup implementation (see the
 [segcore query dispatch](#segcore-query-dispatch) subsection). This appendix
 records only its mechanism and the B+Tree comparison, for future re-evaluation.
 
