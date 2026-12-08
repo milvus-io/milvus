@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -369,10 +370,11 @@ func (s *shardViewQueryClient) SearchStreams(
 			},
 		})
 		streams := make([]searchreducestream.ReduceStream, 0, len(requests))
+		decode := reduce.ProxySearchResultDecoder(req.Req.GetIsAdvanced(), fastpb.UnmarshalSearchResultData)
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
-				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
+				reducedStream, err = searchreducestream.NewShardReduceStreamWithDecoder(request, children[index], chunkBytes, decode)
 			}
 			if err != nil {
 				cancelWorkers()

@@ -2,14 +2,12 @@ package dql
 
 import (
 	"context"
-	"time"
 
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -819,7 +817,7 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 
 	log := mlog.With()
 	// Decode all search results
-	validSearchResults, err := decodeSearchResults(ctx, toReduceResults)
+	validSearchResults, err := decodeSearchResults(ctx, toReduceResults, isAdvance)
 	if err != nil {
 		log.Warn(ctx, "failed to decode search results", mlog.Err(err))
 		return nil, err
@@ -847,10 +845,11 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 	return result, nil
 }
 
-func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
+func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, isHybrid bool) ([]*schemapb.SearchResultData, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "decodeSearchResults")
 	defer sp.End()
 	tr := timerecord.NewTimeRecorder("decodeSearchResults")
+	decode := reduce.ProxySearchResultDecoder(isHybrid, resource.UnmarshalSearchResultData)
 	results := make([]*schemapb.SearchResultData, 0)
 	for _, partialSearchResult := range searchResults {
 		if partialSearchResult.ResultData != nil {
@@ -859,10 +858,7 @@ func decodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 		} else if partialSearchResult.SlicedBlob != nil {
 			var partialResultData schemapb.SearchResultData
 			// Decode with the configured fast or standard protobuf decoder.
-			start := time.Now()
-			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
-			elapsed := time.Since(start)
-			metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(elapsed) / float64(time.Millisecond))
+			err := decode(partialSearchResult.SlicedBlob, &partialResultData)
 			if err != nil {
 				return nil, err
 			}

@@ -534,6 +534,17 @@ func decodeResultHistogram(t *testing.T, label string) *dto.Histogram {
 	return sample.GetHistogram()
 }
 
+func TestHybridSearchDecodeLatency(t *testing.T) {
+	paramtable.Init()
+	search := decodeResultHistogram(t, metrics.SearchLabel).GetSampleCount()
+	hybrid := decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount()
+	// A malformed blob still completes one decode attempt, before reduction begins.
+	_, err := reduceResults(t.Context(), []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}}, 1, 1, 0, "IP", schemapb.DataType_Int64, nil, true, false, 0, nil, false)
+	require.Error(t, err)
+	require.Equal(t, hybrid+1, decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount())
+	require.Equal(t, search, decodeResultHistogram(t, metrics.SearchLabel).GetSampleCount())
+}
+
 func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAndBlob() {
 	blobData := &schemapb.SearchResultData{
 		NumQueries: 1,
@@ -557,7 +568,7 @@ func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAnd
 	before := decodeResultHistogram(s.T(), metrics.SearchLabel)
 	decoded, err := decodeSearchResults(ctx, []*internalpb.SearchResults{
 		{ResultData: resultData, SlicedBlob: blob}, {},
-	})
+	}, false)
 	s.Require().NoError(err)
 	s.Require().Len(decoded, 1)
 	s.Same(resultData, decoded[0])
@@ -565,7 +576,7 @@ func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAnd
 
 	decoded, err = decodeSearchResults(ctx, []*internalpb.SearchResults{
 		{ResultData: resultData}, {SlicedBlob: blob}, {SlicedBlob: blob},
-	})
+	}, false)
 	s.Require().NoError(err)
 	s.Require().Len(decoded, 3)
 	s.True(proto.Equal(blobData, decoded[1]))
@@ -574,7 +585,7 @@ func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAnd
 	s.Equal(before.GetSampleCount()+2, after.GetSampleCount())
 	s.Greater(after.GetSampleSum(), before.GetSampleSum())
 
-	_, err = decodeSearchResults(ctx, []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}})
+	_, err = decodeSearchResults(ctx, []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}}, false)
 	s.Error(err)
 	s.Equal(after.GetSampleCount()+1, decodeResultHistogram(s.T(), metrics.SearchLabel).GetSampleCount())
 }

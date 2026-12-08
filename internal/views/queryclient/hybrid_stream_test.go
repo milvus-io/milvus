@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -211,6 +212,15 @@ func TestSearchStreamsPreserveRangeAndIterativeFilterPlans(t *testing.T) {
 }
 
 func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
+	t.Run("multiple chunks", func(t *testing.T) {
+		testHybridSubStreams(t, 20, false)
+	})
+	t.Run("serialized worker results", func(t *testing.T) {
+		testHybridSubStreams(t, 256<<10, true)
+	})
+}
+
+func testHybridSubStreams(t *testing.T, chunkBytes int, serialized bool) {
 	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	plans := make(map[string]*viewpb.QueryPlan)
@@ -239,7 +249,14 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		}
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		chunk.FeatureBits = 8
-		chunks, err := searchreducestream.SplitSearchResult(chunk, 20)
+		if serialized {
+			blob, err := proto.Marshal(chunk.ResultData)
+			if err != nil {
+				return nil, err
+			}
+			chunk.SlicedBlob, chunk.ResultData = blob, nil
+		}
+		chunks, err := searchreducestream.SplitSearchResult(chunk, int(req.GetStreamChunkBytes()))
 		if err != nil {
 			return nil, err
 		}
@@ -250,7 +267,9 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		return stream, nil
 	}}
 	client := NewLegacyViewQueryClient(ViewQueryClientConfig{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
-	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 20})
+	search := proxyDecodeCount(t, metrics.SearchLabel)
+	hybrid := proxyDecodeCount(t, metrics.HybridSearchLabel)
+	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: chunkBytes})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
 		defer stream.Close()
@@ -273,6 +292,11 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		require.EqualValues(t, 8, bits)
 		require.NoError(t, stream.Close())
 	}
+	if serialized {
+		hybrid += 4 // Two sub-searches on each of two vchannels.
+	}
+	require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
+	require.Equal(t, search, proxyDecodeCount(t, metrics.SearchLabel))
 }
 
 func TestLegacyHybridGroupStreamsPreserveVChannelCandidates(t *testing.T) {

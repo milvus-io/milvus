@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 )
 
 // Reduce runs after all shard attempts finish. A retry has already discarded
@@ -86,6 +87,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
 	}
 	cost := mergeLegacyCosts(costs)
+	decode := reduce.ProxySearchResultDecoder(req.GetIsAdvanced(), resource.UnmarshalSearchResultData)
 	info := reduce.NewReduceSearchResultInfo(req.GetNq(), req.GetTopk()).WithMetricType(req.GetMetricType()).WithGroupSize(req.GetGroupSize()).WithGroupByFieldIdsFromProto(req.GetGroupByFieldId(), req.GetGroupByFieldIds())
 	var result *internalpb.SearchResults
 	var err error
@@ -105,14 +107,14 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		}
 		for i, sub := range req.GetSubReqs() {
 			subInfo := reduce.NewReduceSearchResultInfo(sub.GetNq(), sub.GetTopk()).WithMetricType(sub.GetMetricType()).WithGroupSize(sub.GetGroupSize()).WithGroupByFieldIdsFromProto(sub.GetGroupByFieldId(), req.GetGroupByFieldIds())
-			reduced[i], err = segments.ReduceSearchResults(ctx, buckets[i], subInfo)
+			reduced[i], err = segments.ReduceSearchResultsWithDecoder(ctx, buckets[i], subInfo, decode)
 			if err != nil {
 				return nil, err
 			}
 		}
 		result, err = segments.ReduceAdvancedSearchResults(ctx, reduced)
 	} else {
-		result, err = segments.ReduceSearchOnQueryNode(ctx, inputs, info)
+		result, err = segments.ReduceSearchResultsWithDecoder(ctx, inputs, info, decode)
 	}
 	if err != nil {
 		return nil, err

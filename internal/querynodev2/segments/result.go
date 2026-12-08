@@ -49,6 +49,11 @@ func ReduceSearchOnQueryNode(ctx context.Context, results []*internalpb.SearchRe
 }
 
 func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
+	return ReduceSearchResultsWithDecoder(ctx, results, info, resource.UnmarshalSearchResultData)
+}
+
+// ReduceSearchResultsWithDecoder lets the caller observe decoding in its own process.
+func ReduceSearchResultsWithDecoder(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo, decode reduce.SearchResultDecoder) (*internalpb.SearchResults, error) {
 	results = lo.Filter(results, func(result *internalpb.SearchResults, _ int) bool {
 		return result != nil && (result.GetSlicedBlob() != nil || result.GetResultData() != nil)
 	})
@@ -80,7 +85,7 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 		}
 	}
 
-	searchResultData, err := DecodeSearchResults(ctx, results)
+	searchResultData, err := decodeSearchResults(ctx, results, decode)
 	if err != nil {
 		mlog.Warn(ctx, "shard leader decode search results errors", mlog.Err(err))
 		return nil, err
@@ -247,6 +252,10 @@ func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffset
 }
 
 func DecodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
+	return decodeSearchResults(ctx, searchResults, resource.UnmarshalSearchResultData)
+}
+
+func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, decode reduce.SearchResultDecoder) ([]*schemapb.SearchResultData, error) {
 	_, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "DecodeSearchResults")
 	defer sp.End()
 
@@ -258,7 +267,7 @@ func DecodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 		} else if partialSearchResult.SlicedBlob != nil {
 			var partialResultData schemapb.SearchResultData
 			// Decode with the configured fast or standard protobuf decoder.
-			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
+			err := decode(partialSearchResult.SlicedBlob, &partialResultData)
 			if err != nil {
 				return nil, err
 			}

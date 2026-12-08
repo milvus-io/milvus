@@ -64,6 +64,7 @@ func (b *orderedOutputBuffer) isEmpty() bool {
 }
 
 type orderedChildBuffer struct {
+	decode   reduce.SearchResultDecoder
 	units    []searchReduceUnit
 	cursor   int
 	groupKey func(int) (uint64, []any)
@@ -111,7 +112,7 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 }
 
 func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
-	data, err := decodeChunk(chunk, nq, topK)
+	data, err := decodeChunk(chunk, nq, topK, b.decode)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +158,7 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 	return data, nil
 }
 
-func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
+func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64, decode reduce.SearchResultDecoder) (*schemapb.SearchResultData, error) {
 	if chunk.GetNumQueries() != 0 && chunk.GetNumQueries() != nq {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk nq %d does not match request nq %d", chunk.GetNumQueries(), nq)
 	}
@@ -168,7 +169,10 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	data := chunk.GetResultData()
 	if data == nil && len(chunk.GetSlicedBlob()) > 0 {
 		data = &schemapb.SearchResultData{}
-		if err := fastpb.UnmarshalSearchResultData(chunk.GetSlicedBlob(), data); err != nil {
+		if decode == nil {
+			decode = fastpb.UnmarshalSearchResultData
+		}
+		if err := decode(chunk.GetSlicedBlob(), data); err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "decode Search Chunk")
 		}
 	}
@@ -400,12 +404,21 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 
 // NewShardReduceStream merges worker results within one vchannel, deduplicating hits per query.
 func NewShardReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
+	return NewShardReduceStreamWithDecoder(request, childStreams, chunkBytes, nil)
+}
+
+// NewShardReduceStreamWithDecoder uses decode for serialized worker chunks.
+func NewShardReduceStreamWithDecoder(request *internalpb.SearchRequest, childStreams []ReduceStream, chunkBytes int, decode reduce.SearchResultDecoder) (ReduceStream, error) {
 	stream, err := NewReduceStream(request, childStreams, chunkBytes)
 	if err != nil {
 		return nil, err
 	}
-	stream.(*OrderedReduceStream).seenPKs = make(map[any]struct{})
-	stream.(*OrderedReduceStream).groupOffset = 0
+	shard := stream.(*OrderedReduceStream)
+	shard.seenPKs = make(map[any]struct{})
+	shard.groupOffset = 0
+	for i := range shard.childBuffers {
+		shard.childBuffers[i].decode = decode
+	}
 	return stream, nil
 }
 
