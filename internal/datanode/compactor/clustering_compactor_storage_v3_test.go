@@ -607,6 +607,73 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	s.Empty(expected)
 }
 
+func (s *MixCompactionTaskStorageV3Suite) TestReusedTextAccountingSplitsOneRecord() {
+	schema := genTextLOBCompactionSchema()
+	params := s.task.compactionParams
+	params.StorageVersion = storage.StorageV3
+	ctx := context.Background()
+	ts := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))
+	// Equal physical widths make the byte boundary land in the middle of
+	// source 1's run. The external rows' logical totals come from metadata.
+	external := make(storage.TextLobRef, 24)
+	external[0] = 1
+	inline := storage.TextLobRef(append([]byte{0}, strings.Repeat("a", 23)...))
+	var values []*storage.Value
+	for i, ref := range []storage.TextLobRef{external, inline, inline, external} {
+		pk := int64(i + 1)
+		values = append(values, &storage.Value{
+			PK: storage.NewInt64PrimaryKey(pk), Timestamp: ts,
+			Value: map[int64]any{
+				common.RowIDField: pk, common.TimeStampField: ts, Int64Field: pk,
+				StringField: ref, FloatVectorField: []float32{1, 2, 3, 4},
+			},
+		})
+	}
+	r, err := storage.ValueSerializer(values, schema)
+	s.Require().NoError(err)
+	defer r.Release()
+	var target uint64
+	for _, field := range schema.GetFields() {
+		column := array.NewSlice(r.Column(field.GetFieldID()), 0, 2)
+		target += storage.ActualSizeInBytes(column.Data())
+		column.Release()
+	}
+	alloc := NewCompactionAllocator(allocator.NewLocalAllocator(1000, 1010), allocator.NewLocalAllocator(2000, 2100))
+	writer, err := NewMultiSegmentWriter(ctx, binlogio.NewBinlogIO(s.task.cm), alloc, int64(target),
+		schema, params, 4, PartitionID, CollectionID, "text-split", 100,
+		storage.WithStorageConfig(params.StorageConfig), storage.WithTextRefsAsBinary())
+	s.Require().NoError(err)
+	source := func(payload uint64) *datapb.CompactionSegmentBinlogs {
+		return &datapb.CompactionSegmentBinlogs{FieldLogicalSizes: &datapb.FieldLogicalSizes{
+			Version: storage.FieldLogicalSizeVersion, RowCount: 1,
+			Fields: map[int64]*datapb.FieldLogicalSize{StringField: {PayloadBytes: payload}},
+		}}
+	}
+	lob := compaction.NewLOBCompactionContext()
+	lob.ComputeStrategies([]int64{StringField}, 0.3)
+	lineage := newTextSizeLineage(schema, lob, []*datapb.CompactionSegmentBinlogs{source(100), {}, source(200)})
+	s.Require().NotNil(lineage)
+	lineage.sources[0].read, lineage.sources[1].read, lineage.sources[2].read = 1, 2, 1
+	for i := range lineage.sources {
+		lineage.sources[i].present = map[int64]struct{}{StringField: {}}
+	}
+	output := &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
+	for _, readerIndex := range []int{0, 1, 1, 2} {
+		output.RecordSourceRow(readerIndex)
+	}
+	s.Require().NoError(output.Write(r))
+	s.Require().NoError(writer.Close())
+	segments := writer.GetCompactionSegments()
+	s.Require().Len(segments, 2)
+	lineage.finish(segments)
+	for i, want := range []uint64{123, 223} {
+		s.EqualValues(2, segments[i].GetNumOfRows())
+		sizes := segments[i].GetStats().GetFieldLogicalSizes()
+		s.EqualValues(2, sizes.GetRowCount())
+		s.Equal(&datapb.FieldLogicalSize{PayloadBytes: want}, sizes.GetFields()[StringField])
+	}
+}
+
 func genTextLOBInsertData(rows int, seed int64, schema *schemapb.CollectionSchema) []*storage.InsertData {
 	buf, _ := storage.NewInsertData(schema)
 	ts := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))

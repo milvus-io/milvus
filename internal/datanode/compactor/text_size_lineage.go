@@ -91,8 +91,8 @@ func newTextSizeLineage(schema *schemapb.CollectionSchema, lob *compaction.LOBCo
 	return l
 }
 
-// recordRange is called only after a successful write, using the ID assigned
-// by rotation for that batch. Rows within each range have the same source.
+// recordRange is called only after a successful write. Rows within each
+// range have the same source and were written to the same output segment.
 func (l *textSizeLineage) recordRange(outputID int64, source int, r storage.Record, start, end int) {
 	if end == start {
 		return
@@ -204,19 +204,19 @@ func (w *mergeTextSizeWriter) RecordSourceRow(readerIndex int) {
 }
 
 func (w *mergeTextSizeWriter) Write(r storage.Record) error {
-	if err := w.MultiSegmentWriter.Write(r); err != nil {
-		return err
+	defer func() { w.batch = w.batch[:0] }()
+	if len(w.batch) != r.Len() {
+		return w.MultiSegmentWriter.Write(r)
 	}
-	if len(w.batch) == r.Len() {
-		for start := 0; start < len(w.batch); {
-			end := start + 1
-			for end < len(w.batch) && w.batch[end] == w.batch[start] {
-				end++
+	return w.writeWithCallback(r, func(segmentID int64, start, end int) {
+		for start < end {
+			source := w.batch[start]
+			next := start + 1
+			for next < end && w.batch[next] == source {
+				next++
 			}
-			w.lineage.recordRange(w.currentSegmentID, int(w.batch[start]), r, start, end)
-			start = end
+			w.lineage.recordRange(segmentID, int(source), r, start, next)
+			start = next
 		}
-	}
-	w.batch = w.batch[:0]
-	return nil
+	})
 }

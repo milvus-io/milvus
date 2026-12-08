@@ -135,9 +135,9 @@ type packedBinlogRecordWriterBase struct {
 func (pw *packedBinlogRecordWriterBase) getColumnStatsFromRecord(r Record, allFields []*schemapb.FieldSchema) map[int64]storagecommon.ColumnStats {
 	result := make(map[int64]storagecommon.ColumnStats)
 	for _, field := range allFields {
-		if arr := r.Column(field.FieldID); arr != nil {
+		if arr := r.Column(field.FieldID); arr != nil && arr.Len() > 0 {
 			result[field.FieldID] = storagecommon.ColumnStats{
-				AvgSize: int64(arr.Data().SizeInBytes()) / int64(arr.Len()),
+				AvgSize: int64(calculateActualDataSize(arr)) / int64(arr.Len()),
 			}
 		}
 	}

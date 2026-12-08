@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -52,7 +54,7 @@ type MultiSegmentWriter struct {
 
 	maxRows     int64
 	segmentSize int64
-	// segmentSize in Bytes
+	// segmentSize in bytes. A nonpositive target leaves only the row cap.
 	// segmentSize might be changed dynamicly. To make sure a compaction plan is static,
 	// The target segmentSize is defined when creating the compaction plan.
 
@@ -228,12 +230,16 @@ func (w *MultiSegmentWriter) rotateWriterOrGrowCurrent() error {
 	if w.allocator.isSegmentIDBudgetExhausted() {
 		return nil
 	}
-	sizeFull := w.writer.GetWrittenUncompressed() >= uint64(w.segmentSize)
+	sizeFull := w.segmentSize > 0 && w.writer.GetWrittenUncompressed() >= uint64(w.segmentSize)
 	rowsFull := w.segmentMaxRows > 0 && w.currentRows >= w.segmentMaxRows
 	if !sizeFull && !rowsFull {
 		return nil
 	}
 
+	return w.rotateOrGrowCurrent()
+}
+
+func (w *MultiSegmentWriter) rotateOrGrowCurrent() error {
 	if err := w.rotateWriter(); err != nil {
 		if !errors.Is(err, errCompactionSegmentIDsExhausted) {
 			return err
@@ -272,43 +278,125 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
-	// A record is a whole batch, which for narrow rows is hundreds of
-	// thousands of rows. Under a row cap the batch that crosses the cap is
-	// split, so that a segment ends at segmentMaxRows rows and not one batch
-	// later.
-	for start := 0; ; {
-		if err := w.rotateWriterOrGrowCurrent(); err != nil {
+	return w.writeWithCallback(r, nil)
+}
+
+// writeWithCallback reports successfully written ranges in input row order.
+func (w *MultiSegmentWriter) writeWithCallback(r storage.Record, onWritten func(segmentID int64, start, end int)) error {
+	if r == nil {
+		return merr.WrapErrServiceInternalMsg("missing compaction record")
+	}
+	if r.Len() == 0 {
+		return nil
+	}
+	fields := typeutil.GetAllFieldSchemas(w.schema)
+	columns := make([]segmentRecordColumn, len(fields))
+	for i, field := range fields {
+		col, ok := storage.TryRecordColumn(r, field.GetFieldID())
+		if !ok || col == nil || col.Len() != r.Len() || col.Data() == nil {
+			return merr.WrapErrServiceInternalMsg("missing or invalid compaction record column for field %d", field.GetFieldID())
+		}
+		multiplier := 1
+		if w.storageVersion == storage.StorageV1 {
+			multiplier = storage.LegacyBinlogFieldSizeMultiplier(field)
+		}
+		columns[i] = segmentRecordColumn{array: col, sizeMultiplier: uint64(multiplier)}
+	}
+	// Include any buffered WriteValue rows in the byte budget before writing
+	// a record, and preserve their position ahead of it.
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if w.writer == nil {
+		if err := w.rotateWriter(); err != nil {
 			return err
 		}
+	}
+	for start := 0; start < r.Len(); {
 		end := r.Len()
-		// room is not positive only when the segment ID budget is exhausted
-		// and the current segment has to take everything that is left.
-		if room := w.segmentMaxRows - w.currentRows; w.segmentMaxRows > 0 && room > 0 && int64(end-start) > room {
-			end = start + int(room)
+		if !w.allocator.isSegmentIDBudgetExhausted() {
+			if w.segmentMaxRows > 0 {
+				end = start + int(min(int64(end-start), max(0, w.segmentMaxRows-w.currentRows)))
+			}
+			if w.segmentSize > 0 {
+				written, limit := w.GetWrittenUncompressed(), uint64(w.segmentSize)
+				if written >= limit {
+					end = start
+				} else if end > start && recordRangeSize(columns, start, end) > limit-written {
+					// Size prefixes from Arrow metadata, including shared offset
+					// and validity bytes, without copying values to find a cut.
+					end = start + sort.Search(end-start, func(i int) bool {
+						return recordRangeSize(columns, start, start+i+1) > limit-written
+					})
+				}
+			}
+			if end == start {
+				if w.currentRows > 0 {
+					if err := w.rotateOrGrowCurrent(); err != nil {
+						return err
+					}
+					continue
+				}
+				end++ // A fresh segment must accept even an oversized row.
+			}
 		}
 		if start == 0 && end == r.Len() {
 			if err := w.writer.Write(r); err != nil {
 				return err
 			}
-		} else if err := w.writeSlice(r, start, end); err != nil {
+		} else if err := w.writeSlice(columns, fields, start, end); err != nil {
 			return err
 		}
 		w.currentRows += int64(end - start)
-		if end >= r.Len() {
-			return nil
+		if onWritten != nil {
+			onWritten(w.currentSegmentID, start, end)
+		}
+		if end < r.Len() {
+			if err := w.rotateOrGrowCurrent(); err != nil {
+				return err
+			}
 		}
 		start = end
 	}
+	return nil
 }
 
-// writeSlice writes rows [start, end) of r to the current segment.
-func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error {
-	rb := storage.NewRecordBuilder(w.schema)
-	defer rb.Release()
-	if err := rb.Append(r, start, end); err != nil {
-		return err
+type segmentRecordColumn struct {
+	array          arrow.Array
+	sizeMultiplier uint64
+}
+
+func recordRangeSize(columns []segmentRecordColumn, start, end int) uint64 {
+	var size uint64
+	for _, col := range columns {
+		data := col.array.Data()
+		if start == 0 && end == data.Len() {
+			size += storage.ActualSizeInBytes(data) * col.sizeMultiplier
+		} else {
+			slice := array.NewSliceData(data, int64(start), int64(end))
+			size += storage.ActualSizeInBytes(slice) * col.sizeMultiplier
+			slice.Release()
+		}
 	}
-	slice := rb.Build()
+	return size
+}
+
+// writeSlice writes rows [start, end) of the validated columns to the current segment.
+func (w *MultiSegmentWriter) writeSlice(source []segmentRecordColumn, fields []*schemapb.FieldSchema, start, end int) error {
+	columns := make([]arrow.Array, len(fields))
+	arrowFields := make([]arrow.Field, len(fields))
+	fieldToColumn := make(map[int64]int, len(fields))
+	for i, field := range fields {
+		col := source[i].array
+		columns[i] = array.NewSlice(col, int64(start), int64(end))
+		arrowFields[i] = arrow.Field{Name: field.GetName(), Type: col.DataType(), Nullable: field.GetNullable()}
+		fieldToColumn[field.GetFieldID()] = i
+	}
+	rec := array.NewRecord(arrow.NewSchema(arrowFields, nil), columns, int64(end-start))
+	for _, col := range columns {
+		col.Release()
+	}
+	slice := storage.NewSimpleArrowRecord(rec, fieldToColumn)
 	defer slice.Release()
 	return w.writer.Write(slice)
 }
