@@ -428,3 +428,48 @@ func TestDelegatorStreamLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 		}
 	}
 }
+
+func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+	}}}
+	schemaPatch := mockey.Mock((*segments.Collection).Schema).Return(schema).Build()
+	defer schemaPatch.UnPatch()
+
+	sd := &shardDelegator{collection: &segments.Collection{}}
+	for _, tc := range []struct {
+		name      string
+		targetID  int64
+		wantErr   error
+		retryable bool
+	}{
+		{"unavailable_placeholder", -1, merr.ErrServiceUnavailable, true},
+		{"missing_worker", 10, merr.ErrServiceInternal, false},
+	} {
+		t.Run("search_"+tc.name, func(t *testing.T) {
+			req := &querypb.SearchRequest{
+				Req:              &internalpb.SearchRequest{},
+				SegmentIDs:       []int64{101, 102},
+				StreamChunkBytes: 1,
+			}
+			_, err := sd.reduceSearchStreams(context.Background(), req, []subTask[*querypb.SearchRequest]{
+				{req: req, targetID: tc.targetID},
+			}, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.retryable, merr.IsRetryableErr(err))
+		})
+		t.Run("query_"+tc.name, func(t *testing.T) {
+			req := &querypb.QueryRequest{
+				Req:              &internalpb.RetrieveRequest{},
+				SegmentIDs:       []int64{101, 102},
+				StreamChunkBytes: 1,
+			}
+			_, err := sd.reduceQueryStreams(context.Background(), req, []subTask[*querypb.QueryRequest]{
+				{req: req, targetID: tc.targetID},
+			}, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.retryable, merr.IsRetryableErr(err))
+		})
+	}
+}
