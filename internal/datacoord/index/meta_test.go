@@ -2294,6 +2294,47 @@ func TestBuildIndexTaskStatsJSON(t *testing.T) {
 	assert.Equal(t, 1, len(im.SegmentBuildInfo.List()))
 }
 
+func TestSegmentSummaryRetirementUpdatesTaskStats(t *testing.T) {
+	_, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	im := dm.IndexMeta
+	require.True(t, im.UsesSegmentSummaries())
+
+	build := &model.SegmentIndex{
+		CollectionID: 1, SegmentID: 2, IndexID: 3, BuildID: 4, NodeID: 5,
+		IndexState: commonpb.IndexState_InProgress,
+	}
+	im.updateSegmentIndex(build)
+	current, ok := im.SegmentBuildInfo.Get(build.BuildID)
+	require.True(t, ok)
+	require.Equal(t, build, current)
+	slots, ok := im.SegmentIndexes.Get(build.SegmentID)
+	require.True(t, ok)
+	current, ok = slots.Get(build.IndexID)
+	require.True(t, ok)
+	require.Equal(t, build, current)
+	stats := im.SegmentBuildInfo.GetTaskStats()
+	require.Len(t, stats, 1)
+	require.Equal(t, build.BuildID, stats[0].BuildID)
+	require.Equal(t, commonpb.IndexState_InProgress.String(), stats[0].IndexState)
+
+	finished := model.CloneSegmentIndex(build)
+	finished.IndexState = commonpb.IndexState_Finished
+	finished.ManifestPublished = true
+	im.updateSegmentIndex(finished)
+
+	_, ok = im.SegmentBuildInfo.Get(build.BuildID)
+	require.False(t, ok)
+	_, ok = im.SegmentIndexes.Get(build.SegmentID)
+	require.False(t, ok)
+	var tasks []metricsinfo.IndexTaskStats
+	require.NoError(t, json.Unmarshal([]byte(im.TaskStatsJSON()), &tasks))
+	require.Len(t, tasks, 1)
+	require.Equal(t, build.BuildID, tasks[0].BuildID)
+	require.Equal(t, build.NodeID, tasks[0].NodeID)
+	require.Equal(t, commonpb.IndexState_Finished.String(), tasks[0].IndexState)
+}
+
 func TestSegmentBuildInfo_AddForRecovery(t *testing.T) {
 	t.Run("lru not full, all states inserted", func(t *testing.T) {
 		info := NewSegmentIndexBuildInfo()

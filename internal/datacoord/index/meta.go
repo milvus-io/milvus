@@ -159,7 +159,7 @@ func NewSegmentIndexBuildInfo() *segmentBuildInfo {
 
 func (m *segmentBuildInfo) Add(segIdx *model.SegmentIndex) {
 	m.buildID2SegmentIndex.Insert(segIdx.BuildID, segIdx)
-	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
+	m.RecordTaskStats(segIdx)
 }
 
 // AddForRecovery inserts segment index during recovery. It skips the LRU write
@@ -171,6 +171,10 @@ func (m *segmentBuildInfo) AddForRecovery(segIdx *model.SegmentIndex) {
 	if m.taskStats.Len() >= taskStatsLRUCapacity && segIdx.IndexState == commonpb.IndexState_Finished {
 		return
 	}
+	m.RecordTaskStats(segIdx)
+}
+
+func (m *segmentBuildInfo) RecordTaskStats(segIdx *model.SegmentIndex) {
 	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
 }
 
@@ -323,6 +327,7 @@ func (m *IndexMeta) updateSegmentIndex(segIdx *model.SegmentIndex) {
 			}
 		}
 		m.forgetSupersededBuild(segIdx)
+		m.SegmentBuildInfo.RecordTaskStats(segIdx)
 		m.SegmentBuildInfo.Remove(segIdx.BuildID)
 		return
 	}
