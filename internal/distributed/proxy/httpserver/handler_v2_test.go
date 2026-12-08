@@ -2719,6 +2719,49 @@ func TestDescribeIndexWithWarmup(t *testing.T) {
 	assert.Equal(t, "sync", indexInfo["warmup"])
 }
 
+func TestIndexAPIsRequireIndexName(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	testEngine := initHTTPServerV2(mp, false)
+
+	postJSON := func(path, body string) map[string]any {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(body)))
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+		var out map[string]any
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out
+	}
+
+	// REST v2 describe/drop/alter_properties/drop_properties all require explicit indexName.
+	for _, tc := range []struct {
+		action string
+		body   string
+	}{
+		{action: DescribeAction, body: `{"collectionName":"coll_a"}`},
+		{action: DropAction, body: `{"collectionName":"coll_a"}`},
+		{action: AlterPropertiesAction, body: `{"collectionName":"coll_a","properties":{"visible":false}}`},
+		{action: DropPropertiesAction, body: `{"collectionName":"coll_a","propertyKeys":["visible"]}`},
+	} {
+		resp := postJSON(versionalV2(IndexCategory, tc.action), tc.body)
+		assert.NotEqual(t, float64(0), resp["code"], "action=%s", tc.action)
+	}
+
+	// Explicit indexName succeeds for alter_properties with visible=false.
+	mp.EXPECT().AlterIndex(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterIndexRequest) bool {
+		return req.GetCollectionName() == "coll_a" && req.GetIndexName() == "idx_age" &&
+			len(req.GetExtraParams()) == 1 && req.GetExtraParams()[0].GetKey() == common.IndexVisibleKey &&
+			req.GetExtraParams()[0].GetValue() == "false"
+	})).Return(commonSuccessStatus, nil).Once()
+	alterResp := postJSON(versionalV2(IndexCategory, AlterPropertiesAction),
+		`{"collectionName":"coll_a","indexName":"idx_age","properties":{"visible":false}}`)
+	assert.Equal(t, float64(0), alterResp["code"])
+}
+
 func TestCollectionFieldProperties(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
