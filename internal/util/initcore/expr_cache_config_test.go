@@ -82,3 +82,34 @@ func TestExprCacheEnableCallbackAppliesConfigBeforeEnabling(t *testing.T) {
 		})
 	}
 }
+
+func TestExprCacheAdmissionDecayIntervalRefresh(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	SetupCoreConfigChangelCallback()
+	enabled := &pt.QueryNodeCfg.ExprResCacheEnabled
+	interval := &pt.QueryNodeCfg.ExprResCacheAdmissionDecayInterval
+	previousEnabled, previousInterval := enabled.GetValue(), interval.GetValue()
+	var applied []int64
+	configPatch := mockey.Mock(UpdateExprResCacheConfig).To(func() {
+		applied = append(applied, interval.GetAsInt64())
+	}).Build()
+	t.Cleanup(func() { configPatch.UnPatch() })
+	enablePatch := mockey.Mock(UpdateExprResCacheEnable).To(func(bool) {}).Build()
+	t.Cleanup(func() { enablePatch.UnPatch() })
+	t.Cleanup(func() {
+		require.NoError(t, pt.Save(enabled.Key, "false"))
+		require.NoError(t, pt.Save(interval.Key, previousInterval))
+		require.NoError(t, pt.Save(enabled.Key, previousEnabled))
+	})
+
+	require.NoError(t, pt.Save(enabled.Key, "false"))
+	require.NoError(t, pt.Save(interval.Key, "1"))
+	require.Empty(t, applied, "changing a disabled cache must not enable it")
+	require.NoError(t, pt.Save(enabled.Key, "true"))
+	require.Equal(t, []int64{1}, applied, "enabling applies the saved interval")
+	require.NoError(t, pt.Save(interval.Key, "200000"))
+	require.Equal(t, []int64{1, 200000}, applied)
+	require.NoError(t, pt.Save(interval.Key, "0"))
+	require.Equal(t, []int64{1, 200000, 100000}, applied)
+}

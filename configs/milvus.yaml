@@ -851,6 +851,7 @@ queryNode:
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)
     admissionThreshold: 2 # per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)
+    admissionDecayInterval: 100000 # per-process admission observations between frequency halvings; hits do not count. Invalid/non-positive values use 100000. Refresh rebuilds the cache.
     materialization:
       maxBytes: 268435456 # max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)
     memory:
