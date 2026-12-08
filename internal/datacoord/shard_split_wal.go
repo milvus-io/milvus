@@ -257,6 +257,40 @@ func (s *Server) reconcileSplitFence(ctx context.Context, t *datapb.ShardSplitTa
 		n.FenceAttempt = datapb.ShardSplitFenceAttempt_ShardSplitFenceReconciling
 		return s.meta.SaveShardSplitTask(ctx, t, n)
 	}
+	return s.probeSplitFenceBeforeAbort(ctx, t, guard)
+}
+
+// A promoted standby in SyncingSecondary may have received a replicated
+// FenceSplit on its source WAL before promotion changed the topology version
+// and before RecoveryStorage materialized VChannelMeta. Probe the local source
+// WAL before concluding the split can abort.
+func (s *Server) abortOrReconcilePromotedSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo, guard broadcaster.BroadcastAPI) error {
+	if t.GetLocalReplicationRevision() == 0 {
+		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
+	}
+	if guard == nil {
+		var err error
+		guard, err = s.ddl.StartBroadcastWithCollectionID(ctx, t.GetCollectionId())
+		if err != nil {
+			return err
+		}
+		defer guard.Close()
+		current, err := s.meta.ActiveShardSplit(ctx, t.GetCollectionId())
+		if err != nil || !proto.Equal(t, current) {
+			return err
+		}
+		role, _, err := ddl.GetReplicationRole(ctx)
+		if err != nil {
+			return err
+		}
+		if role != replicateutil.RolePrimary {
+			return nil
+		}
+	}
+	return s.probeSplitFenceBeforeAbort(ctx, t, guard)
+}
+
+func (s *Server) probeSplitFenceBeforeAbort(ctx context.Context, t *datapb.ShardSplitTaskInfo, guard broadcaster.BroadcastAPI) error {
 	source := t.GetSourceVchannel()
 	if t.GetFenceProbeTimeTick() == 0 {
 		probe := message.NewManualFlushMessageBuilderV2().WithUnreplicable().
@@ -285,6 +319,7 @@ func (s *Server) reconcileSplitFence(ctx context.Context, t *datapb.ShardSplitTa
 	if local.GetFenceTimeTick() != 0 {
 		n := proto.CloneOf(t)
 		n.FenceTimeTick = local.GetFenceTimeTick()
+		n.State = datapb.ShardSplitTaskState_ShardSplitFencing
 		return s.meta.SaveShardSplitTask(ctx, t, n)
 	}
 	if base.GetTransformMaterializedTimeTick() < t.GetFenceProbeTimeTick() {

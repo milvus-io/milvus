@@ -304,6 +304,11 @@ func (s *Server) AbortSplitShard(ctx context.Context, collection int64) error {
 	if t.GetState() >= datapb.ShardSplitTaskState_ShardSplitFencing {
 		return merr.WrapErrServiceNotReadyMsg("split %d already entered fencing", t.GetTaskId())
 	}
+	if ok, err := s.observeSplitFence(ctx, t); err != nil {
+		return err
+	} else if ok {
+		return merr.WrapErrServiceNotReadyMsg("split %d already entered fencing", t.GetTaskId())
+	}
 	return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
 }
 
@@ -349,8 +354,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 				return err
 			}
 		}
-		if !primary {
-			_, err := s.observeSplitFence(ctx, t)
+		if ok, err := s.observeSplitFence(ctx, t); err != nil || ok || !primary {
 			return err
 		}
 		version, err := s.splitTopology(ctx, repl)
@@ -358,7 +362,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			return err
 		}
 		if version != t.GetReplicateTopologyVersion() {
-			return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
+			return s.abortOrReconcilePromotedSplit(ctx, t, nil)
 		}
 		if repl {
 			ready, err := s.splitSecondaries.CheckShardSplitSecondaries(ctx, t)
@@ -396,7 +400,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			return err
 		}
 		if version != t.GetReplicateTopologyVersion() {
-			return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
+			return s.abortOrReconcilePromotedSplit(ctx, t, guard)
 		}
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitFencing)
 	case datapb.ShardSplitTaskState_ShardSplitFencing:

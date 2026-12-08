@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -630,4 +631,170 @@ func TestSplitFenceAfterPeerDeadline(t *testing.T) {
 			require.Equal(t, tc.attempt, found.FenceAttempt)
 		})
 	}
+}
+
+func TestPromotedStandbySyncingReconcilesSourceFenceBeforeAbort(t *testing.T) {
+	t.Run("materialized replicated fence is recovered immediately upon promotion", func(t *testing.T) {
+		s, task, _, _ := splitFixture(t)
+		ctx := t.Context()
+		task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
+		task.ReplicateTopologyVersion = 7
+		task.LocalReplicationRevision = 1
+		require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+
+		walBase := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+		walBase.Split = &streamingpb.VChannelSplitState{
+			SplitTaskId:    task.TaskId,
+			SourceVchannel: task.SourceVchannel,
+			State:          etcdpb.ShardState_ShardFenced,
+			FenceTimeTick:  48,
+		}
+		catFail := errors.New("catalog read failed")
+		catPatch := mockey.Mock((*splitTestWAL).GetVChannelBase).Return(nil, catFail).Build()
+		require.ErrorIs(t, s.AbortSplitShard(ctx, task.CollectionId), catFail)
+		catPatch.UnPatch()
+
+		require.ErrorIs(t, s.AbortSplitShard(ctx, task.CollectionId), merr.ErrServiceNotReady)
+		found := activeSplitTask(t, s, task.CollectionId)
+		require.Equal(t, datapb.ShardSplitTaskState_ShardSplitFencing, found.GetState())
+		require.EqualValues(t, 48, found.GetFenceTimeTick())
+
+		// Also verify stepShardSplit(primary=true) directly from SyncingSecondary.
+		task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
+		task.FenceTimeTick = 0
+		require.NoError(t, s.meta.SaveShardSplitTask(ctx, found, task))
+		require.NoError(t, s.stepShardSplit(ctx, task, true, false))
+		found = activeSplitTask(t, s, task.CollectionId)
+		require.Equal(t, datapb.ShardSplitTaskState_ShardSplitFencing, found.GetState())
+		require.EqualValues(t, 48, found.GetFenceTimeTick())
+	})
+
+	for _, landed := range []bool{true, false} {
+		name := "unmaterialized probe proves no fence and aborts"
+		if landed {
+			name = "unmaterialized replicated fence is recovered after probe"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, task, _, _ := splitFixture(t)
+			ctx := t.Context()
+			s.ddl = &ddl.Callbacks{Deps: ddl.Deps{Meta: s.meta}}
+			task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
+			task.ReplicateTopologyVersion = 7
+			task.LocalReplicationRevision = 1
+			require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+
+			walBase := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+			walBase.Split = &streamingpb.VChannelSplitState{
+				SplitTaskId:    task.TaskId,
+				SourceVchannel: task.SourceVchannel,
+				State:          etcdpb.ShardState_ShardPreparingSplit,
+			}
+			walBase.TransformMaterializedTimeTick = 30
+
+			probe := &recoveryProbe{source: task.SourceVchannel, tick: 55}
+			liveRole := replicateutil.RolePrimary
+			var lockErr, roleErr error
+			lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
+				return probe, lockErr
+			}).Build()
+			defer lock.UnPatch()
+			role := mockey.Mock(ddl.GetReplicationRole).To(func(context.Context) (replicateutil.Role, bool, error) {
+				return liveRole, false, roleErr
+			}).Build()
+			defer role.UnPatch()
+
+			current := func() *datapb.ShardSplitTaskInfo { return activeSplitTask(t, s, task.CollectionId) }
+
+			// Transient guard/role failures or role demotion do not abort prematurely.
+			lockErr = errors.New("broadcast lock busy")
+			require.Error(t, s.stepShardSplit(ctx, current(), true, false))
+			lockErr = nil
+			roleErr = errors.New("balancer role indeterminate")
+			require.Error(t, s.stepShardSplit(ctx, current(), true, false))
+			roleErr = nil
+			liveRole = replicateutil.RoleSecondary
+			require.NoError(t, s.stepShardSplit(ctx, current(), true, false))
+			require.Zero(t, probe.calls)
+			liveRole = replicateutil.RolePrimary
+
+			// Stale task snapshot passed to abortOrReconcilePromotedSplit is ignored.
+			stale := proto.CloneOf(current())
+			stale.PreflushCount = 2
+			require.NoError(t, s.abortOrReconcilePromotedSplit(ctx, stale, nil))
+			require.Zero(t, probe.calls)
+
+			// Missing probe receipt or broadcast failure does not corrupt task state.
+			probe.tick = 0
+			require.ErrorIs(t, s.stepShardSplit(ctx, current(), true, false), merr.ErrDataIntegrity)
+			probe.calls = 0
+			probe.tick = 55
+			bcastFail := errors.New("probe broadcast failed")
+			bcastPatch := mockey.Mock((*recoveryProbe).Broadcast).Return(nil, bcastFail).Build()
+			require.ErrorIs(t, s.stepShardSplit(ctx, current(), true, false), bcastFail)
+			bcastPatch.UnPatch()
+
+			// Step 1: Promoted primary issues exclusive local ManualFlush probe and stays in SyncingSecondary.
+			require.NoError(t, s.stepShardSplit(ctx, current(), true, false))
+			require.Equal(t, 1, probe.calls)
+			require.Equal(t, datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, current().GetState())
+			require.EqualValues(t, 55, current().GetFenceProbeTimeTick())
+
+			// Catalog read error or unrecovered source task ID returns error without aborting.
+			catFail := errors.New("catalog unavailable")
+			catPatch := mockey.Mock((*splitTestWAL).GetVChannelBase).Return(nil, catFail).Build()
+			require.ErrorIs(t, s.probeSplitFenceBeforeAbort(ctx, current(), probe), catFail)
+			catPatch.UnPatch()
+			walBase.Split.SplitTaskId = 0
+			require.ErrorIs(t, s.stepShardSplit(ctx, current(), true, false), merr.ErrServiceNotReady)
+			walBase.Split.SplitTaskId = task.TaskId
+
+			// Step 2: While TransformMaterializedTimeTick < 55, DataCoord waits.
+			walBase.TransformMaterializedTimeTick = 50
+			require.NoError(t, s.stepShardSplit(ctx, current(), true, false))
+			require.Equal(t, datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, current().GetState())
+
+			// Step 3: Materialization reaches probe watermark.
+			if landed {
+				walBase.Split.State = etcdpb.ShardState_ShardFenced
+				walBase.Split.FenceTimeTick = 51
+			}
+			walBase.TransformMaterializedTimeTick = 55
+			require.NoError(t, s.stepShardSplit(ctx, current(), true, false))
+			if landed {
+				require.Equal(t, datapb.ShardSplitTaskState_ShardSplitFencing, current().GetState())
+				require.EqualValues(t, 51, current().GetFenceTimeTick())
+			} else {
+				require.Equal(t, datapb.ShardSplitTaskState_ShardSplitAborting, current().GetState())
+			}
+		})
+	}
+
+	t.Run("topology change under fencing lock on promoted standby probes instead of direct abort", func(t *testing.T) {
+		s, task, _, _ := splitFixture(t)
+		ctx := t.Context()
+		s.ddl = &ddl.Callbacks{Deps: ddl.Deps{Meta: s.meta}}
+		task.State = datapb.ShardSplitTaskState_ShardSplitSyncingSecondary
+		task.ReplicateTopologyVersion = 7
+		task.LocalReplicationRevision = 1
+		task.SecondaryWaitDeadlineUnixMillis = time.Now().Add(time.Hour).UnixMilli()
+		task.PreflushCount = 1
+		task.PreflushTimeTick = 50
+		task.PreflushDataviewVersion = &viewpb.DataVersion{CompactVersion: 2}
+		require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+
+		peers := &schedulerPeers{version: 7, ready: true}
+		s.SetSplitSecondaries(peers)
+		probe := &recoveryProbe{source: task.SourceVchannel, tick: 60}
+		lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
+			peers.version = 8
+			return probe, nil
+		}).Build()
+		defer lock.UnPatch()
+
+		require.NoError(t, s.stepShardSplit(ctx, task, true, true))
+		found := activeSplitTask(t, s, task.CollectionId)
+		require.Equal(t, 1, probe.calls)
+		require.Equal(t, datapb.ShardSplitTaskState_ShardSplitSyncingSecondary, found.GetState())
+		require.EqualValues(t, 60, found.GetFenceProbeTimeTick())
+	})
 }
