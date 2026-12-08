@@ -242,13 +242,14 @@ func resolvePKReadyPolicy() string {
 //     column is the access path — the legacy
 //     `GetIsSorted() || GetIsSortedByNamespace()` logic, byte-identical for
 //     existing collections; a pk_indexed artifact does not exempt;
-//   - pk_indexed (STL_SORT/OTHER): the system PK lookup index is Finished in
+//   - pk_indexed (STL_SORT): the system PK lookup index is Finished in
 //     segment index meta — a `SegmentIndex` row with IndexID = -(pkFieldID),
 //     State=Finished (design R1; the negative identity is the discriminator,
-//     DataCoord only publishes Finished for a plan whose pk_index_type was not
-//     UNKNOWN, so a Finished row always carries a usable implementation). A
-//     missing or unfinished row grants nothing: a bug or legacy metadata must
-//     not earn the exemption; a data_sorted segment does not exempt;
+//     DataCoord only publishes Finished for a plan whose build_pk_index
+//     directive was set, so a Finished row always carries a usable
+//     implementation). A missing or unfinished row grants nothing: a bug or
+//     legacy metadata must not earn the exemption; a data_sorted segment does
+//     not exempt;
 //   - either: sorted OR pk_indexed — accepts segments upgraded from the legacy
 //     sorted layout while the fleet migrates to the index strategy;
 //   - none: no PK-ready gate — every segment is ready (today's behavior when

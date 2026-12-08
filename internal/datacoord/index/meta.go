@@ -1194,7 +1194,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 // is Finished. The system index is addressed by the deterministic negative
 // IndexID -(pkFieldID) (design §System PK index identity): a Finished row at
 // that identity means a real implementation was built (DataCoord only
-// publishes Finished for a plan whose pk_index_type was not UNKNOWN), so
+// publishes Finished for a plan whose build_pk_index directive was set), so
 // readiness needs no IndexParams discriminator. This is the catalog query the
 // readiness predicate uses instead of a SegmentInfo mirror (design R1/R2).
 func (m *IndexMeta) GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool {

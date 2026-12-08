@@ -291,25 +291,26 @@ func (t *mixCompactionTask) mergeSplit(
 }
 
 // rebuildPKLookupIndex reads the pk_indexed strategy from the plan-level
-// directive CompactionPlan.pk_index_type (design R3: DataNode has no catalog
+// directive CompactionPlan.build_pk_index (design R3: DataNode has no catalog
 // access and cannot infer the collection's PK index type from segment index
 // meta, so DataCoord issues one directive per plan) and rebuilds the PK lookup
-// index artifact for pk_indexed outputs (design §Compaction). UNKNOWN (zero)
-// means "do not build": the plan's outputs are data_sorted or carry no lookup
-// index, and the legacy path stays untouched. A nil builder leaves the output
-// with no readiness signal; pk_index_ready is set only once the artifact is
-// persisted — it is the DataNode -> DataCoord handshake (design R3). The
-// artifact build integration is a follow-up (design Open question 1).
+// index artifact for pk_indexed outputs (design §Compaction). The
+// implementation is fixed to STL_SORT (fixed-type decision 2026-12-08); false
+// (the zero value) means "do not build": the plan's outputs are data_sorted or
+// carry no lookup index, and the legacy path stays untouched. A nil builder
+// leaves the output with no readiness signal; pk_index_ready is set only once
+// the artifact is persisted — it is the DataNode -> DataCoord handshake
+// (design R3). The artifact build integration is a follow-up (design Open
+// question 1).
 func (t *mixCompactionTask) rebuildPKLookupIndex(
 	ctx context.Context,
 	res []*datapb.CompactionSegment,
 ) error {
-	indexType := t.plan.GetPkIndexType()
-	if indexType == datapb.PKIndexType_PK_INDEX_TYPE_UNKNOWN {
+	if !t.plan.GetBuildPkIndex() {
 		return nil
 	}
 	for _, seg := range res {
-		builder := compaction.NewPKIndexBuilder(indexType)
+		builder := compaction.NewPKIndexBuilder()
 		if builder == nil {
 			continue
 		}
