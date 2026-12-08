@@ -1093,7 +1093,7 @@ func TestExecuteFilterOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	task := NewSearch(ctx, ts.Collection, queryReq, 1)
-	require.NoError(t, task.Execute(ts.Manager, nil))
+	require.NoError(t, task.Execute(ts.Manager, ts.Segments))
 
 	result := task.SearchResult()
 	require.NotNil(t, result)
@@ -1166,16 +1166,13 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 					queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
 
-					historical := mockey.Mock(segments.SearchHistorical).Return([]*segments.SearchResult(nil), []segments.Segment(nil), nil).Build()
-					defer historical.UnPatch()
-					streaming := mockey.Mock(segments.SearchStreaming).Return([]*segments.SearchResult(nil), []segments.Segment(nil), nil).Build()
-					defer streaming.UnPatch()
+					searchSelected := mockey.Mock(segments.SearchSelectedSegments).Return([]*segments.SearchResult(nil), nil).Build()
+					defer searchSelected.UnPatch()
 					task := NewSearch(context.Background(), collection, queryReq, 1)
 					err = task.Execute(manager, nil)
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					assert.Contains(t, err.Error(), tc.message)
-					assert.Zero(t, historical.Times())
-					assert.Zero(t, streaming.Times())
+					assert.Zero(t, searchSelected.Times())
 					assert.Nil(t, task.SearchResult())
 				})
 			}

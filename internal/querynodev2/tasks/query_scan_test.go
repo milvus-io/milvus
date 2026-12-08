@@ -123,7 +123,10 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 			}
 			return q.Finish(ctx)
 		}
-		task := NewQueryTask(ctx, collection, manager, req)
+		selected, err := manager.Segment.GetAndPin(segmentIDs, segments.WithType(segments.SegmentTypeGrowing))
+		require.NoError(t, err)
+		defer manager.Segment.Unpin(selected)
+		task := NewQueryTaskOnSegments(ctx, collection, selected, req)
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err

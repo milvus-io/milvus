@@ -101,39 +101,12 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 	covered += time.Since(prepareStart)
 	prepareFinished = true
 
-	var (
-		results          []*segments.SearchResult
-		searchedSegments []segments.Segment
-	)
 	searchStart := time.Now()
 	searchTimer := taskSegmentSearch.Begin()
-	if selected != nil {
-		searchedSegments = selected
-		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
-	} else if req.GetScope() == querypb.DataScope_Historical {
-		results, searchedSegments, err = segments.SearchHistorical(
-			t.ctx,
-			manager,
-			searchReq,
-			req.GetReq().GetCollectionID(),
-			req.GetReq().GetPartitionIDs(),
-			req.GetSegmentIDs(),
-		)
-	} else if req.GetScope() == querypb.DataScope_Streaming {
-		results, searchedSegments, err = segments.SearchStreaming(
-			t.ctx,
-			manager,
-			searchReq,
-			req.GetReq().GetCollectionID(),
-			req.GetReq().GetPartitionIDs(),
-			req.GetSegmentIDs(),
-		)
-	}
+	searchedSegments := selected
+	results, err := segments.SearchSelectedSegments(t.ctx, searchReq, selected)
 	searchTimer.End(err)
 	covered += time.Since(searchStart)
-	if selected == nil {
-		defer manager.Segment.Unpin(searchedSegments)
-	}
 	defer segments.DeleteSearchResults(results)
 	if err != nil {
 		return err

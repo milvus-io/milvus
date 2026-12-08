@@ -75,7 +75,7 @@ func TestExecuteMergedSubTasks(t *testing.T) {
 	require.Len(t, tasks[0].others, 1)
 
 	require.NoError(t, tasks[0].PreExecute())
-	require.NoError(t, tasks[0].Execute())
+	require.NoError(t, tasks[0].ExecuteOnSegments(ts.Segments))
 
 	for i, nq := range subTaskNqs {
 		sub := tasks[0].subTaskAt(i)
@@ -158,9 +158,9 @@ func TestExecuteSearchGroupTakeForOutputDecision(t *testing.T) {
 				}).Origin(&setAllowed).Build()
 			t.Cleanup(func() { setter.UnPatch() })
 
-			var searchHistorical func(context.Context, *segments.Manager, *segments.SearchRequest, int64, []int64, []int64) ([]*segments.SearchResult, []segments.Segment, error)
-			searcher := mockey.Mock(segments.SearchHistorical).To(
-				func(ctx context.Context, manager *segments.Manager, req *segments.SearchRequest, collectionID int64, partitionIDs, segmentIDs []int64) ([]*segments.SearchResult, []segments.Segment, error) {
+			var searchSelected func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
+			searcher := mockey.Mock(segments.SearchSelectedSegments).To(
+				func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
 					require.Equal(t, []bool{tc.allowed}, decisions, "decide once before segment fan-out")
 					// A config refresh after the decision must not change later slices.
 					refreshedLimit := "0"
@@ -168,12 +168,12 @@ func TestExecuteSearchGroupTakeForOutputDecision(t *testing.T) {
 						refreshedLimit = "1"
 					}
 					require.NoError(t, params.Save(limitKey, refreshedLimit))
-					return searchHistorical(ctx, manager, req, collectionID, partitionIDs, segmentIDs)
-				}).Origin(&searchHistorical).Build()
+					return searchSelected(ctx, req, selected)
+				}).Origin(&searchSelected).Build()
 			t.Cleanup(func() { searcher.UnPatch() })
 
 			require.NoError(t, receiver.PreExecute())
-			require.NoError(t, receiver.Execute())
+			require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
 			require.Equal(t, []bool{tc.allowed}, decisions, "output slices must not overwrite the group decision")
 			for i, topK := range tc.topKs {
 				result := receiver.subTaskAt(i).SearchResult()
@@ -318,7 +318,7 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
 		require.Len(t, receiver.others, 1)
 		require.True(t, other.merged)
 		require.NoError(t, receiver.PreExecute())
-		require.NoError(t, receiver.Execute())
+		require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
 
 		results := make([]*schemapb.SearchResultData, len(originNqs))
 		for i := range originNqs {
@@ -430,7 +430,7 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1RerankMatchesIndependentRequests(t
 			mergeTasksForReduceTest(t, receiver, other)
 		}
 		require.NoError(t, receiver.PreExecute())
-		require.NoError(t, receiver.Execute())
+		require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
 
 		results := make([]*schemapb.SearchResultData, len(receiver.originNqs))
 		for i := range receiver.originNqs {
@@ -538,7 +538,7 @@ func TestExecuteMergedSubTasks_MixedGroupByTopKWithL1Rerank(t *testing.T) {
 	require.Equal(t, maxTopK, receiver.topk)
 
 	require.NoError(t, receiver.PreExecute())
-	require.NoError(t, receiver.Execute())
+	require.NoError(t, receiver.ExecuteOnSegments(ts.Segments))
 
 	for i, expectedNQ := range originNqs {
 		result := receiver.subTaskAt(i).SearchResult()
