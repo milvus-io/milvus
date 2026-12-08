@@ -67,11 +67,10 @@ func (b *orderedOutputBuffer) isEmpty() bool {
 }
 
 type orderedChildBuffer struct {
-	decodeLatency time.Duration // Time spent decoding the last accepted serialized chunk.
-	units         []searchReduceUnit
-	cursor        int
-	groupKey      func(int) (uint64, []any)
-	sizeRow       func(int64) int64 // Sizes fields and group keys in the current source Chunk.
+	units    []searchReduceUnit
+	cursor   int
+	groupKey func(int) (uint64, []any)
+	sizeRow  func(int64) int64 // Sizes fields and group keys in the current source Chunk.
 }
 
 // reducibleByteSize counts a Unit's payload while its source Chunk is still buffered.
@@ -114,39 +113,27 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 	return unit
 }
 
-func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
-	var start time.Time
-	if chunk.GetResultData() == nil && len(chunk.GetSlicedBlob()) > 0 {
-		start = time.Now()
-	}
-	data, err := decodeChunk(chunk, nq, topK)
-	if err != nil {
-		return nil, err
-	}
-	if !start.IsZero() {
-		b.decodeLatency = time.Since(start)
-	}
-
+func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, data *schemapb.SearchResultData) error {
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
 	if len(data.GetScores()) != hitCount {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
+		return merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
 	}
 
 	totalTopK := int64(0)
 	for _, count := range data.GetTopks() {
 		if count < 0 {
-			return nil, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
+			return merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
 		}
 		totalTopK += count
 	}
 	if totalTopK != int64(hitCount) {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
+		return merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
 	}
 
 	b.units = make([]searchReduceUnit, 0, hitCount)
 	b.cursor = 0
 	if hitCount == 0 {
-		return data, nil
+		return nil
 	}
 	groupFields := data.GetGroupByFieldValues()
 	if len(groupFields) == 0 && data.GetGroupByFieldValue() != nil {
@@ -165,7 +152,7 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 			rowIndex++
 		}
 	}
-	return data, nil
+	return nil
 }
 
 func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
@@ -222,9 +209,12 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires positive Chunk bytes, got %d", chunkBytes)
 	}
 
-	buffer := &orderedChildBuffer{}
-	data, err := buffer.accept(result, result.GetNumQueries(), result.GetTopK())
+	data, err := decodeChunk(result, result.GetNumQueries(), result.GetTopK())
 	if err != nil {
+		return nil, err
+	}
+	buffer := &orderedChildBuffer{}
+	if err := buffer.accept(result, data); err != nil {
 		return nil, err
 	}
 	if !buffer.hasUnit() {
@@ -515,12 +505,17 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 			}
 			s.isTopKReduce = s.isTopKReduce || chunk.GetIsTopkReduce()
 			s.isRecallEval = s.isRecallEval || chunk.GetIsRecallEvaluation()
-			data, err := s.childBuffers[childIndex].accept(chunk, s.nq, s.topK)
+			start := time.Now()
+			data, err := decodeChunk(chunk, s.nq, s.topK)
 			if err != nil {
 				return merr.Wrapf(err, "child stream %d returned an invalid Chunk", childIndex)
 			}
+			elapsed := time.Since(start)
+			if err := s.childBuffers[childIndex].accept(chunk, data); err != nil {
+				return merr.Wrapf(err, "child stream %d returned an invalid Chunk", childIndex)
+			}
 			if chunk.GetResultData() == nil && len(chunk.GetSlicedBlob()) > 0 {
-				metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(s.childBuffers[childIndex].decodeLatency) / float64(time.Millisecond))
+				metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(elapsed) / float64(time.Millisecond))
 			}
 			if len(s.groupByFieldIDs) > 0 && s.childBuffers[childIndex].hasUnit() {
 				iters := make([]func(int) any, len(s.groupByFieldIDs))

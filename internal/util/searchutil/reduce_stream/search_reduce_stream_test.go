@@ -128,8 +128,7 @@ func TestSearchUnitByteSizePayload(t *testing.T) {
 		&schemapb.FieldData{Type: schemapb.DataType_Double, FieldName: "double", FieldId: 124, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{0, 1}}}}}},
 	)
 	buffer := orderedChildBuffer{}
-	_, err := buffer.accept(result, 1, 2)
-	require.NoError(t, err)
+	require.NoError(t, buffer.accept(result, result.GetResultData()))
 	for _, stringPK := range []bool{false, true} {
 		if stringPK {
 			result.ResultData.Ids = &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"", "pk"}}}}
@@ -169,8 +168,7 @@ func TestSearchUnitByteSizeCompound(t *testing.T) {
 			data.GroupByFieldValues = []*schemapb.FieldData{group}
 		}
 		buffer := &orderedChildBuffer{}
-		_, err := buffer.accept(result, 2, 2)
-		require.NoError(t, err)
+		require.NoError(t, buffer.accept(result, data))
 		for i, unit := range buffer.units {
 			got, err := buffer.reducibleByteSize(unit)
 			require.NoError(t, err)
@@ -228,8 +226,7 @@ func BenchmarkSearchUnitByteSize(b *testing.B) {
 			})
 		}
 		buffer := orderedChildBuffer{}
-		_, err := buffer.accept(result, 1, 1)
-		require.NoError(b, err)
+		require.NoError(b, buffer.accept(result, data))
 		unit := buffer.front()
 		for _, mode := range []string{"direct", "materialized"} {
 			b.Run(shape+"/"+mode, func(b *testing.B) {
@@ -257,8 +254,7 @@ func searchChunkBytes(t *testing.T, hits ...testHit) int {
 	t.Helper()
 	result := newSearchChunk(1, int64(len(hits)), hits)
 	buffer := &orderedChildBuffer{}
-	_, err := buffer.accept(result, 1, int64(len(hits)))
-	require.NoError(t, err)
+	require.NoError(t, buffer.accept(result, result.GetResultData()))
 
 	bytes := 0
 	for _, unit := range buffer.units {
@@ -714,8 +710,9 @@ func TestSplitSearchResultReusesSingleChunk(t *testing.T) {
 				received := &internalpb.SearchResults{}
 				require.NoError(t, proto.Unmarshal(wire, received))
 				buffer := &orderedChildBuffer{}
-				decoded, err := buffer.accept(received, 2, 2)
+				decoded, err := decodeChunk(received, 2, 2)
 				require.NoError(t, err)
+				require.NoError(t, buffer.accept(received, decoded))
 				require.True(t, proto.Equal(data, decoded))
 				require.True(t, proto.Equal(before, received))
 				require.True(t, proto.Equal(before, result))
@@ -1215,8 +1212,8 @@ func TestOrderedReduceStreamCloseIsIdempotent(t *testing.T) {
 	)
 	require.NoError(t, err)
 	buffer := &stream.(*OrderedReduceStream).childBuffers[0]
-	_, err = buffer.accept(newSearchChunk(1, 1, []testHit{{id: 1, score: 0.9}}), 1, 1)
-	require.NoError(t, err)
+	input := newSearchChunk(1, 1, []testHit{{id: 1, score: 0.9}})
+	require.NoError(t, buffer.accept(input, input.GetResultData()))
 	require.NotNil(t, buffer.sizeRow)
 
 	require.ErrorIs(t, stream.Close(), closeErr)

@@ -233,17 +233,31 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 
 func TestShardStreamSkipsFailedDecodeSample(t *testing.T) {
 	paramtable.Init()
-	chunk := newTestSearchChunk(1, []int64{1}, []float32{1})
-	chunk.ResultData, chunk.SlicedBlob = nil, []byte{0xff}
-	child := &fakeSearchStream{ctx: t.Context(), recv: []fakeSearchStreamRecv{{chunk: chunk}}}
-	stream, err := searchreducestream.NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}, []searchreducestream.ReduceStream{child}, 1024)
+	invalidHits := newTestSearchChunk(1, []int64{1}, nil)
+	blob, err := proto.Marshal(invalidHits.GetResultData())
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, stream.Close()) })
+	for _, tc := range []struct {
+		name    string
+		blob    []byte
+		wantErr string
+	}{
+		{"invalid protobuf", []byte{0xff}, "decode Search Chunk"},
+		{"decoded chunk rejected by buffer", blob, "score count 0 does not match hit count 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunk := newTestSearchChunk(1, nil, nil)
+			chunk.ResultData, chunk.SlicedBlob = nil, tc.blob
+			child := &fakeSearchStream{ctx: t.Context(), recv: []fakeSearchStreamRecv{{chunk: chunk}}}
+			stream, err := searchreducestream.NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}, []searchreducestream.ReduceStream{child}, 1024)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stream.Close()) })
 
-	before := proxyDecodeCount(t, metrics.SearchLabel)
-	_, err = stream.Recv()
-	require.ErrorContains(t, err, "decode Search Chunk")
-	require.Equal(t, before, proxyDecodeCount(t, metrics.SearchLabel))
+			before := proxyDecodeCount(t, metrics.SearchLabel)
+			_, err = stream.Recv()
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, before, proxyDecodeCount(t, metrics.SearchLabel))
+		})
+	}
 }
 
 func testHybridSubStreams(t *testing.T, chunkBytes int, serialized bool) {
