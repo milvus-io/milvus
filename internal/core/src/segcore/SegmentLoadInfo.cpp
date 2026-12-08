@@ -402,6 +402,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             cur_field_binlog != nullptr &&
             !same_binlog_files(*cur_field_binlog, new_field_binlog);
 
+        bool can_drop_vector_group = !prefer_field_data;
+        bool gained_skippable_index = false;
         for (auto child_id : child_fields) {
             auto child_field_id = FieldId(child_id);
             if (!new_info.HasFieldInSchema(child_field_id)) {
@@ -421,6 +423,14 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
             bool group_mapping_differs =
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
+            const bool skipped_before = IndexSkipsRawFieldData(child_field_id);
+            const bool skips_now =
+                new_info.IndexSkipsRawFieldData(child_field_id);
+            can_drop_vector_group =
+                can_drop_vector_group && skips_now &&
+                (*new_info.schema_)[child_field_id].is_vector();
+            gained_skippable_index |=
+                iter != current_fields.end() && !skipped_before && skips_now;
             if (!group_mapping_differs && !group_files_changed) {
                 continue;
             }
@@ -439,6 +449,14 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info) {
         if (!ids_to_replace.empty()) {
             diff.binlogs_to_replace.emplace_back(ids_to_replace,
                                                  new_field_binlog);
+        }
+        // Release resident columns only when the whole vector group can go.
+        if (can_drop_vector_group && gained_skippable_index) {
+            for (auto child_id : child_fields) {
+                if (current_fields.contains(child_id)) {
+                    diff.field_data_to_drop.emplace(child_id);
+                }
+            }
         }
     }
 
