@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 
 	"go.uber.org/zap"
@@ -187,29 +188,6 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 
 	if err := validateStructArrayFieldDataType(schema.GetStructArrayFields()); err != nil {
 		return err
-	}
-
-	// check analyzer was vaild
-	analyzerInfos := make([]*querypb.AnalyzerInfo, 0)
-	for _, field := range schema.GetFields() {
-		err := validateAnalyzer(schema, field, &analyzerInfos)
-		if err != nil {
-			return err
-		}
-	}
-
-	// validate analyzer params at any streaming node
-	if len(analyzerInfos) > 0 {
-		resp, err := t.mixCoord.ValidateAnalyzer(t.ctx, &querypb.ValidateAnalyzerRequest{
-			AnalyzerInfos: analyzerInfos,
-		})
-		if err != nil {
-			return err
-		}
-
-		if err := merr.Error(resp.GetStatus()); err != nil {
-			return err
-		}
 	}
 
 	return validateFieldDataType(schema.GetFields())
@@ -516,7 +494,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	return t.validateIfCollectionExists(ctx)
+	if err := t.validateIfCollectionExists(ctx); err != nil {
+		return err
+	}
+	return t.validateChangedAnalyzers(ctx, t.body.CollectionSchema, nil)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
@@ -530,6 +511,14 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp)
 	if err == nil {
+		// Compare legacy spellings and pinned paths without reopening an admitted file.
+		previous := existedCollInfo.ToCollectionSchemaPB()
+		if !maps.Equal(analyzerFunctionInputs(previous), analyzerFunctionInputs(t.body.CollectionSchema)) {
+			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different analyzer function inputs, collection: %s", t.Req.GetCollectionName())
+		}
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, previous); err != nil {
+			return err
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
 		if equal := existedCollInfo.Equal(*newCollInfo); !equal {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
@@ -614,15 +603,16 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
-	if !h.EnableMatch() && !typeutil.IsBm25FunctionInputField(collSchema, fieldSchema) {
-		return nil
-	}
-
-	if !h.EnableAnalyzer() {
+	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	if (h.EnableMatch() || bm25) && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
 
-	if params, ok := h.GetMultiAnalyzerParams(); ok {
+	if !h.EnableAnalyzer() {
+		return nil
+	}
+
+	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
 		if h.EnableMatch() {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}
