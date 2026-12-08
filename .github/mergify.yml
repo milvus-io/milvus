@@ -295,6 +295,21 @@ pull_request_rules:
         add:
           - ci-passed
 
+  - name: Test passed for try-build workflow changed only
+    # Editing .github/workflows/try-build.yml (a workflow_dispatch-only, manual
+    # C++ try-build) must not run the regular CI. The GitHub Actions PR
+    # workflows already exclude .github/workflows/** via their paths filters,
+    # and the Jenkins ciloop trigger skips workflow-only changes; this rule
+    # keeps such a PR mergable without the ci-v2 checks.
+    conditions:
+      - or: *BRANCHES
+      - files~=^\.github/workflows/try-build\.yml$
+      - -files~=^(?!\.github/workflows/try-build\.yml$).*$
+    actions:
+      label:
+        add:
+          - ci-passed
+
   - name: Test passed for non rust go or c++ code changed
     conditions:
       - *nonempty_files
