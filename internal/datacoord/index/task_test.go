@@ -93,6 +93,7 @@ func (s *indexTaskSuite) SetupSuite() {
 		IndexCatalog: createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID),
 	}
 	s.im = s.mt.IndexCatalog.(*IndexMeta)
+	s.mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{}})
 }
 
 func (s *indexTaskSuite) TestBasicTaskOperations() {

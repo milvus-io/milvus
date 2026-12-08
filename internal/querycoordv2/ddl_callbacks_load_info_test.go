@@ -24,15 +24,50 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/rgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+type noRawDataLoadBroker struct {
+	meta.Broker
+	description *milvuspb.DescribeCollectionResponse
+}
+
+func (b *noRawDataLoadBroker) DescribeCollection(ctx context.Context, id int64) (*milvuspb.DescribeCollectionResponse, error) {
+	if id == b.description.GetCollectionID() {
+		return b.description, nil
+	}
+	return b.Broker.DescribeCollection(ctx, id)
+}
+
+func (suite *ServiceSuite) TestNoRawDataLoadRequiresFrozen() {
+	ctx := suite.T().Context()
+	id := suite.collections[0]
+	suite.expectGetRecoverInfo(id)
+	description, err := suite.broker.DescribeCollection(ctx, id)
+	suite.Require().NoError(err)
+	description.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+	suite.server.broker = &noRawDataLoadBroker{Broker: suite.broker, description: description}
+
+	collection := &querypb.LoadCollectionRequest{CollectionID: id}
+	partitions := &querypb.LoadPartitionsRequest{CollectionID: id, PartitionIDs: suite.partitions[id][:1]}
+	suite.Require().ErrorIs(suite.server.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, collection), merr.ErrParameterInvalid)
+	suite.Require().ErrorIs(suite.server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx, partitions), merr.ErrParameterInvalid)
+	suite.False(suite.server.IsCollectionLoaded(ctx, id))
+
+	description.Schema.Properties = append(description.Schema.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"})
+	suite.Require().NoError(suite.server.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, collection))
+	suite.True(suite.server.IsCollectionLoaded(ctx, id))
+}
 
 func (suite *ServiceSuite) TestDDLCallbacksLoadCollectionInfo() {
 	ctx := context.Background()

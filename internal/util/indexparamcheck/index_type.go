@@ -13,10 +13,15 @@ package indexparamcheck
 
 import (
 	"strconv"
+	"strings"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // IndexType string.
@@ -44,6 +49,183 @@ func IsScalarIndexType(indexType IndexType) bool {
 	return indexType == IndexSTLSORT || indexType == IndexTRIE || indexType == IndexTrie ||
 		indexType == IndexBitmap || indexType == IndexHybrid || indexType == IndexINVERTED ||
 		indexType == IndexNGRAM || indexType == IndexFMINDEX
+}
+
+// RequiresNoRawDataANNIndex identifies fields that cannot serve from raw data.
+func RequiresNoRawDataANNIndex(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
+	return typeutil.IsVectorType(field.GetDataType()) && typeutil.IsExternalCollectionNoRawDataMode(schema)
+}
+
+// NoRawDataRequiredArtifacts identifies the indexes needed to serve without source data.
+// HasTTLField records the property even when its named field is missing.
+type NoRawDataRequiredArtifacts struct {
+	ANNFieldIDs       []int64
+	ANNFields         []*schemapb.FieldSchema
+	HasTTLField       bool
+	TTLFieldID        int64
+	TTLFieldName      string
+	TTLField          *schemapb.FieldSchema
+	JSONFieldIDs      []int64
+	TextMatchFieldIDs []int64
+	TextMatchFields   []*schemapb.FieldSchema
+}
+
+// ResolveNoRawDataRequiredArtifacts returns the serving requirements in schema order.
+func ResolveNoRawDataRequiredArtifacts(schema *schemapb.CollectionSchema) NoRawDataRequiredArtifacts {
+	var required NoRawDataRequiredArtifacts
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return required
+	}
+	required.TTLFieldName, required.HasTTLField = common.GetStringValue(schema.GetProperties(), common.CollectionTTLFieldKey)
+	if required.HasTTLField {
+		for _, field := range schema.GetFields() {
+			if field.GetName() == required.TTLFieldName {
+				required.TTLField = field
+				required.TTLFieldID = field.GetFieldID()
+				break
+			}
+		}
+	}
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		if RequiresNoRawDataANNIndex(schema, field) {
+			required.ANNFieldIDs = append(required.ANNFieldIDs, field.GetFieldID())
+			required.ANNFields = append(required.ANNFields, field)
+		}
+		if typeutil.IsJSONType(field.GetDataType()) {
+			required.JSONFieldIDs = append(required.JSONFieldIDs, field.GetFieldID())
+		}
+		if typeutil.IsTextMatchEnabled(field) {
+			required.TextMatchFieldIDs = append(required.TextMatchFieldIDs, field.GetFieldID())
+			required.TextMatchFields = append(required.TextMatchFields, field)
+		}
+	}
+	return required
+}
+
+// IsNoRawDataANNIndexType admits registered, trained vector indexes that can
+// serve persisted artifacts without the external vector column.
+func IsNoRawDataANNIndexType(indexType IndexType) bool {
+	if indexType == "" || indexType == AutoIndex || IsScalarIndexType(indexType) || indexType == IndexRTREE {
+		return false
+	}
+	if indexType == "FLAT" || indexType == "BIN_FLAT" ||
+		indexType == "GPU_BRUTE_FORCE" || indexType == "GPU_CUVS_BRUTE_FORCE" ||
+		indexType == "SCANN_DVR" || strings.HasSuffix(indexType, "_CC") {
+		return false
+	}
+	feature, registered := vecindexmgr.GetVecIndexMgrInstance().GetFeature(indexType)
+	return registered && feature&vecindexmgr.NOTrainFlag == 0
+}
+
+// IsNoRawDataTTLScalarIndexType reports whether indexType can evaluate Entity
+// TTL filters (`ttl_field IS NULL OR ttl_field > now`) purely from the
+// persisted scalar index without reading deleted external source Parquet data.
+func IsNoRawDataTTLScalarIndexType(indexType IndexType) bool {
+	return indexType == IndexSTLSORT
+}
+
+// IsEligibleNoRawDataTTLIndex reports whether an index definition on a
+// no-raw-data collection's ttl_field is visible, unambiguous, and supported
+// for index-only Entity TTL evaluation after Freeze.
+func IsEligibleNoRawDataTTLIndex(indexParams, typeParams []*commonpb.KeyValuePair) bool {
+	indexType := common.GetIndexType(indexParams)
+	if !IsNoRawDataTTLScalarIndexType(indexType) {
+		return false
+	}
+	if _, conflicting := ConflictingIndexType(indexType, indexParams, typeParams); conflicting {
+		return false
+	}
+	visible, _ := common.IsIndexVisible(indexParams...)
+	return visible
+}
+
+// validateNoRawDataIndexType checks whether indexType is admitted for a
+// no-raw-data vector field (enforced at CreateIndex, Freeze admission, and
+// QueryNode load).
+func validateNoRawDataIndexType(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, indexType IndexType) error {
+	if RequiresNoRawDataANNIndex(schema, field) && !IsNoRawDataANNIndexType(indexType) {
+		return merr.WrapErrParameterInvalidMsg("index type %q is unsupported for no-raw-data vector field %q", indexType, field.GetName())
+	}
+	return nil
+}
+
+// ValidateNoRawDataPersistedIndexDefinition validates explicit IndexParams,
+// explicit override_index_type, and TypeParams for an already-persisted
+// no-raw-data vector index without applying local KnowhereConfig BuildStage
+// overrides (which only affect new builds, not loading frozen collections).
+func ValidateNoRawDataPersistedIndexDefinition(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, indexParams, typeParams []*commonpb.KeyValuePair) error {
+	return validateNoRawDataIndexDefinition(schema, field, indexParams, typeParams, false)
+}
+
+// ValidateNoRawDataIndexDefinition is the canonical build-time validator for a
+// no-raw-data index. It rejects explicit visibility and validates ANN definitions
+// across IndexParams, override_index_type, TypeParams, and build-stage overrides. It
+// clones IndexParams before invoking KnowhereConfig.UpdateIndexParams so
+// caller-owned metadata is never mutated in place.
+func ValidateNoRawDataIndexDefinition(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, indexParams, typeParams []*commonpb.KeyValuePair) error {
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		for _, params := range [][]*commonpb.KeyValuePair{indexParams, typeParams} {
+			if _, set := common.GetStringValue(params, common.IndexVisibleKey); set {
+				return merr.WrapErrParameterInvalidMsg("setting %q is unsupported on no-raw-data collections in 3.0", common.IndexVisibleKey)
+			}
+		}
+	}
+	return validateNoRawDataIndexDefinition(schema, field, indexParams, typeParams, true)
+}
+
+func validateNoRawDataIndexDefinition(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, indexParams, typeParams []*commonpb.KeyValuePair, applyBuildConfig bool) error {
+	if !RequiresNoRawDataANNIndex(schema, field) {
+		return nil
+	}
+	baseType := common.GetIndexType(indexParams)
+	if err := validateNoRawDataIndexType(schema, field, baseType); err != nil {
+		return err
+	}
+	if conflicting, ok := ConflictingIndexType(baseType, indexParams); ok {
+		return merr.WrapErrParameterInvalidMsg("no-raw-data index type %q conflicts with index type %q", baseType, conflicting)
+	}
+	effectiveType := baseType
+	if override := paramtable.GetKeyFromSlice(indexParams, paramtable.OverrideIndexTypeKey); override != "" {
+		if err := validateNoRawDataIndexType(schema, field, override); err != nil {
+			return err
+		}
+		effectiveType = override
+	}
+	if applyBuildConfig {
+		if pt := paramtable.Get(); pt != nil && pt.KnowhereConfig.Enable.GetAsBool() {
+			cloned := common.CloneKeyValuePairs(indexParams)
+			updated, err := pt.KnowhereConfig.UpdateIndexParams(baseType, paramtable.BuildStage, cloned)
+			if err != nil {
+				return merr.Wrap(err, "failed to resolve knowhere build index params")
+			}
+			if updatedType := common.GetIndexType(updated); updatedType != "" {
+				if err := validateNoRawDataIndexType(schema, field, updatedType); err != nil {
+					return err
+				}
+				if conflicting, ok := ConflictingIndexType(updatedType, updated); ok {
+					return merr.WrapErrParameterInvalidMsg("no-raw-data effective index type %q conflicts with updated index type %q", updatedType, conflicting)
+				}
+				effectiveType = updatedType
+			}
+		}
+	}
+	if conflicting, ok := ConflictingIndexType(effectiveType, typeParams); ok {
+		return merr.WrapErrParameterInvalidMsg("no-raw-data effective index type %q conflicts with type param index type %q", effectiveType, conflicting)
+	}
+	return nil
+}
+
+// ConflictingIndexType detects a rewrite by a later IndexParams entry or by
+// TypeParams, which the native builder applies after IndexParams.
+func ConflictingIndexType(indexType IndexType, params ...[]*commonpb.KeyValuePair) (IndexType, bool) {
+	for _, bag := range params {
+		for _, pair := range bag {
+			if pair.GetKey() == common.IndexTypeKey && pair.GetValue() != indexType {
+				return pair.GetValue(), true
+			}
+		}
+	}
+	return "", false
 }
 
 func IsGpuIndex(indexType IndexType) bool {

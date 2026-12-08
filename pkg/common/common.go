@@ -74,6 +74,9 @@ const (
 	// Virtual PK format: (segmentID << 32) | offset
 	VirtualPKFieldName = "__virtual_pk__"
 
+	SourceLocationFieldName = "__source_location__"
+	SourceLocationMaxLength = 8192
+
 	// DefaultShardsNum defines the default number of shards when creating a collection
 	DefaultShardsNum = int32(1)
 
@@ -424,6 +427,11 @@ const (
 //  Collection properties key
 
 const (
+	ExternalCollectionNoRawDataModeKey   = "external.no_raw_data_mode"
+	ExternalCollectionNoRawDataFrozenKey = "external.no_raw_data_frozen"
+)
+
+const (
 	CollectionTTLConfigKey      = "collection.ttl.seconds"
 	CollectionAutoCompactionKey = "collection.autocompaction.enabled"
 	CollectionDescription       = "collection.description"
@@ -489,6 +497,7 @@ const (
 // common properties
 const (
 	MmapEnabledKey             = "mmap.enabled"
+	IndexVisibleKey            = "visible"
 	LoadPriorityKey            = "load_priority"
 	PartitionKeyIsolationKey   = "partitionkey.isolation"
 	FieldSkipLoadKey           = "field.skipLoad"
@@ -595,6 +604,24 @@ func IsMmapIndexEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// IsIndexVisible returns whether "visible" is true and whether it was
+// explicitly set to a valid boolean. Defaults to (true, false) when unset.
+// On Milvus 3.0, no-raw-data CreateIndex rejects setting "visible" directly;
+// this read-side helper defends against hidden index metadata carried across
+// upgrades or persisted index definitions.
+func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexVisibleKey {
+			visible, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return true, false
+			}
+			return visible, true
+		}
+	}
+	return true, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs
@@ -827,23 +854,146 @@ func ValidateNamespaceShardingEnabled(kvs ...*commonpb.KeyValuePair) error {
 	return nil
 }
 
-// ValidateNamespaceShardingEnabledNotAltered rejects attempts to update or
-// delete namespace.sharding.enabled after collection creation.
-func ValidateNamespaceShardingEnabledNotAltered(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
+func validateImmutableCollectionProperty(properties []*commonpb.KeyValuePair, deleteKeys []string, propKey string) error {
 	for _, property := range properties {
-		if property.GetKey() == NamespaceShardingEnabledKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s after collection creation", NamespaceShardingEnabledKey)
+		key := property.GetKey()
+		if key == propKey {
+			return merr.WrapErrParameterInvalidMsg("cannot alter %s after collection creation", propKey)
 		}
-		if strings.EqualFold(property.GetKey(), NamespaceShardingEnabledKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", property.GetKey(), NamespaceShardingEnabledKey)
+		if strings.EqualFold(key, propKey) {
+			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, propKey)
 		}
 	}
 	for _, key := range deleteKeys {
-		if key == NamespaceShardingEnabledKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s after collection creation", NamespaceShardingEnabledKey)
+		if key == propKey {
+			return merr.WrapErrParameterInvalidMsg("cannot delete %s after collection creation", propKey)
 		}
-		if strings.EqualFold(key, NamespaceShardingEnabledKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, NamespaceShardingEnabledKey)
+		if strings.EqualFold(key, propKey) {
+			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, propKey)
+		}
+	}
+	return nil
+}
+
+// ValidateNamespaceShardingEnabledNotAltered rejects attempts to update or
+// delete namespace.sharding.enabled after collection creation.
+func ValidateNamespaceShardingEnabledNotAltered(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
+	return validateImmutableCollectionProperty(properties, deleteKeys, NamespaceShardingEnabledKey)
+}
+
+// getExactBoolCollectionProperty returns the exact boolean property value, or
+// an empty string if omitted, rejecting case typos, duplicates, and non-bools.
+func getExactBoolCollectionProperty(properties []*commonpb.KeyValuePair, propKey string) (string, error) {
+	val := ""
+	for _, property := range properties {
+		key := property.GetKey()
+		if key != propKey {
+			if strings.EqualFold(key, propKey) {
+				return "", merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, propKey)
+			}
+			continue
+		}
+		if val != "" || (property.GetValue() != "true" && property.GetValue() != "false") {
+			return "", merr.WrapErrParameterInvalidMsg("%s must be specified once as true or false", propKey)
+		}
+		val = property.GetValue()
+	}
+	return val, nil
+}
+
+// GetExternalCollectionNoRawDataMode returns the exact creation property, or
+// an empty string if it was omitted.
+func GetExternalCollectionNoRawDataMode(properties []*commonpb.KeyValuePair) (string, error) {
+	return getExactBoolCollectionProperty(properties, ExternalCollectionNoRawDataModeKey)
+}
+
+// GetExternalCollectionNoRawDataFrozen returns the exact freeze property, or
+// an empty string if it was omitted.
+func GetExternalCollectionNoRawDataFrozen(properties []*commonpb.KeyValuePair) (string, error) {
+	return getExactBoolCollectionProperty(properties, ExternalCollectionNoRawDataFrozenKey)
+}
+
+// IsExternalCollectionNoRawDataFrozenProps reports whether a no-raw-data
+// collection's properties mark it as frozen (immutable serving state).
+func IsExternalCollectionNoRawDataFrozenProps(properties []*commonpb.KeyValuePair) bool {
+	mode, _ := GetExternalCollectionNoRawDataMode(properties)
+	if mode != "true" {
+		return false
+	}
+	frozen, _ := GetExternalCollectionNoRawDataFrozen(properties)
+	return frozen == "true"
+}
+
+// ValidateNoRawDataPropsNotFrozen rejects mutating operations once a
+// no-raw-data collection has been frozen.
+func ValidateNoRawDataPropsNotFrozen(properties []*commonpb.KeyValuePair, op string) error {
+	if IsExternalCollectionNoRawDataFrozenProps(properties) {
+		return merr.WrapErrParameterInvalidMsg("frozen no-raw-data collection is read-only and does not support %s", op)
+	}
+	return nil
+}
+
+// ValidateNoRawDataModeNotAltered rejects post-creation sets and deletes.
+func ValidateNoRawDataModeNotAltered(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
+	return validateImmutableCollectionProperty(properties, deleteKeys, ExternalCollectionNoRawDataModeKey)
+}
+
+// ParseNoRawDataFreezeAlter classifies an AlterCollection request against a
+// collection's existing properties. It enforces that:
+//   - external.no_raw_data_mode cannot be altered or deleted;
+//   - external.no_raw_data_frozen cannot be deleted, set to false, set on a
+//     non-no-raw-data collection, or combined with other property changes;
+//   - once frozen, setting external.no_raw_data_frozen=true alone is an
+//     idempotent no-op, while all other property/delete mutations are rejected.
+func ParseNoRawDataFreezeAlter(collProps, reqProps []*commonpb.KeyValuePair, deleteKeys []string) (freezeTransition bool, idempotentNoOp bool, err error) {
+	if err := ValidateNoRawDataModeNotAltered(reqProps, deleteKeys); err != nil {
+		return false, false, err
+	}
+	for _, key := range deleteKeys {
+		if key == ExternalCollectionNoRawDataFrozenKey {
+			return false, false, merr.WrapErrParameterInvalidMsg("cannot delete %s", ExternalCollectionNoRawDataFrozenKey)
+		}
+		if strings.EqualFold(key, ExternalCollectionNoRawDataFrozenKey) {
+			return false, false, merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, ExternalCollectionNoRawDataFrozenKey)
+		}
+	}
+	reqFrozen, err := GetExternalCollectionNoRawDataFrozen(reqProps)
+	if err != nil {
+		return false, false, err
+	}
+	mode, _ := GetExternalCollectionNoRawDataMode(collProps)
+	alreadyFrozen := IsExternalCollectionNoRawDataFrozenProps(collProps)
+	if reqFrozen != "" {
+		if mode != "true" {
+			return false, false, merr.WrapErrParameterInvalidMsg("%s requires %s=true", ExternalCollectionNoRawDataFrozenKey, ExternalCollectionNoRawDataModeKey)
+		}
+		if reqFrozen != "true" {
+			return false, false, merr.WrapErrParameterInvalidMsg("%s can only be set to true", ExternalCollectionNoRawDataFrozenKey)
+		}
+		if len(reqProps) > 1 || len(deleteKeys) > 0 {
+			return false, false, merr.WrapErrParameterInvalidMsg("%s must be set alone without other property changes", ExternalCollectionNoRawDataFrozenKey)
+		}
+		if alreadyFrozen {
+			return false, true, nil
+		}
+		return true, false, nil
+	}
+	if alreadyFrozen {
+		return false, false, ValidateNoRawDataPropsNotFrozen(collProps, "alter collection properties")
+	}
+	return false, false, nil
+}
+
+// ValidateNoRawDataFieldMutation blocks all field mutations once frozen, and
+// protects the __source_location__ builtin while unfrozen.
+func ValidateNoRawDataFieldMutation(properties []*commonpb.KeyValuePair, fieldName string) error {
+	if err := ValidateNoRawDataPropsNotFrozen(properties, "field schema mutation"); err != nil {
+		return err
+	}
+	if fieldName == SourceLocationFieldName {
+		mode, _ := GetExternalCollectionNoRawDataMode(properties)
+		if mode == "true" {
+			return merr.WrapErrParameterInvalidMsg("cannot modify the %s builtin", SourceLocationFieldName)
 		}
 	}
 	return nil

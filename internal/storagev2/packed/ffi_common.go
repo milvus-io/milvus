@@ -386,9 +386,10 @@ func (m MilvusTablePrimaryKeyMode) usesExternalPrimaryKey() bool {
 // signals an internal (non-external) collection — injectExternalSpecProperties
 // treats it as a no-op.
 type ExternalSpecContext struct {
-	CollectionID int64
-	Source       string
-	Spec         string // raw JSON; C++ InjectExternalSpecProperties parses
+	CollectionID  int64
+	Source        string
+	Spec          string // raw JSON; C++ InjectExternalSpecProperties parses
+	NoRawDataMode bool
 
 	// MilvusTablePKMode is only used by the milvus-table format. The zero
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers

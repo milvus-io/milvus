@@ -810,11 +810,11 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
                 std::vector<int64_t> offsets(candidates.begin(),
                                              candidates.end());
                 std::sort(offsets.begin(), offsets.end());
-                auto column = snapshot_
-                                  ? snapshot_->GetDataScanResources(field_id_)
-                                  : segment_->GetChunkedColumn(field_id_);
-                AssertInfo(column != nullptr,
-                           "ARRAY equality requires a data column");
+                auto column = segcore::RequireDataColumn(
+                    *segment_,
+                    snapshot_,
+                    field_id_,
+                    "ARRAY equality requires a data column");
                 for (size_t begin = 0; begin < offsets.size();) {
                     const auto [chunk_id, first_offset] =
                         column->GetChunkIDByOffset(offsets[begin]);

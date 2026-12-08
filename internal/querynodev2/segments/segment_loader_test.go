@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -46,11 +47,13 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -59,6 +62,228 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestNoRawDataPrepareSegmentLoadInfoPreservesActualIndexType(t *testing.T) {
+	defer mockey.Mock(mockey.GetMethod(vecindexmgr.GetVecIndexMgrInstance(), "GetFeature")).
+		When(func(typ string) bool { return typ == "CARDINAL_TIERED" }).
+		Return(uint64(0), true).Build().UnPatch()
+
+	for _, tc := range []struct {
+		name, mode, actual, prepare, adapt, duplicate, want string
+		invalid                                             bool
+	}{
+		{name: "unchanged", mode: "true", actual: "HNSW", want: "HNSW"},
+		{name: "registered plugin", mode: "true", actual: "CARDINAL_TIERED", want: "CARDINAL_TIERED"},
+		{name: "binary IVF", mode: "true", actual: "BIN_IVF_FLAT", want: "BIN_IVF_FLAT"},
+		{name: "unknown", mode: "true", actual: "UNKNOWN_ANN", invalid: true},
+		{name: "gpu brute force", mode: "true", actual: "GPU_BRUTE_FORCE", invalid: true},
+		{name: "scann", mode: "true", actual: "SCANN", want: "SCANN"},
+		{name: "same override", mode: "true", actual: "HNSW", prepare: `{"index_type":"HNSW"}`, want: "HNSW"},
+		{name: "unsupported artifact", mode: "true", actual: "FLAT", invalid: true},
+		{name: "unsupported bin_flat", mode: "true", actual: "BIN_FLAT", invalid: true},
+		{name: "unsupported interim", mode: "true", actual: "SCANN_DVR", invalid: true},
+		{name: "missing artifact type", mode: "true", invalid: true},
+		{name: "conflicting duplicate", mode: "true", actual: "HNSW", duplicate: "IVF_FLAT", invalid: true},
+		{name: "prepare rewrites admitted type", mode: "true", actual: "HNSW", prepare: `{"index_type":"IVF_FLAT"}`, invalid: true},
+		{name: "adapt rewrites admitted type", mode: "true", actual: "HNSW", adapt: `{"index_type":"IVF_FLAT"}`, invalid: true},
+		{name: "ordinary override", mode: "false", actual: "HNSW", prepare: `{"index_type":"IVF_FLAT"}`, want: "IVF_FLAT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := &paramtable.ComponentParam{}
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+			defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+			require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "true"))
+			for key, value := range map[string]string{params.AutoIndexConfig.PrepareParams.Key: tc.prepare, params.AutoIndexConfig.LoadAdaptParams.Key: tc.adapt} {
+				if value == "" {
+					value = "{}"
+				}
+				require.NoError(t, params.Save(key, value))
+			}
+			schema := &schemapb.CollectionSchema{
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}},
+				Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "vector", DataType: schemapb.DataType_FloatVector}},
+			}
+			info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+				FieldID: 100, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: tc.actual}},
+			}}}
+			if tc.duplicate != "" {
+				info.IndexInfos[0].IndexParams = append(info.IndexInfos[0].IndexParams, &commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: tc.duplicate})
+			}
+			original := proto.Clone(info)
+			prepared, err := prepareSegmentLoadInfo(info, schema)
+			if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+				require.True(t, proto.Equal(info, original), "no-raw-data retries need the original persisted parameters")
+			}
+			if tc.invalid {
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				require.Nil(t, prepared)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, common.GetIndexType(prepared.GetIndexInfos()[0].GetIndexParams()))
+			}
+		})
+	}
+}
+
+func TestNoRawDataSegmentANNIndexes(t *testing.T) {
+	const fieldID = 101
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields:     []*schemapb.FieldSchema{{FieldID: fieldID, Name: "vec", ExternalField: "vec", DataType: schemapb.DataType_FloatVector}},
+	}
+	ann := &segcorepb.FieldIndexMeta{FieldID: fieldID, IndexId: 10, IndexParams: common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "HNSW"})}
+	override := typeutil.Clone(ann)
+	override.IndexParams = append(override.IndexParams, &commonpb.KeyValuePair{Key: paramtable.OverrideIndexTypeKey, Value: "FLAT"})
+	conflict := typeutil.Clone(ann)
+	conflict.TypeParams = common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "FLAT"})
+	second := typeutil.Clone(ann)
+	second.IndexId = 11
+	files := &querypb.FieldIndexInfo{FieldID: fieldID, IndexID: 10, IndexFilePaths: []string{"ann.idx"}, IndexParams: ann.IndexParams}
+	unsupported := typeutil.Clone(files)
+	unsupported.IndexParams = common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "FLAT"})
+	for _, tc := range []struct {
+		name     string
+		rows     int64
+		defs     []*segcorepb.FieldIndexMeta
+		artifact *querypb.FieldIndexInfo
+		want     error
+	}{
+		{"complete", 1, []*segcorepb.FieldIndexMeta{ann}, files, nil},
+		{"zero rows", 0, []*segcorepb.FieldIndexMeta{ann}, files, merr.ErrDataIntegrity},
+		{"missing definition", 1, nil, files, merr.ErrDataIntegrity},
+		{"empty index type", 1, []*segcorepb.FieldIndexMeta{{FieldID: fieldID}}, files, merr.ErrDataIntegrity},
+		{"unsupported artifact", 1, []*segcorepb.FieldIndexMeta{ann}, unsupported, merr.ErrDataIntegrity},
+		{"unsupported override", 1, []*segcorepb.FieldIndexMeta{override}, files, merr.ErrDataIntegrity},
+		{"conflicting type params", 1, []*segcorepb.FieldIndexMeta{conflict}, files, merr.ErrDataIntegrity},
+		{"another definition missing artifact", 1, []*segcorepb.FieldIndexMeta{ann, second}, files, merr.ErrServiceNotReady},
+		{"empty files", 1, []*segcorepb.FieldIndexMeta{ann}, &querypb.FieldIndexInfo{FieldID: fieldID, IndexID: 10}, merr.ErrServiceNotReady},
+		{"wrong field", 1, []*segcorepb.FieldIndexMeta{ann}, &querypb.FieldIndexInfo{FieldID: 102, IndexID: 10, IndexFilePaths: []string{"other.idx"}}, merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{NumOfRows: tc.rows, IndexInfos: []*querypb.FieldIndexInfo{tc.artifact}}
+			require.ErrorIs(t, validateNoRawDataSegmentLoadInfo(schema, &segcorepb.CollectionIndexMeta{IndexMetas: tc.defs}, info), tc.want)
+		})
+	}
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_FloatVector})
+	meta := &segcorepb.CollectionIndexMeta{IndexMetas: []*segcorepb.FieldIndexMeta{ann}}
+	info := &querypb.SegmentLoadInfo{NumOfRows: 1, IndexInfos: []*querypb.FieldIndexInfo{files}}
+	require.ErrorIs(t, validateNoRawDataSegmentLoadInfo(schema, meta, info), merr.ErrDataIntegrity)
+}
+
+func TestNoRawDataSegmentTTLIndex(t *testing.T) {
+	const fieldID = 102
+	ttl := &segcorepb.FieldIndexMeta{FieldID: fieldID, IndexId: 11, IndexParams: common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "STL_SORT"})}
+	hidden := typeutil.Clone(ttl)
+	hidden.IndexParams = append(hidden.IndexParams, &commonpb.KeyValuePair{Key: common.IndexVisibleKey, Value: "false"})
+	other := typeutil.Clone(ttl)
+	other.IndexId = 12
+	other.IndexParams = common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "INVERTED"})
+	for _, tc := range []struct {
+		name       string
+		ttlField   string
+		fieldType  schemapb.DataType
+		defs       []*segcorepb.FieldIndexMeta
+		artifactID int64
+		want       error
+	}{
+		{"missing field", "unknown", schemapb.DataType_Timestamptz, nil, 0, merr.ErrDataIntegrity},
+		{"wrong field type", "expires", schemapb.DataType_Int64, []*segcorepb.FieldIndexMeta{ttl}, 11, merr.ErrDataIntegrity},
+		{"missing definition", "expires", schemapb.DataType_Timestamptz, nil, 11, merr.ErrDataIntegrity},
+		{"wrong definition", "expires", schemapb.DataType_Timestamptz, []*segcorepb.FieldIndexMeta{other}, 12, merr.ErrDataIntegrity},
+		{"invisible definition", "expires", schemapb.DataType_Timestamptz, []*segcorepb.FieldIndexMeta{hidden}, 11, merr.ErrDataIntegrity},
+		{"empty files", "expires", schemapb.DataType_Timestamptz, []*segcorepb.FieldIndexMeta{ttl}, 0, merr.ErrServiceNotReady},
+		{"wrong artifact", "expires", schemapb.DataType_Timestamptz, []*segcorepb.FieldIndexMeta{other, ttl}, 12, merr.ErrServiceNotReady},
+		{"ready", "expires", schemapb.DataType_Timestamptz, []*segcorepb.FieldIndexMeta{other, ttl}, 11, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{
+				Properties: common.NewKeyValuePairs(map[string]string{common.ExternalCollectionNoRawDataModeKey: "true", common.CollectionTTLFieldKey: tc.ttlField}),
+				Fields:     []*schemapb.FieldSchema{{FieldID: fieldID, Name: "expires", DataType: tc.fieldType}},
+			}
+			index := &querypb.FieldIndexInfo{FieldID: fieldID, IndexID: 11}
+			if tc.artifactID != 0 {
+				index.IndexID = tc.artifactID
+				index.IndexFilePaths = []string{"ttl.idx"}
+			}
+			info := &querypb.SegmentLoadInfo{NumOfRows: 1, IndexInfos: []*querypb.FieldIndexInfo{index}}
+			require.ErrorIs(t, validateNoRawDataSegmentLoadInfo(schema, &segcorepb.CollectionIndexMeta{IndexMetas: tc.defs}, info), tc.want)
+		})
+	}
+}
+
+func TestNoRawDataSegmentTextStats(t *testing.T) {
+	const fieldID = 103
+	schema := &schemapb.CollectionSchema{
+		Properties: common.NewKeyValuePairs(map[string]string{common.ExternalCollectionNoRawDataModeKey: "true"}),
+		Fields:     []*schemapb.FieldSchema{{FieldID: fieldID, Name: "body", DataType: schemapb.DataType_VarChar, TypeParams: common.NewKeyValuePairs(map[string]string{common.EnableMatchKey: "true"})}},
+	}
+	for _, tc := range []struct {
+		name     string
+		version  int64
+		manifest string
+		stats    map[int64]*datapb.TextIndexStats
+		want     error
+	}{
+		{"missing V2 stats", storage.StorageV2, "", nil, merr.ErrServiceNotReady},
+		{"empty V2 files", storage.StorageV2, "", map[int64]*datapb.TextIndexStats{fieldID: {}}, merr.ErrServiceNotReady},
+		{"complete V2", storage.StorageV2, "", map[int64]*datapb.TextIndexStats{fieldID: {Files: []string{"text.idx"}}}, nil},
+		{"V3 manifest supplies stats", storage.StorageV3, "manifest", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{NumOfRows: 1, StorageVersion: tc.version, ManifestPath: tc.manifest, TextStatsLogs: tc.stats}
+			require.ErrorIs(t, validateNoRawDataSegmentLoadInfo(schema, nil, info), tc.want)
+		})
+	}
+}
+
+func TestNoRawDataFullLoadAndReopenWithUpdatedMetadata(t *testing.T) {
+	paramtable.Init()
+	const fieldID = 101
+	schema := &schemapb.CollectionSchema{
+		Properties: common.NewKeyValuePairs(map[string]string{common.ExternalCollectionNoRawDataModeKey: "true"}),
+		Fields:     []*schemapb.FieldSchema{{FieldID: fieldID, Name: "vec", ExternalField: "vec", DataType: schemapb.DataType_FloatVector}},
+	}
+	old := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 3, NumOfRows: 4}
+	segment := newReopenTestSegment(schema, old)
+	segment.collection.ccollection = &segcore.CCollection{}
+	params := common.NewKeyValuePairs(map[string]string{common.IndexTypeKey: "HNSW"})
+	indexMeta := &segcorepb.CollectionIndexMeta{IndexMetas: []*segcorepb.FieldIndexMeta{{FieldID: fieldID, IndexId: 10, IndexParams: params}}}
+	defer mockey.Mock((*segcore.CCollection).IndexMeta).Return(indexMeta).Build().UnPatch()
+	manager := NewManager()
+	manager.Collection.(*collectionManager).collections[1] = segment.collection
+	loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
+	info := typeutil.Clone(old)
+	_, err := loader.Load(t.Context(), 1, SegmentTypeSealed, 0, info)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorIs(t, loader.LoadSegment(t.Context(), segment, info), merr.ErrServiceNotReady)
+	require.ErrorIs(t, loader.ReopenSegments(t.Context(), []*querypb.SegmentLoadInfo{info}), merr.ErrServiceNotReady)
+	require.ErrorIs(t, segment.LoadFieldData(t.Context(), fieldID, info.NumOfRows, nil), merr.ErrOperationNotSupported)
+	require.ErrorIs(t, segment.Reopen(t.Context(), info), merr.ErrServiceNotReady)
+	require.Same(t, old, segment.LoadInfo())
+
+	info.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: fieldID, IndexID: 10, IndexParams: params, IndexFilePaths: []string{"old.idx"}}}
+	var nativeErr error
+	var attempted []string
+	defer mockey.Mock((*reopenTestCore).Reopen).To(func(_ *reopenTestCore, _ context.Context, req *segcore.ReopenRequest) error {
+		attempted = append(attempted, req.LoadInfo.GetIndexInfos()[0].GetIndexFilePaths()[0])
+		return nativeErr
+	}).Build().UnPatch()
+	for _, cause := range []error{
+		os.ErrNotExist,
+		merr.SegcoreError(2017, "index removed"),
+		merr.SegcoreError(2024, "invalid index"),
+		merr.ErrDataIntegrity,
+	} {
+		nativeErr = cause
+		require.ErrorIs(t, segment.Reopen(t.Context(), info), cause)
+		require.Same(t, old, segment.LoadInfo())
+	}
+	nativeErr = nil
+	info.IndexInfos[0].IndexFilePaths = []string{"new.idx"}
+	require.NoError(t, segment.Reopen(t.Context(), info))
+	require.Equal(t, []string{"old.idx", "old.idx", "old.idx", "old.idx", "new.idx"}, attempted)
+	require.Equal(t, []string{"new.idx"}, segment.Indexes()[0].IndexInfo.GetIndexFilePaths())
+}
 
 func TestCreateStorageConfigTalonStages(t *testing.T) {
 	for _, tc := range []struct {

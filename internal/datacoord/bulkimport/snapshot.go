@@ -211,6 +211,9 @@ func PrepareSnapshotImportFiles(ctx context.Context, partitions []int64, cm milv
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := storage.ValidateSnapshotSourceNoRawDataMode(metadata.GetCollection()); err != nil {
+		return nil, nil, err
+	}
 	snapshot, err := reader.ReadSnapshotFromMetadata(ctx, uri, metadata, false)
 	if err != nil {
 		return nil, nil, err
@@ -298,6 +301,9 @@ func expandSnapshotImportFiles(
 		return nil, nil, nil, err
 	}
 	if err := storage.ValidateSnapshotObjectPathForBucket(cm, "snapshot_source", metadataPath, ""); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := storage.ValidateSnapshotSourceNoRawDataMode(metadata.GetCollection()); err != nil {
 		return nil, nil, nil, err
 	}
 	reader := storage.NewSnapshotReader(cm)
@@ -812,6 +818,9 @@ func prepareSnapshotImportOptions(target, source *schemapb.CollectionSchema, opt
 	}
 	if target == nil {
 		return nil, merr.WrapErrImportSysFailed("target collection schema is missing")
+	}
+	if typeutil.IsExternalCollectionNoRawDataMode(target) {
+		return nil, merr.WrapErrParameterInvalidMsg("snapshot-source import does not support a no-raw-data target collection")
 	}
 	if typeutil.IsExternalCollection(target) ||
 		target.GetExternalSource() != "" ||

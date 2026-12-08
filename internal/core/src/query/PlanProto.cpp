@@ -14,9 +14,10 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cmath>
+#include <exception>
 #include <limits>
 #include <initializer_list>
 #include <map>
@@ -350,9 +351,39 @@ CollectColumnInfoFieldIDs(const google::protobuf::Message& message,
     }
 }
 
+void
+CheckSourceLocationReference(const Schema& schema, FieldId field_id) {
+    if (schema.IsSourceLocationField(field_id)) {
+        ThrowInfo(InvalidParameter,
+                  "__source_location__ is an output-only field");
+    }
+}
+
+void
+CheckRandomScorerSourceLocation(const Schema& schema,
+                                const proto::plan::ScoreFunction& scorer) {
+    if (scorer.type() != proto::plan::FunctionTypeRandom) {
+        return;
+    }
+    // Match RandomScorer's key resolution and integer parsing.
+    auto params = RepeatedKeyValToMap(scorer.params());
+    if (auto it = params.find("field_id"); it != params.end()) {
+        int64_t field_id;
+        try {
+            field_id = std::stoll(it->second);
+        } catch (const std::exception& error) {
+            ThrowInfo(InvalidParameter,
+                      "parse boost random seed field ID failed: {}",
+                      error.what());
+        }
+        CheckSourceLocationReference(schema, FieldId(field_id));
+    }
+}
+
 // Builds the unified field-reference list used by external manifest checks.
 std::vector<FieldId>
-CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto) {
+CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto,
+                      const Schema& schema) {
     std::vector<FieldId> field_ids;
     auto add_field_id = [&](int64_t field_id) {
         AddAccessFieldID(field_ids, field_id);
@@ -389,6 +420,14 @@ CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto) {
     }
 
     CollectColumnInfoFieldIDs(plan_node_proto, field_ids);
+    if (schema.is_no_raw_data_mode()) {
+        for (auto field_id : field_ids) {
+            CheckSourceLocationReference(schema, field_id);
+        }
+        for (const auto& scorer : plan_node_proto.scorers()) {
+            CheckRandomScorerSourceLocation(schema, scorer);
+        }
+    }
     for (auto field_id : plan_node_proto.output_field_ids()) {
         add_field_id(field_id);
     }
@@ -1289,17 +1328,20 @@ ProtoParser::CreatePlan(const proto::plan::PlanNode& plan_node_proto) {
 std::unique_ptr<Plan>
 ProtoParser::CreatePlanImpl(const proto::plan::PlanNode& plan_node_proto) {
     auto plan = std::make_unique<Plan>(schema);
+    plan->access_entries_ = CollectAccessFieldIDs(plan_node_proto, *schema);
     plan->plan_node_ = PlanNodeFromProto(plan_node_proto);
     plan->tag2field_["$0"] = plan->plan_node_->search_info_.field_id_;
-    plan->access_entries_ = CollectAccessFieldIDs(plan_node_proto);
     ExtractedPlanInfo extra_info(schema->get_field_id_bitset_size());
     extra_info.add_involved_field(plan->plan_node_->search_info_.field_id_);
-    plan->extra_info_opt_ = std::move(extra_info);
 
     for (auto field_id_raw : plan_node_proto.output_field_ids()) {
         auto field_id = FieldId(field_id_raw);
         plan->target_entries_.push_back(field_id);
+        if (schema->IsSourceLocationField(field_id)) {
+            extra_info.add_involved_field(field_id);
+        }
     }
+    plan->extra_info_opt_ = std::move(extra_info);
     for (const auto& dynamic_field : plan_node_proto.dynamic_fields()) {
         plan->target_dynamic_fields_.push_back(dynamic_field);
     }
@@ -1327,8 +1369,9 @@ std::unique_ptr<RetrievePlan>
 ProtoParser::CreateRetrievePlanImpl(
     const proto::plan::PlanNode& plan_node_proto) {
     auto retrieve_plan = std::make_unique<RetrievePlan>(schema);
+    retrieve_plan->access_entries_ =
+        CollectAccessFieldIDs(plan_node_proto, *schema);
     retrieve_plan->plan_node_ = RetrievePlanNodeFromProto(plan_node_proto);
-    retrieve_plan->access_entries_ = CollectAccessFieldIDs(plan_node_proto);
     for (auto field_id_raw : plan_node_proto.output_field_ids()) {
         auto field_id = FieldId(field_id_raw);
         retrieve_plan->field_ids_.push_back(field_id);
@@ -1856,6 +1899,16 @@ ProtoParser::ParseExprs(const proto::plan::Expr& expr_pb,
 
 std::shared_ptr<rescores::Scorer>
 ProtoParser::ParseScorer(const proto::plan::ScoreFunction& function) {
+    if (schema->is_no_raw_data_mode()) {
+        if (function.has_filter()) {
+            std::vector<FieldId> fields;
+            CollectColumnInfoFieldIDs(function.filter(), fields);
+            for (auto field_id : fields) {
+                CheckSourceLocationReference(*schema, field_id);
+            }
+        }
+        CheckRandomScorerSourceLocation(*schema, function);
+    }
     expr::TypedExprPtr expr = nullptr;
     if (function.has_filter()) {
         expr = ParseExprs(function.filter());

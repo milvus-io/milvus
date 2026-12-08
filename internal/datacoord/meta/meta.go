@@ -84,6 +84,8 @@ type Meta struct {
 
 	Collections *typeutil.ConcurrentMap[UniqueID, *CollectionInfo] // collection id to collection info
 
+	FreezeGate NoRawDataFreezeGate
+
 	SegMu    lock.RWMutex
 	Segments *SegmentsInfo // segment id to segment info
 
