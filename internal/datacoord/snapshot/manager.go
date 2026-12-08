@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -838,7 +839,6 @@ func (sm *Manager) RestoreExternalSnapshot(
 		resolved.ForeignCM,
 		snapshotS3Location,
 		true,
-		resolved.ForeignStorageConfig,
 	)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read external snapshot data")
@@ -907,7 +907,8 @@ func (sm *Manager) finishRestoreSnapshot(
 			return 0, merr.Wrap(err, "failed to fingerprint external snapshot")
 		}
 	}
-	collectionID, err := sm.RestoreCollection(ctx, snapshotData, targetCollectionName, targetDbName)
+	createCtx := contextutil.WithLocalSnapshotRestore(ctx, !external)
+	collectionID, err := sm.RestoreCollection(createCtx, snapshotData, targetCollectionName, targetDbName)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to restore collection")
 	}
@@ -1339,7 +1340,6 @@ func (sm *Manager) restoreData(
 			resolved.ForeignCM,
 			snapshotS3Location,
 			true,
-			resolved.ForeignStorageConfig,
 		)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)

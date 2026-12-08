@@ -183,10 +183,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                  bool any_type,
                  bool is_array) const override;
 
-    std::string
-    GetJsonFlatIndexNestedPath(FieldId field_id,
-                               std::string_view query_path) const override;
-
     bool
     Contain(const PkType& pk) const override;
 
@@ -577,6 +573,18 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const int64_t* seg_offsets,
         int64_t count,
         const std::vector<std::string>& dynamic_field_names) const;
+
+    void
+    bulk_subscript_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        DataType data_type,
+        const int64_t* seg_offsets,
+        int64_t count,
+        void* data,
+        TargetBitmap& valid_map,
+        bool small_int_raw_type) const;
 
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
@@ -1394,6 +1402,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                  const FieldMeta& field_meta,
                  const int64_t* seg_offsets,
                  int64_t count) const;
+
+    cachinglayer::PinWrapper<const index::IndexBase*>
+    PinScalarValueIndexFromState(const PublishedSegmentState& state,
+                                 milvus::OpContext* op_ctx,
+                                 FieldId field_id) const;
 
     // State-parameterized twins of get_raw_data / get_vector / get_emb_list
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to
@@ -2414,6 +2427,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                       const SegmentLoadInfo& load_info,
                                       const std::string& struct_name) {
         CheckStructProviderNotDropped(schema, load_info, struct_name, 0);
+    }
+
+    // Holds the shared side of mutex_, as Search and Retrieve do.
+    std::shared_lock<std::shared_mutex>
+    TestAcquireSharedLock() const {
+        return std::shared_lock<std::shared_mutex>(mutex_);
     }
 
     bool

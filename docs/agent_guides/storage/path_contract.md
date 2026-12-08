@@ -35,6 +35,14 @@ Explore is a separate layout: local temporary manifests live under
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
 
+## Index encryption metadata
+
+New packed scalar index builds record the concrete writer encryption mode in
+index task results and catalog metadata. Load admission uses that persisted fact
+without reading index files. Snapshots and copy/restore preserve the state.
+Historical, non-packed and empty builds retain unknown state and the existing
+plugin-based fallback; file-aware loading still uses the actual file marker.
+
 ## Ordinary import source overrides
 
 Ordinary imports with `storage.*` options use an independent S3-compatible
@@ -145,3 +153,64 @@ fingerprint.
 
 Source review and unit tests do not replace a real version-to-version upgrade
 test. Report which versions, layouts, and failure cases were actually exercised.
+
+## Snapshot export and Restore paths
+
+The [distributed execution design](../../design-docs/design_docs/20260923-snapshot-export-datanode.md)
+owns scheduling, inventory, concurrency, statistics, publication and recovery.
+The [external snapshot design](../../design-docs/design_docs/20260609-external-snapshot-export-restore.md)
+owns bundle layouts, credentials and relocation.
+
+- All Export ranges share their UUID-namespaced `<job-root>`.
+  Lost ranges retry with fresh task IDs in the same root. Pinned immutable
+  inputs and equivalent decoded Avro records make late/repeated writes safe
+  under complete-object writes. V6 OCF sync markers may differ across retries;
+  worker cleanup never deletes these target objects.
+- Source keys are complete keys. Preserve native relative data/LOB layout when
+  copying pinned native manifests unchanged. Reject mappings that change it.
+  V6 Avro OCF records explicit target paths; top-level metadata relocates native
+  entry points. Relocating self-contained bundles rebases their root; referenced
+  snapshots retain original paths.
+- Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
+  PB delta/stats/BM25 supplements, never a segment-directory walk. Export and
+  Restore select vector/scalar index artifacts from Avro IndexFiles alone
+  (including an empty inventory). Missing references/read failures fail closed;
+  they do not enable LIST fallback.
+- Validate raw external URI ownership before key deduplication. Destination
+  keys remain literal. Per-segment source/destination conflicts fail before that
+  segment writes; there is no task/job-wide preparation barrier.
+- Shared immutable LOBs may be copied repeatedly. Restore task cleanup excludes
+  the actual target partition's `lobs/` namespace; coordinator cleanup prefixes
+  stay segment/index-owned. Reference-aware LOB GC owns orphan reclamation under
+  its safety window. Disabling it can retain orphan LOBs.
+- Export worker removal never deletes copied objects. Failed/abandoned attempt
+  prefixes are not reclaimed by generic orphan GC.
+
+## Analyzer and file resource sources
+
+New file-resource registrations use `common.fileResource.allowedPath` as their
+source boundary. Remote keys remain complete keys, defaulting to
+`<storage-root>/file_resource`; local sources default to
+`<localStorage.path>/file_resource`. Local relative paths resolve to absolute
+paths before registration is persisted. Admission rejects out-of-range paths
+before backend probes and bounds actual reads as well as size metadata.
+Registered resource downloads retain their recorded path across operator policy
+changes and remain bounded by the object's reported size, with atomic cache
+publication only after a complete download.
+
+New analyzer local dictionaries use `function.analyzer.local_resource_path`
+(default `<localStorage.path>/analyzer`) and `function.analyzer.max_dict_size`.
+Request-selected TLS files use the separate generic `tls.allowedPath`
+(default `<localStorage.path>/tls`) and a fixed 1 MiB admission limit per file.
+New relative dictionary/TLS paths are resolved in the schema before validation
+and WAL publication. Existing schema restoration uses the recorded definition
+without applying the current directory/size policy. Legacy relative paths retain
+their process-working-directory meaning. Inline requests and changed definitions
+always pass current admission. Error redaction applies to both paths.
+
+These are admission rules, not immutable content snapshots. Operators must retain
+admitted files and protect them from replacement; changing policy does not revoke
+existing definitions. Source directories and TLS credentials must remain separate
+from disposable caches and from each other. CDC replays recorded schema and
+resource paths through existing WAL messages, so corresponding files must be
+provisioned on every cluster.

@@ -387,6 +387,7 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
     }
     if (all_null_nullable || empty_emb_list_state.has_value()) {
         ImportValidData(index_, load_options);
+        NormalizeEmptyEmbListOffsets(empty_emb_list_offsets_);
     }
 }
 
@@ -724,8 +725,15 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     if (id_map_only_build.enabled) {
         SetDim(ResolveDatasetOrConfigDim<T>(
             dataset, build_config, "build metadata-only disk index"));
+        auto stat = index_.Build(dataset, build_config, true, build_options);
+        if (stat != knowhere::Status::success) {
+            ThrowInfo(ErrorCode::IndexBuildError,
+                      "failed to build metadata-only disk id map, {}",
+                      KnowhereStatusString(stat));
+        }
         if (id_map_only_build.empty_embedding_list) {
-            empty_emb_list_offsets_ = {0};
+            empty_emb_list_offsets_.assign(
+                static_cast<size_t>(GetValidCount()) + 1, 0);
             auto empty_offsets_path =
                 local_index_path_prefix + "/" + EMPTY_EMB_LIST_OFFSET_KEY;
             WriteDiskEmptyEmbListOffsets(local_chunk_manager,
@@ -733,12 +741,6 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
                                          GetDim(),
                                          empty_emb_list_offsets_);
             file_manager_->AddFileOrThrow(empty_offsets_path);
-        }
-        auto stat = index_.Build(dataset, build_config, true, build_options);
-        if (stat != knowhere::Status::success) {
-            ThrowInfo(ErrorCode::IndexBuildError,
-                      "failed to build metadata-only disk id map, {}",
-                      KnowhereStatusString(stat));
         }
         auto valid_data_path = local_index_path_prefix + "/" + VALID_DATA_KEY;
         WriteDiskValidData(local_chunk_manager, valid_data_path, index_);

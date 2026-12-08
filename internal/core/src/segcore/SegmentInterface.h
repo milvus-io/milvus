@@ -38,6 +38,7 @@
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
+#include "common/FieldData.h"
 #include "common/FieldMeta.h"
 #include "common/Geometry.h"
 #include "common/Json.h"
@@ -302,18 +303,6 @@ class SegmentInterface {
                  bool any_type,
                  bool is_array) const {
         return {};
-    }
-
-    // Returns the nested path of the JsonFlatIndex that would match
-    // query_path for field_id, or empty string if no JsonFlatIndex covers
-    // this path. Reads segment-level JSON index metadata directly -- does
-    // NOT pin the index cell. Used by expression DetermineExecPath() to
-    // check path compatibility without triggering a tiered-storage cold
-    // fetch when the decision is going to be RawData anyway.
-    virtual std::string
-    GetJsonFlatIndexNestedPath(FieldId field_id,
-                               std::string_view query_path) const {
-        return "";
     }
 
     virtual std::vector<PinWrapper<const index::IndexBase*>>
@@ -683,7 +672,7 @@ class SegmentInternalInterface : public SegmentInterface {
         return true;
     }
 
-    // JSON indexes (JsonFlatIndex + JSON-cast scalar) live in a separate
+    // Typed JSON-path indexes live in a separate
     // per-segment container from the scalar/vector/binlog index bitsets, so
     // they are checked via this dedicated API rather than widening HasIndex().
     // Default returns false for segment types that never build JSON indexes
@@ -1082,6 +1071,20 @@ BulkSubscriptWithSnapshot(
     const int64_t* seg_offsets,
     int64_t count,
     const std::vector<std::string>* dynamic_field_names = nullptr);
+
+// Typed scalar projection for ProjectNode: primitive and STRING/VARCHAR/TEXT
+// fields, including TIMESTAMPTZ, using native widths. JSON, GEOMETRY and ARRAY
+// are unsupported. A null snapshot reads live state.
+FieldDataPtr
+BulkSubscriptWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    DataType data_type,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view);
 
 }  // namespace milvus::segcore
 

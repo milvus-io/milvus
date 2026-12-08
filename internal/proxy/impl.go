@@ -2725,7 +2725,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 		metrics.SearchLabel,
 		request.GetDbName(),
 		request.GetCollectionName(),
-	).Add(float64(request.GetNq()))
+	).Add(float64(searchRequestNq(request)))
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.SearchResults{
@@ -4821,7 +4821,7 @@ func convertToV1GetImportResponse(rsp *internalpb.GetImportProgressResponse) *mi
 		switch state {
 		case internalpb.ImportJobState_Pending:
 			return commonpb.ImportState_ImportPending
-		case internalpb.ImportJobState_Importing:
+		case internalpb.ImportJobState_Importing, internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
 			return commonpb.ImportState_ImportStarted
 		case internalpb.ImportJobState_Completed:
 			return commonpb.ImportState_ImportCompleted
@@ -6296,11 +6296,26 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 	mlog.Info(ctx, rpcReceived(method))
 
 	nodeID := paramtable.GetStringNodeID()
+	resp, err := node.getImportJobSnapshot(ctx, req)
+	metrics.ProxyReqLatency.WithLabelValues(nodeID, method).Observe(float64(tr.ElapseSpan().Milliseconds()))
+	if err != nil || !merr.Ok(resp.GetStatus()) || authorizationDisabled() {
+		return resp, err
+	}
+	resource, err := node.authorizedImportJobResource(ctx, resp.GetCollectionId())
+	if err != nil {
+		return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
+	}
+	if resource != nil {
+		resp.CollectionName = resource.collectionName
+	}
+	return resp, nil
+}
+
+func (node *Proxy) getImportJobSnapshot(ctx context.Context, req *internalpb.GetImportProgressRequest) (*internalpb.GetImportProgressResponse, error) {
 	resp, err := node.mixCoord.GetImportProgress(ctx, req)
 	if resp.GetStatus().GetCode() != 0 || err != nil {
-		mlog.Warn(context.TODO(), "get import progress failed", mlog.String("reason", resp.GetStatus().GetReason()), mlog.Err(err))
+		mlog.Warn(ctx, "get import progress failed", mlog.String("reason", resp.GetStatus().GetReason()), mlog.Err(err))
 	}
-	metrics.ProxyReqLatency.WithLabelValues(nodeID, method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	if err != nil {
 		return nil, err
 	}
@@ -6311,20 +6326,6 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 			err = importPrivilegeDenied()
 		}
 		return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-	}
-	if !authorizationDisabled() {
-		subject, err := importSubject(ctx)
-		if err != nil {
-			return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-		}
-		resource, err := node.resolveImportResource(ctx, resp.GetCollectionId())
-		if err == nil {
-			err = node.authorizeImportResource(ctx, resp.GetCollectionId(), resource, subject)
-		}
-		if err != nil {
-			return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
-		}
-		resp.CollectionName = resource.collectionName
 	}
 	return resp, nil
 }
@@ -6378,11 +6379,17 @@ func (node *Proxy) CommitImport(ctx context.Context, req *datapb.CommitImportReq
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
+	if err := node.authorizeImportMutation(ctx, req.GetJobId()); err != nil {
+		return merr.Status(err), nil
+	}
 	return node.mixCoord.CommitImport(ctx, req)
 }
 
 func (node *Proxy) AbortImport(ctx context.Context, req *datapb.AbortImportRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return merr.Status(err), nil
+	}
+	if err := node.authorizeImportMutation(ctx, req.GetJobId()); err != nil {
 		return merr.Status(err), nil
 	}
 	return node.mixCoord.AbortImport(ctx, req)

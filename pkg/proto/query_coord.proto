@@ -479,6 +479,8 @@ message FieldIndexInfo {
     int64 index_store_version = 12 [deprecated = true];
     int32 current_scalar_index_version = 13;
     index.IndexStorePathVersion index_store_path_version = 14;
+    // Field 15 is reserved for has_artifact on master.
+    index.IndexEncryptionState encryption_state = 16;
 }
 
 message JsonStatsInfo {
@@ -769,6 +771,8 @@ message SegmentVersionInfo {
     // optional so QueryCoord can distinguish "not reported" (old QueryNode)
     // from an explicit zero value during a mixed-version rollout.
     optional int32 data_version = 13;
+    // Absent on older QueryNodes. Zero is a reported row count.
+    optional int64 num_rows = 14;
 }
 
 message ChannelVersionInfo {
@@ -1130,11 +1134,15 @@ message AnalyzerInfo{
     string params = 1;
     string field = 2;
     string name = 3;
+    // Set by RootCoord for an unchanged definition from the stored schema.
+    bool previously_admitted = 4;
 }
 
 message ValidateAnalyzerRequest{
     common.MsgBase base = 1;
     repeated AnalyzerInfo analyzer_infos = 2;
+    // Recorded names and IDs available to previously admitted definitions.
+    repeated internal.FileResourceInfo admitted_resources = 3;
 }
 
 message ValidateAnalyzerResponse{

@@ -140,6 +140,9 @@ class StringIndexSort : public StringIndex {
     std::optional<std::string>
     Reverse_Lookup(size_t offset) const override;
 
+    bool
+    Reverse_Lookup(size_t offset, std::string& output) const override;
+
     int64_t
     Size() override;
 
@@ -255,6 +258,14 @@ class StringIndexSortImpl {
                    const int32_t* idx_to_offsets_ptr,
                    size_t idx_to_offsets_size) const = 0;
 
+    virtual bool
+    Reverse_Lookup(size_t offset,
+                   size_t total_num_rows,
+                   const TargetBitmap& valid_bitset,
+                   const int32_t* idx_to_offsets_ptr,
+                   size_t idx_to_offsets_size,
+                   std::string& output) const = 0;
+
     virtual int64_t
     Size() = 0;
 
@@ -350,6 +361,14 @@ class StringIndexSortMemoryImpl : public StringIndexSortImpl {
                    const TargetBitmap& valid_bitset,
                    const int32_t* idx_to_offsets_ptr,
                    size_t idx_to_offsets_size) const override;
+
+    bool
+    Reverse_Lookup(size_t offset,
+                   size_t total_num_rows,
+                   const TargetBitmap& valid_bitset,
+                   const int32_t* idx_to_offsets_ptr,
+                   size_t idx_to_offsets_size,
+                   std::string& output) const override;
 
     int64_t
     Size() override;
@@ -506,6 +525,14 @@ class StringIndexSortMmapImpl : public StringIndexSortImpl {
                    const TargetBitmap& valid_bitset,
                    const int32_t* idx_to_offsets_ptr,
                    size_t idx_to_offsets_size) const override;
+
+    bool
+    Reverse_Lookup(size_t offset,
+                   size_t total_num_rows,
+                   const TargetBitmap& valid_bitset,
+                   const int32_t* idx_to_offsets_ptr,
+                   size_t idx_to_offsets_size,
+                   std::string& output) const override;
 
     int64_t
     Size() override;

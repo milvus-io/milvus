@@ -18,7 +18,9 @@
 #include "common/CDataType.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "index/IndexFactory.h"
 #include "index/Meta.h"
+#include "index/TextMatchIndex.h"
 #include "index/Utils.h"
 #include "storage/Util.h"
 #include "indexbuilder/IndexFactory.h"
@@ -194,6 +196,79 @@ TEST(ScalarIndexCreatorTest, CreateTextMatchIndexForTextField) {
         milvus::indexbuilder::IndexFactory::GetInstance().CreateIndex(
             milvus::DataType::TEXT, config, ctx);
     ASSERT_NE(creator, nullptr);
+}
+
+TEST(ScalarIndexCreatorTest, CreateTextMatchIndexForStructVarCharSubField) {
+    auto storage_config = get_default_local_storage_config();
+    auto chunk_manager = milvus::storage::CreateChunkManager(storage_config);
+    auto fs = milvus::storage::InitArrowFileSystem(storage_config);
+
+    milvus::storage::FieldDataMeta field_meta{1, 2, 3, 104};
+    field_meta.field_schema.set_data_type(
+        milvus::proto::schema::DataType::Array);
+    field_meta.field_schema.set_element_type(
+        milvus::proto::schema::DataType::VarChar);
+    field_meta.field_schema.set_element_nullable(true);
+    field_meta.field_schema.set_fieldid(104);
+    field_meta.field_schema.set_name("reviews[body]");
+    auto* enable_analyzer = field_meta.field_schema.add_type_params();
+    enable_analyzer->set_key("enable_analyzer");
+    enable_analyzer->set_value("true");
+    auto* enable_match = field_meta.field_schema.add_type_params();
+    enable_match->set_key("enable_match");
+    enable_match->set_value("true");
+    auto* array_text_match = field_meta.field_schema.add_type_params();
+    array_text_match->set_key("__array_text_match__");
+    array_text_match->set_value("true");
+    auto* analyzer_params = field_meta.field_schema.add_type_params();
+    analyzer_params->set_key("analyzer_params");
+    analyzer_params->set_value(R"({"tokenizer":"standard"})");
+
+    milvus::storage::IndexMeta index_meta{3, 104, 1001, 0};
+    milvus::storage::FileManagerContext ctx(
+        field_meta, index_meta, chunk_manager, fs);
+
+    milvus::index::CreateIndexInfo index_info{};
+    index_info.field_type = milvus::DataType::ARRAY;
+    index_info.index_type = milvus::index::INVERTED_INDEX_TYPE;
+    index_info.field_name = "reviews[body]";
+    index_info.scalar_index_engine_version = 3;
+    index_info.tantivy_index_version =
+        milvus::index::TANTIVY_INDEX_LATEST_VERSION;
+    index_info.is_text_match = true;
+
+    auto text_index =
+        milvus::index::IndexFactory::GetInstance().CreateIndex(index_info, ctx);
+    ASSERT_NE(text_index, nullptr);
+    EXPECT_NE(dynamic_cast<milvus::index::TextMatchIndex*>(text_index.get()),
+              nullptr);
+
+    index_info.is_text_match = false;
+    auto inverted_index =
+        milvus::index::IndexFactory::GetInstance().CreateIndex(index_info, ctx);
+    ASSERT_NE(inverted_index, nullptr);
+    EXPECT_EQ(
+        dynamic_cast<milvus::index::TextMatchIndex*>(inverted_index.get()),
+        nullptr);
+
+    milvus::Config config;
+    config[milvus::index::INDEX_TYPE] = milvus::index::INVERTED_INDEX_TYPE;
+    config["is_text_match"] = "true";
+    config[milvus::index::SCALAR_INDEX_ENGINE_VERSION] = 3;
+    config[milvus::index::TANTIVY_INDEX_VERSION] =
+        milvus::index::TANTIVY_INDEX_LATEST_VERSION;
+
+    auto creator =
+        milvus::indexbuilder::IndexFactory::GetInstance().CreateIndex(
+            milvus::DataType::ARRAY, config, ctx);
+    ASSERT_NE(creator, nullptr);
+
+    milvus::Config bool_config = config;
+    bool_config["is_text_match"] = true;
+    auto bool_creator =
+        milvus::indexbuilder::IndexFactory::GetInstance().CreateIndex(
+            milvus::DataType::ARRAY, bool_config, ctx);
+    ASSERT_NE(bool_creator, nullptr);
 }
 
 TEST(ScalarIndexCreatorTest, EmptyNestedIndexBuildSkipsPersistence) {

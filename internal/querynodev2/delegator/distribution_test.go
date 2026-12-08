@@ -24,6 +24,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -729,7 +730,7 @@ func (s *DistributionSuite) TestMarkOfflineSegments() {
 			s.dist.leaderViewUpdatedCallback = func(channel string) {
 				notifiedChannels = append(notifiedChannels, channel)
 			}
-			s.dist.MarkOfflineSegments(tc.offlines...)
+			s.dist.MarkOfflineSegments(1, tc.offlines)
 			s.Equal(tc.serviceable, s.dist.Serviceable())
 			if tc.notify {
 				s.Equal([]string{s.dist.channelName}, notifiedChannels)
@@ -1043,7 +1044,7 @@ func TestDistribution_MarkOfflineSegments(t *testing.T) {
 	}
 
 	// Mark segments offline
-	dist.MarkOfflineSegments(1, 2)
+	dist.MarkOfflineSegments(100, []int64{1, 2})
 
 	// Verify the changes
 	assert.True(t, dist.sealedSegments[1].Offline)
@@ -2068,4 +2069,136 @@ func TestDistribution_SealedSegmentExistsOnNode(t *testing.T) {
 		assert.False(t, dist.SealedSegmentExistsOnNode(100, 1))
 		assert.True(t, dist.SealedSegmentExistsOnNode(100, 2))
 	})
+}
+
+func TestPinReadableSegmentsOfflinePartitions(t *testing.T) {
+	paramtable.Init()
+	counts := map[int64]int64{1: 90, 2: 10, 3: 890, 4: 10, 5: 1}
+	dist := NewDistribution("offline-partitions", NewChannelQueryView(nil, counts, []int64{10, 20, 30}, 1))
+	defer dist.Close()
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 1, NodeID: 1, PartitionID: 10},
+		SegmentEntry{SegmentID: 2, NodeID: 2, PartitionID: 10},
+		SegmentEntry{SegmentID: 3, NodeID: 1, PartitionID: 20},
+		SegmentEntry{SegmentID: 4, NodeID: 2, PartitionID: 20},
+	)
+	dist.MarkOfflineSegments(2, 4)
+	for _, tc := range []struct {
+		name       string
+		partitions []int64
+		expected   []SegmentEntry
+	}{
+		{"partition A", []int64{10}, []SegmentEntry{{SegmentID: 2, NodeID: -1, PartitionID: 10}, {SegmentID: 5, NodeID: -1}}},
+		{"partition B", []int64{20}, []SegmentEntry{{SegmentID: 4, NodeID: -1, PartitionID: 20}, {SegmentID: 5, NodeID: -1}}},
+		{"unknown partition retained", []int64{30}, []SegmentEntry{{SegmentID: 5, NodeID: -1}}},
+		{"all partitions", nil, []SegmentEntry{{SegmentID: 2, NodeID: -1, PartitionID: 10}, {SegmentID: 4, NodeID: -1, PartitionID: 20}, {SegmentID: 5, NodeID: -1}}},
+		{"multiple partitions", []int64{10, 20}, []SegmentEntry{{SegmentID: 2, NodeID: -1, PartitionID: 10}, {SegmentID: 4, NodeID: -1, PartitionID: 20}, {SegmentID: 5, NodeID: -1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed, _, rows, version, err := dist.PinReadableSegments(0.8, tc.partitions...)
+			require.NoError(t, err)
+			defer dist.Unpin(version)
+			var offline []SegmentEntry
+			for _, item := range sealed {
+				if item.NodeID == -1 {
+					offline = append(offline, item.Segments...)
+				}
+			}
+			// Compare slices to detect duplicate IDs as well as stale snapshot
+			// entries: every offline segment must come from the unloaded list once.
+			assert.ElementsMatch(t, tc.expected, offline)
+			assert.Equal(t, counts, rows, "pinning still returns channel-wide row counts")
+		})
+	}
+}
+
+func TestPinReadableSegmentsLateTargetPartitions(t *testing.T) {
+	paramtable.Init()
+	counts := map[int64]int64{1: 100, 2: 900}
+	dist := NewDistribution("late-target", NewChannelQueryView(nil, counts, []int64{10, 20}, 1))
+	defer dist.Close()
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, NodeID: 1, PartitionID: 10})
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion: 2, SealedInTarget: []int64{1, 2}, SealedSegmentRowCount: counts,
+	}, []int64{10, 20})
+	dist.AddDistributions(
+		SegmentEntry{SegmentID: 2, NodeID: 2, PartitionID: 20},
+		SegmentEntry{SegmentID: 3, NodeID: 2, PartitionID: 20}, // not in the target
+	)
+	require.True(t, dist.Serviceable())
+	snapshotSealed, snapshotGrowing := dist.current.Load().Peek()
+	for _, ratio := range []float64{0.8, 1} {
+		for _, tc := range []struct {
+			partitions []int64
+			online     []int64
+			unreadable []int64
+		}{
+			{nil, []int64{1}, []int64{2}},
+			{[]int64{10}, []int64{1}, nil},
+			{[]int64{20}, nil, []int64{2}},
+		} {
+			sealed, _, rows, version, err := dist.PinReadableSegments(ratio, tc.partitions...)
+			require.NoError(t, err)
+			var online, unreadable []int64
+			for _, item := range sealed {
+				for _, entry := range item.Segments {
+					if item.NodeID == -1 {
+						unreadable = append(unreadable, entry.SegmentID)
+						assert.Equal(t, int64(20), entry.PartitionID)
+						assert.Nil(t, entry.Candidate)
+					} else {
+						online = append(online, entry.SegmentID)
+					}
+				}
+			}
+			dist.Unpin(version)
+			assert.ElementsMatch(t, tc.online, online)
+			assert.ElementsMatch(t, tc.unreadable, unreadable)
+			assert.Equal(t, counts, rows)
+		}
+	}
+	assert.Empty(t, dist.queryView.unloadedSealedSegments, "pinning must not mutate the shared query view")
+	sealedAfter, growingAfter := dist.current.Load().Peek()
+	assert.Equal(t, snapshotSealed, sealedAfter, "in-place filtering must not mutate the shared snapshot")
+	assert.Equal(t, snapshotGrowing, growingAfter)
+}
+
+func TestFilterSegmentsByPartition(t *testing.T) {
+	sealed := []SnapshotItem{
+		{NodeID: 1, Segments: []SegmentEntry{{SegmentID: 1, PartitionID: 10}, {SegmentID: 2, PartitionID: 20}}},
+		{NodeID: 2, Segments: []SegmentEntry{{SegmentID: 3, PartitionID: 10}}},
+		{NodeID: -1, Segments: []SegmentEntry{{SegmentID: 4}, {SegmentID: 5, PartitionID: 20}}},
+	}
+	growing := []SegmentEntry{{SegmentID: 6, PartitionID: 10}, {SegmentID: 7, PartitionID: 20}}
+	for _, tc := range []struct {
+		name       string
+		partitions []int64
+		sealedIDs  []int64
+		growingIDs []int64
+	}{
+		{"unrestricted", nil, []int64{1, 2, 3, 4, 5}, []int64{6, 7}},
+		{"single partition", []int64{10}, []int64{1, 3, 4}, []int64{6}},
+		{"all partitions", []int64{10, 20}, []int64{1, 2, 3, 4, 5}, []int64{6, 7}},
+		{"multiple restricted", []int64{20, 30}, []int64{2, 4, 5}, []int64{7}},
+		{"unknown retained", []int64{30}, []int64{4}, nil},
+		{"duplicate partitions", []int64{10, 10}, []int64{1, 3, 4}, []int64{6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected, selectedGrowing := filterSegmentsByPartition(sealed, growing, tc.partitions)
+			var ids []int64
+			for _, item := range selected {
+				for _, entry := range item.Segments {
+					ids = append(ids, entry.SegmentID)
+				}
+			}
+			assert.ElementsMatch(t, tc.sealedIDs, ids)
+			assert.ElementsMatch(t, tc.growingIDs, lo.Map(selectedGrowing, func(entry SegmentEntry, _ int) int64 { return entry.SegmentID }))
+			// Pruners replace the outer item and its segment slice. This must
+			// never change the input of another concurrent sub-search.
+			selected[0].Segments = nil
+			selected[0].NodeID = 99
+			assert.Len(t, sealed[0].Segments, 2)
+			assert.EqualValues(t, 1, sealed[0].NodeID)
+		})
+	}
 }

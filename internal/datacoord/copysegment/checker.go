@@ -297,6 +297,16 @@ func (c *Checker) CheckPendingJob(job CopySegmentJob) {
 
 	// Step 3: Split uncovered mappings into groups (max segments per task)
 	maxSegmentsPerTask := Params.DataCoordCfg.MaxSegmentsPerCopyTask.GetAsInt()
+	// lo.Chunk panics on non-positive sizes. Leave the job Pending so a
+	// corrected configuration can resume without allocating duplicate tasks.
+	if maxSegmentsPerTask <= 0 {
+		log.Error(c.ctx, "copy task segment limit must be positive",
+			mlog.String("configKey", Params.DataCoordCfg.MaxSegmentsPerCopyTask.Key),
+			mlog.Int("value", maxSegmentsPerTask))
+		return
+	}
+	// TEXT segments can share partition-level LOBs across these groups.
+	// DataNode failure cleanup excludes them; reference-aware LOB GC owns them.
 	groups := lo.Chunk(pendingMappings, maxSegmentsPerTask)
 
 	// Step 4: Create task for each group
@@ -317,9 +327,9 @@ func (c *Checker) CheckPendingJob(job CopySegmentJob) {
 			TaskId:       taskID,
 			JobId:        job.GetJobId(),
 			CollectionId: job.GetCollectionId(),
-			NodeId:       meta.NullNodeID,                                    // Not assigned yet
-			TaskVersion:  0,                                                  // Initial version
-			TaskSlot:     1,                                                  // Each copy task uses 1 slot
+			NodeId:       meta.NullNodeID, // Not assigned yet
+			TaskVersion:  0,               // Initial version
+			TaskSlot:     Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(),
 			State:        datapb.CopySegmentTaskState_CopySegmentTaskPending, // Initial state
 			Reason:       "",
 			IdMappings:   group, // Lightweight: only source→target segment IDs
@@ -548,6 +558,10 @@ func (c *Checker) FinishJob(job CopySegmentJob, totalRows int64) {
 
 	// Step 4: Record metrics
 	totalDuration := job.GetTR().ElapseSpan()
+	// The in-memory recorder restarts when a persisted job is reloaded.
+	if startTs := job.GetStartTs(); startTs > 0 && startTs <= completeTs {
+		totalDuration = time.Duration(completeTs - startTs)
+	}
 	metrics.CopySegmentJobLatency.Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.ctx, "copy segment job completed",
 		mlog.Int64("totalRows", totalRows),

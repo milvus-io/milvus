@@ -131,6 +131,16 @@ var _ ShardDelegator = (*shardDelegator)(nil)
 // ShardDelegatorOption customizes shard delegator creation.
 type ShardDelegatorOption func(*shardDelegator)
 
+// WithGrowingTombstones protects retired segments before channel replay starts.
+func WithGrowingTombstones(ctx context.Context, allocate func(context.Context) (uint64, error), flushed, dropped []int64) ShardDelegatorOption {
+	return func(sd *shardDelegator) {
+		sd.tombstones.retireTarget(flushed, dropped)
+		if allocate != nil {
+			sd.stopTombstones = sd.tombstones.start(ctx, sd.vchannelName, sd.excludedSegments.cleanInterval, sd.GetTSafe, allocate)
+		}
+	}
+}
+
 // WithInitialIndexMeta seeds the shard requirement from the successful local
 // collection load in WatchDmChannels, before its first worker route is visible.
 func WithInitialIndexMeta(infos []*indexpb.IndexInfo, version int64) ShardDelegatorOption {
@@ -190,6 +200,8 @@ type shardDelegator struct {
 	chunkManager   storage.ChunkManager
 
 	excludedSegments *ExcludedSegments
+	tombstones       growingTombstones
+	stopTombstones   func()
 	// cause growing segment meta has been stored in segmentManager/distribution/excludeSegments
 	// in order to make add/remove growing be atomic, need lock before modify these meta info
 	growingSegmentLock sync.RWMutex
@@ -492,12 +504,27 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		return nil, err
 	}
 
-	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount),
+	// executeSubTasks only evaluates coverage after a task fails. Build the
+	// scoped denominator there so successful searches do not allocate the map.
+	evaluator := func(taskType string, successSegments typeutil.Set[int64], failureSegments []int64, errors []error) (bool, float64) {
+		effectiveSealedRowCount := make(map[int64]int64)
+		for _, item := range sealed {
+			for _, seg := range item.Segments {
+				if cnt, ok := sealedRowCount[seg.SegmentID]; ok {
+					effectiveSealedRowCount[seg.SegmentID] = cnt
+				}
+			}
+		}
+		// Keep required offline/unloaded segments in scope. An empty map rejects
+		// partial results, so a growing-only failure still fails the search.
+		return NewRowCountBasedEvaluator(effectiveSealedRowCount)(taskType, successSegments, failureSegments, errors)
+	}
+	results, err := executeSubTasks(ctx, tasks, evaluator,
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) {
-				sd.markSegmentOffline(req.GetSegmentIDs()...)
+			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 			}
 			return resp, err
 		}, "Search", log)
@@ -707,7 +734,8 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 					searchReq.GetReq().MvccTimestamp = tSafe
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
-				results, err := sd.search(ctx, searchReq, sealed, growing, sealedRowCount)
+				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
 				if err != nil {
 					return nil, err
 				}
@@ -819,8 +847,8 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
+		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return nil, err
 	}, "QueryStream", log)
@@ -920,8 +948,8 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) {
-			sd.markSegmentOffline(req.GetSegmentIDs()...)
+		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
+			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
 		}
 		return resp, err
 	}, "Query", log)
@@ -1048,14 +1076,19 @@ func organizeSubTask[T any](ctx context.Context,
 		// update request
 		req := modify(req, scope, segmentIDs, workerID)
 
-		// for partial search, tolerate some worker are offline
-		worker, err := sd.workerManager.GetWorker(ctx, workerID)
-		if err != nil {
-			log.Warn(ctx, "failed to get worker for sub task",
-				mlog.Int64("nodeID", workerID),
-				mlog.Int64s("segments", segmentIDs),
-				mlog.Err(err),
-			)
+		// Unavailable-segment placeholders have no worker. Looking up node -1
+		// would unnecessarily query the session registry before failing.
+		var worker cluster.Worker
+		if workerID != -1 {
+			var err error
+			worker, err = sd.workerManager.GetWorker(ctx, workerID)
+			if err != nil {
+				log.Warn(ctx, "failed to get worker for sub task",
+					mlog.Int64("nodeID", workerID),
+					mlog.Int64s("segments", segmentIDs),
+					mlog.Err(err),
+				)
+			}
 		}
 
 		result = append(result, subTask[T]{
@@ -1113,7 +1146,12 @@ func executeSubTasks[T any, R interface {
 				} else {
 					segments = []int64{}
 				}
-				err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				if task.targetID == -1 {
+					// Loading or target sync can make these segments readable again.
+					err = merr.WrapErrServiceUnavailableMsg("segments not ready for query: %v", segments[:min(len(segments), 10)])
+				} else {
+					err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segments[:min(len(segments), 10)])
+				}
 			} else {
 				result, err = execute(ctx, task.req, task.worker)
 				if result.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
@@ -1398,16 +1436,14 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	sd.schemaChangeMutex.Lock()
 	defer sd.schemaChangeMutex.Unlock()
 
-	if !segments.ShouldUpdateCollectionSchema(sd.collection, schema, schemaBarrierTs) {
-		mlog.Info(ctx, "delegator skip stale or no-op schema event",
-			mlog.Uint64("schemaVersion", schemaVersion),
-			mlog.Uint64("schemaBarrierTs", schemaBarrierTs),
-		)
-		return sd.updateDelegatorSchemaLocked(ctx)
-	}
-
+	// A load or a sibling shard may have updated our shared collection without
+	// reaching this shard's workers. Each worker checks freshness on receipt.
 	sealed, growing, version := sd.distribution.PinOnlineSegments()
 	defer sd.distribution.Unpin(version)
+
+	// PinOnlineSegments can leave an empty group for an offline sealed worker.
+	// Keep the local streaming worker as a target even when it has no segments.
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 })
 
 	mlog.Info(ctx, "update schema targets...",
 		mlog.Int("sealedNum", len(sealed)),
@@ -1673,6 +1709,9 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 
 // Close closes the delegator.
 func (sd *shardDelegator) Close() {
+	if sd.stopTombstones != nil {
+		sd.stopTombstones()
+	}
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
 	// broadcast to all waitTsafe to quit
