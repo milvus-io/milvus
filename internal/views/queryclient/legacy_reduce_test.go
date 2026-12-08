@@ -13,6 +13,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -142,6 +144,23 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			require.True(t, result.IsRecallEvaluation)
 		})
 	}
+}
+
+func TestFailedDecodeCountsOnlyOnProxy(t *testing.T) {
+	paramtable.Init()
+	inputs := []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}, {SlicedBlob: []byte{0xff}}}
+	search := proxyDecodeCount(t, metrics.SearchLabel)
+	hybrid := proxyDecodeCount(t, metrics.HybridSearchLabel)
+
+	_, err := segments.ReduceSearchOnQueryNode(t.Context(), inputs, reduce.NewReduceSearchResultInfo(1, 1))
+	require.Error(t, err)
+	require.Equal(t, search, proxyDecodeCount(t, metrics.SearchLabel))
+	require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
+
+	_, err = reduceLegacyShardSearch(t.Context(), &internalpb.SearchRequest{Nq: 1, Topk: 1}, inputs)
+	require.Error(t, err)
+	require.Equal(t, search+1, proxyDecodeCount(t, metrics.SearchLabel))
+	require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
 }
 
 func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {

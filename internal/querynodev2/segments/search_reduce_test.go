@@ -84,10 +84,10 @@ func (suite *SearchReduceSuite) TestReduceSearchResultsEmptyInputPreservesNQ() {
 	)
 
 	reduceInfo := reduce.NewReduceSearchResultInfo(nq, topk).WithGroupSize(1)
-	result, err := ReduceSearchResults(context.TODO(), nil, reduceInfo)
+	result, err := ReduceSearchResults(context.TODO(), nil, reduceInfo, "")
 	suite.NoError(err)
 
-	decoded, err := DecodeSearchResults(context.TODO(), []*internalpb.SearchResults{result})
+	decoded, err := DecodeSearchResults(context.TODO(), []*internalpb.SearchResults{result}, "")
 	suite.NoError(err)
 	suite.Require().Len(decoded, 1)
 	suite.Equal(int64(nq), decoded[0].GetNumQueries())

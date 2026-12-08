@@ -2,12 +2,14 @@ package dql
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -849,7 +851,10 @@ func decodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "decodeSearchResults")
 	defer sp.End()
 	tr := timerecord.NewTimeRecorder("decodeSearchResults")
-	decode := reduce.ProxySearchResultDecoder(isHybrid, resource.UnmarshalSearchResultData)
+	queryType := metrics.SearchLabel
+	if isHybrid {
+		queryType = metrics.HybridSearchLabel
+	}
 	results := make([]*schemapb.SearchResultData, 0)
 	for _, partialSearchResult := range searchResults {
 		if partialSearchResult.ResultData != nil {
@@ -858,7 +863,10 @@ func decodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 		} else if partialSearchResult.SlicedBlob != nil {
 			var partialResultData schemapb.SearchResultData
 			// Decode with the configured fast or standard protobuf decoder.
-			err := decode(partialSearchResult.SlicedBlob, &partialResultData)
+			start := time.Now()
+			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
+			elapsed := time.Since(start)
+			metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), queryType).Observe(float64(elapsed) / float64(time.Millisecond))
 			if err != nil {
 				return nil, err
 			}

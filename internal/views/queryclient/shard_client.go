@@ -23,10 +23,10 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -247,9 +247,11 @@ func (s *shardViewQueryClient) SearchStreams(
 	request.setupCtx, request.registerCancel = nil, nil
 	req = &request
 
+	queryType := metrics.SearchLabel
 	requests := []*internalpb.SearchRequest{req.Req}
 	var err error
 	if req.Req.GetIsAdvanced() {
+		queryType = metrics.HybridSearchLabel
 		requests, err = viewquery.BuildSubSearchRequests(req.Req)
 		if err != nil {
 			return nil, nil, err
@@ -370,11 +372,10 @@ func (s *shardViewQueryClient) SearchStreams(
 			},
 		})
 		streams := make([]searchreducestream.ReduceStream, 0, len(requests))
-		decode := reduce.ProxySearchResultDecoder(req.Req.GetIsAdvanced(), fastpb.UnmarshalSearchResultData)
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
-				reducedStream, err = searchreducestream.NewShardReduceStreamWithDecoder(request, children[index], chunkBytes, decode)
+				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes, queryType)
 			}
 			if err != nil {
 				cancelWorkers()

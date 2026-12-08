@@ -131,7 +131,7 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 							require.NoError(t, err)
 							require.Len(t, decoded, 1)
 							batchShards = append(batchShards, decoded[0])
-							stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes)
+							stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes, "")
 							require.NoError(t, err)
 							shardStreams = append(shardStreams, stream)
 						}
@@ -336,7 +336,7 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 										}
 										workers[worker] = leaf
 									}
-									children[channel], err = searchreducestream.NewShardReduceStream(request, workers, 20)
+									children[channel], err = searchreducestream.NewShardReduceStream(request, workers, 20, "")
 									s.Require().NoError(err)
 								}
 								batch[index], err = reduceSearchResultDataNoGroupBy(context.Background(), data, nq, 4, metric, schemapb.DataType_Int64, request.GetOffset(), scoreRewrittenAt(rewritten, index))
