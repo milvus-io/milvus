@@ -93,4 +93,22 @@ func TestCompleteVectorIndexMetadataRequiresEveryField(t *testing.T) {
 	response.SegmentInfo[31].IndexInfos = append(response.SegmentInfo[31].IndexInfos,
 		&indexpb.IndexFilePathInfo{SegmentID: 31, FieldID: 102})
 	require.False(t, completeVectorIndexMetadata(response, segments, vectorFieldIDs))
+
+	// StorageV3 artifact-free indexes retire from GetIndexInfos and remain in SegmentInfo.IndexSummaries.
+	v3Segments := []*datapb.SegmentInfo{{
+		ID: 31,
+		IndexSummaries: []*datapb.SegmentIndexSummary{
+			{FieldId: 101, BuildId: 501, HasArtifact: false},
+			{FieldId: 102, BuildId: 502, HasArtifact: false},
+		},
+	}}
+	emptyResp := &indexpb.GetIndexInfoResponse{SegmentInfo: map[int64]*indexpb.SegmentInfo{
+		31: {SegmentID: 31},
+	}}
+	require.True(t, completeVectorIndexMetadata(emptyResp, v3Segments, vectorFieldIDs))
+	// Overlapping catalog + summary for the same BuildID counts once.
+	overlapResp := &indexpb.GetIndexInfoResponse{SegmentInfo: map[int64]*indexpb.SegmentInfo{
+		31: {SegmentID: 31, IndexInfos: []*indexpb.IndexFilePathInfo{{SegmentID: 31, FieldID: 101, BuildID: 501}}},
+	}}
+	require.True(t, completeVectorIndexMetadata(overlapResp, v3Segments, vectorFieldIDs))
 }

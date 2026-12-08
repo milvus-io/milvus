@@ -134,8 +134,10 @@ func (s *rawDataSuite) createRawVectorIndexes(ctx context.Context, collection st
 
 func (s *rawDataSuite) assertNoPhysicalVectorIndex(ctx context.Context, segments []*datapb.SegmentInfo, schema *schemapb.CollectionSchema) {
 	ids := make([]int64, 0, len(segments))
+	idSet := make(map[int64]struct{}, len(segments))
 	for _, segment := range segments {
 		ids = append(ids, segment.GetID())
+		idSet[segment.GetID()] = struct{}{}
 	}
 	vectorIDs := make(map[int64]struct{})
 	fields := append([]*schemapb.FieldSchema(nil), schema.GetFields()...)
@@ -154,11 +156,24 @@ func (s *rawDataSuite) assertNoPhysicalVectorIndex(ctx context.Context, segments
 	for {
 		response, err := s.Cluster.MixCoordClient.GetIndexInfos(ctx, &indexpb.GetIndexInfoRequest{CollectionID: segments[0].GetCollectionID(), SegmentIDs: ids})
 		s.Require().NoError(merr.CheckRPCCall(response, err))
-		if completeVectorIndexMetadata(response, segments, vectorIDs) {
-			for _, segment := range segments {
+		liveAll, err := s.Cluster.ShowSegmentsWithDB(s.dbName, schema.GetName())
+		s.Require().NoError(err)
+		live := make([]*datapb.SegmentInfo, 0, len(segments))
+		for _, segment := range liveAll {
+			if _, ok := idSet[segment.GetID()]; ok {
+				live = append(live, segment)
+			}
+		}
+		if len(live) == len(segments) && completeVectorIndexMetadata(response, live, vectorIDs) {
+			for _, segment := range live {
 				for _, info := range response.GetSegmentInfo()[segment.GetID()].GetIndexInfos() {
 					if _, ok := vectorIDs[info.GetFieldID()]; ok {
 						s.Require().Empty(info.GetIndexFilePaths(), "raw vector segment %d has a physical index", segment.GetID())
+					}
+				}
+				for _, summary := range segment.GetIndexSummaries() {
+					if _, ok := vectorIDs[summary.GetFieldId()]; ok {
+						s.Require().False(summary.GetHasArtifact(), "raw vector segment %d has a physical index summary", segment.GetID())
 					}
 				}
 			}
@@ -178,10 +193,27 @@ func completeVectorIndexMetadata(response *indexpb.GetIndexInfoResponse, segment
 	}
 	for _, segment := range segments {
 		seen := make(map[int64]int, len(vectorFieldIDs))
-		for _, info := range response.GetSegmentInfo()[segment.GetID()].GetIndexInfos() {
-			if _, target := vectorFieldIDs[info.GetFieldID()]; target {
-				seen[info.GetFieldID()]++
+		seenBuilds := make(map[int64]map[int64]struct{}, len(vectorFieldIDs))
+		record := func(fieldID, buildID int64) {
+			if _, target := vectorFieldIDs[fieldID]; !target {
+				return
 			}
+			if buildID > 0 {
+				if seenBuilds[fieldID] == nil {
+					seenBuilds[fieldID] = make(map[int64]struct{})
+				}
+				if _, dup := seenBuilds[fieldID][buildID]; dup {
+					return
+				}
+				seenBuilds[fieldID][buildID] = struct{}{}
+			}
+			seen[fieldID]++
+		}
+		for _, info := range response.GetSegmentInfo()[segment.GetID()].GetIndexInfos() {
+			record(info.GetFieldID(), info.GetBuildID())
+		}
+		for _, summary := range segment.GetIndexSummaries() {
+			record(summary.GetFieldId(), summary.GetBuildId())
 		}
 		for fieldID := range vectorFieldIDs {
 			if seen[fieldID] != 1 {
