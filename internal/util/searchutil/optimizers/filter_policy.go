@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -45,7 +46,13 @@ func ResolveSearchFilterStrategy(
 	queryHook QueryHook,
 	indexType string,
 ) (bool, error) {
-	if req == nil || req.GetReq() == nil || len(req.GetReq().GetSerializedExprPlan()) == 0 {
+	if req == nil || req.GetReq() == nil {
+		return false, nil
+	}
+	if req.GetReq().GetIsAdvanced() {
+		return false, SanitizeSearchRequestInternalParams(req.GetReq())
+	}
+	if len(req.GetReq().GetSerializedExprPlan()) == 0 {
 		return false, nil
 	}
 	var plan planpb.PlanNode
@@ -64,7 +71,12 @@ func ResolveSearchFilterStrategy(
 
 	explicitHint := extractExplicitHint(queryInfo, params)
 	if explicitHint == innerIterativeHint {
-		if hadInternal {
+		needUpdate := hadInternal
+		if queryInfo.GetHints() != innerIterativeHint {
+			queryInfo.Hints = innerIterativeHint
+			needUpdate = true
+		}
+		if needUpdate {
 			return true, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 		}
 		return true, nil
@@ -200,4 +212,84 @@ func extractExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.Raw
 		}
 	}
 	return ""
+}
+
+func isExplicitInnerIterative(queryInfo *planpb.QueryInfo) bool {
+	if queryInfo == nil {
+		return false
+	}
+	if queryInfo.GetHints() == innerIterativeHint {
+		return true
+	}
+	raw := queryInfo.GetSearchParams()
+	if raw == "" {
+		return false
+	}
+	var params map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &params) != nil {
+		return false
+	}
+	return extractExplicitHint(queryInfo, params) == innerIterativeHint
+}
+
+// SanitizeSearchRequestInternalParams strips reserved internal __auto_iterative_*
+// keys from a search request (including every SubSearchRequest of a HybridSearch).
+func SanitizeSearchRequestInternalParams(req *internalpb.SearchRequest) error {
+	if req == nil {
+		return nil
+	}
+	if req.GetIsAdvanced() {
+		for _, sub := range req.GetSubReqs() {
+			if sub == nil || len(sub.GetSerializedExprPlan()) == 0 {
+				continue
+			}
+			sanitized, changed, err := sanitizeSerializedPlanBytes(sub.GetSerializedExprPlan())
+			if err != nil {
+				return err
+			}
+			if changed {
+				sub.SerializedExprPlan = sanitized
+			}
+		}
+		return nil
+	}
+	if len(req.GetSerializedExprPlan()) == 0 {
+		return nil
+	}
+	sanitized, changed, err := sanitizeSerializedPlanBytes(req.GetSerializedExprPlan())
+	if err != nil {
+		return err
+	}
+	if changed {
+		req.SerializedExprPlan = sanitized
+	}
+	return nil
+}
+
+func sanitizeSerializedPlanBytes(serialized []byte) ([]byte, bool, error) {
+	var plan planpb.PlanNode
+	if proto.Unmarshal(serialized, &plan) != nil {
+		return serialized, false, nil
+	}
+	queryInfo := plan.GetVectorAnns().GetQueryInfo()
+	if queryInfo == nil {
+		return serialized, false, nil
+	}
+	params, hadInternal, err := decodeSanitizedSearchParams(queryInfo.GetSearchParams())
+	if err != nil {
+		return nil, false, err
+	}
+	if !hadInternal {
+		return serialized, false, nil
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return nil, false, err
+	}
+	queryInfo.SearchParams = string(encoded)
+	updated, err := proto.Marshal(&plan)
+	if err != nil {
+		return nil, false, merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
+	}
+	return updated, true, nil
 }

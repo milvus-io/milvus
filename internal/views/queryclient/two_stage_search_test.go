@@ -586,4 +586,42 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoIterativeHits(t *testing.T) {
 	require.Equal(t, "HNSW", hook.gotInput.IndexType)
 	require.NotNil(t, hook.gotInput.Anns)
 	require.True(t, hook.runCalled)
+
+	// Nil SearchOptimization or Hybrid IsAdvanced requests skip queryHook and sanitize spoofed flags.
+	spoofedPlan, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"ef":100,"__auto_iterative_filter":true,"__auto_iterative_sample_rows":64}`},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	nilOptResp := twoStageResponse(id)
+	nilOptResp.ClientOptimizeInfo.SearchOptimization = nil
+	nilOptResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{CollectionID: 77, FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan},
+	}
+	nilHook := &testFilterPolicyHook{decision: true}
+	client.queryHook = nilHook
+	require.NoError(t, client.prepareTwoStageSearch(t.Context(), nilOptResp, id, 1, &stage))
+	require.False(t, nilHook.runCalled)
+	var outPlan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(nilOptResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &outPlan))
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
+
+	hybridResp := twoStageResponse(id)
+	hybridResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID: 77,
+			IsAdvanced:   true,
+			SubReqs:      []*internalpb.SubSearchRequest{{FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan}},
+		},
+	}
+	require.NoError(t, client.prepareTwoStageSearch(t.Context(), hybridResp, id, 1, &stage))
+	require.False(t, nilHook.runCalled)
+	require.NoError(t, proto.Unmarshal(hybridResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &outPlan))
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_iterative_")
 }

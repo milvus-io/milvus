@@ -159,9 +159,9 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         if (params["__auto_iterative_sample_rows"].is_number_integer()) {
             const auto sample_rows =
                 params["__auto_iterative_sample_rows"].get<int64_t>();
-            if (sample_rows > 0 &&
-                sample_rows <= std::numeric_limits<int32_t>::max()) {
-                configured_sample_rows = static_cast<int32_t>(sample_rows);
+            if (sample_rows > 0) {
+                configured_sample_rows =
+                    static_cast<int32_t>(std::min<int64_t>(sample_rows, 4096));
             }
         }
         params.erase("__auto_iterative_sample_rows");

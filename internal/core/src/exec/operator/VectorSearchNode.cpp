@@ -35,6 +35,8 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
+#include "index/contracts/query/IVectorReader.h"
+#include "knowhere/comp/index_param.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -204,19 +206,50 @@ PhyVectorSearchNode::GetOutput() {
         ThrowInfo(ErrorCode::InvalidParameter,
                   "deferred filtering requires an offset predicate");
     }
+    auto op_context = query_context_->get_op_context();
     if (predicate != nullptr) {
         auto& sp = search_info_.search_params_;
         const bool for_tuning = sp.contains("for_tuning") &&
                                 sp["for_tuning"].is_boolean() &&
                                 sp["for_tuning"].get<bool>();
-        if (query_context_->deferred_search_multiplier > 1.0 && !for_tuning) {
-            for (const char* key : {"ef", "search_list"}) {
-                if (sp.contains(key) && sp[key].is_number_integer()) {
-                    const auto base = sp[key].get<int64_t>();
-                    if (base > 0) {
-                        sp[key] = static_cast<int64_t>(std::ceil(
-                            static_cast<double>(base) *
-                            query_context_->deferred_search_multiplier));
+        const double mult = query_context_->deferred_search_multiplier;
+        if (std::isfinite(mult) && mult > 1.0 && !for_tuning) {
+            constexpr int64_t kMaxWidth = 65536;
+            auto scale = [&](int64_t base) -> int64_t {
+                const double v = std::ceil(static_cast<double>(base) * mult);
+                return (!std::isfinite(v) ||
+                        v >= static_cast<double>(kMaxWidth))
+                           ? std::max<int64_t>(base, kMaxWidth)
+                           : std::max<int64_t>(base, static_cast<int64_t>(v));
+            };
+            bool scaled_any = false;
+            for (const char* key : {"ef", "search_list", "search_list_size"}) {
+                if (sp.contains(key)) {
+                    scaled_any = true;
+                    if (sp[key].is_number_integer() &&
+                        sp[key].get<int64_t>() > 0) {
+                        sp[key] = scale(sp[key].get<int64_t>());
+                    }
+                }
+            }
+            if (!scaled_any && segment_ != nullptr) {
+                for (const auto& reg :
+                     segment_->IndexRegistrations(search_info_.field_id_)) {
+                    const auto reader =
+                        segment_->CreateIndexReader(op_context, reg.key);
+                    if (const auto* vr =
+                            dynamic_cast<const index::IVectorReader*>(
+                                reader.get())) {
+                        const auto base =
+                            std::max<int64_t>(search_info_.topk_, 16);
+                        if (vr->KnowhereIndexType() ==
+                            knowhere::IndexEnum::INDEX_HNSW) {
+                            sp["ef"] = scale(base);
+                        } else if (vr->KnowhereIndexType() ==
+                                   knowhere::IndexEnum::INDEX_DISKANN) {
+                            sp["search_list"] = scale(base);
+                        }
+                        break;
                     }
                 }
             }
@@ -224,7 +257,6 @@ PhyVectorSearchNode::GetOutput() {
         search_view.set_candidate_evaluator(
             &predicate->view(), knowhere::FilterStrategy::Iterative);
     }
-    auto op_context = query_context_->get_op_context();
     try {
         segment_->vector_search(search_info_,
                                 src_data,

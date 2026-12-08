@@ -29,27 +29,39 @@ static inline void registerMilvusIterativeDecisionHook(void) {
 */
 import "C"
 
-import "github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+import (
+	"context"
+	"math"
+
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+)
 
 func init() {
 	RegisterIterativeDecisionHook()
 }
 
 // RegisterIterativeDecisionHook installs the in-process CGO callback that bridges
-// segment-level single-chunk filter sampling in C++ Segcore to the active Go
+// segment-level filter sampling in C++ Segcore to the active Go
 // IterativeFilterQueryHook.
 func RegisterIterativeDecisionHook() {
 	C.registerMilvusIterativeDecisionHook()
 }
 
 //export milvusDecideSegmentIterative
-func milvusDecideSegmentIterative(filterRatio C.double) C.double {
+func milvusDecideSegmentIterative(filterRatio C.double) (res C.double) {
+	defer func() {
+		if r := recover(); r != nil {
+			mlog.Warn(context.TODO(), "iterative filter decision hook panicked, falling back to pre-filter", mlog.Any("panic", r))
+			res = 0
+		}
+	}()
 	hook := optimizers.ActiveIterativeFilterHook()
 	if hook == nil {
 		return 0
 	}
 	useIterative, mult := hook.DecideSegmentIterative(float64(filterRatio))
-	if !useIterative {
+	if !useIterative || math.IsNaN(mult) || math.IsInf(mult, 0) || mult <= 0 {
 		return 0
 	}
 	return C.double(max(1.0, mult))

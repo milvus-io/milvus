@@ -88,8 +88,9 @@ PhyFilterBitsNode::PhyFilterBitsNode(
                "PhyFilterBitsNode") {
     ExecContext* exec_context = operator_context_->get_exec_context();
     query_context_ = exec_context->get_query_context();
+    filter_expr_ = filter->filter();
     std::vector<expr::TypedExprPtr> filters;
-    filters.emplace_back(filter->filter());
+    filters.emplace_back(filter_expr_);
     // This operator folds UNKNOWN predicate rows into the excluded set
     // (ConvertPredicateToFilteredBitset), i.e. it is a null-rejecting
     // consumer: let conjunctions in the predicate tree drop UNKNOWN rows
@@ -99,57 +100,6 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     need_process_rows_ = query_context_->get_active_count();
     num_processed_rows_ = 0;
 
-    const auto* placeholders = query_context_->get_placeholder_group();
-    const auto& info = query_context_->get_search_info();
-    if (placeholders != nullptr && info.inner_iterative_filter) {
-        const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
-        const auto schema = query_context_->get_read_schema();
-        const auto vec_type = (*schema)[info.field_id_].get_data_type();
-        const bool supported_vec_type = vec_type == DataType::VECTOR_FLOAT ||
-                                        vec_type == DataType::VECTOR_FLOAT16 ||
-                                        vec_type == DataType::VECTOR_BFLOAT16 ||
-                                        vec_type == DataType::VECTOR_INT8;
-        const bool supported =
-            query_context_->offset_predicate == nullptr &&
-            need_process_rows_ > 0 &&
-            query_context_->get_segment()->type() == SegmentType::Sealed &&
-            placeholders->size() == 1 &&
-            !placeholders->front().element_level_ &&
-            !schema->get_ttl_field_id().has_value() && supported_vec_type &&
-            !info.iterative_filter_execution &&
-            !info.iterator_v2_info_.has_value() &&
-            info.group_by_field_ids_.empty() &&
-            !info.materialized_view_involved && !info.global_refine_enable_ &&
-            exprs_->expr(0)->SupportOffsetInput() &&
-            query_context_->get_segment()->SupportsFilterStrategy(
-                query_context_->get_op_context(),
-                info.field_id_,
-                knowhere::FilterStrategy::Iterative);
-        if (supported) {
-            auto pred = std::make_shared<OffsetPredicate>(filter->filter(),
-                                                          query_context_);
-            if (is_explicit_hint) {
-                query_context_->offset_predicate = std::move(pred);
-                return;
-            }
-            const auto sampled_ratio =
-                pred->SampleFilterRatio(info.auto_iterative_sample_rows);
-            if (sampled_ratio.has_value()) {
-                const double multiplier =
-                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
-                if (multiplier > 0.0) {
-                    query_context_->deferred_search_multiplier = multiplier;
-                    query_context_->offset_predicate = std::move(pred);
-                    return;
-                }
-            }
-        }
-        if (is_explicit_hint && need_process_rows_ > 0) {
-            ThrowInfo(ErrorCode::InvalidParameter,
-                      "deferred filtering requires a supported sealed "
-                      "row-level Search");
-        }
-    }
     enable_expr_cache_ = query_context_->get_enable_expr_cache();
     if (enable_expr_cache_) {
         const bool cache_setup_completed = RunExprCacheBestEffort([&]() {
@@ -172,6 +122,105 @@ PhyFilterBitsNode::PhyFilterBitsNode(
             enable_expr_cache_ = false;
             expr_cache_key_.clear();
         }
+    }
+}
+
+void
+PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
+    if (deferred_admission_checked_) {
+        return;
+    }
+    deferred_admission_checked_ = true;
+    milvus::exec::checkCancellation(query_context_);
+
+    const auto* placeholders = query_context_->get_placeholder_group();
+    const auto& info = query_context_->get_search_info();
+    if (placeholders == nullptr || !info.inner_iterative_filter) {
+        return;
+    }
+
+    const bool is_explicit_hint = (info.auto_iterative_sample_rows <= 0);
+    const auto schema = query_context_->get_read_schema();
+    const auto vec_type = (*schema)[info.field_id_].get_data_type();
+    const bool supported_vec_type = vec_type == DataType::VECTOR_FLOAT ||
+                                    vec_type == DataType::VECTOR_FLOAT16 ||
+                                    vec_type == DataType::VECTOR_BFLOAT16 ||
+                                    vec_type == DataType::VECTOR_INT8;
+    const bool preconditions_ok =
+        query_context_->offset_predicate == nullptr && need_process_rows_ > 0 &&
+        query_context_->get_segment()->type() == SegmentType::Sealed &&
+        placeholders->size() == 1 && !placeholders->front().element_level_ &&
+        !schema->get_ttl_field_id().has_value() && supported_vec_type &&
+        !info.iterative_filter_execution &&
+        !info.iterator_v2_info_.has_value() &&
+        info.group_by_field_ids_.empty() && !info.materialized_view_involved &&
+        !info.global_refine_enable_ && exprs_ != nullptr &&
+        exprs_->expr(0)->SupportOffsetInput();
+
+    auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
+                               double multiplier) {
+        if (multiplier > 0.0) {
+            query_context_->deferred_search_multiplier = multiplier;
+        }
+        query_context_->offset_predicate = std::move(pred);
+        enable_expr_cache_ = false;
+        expr_cache_key_.clear();
+        if (exprs_ != nullptr) {
+            exprs_->Clear();
+        }
+    };
+
+    if (preconditions_ok) {
+        if (is_explicit_hint) {
+            if (query_context_->get_segment()->SupportsFilterStrategy(
+                    query_context_->get_op_context(),
+                    info.field_id_,
+                    knowhere::FilterStrategy::Iterative)) {
+                commit_deferred(std::make_shared<OffsetPredicate>(
+                                    filter_expr_, query_context_),
+                                0.0);
+                return;
+            }
+        } else {
+            auto pred =
+                std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
+            const auto sampled_ratio = pred->SampleFilterRatio(
+                info.auto_iterative_sample_rows, exprs_->expr(0).get());
+            if (sampled_ratio.has_value()) {
+                const double multiplier =
+                    SegcoreEvaluateIterativeMultiplier(*sampled_ratio);
+                if (multiplier > 0.0 &&
+                    query_context_->get_segment()->SupportsFilterStrategy(
+                        query_context_->get_op_context(),
+                        info.field_id_,
+                        knowhere::FilterStrategy::Iterative)) {
+                    commit_deferred(std::move(pred), multiplier);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (is_explicit_hint && need_process_rows_ > 0) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filtering requires a supported sealed "
+                  "row-level Search");
+    }
+}
+
+void
+PhyFilterBitsNode::PrefetchAsync(
+    const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
+    if (query_context_->get_search_info().inner_iterative_filter) {
+        try {
+            EnsureDeferredFilterAdmitted();
+        } catch (...) {
+            deferred_admission_checked_ = false;
+            return;
+        }
+    }
+    if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
+        exprs_->PrefetchAsync(prefetch_pool);
     }
 }
 
@@ -201,6 +250,8 @@ PhyFilterBitsNode::GetOutput() {
     if (AllInputProcessed()) {
         return nullptr;
     }
+
+    EnsureDeferredFilterAdmitted();
 
     if (query_context_->offset_predicate != nullptr) {
         // Leave the visibility mask to the normal MVCC operator.

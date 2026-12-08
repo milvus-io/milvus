@@ -28,8 +28,11 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 	plan := response.GetPlan()
 	info := response.GetClientOptimizeInfo().GetSearchOptimization()
 	req := plan.GetLegacySearchRequest()
-	if req == nil || req.GetIsAdvanced() {
+	if req == nil {
 		return nil
+	}
+	if req.GetIsAdvanced() || info == nil || info.GetSealedSegmentCount() == 0 {
+		return optimizers.SanitizeSearchRequestInternalParams(req)
 	}
 	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(
 		ctx,
@@ -40,12 +43,11 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 	if err != nil {
 		return err
 	}
-	if skipTwoStage || info.GetSealedSegmentCount() == 0 ||
-		!optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, int(info.GetSealedSegmentCount())) {
+	if skipTwoStage || !optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, int(info.GetSealedSegmentCount())) {
 		if s.queryHook != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && len(req.GetSerializedExprPlan()) > 0 {
 			optimized, optErr := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
 				Req: proto.Clone(req).(*internalpb.SearchRequest), TotalChannelNum: max(1, channelNum),
-			}, s.queryHook, max(1, int(info.GetSealedSegmentCount())), false, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
+			}, s.queryHook, int(info.GetSealedSegmentCount()), false, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
 			if optErr != nil {
 				return optErr
 			}

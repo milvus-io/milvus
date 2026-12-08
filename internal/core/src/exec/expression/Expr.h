@@ -685,44 +685,6 @@ class SegmentExpr : public Expr {
         return false;
     }
 
-    int64_t
-    NumSamplingChunks(int64_t active_count) const {
-        if (!HasChunkedFieldDataForSampling() || active_count <= 0) {
-            return 0;
-        }
-        if (segment_->is_chunked()) {
-            return GetChunkByOffset(field_id_, active_count - 1).first + 1;
-        }
-        return upper_div(active_count, size_per_chunk_);
-    }
-
-    std::pair<int64_t, int64_t>
-    GetSamplingChunkSpan(int64_t chunk_id, int64_t active_count) const {
-        if (segment_->is_chunked()) {
-            const auto first = NumRowsUntilChunk(field_id_, chunk_id);
-            const auto rows = std::min<int64_t>(ChunkSize(field_id_, chunk_id),
-                                                active_count - first);
-            return {first, rows};
-        }
-        const auto first = chunk_id * size_per_chunk_;
-        const auto rows =
-            std::min<int64_t>(size_per_chunk_, active_count - first);
-        return {first, rows};
-    }
-
-    bool
-    SpanFitsSingleChunk(int64_t first, int64_t rows) const {
-        if (!HasChunkedFieldDataForSampling() || first < 0 || rows <= 0) {
-            return false;
-        }
-        if (segment_->is_chunked()) {
-            return GetChunkByOffset(field_id_, first).first ==
-                   GetChunkByOffset(field_id_, first + rows - 1).first;
-        }
-        return (first / size_per_chunk_) ==
-               ((first + rows - 1) / size_per_chunk_);
-    }
-
     // The recorder bound to this expression, or null. A wrapper that serves
     // this expression's result from a cache (RawExprCacheAdapter) records
     // through it, so request gating and the internal-filter exclusion apply.

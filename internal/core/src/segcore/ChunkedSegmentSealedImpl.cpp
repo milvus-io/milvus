@@ -7423,7 +7423,6 @@ ChunkedSegmentSealedImpl::SupportsFilterStrategy(
     if (strategy == knowhere::FilterStrategy::Pre) {
         return true;
     }
-    std::shared_lock vector_state_lck(mutex_);
     auto snapshot = CapturePublishedState();
     if (!snapshot->system_field_ready ||
         get_bit(snapshot->binlog_index_bitset, field_id) ||

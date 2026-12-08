@@ -63,7 +63,9 @@ class PhyFilterBitsNode : public Operator {
     void
     Close() override {
         Operator::Close();
-        exprs_->Clear();
+        if (exprs_ != nullptr) {
+            exprs_->Clear();
+        }
     }
 
     BlockingReason
@@ -81,16 +83,21 @@ class PhyFilterBitsNode : public Operator {
 
     void
     PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
-                      prefetch_pool) override {
-        exprs_->PrefetchAsync(prefetch_pool);
-    }
+                      prefetch_pool) override;
 
     void
     WaitPrefetch() override {
-        exprs_->WaitPrefetch();
+        if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
+            exprs_->WaitPrefetch();
+        }
     }
 
  private:
+    void
+    EnsureDeferredFilterAdmitted();
+
+    expr::TypedExprPtr filter_expr_;
+    bool deferred_admission_checked_ = false;
     std::unique_ptr<ExprSet> exprs_;
     QueryContext* query_context_;
     int64_t num_processed_rows_;

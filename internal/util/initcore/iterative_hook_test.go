@@ -1,0 +1,69 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package initcore
+
+import (
+	"math"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+type stubIterativeHook struct {
+	fn func(ratio float64) (bool, float64)
+}
+
+func (s stubIterativeHook) ShouldUseAutoIterative(extension.FilterStrategyInput) (bool, int32) {
+	return false, 0
+}
+
+func (s stubIterativeHook) DecideSegmentIterative(ratio float64) (bool, float64) {
+	return s.fn(ratio)
+}
+
+func TestMilvusDecideSegmentIterativeSafety(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	oldEnable := pt.AutoIndexConfig.Enable.GetValue()
+	t.Cleanup(func() {
+		_ = pt.Save(pt.AutoIndexConfig.Enable.Key, oldEnable)
+		optimizers.SetActiveIterativeFilterHookForTest(nil)
+	})
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+
+	optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
+		fn: func(ratio float64) (bool, float64) { return true, 1.0 / (1.0 - ratio) },
+	})
+	assert.InDelta(t, 2.0, float64(milvusDecideSegmentIterative(0.5)), 1e-9)
+
+	optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
+		fn: func(float64) (bool, float64) { panic("boom") },
+	})
+	assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5)))
+
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, -1.5} {
+		optimizers.SetActiveIterativeFilterHookForTest(stubIterativeHook{
+			fn: func(float64) (bool, float64) { return true, bad },
+		})
+		assert.Equal(t, 0.0, float64(milvusDecideSegmentIterative(0.5)))
+	}
+}

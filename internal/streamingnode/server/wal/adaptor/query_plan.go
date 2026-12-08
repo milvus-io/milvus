@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -271,9 +272,13 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}
 	search := plan.GetLegacySearchRequest()
-	if search != nil && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
+	needsFilteredAutoIndexInfo := search != nil && !search.GetIsAdvanced() &&
+		paramtable.Get().AutoIndexConfig.Enable.GetAsBool() &&
+		search.GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
+	if search != nil && !search.GetIsAdvanced() &&
+		(needsFilteredAutoIndexInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt)) {
 		count := queryPlanSealedSegmentCount(plan, lease.View)
-		if count > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count)) {
+		if count > 0 && (needsFilteredAutoIndexInfo || optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count))) {
 			response.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
 			response.ClientOptimizeInfo.SearchOptimization, err = readRuntime.SearchOptimizationInfo(search.GetFieldId(), count)
 			if err != nil {

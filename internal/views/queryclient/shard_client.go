@@ -312,7 +312,13 @@ func (s *shardViewQueryClient) SearchStreams(
 				if err := s.prepareTwoStageSearch(planCtx, response, shardID, req.TotalChannelNum, &stage); err != nil {
 					return err
 				}
-				if !req.Req.GetIsAdvanced() {
+				if req.Req.GetIsAdvanced() {
+					var err error
+					plannedRequests, err = viewquery.BuildSubSearchRequests(response.GetPlan().GetLegacySearchRequest())
+					if err != nil {
+						return err
+					}
+				} else {
 					// Preparation may replace the plan request captured by consumeResponse.
 					plannedRequests[0] = response.GetPlan().GetLegacySearchRequest()
 				}

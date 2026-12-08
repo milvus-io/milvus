@@ -75,6 +75,10 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if !isSecondStageSearch {
 			autoIterative, autoSampleRows = parseAutoIterativeFlags(queryInfo.GetSearchParams())
 		}
+		explicitIterative := isExplicitInnerIterative(queryInfo)
+		if explicitIterative && queryInfo.GetHints() == "" {
+			queryInfo.Hints = innerIterativeHint
+		}
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
 			estSegmentNum := numSegments * int(channelNum)
@@ -94,7 +98,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			if withFilter && channelNum > 1 {
 				params[common.ChannelNumKey] = channelNum
 			}
-			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool() && !autoIterative
+			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool() && !autoIterative && !explicitIterative
 			// Only check dim threshold and other conditions when global refine is enabled to reduce overhead
 			if globalRefineEnable && (req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER || req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER) {
 				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector
@@ -153,7 +157,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed || autoIterative {
+		if useQueryHook || useKnowhereDefaults || changed || autoIterative || explicitIterative {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))
