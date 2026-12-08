@@ -13,6 +13,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -34,16 +36,29 @@ const (
 func newScheduler(policy schedulePolicy) Scheduler {
 	maxReadConcurrency := paramtable.Get().QueryNodeCfg.MaxReadConcurrency.GetAsInt()
 	mlog.Info(context.TODO(), "query node use concurrent safe scheduler", mlog.Int("max_concurrency", maxReadConcurrency))
-	return &scheduler{
-		policy:           policy,
-		receiveChan:      make(chan addTaskReq),
-		clearChan:        make(chan clearQueuedReq),
-		execChan:         make(chan *queuedTask),
-		pool:             conc.NewPool[any](maxReadConcurrency, conc.WithPreAlloc(true)),
-		gpuPool:          conc.NewPool[any](paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency.GetAsInt(), conc.WithPreAlloc(true)),
-		schedulerCounter: schedulerCounter{},
-		lifetime:         lifetime.NewLifetime(lifetime.Initializing),
+	s := &scheduler{
+		policy:         policy,
+		receiveChan:    make(chan addTaskReq),
+		clearChan:      make(chan clearQueuedReq),
+		execChan:       make(chan *queuedTask),
+		pool:           conc.NewPool[any](maxReadConcurrency, conc.WithPreAlloc(true)),
+		gpuPool:        conc.NewPool[any](paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency.GetAsInt(), conc.WithPreAlloc(true)),
+		regularCounter: schedulerCounter{},
+		lifetime:       lifetime.NewLifetime(lifetime.Initializing),
 	}
+	cfg := &paramtable.Get().QueryNodeCfg
+	if cfg.RequeryPoolEnabled.GetAsBool() {
+		concurrency := cfg.RequeryPoolConcurrency.GetAsInt()
+		mlog.Info(context.TODO(), "query node use dedicated Requery scheduler", mlog.Int("effective_cpus", hardware.GetCPUNum()), mlog.Int("concurrency", concurrency))
+		// Use FIFO for completion-phase Requery independently of the regular policy.
+		// This avoids another per-user admission limit for an admitted search, but
+		// also bypasses user-task-polling's fairness. The unsolvedQueueSize limit,
+		// cancellation and queue-wait budget checks still apply.
+		s.requeryPolicy = newFIFOPolicy()
+		s.requeryExecChan = make(chan *queuedTask)
+		s.requeryPool = conc.NewPool[any](concurrency, conc.WithPreAlloc(true))
+	}
+	return s
 }
 
 type addTaskReq struct {
@@ -81,7 +96,13 @@ type scheduler struct {
 	// goroutine.
 	head *queuedTask
 
-	schedulerCounter
+	regularCounter schedulerCounter
+
+	requeryPolicy   schedulePolicy
+	requeryExecChan chan *queuedTask
+	requeryPool     *conc.Pool[any]
+	requeryHead     *queuedTask
+	requeryCounter  schedulerCounter
 }
 
 // Add a new task into scheduler,
@@ -134,6 +155,10 @@ func (s *scheduler) Start() {
 
 	// Start a background task executing loop.
 	go s.exec()
+	if s.requeryPool != nil {
+		s.wg.Add(1)
+		go s.execRequery()
+	}
 
 	// Begin to schedule tasks.
 	go s.schedule()
@@ -149,6 +174,9 @@ func (s *scheduler) Stop() {
 	close(s.receiveChan)
 	// wait workers quit
 	s.wg.Wait()
+	if s.requeryPool != nil {
+		s.requeryPool.Release()
+	}
 	if s.pool != nil {
 		s.pool.Release()
 	}
@@ -160,7 +188,13 @@ func (s *scheduler) Stop() {
 // schedule the owned task asynchronously and continuously.
 func (s *scheduler) schedule() {
 	defer s.wg.Done()
+	defer close(s.execChan)
+	if s.requeryPool != nil {
+		defer close(s.requeryExecChan)
+	}
+	receiveChan := s.receiveChan
 	var task *queuedTask
+	var requeryTask *queuedTask
 	for {
 		s.setupReadyLenMetric()
 
@@ -168,43 +202,57 @@ func (s *scheduler) schedule() {
 		var execTask *queuedTask
 		nq := int64(0)
 		now := time.Now()
-		task, nq, execChan = s.setupExecListener(task, now)
+		task, nq, execChan = s.setupExecListener(task, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 		if task.valid() {
 			execTask = task
 		}
+		var requeryChan chan *queuedTask
+		var requeryNQ int64
+		if s.requeryPool != nil {
+			requeryTask, requeryNQ, requeryChan = s.setupExecListener(requeryTask, now,
+				s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+		}
+		// Closing admission drains both queues through the same multiplexed
+		// select: a saturated regular pool must not hold up Requery shutdown.
+		if receiveChan == nil && !task.valid() && !requeryTask.valid() {
+			mlog.Info(context.TODO(), "all task put into exeChan, schedule worker exit")
+			return
+		}
 
 		select {
-		case req, ok := <-s.receiveChan:
+		case req, ok := <-receiveChan:
 			// The select may have blocked for long, on an idle node until
 			// this request came in: take the time again, it is the time the
 			// task is queued at.
 			now = time.Now()
 			if !ok {
 				mlog.Info(context.TODO(), "receiveChan closed, processing remaining request")
-				// drain policy maintained task
-				for task.valid() {
-					execChan <- task
-					s.updateWaitingTaskCounter(-1, -nq)
-					task = s.produceExecChan(now)
-				}
-				mlog.Info(context.TODO(), "all task put into exeChan, schedule worker exit")
-				close(s.execChan)
-				return
+				receiveChan = nil
+				continue
 			}
 			// Receive add operation request and return the process result.
 			// And consume recv chan as much as possible.
 			s.consumeRecvChan(req, maxReceiveChanBatchConsumeNum, now)
 		case req := <-s.clearChan:
 			var result ClearResult
-			result, task = s.clearQueuedTasks(req.filter, req.reason, task, now)
+			result, task = s.clearQueuedTasks(req.filter, req.reason, task, now, s.policy, &s.regularCounter)
+			if s.requeryPool != nil {
+				var requeryResult ClearResult
+				requeryResult, requeryTask = s.clearQueuedTasks(req.filter, req.reason, requeryTask, now, s.requeryPolicy, &s.requeryCounter)
+				result.QueuedCleared += requeryResult.QueuedCleared
+				result.QueuedNQCleared += requeryResult.QueuedNQCleared
+			}
 			req.resp <- clearQueuedResp{result: result}
 		case execChan <- execTask:
 			// Task sent, drop the ownership of sent task.
 			// Update waiting task counter.
-			s.updateWaitingTaskCounter(-1, -nq)
+			s.regularCounter.updateWaitingTaskCounter(-1, -nq)
 			// And produce new task into execChan as much as possible. The
 			// select may have blocked for long: take the time again.
-			task = s.produceExecChan(time.Now())
+			task = s.produceExecChan(time.Now(), s.policy, &s.regularCounter, &s.head, s.execChan)
+		case requeryChan <- requeryTask:
+			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
+			requeryTask = s.produceExecChan(time.Now(), s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
 		}
 	}
 }
@@ -213,7 +261,7 @@ func (s *scheduler) schedule() {
 func (s *scheduler) consumeRecvChan(req addTaskReq, limit int, now time.Time) {
 	// Check the dynamic wait task limit.
 	maxWaitTaskNum := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
-	if !s.handleAddTaskRequest(req, maxWaitTaskNum, now) {
+	if !s.admitTask(req, maxWaitTaskNum, now) {
 		return
 	}
 
@@ -224,7 +272,7 @@ func (s *scheduler) consumeRecvChan(req addTaskReq, limit int, now time.Time) {
 			if !ok {
 				return
 			}
-			if !s.handleAddTaskRequest(req, maxWaitTaskNum, now) {
+			if !s.admitTask(req, maxWaitTaskNum, now) {
 				return
 			}
 		default:
@@ -233,17 +281,33 @@ func (s *scheduler) consumeRecvChan(req addTaskReq, limit int, now time.Time) {
 	}
 }
 
+// admitTask routes admission with independent waiting counters and staged heads.
+func (s *scheduler) admitTask(req addTaskReq, regularLimit int64, now time.Time) bool {
+	if s.requeryPool != nil && contextutil.GetQueryLabel(req.task.Context()) == metrics.ReQueryLabel {
+		return s.handleAddRequeryTaskRequest(req, regularLimit, now)
+	}
+	return s.handleAddRegularTaskRequest(req, regularLimit, now)
+}
+
+func (s *scheduler) handleAddRegularTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
+	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.policy, &s.regularCounter, s.head)
+}
+
+func (s *scheduler) handleAddRequeryTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
+	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.requeryPolicy, &s.requeryCounter, s.requeryHead)
+}
+
 // HandleAddTaskRequest handle a add task request.
 // Return true if the process can be continued.
-func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
-	if maxWaitTaskNum > 0 && s.GetWaitingTaskTotal() >= maxWaitTaskNum {
-		s.cleanupExpiredTasks(now)
+func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time, policy schedulePolicy, counter *schedulerCounter, head *queuedTask) bool {
+	if maxWaitTaskNum > 0 && counter.GetWaitingTaskTotal() >= maxWaitTaskNum {
+		s.cleanupExpiredTasks(now, policy, counter)
 	}
 
 	if err := req.task.Context().Err(); err != nil {
 		mlog.Warn(context.TODO(), "task canceled before enqueue", mlog.Err(err))
 		req.err <- err
-	} else if maxWaitTaskNum > 0 && s.GetWaitingTaskTotal() >= maxWaitTaskNum {
+	} else if maxWaitTaskNum > 0 && counter.GetWaitingTaskTotal() >= maxWaitTaskNum {
 		err := merr.WrapErrTooManyRequests(
 			int32(maxWaitTaskNum),
 			fmt.Sprintf("limit by %s", paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.Key),
@@ -254,35 +318,35 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 		// out of time, not refused for the load on this node.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
 		req.err <- cleanupTaskError(queued)
-	} else if queued.mustWaitTooLong(s.head, now) {
+	} else if queued.mustWaitTooLong(head, now) {
 		// The task that leaves the queue next has waited so long that this
 		// one would wait for longer than it may. Refuse it now, while the
 		// request has all its time left, rather than when it has waited for
 		// nothing.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-		req.err <- overloadedError(queued, s.head.queueDuration(now))
+		req.err <- overloadedError(queued, head.queueDuration(now))
 	} else {
 		// Push the task into the policy to schedule and update the counter of the ready queue.
 		nq := queued.NQ()
-		newTaskAdded, err := s.policy.Push(queued)
+		newTaskAdded, err := policy.Push(queued)
 		if err == nil {
-			s.updateWaitingTaskCounter(int64(newTaskAdded), nq)
+			counter.updateWaitingTaskCounter(int64(newTaskAdded), nq)
 		}
 		req.err <- err
 	}
 
 	// Continue processing if the queue isn't reach the max limit.
-	return maxWaitTaskNum <= 0 || s.GetWaitingTaskTotal() < maxWaitTaskNum
+	return maxWaitTaskNum <= 0 || counter.GetWaitingTaskTotal() < maxWaitTaskNum
 }
 
 // produceExecChan produce task from scheduler into exec chan as much as possible
-func (s *scheduler) produceExecChan(now time.Time) *queuedTask {
+func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
 	var task *queuedTask
 	for {
 		var execChan chan *queuedTask
 		var execTask *queuedTask
 		nq := int64(0)
-		task, nq, execChan = s.setupExecListener(task, now)
+		task, nq, execChan = s.setupExecListener(task, now, policy, counter, head, readyChan)
 		if task.valid() {
 			execTask = task
 		}
@@ -290,7 +354,7 @@ func (s *scheduler) produceExecChan(now time.Time) *queuedTask {
 		select {
 		case execChan <- execTask:
 			// Update waiting task counter.
-			s.updateWaitingTaskCounter(-1, -nq)
+			counter.updateWaitingTaskCounter(-1, -nq)
 			// Task sent, drop the ownership of sent task.
 			task = nil
 		default:
@@ -311,62 +375,83 @@ func (s *scheduler) exec() {
 		}
 
 		s.getPool(queued.Task).Submit(func() (any, error) {
-			// Drop members canceled or past their individual deadline/queue budget
-			// between dequeue and execution. Members that
-			// are dropped here have already been completed with their own
-			// context error; the survivors keep running. The cause is logged
-			// because it is what tells a client that went away from a request
-			// that ran out of time.
-			now := time.Now()
-			survivor, dropped, cause := queued.prune(now)
-			if dropped > 0 {
-				if survivor == nil {
-					mlog.Warn(context.TODO(), "task discarded before executing", mlog.Err(cause))
-					s.recordReadTaskQueueDuration(queued, time.Now(), prunedQueueOutcome(cause))
-					return nil, cause
-				}
-				mlog.Warn(context.TODO(), "requests dropped from a search group before executing",
-					mlog.Int("dropped", dropped), mlog.Err(cause))
-			}
-			queued.Task = survivor
-			t := survivor
-			if queued.cleanupReady(now) {
-				s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
-				finishExpiredTask(queued)
-				return nil, nil
-			}
-			if queued.overloaded(now) {
-				s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-				finishUnrunTask(queued, overloadedError(queued, queued.queueDuration(now)))
-				return nil, nil
-			}
-			s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeScheduled)
-			if err := t.PreExecute(); err != nil {
-				mlog.Warn(context.TODO(), "failed to pre-execute task", mlog.Err(err))
-				t.Done(err)
-				return nil, err
-			}
-
-			// Update concurrency metric and notify task done.
-			metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Inc()
-			collector.Counter.Inc(metricsinfo.ExecuteQueueType)
-
-			executeStart := time.Now()
-			err := t.Execute()
-			metrics.QueryNodeReadTaskExecuteDuration.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				readTaskExecuteOutcome(err),
-			).Observe(float64(time.Since(executeStart).Microseconds()) / 1000.0)
-
-			// Update all metric after task finished.
-			metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Dec()
-			collector.Counter.Dec(metricsinfo.ExecuteQueueType)
-
-			// Notify task done.
-			t.Done(err)
-			return nil, err
+			return s.processTask(queued)
 		})
 	}
+}
+
+func (s *scheduler) execRequery() {
+	defer s.wg.Done()
+	mlog.Info(context.TODO(), "start Requery execute loop")
+	for {
+		queued, ok := <-s.requeryExecChan
+		if !ok {
+			mlog.Info(context.TODO(), "scheduler requeryExecChan closed, worker exit")
+			return
+		}
+
+		s.requeryPool.Submit(func() (any, error) {
+			return s.processTask(queued)
+		})
+	}
+}
+
+// processTask runs a dispatched task in its pool worker.
+func (s *scheduler) processTask(queued *queuedTask) (any, error) {
+	// Drop members canceled or past their individual deadline/queue budget
+	// between dequeue and execution. Members that
+	// are dropped here have already been completed with their own
+	// context error; the survivors keep running. The cause is logged
+	// because it is what tells a client that went away from a request
+	// that ran out of time.
+	now := time.Now()
+	survivor, dropped, cause := queued.prune(now)
+	if dropped > 0 {
+		if survivor == nil {
+			mlog.Warn(context.TODO(), "task discarded before executing", mlog.Err(cause))
+			s.recordReadTaskQueueDuration(queued, time.Now(), prunedQueueOutcome(cause))
+			return nil, cause
+		}
+		mlog.Warn(context.TODO(), "requests dropped from a search group before executing",
+			mlog.Int("dropped", dropped), mlog.Err(cause))
+	}
+	queued.Task = survivor
+	t := survivor
+	if queued.cleanupReady(now) {
+		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
+		finishExpiredTask(queued)
+		return nil, nil
+	}
+	if queued.overloaded(now) {
+		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
+		finishUnrunTask(queued, overloadedError(queued, queued.queueDuration(now)))
+		return nil, nil
+	}
+	s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeScheduled)
+	if err := t.PreExecute(); err != nil {
+		mlog.Warn(context.TODO(), "failed to pre-execute task", mlog.Err(err))
+		t.Done(err)
+		return nil, err
+	}
+
+	// Update concurrency metric and notify task done.
+	metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Inc()
+	collector.Counter.Inc(metricsinfo.ExecuteQueueType)
+
+	executeStart := time.Now()
+	err := t.Execute()
+	metrics.QueryNodeReadTaskExecuteDuration.WithLabelValues(
+		paramtable.GetStringNodeID(),
+		readTaskExecuteOutcome(err),
+	).Observe(float64(time.Since(executeStart).Microseconds()) / 1000.0)
+
+	// Update all metric after task finished.
+	metrics.QueryNodeReadTaskConcurrency.WithLabelValues(paramtable.GetStringNodeID()).Dec()
+	collector.Counter.Dec(metricsinfo.ExecuteQueueType)
+
+	// Notify task done.
+	t.Done(err)
+	return nil, err
 }
 
 func (s *scheduler) getPool(t Task) *conc.Pool[any] {
@@ -388,13 +473,13 @@ func readTaskExecuteOutcome(err error) string {
 }
 
 // setupExecListener setup the execChan and next task to run.
-func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time) (*queuedTask, int64, chan *queuedTask) {
+func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time, policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) (*queuedTask, int64, chan *queuedTask) {
 	var execChan chan *queuedTask
 	nq := int64(0)
 	if !lastWaitingTask.valid() {
 		// No task is waiting to send to execChan, schedule a new one from queue.
 		for {
-			lastWaitingTask = s.policy.Pop(now)
+			lastWaitingTask = policy.Pop(now)
 			if !lastWaitingTask.valid() {
 				break
 			}
@@ -416,7 +501,7 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 				}
 			}
 			if survivor == nil {
-				s.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
+				counter.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
 				s.recordReadTaskQueueDuration(lastWaitingTask, now, prunedQueueOutcome(cause))
 				lastWaitingTask = nil
 				continue
@@ -425,7 +510,7 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 			if lastWaitingTask.cleanupReady(now) {
 				// Out of time even when its context does not say so yet, so
 				// that it does not count as refused for the load on this node.
-				s.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
+				counter.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
 				s.recordReadTaskQueueDuration(lastWaitingTask, now, readTaskQueueOutcomeExpired)
 				finishExpiredTask(lastWaitingTask)
 				lastWaitingTask = nil
@@ -436,7 +521,7 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 				// the task may wait. Executing it would make the tasks behind
 				// it wait as long: fail it now, so that the Proxy can turn to
 				// another replica while the request still has time.
-				s.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
+				counter.updateWaitingTaskCounter(-1, -lastWaitingTask.countedNQ())
 				s.recordReadTaskQueueDuration(lastWaitingTask, now, readTaskQueueOutcomeOverloaded)
 				finishUnrunTask(lastWaitingTask, overloadedError(lastWaitingTask, lastWaitingTask.queueDuration(now)))
 				lastWaitingTask = nil
@@ -445,12 +530,12 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 			break
 		}
 	}
-	s.head = nil
+	*head = nil
 	if lastWaitingTask.valid() {
 		// Try to sent task to execChan if there is a task ready to run.
-		execChan = s.execChan
+		execChan = readyChan
 		nq = lastWaitingTask.countedNQ()
-		s.head = lastWaitingTask
+		*head = lastWaitingTask
 	}
 
 	return lastWaitingTask, nq, execChan
@@ -496,12 +581,12 @@ func queueOverloadedError(maxWait, waited time.Duration) error {
 	)
 }
 
-func (s *scheduler) cleanupExpiredTasks(now time.Time) {
+func (s *scheduler) cleanupExpiredTasks(now time.Time, policy schedulePolicy, counter *schedulerCounter) {
 	deadlineAdvance := paramtable.Get().QueryNodeCfg.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse()
 	cleanupTime := now.Add(deadlineAdvance)
-	tasks := s.policy.Cleanup(cleanupTime)
+	tasks := policy.Cleanup(cleanupTime)
 	for _, task := range tasks {
-		s.updateWaitingTaskCounter(-1, -task.NQ())
+		counter.updateWaitingTaskCounter(-1, -task.NQ())
 		s.recordReadTaskQueueDuration(task, now, readTaskQueueOutcomeExpired)
 		// A group is only taken out once every request in it is done, and
 		// each is told its own reason rather than the owner's.
@@ -513,8 +598,8 @@ func (s *scheduler) cleanupExpiredTasks(now time.Time) {
 	}
 }
 
-func (s *scheduler) clearQueuedTasks(filter TaskFilter, reason string, task *queuedTask, now time.Time) (ClearResult, *queuedTask) {
-	removed := s.policy.Remove(filter, now)
+func (s *scheduler) clearQueuedTasks(filter TaskFilter, reason string, task *queuedTask, now time.Time, policy schedulePolicy, counter *schedulerCounter) (ClearResult, *queuedTask) {
+	removed := policy.Remove(filter, now)
 	if task.valid() && (filter == nil || filter(task.Task)) {
 		removed = append(removed, task)
 		task = nil
@@ -529,7 +614,7 @@ func (s *scheduler) clearQueuedTasks(filter TaskFilter, reason string, task *que
 		nq := removedTask.countedNQ()
 		result.QueuedCleared++
 		result.QueuedNQCleared += nq
-		s.updateWaitingTaskCounter(-1, -nq)
+		counter.updateWaitingTaskCounter(-1, -nq)
 		s.recordReadTaskQueueDuration(removedTask, now, readTaskQueueOutcomeCleared)
 		// A cleared task never ran, so it is finished without the executor's
 		// bookkeeping, and each request it stands for is told its own reason.
@@ -568,6 +653,23 @@ func (s *scheduler) recordReadTaskQueueDuration(task *queuedTask, now time.Time,
 		paramtable.GetStringNodeID(),
 		outcome,
 	).Observe(float64(task.queueDuration(now).Microseconds()) / 1000.0)
+}
+
+// Public counters include both queues; admission uses separate counters.
+func (s *scheduler) GetWaitingTaskTotal() int64 {
+	count := s.regularCounter.GetWaitingTaskTotal()
+	if s.requeryPool != nil {
+		count += s.requeryCounter.GetWaitingTaskTotal()
+	}
+	return count
+}
+
+func (s *scheduler) GetWaitingTaskTotalNQ() int64 {
+	nq := s.regularCounter.GetWaitingTaskTotalNQ()
+	if s.requeryPool != nil {
+		nq += s.requeryCounter.GetWaitingTaskTotalNQ()
+	}
+	return nq
 }
 
 // scheduler counter implement, concurrent safe.

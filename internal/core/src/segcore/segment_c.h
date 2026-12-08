@@ -195,7 +195,8 @@ AsyncRetrieve(CTraceContext c_trace,
               bool ignore_non_pk,
               int32_t consistency_level,
               uint64_t collection_ttl,
-              uint64_t entity_ttl_physical_time_us);
+              uint64_t entity_ttl_physical_time_us,
+              bool is_requery);
 
 CFuture*  // Future<CRetrieveResult>
 AsyncRetrieveByOffsets(CTraceContext c_trace,
