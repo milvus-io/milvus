@@ -43,5 +43,4 @@ func testFactoryCommonOperation(t *testing.T, f Factory) {
 
 	_, err = f.NewTtMsgStream(ctx)
 	assert.NoError(t, err)
-
 }

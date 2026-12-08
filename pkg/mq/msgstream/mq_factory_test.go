@@ -180,7 +180,6 @@ func TestWpmsFactory(t *testing.T) {
 	ttStream, err := wpmsFactory.NewTtMsgStream(ctx)
 	assert.NoError(t, err)
 	assert.Nil(t, ttStream)
-
 }
 
 func TestWpMsgStream(t *testing.T) {
