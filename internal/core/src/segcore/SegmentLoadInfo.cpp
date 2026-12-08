@@ -638,6 +638,13 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
 void
 SegmentLoadInfo::ComputeDiffReloadFields(LoadDiff& diff,
                                          SegmentLoadInfo& new_info) {
+    const bool external_manifest =
+        new_info.HasManifestPath() && schema_->is_external_collection();
+    if (!external_manifest &&
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data()) {
+        return;
+    }
     std::set<FieldId> fields_to_reload;
     for (const auto& [field_id, _] : field_index_id_cache_) {
         if (new_info.HasFieldInSchema(field_id) &&
