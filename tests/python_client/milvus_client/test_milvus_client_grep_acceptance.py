@@ -284,7 +284,11 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             ("-e error app.log", 1100, "positional token"),
             ("rg -e error", 1100, "positional token"),
             ("-v -e error", 1100, "unsupported grep option -v"),
-            ("-c -e error", 1100, "unsupported grep option -c"),
+            ("--count=true -e error", 1100, "does not accept a value"),
+            ("--files-with-matches=1 -e error", 1100, "does not accept a value"),
+            ("--count-matches -e error", 1100, 'unsupported grep option "--count-matches"'),
+            ("-c -m 1 -e '['", 2042, "invalid regex"),
+            ("-l -m 1 -e '['", 2042, "invalid regex"),
             ("-P -e error", 1100, "unsupported grep option -P"),
             ("-U -e error", 1100, "unsupported grep option -U"),
             ("--multiline -e error", 1100, 'unsupported grep option "--multiline"'),
@@ -853,12 +857,12 @@ class TestMilvusClientGrepElementsSealedAndGrowing(GrepBase):
         name = data["name"]
         assert data["sealed_ids"] == {10, 20, 40}
         source = {row["id"]: row for row in rows}
-        sealed_hit = detail("err", 2, 4, [(0, 3)])
-        growing_hit = detail("中 err", 1, 0, [(4, 7)])
-        matches = {20: [sealed_hit], 30: [growing_hit]}
+        sealed_hit = detail("err\n", 2, 4, [(0, 3)])
+        growing_hit = detail("中 err\n", 1, 0, [(4, 7)])
+        matches = {20: {"items": [sealed_hit]}, 30: {"items": [growing_hit]}}
         with_context = {
-            20: [context_line("左", 1, 0), sealed_hit, context_line("尾", 3, 8)],
-            30: [growing_hit, context_line("end", 2, 8)],
+            20: {"items": [context_line("左\n", 1, 0), sealed_hit, context_line("尾", 3, 8)]},
+            30: {"items": [growing_hit, context_line("end", 2, 8)]},
         }
         full = [(20, 1), (20, 3), (20, 4), (30, 0), (30, 2)]
         for args, limit, offset, page, hits in [
@@ -868,6 +872,8 @@ class TestMilvusClientGrepElementsSealedAndGrowing(GrepBase):
             ("-C 1 -e err", 2, 2, [(20, 4), (30, 0)], with_context),
             ("-C 1 -e err", 2, 4, [(30, 2)], with_context),
             ("-C 1 -e err", 2, 5, [], with_context),
+            ("-c -e err -e 尾", 2, 2, [(20, 4), (30, 0)], {20: {"count": 2}, 30: {"count": 1}}),
+            ("-l -e err -e 尾", 10, 0, full, {20: {}, 30: {}}),
         ]:
             log.info(f"Grep element page args={args!r} limit={limit} offset={offset}")
             expected = [
@@ -925,14 +931,14 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         name, rows = data["name"], data["rows"]
         confirm_state(client, name, rows, data["sealed_ids"])
         # In 601 the two windows share an empty line. In 602 both matches touch a document edge.
-        before = context_line("错🙂", 1, 0)
-        double = detail("err err", 2, 8, [(0, 3), (4, 7)])
-        blank = context_line("", 3, 16)
-        single = detail("err", 4, 17, [(0, 3)])
-        phrase = detail("err err", 2, 8, [(0, 7)])
+        before = context_line("错🙂\n", 1, 0)
+        double = detail("err err\n", 2, 8, [(0, 3), (4, 7)])
+        blank = context_line("\n", 3, 16)
+        single = detail("err\n", 4, 17, [(0, 3)])
+        phrase = detail("err err\n", 2, 8, [(0, 7)])
         after = context_line("尾", 5, 21)
-        first = detail("err", 1, 0, [(0, 3)])
-        middle = context_line("中", 2, 4)
+        first = detail("err\n", 1, 0, [(0, 3)])
+        middle = context_line("中\n", 2, 4)
         last = detail("err", 3, 8, [(0, 3)])
 
         matches = {601: [double, single], 602: [first, last]}
@@ -944,7 +950,7 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
             ("-C 0 -e err", matches),
             ("-A 1 -e err", trailing),
             ("-B 1 -e err", leading),
-            ("-A 10 -e 'err err'", {601: [phrase, blank, context_line("err", 4, 17), after]}),
+            ("-A 10 -e 'err err'", {601: [phrase, blank, context_line("err\n", 4, 17), after]}),
             ("-B 10 -e 'err err'", {601: [before, phrase]}),
             ("-C 1 -e err", both),
             ("--after-context=1 --before-context=1 -e err", both),
@@ -980,6 +986,62 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
             assert_results(grep_rows, rows, expected, ["id", "content"])
             assert_results(query_rows, rows, expected, ["id", "content"])
         confirm_state(client, name, rows, data["sealed_ids"])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_summary_results_through_both_sdk_entries(self, grep_client, grep_semantic_data):
+        """TC-L1-26. Count matching lines or select matching records through both SDK entries."""
+        client, data = grep_client, grep_semantic_data
+        name = data["name"]
+        confirm_state(client, name, data["rows"], data["sealed_ids"])
+        # ID 5 has two patterns on one line. ID 11 has three occurrences on two lines.
+        # The filter also admits an empty string (7), NULL (8), a nonmatch (10) and a CRLF record (12).
+        expr = "id in [4, 5, 7, 8, 10, 11, 12]"
+        counts = {4: {"count": 1}, 5: {"count": 1}, 11: {"count": 2}, 12: {"count": 1}}
+        capped = {4: {"count": 1}, 5: {"count": 1}, 11: {"count": 1}, 12: {"count": 1}}
+        exists = {4: {}, 5: {}, 11: {}, 12: {}}
+        for args, expected in [
+            ("-c -e error -e timeout", counts),
+            ("--count -C 2 -e error -e timeout", counts),
+            ("-c -m 1 -e error -e timeout", capped),
+            ("-l -e error", exists),
+            ("--files-with-matches -A 2 -e error", exists),
+            ("-cl -e error", exists),
+            ("-lc -e error", exists),
+            ("-c -m 0 -e '['", {}),
+            ("-l -m 0 -e '['", {}),
+            ("-c -e absent", {}),
+            ("-l -e absent", {}),
+        ]:
+            grep_rows = client.grep(
+                collection_name=name,
+                text_field="content",
+                args=args,
+                match_field="summary",
+                filter=expr,
+                output_fields=["id", "revision"],
+                limit=20,
+                offset=0,
+                consistency_level="Strong",
+                timeout=TIMEOUT,
+            )
+            chain = FunctionChain(FunctionChainStage.QUERY_SCAN, name="grep", output_columns=["summary"])
+            chain.grep("content", arguments=args, output="summary")
+            query_rows = client.query(
+                collection_name=name,
+                function_chains=chain,
+                filter=expr,
+                output_fields=["id", "revision"],
+                limit=20,
+                offset=0,
+                consistency_level="Strong",
+                timeout=TIMEOUT,
+            )
+            wanted = [{"id": pk, "revision": f"revision_{pk}", "summary": payload} for pk, payload in expected.items()]
+            for entry, result in [("grep", grep_rows), ("query", query_rows)]:
+                actual = sorted(result, key=lambda row: row["id"])
+                assert actual == wanted, (entry, args, actual, wanted)
+                assert_typed_value(actual, wanted)
+        confirm_state(client, name, data["rows"], data["sealed_ids"])
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_matching_parameters_and_combinations(self, grep_client, grep_semantic_data):
@@ -1143,22 +1205,22 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         """TC-L1-02.
         target: Coordinates retain LF, CR, BOM, NUL, tabs and Unicode distinctions.
         method: Compare fixed expected coordinates and recover spans from line and field bytes.
-        expected: Duplicate lines remain separate; only the terminating LF is removed.
+        expected: Duplicate lines remain separate; line text retains its original terminator.
         """
         client, data = grep_client, grep_semantic_data
         name, rows, sealed_ids = data["name"], data["rows"], data["sealed_ids"]
         confirm_state(client, name, rows, sealed_ids)
         expected = {
-            201: [detail("中文 error error", 2, 11, [(7, 12), (13, 18)])],
+            201: [detail("中文 error error\n", 2, 11, [(7, 12), (13, 18)])],
             202: [detail("🙂error e\u0301 error", 1, 0, [(4, 9), (14, 19)])],
-            203: [detail("error", 1, 0, [(0, 5)]), detail("error", 2, 6, [(0, 5)])],
-            204: [detail("error\r", 2, 3, [(0, 5)])],
+            203: [detail("error\n", 1, 0, [(0, 5)]), detail("error", 2, 6, [(0, 5)])],
+            204: [detail("error\r\n", 2, 3, [(0, 5)])],
             205: [detail("error then error", 3, 12, [(0, 5), (11, 16)])],
             206: [detail("\ufefferror\x00\terror", 1, 0, [(3, 8), (10, 15)])],
             207: [
-                detail("L03 error", 3, 2, [(4, 9)]),
-                detail("L07 error", 7, 15, [(4, 9)]),
-                detail("L10 error", 10, 27, [(4, 9)]),
+                detail("L03 error\n", 3, 2, [(4, 9)]),
+                detail("L07 error\n", 7, 15, [(4, 9)]),
+                detail("L10 error\n", 10, 27, [(4, 9)]),
             ],
         }
         output_fields = ["id", "content", "repo", "path", "revision"]
@@ -1189,8 +1251,8 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         confirm_state(client, name, rows, sealed_ids)
 
         empty_lines = {
-            303: [detail("", 1, 0, [(0, 0)])],
-            304: [detail("", 1, 0, [(0, 0)]), detail("", 2, 1, [(0, 0)])],
+            303: [detail("\n", 1, 0, [(0, 0)])],
+            304: [detail("\n", 1, 0, [(0, 0)]), detail("\n", 2, 1, [(0, 0)])],
         }
         all_samples = "id >= 301 and id <= 306"
         cases = [
@@ -1199,7 +1261,7 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
                 all_samples,
                 {
                     **empty_lines,
-                    305: [detail("é中", 1, 0, [(i, i) for i in range(6)])],
+                    305: [detail("é中\n", 1, 0, [(i, i) for i in range(6)])],
                     306: [detail("aé", 1, 0, [(i, i) for i in range(4)])],
                 },
             ),
@@ -1207,12 +1269,12 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
             (
                 "-e '^'",
                 all_samples,
-                {**empty_lines, 305: [detail("é中", 1, 0, [(0, 0)])], 306: [detail("aé", 1, 0, [(0, 0)])]},
+                {**empty_lines, 305: [detail("é中\n", 1, 0, [(0, 0)])], 306: [detail("aé", 1, 0, [(0, 0)])]},
             ),
             (
                 "-e '$'",
                 all_samples,
-                {**empty_lines, 305: [detail("é中", 1, 0, [(5, 5)])], 306: [detail("aé", 1, 0, [(3, 3)])]},
+                {**empty_lines, 305: [detail("é中\n", 1, 0, [(5, 5)])], 306: [detail("aé", 1, 0, [(3, 3)])]},
             ),
             ("-e 'a*'", "id == 306", {306: [detail("aé", 1, 0, [(0, 1), (2, 2), (3, 3)])]}),
         ]
@@ -1248,12 +1310,12 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         error_on_line_two = {403: [detail("ERROR disk", 2, 6, [(0, 5)])]}
         grep_cases = [
             ("-e 'abcdef'", "id in [401, 402]", {}),
-            ("-e 'foo'", "id == 404", {404: [detail("foo", 1, 0, [(0, 3)])]}),
+            ("-e 'foo'", "id == 404", {404: [detail("foo\n", 1, 0, [(0, 3)])]}),
             ("-e 'bar'", "id == 404", {404: [detail("bar", 2, 4, [(0, 3)])]}),
             ("-e 'foo.*bar'", "id == 404", {}),
             ("-e '(?s)foo.*bar'", "id == 404", {}),
             (r"-e 'foo\sbar'", "id == 404", {}),
-            ("-e 'error'", "id == 409", {409: [detail("error", 1, 0, [(0, 5)]), detail("error", 2, 6, [(0, 5)])]}),
+            ("-e 'error'", "id == 409", {409: [detail("error\n", 1, 0, [(0, 5)]), detail("error", 2, 6, [(0, 5)])]}),
             ("-e '^ERROR'", "id == 403", error_on_line_two),
             (r"-e '\w+'", "id == 405", {405: [detail("中文", 1, 0, [(0, 6)])]}),
             (r"-e '\berror\b'", "id == 406", {}),
@@ -1563,7 +1625,7 @@ class TestMilvusClientGrepProjectionSealedAndGrowing(GrepBase):
         name, rows, sealed_ids = data["name"], data["rows"], data["sealed_ids"]
         confirm_state(client, name, rows, sealed_ids)
         expected = {
-            101: [detail("error", 2, 7, [(0, 5)])],
+            101: [detail("error\n", 2, 7, [(0, 5)])],
             202: [detail("中文 error", 1, 0, [(7, 12)])],
         }
         source_fields = ["id", "content", "repo", "path", "revision"]
@@ -1971,8 +2033,8 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
                         "content_bytes": fingerprint[0],
                         "sha256": fingerprint[1],
                         "matches": [
-                            {key: hit[key] for key in ("line_number", "line_start_offset", "starts", "ends")}
-                            for hit in result["matches"]
+                            {key: hit[key] for key in ("line_number", "absolute_offset", "starts", "ends")}
+                            for hit in result["matches"]["items"]
                         ],
                     }
                 log.info(f"Long TEXT Grep collection={name} stage={stage} pattern={pattern} hits={evidence}")
@@ -2407,7 +2469,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
         )
 
         foo123bar = detail("foo123bar", 1, 0, [(0, 9)])
-        foo42bar = detail("foo42bar", 2, 7, [(0, 8)])
+        foo42bar = detail("foo42bar\n", 2, 7, [(0, 8)])
         foo999bar = detail("foo999bar", 3, 16, [(0, 9)])
         foo7bar = detail("xx foo7bar yy", 1, 0, [(3, 10)])
         foobar = detail("foobar", 1, 0, [(0, 6)])
@@ -2557,7 +2619,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             307: [detail("fooo", 1, 0, [(0, 3)])],
         }
         foobar = [detail("foobar", 1, 0, [(0, 6)])]
-        blank_line = [detail("", 1, 0, [(0, 0)])]
+        blank_line = [detail("\n", 1, 0, [(0, 0)])]
         broad = {pk: [detail(texts[pk], 1, 0, [(0, len(texts[pk]))])] for pk in (301, 302, 303, 304, 306, 308, 309)}
         broad.update(
             {
@@ -2721,7 +2783,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             1901: [detail("error", 1, 0, [(0, 5)])],
             1904: [detail("error timeout", 1, 0, [(0, 5)])],
             1906: [detail("前 error 后", 2, 8, [(4, 9)])],
-            1915: [detail("error", 1, 0, [(0, 5)]), detail("error timeout", 2, 6, [(0, 5)])],
+            1915: [detail("error\n", 1, 0, [(0, 5)]), detail("error timeout", 2, 6, [(0, 5)])],
         }
         sensitive_error = {
             **whole_word,
@@ -2771,7 +2833,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
                 ("-F -e 中文🙂", {1909: [detail("前中文🙂后", 1, 0, [(3, 13)])]}),
                 ('-e "foo.*bar"', {1912: [detail("foo123bar", 1, 0, [(0, 9)])]}),
                 ("-w -e error", whole_word),
-                ("-x -e error", {1901: whole_word[1901], 1915: [detail("error", 1, 0, [(0, 5)])]}),
+                ("-x -e error", {1901: whole_word[1901], 1915: [detail("error\n", 1, 0, [(0, 5)])]}),
             ],
         }
         for args, expected in cases[gram_size]:
@@ -2920,7 +2982,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             102: [detail(texts[102], 1, 0, [(0, 9)])],
             103: [detail(texts[103], 1, 0, [(0, 11)])],
             104: [detail(texts[104], 1, 0, [(0, 9)])],
-            401: [detail("bar-error", 2, 7, [(0, 9)])],
+            401: [detail("bar-error\n", 2, 7, [(0, 9)])],
             402: [detail(texts[402], 1, 0, [(0, 9)])],
         }
         optional_hits = {
@@ -3214,8 +3276,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
                 base + 1: [detail(short_text, 1, 0, [(3, 14)])],
                 base + 2: [detail(single_line, 1, 0, [(0, 11), (32768, 32779), (65524, 65535)])],
                 base + 3: [
-                    detail(first_line, 1, 0, [(8, 19)]),
-                    detail(middle_line, 5, 38, [(30724, 30735)]),
+                    detail(first_line + "\n", 1, 0, [(8, 19)]),
+                    detail(middle_line + "\n", 5, 38, [(30724, 30735)]),
                     detail(last_line, 6, 61421, [(8, 19)]),
                 ],
             }
@@ -3330,8 +3392,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
                     assert sha256 == source_sha256[pk], (name, repo, pk, sha256, source_sha256[pk])
                     assert value == wanted, (name, repo, pk)
                     coordinates = []
-                    for hit in row["matches"]:
-                        line_start = hit["line_start_offset"]
+                    for hit in row["matches"]["items"]:
+                        line_start = hit["absolute_offset"]
                         spans = list(zip(hit["starts"], hit["ends"], strict=True))
                         for start, end in spans:
                             assert value[line_start + start : line_start + end] == marker_bytes
@@ -3669,17 +3731,17 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
 
         all_matches = {
             401: [
-                detail("error error", 1, 0, [(0, 5), (6, 11)]),
-                detail("error", 3, 17, [(0, 5)]),
+                detail("error error\n", 1, 0, [(0, 5), (6, 11)]),
+                detail("error\n", 3, 17, [(0, 5)]),
                 detail("error", 4, 23, [(0, 5)]),
             ],
             402: [
-                detail("error", 2, 5, [(0, 5)]),
+                detail("error\n", 2, 5, [(0, 5)]),
                 detail("error error", 3, 11, [(0, 5), (6, 11)]),
             ],
             403: [
-                detail("error", 1, 0, [(0, 5)]),
-                detail("error", 2, 6, [(0, 5)]),
+                detail("error\n", 1, 0, [(0, 5)]),
+                detail("error\n", 2, 6, [(0, 5)]),
                 detail("error", 3, 12, [(0, 5)]),
             ],
         }
@@ -3824,15 +3886,15 @@ class TestMilvusClientGrepMaxCountIndependent(GrepBase):
         inserted = client.insert(collection_name=name, data=rows, timeout=60)
         assert inserted["insert_count"] == len(rows)
 
-        first_501 = detail("error error", 1, 0, [(0, 5), (6, 11)])
-        third_501 = detail("error", 3, 17, [(0, 5)])
-        second_502 = detail("error", 2, 6, [(0, 5)])
+        first_501 = detail("error error\n", 1, 0, [(0, 5), (6, 11)])
+        third_501 = detail("error\n", 3, 17, [(0, 5)])
+        second_502 = detail("error\n", 2, 6, [(0, 5)])
         one_line = {501: [first_501], 502: [second_502]}
         two_lines = {501: [first_501, third_501], 502: [second_502]}
         all_lines = {501: [first_501, third_501, detail("error", 4, 23, [(0, 5)])], 502: [second_502]}
         folded_two_lines = {
             **two_lines,
-            502: [detail("ERROR", 1, 0, [(0, 5)]), second_502],
+            502: [detail("ERROR\n", 1, 0, [(0, 5)]), second_502],
         }
         valid_cases = [
             ("-e error", all_lines),
@@ -4173,8 +4235,8 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
         assert len(rows) == row_count
         expected = {
             301: [detail("error ready", 1, 0, [(0, 5)])],
-            302: [detail("中文🙂 error error", 2, 7, [(11, 16), (17, 22)])],
-            303: [detail("中文🙂 error error", 2, 7, [(11, 16), (17, 22)])],
+            302: [detail("中文🙂 error error\n", 2, 7, [(11, 16), (17, 22)])],
+            303: [detail("中文🙂 error error\n", 2, 7, [(11, 16), (17, 22)])],
             304: [detail("尾🙂 error", 3, 71688, [(8, 13)])],
         }
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -4497,7 +4559,11 @@ class TestMilvusClientGrepExternalIndependent(GrepBase):
                 assert len(result) == len(actual)
                 assert set(actual) == set(expected), (dtype, stage, label, set(actual), set(expected))
                 for doc_key, matches in expected.items():
-                    reference = {"__virtual_pk__": primary_keys[doc_key], **source_by_doc[doc_key], "matches": matches}
+                    reference = {
+                        "__virtual_pk__": primary_keys[doc_key],
+                        **source_by_doc[doc_key],
+                        "matches": {"items": matches},
+                    }
                     assert actual[doc_key] == reference, (stage, label, doc_key)
                 evidence = {
                     doc_key: {
