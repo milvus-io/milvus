@@ -91,6 +91,10 @@ set(MILVUS_TEST_FILES
 
 set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/grep/SegmentGrepTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/AvocetInputSpillTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/IndexEntryStreamWriterTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/IndexEntryEncryptedStreamWriterTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/PackedIndexFileTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/IndexLoadContextTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/segcore/json_stats/BsonInvertedIndexTranslatorTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/FieldIndexCapabilityTest.cpp
@@ -127,6 +131,8 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/hybrid/HybridIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedAvocetArtifactTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedAvocetLoaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/json/JsonProjectedHybridIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexReaderTest.cpp
@@ -154,6 +160,7 @@ set(INDEX_TEST_SUPPORT_FILES
 if (LINUX OR APPLE)
     list(APPEND INDEX_TEST_SUPPORT_FILES
             ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildSessionTest.cpp
+            ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/ManifestBuildSessionCancellationTest.cpp
             ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/StorageV2BuildSessionOrderTest.cpp)
 endif()
 list(REMOVE_ITEM MILVUS_TEST_FILES ${INDEX_TEST_FILES})
