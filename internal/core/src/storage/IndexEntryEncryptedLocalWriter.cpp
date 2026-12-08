@@ -27,21 +27,167 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include "storage/Util.h"
+#include <limits>
+#include "filemanager/OutputStream.h"
 
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
-#include "folly/ScopeGuard.h"
 #include "nlohmann/json.hpp"
 #include "storage/Crc32cUtil.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/RemoteOutputStream.h"
+#include "storage/StatusToErrorCode.h"
+#include "storage/Util.h"
 
 namespace milvus::storage {
+
+// Buffers at most one plaintext slice plus the existing bounded encryption window.
+class IndexEntryEncryptedLocalWriter::EntryStream final : public OutputStream {
+ public:
+    explicit EntryStream(IndexEntryEncryptedLocalWriter& writer)
+        : writer_(writer),
+          window_(std::max(
+              size_t{1}, static_cast<size_t>(writer.pool_.numThreads()))) {
+    }
+    ~EntryStream() override {
+        DrainFutures(pending_);
+    }
+
+    size_t
+    Tell() const override {
+        return bytes_;
+    }
+
+    size_t
+    Write(const void* data, size_t size) override {
+        try {
+            ValidateWrite(size);
+            AssertInfo(size == 0 || data != nullptr,
+                       "entry write requires bytes");
+            const auto* input = static_cast<const char*>(data);
+            size_t offset = 0;
+            while (offset < size) {
+                if (buffer_.empty())
+                    buffer_.reserve(writer_.slice_size_);
+                const auto count = std::min(
+                    size - offset, writer_.slice_size_ - buffer_.size());
+                buffer_.append(input + offset, count);
+                crc_ = Crc32cUpdate(crc_, input + offset, count);
+                bytes_ += count;
+                offset += count;
+                if (buffer_.size() == writer_.slice_size_)
+                    FlushSlice();
+            }
+            return size;
+        } catch (...) {
+            writer_.state_ = State::Failed;
+            throw;
+        }
+    }
+
+    size_t
+    Write(int fd, size_t size) override {
+        try {
+            ValidateWrite(size);
+            size_t remaining = size;
+            while (remaining > 0) {
+                if (buffer_.empty())
+                    buffer_.reserve(writer_.slice_size_);
+                const auto begin = buffer_.size();
+                const auto count =
+                    std::min(remaining, writer_.slice_size_ - begin);
+                buffer_.resize(begin + count);
+                ssize_t read;
+                do {
+                    read = ::read(fd, buffer_.data() + begin, count);
+                } while (read < 0 && errno == EINTR);
+                if (read < 0)
+                    ThrowInfo(FileReadFailed,
+                              "failed to read entry fd: {}",
+                              strerror(errno));
+                if (read == 0)
+                    ThrowInfo(FileReadFailed,
+                              "unexpected EOF while writing entry");
+                buffer_.resize(begin + static_cast<size_t>(read));
+                crc_ = Crc32cUpdate(crc_, buffer_.data() + begin, read);
+                bytes_ += static_cast<size_t>(read);
+                remaining -= static_cast<size_t>(read);
+                if (buffer_.size() == writer_.slice_size_)
+                    FlushSlice();
+            }
+            return size;
+        } catch (...) {
+            writer_.state_ = State::Failed;
+            throw;
+        }
+    }
+
+    void
+    Close() override {
+        writer_.state_ = State::Failed;
+        ThrowInfo(UnexpectedError,
+                  "producer cannot close a borrowed entry stream");
+    }
+
+    EncDirEntry
+    Complete(const std::string& name) {
+        if (!buffer_.empty())
+            FlushSlice();
+        while (!pending_.empty()) DrainOne();
+        return {name, bytes_, crc_, std::move(slices_)};
+    }
+
+ private:
+    void
+    ValidateWrite(size_t size) const {
+        AssertInfo(writer_.state_ == State::Writing, "entry stream has failed");
+        AssertInfo(size <= std::numeric_limits<size_t>::max() - bytes_,
+                   "entry size overflow");
+    }
+
+    void
+    FlushSlice() {
+        if (pending_.size() == window_)
+            DrainOne();
+        // Capture owners, not the writer: even a queue-allocation failure must
+        // not leave an encryption task referring to a destroyed writer.
+        auto future = folly::via(
+            &writer_.pool_,
+            [encryptor = writer_.encryptor_, data = std::move(buffer_)] {
+                return encryptor->Encrypt(data);
+            }).semi();
+        auto drain = folly::makeGuard([&] { DrainFuture(future); });
+        pending_.push_back(std::move(future));
+        buffer_.clear();
+    }
+
+    void
+    DrainOne() {
+        auto encrypted = std::move(pending_.front()).get();
+        pending_.pop_front();
+        AssertInfo(!encrypted.empty(),
+                   "cipher returned an empty encrypted slice");
+        AssertInfo(encrypted.size() <= std::numeric_limits<size_t>::max() -
+                                           MILVUS_V3_MAGIC_SIZE -
+                                           MILVUS_V3_FOOTER_SIZE -
+                                           writer_.current_offset_,
+                   "encrypted entry exceeds container capacity");
+        writer_.WriteLocal(encrypted.data(), encrypted.size());
+        slices_.push_back({writer_.current_offset_, encrypted.size()});
+        writer_.current_offset_ += encrypted.size();
+    }
+
+    IndexEntryEncryptedLocalWriter& writer_;
+    const size_t window_;
+    std::string buffer_;
+    std::deque<folly::SemiFuture<std::string>> pending_;
+    std::vector<SliceMeta> slices_;
+    size_t bytes_ = 0;
+    uint32_t crc_ = 0;
+};
 
 IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
     const std::string& remote_path,
@@ -58,6 +204,8 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
       collection_id_(collection_id),
       slice_size_(slice_size),
       pool_(ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE)) {
+    AssertInfo(fs_ != nullptr && cipher_plugin_ != nullptr,
+               "encrypted writer requires filesystem and cipher plugin");
     AssertInfo(IsStreamSliceSizeAligned(slice_size_),
                "Encrypted entry slice_size must be {}-byte aligned, got {}",
                kStreamSliceAlignment,
@@ -73,13 +221,15 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
     std::string dir = temp_dir.empty() ? "/tmp" : temp_dir;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    AssertInfo(!ec,
-               "Failed to create encrypted index temp directory {}: {}",
-               dir,
-               ec.message());
+    if (ec)
+        ThrowInfo(FileCreateFailed,
+                  "failed to create encrypted index temp directory {}: {}",
+                  dir,
+                  ec.message());
     local_path_ = dir + "/milvus_enc_" + boost::uuids::to_string(uuid);
 
-    local_fd_ = ::open(local_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    local_fd_ = ::open(
+        local_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (local_fd_ == -1) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to create temp file: {}",
@@ -87,13 +237,7 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
     }
 
     try {
-        auto written =
-            ::write(local_fd_, MILVUS_V3_MAGIC, MILVUS_V3_MAGIC_SIZE);
-        if (written != static_cast<ssize_t>(MILVUS_V3_MAGIC_SIZE)) {
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Failed to write magic number: {}",
-                      strerror(errno));
-        }
+        WriteLocal(MILVUS_V3_MAGIC, MILVUS_V3_MAGIC_SIZE);
     } catch (...) {
         ::close(local_fd_);
         local_fd_ = -1;
@@ -103,9 +247,64 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
 }
 
 IndexEntryEncryptedLocalWriter::~IndexEntryEncryptedLocalWriter() {
-    if (local_fd_ != -1) {
+    if (local_fd_ != -1)
         ::close(local_fd_);
+    if (!local_path_.empty())
         ::unlink(local_path_.c_str());
+}
+
+void
+IndexEntryEncryptedLocalWriter::WriteLocal(const void* data, size_t size) {
+    const auto* bytes = static_cast<const char*>(data);
+    size_t written = 0;
+    while (written < size) {
+        const auto count = ::write(
+            local_fd_,
+            bytes + written,
+            std::min(size - written,
+                     static_cast<size_t>(std::numeric_limits<ssize_t>::max())));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0)
+            ThrowInfo(FileWriteFailed,
+                      "failed to write encrypted index: {}",
+                      strerror(errno));
+        if (count == 0)
+            ThrowInfo(FileWriteFailed,
+                      "encrypted index write made no progress");
+        written += static_cast<size_t>(count);
+    }
+}
+
+void
+IndexEntryEncryptedLocalWriter::WriteEntryStream(
+    const std::string& name,
+    const std::function<void(milvus::OutputStream&)>& produce) {
+    AssertInfo(name != MILVUS_V3_META_ENTRY_NAME,
+               "reserved index entry name: {}",
+               name);
+    WriteProducedEntry(name, produce);
+}
+
+void
+IndexEntryEncryptedLocalWriter::WriteProducedEntry(
+    const std::string& name,
+    const std::function<void(milvus::OutputStream&)>& produce) {
+    AssertInfo(state_ == State::Open,
+               "index writer is busy, finished or failed");
+    AssertInfo(static_cast<bool>(produce), "entry producer must not be empty");
+    CheckDuplicateName(name);
+    state_ = State::Writing;
+    try {
+        EntryStream stream(*this);
+        produce(stream);
+        AssertInfo(state_ == State::Writing,
+                   "entry producer suppressed a write failure");
+        dir_entries_.push_back(stream.Complete(name));
+        state_ = State::Open;
+    } catch (...) {
+        state_ = State::Failed;
+        throw;
     }
 }
 
@@ -113,201 +312,116 @@ void
 IndexEntryEncryptedLocalWriter::WriteEntry(const std::string& name,
                                            const void* data,
                                            size_t size) {
-    AssertInfo(!finished_, "Cannot write after Finish() has been called");
-    CheckDuplicateName(name);
-    EncryptAndWriteSlices(name, reinterpret_cast<const uint8_t*>(data), size);
-}
-
-static std::string
-ReadExact(int fd, size_t len) {
-    std::string buf(len, '\0');
-    size_t total_read = 0;
-    while (total_read < len) {
-        ssize_t n = ::read(fd, buf.data() + total_read, len - total_read);
-        if (n == -1 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            ThrowInfo(ErrorCode::FileReadFailed,
-                      "Failed to read from file descriptor: {}",
-                      strerror(errno));
-        }
-        total_read += n;
-    }
-    return buf;
+    WriteEntryStream(name,
+                     [&](OutputStream& stream) { stream.Write(data, size); });
 }
 
 void
 IndexEntryEncryptedLocalWriter::WriteEntry(const std::string& name,
                                            int fd,
                                            size_t size) {
-    AssertInfo(!finished_, "Cannot write after Finish() has been called");
-    CheckDuplicateName(name);
-
-    std::vector<SliceMeta> slices;
-    const size_t W = std::max(static_cast<size_t>(pool_.numThreads()),
-                              static_cast<size_t>(1));
-    std::deque<folly::SemiFuture<std::string>> pending;
-    size_t remaining = size;
-    uint32_t crc = 0;
-
-    // Encryption tasks capture `this`; on error the caller destroys the
-    // writer, so finish them before unwinding (see #46958).
-    auto drain_on_unwind =
-        folly::makeGuard([&pending]() { DrainFutures(pending); });
-
-    while (remaining > 0 || !pending.empty()) {
-        // Fill the sliding window: read one slice from fd and submit encryption
-        while (pending.size() < W && remaining > 0) {
-            size_t len = std::min(remaining, slice_size_);
-            auto slice_data = ReadExact(fd, len);
-            crc = Crc32cUpdate(
-                crc, reinterpret_cast<const uint8_t*>(slice_data.data()), len);
-            pending.push_back(
-                folly::via(&pool_, [this, s = std::move(slice_data)]() {
-                    return encryptor_->Encrypt(s);
-                }).semi());
-            remaining -= len;
-        }
-        // Drain the oldest completed future
-        if (!pending.empty()) {
-            auto encrypted = std::move(pending.front()).get();
-            pending.pop_front();
-            auto written =
-                ::write(local_fd_, encrypted.data(), encrypted.size());
-            if (!(written == static_cast<ssize_t>(encrypted.size()))) {
-                ThrowInfo(ErrorCode::FileWriteFailed,
-                          "Failed to write encrypted slice");
-            }
-            slices.push_back(
-                {current_offset_, static_cast<uint64_t>(encrypted.size())});
-            current_offset_ += encrypted.size();
-        }
-    }
-    dir_entries_.push_back(
-        {name, static_cast<uint64_t>(size), crc, std::move(slices)});
-}
-
-void
-IndexEntryEncryptedLocalWriter::EncryptAndWriteSlices(const std::string& name,
-                                                      const uint8_t* data,
-                                                      size_t size) {
-    std::vector<SliceMeta> slices;
-    const size_t W = std::max(static_cast<size_t>(pool_.numThreads()),
-                              static_cast<size_t>(1));
-    std::deque<folly::SemiFuture<std::string>> pending;
-    size_t remaining = size;
-    size_t read_offset = 0;
-    uint32_t crc = 0;
-
-    // Encryption tasks capture `this`; on error the caller destroys the
-    // writer, so finish them before unwinding (see #46958).
-    auto drain_on_unwind =
-        folly::makeGuard([&pending]() { DrainFutures(pending); });
-
-    while (remaining > 0 || !pending.empty()) {
-        while (pending.size() < W && remaining > 0) {
-            size_t len = std::min(remaining, slice_size_);
-            crc = Crc32cUpdate(crc, data + read_offset, len);
-            auto slice_data = std::string(
-                reinterpret_cast<const char*>(data + read_offset), len);
-            pending.push_back(
-                folly::via(&pool_, [this, s = std::move(slice_data)]() {
-                    return encryptor_->Encrypt(s);
-                }).semi());
-            read_offset += len;
-            remaining -= len;
-        }
-        if (!pending.empty()) {
-            auto encrypted = std::move(pending.front()).get();
-            pending.pop_front();
-            auto written =
-                ::write(local_fd_, encrypted.data(), encrypted.size());
-            if (!(written == static_cast<ssize_t>(encrypted.size()))) {
-                ThrowInfo(ErrorCode::FileWriteFailed,
-                          "Failed to write encrypted slice");
-            }
-            slices.push_back(
-                {current_offset_, static_cast<uint64_t>(encrypted.size())});
-            current_offset_ += encrypted.size();
-        }
-    }
-    dir_entries_.push_back({name, size, crc, std::move(slices)});
+    WriteEntryStream(name,
+                     [&](OutputStream& stream) { stream.Write(fd, size); });
 }
 
 void
 IndexEntryEncryptedLocalWriter::Finish() {
-    AssertInfo(!finished_, "Finish() has already been called");
-
-    // Write __meta__ entry (encrypted, as last entry in Data Region)
-    std::string meta_str = meta_json_.dump();
-    EncryptAndWriteSlices(MILVUS_V3_META_ENTRY_NAME,
-                          reinterpret_cast<const uint8_t*>(meta_str.data()),
-                          meta_str.size());
-    // meta_entry_size is the on-disk (ciphertext) size of the meta entry
-    size_t meta_entry_size = 0;
-    const auto& meta_dir = dir_entries_.back();
-    for (const auto& s : meta_dir.slices) {
-        meta_entry_size += s.size;
-    }
-
-    // Build Directory Table JSON
-    nlohmann::json dir_json;
-    dir_json["slice_size"] = slice_size_;
-    dir_json["entries"] = nlohmann::json::array();
-
-    for (const auto& entry : dir_entries_) {
-        nlohmann::json e;
-        e["name"] = entry.name;
-        e["original_size"] = entry.original_size;
-        e["crc32"] = Crc32cToHex(entry.crc32);
-        e["slices"] = nlohmann::json::array();
-        for (const auto& s : entry.slices) {
-            e["slices"].push_back({{"offset", s.offset}, {"size", s.size}});
+    AssertInfo(state_ == State::Open,
+               "index writer is busy, finished or failed");
+    try {
+        // Write __meta__ entry (encrypted, as last entry in Data Region)
+        std::string meta_str = meta_json_.dump();
+        WriteProducedEntry(MILVUS_V3_META_ENTRY_NAME,
+                           [&](OutputStream& stream) {
+                               stream.Write(meta_str.data(), meta_str.size());
+                           });
+        state_ = State::Writing;
+        // meta_entry_size is the on-disk (ciphertext) size of the meta entry
+        size_t meta_entry_size = 0;
+        const auto& meta_dir = dir_entries_.back();
+        for (const auto& s : meta_dir.slices) {
+            meta_entry_size += s.size;
         }
-        dir_json["entries"].push_back(std::move(e));
+
+        // Build Directory Table JSON
+        nlohmann::json dir_json;
+        dir_json["slice_size"] = slice_size_;
+        dir_json["entries"] = nlohmann::json::array();
+
+        for (const auto& entry : dir_entries_) {
+            nlohmann::json e;
+            e["name"] = entry.name;
+            e["original_size"] = entry.original_size;
+            e["crc32"] = Crc32cToHex(entry.crc32);
+            e["slices"] = nlohmann::json::array();
+            for (const auto& s : entry.slices) {
+                e["slices"].push_back({{"offset", s.offset}, {"size", s.size}});
+            }
+            dir_json["entries"].push_back(std::move(e));
+        }
+
+        dir_json["__edek__"] = edek_;
+        dir_json["__ez_id__"] = std::to_string(ez_id_);
+
+        auto dir_str = dir_json.dump();
+        AssertInfo(meta_entry_size <= std::numeric_limits<uint32_t>::max() &&
+                       dir_str.size() <= std::numeric_limits<uint32_t>::max(),
+                   "encrypted index metadata exceeds footer size limit");
+        AssertInfo(dir_str.size() <= std::numeric_limits<size_t>::max() -
+                                         MILVUS_V3_MAGIC_SIZE -
+                                         MILVUS_V3_FOOTER_SIZE -
+                                         current_offset_,
+                   "encrypted index directory exceeds container capacity");
+        WriteLocal(dir_str.data(), dir_str.size());
+
+        // Write 32-byte Footer
+        uint8_t footer[MILVUS_V3_FOOTER_SIZE] = {};
+        uint16_t version = MILVUS_V3_FORMAT_VERSION;
+        uint32_t meta_size_u32 = static_cast<uint32_t>(meta_entry_size);
+        uint32_t dir_size_u32 = static_cast<uint32_t>(dir_str.size());
+
+        milvus::fastmem::FastMemcpy(footer + 0, &version, sizeof(uint16_t));
+        milvus::fastmem::FastMemcpy(
+            footer + 24, &meta_size_u32, sizeof(uint32_t));
+        milvus::fastmem::FastMemcpy(
+            footer + 28, &dir_size_u32, sizeof(uint32_t));
+
+        WriteLocal(footer, MILVUS_V3_FOOTER_SIZE);
+
+        const auto fd = std::exchange(local_fd_, -1);
+        if (::close(fd) != 0)
+            ThrowInfo(FileWriteFailed,
+                      "failed to close encrypted staging file: {}",
+                      strerror(errno));
+
+        auto cleanup_local_file =
+            folly::makeGuard([this]() { ::unlink(local_path_.c_str()); });
+        UploadLocalFile();
+        total_bytes_written_ = MILVUS_V3_MAGIC_SIZE + current_offset_ +
+                               dir_str.size() + MILVUS_V3_FOOTER_SIZE;
+        state_ = State::Finished;
+    } catch (...) {
+        state_ = State::Failed;
+        throw;
     }
-
-    dir_json["__edek__"] = edek_;
-    dir_json["__ez_id__"] = std::to_string(ez_id_);
-
-    auto dir_str = dir_json.dump();
-    auto written = ::write(local_fd_, dir_str.data(), dir_str.size());
-    if (!(written == static_cast<ssize_t>(dir_str.size()))) {
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to write directory table");
-    }
-
-    // Write 32-byte Footer
-    uint8_t footer[MILVUS_V3_FOOTER_SIZE] = {};
-    uint16_t version = MILVUS_V3_FORMAT_VERSION;
-    uint32_t meta_size_u32 = static_cast<uint32_t>(meta_entry_size);
-    uint32_t dir_size_u32 = static_cast<uint32_t>(dir_str.size());
-
-    milvus::fastmem::FastMemcpy(footer + 0, &version, sizeof(uint16_t));
-    milvus::fastmem::FastMemcpy(footer + 24, &meta_size_u32, sizeof(uint32_t));
-    milvus::fastmem::FastMemcpy(footer + 28, &dir_size_u32, sizeof(uint32_t));
-
-    written = ::write(local_fd_, footer, MILVUS_V3_FOOTER_SIZE);
-    if (!(written == static_cast<ssize_t>(MILVUS_V3_FOOTER_SIZE))) {
-        ThrowInfo(ErrorCode::FileWriteFailed, "Failed to write footer");
-    }
-
-    ::close(local_fd_);
-    local_fd_ = -1;
-
-    total_bytes_written_ = MILVUS_V3_MAGIC_SIZE + current_offset_ +
-                           dir_str.size() + MILVUS_V3_FOOTER_SIZE;
-
-    auto cleanup_local_file =
-        folly::makeGuard([this]() { ::unlink(local_path_.c_str()); });
-    UploadLocalFile();
-
-    finished_ = true;
 }
 
 void
 IndexEntryEncryptedLocalWriter::UploadLocalFile() {
+    // Object stores have no parent directories to create.
+    if (milvus_storage::IsLocalFileSystem(fs_)) {
+        const auto parent =
+            std::filesystem::path(remote_path_).parent_path().string();
+        if (!parent.empty()) {
+            const auto status = fs_->CreateDir(parent, /*recursive=*/true);
+            if (!status.ok()) {
+                ThrowInfo(ArrowStatusToErrorCode(status),
+                          "failed to create encrypted index directory {}: {}",
+                          parent,
+                          status.ToString());
+            }
+        }
+    }
     auto result = fs_->OpenOutputStream(remote_path_);
     if (!result.ok()) {
         ThrowInfo(ArrowStatusToErrorCode(result.status()),

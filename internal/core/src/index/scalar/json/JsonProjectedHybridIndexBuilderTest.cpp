@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -61,7 +62,8 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
                     std::string_view path,
                     int cardinality_limit = 16,
                     int engine_version = 3,
-                    const std::string& index_type = HYBRID_INDEX_TYPE) {
+                    const std::string& index_type = HYBRID_INDEX_TYPE,
+                    const std::string& avocet_mode = "resident") {
     Config params = {
         {"field_type", static_cast<int>(DataType::JSON)},
         {"value_type", static_cast<int>(value_type)},
@@ -74,6 +76,9 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         {SCALAR_INDEX_ENGINE_VERSION, engine_version},
         {ENABLE_ARRAY_SORT_INDEX, true},
     };
+    if (engine_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        params[AVOCET_BUILD_MODE] = avocet_mode;
+    }
     if (index_type == HYBRID_INDEX_TYPE) {
         params[BITMAP_INDEX_CARDINALITY_LIMIT] = cardinality_limit;
         params[HYBRID_LOW_CARDINALITY_INDEX_TYPE] = BITMAP_INDEX_TYPE;
@@ -371,6 +376,63 @@ TEST(JsonProjectedHybridIndexBuilderTest,
             OpenV3(backend, SerializeV3(*artifact), {.row_count = raw.size()});
         ASSERT_NE(reader, nullptr);
         EXPECT_EQ(reader->Count(), raw.size());
+    }
+}
+
+TEST(JsonProjectedHybridIndexBuilderTest,
+     InvertedArrayValidityRequiresArrayAtPath) {
+    const std::vector<std::string> raw{R"({"a":[false,1,"a"]})",
+                                       R"({"a":[]})",
+                                       R"({})",
+                                       R"({"a":null})",
+                                       R"({"a":3})",
+                                       R"({"a":[null,{},[]]})",
+                                       ""};
+    for (const auto& [value_type, cast, type_name] :
+         {std::tuple{DataType::BOOL, "ARRAY_BOOL", "Bool"},
+          std::tuple{DataType::DOUBLE, "ARRAY_DOUBLE", "Double"},
+          std::tuple{DataType::VARCHAR, "ARRAY_VARCHAR", "Varchar"}}) {
+        for (const auto mode :
+             milvus::index::test::AvocetTestBackendIds("tantivy")) {
+            const bool native = std::string_view(mode) != "tantivy";
+            const auto persisted = BuildProjectedIndex(raw,
+                                                       value_type,
+                                                       cast,
+                                                       "/a",
+                                                       16,
+                                                       native ? 6 : 5,
+                                                       INVERTED_INDEX_TYPE,
+                                                       mode);
+            for (const bool mmap : {false, true}) {
+                auto name = std::string("JsonProjectedInvertedArray") +
+                            type_name + (mmap ? "Mmap" : "");
+                if (native) {
+                    name += std::string_view(mode) == "resident"
+                                ? "AvocetResident"
+                                : "AvocetAdditional";
+                }
+                const auto& backend =
+                    ScalarReaderBackends().Get<ArrayView>(name);
+                for (const bool use_async : {false, true}) {
+                    SCOPED_TRACE(name + "/async=" + std::to_string(use_async));
+                    auto reader = OpenV3(backend,
+                                         persisted,
+                                         {.row_count = raw.size()},
+                                         use_async);
+                    const auto* json =
+                        dynamic_cast<const IJsonIndexReader*>(reader.get());
+                    ASSERT_NE(json, nullptr);
+                    auto resolved =
+                        json->Resolve("/a", JsonCastType::FromString(cast));
+                    ASSERT_TRUE(static_cast<bool>(resolved));
+                    const auto* nulls =
+                        dynamic_cast<const INullReader*>(resolved.get());
+                    ASSERT_NE(nulls, nullptr);
+                    ExpectHits(nulls->IsNotNull(), raw.size(), {0, 1, 5});
+                    ExpectHits(nulls->IsNull(), raw.size(), {2, 3, 4, 6});
+                }
+            }
+        }
     }
 }
 

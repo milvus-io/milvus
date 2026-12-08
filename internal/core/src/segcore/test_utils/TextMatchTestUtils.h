@@ -19,6 +19,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common/FieldData.h"
@@ -34,6 +35,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "storage/InsertData.h"
+#include "storage/MmapManager.h"
 #include "storage/PayloadReader.h"
 #include "storage/Util.h"
 #include "storage/artifact/LocalDirectory.h"
@@ -41,6 +43,29 @@
 #include "test_utils/GenExprProto.h"
 
 namespace milvus::segcore::text_test {
+
+class SealedTextMatchTest
+    : public ::testing::TestWithParam<std::tuple<int64_t, bool>> {
+ protected:
+    void
+    SetUp() override {
+        root_ = storage::LocalDirectory::CreateOwned(
+            "/tmp", "sealed-local-text-XXXXXX", "sealed text test");
+        auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
+        saved_mmap_ = mmap;
+        mmap.mmap_path = root_->Path();
+        mmap.scalar_index_enable_mmap = std::get<1>(GetParam());
+        config_.set_local_text_index_version(std::get<0>(GetParam()));
+    }
+    void
+    TearDown() override {
+        storage::MmapManager::GetInstance().GetMmapConfig() = saved_mmap_;
+        EXPECT_TRUE(std::filesystem::is_empty(root_->Path()));
+    }
+    SegcoreConfig config_;
+    storage::MmapConfig saved_mmap_;
+    std::shared_ptr<storage::LocalDirectory> root_;
+};
 
 inline std::shared_ptr<milvus_storage::api::Properties>
 get_default_local_storage_config() {
@@ -198,12 +223,14 @@ PrepareInsertBinlog(int64_t,
 }
 
 inline std::unique_ptr<SegmentSealed>
-CreateSealedWithFieldDataLoaded(const SchemaPtr& schema,
-                                const TextTestData& data) {
+CreateSealedWithFieldDataLoaded(
+    const SchemaPtr& schema,
+    const TextTestData& data,
+    const SegcoreConfig& config = SegcoreConfig::default_config()) {
     auto manager =
         storage::CreateChunkManager(get_default_local_storage_config());
     auto info = PrepareInsertBinlog(1, 2, 3, data, manager);
-    auto segment = CreateSealedSegment(schema, empty_index_meta);
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 0, config);
     segment->LoadFieldData(info);
     return segment;
 }

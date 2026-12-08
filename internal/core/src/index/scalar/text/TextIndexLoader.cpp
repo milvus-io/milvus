@@ -14,14 +14,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/scalar/AvocetOptions.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
+#include "common/Utils.h"
 #include "index/scalar/text/TextIndexLoader.h"
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
 #include "index/SingleCellIndexStorageTranslator.h"
+#include "index/TantivyCacheUtils.h"
 #include "cachinglayer/Manager.h"
 
 #include <algorithm>
@@ -38,6 +41,12 @@
 #include <vector>
 
 #include "index/ParamUtils.h"
+#include "index/IndexLoadContext.h"
+#include "index/LoadResource.h"
+#include "index/scalar/AvocetArtifact.h"
+#include "folly/coro/WithCancellation.h"
+#include "storage/EntryStreamUtils.h"
+#include "tokenizer.h"
 #include "index/scalar/PackedDirectoryLoad.h"
 #include <array>
 #include "common/EasyAssert.h"
@@ -303,14 +312,15 @@ struct TextLoadState {
     size_t payload_bytes{0};
 };
 
-// Open staged Tantivy files, register the analyzer and validate null rows
-// before reader creation.
+// Open staged Tantivy files and register the analyzer; complete-load callers
+// may also request the validated NULL sidecar.
 folly::coro::Task<void>
 LoadState(bool use_async,
           storage::FileSource& source,
           const storage::LoadOptions& opts,
           RuntimeParams params,
-          TextLoadState& result) {
+          TextLoadState& result,
+          bool include_nulls) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto effective = ResolveLoadOptions(opts);
     const auto entries = ReadPersistedEntries(source);
@@ -357,7 +367,8 @@ LoadState(bool use_async,
             engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
                 directory->Path().c_str(),
                 effective.file_backed,
-                SetBitsetSealed);
+                SetBitsetSealed,
+                directory);
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -370,12 +381,17 @@ LoadState(bool use_async,
     engine->register_tokenizer(params.analyzer_name.c_str(),
                                params.analyzer_params.c_str());
     const auto count = static_cast<int64_t>(engine->count());
-    auto null_offsets = (co_await ReadNullOffsets(use_async,
-                                                  opts,
-                                                  source,
-                                                  entries.has_null,
-                                                  effective.directory_parent,
-                                                  static_cast<size_t>(count)));
+    std::shared_ptr<const std::vector<size_t>> null_offsets;
+    if (include_nulls) {
+        null_offsets = co_await ReadNullOffsets(use_async,
+                                                opts,
+                                                source,
+                                                entries.has_null,
+                                                effective.directory_parent,
+                                                static_cast<size_t>(count));
+    } else {
+        null_offsets = std::make_shared<const std::vector<size_t>>();
+    }
     size_t payload_bytes = 0;
     {
         auto local_io = [&] {
@@ -426,14 +442,305 @@ MakeStorage(const TextLoadState& state, const storage::LoadOptions& opts) {
     return storage;
 }
 
+// Analyzer configuration is persisted as strings for the existing tokenizer;
+// compare JSON objects so whitespace and key ordering cannot cause conflicts.
+Config
+AnalyzerObject(const std::string& value) {
+    const auto parsed =
+        Config::parse(value.empty() ? "{}" : value, nullptr, false);
+    if (!parsed.is_object()) {
+        ThrowInfo(DataFormatBroken,
+                  "native text analyzer configuration must be a JSON object");
+    }
+    return parsed;
+}
+
+RuntimeParams
+NativeRuntimeParams(const Config& metadata, const Config& params) {
+    auto runtime = ParseRuntimeParams(params);
+    const auto analyzer = metadata.find(TEXT_ANALYZER);
+    if (analyzer == metadata.end() || !analyzer->is_object()) {
+        ThrowInfo(DataFormatBroken,
+                  "native text artifact requires analyzer metadata");
+    }
+    const auto read = [&](const char* persisted,
+                          const char* option,
+                          bool json) {
+        const auto entry = analyzer->find(persisted);
+        if (entry == analyzer->end() || !entry->is_string()) {
+            ThrowInfo(
+                DataFormatBroken, "invalid native text analyzer {}", persisted);
+        }
+        auto value = entry->get<std::string>();
+        if (!json && value.empty()) {
+            ThrowInfo(DataFormatBroken,
+                      "native text analyzer name must not be empty");
+        }
+        const auto normalized = json ? AnalyzerObject(value) : Config(value);
+        if (const auto supplied = params.find(option);
+            supplied != params.end()) {
+            if (!supplied->is_string() ||
+                (json ? AnalyzerObject(supplied->get<std::string>())
+                      : *supplied) != normalized) {
+                ThrowInfo(
+                    DataFormatBroken,
+                    "native text analyzer {} disagrees with load parameters",
+                    persisted);
+            }
+        }
+        return value;
+    };
+    runtime.analyzer_name = read("name", "analyzer_name", false);
+    runtime.analyzer_params = read("params", "analyzer_params", true);
+    runtime.analyzer_extra_info =
+        read("extra_info", "analyzer_extra_info", true);
+    return runtime;
+}
+
+folly::coro::Task<std::unique_ptr<TextIndexStorage>>
+LoadNativeTextHandle(const storage::PackedIndexFile& file,
+                     const storage::LoadOptions& options,
+                     OpContext* parent) {
+    IndexLoadContext context(parent, 0);
+    context.ctx.cancellation_token = folly::cancellation_token_merge(
+        context.ctx.cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    const auto& token = context.ctx.cancellation_token;
+    storage::ThrowIfCancelled(token, "load native text");
+    auto components = OpenAvocetComponents(
+        file,
+        GetValueFromConfig<int64_t>(options.params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(2));
+    if (!components.positions) {
+        ThrowInfo(DataFormatBroken,
+                  "native text requires a positions component");
+    }
+    const auto runtime = NativeRuntimeParams(file.IndexMeta(), options.params);
+    const auto info =
+        co_await avocet::InspectInvertedIndexAsync(components, &context.ctx);
+    ValidateAvocetBackendOptions(options.params);
+    avocet::ValidateInvertedIndexBackend<avocet::Utf8>(
+        info, AvocetProperties(options.params));
+    const auto rows =
+        GetValueFromConfig<int64_t>(options.params, INDEX_NUM_ROWS_KEY);
+    if (rows && *rows > 0 && *rows != info.document_count) {
+        ThrowInfo(DataFormatBroken,
+                  "text index count {} disagrees with metadata count {}",
+                  info.document_count,
+                  *rows);
+    }
+    auto analyzer = std::make_shared<tantivy::Tokenizer>(
+        std::string(runtime.analyzer_params),
+        std::string(runtime.analyzer_extra_info));
+    storage::ThrowIfCancelled(token, "open native text engine");
+    const auto effective = ResolveLoadOptions(options);
+    std::shared_ptr<storage::LocalDirectory> directory;
+    avocet::LoadConfig config;
+    ValidateAvocetBackendOptions(options.params);
+    config.options = AvocetProperties(options.params);
+    config.local_file_io = MakeAvocetLocalFileIO(&context.ctx);
+    if (effective.file_backed) {
+        directory =
+            CreateTextIndexDirectory(effective.directory_parent, "loaded");
+        config.backing = avocet::CacheBacking::LocalFile;
+        config.local_directory = directory->Path();
+    }
+    auto engine = co_await avocet::OpenInvertedIndexAsync<avocet::Utf8>(
+        std::move(components), std::move(config), &context.ctx);
+    auto storage = std::make_unique<TextIndexStorage>(
+        std::move(directory),
+        TextIndexStorage::Native{std::move(engine), std::move(analyzer)},
+        std::make_shared<const std::vector<size_t>>(),
+        static_cast<int64_t>(info.document_count),
+        runtime.value_type,
+        effective.file_backed,
+        0);
+    storage::ThrowIfCancelled(token, "publish native text");
+    co_return storage;
+}
+
+folly::coro::Task<std::unique_ptr<TextIndexData>>
+LoadNativeTextData(const storage::PackedIndexFile& file,
+                   const storage::LoadOptions& options,
+                   OpContext* parent) {
+    IndexLoadContext context(parent, 0);
+    context.ctx.cancellation_token = folly::cancellation_token_merge(
+        context.ctx.cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    const auto& token = context.ctx.cancellation_token;
+    storage::ThrowIfCancelled(token, "load native text validity");
+    auto components = OpenAvocetComponents(
+        file,
+        GetValueFromConfig<int64_t>(options.params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(2));
+    const auto info =
+        co_await avocet::InspectInvertedIndexAsync(components, &context.ctx);
+    ValidateAvocetBackendOptions(options.params);
+    avocet::ValidateInvertedIndexBackend<avocet::Utf8>(
+        info, AvocetProperties(options.params));
+    const auto count = info.document_count;
+    auto nulls = std::make_shared<std::vector<size_t>>();
+    if (file.Directory().HasEntry(INDEX_NULL_OFFSET)) {
+        const auto bytes =
+            file.Directory().At(INDEX_NULL_OFFSET).plaintext_size;
+        if (bytes % sizeof(size_t) != 0 || bytes / sizeof(size_t) > count) {
+            ThrowInfo(DataFormatBroken,
+                      "invalid native text null-offset byte size");
+        }
+        nulls->resize(bytes / sizeof(size_t));
+        co_await ReadAvocetSidecarAsync(
+            file, INDEX_NULL_OFFSET, nulls->data(), bytes, token);
+        ValidateNullOffsets(*nulls, count);
+    }
+    auto data = std::make_unique<TextIndexData>(TextIndexData{
+        SharedValidityBitmap::FromValidatedNullOffsets(count, *nulls)});
+    storage::ThrowIfCancelled(token, "publish native text validity");
+    co_return data;
+}
+
+// Direct loader tests and uncached callers use the same two loading routines.
+folly::coro::Task<std::unique_ptr<TextIndexStorage>>
+LoadNativeText(const storage::PackedIndexFile& file,
+               const storage::LoadOptions& options,
+               OpContext* parent) {
+    auto storage = co_await LoadNativeTextHandle(file, options, parent);
+    auto data = co_await LoadNativeTextData(file, options, parent);
+    AssertInfo(data->validity.Count() == static_cast<size_t>(storage->count_),
+               "text validity disagrees with initialized index count");
+    storage->validity_ = std::move(data->validity);
+    co_return storage;
+}
+
 /**
  * @brief Per-load payload owners and decoding state, retained by IndexLoadPlan.
  */
 struct PackedTextState {
+    std::optional<size_t> row_count;
     PackedDirectoryTargets targets;
     RuntimeParams runtime;
     EffectiveLoadOptions effective;
 };
+
+folly::coro::Task<std::unique_ptr<TextIndexStorage>>
+LoadLegacyTextStorage(storage::FileSource& source,
+                      const storage::LoadOptions& opts,
+                      bool use_async,
+                      bool include_nulls) {
+    TextLoadState state;
+    auto load = [&]() -> folly::coro::Task<std::unique_ptr<TextIndexStorage>> {
+        co_await LoadState(use_async,
+                           source,
+                           opts,
+                           ParseRuntimeParams(opts.params),
+                           state,
+                           include_nulls);
+        co_return MakeStorage(state, opts);
+    };
+    auto result = co_await folly::coro::co_awaitTry(load());
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    auto cleanup = [&] {
+        state.engine.reset();
+        state.directory.reset();
+    };
+    if (use_async) {
+        co_await storage::RunLocalFileIOAsync(cleanup, priority);
+    } else {
+        cleanup();
+    }
+    co_return std::move(result).value();
+}
+
+IndexLoadPlan
+PlanPackedText(const storage::IndexEntryDirectory& directory,
+               const nlohmann::json& metadata,
+               const storage::LoadOptions& opts,
+               PackedDirectoryPart part,
+               std::optional<size_t> count) {
+    auto state = std::make_shared<PackedTextState>();
+    IndexLoadPlan plan;
+    plan.load_context = state;
+    state->row_count = count;
+    state->runtime = ParseRuntimeParams(opts.params);
+    state->effective = ResolveLoadOptions(opts);
+    if (part != PackedDirectoryPart::Nulls)
+        state->targets.directory = CreateTextIndexDirectory(
+            state->effective.directory_parent, "loaded");
+    PlanPackedDirectory(directory,
+                        metadata,
+                        {},
+                        true,
+                        state->effective.file_backed,
+                        state->targets,
+                        plan,
+                        count,
+                        part);
+    return plan;
+}
+
+folly::coro::Task<std::unique_ptr<TextIndexStorage>>
+FinishPackedTextStorage(IndexLoadPlan& plan,
+                        const storage::LoadOptions& opts,
+                        bool use_async,
+                        bool include_nulls) {
+    const auto& state = std::any_cast<const std::shared_ptr<PackedTextState>&>(
+        plan.load_context);
+    AssertInfo(state != nullptr, "Text packed load context is null");
+    const auto& directory = state->targets.directory;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
+    size_t file_bytes = 0;
+    auto local_io = [&] {
+        if (!tantivy_index_exist(directory->Path().c_str())) {
+            ThrowInfo(DataFormatBroken,
+                      "materialized Text artifact is not a Tantivy index");
+        }
+        engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
+            directory->Path().c_str(),
+            state->effective.file_backed,
+            SetBitsetSealed,
+            directory);
+
+        if (state->effective.file_backed)
+            file_bytes = TextIndexDirectoryBytes(*directory);
+    };
+    if (use_async) {
+        co_await storage::RunLocalFileIOAsync(local_io, priority);
+    } else {
+        local_io();
+    }
+    auto null_offsets =
+        include_nulls
+            ? FinishPackedNullOffsets(state->targets,
+                                      static_cast<size_t>(engine->count()))
+            : std::make_shared<const std::vector<size_t>>();
+    engine->set_analyzer_extra_info(state->runtime.analyzer_extra_info);
+    engine->register_tokenizer(state->runtime.analyzer_name.c_str(),
+                               state->runtime.analyzer_params.c_str());
+    const auto count = static_cast<int64_t>(engine->count());
+    ValidateNullOffsets(*null_offsets, static_cast<size_t>(count));
+    TextLoadState loaded;
+    loaded.directory = directory;
+    loaded.engine = engine;
+    loaded.null_offsets = null_offsets;
+    loaded.params = state->runtime;
+    loaded.count = count;
+    loaded.reader_file_backed = state->effective.file_backed;
+    loaded.payload_bytes = state->effective.file_backed
+                               ? file_bytes
+                               : TextIndexRamPayloadBytes(*engine);
+    co_return MakeStorage(loaded, opts);
+}
+
+// Preserve existing reader accounting while charging validity in its own cell.
+std::unique_ptr<tantivy::TantivyReaderResource>
+MakeTextReaderResource(std::unique_ptr<TextIndexStorage> storage) {
+    auto usage = storage->CellByteSize();
+    usage.memory_bytes -= sizeof(TextIndexData);
+    auto& reader = std::get<std::shared_ptr<tantivy::TantivyIndexWrapper>>(
+        storage->engine_);
+    return std::make_unique<tantivy::TantivyReaderResource>(
+        reader->CreateView(), usage);
+}
 
 }  // namespace
 
@@ -443,9 +750,30 @@ TextIndexLoader::Create(OpenedIndexSource source,
     auto loader = std::unique_ptr<TextIndexLoader>(
         new TextIndexLoader(std::move(source), std::move(options)));
     (void)DeriveCaps(loader->options_.params);
+    const auto version =
+        GetValueFromConfig<int64_t>(loader->options_.params,
+                                    SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(2);
+    if (version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        const auto* packed = std::get_if<PackedIndexSource>(&*loader->source_);
+        if (!packed ||
+            !std::holds_alternative<std::shared_ptr<storage::PackedIndexFile>>(
+                packed->reader)) {
+            ThrowInfo(DataFormatBroken,
+                      "native text version requires an Avocet packed source");
+        }
+    }
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
         (void)ReadPersistedEntries(*legacy->source);
+        if (legacy->source->HasEntry(INDEX_NULL_OFFSET)) {
+            const auto bytes = co_await legacy->source->EntrySizeAsync(
+                INDEX_NULL_OFFSET, legacy->use_async);
+            if (bytes < 0)
+                ThrowInfo(DataFormatBroken,
+                          "text NULL sidecar has negative size");
+            loader->legacy_null_bytes_ = bytes;
+        }
     }
     co_return loader;
 }
@@ -461,30 +789,235 @@ TextIndexLoader::Load(milvus::OpContext* context,
     if (rows && *rows > 0)
         count = *rows;
     const auto runtime = ParseRuntimeParams(options_.params);
-    const IndexMetadata metadata{
-        ReaderCaps{.text_match = true, .nested = runtime.nested},
-        runtime.nested ? Domain::Element : Domain::Row,
-        runtime.value_type,
-        count};
-    const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
-    const bool use_async =
-        legacy ? legacy->use_async
-               : std::holds_alternative<
-                     std::shared_ptr<storage::AsyncIndexEntryReader>>(
-                     std::get<PackedIndexSource>(*source_).reader);
-    auto source = std::move(*source_);
+    const IndexMetadata metadata{DeriveCaps(options_.params),
+                                 runtime.nested ? Domain::Element : Domain::Row,
+                                 runtime.value_type,
+                                 count};
+    std::shared_ptr<storage::PackedIndexFile> native_file;
+    if (const auto* packed = std::get_if<PackedIndexSource>(&*source_)) {
+        if (const auto* native =
+                std::get_if<std::shared_ptr<storage::PackedIndexFile>>(
+                    &packed->reader))
+            native_file = *native;
+    }
+    if (!native_file)
+        return LoadTantivy(context, cache, metadata);
+    auto cache_config = cache;
+    auto data_config = cache;
+    // Keep the initialized engine/analyzer resident; validity can be evicted.
+    cache_config.meta.support_eviction = false;
+    const auto handle_bytes = std::min<int64_t>(
+        cache.loaded_usage.memory_bytes,
+        kScalarIndexFixedResidentBytes - sizeof(TextIndexData));
+    cache_config.loaded_usage = {handle_bytes, 0};
+    cache_config.loading_overhead = {};
+    cache_config.shared_loading_overhead = {};
+    data_config.key += ".host";
+    data_config.loaded_usage.memory_bytes -= handle_bytes;
+    const auto sidecar_bytes =
+        native_file->Directory().HasEntry(INDEX_NULL_OFFSET)
+            ? std::min<uint64_t>(
+                  std::max<int64_t>(0, cache.storage_bytes),
+                  native_file->Directory().At(INDEX_NULL_OFFSET).plaintext_size)
+            : 0;
+    data_config.storage_bytes = sidecar_bytes;
+    cache_config.storage_bytes -= sidecar_bytes;
     source_.reset();
-    auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
-        return LoadStorage(source, options, ctx);
+    auto load = [file = native_file, options = options_](OpContext* ctx) {
+        return LoadNativeTextHandle(*file, options, ctx);
     };
     auto slot =
         cachinglayer::Manager::GetInstance().CreateCacheSlot<TextIndexStorage>(
             std::make_unique<
                 SingleCellIndexStorageTranslator<TextIndexStorage>>(
-                cache, use_async, std::move(load)),
+                std::move(cache_config), false, std::move(load)),
             context);
-    return std::make_shared<TextIndex>(std::move(slot), metadata);
+    auto load_data = [file = std::move(native_file),
+                      options = options_](OpContext* ctx) {
+        return LoadNativeTextData(*file, options, ctx);
+    };
+    auto data_slot =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<TextIndexData>(
+            std::make_unique<SingleCellIndexStorageTranslator<TextIndexData>>(
+                std::move(data_config), false, std::move(load_data)),
+            context);
+    return std::make_shared<TextIndex>(
+        std::move(slot), metadata, std::move(data_slot));
+}
+
+// Reader initialization and validity loading share a source, not a cache cell.
+IndexPtr
+TextIndexLoader::LoadTantivy(milvus::OpContext* context,
+                             const IndexCacheConfig& cache,
+                             IndexMetadata metadata) {
+    using Resource = tantivy::TantivyReaderResource;
+    auto source = std::move(*source_);
+    source_.reset();
+    const auto* legacy = std::get_if<LegacyIndexSource>(&source);
+    const auto* packed = std::get_if<PackedIndexSource>(&source);
+    const bool async =
+        legacy ? legacy->use_async
+               : std::holds_alternative<
+                     std::shared_ptr<storage::AsyncIndexEntryReader>>(
+                     packed->reader);
+    const auto null_bytes =
+        legacy ? static_cast<uint64_t>(legacy_null_bytes_)
+               : (packed->Directory().HasEntry(INDEX_NULL_OFFSET)
+                      ? packed->Directory().At(INDEX_NULL_OFFSET).plaintext_size
+                      : uint64_t{0});
+    auto host_bytes = [nullable = null_bytes != 0](int64_t count) -> int64_t {
+        return sizeof(TextIndexData) +
+               (nullable ? (count / 64 + (count % 64 != 0)) * 8 : 0);
+    };
+    auto reader_config = cache;
+    auto host_config = cache;
+    host_config.key += ".host";
+    host_config.loaded_usage = {
+        std::min(cache.loaded_usage.memory_bytes,
+                 host_bytes(metadata.count.value_or(0))),
+        0};
+    reader_config.loaded_usage.memory_bytes -=
+        host_config.loaded_usage.memory_bytes;
+    host_config.storage_bytes =
+        std::min<uint64_t>(cache.storage_bytes, null_bytes);
+    reader_config.storage_bytes -= host_config.storage_bytes;
+    if (legacy) {
+        ShareLegacyIndexScratch(cache, reader_config, host_config);
+    } else {
+        const auto read_scratch =
+            null_bytes != 0
+                ? EstimatePackedEntryReadScratch(
+                      packed->Directory().At(INDEX_NULL_OFFSET), async, true)
+                      .total_bytes
+                : uint64_t{0};
+        host_config.shared_loading_overhead = {
+            static_cast<int64_t>(std::min<uint64_t>(
+                cache.shared_loading_overhead.memory_bytes, read_scratch)),
+            0};
+        reader_config.shared_loading_overhead.memory_bytes -=
+            host_config.shared_loading_overhead.memory_bytes;
+        host_config.loading_overhead = {
+            static_cast<int64_t>(std::min<uint64_t>(
+                cache.loading_overhead.memory_bytes,
+                SaturatingAdd(
+                    null_bytes,
+                    read_scratch -
+                        host_config.shared_loading_overhead.memory_bytes))),
+            0};
+        reader_config.loading_overhead.memory_bytes -=
+            host_config.loading_overhead.memory_bytes;
+    }
+    auto load_reader = [source, options = options_](OpContext* ctx) mutable
+        -> folly::coro::Task<std::unique_ptr<Resource>> {
+        if (auto* legacy = std::get_if<LegacyIndexSource>(&source)) {
+            co_return co_await RunLegacyLoad<std::unique_ptr<Resource>>(
+                *legacy,
+                options,
+                [](storage::FileSource& files,
+                   const storage::LoadOptions& opts,
+                   bool async) -> folly::coro::Task<std::unique_ptr<Resource>> {
+                    auto storage = co_await LoadLegacyTextStorage(
+                        files, opts, async, false);
+                    co_return MakeTextReaderResource(std::move(storage));
+                },
+                ctx);
+        }
+        PackedPlanFn plan = [](const auto& entries,
+                               const auto& meta,
+                               const auto& opts) {
+            return PlanPackedText(
+                entries, meta, opts, PackedDirectoryPart::Reader, std::nullopt);
+        };
+        PackedFinish<std::unique_ptr<Resource>> finish =
+            +[](IndexLoadPlan& plan,
+                const storage::LoadOptions& opts,
+                bool async) -> folly::coro::Task<std::unique_ptr<Resource>> {
+            auto storage =
+                co_await FinishPackedTextStorage(plan, opts, async, false);
+            co_return MakeTextReaderResource(std::move(storage));
+        };
+        co_return co_await RunPackedIndexLoad<std::unique_ptr<Resource>>(
+            std::get<PackedIndexSource>(source),
+            options,
+            std::move(plan),
+            std::move(finish),
+            ctx);
+    };
+    auto wrapper = std::make_shared<tantivy::TantivyIndexWrapper>(
+        std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+            std::move(reader_config), async, std::move(load_reader)),
+        context);
+    auto rows = std::make_shared<TantivyRowCount>(wrapper);
+    auto estimate_host =
+        [rows,
+         host_bytes,
+         overhead = host_config.loading_overhead,
+         shared = host_config.shared_loading_overhead](OpContext* ctx)
+        -> folly::coro::Task<cachinglayer::LoadingResourceUsage> {
+        const auto count = co_await rows->Get(ctx);
+        co_return cachinglayer::LoadingResourceUsage{
+            {host_bytes(count), 0}, overhead, shared};
+    };
+    auto load_host = [source, options = options_, rows](OpContext* ctx) mutable
+        -> folly::coro::Task<std::unique_ptr<TextIndexData>> {
+        const auto count = co_await rows->Get(ctx);
+        if (auto* legacy = std::get_if<LegacyIndexSource>(&source)) {
+            co_return co_await RunLegacyLoad<std::unique_ptr<TextIndexData>>(
+                *legacy,
+                options,
+                [count](storage::FileSource& files,
+                        const storage::LoadOptions& opts,
+                        bool async)
+                    -> folly::coro::Task<std::unique_ptr<TextIndexData>> {
+                    const auto effective = ResolveLoadOptions(opts);
+                    auto nulls = co_await ReadNullOffsets(
+                        async,
+                        opts,
+                        files,
+                        files.HasEntry(INDEX_NULL_OFFSET),
+                        effective.directory_parent,
+                        count);
+                    co_return std::make_unique<TextIndexData>(
+                        SharedValidityBitmap::FromValidatedNullOffsets(count,
+                                                                       *nulls));
+                },
+                ctx);
+        }
+        PackedPlanFn plan =
+            [count](const auto& entries, const auto& meta, const auto& opts) {
+                return PlanPackedText(
+                    entries, meta, opts, PackedDirectoryPart::Nulls, count);
+            };
+        PackedFinish<std::unique_ptr<TextIndexData>> finish =
+            +[](IndexLoadPlan& plan,
+                const storage::LoadOptions&,
+                bool) -> folly::coro::Task<std::unique_ptr<TextIndexData>> {
+            const auto& state =
+                std::any_cast<const std::shared_ptr<PackedTextState>&>(
+                    plan.load_context);
+            const auto count = state->row_count.value();
+            auto nulls = FinishPackedNullOffsets(state->targets, count);
+            ValidateNullOffsets(*nulls, count);
+            co_return std::make_unique<TextIndexData>(
+                SharedValidityBitmap::FromValidatedNullOffsets(count, *nulls));
+        };
+        co_return co_await RunPackedIndexLoad<std::unique_ptr<TextIndexData>>(
+            std::get<PackedIndexSource>(source),
+            options,
+            std::move(plan),
+            std::move(finish),
+            ctx);
+    };
+    auto host =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<TextIndexData>(
+            std::make_unique<SingleCellIndexStorageTranslator<TextIndexData>>(
+                std::move(host_config),
+                async,
+                std::move(load_host),
+                std::move(estimate_host)),
+            context);
+    return std::make_shared<TextIndex>(
+        std::move(wrapper), std::move(host), metadata);
 }
 
 folly::coro::Task<std::unique_ptr<TextIndexStorage>>
@@ -492,6 +1025,11 @@ TextIndexLoader::LoadStorage(OpenedIndexSource& source,
                              const storage::LoadOptions& options,
                              milvus::OpContext* context) {
     if (auto* packed = std::get_if<PackedIndexSource>(&source)) {
+        if (const auto* native =
+                std::get_if<std::shared_ptr<storage::PackedIndexFile>>(
+                    &packed->reader)) {
+            return LoadNativeText(**native, options, context);
+        }
         return RunPackedIndexLoad<std::unique_ptr<TextIndexStorage>>(
             *packed, options, &PlanPacked, &FinishPackedStorage, context);
     }
@@ -512,94 +1050,22 @@ folly::coro::Task<std::unique_ptr<TextIndexStorage>>
 TextIndexLoader::LoadLegacyStorage(storage::FileSource& source,
                                    const storage::LoadOptions& opts,
                                    bool use_async) {
-    TextLoadState state;
-    auto load = [&]() -> folly::coro::Task<std::unique_ptr<TextIndexStorage>> {
-        co_await LoadState(
-            use_async, source, opts, ParseRuntimeParams(opts.params), state);
-        co_return MakeStorage(state, opts);
-    };
-    auto result = co_await folly::coro::co_awaitTry(load());
-    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    auto cleanup = [&] {
-        state.engine.reset();
-        state.directory.reset();
-    };
-    if (use_async) {
-        co_await storage::RunLocalFileIOAsync(cleanup, priority);
-    } else {
-        cleanup();
-    }
-    co_return std::move(result).value();
+    return LoadLegacyTextStorage(source, opts, use_async, true);
 }
 
 IndexLoadPlan
 TextIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                             const nlohmann::json& metadata,
                             const storage::LoadOptions& opts) {
-    auto state = std::make_shared<PackedTextState>();
-    IndexLoadPlan plan;
-    plan.load_context = state;
-    state->runtime = ParseRuntimeParams(opts.params);
-    state->effective = ResolveLoadOptions(opts);
-    state->targets.directory =
-        CreateTextIndexDirectory(state->effective.directory_parent, "loaded");
-    PlanPackedDirectory(directory,
-                        metadata,
-                        {},
-                        true,
-                        state->effective.file_backed,
-                        state->targets,
-                        plan);
-    return plan;
+    return PlanPackedText(
+        directory, metadata, opts, PackedDirectoryPart::All, std::nullopt);
 }
 
 folly::coro::Task<std::unique_ptr<TextIndexStorage>>
 TextIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                      const storage::LoadOptions& opts,
                                      bool use_async) {
-    const auto& state = std::any_cast<const std::shared_ptr<PackedTextState>&>(
-        plan.load_context);
-    AssertInfo(state != nullptr, "Text packed load context is null");
-    const auto& directory = state->targets.directory;
-    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
-    size_t file_bytes = 0;
-    auto local_io = [&] {
-        if (!tantivy_index_exist(directory->Path().c_str())) {
-            ThrowInfo(DataFormatBroken,
-                      "materialized Text artifact is not a Tantivy index");
-        }
-        engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
-            directory->Path().c_str(),
-            state->effective.file_backed,
-            SetBitsetSealed);
-
-        if (state->effective.file_backed)
-            file_bytes = TextIndexDirectoryBytes(*directory);
-    };
-    if (use_async) {
-        co_await storage::RunLocalFileIOAsync(local_io, priority);
-    } else {
-        local_io();
-    }
-    auto null_offsets = FinishPackedNullOffsets(
-        state->targets, static_cast<size_t>(engine->count()));
-    engine->set_analyzer_extra_info(state->runtime.analyzer_extra_info);
-    engine->register_tokenizer(state->runtime.analyzer_name.c_str(),
-                               state->runtime.analyzer_params.c_str());
-    const auto count = static_cast<int64_t>(engine->count());
-    ValidateNullOffsets(*null_offsets, static_cast<size_t>(count));
-    TextLoadState loaded;
-    loaded.directory = directory;
-    loaded.engine = engine;
-    loaded.null_offsets = null_offsets;
-    loaded.params = state->runtime;
-    loaded.count = count;
-    loaded.reader_file_backed = state->effective.file_backed;
-    loaded.payload_bytes = state->effective.file_backed
-                               ? file_bytes
-                               : TextIndexRamPayloadBytes(*engine);
-    co_return MakeStorage(loaded, opts);
+    return FinishPackedTextStorage(plan, opts, use_async, true);
 }
 
 namespace {

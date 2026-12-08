@@ -139,6 +139,14 @@ class MarisaIndex final : public IIndex,
  private:
     friend class MarisaIndexReader;
     friend class JsonPathIndex;
+
+    // Retain the existence bytes and their cache charge for the JSON request.
+    std::shared_ptr<const TargetBitmap>
+    PinJsonExists(milvus::OpContext* context) const {
+        auto storage = PinStorage(context);
+        return {storage, storage->json_exists.get()};
+    }
+
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<MarisaIndexStorage>> slot;
         DataType value_type;

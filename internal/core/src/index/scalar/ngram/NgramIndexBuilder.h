@@ -24,13 +24,15 @@
 #include <type_traits>
 #include <vector>
 
+#include "index/scalar/AvocetBuildOptions.h"
 #include "common/Types.h"
+#include "avocet/inverted_index.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/scalar/ngram/JsonProjectedString.h"
 #include "storage/artifact/Artifact.h"
 
-// Decoded batches from the complete input feed the Tantivy writer directly.
+// Decoded batches feed the engine selected by the scalar build version.
 
 namespace milvus::tantivy {
 struct TantivyIndexWrapper;
@@ -46,6 +48,9 @@ struct NgramBuildParams {
     uintptr_t min_gram{0};
     uintptr_t max_gram{0};
     std::string local_dir;
+    int64_t scalar_version{2};
+    avocet::Properties avocet_options;
+    std::optional<AvocetInputSpill> avocet_input_spill;
 };
 
 // std::string_view input carries scalar validity. JsonProjectedString keeps

@@ -18,6 +18,7 @@ package compactor
 
 import (
 	"context"
+	"fmt"
 	sio "io"
 	"math"
 	"path"
@@ -1275,6 +1276,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRejectsWriterStats
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRebuildsTextStats() {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
+	s.task.plan.CurrentScalarIndexVersion = common.MaximumScalarIndexEngineVersion + 1
 	requestContext := []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}}
 	pluginContext := &indexcgopb.StoragePluginContext{
 		EncryptionZoneId: 17,
@@ -1304,6 +1306,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRebuildsTextStats(
 	addStatsPatch := mockey.Mock(packed.AddStatsToManifest).To(func(manifestPath string, _ *indexpb.StorageConfig, stats []packed.StatEntry) (string, error) {
 		s.Require().NotEmpty(stats)
 		if stats[0].Key == "text_index.101" {
+			s.Equal(fmt.Sprint(common.MaximumScalarIndexEngineVersion), stats[0].Metadata["current_scalar_index_version"])
 			return manifestPath + "-with-text-stats", nil
 		}
 		return manifestPath, nil
@@ -1316,6 +1319,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRebuildsTextStats(
 
 	segment := result.GetSegments()[0]
 	s.Require().NotNil(captured)
+	s.Equal(common.MaximumScalarIndexEngineVersion, captured.GetCurrentScalarIndexVersion())
+	s.Equal(common.MaximumScalarIndexEngineVersion, segment.GetTextStatsLogs()[101].GetCurrentScalarIndexVersion())
 	s.Equal(pluginContext, captured.GetStoragePluginContext())
 	s.Contains(segment.GetTextStatsLogs(), int64(101))
 	s.EqualValues(42, segment.GetTextStatsLogs()[101].GetLogSize())

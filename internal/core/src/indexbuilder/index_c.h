@@ -34,11 +34,20 @@ CreateIndexBuilder(CIndex* res_index,
 CStatus
 LoadIndexData(CIndex index);
 
+// Borrow the cancellation source until input reads drain; null preserves legacy loading.
+CStatus
+LoadIndexDataWithCancellation(CIndex index, void* cancellation_source);
+
 CStatus
 TryReserveIndexBuild(CIndex index, bool* admitted);
 
 CStatus
 BuildIndex(CIndex index);
+
+// Borrow a NewLoadCancellationSource handle until all build work has drained.
+// A null source preserves context-free building; returned errors retain native codes.
+CStatus
+BuildIndexWithCancellation(CIndex index, void* cancellation_source);
 
 CStatus
 DeleteIndex(CIndex index);

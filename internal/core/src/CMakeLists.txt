@@ -197,6 +197,7 @@ set(LINK_TARGETS
     boost_bitset_ext
     simdjson
     tantivy_binding
+    avocet::avocet
     knowhere
     libsais
     milvus-storage
@@ -205,6 +206,10 @@ set(LINK_TARGETS
     )
 
 target_link_libraries(milvus_core ${LINK_TARGETS})
+set(MILVUS_INDEX_BACKEND_CMAKE "" CACHE FILEPATH "Optional index backend build integration")
+if(MILVUS_INDEX_BACKEND_CMAKE)
+    include("${MILVUS_INDEX_BACKEND_CMAKE}")
+endif()
 milvus_check_aws_runtime(milvus_core)
 if(TARGET milvus-storage_aws_runtime_check)
     add_dependencies(milvus_core milvus-storage_aws_runtime_check)

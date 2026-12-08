@@ -279,10 +279,12 @@ class ProjectedBase : public BuildInputMaterializer {
         std::unique_ptr<index::IArtifactBuilder<index::ScalarBuildInput<T>>>
             builder,
         ProjectionParams params,
-        int64_t expected_rows)
+        int64_t expected_rows,
+        milvus::OpContext* op_context)
         : builder_(std::move(builder)),
           params_(std::move(params)),
-          expected_rows_(expected_rows) {
+          expected_rows_(expected_rows),
+          op_context_(op_context) {
         AssertInfo(builder_ != nullptr,
                    "typed JSON materializer has no builder");
         spec_ = builder_->InputSpec();
@@ -324,7 +326,7 @@ class ProjectedBase : public BuildInputMaterializer {
                    "typed JSON source produced {} rows, expected {}",
                    row_count_,
                    expected_rows_);
-        index::ScalarBuildInput<T> input{batches};
+        index::ScalarBuildInput<T> input{batches, op_context_};
         auto builder = std::move(builder_);
         try {
             auto inner = std::move(*builder).Build(input);
@@ -347,6 +349,7 @@ class ProjectedBase : public BuildInputMaterializer {
     ProjectionParams params_;
     index::BuilderInputSpec spec_;
     int64_t expected_rows_{0};
+    milvus::OpContext* const op_context_;
     int64_t row_count_{0};
     std::vector<size_t> non_exist_offsets_;
 };
@@ -607,10 +610,10 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                                ProjectionParams params,
                                int64_t expected_rows,
                                DataType element_type,
-                               bool require_array)
-        : ProjectedBase(std::move(builder), std::move(params), expected_rows),
-          element_type_(element_type),
-          require_array_(require_array) {
+                               milvus::OpContext* op_context)
+        : ProjectedBase(
+              std::move(builder), std::move(params), expected_rows, op_context),
+          element_type_(element_type) {
     }
 
     void
@@ -628,18 +631,12 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                 const auto row = begin + i;
                 value_result<simdjson::dom::element> root;
                 const auto presence = Locate(source, row, Params(), root);
-                batch->validity[i] = presence != RowPresence::FieldNull;
                 if (presence != RowPresence::Present)
                     non_exist.push_back(i);
-                if (presence == RowPresence::Present ||
-                    (require_array_ && presence != RowPresence::FieldNull)) {
-                    const bool is_array = ExtractArray(root, batch->rows[i]);
-                    if (require_array_) {
-                        // CONTAINS is unknown for missing, null and non-array
-                        // paths, but valid for empty/all-uncastable arrays.
-                        batch->validity[i] = is_array;
-                    }
-                }
+                // Empty/all-uncastable arrays remain comparable even when
+                // Locate reports no primitive value at this path.
+                batch->validity[i] = presence != RowPresence::FieldNull &&
+                                     ExtractArray(root, batch->rows[i]);
             }
             for (auto& row : batch->rows) batch->views.push_back(MakeView(row));
             AddRows(count, non_exist);
@@ -736,7 +733,6 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
     }
 
     DataType element_type_{DataType::NONE};
-    bool require_array_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -761,7 +757,8 @@ BuildInputMaterializerPtr
 MakeJsonBuildMaterializer(DataType value_type,
                           int64_t expected_rows,
                           const index::IndexFamily& family,
-                          const index::BuildParams& params) {
+                          const index::BuildParams& params,
+                          milvus::OpContext* op_context) {
     auto projection = ParseProjectionParams(value_type, family, params);
     auto inner_params =
         MakeInnerParams(family, projection.cast_type, value_type, params);
@@ -771,33 +768,36 @@ MakeJsonBuildMaterializer(DataType value_type,
             std::move(projection),
             expected_rows,
             value_type,
-            family == index::families::kHybrid ||
-                family == index::families::kSort);
+            op_context);
     }
     if (family == index::families::kNgram) {
         return std::make_unique<NgramProjectedMaterializer>(
             CreateBuilder<index::JsonProjectedString>(
                 family, inner_params, value_type),
             std::move(projection),
-            expected_rows);
+            expected_rows,
+            op_context);
     }
     switch (value_type) {
         case DataType::BOOL:
             return std::make_unique<ScalarProjectedMaterializer<bool>>(
                 CreateBuilder<bool>(family, inner_params, value_type),
                 std::move(projection),
-                expected_rows);
+                expected_rows,
+                op_context);
         case DataType::DOUBLE:
             return std::make_unique<ScalarProjectedMaterializer<double>>(
                 CreateBuilder<double>(family, inner_params, value_type),
                 std::move(projection),
-                expected_rows);
+                expected_rows,
+                op_context);
         case DataType::VARCHAR:
             return std::make_unique<StringProjectedMaterializer>(
                 CreateBuilder<std::string_view>(
                     family, inner_params, value_type),
                 std::move(projection),
-                expected_rows);
+                expected_rows,
+                op_context);
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported typed JSON value type {}",

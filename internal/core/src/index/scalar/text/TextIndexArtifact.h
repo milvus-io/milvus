@@ -19,6 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+
+#include "avocet/inverted_index.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,10 +38,9 @@ namespace milvus::storage {
 class LocalDirectory;
 }
 
-// Artifact produced by TextIndexBuilder::Build. Persisted mode already has
-// tantivy files, so Serialize streams that file set instead of encoding it.
-// The sealed RAM interim mode supports consuming conversion but cannot be
-// exported.
+// Artifact produced by TextIndexBuilder::Build. Legacy persisted mode streams
+// Tantivy files; native mode streams Avocet components through the V3 writer.
+// The sealed Tantivy RAM mode supports consuming conversion but cannot export.
 
 namespace milvus::index {
 
@@ -64,6 +66,20 @@ class TextIndexArtifact final : public storage::Artifact {
         bool reader_file_backed,
         size_t payload_bytes);
 
+    // Native components remain owned until consumed. Analyzer identity is
+    // persisted by Milvus; Avocet receives only analyzed terms and positions.
+    struct NativeBuild {
+        avocet::IndexBuildResult result;
+        int64_t scalar_version;
+        std::string analyzer_name;
+        std::string analyzer_params;
+        std::string analyzer_extra_info;
+    };
+    TextIndexArtifact(NativeBuild native,
+                      std::vector<size_t> null_offsets,
+                      int64_t count,
+                      DataType value_type);
+
     ~TextIndexArtifact() override;
 
     void
@@ -71,11 +87,29 @@ class TextIndexArtifact final : public storage::Artifact {
     void
     Serialize(storage::IndexEntryWriter& writer) const override;
 
-    /** @brief Transfer the completed snapshot into a storage cache cell. */
+    /** @brief Transfer a completed engine and null state into a storage cache cell.
+     * Native dictionaries retain their build buffers, charged to memory. No
+     * serialization or index-file I/O. After conversion starts, failure may consume
+     * the artifact; callers must not assume they can retry or serialize it again.
+     */
     std::unique_ptr<TextIndexStorage>
     IntoStorage() &&;
 
+    /** @brief Write native components to an owned local V3 file and open storage.
+     * config.local_directory is the parent for a unique owned directory;
+     * config.backing selects cache memory versus mmap, not the built format.
+     * The returned storage charges the source file separately from engine caches.
+     * Failure before storage construction preserves the artifact for retry.
+     */
+    std::unique_ptr<TextIndexStorage>
+    MaterializeLocalStorage(avocet::LoadConfig config,
+                            milvus::OpContext* context) &&;
+
  private:
+    void
+    SerializeNative(storage::IndexEntryWriter& writer,
+                    milvus::OpContext* context) const;
+
     // Share encoding while selecting the existing format at compile time.
     template <typename Output>
     void
@@ -85,6 +119,7 @@ class TextIndexArtifact final : public storage::Artifact {
     // directory when this artifact is the last owner.
     std::shared_ptr<storage::LocalDirectory> directory_;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
+    std::optional<NativeBuild> native_;
     std::vector<size_t> null_offsets_;
     int64_t count_{0};
     DataType value_type_{DataType::NONE};

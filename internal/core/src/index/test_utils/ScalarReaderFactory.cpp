@@ -27,6 +27,8 @@
 
 #include "index/IndexTypeAdapter.h"
 #include "index/PackedIndexLoad.h"
+#include "index/Utils.h"
+#include "folly/coro/BlockingWait.h"
 #include "index/scalar/text/TextIndexArtifact.h"
 #include "index/scalar/text/TextIndexReader.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
@@ -259,9 +261,17 @@ ReaderBackend::Open(storage::ArtifactPtr artifact,
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             buffer->Finish().ValueOrDie()));
-    auto source = storage::IndexEntryReader::Open(input, input->Size());
+    const auto version =
+        GetValueFromConfig<int64_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    auto source = folly::coro::blockingWait(
+        OpenPackedIndexStream(std::move(input),
+                              0,
+                              version,
+                              false,
+                              proto::common::LoadPriority::HIGH));
     const auto resolved_family =
-        ResolvePackedLoadFamily(spec_.family, source->IndexMeta(), params);
+        ResolvePackedLoadFamily(spec_.family, source.Metadata(), params);
     if (std::find(spec_.load_families.begin(),
                   spec_.load_families.end(),
                   resolved_family) == spec_.load_families.end()) {
@@ -271,7 +281,7 @@ ReaderBackend::Open(storage::ArtifactPtr artifact,
 
     if (spec_.wrap_artifact) {
         params = AnnotateJsonProjectionCompleteness(
-            std::move(params), source->Directory(), source->IndexMeta());
+            std::move(params), source.Directory(), source.Metadata());
     }
     const auto loader_entry = Loader(resolved_family);
     const auto expected_caps = loader_entry.derive_caps(params);
@@ -283,9 +293,7 @@ ReaderBackend::Open(storage::ArtifactPtr artifact,
     }
     options.params = std::move(params);
     auto reader = loader_entry
-                      .Load({OpenedIndexSource{PackedIndexSource{
-                                 std::shared_ptr<storage::IndexEntryReader>(
-                                     std::move(source))}},
+                      .Load({OpenedIndexSource{std::move(source)},
                              options,
                              milvus::index::test::TestIndexCacheConfig()})
                       ->CreateReader(nullptr);

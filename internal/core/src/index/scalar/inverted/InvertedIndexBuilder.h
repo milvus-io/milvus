@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include "avocet/inverted_index.h"
+#include "index/scalar/AvocetBuildOptions.h"
 #include "common/Array.h"
 #include "common/Types.h"
 #include "index/contracts/build/IArtifactBuilder.h"
@@ -43,6 +45,9 @@ struct InvertedBuildParams {
     bool single_segment{false};
     bool nested{false};
     std::string local_dir;
+    int64_t scalar_version{1};
+    avocet::Properties avocet_options;
+    std::optional<AvocetInputSpill> avocet_input_spill;
 };
 
 template <typename T>
@@ -68,10 +73,11 @@ class InvertedIndexBuilder final
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
     std::vector<size_t> null_offsets_;
     size_t count_{0};
+    bool consumed_{false};
 };
 
 // Ordinary ARRAY inverted indexes are row-domain and add one multi-valued
-// Tantivy document per ArrayView. Nested ARRAY callers flatten to the typed
+// document per ArrayView. Nested ARRAY callers flatten to the typed
 // builder instead.
 class InvertedArrayIndexBuilder final
     : public IArtifactBuilder<ScalarBuildInput<ArrayView>> {
@@ -93,6 +99,7 @@ class InvertedArrayIndexBuilder final
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
     std::vector<size_t> null_offsets_;
     size_t count_{0};
+    bool consumed_{false};
 };
 
 }  // namespace milvus::index

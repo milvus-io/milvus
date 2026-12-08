@@ -42,6 +42,8 @@ class RemoteInputStream : public milvus::InputStream {
     size_t
     ReadAt(void* data, size_t offset, size_t size) override;
 
+    // Use native async IO or schedule ReadAt on the file's IO executor, directly
+    // into data. Keep this stream and the destination alive until completion.
     folly::SemiFuture<size_t>
     ReadAtAsync(void* data, size_t offset, size_t size) override;
 

@@ -820,8 +820,7 @@ AddUtf8AndEscapeCases(IndexTestCases& cases) {
 }
 
 void
-AddJsonProjectedCases(IndexTestCases& cases) {
-    constexpr auto dataset = "NgramJsonProjected";
+AddJsonProjectedCases(IndexTestCases& cases, const char* dataset) {
     AddNgramCase<JsonProjectedString>(cases,
                                       "JsonMissingLiteral",
                                       dataset,
@@ -897,7 +896,8 @@ NgramCases() {
         AddMatcherAgreementCases(cases);
         AddOverlapCases(cases);
         AddUtf8AndEscapeCases(cases);
-        AddJsonProjectedCases(cases);
+        AddJsonProjectedCases(cases, "NgramJsonProjected");
+        AddJsonProjectedCases(cases, "NgramJsonProjectedNonNull");
         return cases;
     }();
     return cases;

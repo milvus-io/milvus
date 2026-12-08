@@ -72,6 +72,8 @@ struct BuildOutputSpec {
 
     // Required for V3 and unused for V1/V2. Publication owns remote naming.
     std::string packed_file_name;
+    // V3 encryption granularity, persisted by the host writer; ignored for plaintext.
+    size_t encrypted_slice_bytes{DEFAULT_INDEX_FILE_SLICE_SIZE};
 };
 
 // Native request assembled by the C-ABI adapter.
@@ -176,16 +178,19 @@ class BuildSession final {
     void
     BuildFromSource();
 
-    // Completes decoding before requesting build admission.
+    // Completes decoding before build admission. Cancellation fails the session;
+    // issued synchronous reads drain before return, with checks between batches.
     void
-    LoadData();
+    LoadData(folly::CancellationToken cancellation_token = {});
 
     // False retains the prepared input for retry; success belongs to Build.
     bool
     TryReserveBuild();
 
+    // Own the token for the synchronous build; cancellation fails the session.
+    // Loading source data is a separate phase and is not covered by this token.
     void
-    Build();
+    Build(folly::CancellationToken cancellation_token = {});
 
     // Publish the retained outcome. Artifact writes may upload incrementally;
     // Finish finalizes publication. A failure leaves the outcome available for
@@ -204,6 +209,10 @@ class BuildSession final {
 
     std::unique_ptr<BuildInputMaterializer>
     Materialize();
+
+    // Preserve the cancellation category across input loading and building.
+    void
+    CheckCancellation() const;
 
     void
     NormalizeAndValidateRequest();

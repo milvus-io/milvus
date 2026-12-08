@@ -18,11 +18,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "index/scalar/AvocetBuildOptions.h"
 #include "common/Types.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/IArtifactBuilder.h"
@@ -34,12 +36,16 @@ namespace milvus::tantivy {
 struct TantivyIndexWrapper;
 }
 
+namespace milvus {
+struct OpContext;
+}
+
 namespace milvus::storage {
 class LocalDirectory;
 }
 
 // One-shot text builder for service builds and sealed in-place builds. local_dir
-// chooses file-backed versus RAM storage; persistence uses an injected FileSink.
+// chooses file-backed versus RAM storage; native builds emit components.
 // Growing input/publication belongs to index/growing/TantivyGrowingTextIndex.
 
 namespace milvus::index {
@@ -59,10 +65,27 @@ struct TextIndexBuildParams {
     uint32_t tantivy_index_version{0};
     // Distinguishes concurrent builds sharing a directory.
     std::string unique_id;
-    // Empty => build into a tantivy RAM directory (the sealed interim path).
-    // Non-empty => build into this local directory (build service, or the
-    // segment's mmap dir on the sealed in-place path).
+    // Empty => native heap payloads or a legacy Tantivy RAM directory.
+    // Non-empty => private staging under this parent; native payload files need
+    // O_TMPFILE support and remain alive through the artifact's ownership.
     std::string local_dir;
+    // Versions >= 6 select native components; the build mode is persisted.
+    int64_t scalar_version{2};
+    avocet::Properties avocet_options;
+    std::optional<AvocetInputSpill> avocet_input_spill;
+};
+
+// Family-private streaming source for sealed in-place builds. `produce` is
+// synchronous: every borrowed string_view and validity buffer only needs to
+// remain valid until the matching ConsumeBatch call returns.
+struct TextIndexBuildSource {
+    using ConsumeBatch =
+        std::function<void(const ScalarBuildBatch<std::string_view>&)>;
+
+    size_t row_count{0};
+    std::function<void(const ConsumeBatch&)> produce;
+    // Borrowed for the complete synchronous Build call; null disables cancellation.
+    milvus::OpContext* op_context{nullptr};
 };
 
 class TextIndexBuilder final
@@ -89,7 +112,16 @@ class TextIndexBuilder final
     std::unique_ptr<TextIndexArtifact>
     Finish(size_t expected_rows) &&;
 
+    std::unique_ptr<TextIndexArtifact>
+    Build(const TextIndexBuildSource& source) &&;
+
  private:
+    std::unique_ptr<TextIndexArtifact>
+    FinishArtifact();
+
+    std::unique_ptr<TextIndexArtifact>
+    BuildNative(const TextIndexBuildSource& source);
+
     TextIndexBuildParams params_;
 
     // Declared before engine_ so the writer is destroyed before its owned
@@ -104,6 +136,7 @@ class TextIndexBuilder final
     std::vector<size_t> null_offsets_;
 
     size_t count_{0};
+    bool consumed_{false};
 };
 
 std::unique_ptr<TextIndexBuilder>

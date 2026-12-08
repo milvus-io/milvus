@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <exception>
+#include <atomic>
 #include <mutex>
 
 #include "ConfigKnowhere.h"
@@ -26,9 +27,14 @@
 #include "glog/logging.h"
 #include "knowhere/comp/knowhere_config.h"
 #include "knowhere/version.h"
+#include "knowhere/thread_pool.h"
 #include "log/Log.h"
 
 namespace milvus::config {
+namespace {
+std::mutex build_pool_config_mutex;
+std::atomic<std::shared_ptr<folly::CPUThreadPoolExecutor>> build_executor;
+}  // namespace
 
 std::once_flag init_knowhere_once_;
 
@@ -83,7 +89,19 @@ EnableKnowhereScoreConsistency() {
 
 void
 KnowhereInitBuildThreadPool(const uint32_t num_threads) {
+    // Resizing may wait for workers; readers must not acquire this lock.
+    std::lock_guard lock(build_pool_config_mutex);
     knowhere::KnowhereConfig::SetBuildThreadPoolSize(num_threads);
+    if (num_threads != 0) {
+        auto owner = knowhere::ThreadPool::GetGlobalBuildThreadPool();
+        build_executor.store({owner, &owner->GetPool()},
+                             std::memory_order_release);
+    }
+}
+
+std::shared_ptr<folly::CPUThreadPoolExecutor>
+GetKnowhereBuildExecutor() {
+    return build_executor.load(std::memory_order_acquire);
 }
 
 void

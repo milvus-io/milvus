@@ -68,6 +68,19 @@ constexpr const char* HYBRID_INDEX_TYPE = "HYBRID";
 constexpr const char* RTREE_INDEX_TYPE = "RTREE";
 constexpr const char* SCALAR_INDEX_ENGINE_VERSION =
     "scalar_index_engine_version";
+// Fixed historical gate: the pre-Avocet maximum scalar version was 5.
+constexpr int64_t AVOCET_MINIMUM_SCALAR_INDEX_VERSION = 6;
+constexpr const char* AVOCET_BUILD_MODE = "avocet_build_mode";
+constexpr const char* AVOCET_RESIDENT_DICTIONARY = "avocet_resident_dictionary";
+constexpr const char* AVOCET_BUILD_INPUT_BYTES = "avocet_build_input_bytes";
+constexpr const char* AVOCET_BUILD_SPILL_BYTES = "avocet_build_spill_bytes";
+constexpr const char* INVERTED_ENGINE = "inverted_engine";
+constexpr const char* AVOCET_ENGINE = "avocet";
+constexpr const char* AVOCET_INDEX_DIRECTORY = "avocet.index_directory";
+constexpr const char* AVOCET_DICTIONARY = "avocet.dictionary";
+constexpr const char* AVOCET_POSTINGS = "avocet.postings";
+constexpr const char* AVOCET_POSITIONS = "avocet.positions";
+constexpr const char* TEXT_ANALYZER = "text_analyzer";
 constexpr const char* ENABLE_ARRAY_SORT_INDEX = "enable_array_sort_index";
 constexpr const char* TANTIVY_INDEX_VERSION = "tantivy_index_version";
 constexpr uint32_t TANTIVY_INDEX_LATEST_VERSION = 7;

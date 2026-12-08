@@ -19,8 +19,10 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
+#include "avocet/inverted_index.h"
 #include "storage/artifact/Artifact.h"
 #include "storage/artifact/FileSink.h"
 
@@ -38,6 +40,9 @@ class InvertedIndexArtifact final : public storage::Artifact {
     InvertedIndexArtifact(std::shared_ptr<storage::LocalDirectory> directory,
                           std::vector<size_t> null_offsets,
                           bool nested = false);
+    InvertedIndexArtifact(avocet::IndexBuildResult result,
+                          std::vector<size_t> null_offsets,
+                          int64_t scalar_version);
 
     ~InvertedIndexArtifact() override;
 
@@ -52,7 +57,11 @@ class InvertedIndexArtifact final : public storage::Artifact {
     void
     SerializeImpl(Output& sink) const;
 
-    std::shared_ptr<storage::LocalDirectory> directory_;
+    struct NativeBuild {
+        avocet::IndexBuildResult result;
+        int64_t scalar_version;
+    };
+    std::variant<std::shared_ptr<storage::LocalDirectory>, NativeBuild> data_;
     std::vector<size_t> null_offsets_;
     bool nested_{false};
 };

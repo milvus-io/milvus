@@ -374,7 +374,31 @@ AddNullEmptyAndUnicodeCases(IndexTestCases& cases) {
 
 void
 AddJiebaCases(IndexTestCases& cases) {
+    AddTextCase(cases,
+                "AllValidJiebaCompoundMinimumTwoClauses",
+                "TextJiebaAllValid",
+                {TextQueryKind::Match, "黄金时代", 2},
+                {1},
+                kJiebaAnalyzer);
+    AddTextCase(cases,
+                "AllValidJiebaPhraseCompound",
+                "TextJiebaAllValid",
+                {TextQueryKind::Phrase, "黄金时代", 0},
+                {1},
+                kJiebaAnalyzer);
+    AddTextCase(cases,
+                "AllValidJiebaFuzzyExact",
+                "TextJiebaAllValid",
+                {TextQueryKind::Fuzzy, "黄金", 0},
+                {1, 3},
+                kJiebaAnalyzer);
     constexpr auto dataset = "TextJiebaNullable";
+    AddTextCase(cases,
+                "JiebaCompoundMinimumTwoClauses",
+                dataset,
+                {TextQueryKind::Match, "黄金时代", 2},
+                {1},
+                kJiebaAnalyzer);
     AddTextCase(cases,
                 "JiebaMatchBronze",
                 dataset,
@@ -427,6 +451,58 @@ TextCases() {
         AddAllValidCases(cases);
         AddNullEmptyAndUnicodeCases(cases);
         AddJiebaCases(cases);
+        cases.Add(IndexTestCase<std::string_view>{
+            .name = "LongTokenByteLimitPreservesPositions",
+            .dataset = "TextLongTokensNullable",
+            .input_shape = BackendInputShape::Scalar,
+            .domain = Domain::Row,
+            .input_lifetime = InputLifetime::ReleaseBeforeBody,
+            .select_backend = kStandardAnalyzer,
+            .body =
+                Observe<std::string_view>{
+                    .capability = &ReaderCaps::text_match,
+                    .run =
+                        [](const ReaderBackend&,
+                           const ScalarTestData<std::string_view>& data,
+                           IIndexReaderBasePtr& reader) {
+                            const auto* text =
+                                dynamic_cast<const ITextMatchReader*>(
+                                    reader.get());
+                            ASSERT_NE(text, nullptr);
+                            for (size_t row = 0; row < 5; ++row) {
+                                SCOPED_TRACE(row);
+                                const auto& value = data.values[row];
+                                const auto token =
+                                    value.substr(6, value.size() - 11);
+                                const auto expected =
+                                    row == 2 || row == 4
+                                        ? Hits(data.values.size(), {})
+                                        : Hits(data.values.size(), {row});
+                                ExpectBitmap(text->MatchQuery(token, 1),
+                                             expected);
+                                ExpectBitmap(text->PhraseMatchQuery(value, 0),
+                                             expected);
+                            }
+                            ExpectBitmap(
+                                text->MatchQuery("alpha", 1),
+                                Hits(data.values.size(), {0, 1, 2, 3, 4, 5}));
+                            const std::string query =
+                                "alpha " + std::string(65531, 'c');
+                            ExpectBitmap(text->MatchQuery(query, 2),
+                                         Hits(data.values.size(), {}));
+                            ExpectBitmap(
+                                text->MatchQuery(query, 1),
+                                Hits(data.values.size(), {0, 1, 2, 3, 4, 5}));
+                            ExpectBitmap(
+                                text->PhraseMatchQuery("alpha beta", 0),
+                                Hits(data.values.size(), {5}));
+                            ExpectBitmap(
+                                text->PhraseMatchQuery("alpha beta", 1),
+                                Hits(data.values.size(), {0, 1, 2, 3, 4, 5}));
+                            ExpectNullState(data, *reader);
+                        },
+                },
+        });
         return cases;
     }();
     return cases;

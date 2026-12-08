@@ -24,8 +24,12 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
+#include <arrow/util/thread_pool.h>
+#include <arrow/util/cancel.h>
 
 #include <array>
+#include <future>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -34,6 +38,7 @@
 
 #include "common/EasyAssert.h"
 #include "folly/executors/ManualExecutor.h"
+#include "folly/coro/WithCancellation.h"
 #include "storage/RemoteInputStream.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 
@@ -337,39 +342,292 @@ TEST(RemoteInputStreamTest, AsyncOpenRejectsNegativeSize) {
         SegcoreError);
 }
 
-TEST(RemoteInputStreamTest, AsyncFallbackCopiesOnCallerExecutor) {
-    class PendingReadFile : public milvus::test::AsyncTrackingRandomAccessFile {
-     public:
-        PendingReadFile() : AsyncTrackingRandomAccessFile({'a', 'b', 'c'}) {
-        }
+// Refuse the allocating API; the adapter must schedule ReadAt into the borrowed target.
+class FallbackReadFile : public milvus::test::AsyncTrackingRandomAccessFile {
+ public:
+    explicit FallbackReadFile(
+        std::shared_ptr<arrow::internal::ThreadPool> executor,
+        arrow::StopToken token = arrow::StopToken::Unstoppable())
+        : AsyncTrackingRandomAccessFile({'a', 'b', 'c', 'd'}),
+          executor_(std::move(executor)),
+          context_(executor_.get(), std::move(token)) {
+    }
+    const arrow::io::IOContext&
+    io_context() const override {
+        return context_;
+    }
+    arrow::Result<int64_t>
+    ReadAt(int64_t offset, int64_t bytes, void* target) override {
+        if (!executor_->OwnsThisThread())
+            ThrowInfo(UnexpectedError,
+                      "fallback read did not use the file IO executor");
+        return read(offset, bytes, target);
+    }
+    arrow::Future<std::shared_ptr<arrow::Buffer>>
+    ReadAsync(const arrow::io::IOContext&, int64_t, int64_t) override {
+        return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(
+            arrow::Status::NotImplemented(
+                "fallback must not allocate a payload buffer"));
+    }
+    std::function<arrow::Result<int64_t>(int64_t, int64_t, void*)> read;
 
-        arrow::Future<std::shared_ptr<arrow::Buffer>>
-        ReadAsync(const arrow::io::IOContext&, int64_t, int64_t) override {
-            started = true;
-            return pending;
-        }
+ private:
+    std::shared_ptr<arrow::internal::ThreadPool> executor_;
+    arrow::io::IOContext context_;
+};
 
-        bool started{false};
-        arrow::Future<std::shared_ptr<arrow::Buffer>> pending =
-            arrow::Future<std::shared_ptr<arrow::Buffer>>::Make();
+TEST(RemoteInputStreamTest, AsyncFallbackDrainsDirectReadsOnFileExecutor) {
+    for (const bool fail : {false, true})
+        for (const bool cancel : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << fail << cancel);
+            auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+            auto file = std::make_shared<FallbackReadFile>(io);
+            RemoteInputStream stream(file);
+            std::array<char, 5> output{'x', 'x', 'x', 'x', 'x'};
+            std::promise<void> entered, release;
+            auto released = release.get_future();
+            file->read = [&](int64_t offset,
+                             int64_t bytes,
+                             void* target) -> arrow::Result<int64_t> {
+                EXPECT_EQ(offset, 1);
+                EXPECT_EQ(bytes, 3);
+                EXPECT_EQ(target, output.data() + 1);
+                entered.set_value();
+                released.wait();
+                std::memcpy(target, "bcd", 3);
+                if (fail)
+                    ThrowInfo(FileReadFailed,
+                              "injected direct fallback failure");
+                return 3;
+            };
+            folly::ManualExecutor caller;
+            folly::CancellationSource cancellation;
+            const auto run = [&]() -> folly::coro::Task<size_t> {
+                co_return co_await stream.ReadAtAsync(output.data() + 1, 1, 9);
+            };
+            auto pending =
+                folly::coro::co_withCancellation(cancellation.getToken(), run())
+                    .semi()
+                    .via(&caller);
+            caller.drain();
+            // The old buffer-returning path fails immediately instead of hanging this test.
+            if (pending.isReady()) {
+                release.set_value();
+                try {
+                    (void)std::move(pending).get();
+                    ADD_FAILURE()
+                        << "fallback completed without a delayed read";
+                } catch (const std::exception& error) {
+                    ADD_FAILURE()
+                        << "fallback did not suspend: " << error.what();
+                }
+                continue;
+            }
+            EXPECT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)),
+                      std::future_status::ready);
+            bool other = false;
+            caller.add([&] { other = true; });
+            caller.drain();
+            EXPECT_TRUE(other);
+            EXPECT_EQ(output, (std::array<char, 5>{'x', 'x', 'x', 'x', 'x'}));
+            if (cancel)
+                cancellation.requestCancellation();
+            caller.drain();
+            EXPECT_FALSE(pending.isReady());
+            release.set_value();
+            try {
+                EXPECT_EQ(std::move(pending).getVia(&caller), 3);
+                EXPECT_FALSE(fail);
+            } catch (const SegcoreError& error) {
+                EXPECT_TRUE(fail);
+                EXPECT_EQ(error.get_error_code(), FileReadFailed);
+            }
+            EXPECT_EQ(output, (std::array<char, 5>{'x', 'b', 'c', 'd', 'x'}));
+        }
+}
+
+TEST(RemoteInputStreamTest, AsyncFallbackHonorsFileStopAndDrainsStartedReads) {
+    // 0: cancelled before submission; 1: queued; 2: already accessing the target.
+    for (int phase = 0; phase != 3; ++phase) {
+        SCOPED_TRACE(phase);
+        auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+        arrow::StopSource stop;
+        auto file = std::make_shared<FallbackReadFile>(io, stop.token());
+        RemoteInputStream stream(file);
+        std::promise<void> entered, release;
+        auto released = release.get_future();
+        size_t calls = 0;
+        file->read = [&](int64_t,
+                         int64_t bytes,
+                         void* target) -> arrow::Result<int64_t> {
+            ++calls;
+            EXPECT_EQ(phase, 2);
+            if (phase == 2) {
+                entered.set_value();
+                released.wait();
+            }
+            std::memcpy(target, "abc", bytes);
+            return bytes;
+        };
+        if (phase == 0)
+            stop.RequestStop();
+        if (phase == 1)
+            ASSERT_TRUE(io->Spawn([&] {
+                              entered.set_value();
+                              released.wait();
+                          }).ok());
+        folly::ManualExecutor caller;
+        std::array<char, 3> output{};
+        auto pending =
+            stream.ReadAtAsync(output.data(), 0, output.size()).via(&caller);
+        caller.drain();
+        if (phase != 0) {
+            EXPECT_FALSE(pending.isReady());
+            if (!pending.isReady())
+                EXPECT_EQ(
+                    entered.get_future().wait_for(std::chrono::seconds(2)),
+                    std::future_status::ready);
+            stop.RequestStop();
+            caller.drain();
+            EXPECT_FALSE(pending.isReady());
+        }
+        release.set_value();
+        try {
+            EXPECT_EQ(std::move(pending).getVia(&caller), 3);
+            EXPECT_EQ(phase, 2);
+        } catch (const SegcoreError& error) {
+            EXPECT_NE(phase, 2);
+            EXPECT_EQ(error.get_error_code(), FollyCancel);
+        }
+        EXPECT_TRUE(io->Shutdown().ok());
+        EXPECT_EQ(calls, phase == 2 ? 1 : 0);
+        EXPECT_EQ(output,
+                  (phase == 2 ? std::array<char, 3>{'a', 'b', 'c'}
+                              : std::array<char, 3>{}));
+    }
+}
+
+TEST(RemoteInputStreamTest, AsyncFallbackStoppedReadAndOpenKeepErrorCodes) {
+    for (const bool open : {false, true})
+        for (const bool custom : {false, true}) {
+            auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+            arrow::StopSource stop;
+            if (custom)
+                stop.RequestStop(milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::
+                        StorageTransientThrottling,
+                    "stopped by source"));
+            else
+                stop.RequestStop();
+            auto file = std::make_shared<FallbackReadFile>(io, stop.token());
+            file->read = [](int64_t, int64_t, void*) {
+                ADD_FAILURE() << "read after file IO was stopped";
+                return int64_t{0};
+            };
+            std::array<char, 3> output{};
+            try {
+                if (open) {
+                    folly::coro::blockingWait(RemoteInputStream::OpenAsync(
+                        std::make_shared<AsyncOpenFileSystem>(file),
+                        "stopped"));
+                } else {
+                    RemoteInputStream stream(file);
+                    folly::coro::blockingWait(
+                        stream.ReadAtAsync(output.data(), 0, output.size()));
+                }
+                FAIL() << "stopped IO was accepted";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          custom ? StorageTransientError : FollyCancel);
+            }
+            EXPECT_EQ(file->GetSizeCalls(), open ? 0 : 1);
+        }
+}
+
+TEST(RemoteInputStreamTest, AsyncFallbackPreservesFailuresAndRetryPolicy) {
+    const auto transient = milvus_storage::MakeExtendError(
+        milvus_storage::ExtendStatusCode::StorageTransientThrottling,
+        "throttled");
+    const auto permanent = arrow::Status::Invalid("invalid stored range");
+    for (int mode = 0; mode != 5; ++mode) {
+        SCOPED_TRACE(mode);
+        auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+        auto file = std::make_shared<FallbackReadFile>(io);
+        RemoteInputStream stream(file);
+        size_t calls = 0;
+        file->read = [&](int64_t,
+                         int64_t bytes,
+                         void* target) -> arrow::Result<int64_t> {
+            ++calls;
+            if (mode == 0 && calls < 3)
+                return transient;
+            if (mode == 1)
+                return transient;
+            if (mode == 2)
+                return permanent;
+            if (mode == 3)
+                ThrowInfo(InsufficientResource, "fallback resource rejection");
+            const auto count = mode == 4 ? bytes - 1 : bytes;
+            std::memcpy(target, "abc", count);
+            return count;
+        };
+        std::array<char, 3> output{};
+        try {
+            const auto count = folly::coro::blockingWait(
+                stream.ReadAtAsync(output.data(), 0, output.size()));
+            EXPECT_TRUE(mode == 0 || mode == 4);
+            EXPECT_EQ(count, mode == 4 ? 2 : 3);
+            EXPECT_EQ(std::string(output.data(), count),
+                      mode == 4 ? "ab" : "abc");
+        } catch (const SegcoreError& error) {
+            EXPECT_TRUE(mode >= 1 && mode <= 3);
+            EXPECT_EQ(error.get_error_code(),
+                      mode == 3 ? InsufficientResource
+                                : milvus_storage::ToSegcoreError(
+                                      mode == 1 ? transient : permanent)
+                                      .get_error_code());
+        }
+        EXPECT_EQ(calls, mode == 0 ? 3 : mode == 1 ? 6 : 1);
+    }
+}
+
+TEST(RemoteInputStreamTest,
+     AsyncFallbackRejectsInvalidCountsAndClosedExecutor) {
+    for (const int64_t count : {-1, 4}) {
+        auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+        auto file = std::make_shared<FallbackReadFile>(io);
+        file->read = [count](int64_t, int64_t, void*) { return count; };
+        RemoteInputStream stream(file);
+        std::array<char, 3> output{};
+        try {
+            folly::coro::blockingWait(
+                stream.ReadAtAsync(output.data(), 0, output.size()));
+            FAIL() << "invalid read count accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), UnexpectedError);
+        }
+    }
+    auto io = arrow::internal::ThreadPool::Make(1).ValueOrDie();
+    auto file = std::make_shared<FallbackReadFile>(io);
+    file->read = [](int64_t, int64_t, void*) {
+        ADD_FAILURE() << "read issued on a closed executor";
+        return int64_t{0};
     };
-
-    auto file = std::make_shared<PendingReadFile>();
     RemoteInputStream stream(file);
-    folly::ManualExecutor executor;
-    std::array<char, 3> data{};
-    auto read = stream.ReadAtAsync(data.data(), 0, data.size()).via(&executor);
-    executor.drain();
-    EXPECT_TRUE(file->started);
-    EXPECT_FALSE(read.isReady());
-
-    // Completing Arrow IO must only enqueue the copy on the caller's executor.
-    file->pending.MarkFinished(arrow::Buffer::FromString("abc"));
-    EXPECT_EQ(data, (std::array<char, 3>{}));
-    EXPECT_FALSE(read.isReady());
-    executor.drain();
-    EXPECT_EQ(std::move(read).get(), data.size());
-    EXPECT_EQ(std::string(data.data(), data.size()), "abc");
+    ASSERT_TRUE(io->Shutdown().ok());
+    const auto rejected = io->Spawn([] {});
+    ASSERT_FALSE(rejected.ok());
+    std::array<char, 3> output{};
+    try {
+        folly::coro::blockingWait(
+            stream.ReadAtAsync(output.data(), 0, output.size()));
+        FAIL() << "executor rejection was ignored";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(),
+                  milvus_storage::ToSegcoreError(rejected).get_error_code());
+    }
+    EXPECT_EQ(stream.ReadAtAsync(nullptr, 4, 0).get(), 0);
+    EXPECT_EQ(stream.ReadAtAsync(output.data(), 4, output.size()).get(), 0);
 }
 
 TEST(RemoteInputStreamTest, RetriesInternalFailedFlushError) {

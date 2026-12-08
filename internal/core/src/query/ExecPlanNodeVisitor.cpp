@@ -21,6 +21,7 @@
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "exec/Task.h"
+#include "index/scalar/AvocetOptions.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "google/protobuf/message.h"
@@ -482,6 +483,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             }
 
             auto op_context = milvus::OpContext(cancel_token_);
+            if (!node.search_info_.search_params_.empty()) {
+                op_context.index_search_options =
+                    std::make_shared<const milvus::IndexSearchOptions>(
+                        index::AvocetProperties(
+                            node.search_info_.search_params_));
+            }
             op_context.runtime_load_priority =
                 milvus::kUrgentRuntimeLoadPriority;
             op_context.trace_span = trace_span_;
@@ -548,6 +555,11 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
+    if (!node.search_info_.search_params_.empty()) {
+        op_context.index_search_options =
+            std::make_shared<const milvus::IndexSearchOptions>(
+                index::AvocetProperties(node.search_info_.search_params_));
+    }
     op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     op_context.trace_span = trace_span_;
     query_context->set_op_context(&op_context);

@@ -53,6 +53,10 @@ class IndexEntryEncryptedLocalWriter : public IndexEntryWriter {
     }
 
     void
+    WriteEntryStream(
+        const std::string& name,
+        const std::function<void(milvus::OutputStream&)>& produce) override;
+    void
     Finish() override;
     size_t
     GetTotalBytesWritten() const override {
@@ -60,10 +64,16 @@ class IndexEntryEncryptedLocalWriter : public IndexEntryWriter {
     }
 
  private:
+    class EntryStream;
+    enum class State { Open, Writing, Finished, Failed };
+
     void
-    EncryptAndWriteSlices(const std::string& name,
-                          const uint8_t* data,
-                          size_t size);
+    WriteProducedEntry(
+        const std::string& name,
+        const std::function<void(milvus::OutputStream&)>& produce);
+
+    void
+    WriteLocal(const void* data, size_t size);
 
     void
     UploadLocalFile();
@@ -86,7 +96,7 @@ class IndexEntryEncryptedLocalWriter : public IndexEntryWriter {
     int local_fd_ = -1;
     size_t current_offset_ = 0;
     size_t total_bytes_written_ = 0;
-    bool finished_ = false;
+    State state_ = State::Open;
 
     struct EncDirEntry {
         std::string name;

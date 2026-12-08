@@ -23,14 +23,24 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#include <arrow/io/file.h>
 
 #include "common/EasyAssert.h"
+#include "common/OpContext.h"
 #include "index/Meta.h"
+#include "index/scalar/AvocetArtifact.h"
 #include "index/scalar/text/TextIndexReader.h"
 #include "nlohmann/json.hpp"
 #include "storage/artifact/LocalDirectory.h"
 #include "storage/artifact/LocalFileUtils.h"
+#include "storage/EntryStreamUtils.h"
+#include "storage/IndexEntryDirectStreamWriter.h"
+#include "storage/PackedIndexFile.h"
+#include "storage/RemoteInputStream.h"
+#include "storage/RemoteOutputStream.h"
+#include "storage/StatusToErrorCode.h"
 #include "tantivy-wrapper.h"
+#include "tantivy/tokenizer.h"
 
 namespace milvus::index {
 namespace {
@@ -154,10 +164,40 @@ TextIndexArtifact::TextIndexArtifact(
     ValidateNullOffsets(null_offsets_, count_);
 }
 
+TextIndexArtifact::TextIndexArtifact(NativeBuild native,
+                                     std::vector<size_t> null_offsets,
+                                     int64_t count,
+                                     DataType value_type)
+    : native_(std::move(native)),
+      null_offsets_(std::move(null_offsets)),
+      count_(count),
+      value_type_(value_type) {
+    AssertInfo(count >= 0, "text artifact count must be non-negative");
+    AssertInfo(native_->scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+               "native text artifact requires scalar version >= {}",
+               AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
+    ValidateNullOffsets(null_offsets_, count_);
+}
+
 TextIndexArtifact::~TextIndexArtifact() = default;
 
 std::unique_ptr<TextIndexStorage>
 TextIndexArtifact::IntoStorage() && {
+    if (native_) {
+        const auto payload_bytes = native_->result.MemoryUsage();
+        auto analyzer = std::make_shared<tantivy::Tokenizer>(
+            native_->analyzer_params.empty() ? "{}" : std::string(native_->analyzer_params),
+            std::string(native_->analyzer_extra_info));
+        auto engine = std::move(native_->result).IntoIndex<avocet::Utf8>(nullptr);
+        return std::make_unique<TextIndexStorage>(
+            nullptr,
+            TextIndexStorage::Native{std::move(engine), std::move(analyzer)},
+            std::make_shared<const std::vector<size_t>>(std::move(null_offsets_)),
+            count_,
+            value_type_,
+            false,
+            payload_bytes);
+    }
     return std::make_unique<TextIndexStorage>(
         std::move(directory_),
         std::move(engine_),
@@ -168,14 +208,95 @@ TextIndexArtifact::IntoStorage() && {
         payload_bytes_);
 }
 
+std::unique_ptr<TextIndexStorage>
+TextIndexArtifact::MaterializeLocalStorage(avocet::LoadConfig config,
+                                           milvus::OpContext* context) && {
+    const auto token =
+        context ? context->cancellation_token : folly::CancellationToken{};
+    storage::ThrowIfCancelled(token, "materialize local text index");
+    AssertInfo(native_.has_value(),
+               "local native text storage requires a native artifact");
+    auto directory = CreateTextIndexDirectory(config.local_directory, "native");
+    const auto path = directory->Path() + "/index.v3";
+    auto opened_output = arrow::io::FileOutputStream::Open(path);
+    if (!opened_output.ok())
+        ThrowInfo(storage::ArrowStatusToErrorCode(opened_output),
+                  "failed to create local text index {}: {}",
+                  path,
+                  opened_output.status().ToString());
+    auto output = std::make_shared<storage::RemoteOutputStream>(
+        std::move(opened_output).ValueOrDie());
+    storage::IndexEntryDirectStreamWriter writer(output,
+                                                 storage::kMinStreamSliceSize);
+    SerializeNative(writer, context);
+    storage::ThrowIfCancelled(token, "finish local text index");
+    writer.Finish();
+    const auto file_bytes = writer.GetTotalBytesWritten();
+    auto opened_input = arrow::io::ReadableFile::Open(path);
+    if (!opened_input.ok())
+        ThrowInfo(storage::ArrowStatusToErrorCode(opened_input),
+                  "failed to open local text index {}: {}",
+                  path,
+                  opened_input.status().ToString());
+    auto file = storage::PackedIndexFile::Open(
+        std::make_shared<storage::RemoteInputStream>(
+            std::move(opened_input).ValueOrDie()),
+        0,
+        {},
+        token);
+    auto components = OpenAvocetComponents(*file, native_->scalar_version);
+    if (!config.local_file_io)
+        config.local_file_io = MakeAvocetLocalFileIO(context);
+    config.local_directory = config.backing == avocet::CacheBacking::LocalFile
+                                 ? directory->Path()
+                                 : std::string{};
+    auto engine = avocet::OpenInvertedIndex<avocet::Utf8>(
+        std::move(components), config, context);
+    auto analyzer = std::make_shared<tantivy::Tokenizer>(
+        native_->analyzer_params.empty()
+            ? "{}"
+            : std::string(native_->analyzer_params),
+        std::string(native_->analyzer_extra_info));
+    storage::ThrowIfCancelled(token, "publish local text storage");
+    auto result = std::make_unique<TextIndexStorage>(
+        std::move(directory),
+        TextIndexStorage::Native{std::move(engine), std::move(analyzer)},
+        SharedValidityBitmap::FromValidatedNullOffsets(count_, null_offsets_),
+        count_,
+        value_type_,
+        true,
+        file_bytes);
+    native_.reset();
+    std::vector<size_t>{}.swap(null_offsets_);
+    return result;
+}
+
 void
 TextIndexArtifact::Serialize(storage::FileSink& sink) const {
+    if (native_) {
+        ThrowInfo(Unsupported, "Avocet text artifacts require a V3 writer");
+    }
     SerializeImpl(sink);
 }
 
 void
 TextIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
+    if (native_) {
+        SerializeNative(sink, nullptr);
+        return;
+    }
     SerializeImpl(sink);
+}
+
+void
+TextIndexArtifact::SerializeNative(storage::IndexEntryWriter& sink,
+                                   milvus::OpContext* context) const {
+    sink.PutMeta(TEXT_ANALYZER,
+                 nlohmann::json{{"name", native_->analyzer_name},
+                                {"params", native_->analyzer_params},
+                                {"extra_info", native_->analyzer_extra_info}});
+    WriteAvocetArtifact(
+        native_->result, null_offsets_, native_->scalar_version, sink, context);
 }
 
 template <typename Output>

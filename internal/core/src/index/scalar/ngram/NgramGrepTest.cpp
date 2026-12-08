@@ -240,7 +240,11 @@ TEST(NgramGrepReaderTest, CandidatesContainActualGrepMatchesForTextAndVarchar) {
     for (const auto* name : {"NgramVarcharMin2Max4Heap",
                              "NgramVarcharMin2Max4Mmap",
                              "NgramTextMin2Max4Heap",
-                             "NgramTextMin2Max4Mmap"}) {
+                             "NgramTextMin2Max4Mmap",
+                             "NgramAvocetResidentVarcharMin2Max4Heap",
+                             "NgramAvocetResidentVarcharMin2Max4Mmap",
+                             "NgramAvocetResidentTextMin2Max4Heap",
+                             "NgramAvocetResidentTextMin2Max4Mmap"}) {
         SCOPED_TRACE(name);
         auto reader = ScalarReaderBackends().Get<std::string_view>(name).Create(
             input.View());

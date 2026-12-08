@@ -31,6 +31,10 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
+#include "index/scalar/AvocetArtifact.h"
+#include "avocet/inverted_types.h"
+#include "folly/coro/BlockingWait.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "index/scalar/spatial/RTreeSerialization.h"
 #include <boost/geometry/index/detail/rtree/utilities/view.hpp>
@@ -480,6 +484,48 @@ ScalarIndexLoadResourceWithOverhead(
 }
 
 }  // namespace
+
+PackedEntryReadScratch
+EstimatePackedEntryReadScratch(const storage::EntryMeta& entry,
+                               bool use_async_load,
+                               bool may_write_files) {
+    PackedEntryReadScratch result{};
+    if (const auto* encrypted =
+            std::get_if<storage::EncryptedEntrySource>(&entry.source)) {
+        for (const auto& slice : encrypted->slices) {
+            auto bytes = SaturatingAdd(
+                SaturatingMultiply(slice.remote_bytes, uint64_t{2}),
+                slice.plaintext_bytes);
+            if (may_write_files) {
+                bytes = SaturatingAdd(
+                    bytes,
+                    SaturatingAdd(
+                        slice.plaintext_bytes,
+                        uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+            }
+            result.total_bytes = SaturatingAdd(result.total_bytes, bytes);
+            result.max_task_bytes = std::max(result.max_task_bytes, bytes);
+        }
+    } else {
+        const auto slice_size = storage::DefaultStreamSliceSize();
+        auto bytes = entry.plaintext_size;
+        auto task_bytes = std::min<uint64_t>(
+            bytes,
+            use_async_load ? slice_size : storage::MaxEntryStreamTaskBytes());
+        if (may_write_files && bytes != 0) {
+            const auto slices = 1 + (bytes - 1) / slice_size;
+            bytes = SaturatingAdd(
+                SaturatingMultiply(bytes, uint64_t{2}),
+                SaturatingMultiply(
+                    slices, uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+            task_bytes = SaturatingAdd(
+                SaturatingMultiply(task_bytes, uint64_t{2}),
+                uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK});
+        }
+        result = {bytes, task_bytes};
+    }
+    return result;
+}
 bool
 CanUseIndexRawDataForField(DataType field_type, bool has_raw_data) {
     return has_raw_data && field_type != DataType::ARRAY &&
@@ -764,8 +810,8 @@ ScalarIndexFileLoadResource(
                                         num_rows),
                 std::nullopt};
     }
-    auto reader =
-        InspectPackedIndexFile(index_files, context, storage_namespace, op_ctx);
+    auto reader = InspectPackedIndexFile(
+        index_files, context, storage_namespace, op_ctx, version);
     return PackedScalarIndexLoadResource(field_type,
                                          index_size,
                                          index_params,
@@ -773,11 +819,13 @@ ScalarIndexFileLoadResource(
                                          num_rows,
                                          index_files,
                                          reader,
-                                         use_async_load);
+                                         use_async_load,
+                                         op_ctx);
 }
 
-ScalarIndexLoadResources
-PackedScalarIndexLoadResource(
+namespace {
+folly::coro::Task<ScalarIndexLoadResources>
+PackedScalarIndexLoadResourceImpl(
     DataType field_type,
     uint64_t index_size,
     const std::map<std::string, std::string>& index_params,
@@ -785,7 +833,8 @@ PackedScalarIndexLoadResource(
     int64_t num_rows,
     const std::vector<std::string>& index_files,
     const PackedIndexSource& source,
-    bool use_async_load) {
+    bool use_async_load,
+    milvus::OpContext* op_ctx) {
     const auto version =
         GetValueFromConfig<int32_t>(ParseConfigFromIndexParams(index_params),
                                     SCALAR_INDEX_ENGINE_VERSION)
@@ -813,6 +862,42 @@ PackedScalarIndexLoadResource(
         resolved_params["index_type"] = resolved;
     }
     const auto& type = resolved_params.at(INDEX_TYPE);
+    if (const auto* native =
+            std::get_if<std::shared_ptr<storage::PackedIndexFile>>(
+                &source.reader)) {
+        const auto components = OpenAvocetComponents(**native, version);
+        // Keep the owning result outside the co_await branch expression.
+        avocet::InvertedIndexInfo info{};
+        if (use_async_load) {
+            info =
+                co_await avocet::InspectInvertedIndexAsync(components, op_ctx);
+        } else {
+            info = avocet::InspectInvertedIndex(components, op_ctx);
+        }
+        // Only host bitmaps and sidecars belong to this outer cache cell.
+        // Component pages, slot metadata and read/open scratch admit themselves.
+        // shortcut: source/allocator heap still needs owner accounting before native rollout.
+        auto resident = SaturatingAdd(kScalarIndexFixedResidentBytes,
+                                      ValidityBitmapBytes(info.document_count));
+        if (field_type == DataType::JSON)
+            resident = SaturatingAdd(resident,
+                                     ValidityBitmapBytes(info.document_count));
+        if (const auto root = metadata.find(JSON_PATH);
+            root != metadata.end() && root->is_string())
+            resident = SaturatingAdd(
+                resident, root->get_ref<const std::string&>().size() + 1);
+        uint64_t sidecars = 0;
+        for (const auto* name :
+             {INDEX_NULL_OFFSET, INDEX_NON_EXIST_OFFSET_FILE_NAME}) {
+            if (directory.HasEntry(name))
+                sidecars =
+                    SaturatingAdd(sidecars, directory.At(name).plaintext_size);
+        }
+        co_return ScalarIndexLoadResources{
+            {SaturatingAdd(resident, sidecars), 0, resident, 0, false},
+            std::nullopt,
+            {}};
+    }
     const bool file_stream = type == INVERTED_INDEX_TYPE ||
                              type == NGRAM_INDEX_TYPE ||
                              type == RTREE_INDEX_TYPE;
@@ -826,53 +911,25 @@ PackedScalarIndexLoadResource(
     uint64_t total_transient = 0;
     uint64_t max_task = 0;
     for (const auto& entry : directory.Entries()) {
-        if (const auto* encrypted =
-                std::get_if<storage::EncryptedEntrySource>(&entry.source)) {
+        if (bounded_load) {
+            const auto scratch = EstimatePackedEntryReadScratch(
+                entry, use_async_load, may_write_files);
+            total_transient =
+                SaturatingAdd(total_transient, scratch.total_bytes);
+            max_task = std::max(max_task, scratch.max_task_bytes);
+        } else if (const auto* encrypted =
+                       std::get_if<storage::EncryptedEntrySource>(
+                           &entry.source)) {
             legacy_stream.encrypted = true;
             for (const auto& slice : encrypted->slices) {
-                if (!bounded_load) {
-                    const auto bytes = SaturatingAdd(
-                        slice.remote_bytes,
-                        SaturatingMultiply(slice.plaintext_bytes, uint64_t{2}));
-                    legacy_stream.total_transient_bytes = SaturatingAdd(
-                        legacy_stream.total_transient_bytes, bytes);
-                    legacy_stream.max_task_transient_bytes =
-                        std::max(legacy_stream.max_task_transient_bytes, bytes);
-                    continue;
-                }
-                auto bytes = SaturatingAdd(
-                    SaturatingMultiply(slice.remote_bytes, uint64_t{2}),
-                    slice.plaintext_bytes);
-                if (may_write_files) {
-                    bytes = SaturatingAdd(
-                        bytes,
-                        SaturatingAdd(
-                            slice.plaintext_bytes,
-                            uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
-                }
-                total_transient = SaturatingAdd(total_transient, bytes);
-                max_task = std::max(max_task, bytes);
+                const auto bytes = SaturatingAdd(
+                    slice.remote_bytes,
+                    SaturatingMultiply(slice.plaintext_bytes, uint64_t{2}));
+                legacy_stream.total_transient_bytes =
+                    SaturatingAdd(legacy_stream.total_transient_bytes, bytes);
+                legacy_stream.max_task_transient_bytes =
+                    std::max(legacy_stream.max_task_transient_bytes, bytes);
             }
-        } else if (bounded_load) {
-            const auto slice_size = storage::DefaultStreamSliceSize();
-            auto bytes = entry.plaintext_size;
-            auto task_bytes = std::min<uint64_t>(
-                bytes,
-                use_async_load ? slice_size
-                               : storage::MaxEntryStreamTaskBytes());
-            if (may_write_files && bytes != 0) {
-                const auto slices = 1 + (bytes - 1) / slice_size;
-                bytes = SaturatingAdd(
-                    SaturatingMultiply(bytes, uint64_t{2}),
-                    SaturatingMultiply(
-                        slices,
-                        uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
-                task_bytes = SaturatingAdd(
-                    SaturatingMultiply(task_bytes, uint64_t{2}),
-                    uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK});
-            }
-            total_transient = SaturatingAdd(total_transient, bytes);
-            max_task = std::max(max_task, task_bytes);
         }
     }
     // Estimates survive admission refreshes, including removal of all limits.
@@ -980,9 +1037,72 @@ PackedScalarIndexLoadResource(
                 std::move(memory_group), static_cast<int64_t>(max_task)},
             std::nullopt};
     }
-    return {request,
-            std::move(overhead),
-            {can_share ? static_cast<int64_t>(read_peak) : 0, 0}};
+    co_return ScalarIndexLoadResources{
+        request,
+        std::move(overhead),
+        {can_share ? static_cast<int64_t>(read_peak) : 0, 0}};
+}
+
+}  // namespace
+
+ScalarIndexLoadResources
+PackedScalarIndexLoadResource(
+    DataType field_type,
+    uint64_t index_size,
+    const std::map<std::string, std::string>& index_params,
+    bool mmap_enable,
+    int64_t num_rows,
+    const std::vector<std::string>& index_files,
+    const PackedIndexSource& source,
+    bool use_async_load,
+    milvus::OpContext* op_ctx) {
+    auto task = use_async_load
+                    ? PackedScalarIndexLoadResourceAsync(field_type,
+                                                         index_size,
+                                                         index_params,
+                                                         mmap_enable,
+                                                         num_rows,
+                                                         index_files,
+                                                         source,
+                                                         op_ctx)
+                    : PackedScalarIndexLoadResourceImpl(field_type,
+                                                        index_size,
+                                                        index_params,
+                                                        mmap_enable,
+                                                        num_rows,
+                                                        index_files,
+                                                        source,
+                                                        false,
+                                                        op_ctx);
+    // Legacy estimates only use inspected metadata and need no executor hop.
+    if (!use_async_load ||
+        !std::holds_alternative<std::shared_ptr<storage::PackedIndexFile>>(
+            source.reader))
+        return folly::coro::blockingWait(std::move(task));
+    const auto priority = milvus::ResolveLoadPriority(op_ctx);
+    return folly::coro::blockingWait(folly::coro::co_withExecutor(
+        storage::ResolveLoadExecutor({}, op_ctx, priority), std::move(task)));
+}
+
+folly::coro::Task<ScalarIndexLoadResources>
+PackedScalarIndexLoadResourceAsync(
+    DataType field_type,
+    uint64_t index_size,
+    const std::map<std::string, std::string>& index_params,
+    bool mmap_enable,
+    int64_t num_rows,
+    const std::vector<std::string>& index_files,
+    const PackedIndexSource& source,
+    milvus::OpContext* op_ctx) {
+    return PackedScalarIndexLoadResourceImpl(field_type,
+                                             index_size,
+                                             index_params,
+                                             mmap_enable,
+                                             num_rows,
+                                             index_files,
+                                             source,
+                                             true,
+                                             op_ctx);
 }
 
 }  // namespace milvus::index

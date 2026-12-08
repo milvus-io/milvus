@@ -28,6 +28,46 @@ namespace milvus::index {
  * production callers use the complete source-open/create/load lifecycle.
  */
 struct LoaderTestAccess {
+    // Inspect the production admission slot without adding a public Index API.
+    template <typename Index>
+    static auto
+    InitializationSlot(const Index& index) {
+        return std::get<typename Index::CachedStorage>(index.storage_).slot;
+    }
+
+    template <typename Index>
+    static auto
+    HostDataSlot(const Index& index) {
+        return std::get<typename Index::CachedStorage>(index.storage_)
+            .data_slot;
+    }
+
+    template <typename Index>
+    static auto
+    TantivyHostDataSlot(const Index& index) {
+        return std::get<typename Index::CachedTantivy>(index.storage_)
+            .data_slot;
+    }
+
+    template <typename Index>
+    static auto
+    TantivyReaderSlot(const Index& index) {
+        return std::get<typename Index::CachedTantivy>(index.storage_)
+            .reader->cache_;
+    }
+
+    template <typename Index>
+    static auto
+    ChildIndex(const Index& index) {
+        return index.inner_;
+    }
+
+    template <typename Index>
+    static auto
+    JsonExists(const Index& index) {
+        return index.PinJsonExists(nullptr);
+    }
+
     // Exercise the production storage finalizer without wrapping it in an Index.
     template <typename Loader, typename... Types>
     static auto
@@ -37,6 +77,16 @@ struct LoaderTestAccess {
         } else {
             return &Loader::template FinishPackedStorage<Types...>;
         }
+    }
+
+    // Drive the real storage-loading coroutine on the test's executor.
+    template <typename Loader, typename... Types>
+    static auto
+    StorageLoader() {
+        if constexpr (sizeof...(Types) == 0)
+            return &Loader::LoadStorage;
+        else
+            return &Loader::template LoadStorage<Types...>;
     }
 
     template <typename Loader>

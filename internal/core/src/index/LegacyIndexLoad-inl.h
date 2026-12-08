@@ -46,7 +46,11 @@ RunLegacyLoad(LegacyIndexSource& source,
     const auto token = folly::cancellation_token_merge(
         operation_token, co_await folly::coro::co_current_cancellation_token);
     auto run = [&]() -> folly::coro::Task<Result> {
+        storage::ThrowIfCancelled(token, "wait for legacy index source");
+        auto lock = co_await source.load_mutex->co_scoped_lock();
         storage::ThrowIfCancelled(token, "load legacy index");
+        auto options = fixed_options;
+        options.op_ctx = context;
         set_context(*source.source, priority, token);
         // Detach this call's token on both success and failure so a cancelled
         // attempt cannot poison a later sequential Load on the same source.

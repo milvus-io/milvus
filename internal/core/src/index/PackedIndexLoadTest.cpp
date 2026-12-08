@@ -14,6 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/LoadScheduling.h"
+
+#include "index/test_utils/AvocetTestBackends.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include "index/test_utils/LoaderTestAccess.h"
@@ -28,6 +31,7 @@
 #include <array>
 #include <numeric>
 #include "folly/executors/ManualExecutor.h"
+#include "folly/coro/Baton.h"
 #include "folly/ScopeGuard.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/ISpatialReader.h"
@@ -127,6 +131,8 @@ struct TypedLoadState {
     }
     std::vector<std::string>* events;
     folly::CancellationSource* cancellation;
+    folly::coro::Baton* gate{nullptr};
+    bool fail{false};
 };
 struct TypedStorage {
     explicit TypedStorage(std::vector<std::string>* events) : events(events) {
@@ -150,9 +156,86 @@ folly::coro::Task<std::unique_ptr<TypedStorage>>
 FinishTypedStorageAsync(IndexLoadPlan& plan,
                         const storage::LoadOptions& options,
                         bool) {
+    const auto& state = std::any_cast<const std::shared_ptr<TypedLoadState>&>(
+        plan.load_context);
+    if (state->gate)
+        co_await *state->gate;
+    if (state->fail)
+        throw std::runtime_error("injected packed finalizer failure");
     co_return FinishTypedStorage(plan, options);
 }
 }  // namespace
+
+TEST(ScalarIndexV3LoadTest,
+     SharedSourceWaitsForCleanupAndRejectsCancelledWaiter) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
+    ScalarTestData<int64_t> data({10, 20, 10});
+    const ScalarTestInput<int64_t> rows(data);
+    auto artifact = backend.Build(rows.View(), {.row_count = 3});
+    const auto bytes = MakePackedArtifactBuffer(SerializeV3(*artifact));
+    for (const bool cancel : {false, true}) {
+        auto input = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(bytes));
+        PackedIndexSource source{std::shared_ptr<storage::IndexEntryReader>(
+            storage::IndexEntryReader::Open(input, input->Size()))};
+        auto copied = source;
+        folly::ManualExecutor executor;
+        folly::coro::Baton gate;
+        std::vector<std::string> events;
+        int plans = 0;
+        PackedPlanFn plan = [&](const auto&, const auto&, const auto&) {
+            IndexLoadPlan result;
+            auto state = std::make_shared<TypedLoadState>(&events, nullptr);
+            if (++plans == 1) {
+                state->gate = &gate;
+                state->fail = true;
+            } else {
+                EXPECT_EQ(events, (std::vector<std::string>{"plan"}));
+            }
+            result.load_context = std::move(state);
+            return result;
+        };
+        using Result = std::unique_ptr<TypedStorage>;
+        PackedFinish<Result> finish = &FinishTypedStorageAsync;
+        folly::CancellationSource cancellation;
+        OpContext context(cancellation.getToken());
+        auto first =
+            RunPackedIndexLoad<Result>(source, {}, plan, finish, nullptr)
+                .semi()
+                .via(&executor);
+        executor.drain();
+        auto second =
+            RunPackedIndexLoad<Result>(copied, {}, plan, finish, &context)
+                .semi()
+                .via(&executor);
+        executor.drain();
+        EXPECT_EQ(plans, 1);
+        EXPECT_FALSE(second.isReady());
+        if (cancel)
+            cancellation.requestCancellation();
+        gate.post();
+        EXPECT_THROW(std::move(first).getVia(&executor), std::runtime_error);
+        if (cancel) {
+            ExpectPackedLoadError(FollyCancel, [&] {
+                return std::move(second).getVia(&executor);
+            });
+            EXPECT_EQ(plans, 1);
+            context.cancellation_token = {};
+            auto retry =
+                RunPackedIndexLoad<Result>(copied, {}, plan, finish, &context)
+                    .semi()
+                    .via(&executor);
+            auto result = std::move(retry).getVia(&executor);
+            EXPECT_NE(result, nullptr);
+        } else {
+            auto result = std::move(second).getVia(&executor);
+            EXPECT_NE(result, nullptr);
+        }
+        EXPECT_EQ(plans, 2);
+        EXPECT_EQ(events,
+                  (std::vector<std::string>{"plan", "plan", "storage"}));
+    }
+}
 
 TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
     const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
@@ -344,6 +427,61 @@ TEST(ScalarIndexV3AsyncTest, TextMatchesAndNulls) {
 
 // Exercise the real packed transport for each family. The memory artifact
 // round trips above cannot detect a loader that falls back to per-entry ReadAt.
+TEST(ScalarIndexV3AsyncTest, AvocetInspectionHonorsPinnedIoMode) {
+    for (const auto* name :
+         {"InvertedAvocetResidentInt64", "InvertedAvocetAdditionalInt64"}) {
+        if (!milvus::index::test::kHasAdditionalAvocetBackend &&
+            std::string_view(name) == "InvertedAvocetAdditionalInt64")
+            continue;
+        const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+        ScalarTestData<int64_t> data({10, 20, 10});
+        const ScalarTestInput<int64_t> rows(data);
+        const auto artifact = backend.Build(rows.View(), {.row_count = 3});
+        const auto bytes = MakePackedArtifactBuffer(SerializeV3(*artifact));
+        for (const bool use_async : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << name << "/" << use_async);
+            auto remote =
+                std::make_shared<milvus::test::ControlledDirectReadFile>(
+                    std::vector<uint8_t>(bytes->data(),
+                                         bytes->data() + bytes->size()));
+            auto input = std::make_shared<storage::RemoteInputStream>(remote);
+            auto source =
+                folly::coro::blockingWait(folly::coro::co_withExecutor(
+                    storage::ResolveLoadExecutor(
+                        {}, proto::common::LoadPriority::HIGH),
+                    OpenPackedIndexStream(input,
+                                          0,
+                                          6,
+                                          use_async,
+                                          proto::common::LoadPriority::HIGH)));
+            ASSERT_TRUE(
+                std::holds_alternative<
+                    std::shared_ptr<storage::PackedIndexFile>>(source.reader));
+            if (use_async) {
+                EXPECT_EQ(remote->ReadAtCalls(), 0);
+                EXPECT_FALSE(remote->DirectReadCalls().empty());
+            } else {
+                EXPECT_GT(remote->ReadAtCalls(), 0);
+                EXPECT_TRUE(remote->DirectReadCalls().empty());
+            }
+            auto reader =
+                LoaderRegistry::Instance()
+                    .Lookup(backend.Family())
+                    .Load({OpenedIndexSource{std::move(source)},
+                           storage::LoadOptions{
+                               .params = backend.LoadParams({.row_count = 3})},
+                           TestIndexCacheConfig()})
+                    ->CreateReader(nullptr);
+            const auto* scalar =
+                dynamic_cast<const IScalarPredicateReader<int64_t>*>(
+                    reader.get());
+            ASSERT_NE(scalar, nullptr);
+            const int64_t key = 10;
+            ExpectHits(scalar->In(1, &key), 3, {0, 2});
+        }
+    }
+}
+
 TEST(ScalarIndexV3AsyncTest, NativeDirectEntryReadsByFamily) {
     milvus::test::ScopedLoadTransientBudget budget(0);
     for (const auto* name : {"InvertedVarchar",
@@ -453,6 +591,7 @@ TEST(ScalarIndexV3AsyncTest, BitmapUsesBufferedPlannedReads) {
                                      packed->data() + packed->size()),
                 &remote));
         const auto previous_read_at = remote->ReadAtCalls();
+        const auto previous_io_reads = remote->IOExecutorReadAtCalls();
         auto staging = storage::LocalDirectory::CreateOwned(
             std::filesystem::temp_directory_path().string(),
             "packed-bitmap-XXXXXX",
@@ -468,8 +607,10 @@ TEST(ScalarIndexV3AsyncTest, BitmapUsesBufferedPlannedReads) {
                                  milvus::index::test::TestIndexCacheConfig()})
                           ->CreateReader(nullptr);
         ASSERT_NE(reader, nullptr);
-        EXPECT_GT(remote->AsyncReadCalls(), 0);
-        EXPECT_EQ(remote->ReadAtCalls(), previous_read_at);
+        EXPECT_EQ(remote->AsyncReadCalls(), 0);
+        EXPECT_GT(remote->IOExecutorReadAtCalls(), previous_io_reads);
+        EXPECT_EQ(remote->ReadAtCalls() - previous_read_at,
+                  remote->IOExecutorReadAtCalls() - previous_io_reads);
         const auto* predicate =
             dynamic_cast<const IScalarPredicateReader<int32_t>*>(reader.get());
         ASSERT_NE(predicate, nullptr);

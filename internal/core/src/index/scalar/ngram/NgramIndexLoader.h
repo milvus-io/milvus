@@ -37,7 +37,8 @@ struct NgramIndexStorage;
  * @brief Loads ngram readers from legacy or packed V3 artifacts.
  *
  * Historical artifacts omit gram bounds and JSON path/type; runtime options
- * supply these values and Create validates them. Owns the opened source and
+ * supply these values and Create validates them. Native artifacts own their gram
+ * bounds; Create rejects conflicting runtime bounds. Owns the opened source and
  * fixed load options. Cached construction transfers the source to the cache slot.
  */
 class NgramIndexLoader final : public IndexLoader {
@@ -68,10 +69,17 @@ class NgramIndexLoader final : public IndexLoader {
     std::optional<OpenedIndexSource> source_;
     // Retained options never keep the Create caller's op_ctx.
     storage::LoadOptions options_;
+    int64_t legacy_sidecar_bytes_{0};
+    bool legacy_has_nulls_{false};
 
     NgramIndexLoader(OpenedIndexSource source, storage::LoadOptions options)
         : source_(std::move(source)), options_(std::move(options)) {
     }
+
+    IndexPtr
+    LoadTantivy(milvus::OpContext* context,
+                const IndexCacheConfig& cache,
+                IndexMetadata metadata);
 
     static folly::coro::Task<std::unique_ptr<NgramIndexStorage>>
     LoadStorage(OpenedIndexSource& source,

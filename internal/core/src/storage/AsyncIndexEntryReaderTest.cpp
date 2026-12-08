@@ -740,7 +740,8 @@ TEST_F(AsyncIndexEntryReaderTest,
     admission.Release({0, 1});
 }
 
-TEST_F(AsyncIndexEntryReaderTest, PlainEntryFallsBackToArrowBufferRead) {
+TEST_F(AsyncIndexEntryReaderTest,
+       PlainEntrySchedulesDirectFallbackOnIOExecutor) {
     const std::string file_path = kV3FilePath + "_buffered_fallback";
     auto data = GeneratePattern(kStreamSliceAlignment);
     {
@@ -765,8 +766,9 @@ TEST_F(AsyncIndexEntryReaderTest, PlainEntryFallsBackToArrowBufferRead) {
         milvus::proto::common::LoadPriority::HIGH));
 
     EXPECT_TRUE(std::equal(target.begin(), target.end(), data.begin()));
-    EXPECT_EQ(fallback_file->AsyncReadCalls(), 1);
-    EXPECT_EQ(fallback_file->ReadAtCalls(), 0);
+    EXPECT_EQ(fallback_file->AsyncReadCalls(), 0);
+    EXPECT_EQ(fallback_file->ReadAtCalls(), 1);
+    EXPECT_EQ(fallback_file->IOExecutorReadAtCalls(), 1);
 }
 
 TEST_F(AsyncIndexEntryReaderTest, PlainEntryRejectsShortRead) {
@@ -954,8 +956,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_EQ(direct_file->PeakInflight(), 4);
 }
 
-TEST_F(AsyncIndexEntryReaderTest,
-       ReadEntriesUsesBufferedAsyncReadWhenNativeReadIntoIsUnavailable) {
+TEST_F(AsyncIndexEntryReaderTest, ReadEntriesSchedulesFallbackIntoTargets) {
     milvus::test::ScopedLoadTransientBudget budget(/*capacity_bytes=*/0);
     const std::string file_path = kV3FilePath + "_materialize_buffered";
     const size_t slice_size = DefaultStreamSliceSize();
@@ -987,8 +988,9 @@ TEST_F(AsyncIndexEntryReaderTest,
                            milvus::proto::common::LoadPriority::HIGH));
 
     EXPECT_EQ(*target, data);
-    EXPECT_EQ(fallback_file->AsyncReadCalls(), 2);
-    EXPECT_EQ(fallback_file->ReadAtCalls(), 0);
+    EXPECT_EQ(fallback_file->AsyncReadCalls(), 0);
+    EXPECT_EQ(fallback_file->ReadAtCalls(), 2);
+    EXPECT_EQ(fallback_file->IOExecutorReadAtCalls(), 2);
 }
 
 TEST_F(AsyncIndexEntryReaderTest, ReadEntriesUsesOnlyGlobalAdmissionLimits) {

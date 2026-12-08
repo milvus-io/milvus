@@ -9,12 +9,14 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
 
 #include <barrier>
 #include <filesystem>
 #include <future>
+#include <cstdlib>
 #include <memory>
 #include <sstream>
 #include <string_view>
@@ -36,6 +38,8 @@
 #include "storage/artifact/Artifact.h"
 #include "storage/artifact/FileSink.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "cachinglayer/Manager.h"
+#include "folly/ScopeGuard.h"
 
 namespace milvus::segcore {
 namespace {
@@ -661,6 +665,127 @@ TEST_F(SealedIndexLoaderTest,
                 auto reader = index->CreateReader(nullptr);
                 ASSERT_NE(reader, nullptr);
                 EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+            }
+        }
+    }
+}
+
+TEST_F(SealedIndexLoaderTest, NativeComponentsAreNotReservedTwice) {
+    auto& cache = cachinglayer::Manager::GetInstance();
+    const auto* capacity = std::getenv("MILVUS_TEST_CACHE_CAPACITY_BYTES");
+    const bool small_cache =
+        capacity && std::string_view(capacity) == "16777216";
+    if (small_cache) {
+        const cachinglayer::ResourceUsage too_large{16 * 1024 * 1024 + 1, 0};
+        const bool accepted = cache.ReserveLoadingResourceWithTimeout(
+            too_large, std::chrono::milliseconds(0));
+        if (accepted)
+            cache.ReleaseLoadingResource(too_large);
+        ASSERT_FALSE(accepted)
+            << "the test must run with the requested cache limit";
+    }
+    std::vector<std::string> values;
+    std::vector<std::string_view> views;
+    values.reserve(1024);
+    views.reserve(1024);
+    for (size_t i = 0; i < 1024; ++i)
+        values.push_back(std::to_string(i) + std::string(8192, 'x'));
+    for (const auto& value : values) views.push_back(value);
+    const index::ScalarBuildBatch<std::string_view> batch{views, {}};
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        const Config params{{"field_type", DataType::VARCHAR},
+                            {"value_type", DataType::VARCHAR},
+                            {index::FIELD_ID, 101},
+                            {"nested", false},
+                            {index::SCALAR_INDEX_ENGINE_VERSION, 6},
+                            {index::AVOCET_BUILD_MODE, mode}};
+        auto builder =
+            index::BuilderRegistry<
+                index::ScalarBuildInput<std::string_view>>::Instance()
+                .Create(index::families::kInverted, params);
+        auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+        storage::MemFileManagerImpl manager(context_);
+        const auto name =
+            index::PackedScalarIndexFileName(index::ScalarIndexType::INVERTED);
+        auto writer = manager.CreateIndexEntryWriterUnified(name);
+        artifact->Serialize(*writer);
+        writer->Finish();
+        auto info = Info();
+        info.field_type = DataType::VARCHAR;
+        info.element_type = DataType::NONE;
+        info.index_engine_version = 6;
+        info.num_rows = values.size();
+        info.index_params = {{index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+                             {index::SCALAR_INDEX_ENGINE_VERSION, "6"}};
+        info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" + name};
+        info.index_size = writer->GetTotalBytesWritten();
+        ASSERT_GT(info.index_size, 6 * 1024 * 1024);
+        info.load_resource_request =
+            LoadResourceRequest{24576, 0, 12345, 0, false};
+        {
+            SealedIndexLoader explicit_estimate(&info,
+                                                tracer::TraceContext{},
+                                                context_,
+                                                Config(info.index_params));
+            const auto estimate = explicit_estimate.EstimatedResources();
+            EXPECT_EQ(estimate.resident.memory_bytes, 12345);
+            EXPECT_EQ(estimate.private_overhead.memory_bytes, 24576 - 12345);
+            EXPECT_EQ(estimate.shared_overhead.memory_bytes, 0);
+        }
+        info.load_resource_request.reset();
+        for (bool mmap : {false, true}) {
+            for (bool async : {false, true}) {
+                SCOPED_TRACE(std::string(mode) + (mmap ? " mmap" : " memory") +
+                             (async ? " async" : " sync"));
+                info.enable_mmap = mmap;
+                info.mmap_dir_path = root_->Path();
+                context_.use_async_load = async;
+                SealedIndexLoader loader(&info,
+                                         tracer::TraceContext{},
+                                         context_,
+                                         Config(info.index_params));
+                const auto usage = loader.EstimatedResources();
+                EXPECT_LT(usage.resident.memory_bytes, 4096);
+                EXPECT_EQ(usage.resident.file_bytes, 0);
+                EXPECT_EQ(usage.shared_overhead.memory_bytes, 0);
+                if (small_cache) {
+                    const cachinglayer::ResourceUsage held{
+                        16 * 1024 * 1024 - 8192, 16 * 1024 * 1024 - 8192};
+                    ASSERT_TRUE(cache.ReserveLoadingResourceWithTimeout(
+                        held, std::chrono::milliseconds(0)));
+                    auto release = folly::makeGuard(
+                        [&] { cache.ReleaseLoadingResource(held); });
+                    try {
+                        loader.CreateIndex(nullptr)
+                            ->CreateReader(nullptr)
+                            ->Prefetch();
+                        FAIL() << "insufficient engine budget accepted";
+                    } catch (const SegcoreError& error) {
+                        EXPECT_EQ(error.get_error_code(), InsufficientResource);
+                    }
+                }
+                auto owner = loader.CreateIndex(nullptr);
+                auto reader = owner->CreateReader(nullptr);
+                const auto* predicate = dynamic_cast<
+                    const index::IScalarPredicateReader<std::string_view>*>(
+                    reader.get());
+                ASSERT_NE(predicate, nullptr);
+                const auto hits = predicate->In(1, &views[512]);
+                EXPECT_EQ(hits.count(), 1);
+                EXPECT_TRUE(hits[512]);
+                reader.reset();
+                owner.reset();
+                if (small_cache) {
+                    const cachinglayer::ResourceUsage all{16 * 1024 * 1024,
+                                                          16 * 1024 * 1024};
+                    const bool released =
+                        cache.ReserveLoadingResourceWithTimeout(
+                            all, std::chrono::milliseconds(0));
+                    if (released)
+                        cache.ReleaseLoadingResource(all);
+                    EXPECT_TRUE(released)
+                        << "destroyed index retained cache resources";
+                }
             }
         }
     }

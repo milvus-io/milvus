@@ -42,6 +42,10 @@ class IndexEntryDirectStreamWriter : public IndexEntryWriter {
     }
 
     void
+    WriteEntryStream(
+        const std::string& name,
+        const std::function<void(milvus::OutputStream&)>& produce) override;
+    void
     Finish() override;
     size_t
     GetTotalBytesWritten() const override {
@@ -49,12 +53,18 @@ class IndexEntryDirectStreamWriter : public IndexEntryWriter {
     }
 
  private:
+    class EntryStream;
+    enum class State { Open, Writing, Finished, Failed };
+
+    void
+    WriteAll(const void* data, size_t size);
+
     std::shared_ptr<milvus::OutputStream> output_;
     std::vector<char> read_buf_;
     std::vector<DirectoryEntry> dir_entries_;
     size_t current_offset_ = 0;
     size_t total_bytes_written_ = 0;
-    bool finished_ = false;
+    State state_ = State::Open;
 };
 
 }  // namespace milvus::storage

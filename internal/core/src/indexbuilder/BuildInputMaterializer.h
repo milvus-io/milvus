@@ -22,6 +22,10 @@
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "storage/artifact/Artifact.h"
 
+namespace milvus {
+struct OpContext;
+}
+
 namespace milvus::indexbuilder {
 
 // Type erasure exists only around caller-side ownership. Implementations
@@ -57,11 +61,13 @@ class BuildInputMaterializer {
 
 using BuildInputMaterializerPtr = std::unique_ptr<BuildInputMaterializer>;
 
+// The optional context is borrowed for the materializer lifetime, as for vector input.
 BuildInputMaterializerPtr
 MakeScalarBuildInputMaterializer(DataType source_type,
                                  DataType value_type,
                                  int64_t expected_rows,
                                  const index::IndexFamily& family,
-                                 const index::BuildParams& params);
+                                 const index::BuildParams& params,
+                                 milvus::OpContext* op_context = nullptr);
 
 }  // namespace milvus::indexbuilder

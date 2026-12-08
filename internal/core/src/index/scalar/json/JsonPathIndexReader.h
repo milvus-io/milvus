@@ -104,11 +104,10 @@ class JsonPathIndex final : public IIndex,
     static IndexPtr
     FromStorage(std::shared_ptr<Index> inner, JsonProjectedIndexSpec spec) {
         PinExists pin = [inner](OpContext* ctx) {
-            auto storage = inner->PinStorage(ctx);
-            AssertInfo(storage->json_exists != nullptr,
-                       "complete JSON storage lacks existence bitmap");
-            return std::shared_ptr<const TargetBitmap>(
-                storage, storage->json_exists.get());
+            auto exists = inner->PinJsonExists(ctx);
+            AssertInfo(exists != nullptr,
+                       "complete JSON index lacks existence bitmap");
+            return exists;
         };
         return std::make_shared<JsonPathIndex>(
             std::move(inner), std::move(spec), std::move(pin));
@@ -125,6 +124,7 @@ class JsonPathIndex final : public IIndex,
 
  private:
     friend class JsonPathIndexReader;
+    friend struct LoaderTestAccess;
     IndexPtr inner_;
     JsonProjectedIndexSpec spec_;
     std::variant<std::shared_ptr<const TargetBitmap>, PinExists> exists_;

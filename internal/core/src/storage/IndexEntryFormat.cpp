@@ -20,9 +20,12 @@
 #include <limits>
 #include "common/Utils.h"
 #include "common/FastMem.h"
-#include "nlohmann/json.hpp"
+#include "rapidjson/document.h"
+#include "storage/JsonParser.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/EntryStreamUtils.h"
+#include "folly/coro/BlockingWait.h"
+#include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
 
@@ -41,10 +44,109 @@ IndexEntryDirectory::At(std::string_view name) const {
     return *it;
 }
 
-std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
-ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
-                        int64_t file_size,
-                        const folly::CancellationToken& token) {
+namespace {
+using DirectoryJsonPool = rapidjson::MemoryPoolAllocator<detail::JsonAllocator>;
+using DirectoryJson = rapidjson::GenericDocument<rapidjson::UTF8<>,
+                                                 DirectoryJsonPool,
+                                                 detail::JsonAllocator>;
+using DirectoryValue = DirectoryJson::ValueType;
+
+// nlohmann keeps the last duplicate object field; preserve that lookup rule.
+const DirectoryValue*
+FindDirectoryMember(const DirectoryValue& value, std::string_view name) {
+    if (!value.IsObject())
+        ThrowInfo(DataFormatBroken, "packed directory value must be an object");
+    for (auto it = value.MemberEnd(); it != value.MemberBegin();) {
+        --it;
+        if (std::string_view(it->name.GetString(),
+                             it->name.GetStringLength()) == name)
+            return &it->value;
+    }
+    return nullptr;
+}
+const DirectoryValue&
+DirectoryMember(const DirectoryValue& value, std::string_view name) {
+    const auto* member = FindDirectoryMember(value, name);
+    if (!member)
+        ThrowInfo(DataFormatBroken, "packed directory is missing {}", name);
+    return *member;
+}
+std::string_view
+DirectoryString(const DirectoryValue& value) {
+    if (!value.IsString())
+        ThrowInfo(DataFormatBroken, "packed directory value must be a string");
+    return {value.GetString(), value.GetStringLength()};
+}
+// Preserve representable numeric conversions, without undefined out-of-range float casts.
+uint64_t
+DirectoryUnsigned(const DirectoryValue& value) {
+    if (value.IsUint64())
+        return value.GetUint64();
+    if (value.IsInt64())
+        return static_cast<uint64_t>(value.GetInt64());
+    if (value.IsDouble() && value.GetDouble() > -1.0 &&
+        value.GetDouble() < 0x1p64)
+        return static_cast<uint64_t>(value.GetDouble());
+    ThrowInfo(DataFormatBroken,
+              "packed directory value is not representable as uint64");
+}
+
+// Estimate copied storage while the parsed input is still borrowed; no output allocation.
+size_t
+DirectoryStorageBytes(const DirectoryValue& json,
+                      const folly::CancellationToken& token) {
+    size_t bytes = 0;
+    const auto add = [&](size_t count, size_t width = 1) {
+        if (count > (static_cast<size_t>(INT64_MAX) - bytes) / width)
+            ThrowInfo(InsufficientResource,
+                      "packed directory owners exceed resource limits");
+        bytes += count * width;
+    };
+    const auto* edek = FindDirectoryMember(json, "__edek__");
+    if (edek)
+        add(DirectoryString(*edek).size() + 1);
+    const auto& entries = DirectoryMember(json, "entries");
+    if (!entries.IsArray())
+        ThrowInfo(DataFormatBroken,
+                  "Packed directory entries must be an array");
+    add(entries.Size(), sizeof(EntryMeta));
+    for (const auto& entry : entries.GetArray()) {
+        ThrowIfCancelled(token, "plan packed directory storage");
+        add(DirectoryString(DirectoryMember(entry, "name")).size() + 1);
+        if (edek) {
+            const auto& slices = DirectoryMember(entry, "slices");
+            if (!slices.IsArray())
+                ThrowInfo(DataFormatBroken,
+                          "Encrypted slices must be an array");
+            add(slices.Size(), sizeof(EncryptedSliceSource));
+        }
+    }
+    return bytes;
+}
+
+// Keep range validation and buffer ownership identical across both input methods.
+template <bool Async>
+folly::coro::Task<
+    std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>>
+ReadIndexEntryDirectoryImpl(std::shared_ptr<milvus::InputStream> input,
+                            int64_t file_size,
+                            folly::CancellationToken token,
+                            std::pmr::memory_resource& scratch,
+                            std::function<void(size_t)> reserve_storage) {
+    if constexpr (Async)
+        token = folly::cancellation_token_merge(
+            token, co_await folly::coro::co_current_cancellation_token);
+    const auto read = [&](void* output,
+                          size_t offset,
+                          size_t size) -> folly::coro::Task<size_t> {
+        ThrowIfCancelled(token, "read packed directory range");
+        if constexpr (Async)
+            co_return co_await folly::coro::co_withCancellation(
+                folly::CancellationToken{},
+                input->ReadAtAsync(output, offset, size));
+        else
+            co_return input->ReadAt(output, offset, size);
+    };
     ThrowIfCancelled(token, "IndexEntryReader::ReadFooterAndDirectory");
     if (!(file_size >= MILVUS_V3_MAGIC_SIZE + MILVUS_V3_FOOTER_SIZE)) {
         ThrowInfo(ErrorCode::DataFormatBroken,
@@ -55,8 +157,8 @@ ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
         std::min(static_cast<size_t>(file_size), kIndexEntryTailReadBytes);
     size_t tail_offset = file_size - tail_size;
 
-    std::vector<uint8_t> tail_data(tail_size);
-    size_t bytes_read = input->ReadAt(tail_data.data(), tail_offset, tail_size);
+    std::pmr::vector<uint8_t> tail_data(tail_size, &scratch);
+    size_t bytes_read = co_await read(tail_data.data(), tail_offset, tail_size);
     ThrowIfCancelled(token, "IndexEntryReader::ReadFooterAndDirectory");
     if (!(bytes_read == tail_size)) {
         ThrowInfo(ErrorCode::FileReadFailed, "Failed to read file tail");
@@ -74,11 +176,11 @@ ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
         size_t new_tail_size = needed;
         size_t new_tail_offset = file_size - new_tail_size;
 
-        std::vector<uint8_t> full_tail_data(new_tail_size);
+        std::pmr::vector<uint8_t> full_tail_data(new_tail_size, &scratch);
         size_t need_more = new_tail_size - tail_size;
 
         size_t additional_read =
-            input->ReadAt(full_tail_data.data(), new_tail_offset, need_more);
+            co_await read(full_tail_data.data(), new_tail_offset, need_more);
         ThrowIfCancelled(token, "IndexEntryReader::ReadFooterAndDirectory");
         if (!(additional_read == need_more)) {
             ThrowInfo(ErrorCode::FileReadFailed,
@@ -92,10 +194,38 @@ ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
         tail_size = new_tail_size;
     }
 
-    return ParseIndexEntryDirectory(
+    co_return ParseIndexEntryDirectory(
         std::span(tail_data).subspan(
             tail_size - MILVUS_V3_FOOTER_SIZE - dir_size, dir_size),
-        file_size);
+        file_size,
+        scratch,
+        token,
+        std::move(reserve_storage));
+}
+}  // namespace
+
+std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
+ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
+                        int64_t file_size,
+                        const folly::CancellationToken& token,
+                        std::pmr::memory_resource& scratch,
+                        std::function<void(size_t)> reserve_storage) {
+    return folly::coro::blockingWait(ReadIndexEntryDirectoryImpl<false>(
+        input, file_size, token, scratch, std::move(reserve_storage)));
+}
+
+folly::coro::Task<
+    std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>>
+ReadIndexEntryDirectoryAsync(std::shared_ptr<milvus::InputStream> input,
+                             int64_t file_size,
+                             folly::CancellationToken token,
+                             std::pmr::memory_resource& scratch,
+                             std::function<void(size_t)> reserve_storage) {
+    return ReadIndexEntryDirectoryImpl<true>(std::move(input),
+                                             file_size,
+                                             std::move(token),
+                                             scratch,
+                                             std::move(reserve_storage));
 }
 
 size_t
@@ -138,7 +268,12 @@ IndexEntryDirectorySize(std::span<const uint8_t> footer, int64_t file_size) {
 }
 
 std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
-ParseIndexEntryDirectory(std::span<const uint8_t> bytes, int64_t file_size) {
+ParseIndexEntryDirectory(std::span<const uint8_t> bytes,
+                         int64_t file_size,
+                         std::pmr::memory_resource& scratch,
+                         const folly::CancellationToken& token,
+                         std::function<void(size_t)> reserve_storage) {
+    ThrowIfCancelled(token, "parse packed directory");
     if (!(file_size >= MILVUS_V3_MAGIC_SIZE + MILVUS_V3_FOOTER_SIZE)) {
         ThrowInfo(ErrorCode::DataFormatBroken,
                   "V3 index file is too small: {}",
@@ -150,122 +285,135 @@ ParseIndexEntryDirectory(std::span<const uint8_t> bytes, int64_t file_size) {
                   "Invalid packed directory size {}",
                   bytes.size());
     }
-    try {
-        IndexEntryDirectory directory;
-        std::optional<IndexFileEncryption> encryption;
-        auto json = nlohmann::json::parse(bytes.begin(), bytes.end());
-        if (!json.contains("entries")) {
+    if (bytes.size() > UINT32_MAX)
+        ThrowInfo(DataFormatBroken,
+                  "packed directory exceeds its uint32 format extent");
+    detail::JsonAllocator allocator(&scratch);
+    DirectoryJsonPool pool(4096, &allocator);
+    DirectoryJson json(&pool, 256, &allocator);
+    auto populate = [&](auto& handler) {
+        detail::ReadJson(bytes, scratch, token, handler);
+        return true;
+    };
+    json.Populate(populate);
+    if (reserve_storage)
+        reserve_storage(DirectoryStorageBytes(json, token));
+    ThrowIfCancelled(token, "construct packed directory");
+    IndexEntryDirectory directory;
+    std::optional<IndexFileEncryption> encryption;
+    size_t slice_size = 0;
+    if (const auto* edek = FindDirectoryMember(json, "__edek__")) {
+        const auto ez_id_text =
+            DirectoryString(DirectoryMember(json, "__ez_id__"));
+        int64_t ez_id;
+        const auto result = std::from_chars(
+            ez_id_text.data(), ez_id_text.data() + ez_id_text.size(), ez_id);
+        if (result.ec != std::errc{} ||
+            result.ptr != ez_id_text.data() + ez_id_text.size()) {
             ThrowInfo(ErrorCode::DataFormatBroken,
-                      "Directory table missing entries");
+                      "Invalid packed encryption zone id");
         }
-        size_t slice_size = 0;
-        if (json.contains("__edek__")) {
-            const auto ez_id_text = json.at("__ez_id__").get<std::string>();
-            int64_t ez_id;
-            const auto result =
-                std::from_chars(ez_id_text.data(),
-                                ez_id_text.data() + ez_id_text.size(),
-                                ez_id);
-            if (result.ec != std::errc{} ||
-                result.ptr != ez_id_text.data() + ez_id_text.size()) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "Invalid packed encryption zone id");
-            }
-            encryption = IndexFileEncryption{
-                json.at("__edek__").get<std::string>(), ez_id};
-            slice_size = json["slice_size"].get<size_t>();
-            if (!(IsStreamSliceSizeAligned(slice_size))) {
-                ThrowInfo(ErrorCode::DataFormatBroken,
-                          "Encrypted entry slice_size must be {}-byte aligned, "
-                          "got {}",
-                          kStreamSliceAlignment,
-                          slice_size);
-            }
-        }
-        const auto max_offset =
-            static_cast<uint64_t>(file_size - MILVUS_V3_MAGIC_SIZE -
-                                  MILVUS_V3_FOOTER_SIZE - bytes.size());
-        const auto& entries = json.at("entries");
-        if (!entries.is_array()) {
+        encryption =
+            IndexFileEncryption{std::string(DirectoryString(*edek)), ez_id};
+        slice_size = DirectoryUnsigned(DirectoryMember(json, "slice_size"));
+        if (!(IsStreamSliceSizeAligned(slice_size))) {
             ThrowInfo(ErrorCode::DataFormatBroken,
-                      "Packed directory entries must be an array");
+                      "Encrypted entry slice_size must be {}-byte aligned, "
+                      "got {}",
+                      kStreamSliceAlignment,
+                      slice_size);
         }
-        directory.entries_.reserve(entries.size());
-        for (const auto& value : entries) {
-            EntryMeta entry;
-            entry.name = value.at("name").get<std::string>();
-            entry.expected_crc =
-                Crc32cFromHex(value.at("crc32").get<std::string>());
-            if (encryption) {
-                entry.plaintext_size =
-                    value.at("original_size").get<uint64_t>();
-                EncryptedEntrySource source;
-                if (!value.at("slices").is_array()) {
+    }
+    const auto max_offset =
+        static_cast<uint64_t>(file_size - MILVUS_V3_MAGIC_SIZE -
+                              MILVUS_V3_FOOTER_SIZE - bytes.size());
+    const auto& entries = DirectoryMember(json, "entries");
+    if (!entries.IsArray()) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "Packed directory entries must be an array");
+    }
+    directory.entries_.reserve(entries.Size());
+    for (const auto& value : entries.GetArray()) {
+        ThrowIfCancelled(token, "parse packed directory entries");
+        EntryMeta entry;
+        entry.name =
+            std::string(DirectoryString(DirectoryMember(value, "name")));
+        const auto crc = DirectoryString(DirectoryMember(value, "crc32"));
+        if (crc.size() != 8)
+            ThrowInfo(DataFormatBroken,
+                      "packed entry CRC must contain eight hex digits");
+        entry.expected_crc = Crc32cFromHex(std::string(crc));
+        if (encryption) {
+            entry.plaintext_size =
+                DirectoryUnsigned(DirectoryMember(value, "original_size"));
+            EncryptedEntrySource source;
+            const auto& slices = DirectoryMember(value, "slices");
+            if (!slices.IsArray()) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "Encrypted slices must be an array");
+            }
+            source.slices.reserve(slices.Size());
+            size_t plaintext_offset = 0;
+            for (const auto& slice : slices.GetArray()) {
+                ThrowIfCancelled(token, "parse encrypted directory slices");
+                const auto offset =
+                    DirectoryUnsigned(DirectoryMember(slice, "offset"));
+                const auto size =
+                    DirectoryUnsigned(DirectoryMember(slice, "size"));
+                if (plaintext_offset >= entry.plaintext_size) {
                     ThrowInfo(ErrorCode::DataFormatBroken,
-                              "Encrypted slices must be an array");
-                }
-                source.slices.reserve(value.at("slices").size());
-                size_t plaintext_offset = 0;
-                for (const auto& slice : value.at("slices")) {
-                    const auto offset = slice.at("offset").get<uint64_t>();
-                    const auto size = slice.at("size").get<uint64_t>();
-                    if (plaintext_offset >= entry.plaintext_size) {
-                        ThrowInfo(
-                            ErrorCode::DataFormatBroken,
-                            "Encrypted slice exceeds original entry size {}",
-                            entry.plaintext_size);
-                    }
-                    if (!(size > 0 && offset <= max_offset &&
-                          size <= max_offset - offset)) {
-                        ThrowInfo(ErrorCode::DataFormatBroken,
-                                  "Encrypted entry '{}' has an empty or "
-                                  "out-of-bounds range",
-                                  entry.name);
-                    }
-                    const auto plaintext_bytes = std::min(
-                        slice_size, entry.plaintext_size - plaintext_offset);
-                    source.slices.push_back({MILVUS_V3_MAGIC_SIZE + offset,
-                                             size,
-                                             plaintext_offset,
-                                             plaintext_bytes});
-                    plaintext_offset += plaintext_bytes;
-                }
-                if (plaintext_offset != entry.plaintext_size) {
-                    ThrowInfo(ErrorCode::DataFormatBroken,
-                              "Encrypted slices cover {} bytes, expected {}",
-                              plaintext_offset,
+                              "Encrypted slice exceeds original entry size {}",
                               entry.plaintext_size);
                 }
-                entry.source = std::move(source);
-            } else {
-                const auto offset = value.at("offset").get<uint64_t>();
-                entry.plaintext_size = value.at("size").get<uint64_t>();
-                if (!(offset <= max_offset &&
-                      entry.plaintext_size <= max_offset - offset)) {
+                if (!(size > 0 && offset <= max_offset &&
+                      size <= max_offset - offset)) {
                     ThrowInfo(ErrorCode::DataFormatBroken,
-                              "Entry '{}' range exceeds packed file",
+                              "Encrypted entry '{}' has an empty or "
+                              "out-of-bounds range",
                               entry.name);
                 }
-                entry.source = PlainEntrySource{MILVUS_V3_MAGIC_SIZE + offset};
+                const auto plaintext_bytes = std::min(
+                    slice_size, entry.plaintext_size - plaintext_offset);
+                source.slices.push_back({MILVUS_V3_MAGIC_SIZE + offset,
+                                         size,
+                                         plaintext_offset,
+                                         plaintext_bytes});
+                plaintext_offset += plaintext_bytes;
             }
-            directory.entries_.push_back(std::move(entry));
+            if (plaintext_offset != entry.plaintext_size) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "Encrypted slices cover {} bytes, expected {}",
+                          plaintext_offset,
+                          entry.plaintext_size);
+            }
+            entry.source = std::move(source);
+        } else {
+            const auto offset =
+                DirectoryUnsigned(DirectoryMember(value, "offset"));
+            entry.plaintext_size =
+                DirectoryUnsigned(DirectoryMember(value, "size"));
+            if (!(offset <= max_offset &&
+                  entry.plaintext_size <= max_offset - offset)) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "Entry '{}' range exceeds packed file",
+                          entry.name);
+            }
+            entry.source = PlainEntrySource{MILVUS_V3_MAGIC_SIZE + offset};
         }
-        std::sort(directory.entries_.begin(),
-                  directory.entries_.end(),
-                  [](const auto& a, const auto& b) { return a.name < b.name; });
-        if (!(std::adjacent_find(directory.entries_.begin(),
-                                 directory.entries_.end(),
-                                 [](const auto& a, const auto& b) {
-                                     return a.name == b.name;
-                                 }) == directory.entries_.end())) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "Duplicate entries in V3 directory");
-        }
-        return {std::move(directory), std::move(encryption)};
-    } catch (const nlohmann::json::exception& error) {
-        ThrowInfo(ErrorCode::DataFormatBroken,
-                  "Invalid packed directory: {}",
-                  error.what());
+        directory.entries_.push_back(std::move(entry));
     }
+    std::sort(directory.entries_.begin(),
+              directory.entries_.end(),
+              [](const auto& a, const auto& b) { return a.name < b.name; });
+    if (!(std::adjacent_find(directory.entries_.begin(),
+                             directory.entries_.end(),
+                             [](const auto& a, const auto& b) {
+                                 return a.name == b.name;
+                             }) == directory.entries_.end())) {
+        ThrowInfo(ErrorCode::DataFormatBroken,
+                  "Duplicate entries in V3 directory");
+    }
+    ThrowIfCancelled(token, "parse packed directory");
+    return {std::move(directory), std::move(encryption)};
 }
 }  // namespace milvus::storage

@@ -12,12 +12,15 @@
 #include <gtest/gtest.h>
 
 #include <arrow/api.h>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "index/contracts/query/INullReader.h"
+#include "filemanager/impl/LocalInputStream.h"
+#include "index/Meta.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
@@ -30,6 +33,7 @@
 #include "segcore/test_utils/TextMatchTestUtils.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "storage/PackedIndexFile.h"
 
 namespace milvus::segcore {
 namespace {
@@ -240,33 +244,56 @@ WriteLobReferences(const std::string& path,
     return refs;
 }
 
-TEST(SegmentTextFieldLoadTest, SealedTextIndexDecodesRemoteLobReferences) {
-    auto root = storage::LocalDirectory::CreateOwned(
-        TestRemotePath, "sealed-text-lob-XXXXXX", "sealed text LOB test");
-    auto schema = LobSchema(false);
-    const std::string term = "zzlobuniqueterm";
-    const std::vector<std::string> texts{
-        "plain text", std::string(72 * 1024, 'x') + " " + term, "another row"};
-    const auto lob_path = root->Path() + "/partition/lobs/101";
-    auto refs = WriteLobReferences(lob_path, texts);
-    auto data = DataGen(schema, refs.size());
-    auto* strings = data.raw_->mutable_fields_data(1)
-                        ->mutable_scalars()
-                        ->mutable_string_data();
-    for (size_t row = 0; row < refs.size(); ++row)
-        strings->set_data(row, refs[row]);
-    auto manager =
-        storage::CreateChunkManager(get_default_local_storage_config());
-    auto info = PrepareInsertBinlog(1, 2, 3, data, manager);
-    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
-    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
-    ASSERT_NE(sealed, nullptr);
-    sealed->SetTextLobPathForTesting(FieldId(101), lob_path);
-    segment->LoadFieldData(info);
-    sealed->CreateTextIndex(FieldId(101));
-    auto pin = CreateSealedTextReader(*sealed, FieldId(101));
-    ASSERT_TRUE(static_cast<bool>(pin));
-    ExpectOnlyTextMatchHit(TextReader(*pin.get()), term, 1, texts.size());
+TEST_P(SealedTextMatchTest, SealedTextIndexDecodesRemoteLobReferences) {
+    for (const bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        constexpr size_t rows = 1030;
+        auto root = storage::LocalDirectory::CreateOwned(
+            TestRemotePath, "sealed-text-lob-XXXXXX", "sealed text LOB test");
+        auto schema = LobSchema(nullable);
+        const std::string term = "zzlobuniqueterm";
+        std::vector<std::string> texts(rows, "plain text");
+        texts[1] = std::string(72 * 1024, 'x') + " " + term;
+        texts[1025] = "zzlobnextbatch";
+        texts[7] = "zzlobnullrow";
+        const auto lob_path = root->Path() + "/partition/lobs/101";
+        auto refs = WriteLobReferences(lob_path, texts);
+        auto data = DataGen(schema, refs.size());
+        auto* scalars = data.raw_->mutable_fields_data(1)->mutable_scalars();
+        for (size_t row = 0; row < refs.size(); ++row)
+            scalars->mutable_string_data()->set_data(row, refs[row]);
+        if (nullable) {
+            scalars->set_valid_data(7, false);
+            scalars->mutable_string_data()->set_data(
+                7, "invalid null LOB reference");
+        }
+        auto manager =
+            storage::CreateChunkManager(get_default_local_storage_config());
+        auto info = PrepareInsertBinlog(1, 2, 3, data, manager);
+        auto segment =
+            CreateSealedSegment(schema, empty_index_meta, 3, config_);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        sealed->SetTextLobPathForTesting(FieldId(101), lob_path);
+        segment->LoadFieldData(info);
+        sealed->CreateTextIndex(FieldId(101));
+        auto reader = CreateSealedTextReader(*sealed, FieldId(101));
+        ASSERT_NE(reader, nullptr);
+        segment.reset();
+        std::filesystem::remove_all(lob_path);
+        ExpectOnlyTextMatchHit(TextReader(*reader), term, 1, rows);
+        ExpectOnlyTextMatchHit(
+            TextReader(*reader), "zzlobnextbatch", 1025, rows);
+        if (nullable)
+            EXPECT_EQ(TextReader(*reader).MatchQuery("zzlobnullrow", 1).count(),
+                      0);
+        else
+            ExpectOnlyTextMatchHit(
+                TextReader(*reader), "zzlobnullrow", 7, rows);
+        auto valid = std::vector<bool>(rows, true);
+        valid[7] = !nullable;
+        ExpectNullRows(*reader, valid);
+    }
 }
 
 std::string
@@ -333,6 +360,97 @@ WriteLobManifest(const SchemaPtr& schema,
                committed.status().ToString());
     return Config{{"base_path", base_path}, {"ver", committed.ValueOrDie()}}
         .dump();
+}
+
+TEST_P(SealedTextMatchTest, ManifestLoadAndReopenBuildTextBeforePublication) {
+    constexpr int64_t rows = 1030;
+    auto source = storage::LocalDirectory::CreateOwned(
+        TestRemotePath, "sealed-manifest-text-XXXXXX", "sealed manifest text");
+    auto schema = LobSchema(true);
+    std::vector<std::string> texts(rows, "ordinary text");
+    texts[3] = std::string(72 * 1024, 'x') + " alpha beta";
+    texts[1025] = "alpha beta";
+    texts[7] = "nullneedle";
+    const auto partition = source->Path() + "/partition";
+    const auto refs = WriteLobReferences(partition + "/lobs/101", texts);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_collectionid(1);
+    info.set_partitionid(2);
+    info.set_segmentid(3);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(rows);
+    info.set_manifest_path(
+        WriteLobManifest(schema, partition + "/segment", refs, 7));
+    const auto full = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({100, 101}, {100, 101}));
+    const auto pk_only = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({100}, {100}));
+    for (const bool reopen : {false, true}) {
+        SCOPED_TRACE(reopen);
+        auto segment = std::make_unique<ChunkedSegmentSealedImpl>(
+            reopen ? pk_only : full, empty_index_meta, config_, 3);
+        segment->SetLoadInfo(info);
+        tracer::TraceContext trace;
+        OpContext context;
+        segment->Load(trace, &context);
+        if (reopen) {
+            auto before = segment->TestGetPublishedStateSnapshot();
+            EXPECT_TRUE(segment->IndexRegistrations(FieldId(101)).empty());
+            EXPECT_EQ(before->runtime->fields.count(FieldId(101)), 0);
+            if (std::get<0>(GetParam()) == 6 || std::get<1>(GetParam())) {
+                const auto blocker = root_->Path() + "/blocked";
+                std::ofstream(blocker) << "occupied";
+                auto& mmap =
+                    storage::MmapManager::GetInstance().GetMmapConfig();
+                mmap.mmap_path = blocker;
+                EXPECT_THROW(segment->Reopen(&context, info, full),
+                             SegcoreError);
+                mmap.mmap_path = root_->Path();
+                std::filesystem::remove(blocker);
+                EXPECT_EQ(segment->TestGetPublishedStateSnapshot(), before);
+                EXPECT_TRUE(segment->IndexRegistrations(FieldId(101)).empty());
+                EXPECT_TRUE(std::filesystem::is_empty(root_->Path()));
+            }
+            segment->Reopen(&context, info, full);
+        }
+        auto published = segment->TestGetPublishedStateSnapshot();
+        EXPECT_TRUE(published->load_info->HasTextIndexCreated(FieldId(101)));
+        EXPECT_EQ(published->runtime->text_lob_paths.at(FieldId(101)),
+                  partition + "/lobs/101");
+        auto reader = CreateSealedTextReader(*segment, FieldId(101));
+        ASSERT_NE(reader, nullptr);
+        size_t native_files = 0;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(root_->Path())) {
+            if (entry.path().filename() != "index.v3")
+                continue;
+            ++native_files;
+            const auto file = storage::PackedIndexFile::Open(
+                std::make_shared<LocalInputStream>(entry.path().string()));
+            EXPECT_EQ(file->IndexMeta().at(index::SCALAR_INDEX_ENGINE_VERSION),
+                      6);
+            EXPECT_EQ(file->IndexMeta().at(index::INVERTED_ENGINE),
+                      index::AVOCET_ENGINE);
+        }
+        EXPECT_EQ(native_files, std::get<0>(GetParam()) == 6 ? 1 : 0);
+        segment->Reopen(&context, info, full);
+        EXPECT_EQ(segment->IndexRegistrations(FieldId(101)).size(), 1);
+        segment->Reopen(&context, info, pk_only);
+        EXPECT_TRUE(segment->IndexRegistrations(FieldId(101)).empty());
+        published.reset();
+        segment.reset();
+        const auto hits = TextReader(*reader).PhraseMatchQuery("alpha beta", 0);
+        ASSERT_EQ(hits.size(), rows);
+        EXPECT_EQ(hits.count(), 2);
+        EXPECT_TRUE(hits[3]);
+        EXPECT_TRUE(hits[1025]);
+        EXPECT_EQ(TextReader(*reader).MatchQuery("nullneedle", 1).count(), 0);
+        auto valid = std::vector<bool>(rows, true);
+        valid[7] = false;
+        ExpectNullRows(*reader, valid);
+        reader.reset();
+        EXPECT_TRUE(std::filesystem::is_empty(root_->Path()));
+    }
 }
 
 TEST(SegmentTextFieldLoadTest,

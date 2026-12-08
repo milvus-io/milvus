@@ -42,6 +42,10 @@ type CancellationGuard struct {
 // context for cancellation and propagates it to the C layer.
 func NewCancellationGuard(ctx context.Context) *CancellationGuard {
 	source := C.NewLoadCancellationSource()
+	// A fast native call must observe cancellation before the watcher is scheduled.
+	if ctx.Err() != nil {
+		C.CancelLoadCancellationSource(source)
+	}
 	done := make(chan struct{})
 
 	guard := &CancellationGuard{

@@ -22,7 +22,9 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "common/Consts.h"
 #include "index/Meta.h"
+#include "index/scalar/AvocetArtifact.h"
 #include "index/Utils.h"
 #include "nlohmann/json.hpp"
 #include "storage/artifact/LocalDirectory.h"
@@ -69,13 +71,37 @@ NgramIndexArtifact::NgramIndexArtifact(
 
 NgramIndexArtifact::~NgramIndexArtifact() = default;
 
+NgramIndexArtifact::NgramIndexArtifact(NativeBuild native,
+                                       std::vector<size_t> null_offsets,
+                                       size_t avg_row_size)
+    : native_(std::move(native)),
+      null_offsets_(std::move(null_offsets)),
+      avg_row_size_(avg_row_size) {
+    AssertInfo(native_->scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+               "native NGRAM requires scalar version >= {}",
+               AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
+    AssertInfo(native_->min_gram > 0 && native_->min_gram <= native_->max_gram,
+               "native NGRAM artifact has invalid gram bounds");
+}
+
 void
 NgramIndexArtifact::Serialize(storage::FileSink& sink) const {
+    if (native_) {
+        ThrowInfo(Unsupported, "Avocet NGRAM artifacts require a V3 writer");
+    }
     SerializeImpl(sink);
 }
 
 void
 NgramIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
+    if (native_) {
+        sink.PutMeta(MIN_GRAM, native_->min_gram);
+        sink.PutMeta(MAX_GRAM, native_->max_gram);
+        sink.PutMeta(std::string(kAvgRowSizeEntry), avg_row_size_);
+        WriteAvocetArtifact(
+            native_->result, null_offsets_, native_->scalar_version, sink);
+        return;
+    }
     SerializeImpl(sink);
 }
 

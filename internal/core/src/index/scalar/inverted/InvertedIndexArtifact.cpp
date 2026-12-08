@@ -23,6 +23,7 @@
 
 #include "common/EasyAssert.h"
 #include "index/Meta.h"
+#include "index/scalar/AvocetArtifact.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "storage/artifact/LocalFileUtils.h"
 #include "nlohmann/json.hpp"
@@ -60,29 +61,51 @@ InvertedIndexArtifact::InvertedIndexArtifact(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::vector<size_t> null_offsets,
     bool nested)
-    : directory_(std::move(directory)),
+    : data_(std::move(directory)),
       null_offsets_(std::move(null_offsets)),
       nested_(nested) {
-    AssertInfo(directory_ != nullptr,
-               "inverted artifact requires an owned directory");
+    AssertInfo(
+        std::get<std::shared_ptr<storage::LocalDirectory>>(data_) != nullptr,
+        "inverted artifact requires an owned directory");
+}
+
+InvertedIndexArtifact::InvertedIndexArtifact(avocet::IndexBuildResult result,
+                                             std::vector<size_t> null_offsets,
+                                             int64_t scalar_version)
+    : data_(NativeBuild{std::move(result), scalar_version}),
+      null_offsets_(std::move(null_offsets)) {
+    AssertInfo(scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+               "Avocet artifact requires scalar version >= {}, got {}",
+               AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+               scalar_version);
 }
 
 InvertedIndexArtifact::~InvertedIndexArtifact() = default;
 
 void
 InvertedIndexArtifact::Serialize(storage::FileSink& sink) const {
+    if (std::holds_alternative<NativeBuild>(data_)) {
+        ThrowInfo(Unsupported, "Avocet inverted artifacts require a V3 writer");
+    }
     SerializeImpl(sink);
 }
 
 void
 InvertedIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
+    if (const auto* native = std::get_if<NativeBuild>(&data_)) {
+        WriteAvocetArtifact(
+            native->result, null_offsets_, native->scalar_version, sink);
+        return;
+    }
     SerializeImpl(sink);
 }
 
 template <typename Output>
 void
 InvertedIndexArtifact::SerializeImpl(Output& sink) const {
-    const auto files = IndexFiles(directory_->Path());
+    const auto& directory =
+        std::get<std::shared_ptr<storage::LocalDirectory>>(data_);
+    const auto files = IndexFiles(directory->Path());
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         std::vector<std::string> file_names;
         file_names.reserve(files.size());

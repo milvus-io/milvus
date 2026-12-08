@@ -12,11 +12,14 @@
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <stdexcept>
 
 #include "cachinglayer/Manager.h"
 #include "common/common_type_c.h"
@@ -120,13 +123,29 @@ main(int argc, char** argv) {
     }
 
     static const int64_t mb = 1024 * 1024;
+    // Cache limits are immutable after initialization; resource tests set them here.
+    int64_t cache_capacity = 1024 * mb;
+    if (const auto* value = std::getenv("MILVUS_TEST_CACHE_CAPACITY_BYTES")) {
+        const std::string_view text(value);
+        const auto [end, error] = std::from_chars(
+            text.data(), text.data() + text.size(), cache_capacity);
+        if (error != std::errc{} || end != text.data() + text.size() ||
+            cache_capacity <= 0)
+            throw std::invalid_argument(
+                "MILVUS_TEST_CACHE_CAPACITY_BYTES must be a positive int64");
+    }
 
     milvus::cachinglayer::Manager::ConfigureTieredStorage(
         {CacheWarmupPolicy::CacheWarmupPolicy_Disable,
          CacheWarmupPolicy::CacheWarmupPolicy_Disable,
          CacheWarmupPolicy::CacheWarmupPolicy_Disable,
          CacheWarmupPolicy::CacheWarmupPolicy_Disable},
-        {1024 * mb, 1024 * mb, 1024 * mb, 1024 * mb, 1024 * mb, 1024 * mb},
+        {cache_capacity,
+         cache_capacity,
+         cache_capacity,
+         cache_capacity,
+         cache_capacity,
+         cache_capacity},
         true,
         true,
         {10, true, 30},

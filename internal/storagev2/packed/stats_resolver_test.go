@@ -16,6 +16,7 @@ package packed
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -412,4 +413,43 @@ func TestStatsResolverManifest(t *testing.T) {
 		assert.Equal(t, int64(7000), result.JSONKeyStats[300].GetBuildID())
 		assert.Equal(t, int64(3), result.JSONKeyStats[300].GetJsonKeyStatsDataFormat())
 	})
+}
+
+// Persist real manifest metadata and resolve it through the production reader.
+func TestTextIndexBuiltVersionsManifestRoundTrip(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	pt.Save(pt.CommonCfg.StorageType.Key, "local")
+	dir := t.TempDir()
+	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
+	t.Cleanup(func() {
+		pt.Reset(pt.CommonCfg.StorageType.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
+	})
+	cfg := &indexpb.StorageConfig{RootPath: dir, StorageType: "local"}
+	base := filepath.Join(dir, "insert_log/1/2/3")
+	manifest := createBaseManifest(t, base, cfg)
+	stats := make(map[int64]*datapb.TextIndexStats)
+	for i, version := range []int32{0, 5, 6} {
+		fieldID := int64(100 + i)
+		stats[fieldID] = &datapb.TextIndexStats{
+			FieldID: fieldID, Version: 9, BuildID: 42,
+			Files:                     []string{filepath.Join(base, fmt.Sprintf("_stats/text_index.%d/42/9/milvus_packed_inverted_index.v3", fieldID))},
+			CurrentScalarIndexVersion: version,
+		}
+	}
+	next, err := AddStatsToManifest(manifest, cfg, TextIndexStatEntries(stats))
+	require.NoError(t, err)
+	result := NewStatsResolver(next, cfg).TextAndJSONIndexStatsWithBasePaths()
+	require.NoError(t, result.Err())
+	require.Len(t, result.TextIndexStats, len(stats))
+	for fieldID, original := range stats {
+		got := result.TextIndexStats[fieldID]
+		require.NotNil(t, got)
+		assert.Equal(t, original.GetCurrentScalarIndexVersion(), got.GetCurrentScalarIndexVersion())
+		assert.Equal(t, original.GetVersion(), got.GetVersion())
+		assert.Equal(t, original.GetBuildID(), got.GetBuildID())
+		assert.Equal(t, []string{"milvus_packed_inverted_index.v3"}, got.GetFiles())
+		assert.Equal(t, filepath.ToSlash(filepath.Dir(original.GetFiles()[0])), filepath.ToSlash(result.TextBasePaths[fieldID]))
+	}
 }

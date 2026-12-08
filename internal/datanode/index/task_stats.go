@@ -681,7 +681,7 @@ func (st *statsTask) createTextIndex(ctx context.Context,
 	// full object keys either way; the loon transaction stores the manifest-relative
 	// representation at commit time.
 	if (!st.req.GetEnableManifestDelta() || st.req.GetSubJobType() == indexpb.StatsSubJob_Sort) && st.manifestPath != "" && len(textIndexLogs) > 0 {
-		statEntries := packed.TextIndexStatEntries(textIndexLogs, st.req.GetCurrentScalarIndexVersion())
+		statEntries := packed.TextIndexStatEntries(textIndexLogs)
 		newManifest, err := packed.AddStatsToManifest(
 			st.manifestPath, st.req.GetStorageConfig(), statEntries)
 		if err != nil {

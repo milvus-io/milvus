@@ -102,6 +102,14 @@ MakeTextJiebaNullable() {
 }
 
 ScalarTestData<std::string_view>
+MakeTextJiebaAllValid() {
+    auto data = MakeTextJiebaNullable();
+    data.validity.set();
+    data.validity_present = false;
+    return data;
+}
+
+ScalarTestData<std::string_view>
 MakeTextUnicodeNullable() {
     ScalarTestData<std::string_view> data({
         "café déjà vu",
@@ -117,6 +125,26 @@ MakeTextUnicodeNullable() {
     });
     data.validity.reset(9);
     data.batch_sizes = {4, 3, 3};
+    return data;
+}
+
+ScalarTestData<std::string_view>
+MakeTextLongTokensNullable() {
+    std::string unicode;
+    unicode.reserve(65532);
+    for (size_t i = 0; i < 32765; ++i) unicode += "é";
+    ScalarTestData<std::string_view> data({
+        "alpha " + std::string(65529, 'a') + " beta",
+        "alpha " + std::string(65530, 'b') + " beta",
+        "alpha " + std::string(65531, 'c') + " beta",
+        "alpha " + unicode + " beta",
+        "alpha " + unicode + "é beta",
+        "alpha beta",
+        "alpha " + std::string(65530, 'b') + " beta",
+        "",
+    });
+    data.validity.reset(6);
+    data.batch_sizes = {3, 2, 3};
     return data;
 }
 
@@ -350,10 +378,21 @@ RegisterTextAndCandidateDataSets(DataCatalog& catalog) {
         .make_data = MakeTextJiebaNullable,
     });
     catalog.Add<std::string_view>({
+        .name = "TextJiebaAllValid",
+        .input_shape = BackendInputShape::Scalar,
+        .make_data = MakeTextJiebaAllValid,
+    });
+    catalog.Add<std::string_view>({
         .name = "TextUnicodeNullable",
         .requires_nullable = true,
         .input_shape = BackendInputShape::Scalar,
         .make_data = MakeTextUnicodeNullable,
+    });
+    catalog.Add<std::string_view>({
+        .name = "TextLongTokensNullable",
+        .requires_nullable = true,
+        .input_shape = BackendInputShape::Scalar,
+        .make_data = MakeTextLongTokensNullable,
     });
 
     catalog.Add<std::string_view>({
@@ -405,6 +444,19 @@ RegisterTextAndCandidateDataSets(DataCatalog& catalog) {
         .input_shape = BackendInputShape::JsonProjected,
         .logical_value_type = DataType::VARCHAR,
         .make_data = MakeNgramJsonProjected,
+    });
+
+    catalog.Add<JsonProjectedString>({
+        .name = "NgramJsonProjectedNonNull",
+        .input_shape = BackendInputShape::JsonProjected,
+        .logical_value_type = DataType::VARCHAR,
+        .make_data =
+            [] {
+                auto data = MakeNgramJsonProjected();
+                // Row zero now represents a non-null JSON object with no /a path.
+                data.values[0].state = JsonProjectedStringState::NoValue;
+                return data;
+            },
     });
 
     catalog.Add<std::string_view>({

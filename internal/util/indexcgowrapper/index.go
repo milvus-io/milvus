@@ -31,9 +31,9 @@ type CodecIndex interface {
 // Delete also releases input when a task is canceled before building.
 type PreparedIndex interface {
 	CodecIndex
-	LoadData() error
+	LoadData(context.Context) error
 	TryReserveBuild() (bool, error)
-	Build() error
+	Build(context.Context) error
 }
 
 var (
@@ -47,22 +47,22 @@ type CgoIndex struct {
 }
 
 func CreateIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
-	index, err := createIndex(ctx, buildIndexInfo, true)
+	index, err := CreateIndexBuilder(ctx, buildIndexInfo)
 	if err != nil {
+		return nil, err
+	}
+	if err = index.LoadData(ctx); err == nil {
+		err = index.Build(ctx)
+	}
+	if err != nil {
+		// Delete reports cleanup errors; keep the original load/build failure.
+		_ = index.Delete()
 		return nil, err
 	}
 	return index, nil
 }
 
 func CreateIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (PreparedIndex, error) {
-	index, err := createIndex(ctx, buildIndexInfo, false)
-	if err != nil {
-		return nil, err
-	}
-	return index, nil
-}
-
-func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo, build bool) (*CgoIndex, error) {
 	buildIndexInfoBlob, err := schemautil.MarshalBuildIndexInfoForNative(buildIndexInfo)
 	if err != nil {
 		mlog.Warn(ctx, "marshal buildIndexInfo failed",
@@ -74,12 +74,7 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	var indexPtr C.CIndex
 	data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buildIndexInfoBlob)))
 	size := C.uint64_t(len(buildIndexInfoBlob))
-	var status C.CStatus
-	if build {
-		status = C.CreateIndex(&indexPtr, data, size)
-	} else {
-		status = C.CreateIndexBuilder(&indexPtr, data, size)
-	}
+	status := C.CreateIndexBuilder(&indexPtr, data, size)
 	if err := HandleCStatus(&status, "failed to create index"); err != nil {
 		return nil, err
 	}
@@ -98,11 +93,13 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	return index, nil
 }
 
-func (index *CgoIndex) LoadData() error {
+func (index *CgoIndex) LoadData(ctx context.Context) error {
 	if index.close || index.indexPtr == nil {
 		return merr.WrapErrServiceInternalMsg("index builder is closed")
 	}
-	status := C.LoadIndexData(index.indexPtr)
+	guard := segcore.NewCancellationGuard(ctx)
+	defer guard.Close()
+	status := C.LoadIndexDataWithCancellation(index.indexPtr, guard.Source())
 	return HandleCStatus(&status, "failed to load index data")
 }
 
@@ -112,11 +109,13 @@ func (index *CgoIndex) TryReserveBuild() (bool, error) {
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
-func (index *CgoIndex) Build() error {
+func (index *CgoIndex) Build(ctx context.Context) error {
 	if index.close || index.indexPtr == nil {
 		return merr.WrapErrServiceInternalMsg("index builder is closed")
 	}
-	status := C.BuildIndex(index.indexPtr)
+	guard := segcore.NewCancellationGuard(ctx)
+	defer guard.Close()
+	status := C.BuildIndexWithCancellation(index.indexPtr, guard.Source())
 	return HandleCStatus(&status, "failed to build index")
 }
 

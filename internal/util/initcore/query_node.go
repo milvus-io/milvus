@@ -38,6 +38,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -46,6 +47,12 @@ import (
 )
 
 var initQueryNodeOnce sync.Once
+
+// initLocalTextIndexVersion sets the build version captured by future sealed segments.
+func initLocalTextIndexVersion(version int32) error {
+	status := C.SegcoreSetLocalTextIndexVersion(C.int64_t(version))
+	return HandleCStatus(&status, "SegcoreSetLocalTextIndexVersion failed")
+}
 
 // InitQueryNode initializes query node once.
 func InitQueryNode(ctx context.Context) error {
@@ -86,6 +93,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	// override segcore chunk size
 	cChunkRows := C.int64_t(paramtable.Get().QueryNodeCfg.ChunkRows.GetAsInt64())
 	C.SegcoreSetChunkRows(cChunkRows)
+	if err := initLocalTextIndexVersion(common.CurrentScalarIndexEngineVersion); err != nil {
+		return err
+	}
 
 	// override the FM-index count-first guard threshold (queryNode.fmindexCostRatio)
 	cFmindexCostRatio := C.float(paramtable.Get().QueryNodeCfg.FmindexCostRatio.GetAsFloat())

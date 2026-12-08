@@ -16,7 +16,6 @@
 #include "arrow/io/interfaces.h"
 #include "arrow/result.h"
 #include "arrow/status.h"
-#include "arrow/buffer.h"
 #include "arrow/util/thread_pool.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -45,6 +44,40 @@ AwaitFileResult(arrow::Future<T> arrow_future) {
     arrow_future.AddCallback([completion](const arrow::Result<T>& result) {
         completion->setValue(result);
     });
+    return std::move(future);
+}
+
+// Keep the file alive through queued IO and preserve thrown exceptions and IO-context stops.
+template <typename Operation>
+folly::coro::Future<arrow::Result<int64_t>>
+ScheduleFileIO(std::shared_ptr<arrow::io::RandomAccessFile> file,
+               Operation operation) {
+    auto [promise, future] =
+        folly::coro::makePromiseContract<arrow::Result<int64_t>>();
+    auto completion =
+        std::make_shared<folly::coro::Promise<arrow::Result<int64_t>>>(
+            std::move(promise));
+    const auto context = file->io_context();
+    arrow::internal::TaskHints hints;
+    hints.external_id = context.external_id();
+    const auto fail = [completion](const arrow::Status& status) {
+        completion->setResult(
+            folly::makeTryWith([&]() -> arrow::Result<int64_t> {
+                if (status.IsCancelled())
+                    throw SegcoreError(FollyCancel, status.ToString());
+                throw milvus_storage::ToSegcoreError(status);
+            }));
+    };
+    const auto submitted = context.executor()->Spawn(
+        hints,
+        [file = std::move(file), completion, operation = std::move(operation)] {
+            completion->setResult(
+                folly::makeTryWith([&] { return operation(*file); }));
+        },
+        context.stop_token(),
+        fail);
+    if (!submitted.ok())
+        fail(submitted);
     return std::move(future);
 }
 
@@ -155,22 +188,8 @@ RemoteInputStream::OpenAsync(std::shared_ptr<arrow::fs::FileSystem> fs,
                 file.get())) {
         size_future = AwaitFileResult(native->GetSizeAsync());
     } else {
-        // Arrow's task runner does not transport thrown C++ exceptions. Keep
-        // the generic filesystem fallback's exception type across the I/O hop.
-        auto [promise, future] =
-            folly::coro::makePromiseContract<arrow::Result<int64_t>>();
-        auto completion =
-            std::make_shared<folly::coro::Promise<arrow::Result<int64_t>>>(
-                std::move(promise));
-        auto submitted =
-            file->io_context().executor()->Spawn([file, completion] {
-                completion->setResult(
-                    folly::makeTryWith([&] { return file->GetSize(); }));
-            });
-        if (!submitted.ok()) {
-            throw milvus_storage::ToSegcoreError(submitted);
-        }
-        size_future = std::move(future);
+        size_future =
+            ScheduleFileIO(file, [](auto& input) { return input.GetSize(); });
     }
     auto size = co_await folly::coro::co_withCancellation(
         folly::CancellationToken{}, std::move(size_future));
@@ -206,26 +225,12 @@ RemoteInputStream::ReadAtAsyncImpl(void* data, size_t offset, size_t size) {
                 AwaitFileResult(native->ReadAtAsyncInto(
                     offset, bytes, static_cast<uint8_t*>(data))));
         } else {
-            auto read = co_await folly::coro::co_withCancellation(
+            result = co_await folly::coro::co_withCancellation(
                 folly::CancellationToken{},
-                AwaitFileResult(remote_file_->ReadAsync(offset, bytes)));
-            if (!read.ok()) {
-                result = read.status();
-            } else {
-                // Resume on the caller's executor before copying a whole slice.
-                // Arrow's completion callback only forwards the buffer.
-                const auto& buffer = *read;
-                if (buffer == nullptr || buffer->size() < 0 ||
-                    static_cast<uint64_t>(buffer->size()) > bytes) {
-                    result =
-                        arrow::Status::IOError("Invalid async read buffer");
-                } else {
-                    if (buffer->size() != 0) {
-                        std::memcpy(data, buffer->data(), buffer->size());
-                    }
-                    result = buffer->size();
-                }
-            }
+                ScheduleFileIO(remote_file_,
+                               [offset, bytes, data](auto& input) {
+                                   return input.ReadAt(offset, bytes, data);
+                               }));
         }
         if (result.ok()) {
             AssertInfo(*result >= 0 && static_cast<uint64_t>(*result) <= bytes,

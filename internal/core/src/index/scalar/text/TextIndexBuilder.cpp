@@ -15,14 +15,17 @@
 // limitations under the License.
 
 #include "index/scalar/text/TextIndexBuilder.h"
+#include "index/scalar/AvocetArtifact.h"
 
 #include <limits>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "index/ParamUtils.h"
 #include "common/EasyAssert.h"
+#include "common/OpContext.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
@@ -31,6 +34,7 @@
 #include "storage/artifact/LocalDirectory.h"
 #include "nlohmann/json.hpp"
 #include "tantivy-wrapper.h"
+#include "tokenizer.h"
 
 namespace milvus::index {
 namespace {
@@ -109,6 +113,7 @@ ParseBuildParams(const Config& params) {
     ValidateRowDomain(params);
 
     TextIndexBuildParams result;
+    result.avocet_input_spill = AvocetInputSpill::Read(params);
     const auto field_type =
         ReadDataTypeParam(params, "field_type").value_or(DataType::NONE);
     const auto value_type =
@@ -164,6 +169,26 @@ ParseBuildParams(const Config& params) {
                   scalar_version,
                   configured_tantivy);
     }
+    result.scalar_version = scalar_version;
+    if (scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        result.avocet_options = AvocetProperties(params);
+        if (configured_tantivy != 0) {
+            ThrowInfo(
+                DataTypeInvalid,
+                "Avocet scalar version {} conflicts with Tantivy version {}",
+                scalar_version,
+                configured_tantivy);
+        }
+        ValidateAvocetBackendOptions(params);
+        return result;
+    }
+    if (params.contains(AVOCET_BUILD_MODE) ||
+        params.contains("avocet_backend") ||
+        params.contains(AVOCET_RESIDENT_DICTIONARY)) {
+        ThrowInfo(DataTypeInvalid,
+                  "Avocet backend selection requires scalar version >= {}",
+                  AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
+    }
     result.tantivy_index_version =
         configured_tantivy != 0 ? static_cast<uint32_t>(configured_tantivy)
         : scalar_version <= 1   ? TANTIVY_INDEX_MINIMUM_VERSION
@@ -173,18 +198,20 @@ ParseBuildParams(const Config& params) {
 
 void
 NormalizeAndValidate(TextIndexBuildParams& params) {
+    ValidateAvocetOptionsVersion(params.avocet_options, params.scalar_version);
+    if (params.avocet_input_spill)
+        params.avocet_input_spill->Validate(
+            params.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+            params.local_dir);
     if (params.field_name.empty()) {
         params.field_name = params.unique_id;
     }
     if (params.unique_id.empty()) {
         params.unique_id = params.field_name;
     }
-    if (params.tantivy_index_version == 0) {
-        params.tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION;
-    }
     if (params.field_name.empty()) {
         ThrowInfo(DataTypeInvalid,
-                  "text builder requires a Tantivy field name or unique_id");
+                  "text builder requires a field name or unique_id");
     }
     if (params.unique_id.empty()) {
         ThrowInfo(DataTypeInvalid, "text builder requires a unique_id");
@@ -195,6 +222,19 @@ NormalizeAndValidate(TextIndexBuildParams& params) {
     if (!IsStringDataType(params.value_type)) {
         ThrowInfo(DataTypeInvalid,
                   "text builder requires STRING, VARCHAR, or TEXT value type");
+    }
+    if (params.scalar_version < 0) {
+        ThrowInfo(DataTypeInvalid, "text scalar version must be non-negative");
+    }
+    if (params.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        if (params.tantivy_index_version != 0) {
+            ThrowInfo(DataTypeInvalid,
+                      "Avocet text builder cannot use Tantivy options");
+        }
+        return;
+    }
+    if (params.tantivy_index_version == 0) {
+        params.tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION;
     }
     if (params.tantivy_index_version != TANTIVY_INDEX_MINIMUM_VERSION &&
         params.tantivy_index_version != TANTIVY_INDEX_LATEST_VERSION) {
@@ -228,6 +268,8 @@ CheckAppend(size_t current, size_t added) {
 TextIndexBuilder::TextIndexBuilder(TextIndexBuildParams params)
     : params_(std::move(params)) {
     NormalizeAndValidate(params_);
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION)
+        return;
     if (!params_.local_dir.empty()) {
         directory_ =
             CreateTextIndexDirectory(params_.local_dir, params_.unique_id);
@@ -301,6 +343,23 @@ TextIndexBuilder::AddNullDocuments(size_t count) {
 
 storage::ArtifactPtr
 TextIndexBuilder::Build(const ScalarBuildInput<std::string_view>& input) && {
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        size_t total = 0;
+        CheckScalarBuildCancellation(input.op_context);
+        for (const auto& batch : input.batches) {
+            CheckScalarBuildCancellation(input.op_context);
+            CheckAppend(total, batch.values.size());
+            total += batch.values.size();
+        }
+        return std::move(*this).Build(
+            TextIndexBuildSource{total,
+                                 [&](const auto& consume) {
+                                     for (const auto& batch : input.batches)
+                                         consume(batch);
+                                 },
+                                 input.op_context});
+    }
+    AssertInfo(!std::exchange(consumed_, true), "text builder was consumed");
     for (const auto& batch : input.batches) {
         AddBatch(batch);
     }
@@ -313,6 +372,124 @@ TextIndexBuilder::Finish(size_t expected_rows) && {
                "text build declared {} rows but produced {}",
                expected_rows,
                count_);
+    return FinishArtifact();
+}
+
+std::unique_ptr<TextIndexArtifact>
+TextIndexBuilder::Build(const TextIndexBuildSource& source) && {
+    AssertInfo(!std::exchange(consumed_, true), "text builder was consumed");
+    AssertInfo(static_cast<bool>(source.produce),
+               "text build source has no producer");
+    CheckAppend(0, source.row_count);
+    CheckScalarBuildCancellation(source.op_context);
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION)
+        return BuildNative(source);
+    TextIndexBuildSource::ConsumeBatch consume = [&](const auto& batch) {
+        AssertInfo(count_ <= source.row_count &&
+                       batch.values.size() <= source.row_count - count_,
+                   "text build source exceeded declared row count {}",
+                   source.row_count);
+        AddBatch(batch);
+    };
+    source.produce(consume);
+    AssertInfo(count_ == source.row_count,
+               "text build source declared {} rows but produced {}",
+               source.row_count,
+               count_);
+    return FinishArtifact();
+}
+
+std::unique_ptr<TextIndexArtifact>
+TextIndexBuilder::BuildNative(const TextIndexBuildSource& source) {
+    // Empty params must also validate the extra metadata persisted for reload.
+    tantivy::Tokenizer analyzer(params_.analyzer_params.empty()
+                                    ? std::string("{}")
+                                    : std::string(params_.analyzer_params),
+                                std::string(params_.analyzer_extra_info));
+    auto spec = MakeAvocetBuildSpec(source.row_count);
+    spec.with_positions = true;
+    const auto directory = CreateAvocetBuildDirectory(params_.local_dir);
+    if (directory) spec.payload_directory = directory->Path();
+    if (params_.avocet_input_spill)
+        params_.avocet_input_spill->ApplyTo(spec);
+    avocet::InvertedIndexBuilder<avocet::Utf8> builder(spec,
+                                                   params_.avocet_options);
+    std::vector<std::string> words;
+    std::vector<std::string_view> terms;
+    std::vector<uint32_t> positions;
+    constexpr size_t kBatchRows = 1024;
+    constexpr size_t kBatchTokens = 16384;
+    constexpr size_t kBatchTokenBytes = 1024 * 1024;
+    std::vector<uint64_t> offsets{0};
+    offsets.reserve(kBatchRows + 1);
+    size_t token_bytes = 0;
+    // Own tokens across producer callbacks; take views only once words stops growing.
+    const auto flush = [&] {
+        if (offsets.size() == 1)
+            return;
+        terms.reserve(words.size());
+        for (const auto& word : words) terms.emplace_back(word);
+        builder.AddDocuments({terms, offsets, positions}, source.op_context);
+        terms.clear();
+        words.clear();
+        positions.clear();
+        offsets.resize(1);
+        token_bytes = 0;
+    };
+    source.produce([&](const auto& batch) {
+        AssertInfo(count_ <= source.row_count &&
+                       batch.values.size() <= source.row_count - count_,
+                   "text build source exceeded declared row count {}",
+                   source.row_count);
+        for (size_t row = 0; row < batch.values.size(); ++row) {
+            CheckScalarBuildCancellation(source.op_context);
+            if (batch.validity && !batch.validity[row]) {
+                null_offsets_.push_back(count_);
+            } else {
+                auto stream =
+                    analyzer.CreateTokenStream(std::string(batch.values[row]));
+                while (stream->advance()) {
+                    CheckScalarBuildCancellation(source.op_context);
+                    const auto token = stream->get_token_view();
+                    // Match Tantivy's MAX_TOKEN_LEN without closing position gaps.
+                    constexpr size_t kMaxIndexedTokenBytes = 65530;
+                    if (token.token_len > kMaxIndexedTokenBytes) {
+                        continue;
+                    }
+                    AssertInfo(token.position <= UINT32_MAX,
+                               "text analyzer position exceeds uint32 domain");
+                    words.emplace_back(token.token, token.token_len);
+                    token_bytes += token.token_len;
+                    positions.push_back(static_cast<uint32_t>(token.position));
+                }
+            }
+            offsets.push_back(words.size());
+            ++count_;
+            // Flush between complete rows; one oversized row may exceed these targets.
+            if (offsets.size() > kBatchRows || words.size() >= kBatchTokens ||
+                token_bytes >= kBatchTokenBytes)
+                flush();
+        }
+    });
+    flush();
+    AssertInfo(count_ == source.row_count,
+               "text build source declared {} rows but produced {}",
+               source.row_count,
+               count_);
+    return std::make_unique<TextIndexArtifact>(
+        TextIndexArtifact::NativeBuild{
+            std::move(builder).Finish(source.op_context),
+            params_.scalar_version,
+            std::move(params_.analyzer_name),
+            std::move(params_.analyzer_params),
+            std::move(params_.analyzer_extra_info)},
+        std::move(null_offsets_),
+        static_cast<int64_t>(count_),
+        params_.value_type);
+}
+
+std::unique_ptr<TextIndexArtifact>
+TextIndexBuilder::FinishArtifact() {
     auto params = std::move(params_);
     auto directory = std::move(directory_);
     auto engine = std::exchange(engine_, nullptr);
@@ -324,7 +501,7 @@ TextIndexBuilder::Finish(size_t expected_rows) && {
         // V7 readers own an Arc<Index>. Create one before finish consumes the
         // writer, then expose the final commit/merge through reload below. For
         // a disk writer, the cloned Index keeps its mmap directory backing.
-        engine->create_reader(SetBitsetSealed);
+        engine->create_reader(SetBitsetSealed, directory);
     }
     engine->finish();
     if (params.tantivy_index_version == TANTIVY_INDEX_MINIMUM_VERSION) {
@@ -334,7 +511,7 @@ TextIndexBuilder::Finish(size_t expected_rows) && {
         AssertInfo(directory != nullptr,
                    "Tantivy V5 text build requires a disk directory");
         engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
-            directory->Path().c_str(), true, SetBitsetSealed);
+            directory->Path().c_str(), true, SetBitsetSealed, directory);
     }
     engine->reload();
     engine->set_analyzer_extra_info(params.analyzer_extra_info);

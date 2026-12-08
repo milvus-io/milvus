@@ -50,6 +50,16 @@ loaders under `index/`. `IndexLoadUtils` supplies their local staging root.
 `InterimSealedIndexTranslator` also lives here because it builds an engine from
 segment columns rather than reading a particular index-file format.
 
+Sealed local Text builds capture their scalar version in the segment's
+`SegcoreConfig`. QueryNode initializes the default from Go's current scalar
+version; this is independent of the Knowhere interim version. Versions below 6
+retain Tantivy. Versions 6 and above build with Avocet's default Resident
+backend, materialize an owned local V3 source file, and open it through
+`PackedIndexFile`. The scalar mmap setting selects the engine cache backing,
+not the built format. The completed Text storage's actual file-backed state
+determines its outer cache type; source-file bytes and engine cache bytes are
+charged by their respective owners. Growing Text does not consume this setting.
+
 The JSON stats shared-key loader, `BsonInvertedIndexTranslator`, lives under
 `segcore/json_stats/`. The version-independent single-cell cache adapter remains
 at `index/SingleCellIndexStorageTranslator.h`. `segcore/storagev1translator/`

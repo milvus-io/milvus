@@ -16,7 +16,12 @@
 
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
+
+namespace folly {
+class CPUThreadPoolExecutor;
+}
 
 namespace milvus::config {
 
@@ -31,6 +36,11 @@ EnableKnowhereScoreConsistency();
 
 void
 KnowhereInitBuildThreadPool(const uint32_t);
+
+// Own the explicitly configured pool; empty before initialization, with no lazy
+// creation. Snapshots remain valid across resizing. Callers must drain their work.
+std::shared_ptr<folly::CPUThreadPoolExecutor>
+GetKnowhereBuildExecutor();
 
 void
 KnowhereInitSearchThreadPool(const uint32_t);

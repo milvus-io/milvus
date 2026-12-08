@@ -614,12 +614,11 @@ AnnotateJsonProjectionCompleteness(
 }
 
 JsonProjectedOpenPlan
-PreparePackedJsonProjectedOpen(std::string_view family,
-                               const storage::IndexEntryDirectory& directory,
-                               const nlohmann::json& metadata,
-                               const storage::LoadOptions& opts,
-                               IndexLoadPlan& targets,
-                               std::optional<size_t> row_count) {
+PreparePackedJsonProjectedMetadata(
+    std::string_view family,
+    const storage::IndexEntryDirectory& directory,
+    const nlohmann::json& metadata,
+    const storage::LoadOptions& opts) {
     JsonProjectedOpenPlan result;
     const auto projected = ParseProjectedParams(family, opts.params);
     if (!projected) {
@@ -633,8 +632,20 @@ PreparePackedJsonProjectedOpen(std::string_view family,
     result.cast_type = projected->cast_type;
     result.has_non_exist_entry = observed.has_non_exist_entry;
     result.declared_non_exist_bytes = observed.declared_non_exist_bytes;
-    if (observed.has_non_exist_entry) {
-        const auto bytes = *observed.declared_non_exist_bytes;
+    return result;
+}
+
+JsonProjectedOpenPlan
+PreparePackedJsonProjectedOpen(std::string_view family,
+                               const storage::IndexEntryDirectory& directory,
+                               const nlohmann::json& metadata,
+                               const storage::LoadOptions& opts,
+                               IndexLoadPlan& targets,
+                               std::optional<size_t> row_count) {
+    auto result =
+        PreparePackedJsonProjectedMetadata(family, directory, metadata, opts);
+    if (result.has_non_exist_entry) {
+        const auto bytes = *result.declared_non_exist_bytes;
         if (row_count) {
             if (bytes / sizeof(size_t) > *row_count) {
                 ThrowInfo(DataFormatBroken,

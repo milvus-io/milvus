@@ -20,12 +20,16 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 #include "common/EasyAssert.h"
+#include "index/scalar/AvocetOptions.h"
+#include "common/OpContext.h"
 #include "common/RegexQuery.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "index/scalar/ngram/NgramRegex.h"
+#include "index/scalar/ngram/NgramTokenStream.h"
 #include "tantivy-wrapper.h"
 
 namespace milvus::index {
@@ -93,27 +97,17 @@ OwnString(std::string_view value) {
 
 }  // namespace
 
-NgramIndexStorage::NgramIndexStorage(
-    std::shared_ptr<storage::LocalDirectory> directory,
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
-    DataType value_type,
-    uintptr_t min_gram,
-    uintptr_t max_gram,
-    size_t avg_row_size,
-    bool mmap,
-    size_t engine_bytes)
-    : directory_(std::move(directory)),
-      engine_(std::move(engine)),
-      value_type_(value_type),
+NgramIndexData::NgramIndexData(uint32_t count,
+                               const std::vector<size_t>& null_offsets,
+                               DataType value_type,
+                               uintptr_t min_gram,
+                               uintptr_t max_gram,
+                               size_t avg_row_size)
+    : value_type_(value_type),
       min_gram_(min_gram),
       max_gram_(max_gram),
       avg_row_size_(avg_row_size),
-      mmap_(mmap),
-      engine_bytes_(engine_bytes) {
-    AssertInfo(engine_ != nullptr, "NGRAM reader requires an engine");
-    AssertInfo(null_offsets != nullptr,
-               "NGRAM reader requires immutable null offsets");
+      count_(count) {
     AssertInfo(IsStringDataType(value_type_),
                "NGRAM reader requires a string value type, got {}",
                static_cast<int>(value_type_));
@@ -121,13 +115,9 @@ NgramIndexStorage::NgramIndexStorage(
                "NGRAM reader has invalid gram range {}..{}",
                min_gram_,
                max_gram_);
-    AssertInfo(!mmap_ || directory_ != nullptr,
-               "mmap NGRAM reader requires a directory owner");
-    count_ = engine_->count();
-
     size_t previous = 0;
     bool first = true;
-    for (const auto offset : *null_offsets) {
+    for (const auto offset : null_offsets) {
         if ((!first && offset <= previous) || offset >= count_) {
             ThrowInfo(DataFormatBroken,
                       "invalid NGRAM null offset {} for count {}",
@@ -140,19 +130,19 @@ NgramIndexStorage::NgramIndexStorage(
 
     // See the valid_bitmap_ declaration: materialize validity once here so no
     // query replays the offsets, and keep the all-valid case allocation-free.
-    if (null_offsets->empty()) {
+    if (null_offsets.empty()) {
         all_valid_ = true;
     } else {
         valid_bitmap_ = TargetBitmap(count_, true);
-        for (const auto offset : *null_offsets) {
+        for (const auto offset : null_offsets) {
             valid_bitmap_.reset(offset);
         }
     }
 }
 
-NgramIndex::NgramIndex(
+NgramIndexStorage::NgramIndexStorage(
     std::shared_ptr<storage::LocalDirectory> directory,
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
+    NgramIndexStorage::Engine engine,
     std::shared_ptr<const std::vector<size_t>> null_offsets,
     DataType value_type,
     uintptr_t min_gram,
@@ -160,6 +150,52 @@ NgramIndex::NgramIndex(
     size_t avg_row_size,
     bool mmap,
     size_t engine_bytes)
+    : directory_(std::move(directory)),
+      engine_(std::move(engine)),
+      data_(
+          std::visit(
+              [](const auto& engine) -> uint32_t {
+                  AssertInfo(engine != nullptr,
+                             "NGRAM reader requires an engine");
+                  if constexpr (std::is_same_v<
+                                    typename std::decay_t<
+                                        decltype(engine)>::element_type,
+                                    tantivy::TantivyIndexWrapper>) {
+                      return engine->count();
+                  } else {
+                      const auto count = engine->Count();
+                      AssertInfo(
+                          count >= 0 &&
+                              count <= std::numeric_limits<uint32_t>::max(),
+                          "NGRAM count exceeds uint32 domain");
+                      return static_cast<uint32_t>(count);
+                  }
+              },
+              engine_),
+          [&]() -> const std::vector<size_t>& {
+              AssertInfo(null_offsets != nullptr,
+                         "NGRAM reader requires immutable null offsets");
+              return *null_offsets;
+          }(),
+          value_type,
+          min_gram,
+          max_gram,
+          avg_row_size),
+      mmap_(mmap),
+      engine_bytes_(engine_bytes) {
+    AssertInfo(!mmap_ || directory_ != nullptr,
+               "mmap NGRAM reader requires a directory owner");
+}
+
+NgramIndex::NgramIndex(std::shared_ptr<storage::LocalDirectory> directory,
+                       NgramIndexStorage::Engine engine,
+                       std::shared_ptr<const std::vector<size_t>> null_offsets,
+                       DataType value_type,
+                       uintptr_t min_gram,
+                       uintptr_t max_gram,
+                       size_t avg_row_size,
+                       bool mmap,
+                       size_t engine_bytes)
     : NgramIndex(std::make_shared<NgramIndexStorage>(std::move(directory),
                                                      std::move(engine),
                                                      std::move(null_offsets),
@@ -182,13 +218,38 @@ NgramIndex::NgramIndex(
     std::shared_ptr<cachinglayer::CacheSlot<NgramIndexStorage>> slot,
     IndexMetadata metadata,
     uintptr_t min_gram,
-    uintptr_t max_gram)
-    : storage_(CachedStorage{std::move(slot), metadata, min_gram, max_gram}) {
+    uintptr_t max_gram,
+    std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> data_slot)
+    : storage_(CachedStorage{std::move(slot),
+                             metadata,
+                             min_gram,
+                             max_gram,
+                             std::move(data_slot)}) {
     AssertInfo(std::get<CachedStorage>(storage_).slot != nullptr,
                "ngram index requires a cache slot");
     AssertInfo(min_gram > 0 && min_gram <= max_gram, "invalid ngram bounds");
     AssertInfo(!metadata.count || *metadata.count >= 0,
                "ngram count must not be negative");
+}
+
+NgramIndex::NgramIndex(
+    std::shared_ptr<tantivy::TantivyIndexWrapper> reader,
+    std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> data_slot,
+    IndexMetadata metadata,
+    uintptr_t min_gram,
+    uintptr_t max_gram)
+    : storage_(CachedTantivy{std::move(reader),
+                             std::move(data_slot),
+                             metadata,
+                             min_gram,
+                             max_gram}) {
+    const auto& cached = std::get<CachedTantivy>(storage_);
+    AssertInfo(cached.reader && cached.data_slot,
+               "ngram index requires reader and host caches");
+    AssertInfo(min_gram > 0 && min_gram <= max_gram, "invalid ngram bounds");
+    AssertInfo(metadata.domain == Domain::Row &&
+                   (!metadata.count || *metadata.count >= 0),
+               "ngram index requires row metadata");
 }
 
 std::shared_ptr<const NgramIndexStorage>
@@ -208,38 +269,81 @@ NgramIndex::PinStorage(milvus::OpContext* op_ctx) const {
     }
     AssertInfo(storage != nullptr &&
                    (!cached.metadata.count ||
-                    storage->count_ == *cached.metadata.count) &&
-                   storage->value_type_ == cached.metadata.value_type,
+                    storage->data_.count_ == *cached.metadata.count) &&
+                   storage->data_.value_type_ == cached.metadata.value_type,
                "ngram storage disagrees with index metadata");
     return storage;
 }
 
+std::shared_ptr<const NgramIndexData>
+NgramIndex::PinData(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<const NgramIndexStorage>& initialized) const {
+    std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> slot;
+    if (const auto* cached = std::get_if<CachedTantivy>(&storage_))
+        slot = cached->data_slot;
+    else if (const auto* cached = std::get_if<CachedStorage>(&storage_))
+        slot = cached->data_slot;
+    if (!slot)
+        return {initialized, &initialized->data_};
+    std::shared_ptr<const NgramIndexData> data;
+    if (const auto* resident = slot->TryBorrowCell(0)) {
+        data = {slot, resident};
+    } else {
+        auto pin = cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
+        const auto* cell = pin->get_ith_cell(0);
+        data = {std::move(pin), cell};
+    }
+    const auto metadata = Metadata();
+    const auto [min_gram, max_gram] = GramBounds();
+    const auto count = initialized
+                           ? std::optional<int64_t>{initialized->data_.count_}
+                           : metadata.count;
+    AssertInfo(data && (!count || data->count_ == *count) &&
+                   data->value_type_ == metadata.value_type &&
+                   data->min_gram_ == min_gram && data->max_gram_ == max_gram &&
+                   (!initialized ||
+                    data->avg_row_size_ == initialized->data_.avg_row_size_),
+               "NGRAM host data disagrees with index metadata");
+    return data;
+}
+
 std::pair<uintptr_t, uintptr_t>
 NgramIndex::GramBounds() const {
+    if (const auto* cached = std::get_if<CachedTantivy>(&storage_))
+        return {cached->min_gram, cached->max_gram};
     if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
         return {cached->min_gram, cached->max_gram};
     }
     const auto& storage =
         *std::get<std::shared_ptr<const NgramIndexStorage>>(storage_);
-    return {storage.min_gram_, storage.max_gram_};
+    return {storage.data_.min_gram_, storage.data_.max_gram_};
 }
 
 void
 NgramIndex::CancelWarmup() const {
-    if (const auto* cached = std::get_if<CachedStorage>(&storage_))
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
         cached->slot->CancelWarmup();
+        if (cached->data_slot)
+            cached->data_slot->CancelWarmup();
+    } else if (const auto* cached = std::get_if<CachedTantivy>(&storage_)) {
+        cached->reader->CancelWarmup();
+        cached->data_slot->CancelWarmup();
+    }
 }
 
 IndexMetadata
 NgramIndex::Metadata() const {
+    if (const auto* cached = std::get_if<CachedTantivy>(&storage_))
+        return cached->metadata;
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))
         return cached->metadata;
     const auto& storage =
         *std::get<std::shared_ptr<const NgramIndexStorage>>(storage_);
     return {ReaderCaps{.ngram_candidates = true, .exact = false},
             Domain::Row,
-            storage.value_type_,
-            static_cast<int64_t>(storage.count_)};
+            storage.data_.value_type_,
+            static_cast<int64_t>(storage.data_.count_)};
 }
 
 IIndexReaderBasePtr
@@ -250,7 +354,7 @@ NgramIndex::CreateReader(milvus::OpContext* op_ctx) const {
 
 NgramIndexReader::NgramIndexReader(
     std::shared_ptr<storage::LocalDirectory> directory,
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
+    NgramIndexStorage::Engine engine,
     std::shared_ptr<const std::vector<size_t>> null_offsets,
     DataType value_type,
     uintptr_t min_gram,
@@ -275,11 +379,9 @@ NgramIndexReader::NgramIndexReader(std::shared_ptr<const NgramIndex> index,
     : index_(std::move(index)), op_ctx_(op_ctx) {
 }
 
-int64_t
-NgramIndexStorage::MemoryUsage() const {
-    constexpr size_t kKnownMetadataBytes =
-        sizeof(NgramIndexStorage) +
-        sizeof(milvus::tantivy::TantivyIndexWrapper);
+cachinglayer::ResourceUsage
+NgramIndexData::CellByteSize() const {
+    const size_t kKnownMetadataBytes = sizeof(NgramIndexData);
     const auto validity_bytes = valid_bitmap_.size_in_bytes();
     if (validity_bytes >
         std::numeric_limits<size_t>::max() - kKnownMetadataBytes) {
@@ -293,6 +395,20 @@ NgramIndexStorage::MemoryUsage() const {
         }
         total += bytes;
     }
+    return {ToUsageBytes(total), 0};
+}
+
+int64_t
+NgramIndexStorage::MemoryUsage() const {
+    const size_t kKnownMetadataBytes =
+        sizeof(NgramIndexStorage) +
+        std::visit([](const auto& engine) { return sizeof(*engine); }, engine_);
+    const auto host_bytes =
+        static_cast<size_t>(data_.CellByteSize().memory_bytes) -
+        sizeof(NgramIndexData);
+    if (host_bytes > std::numeric_limits<size_t>::max() - kKnownMetadataBytes)
+        ThrowInfo(DataFormatBroken, "NGRAM reader memory size overflows");
+    auto total = kKnownMetadataBytes + host_bytes;
     if (directory_ != nullptr) {
         const auto directory_bytes = directory_->HeapBytes();
         if (directory_bytes > std::numeric_limits<size_t>::max() - total) {
@@ -314,11 +430,53 @@ NgramIndexStorage::CellByteSize() const {
     return {MemoryUsage(), mmap_ ? ToUsageBytes(engine_bytes_) : 0};
 }
 
-const std::shared_ptr<const NgramIndexStorage>&
-NgramIndexReader::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
-    return storage_;
+const std::shared_ptr<const NgramIndexData>&
+NgramIndexReader::GetData() const {
+    std::call_once(data_once_, [this] {
+        if (const auto* cached =
+                std::get_if<NgramIndex::CachedTantivy>(&index_->storage_)) {
+            auto view = cached->reader->CreateView(op_ctx_);
+            auto data = index_->PinData(op_ctx_, {});
+            tantivy_view_ = std::move(view);
+            data_ = std::move(data);
+            return;
+        }
+        auto storage = index_->PinStorage(op_ctx_);
+        std::unique_ptr<avocet::InvertedIndexView<avocet::Utf8>> view;
+        std::optional<tantivy::TantivyIndexView> tantivy_view;
+        if (const auto* engine = std::get_if<
+                std::shared_ptr<avocet::InvertedIndex<avocet::Utf8>>>(
+                &storage->engine_))
+            view = (*engine)->CreateView(op_ctx_, AvocetSearchOptions(op_ctx_));
+        else
+            tantivy_view =
+                std::get<std::shared_ptr<tantivy::TantivyIndexWrapper>>(
+                    storage->engine_)
+                    ->CreateView(op_ctx_);
+        data_ = index_->PinData(op_ctx_, storage);
+        tantivy_view_ = std::move(tantivy_view);
+        native_view_ = std::move(view);
+    });
+    return data_;
+}
+
+tantivy::TantivyIndexView&
+NgramIndexReader::GetTantivyView() const {
+    const auto& data = GetData();
+    if (std::holds_alternative<NgramIndex::CachedTantivy>(index_->storage_)) {
+        std::call_once(reader_once_, [this, &data] {
+            AssertInfo(tantivy_view_->count() == data->count_,
+                       "NGRAM reader disagrees with host row count");
+        });
+    }
+    return *tantivy_view_;
+}
+
+void
+NgramIndexReader::Prefetch() const {
+    (void)GetData();
+    if (tantivy_view_)
+        (void)GetTantivyView();
 }
 
 NgramIndexReader::~NgramIndexReader() = default;
@@ -337,7 +495,7 @@ int64_t
 NgramIndexReader::Count() const {
     if (const auto count = index_->Metadata().count)
         return *count;
-    return GetStorage()->count_;
+    return GetData()->count_;
 }
 
 DataType
@@ -355,21 +513,23 @@ NgramIndexReader::CanHandleConditionTree(
 void
 NgramIndexReader::ConditionTreeCandidates(
     const RegexLiteralCondition& condition, TargetBitmap& candidates) const {
-    const auto& pin = GetStorage();
-    const auto& storage = *pin;
-    AssertInfo(candidates.size() == storage.count_,
+    const auto& data = *GetData();
+    AssertInfo(candidates.size() == data.count_,
                "NGRAM candidates size {} disagrees with count {}",
                candidates.size(),
-               storage.count_);
-    const auto plan = PlanNgramRegexCondition(condition, storage.min_gram_);
+               data.count_);
+    const auto plan = PlanNgramRegexCondition(condition, data.min_gram_);
     AssertInfo(!plan.IsTrue(),
                "NGRAM cannot handle the requested condition tree");
+    if (tantivy_view_ && !candidates.none()) {
+        (void)GetTantivyView();
+    }
     ApplyNgramRegexPlan(
         plan,
         candidates,
-        [this, &storage](const std::vector<std::string>& literals,
+        [this, &data](const std::vector<std::string>& literals,
                          TargetBitmap& bitmap) {
-            ApplyLiterals(storage, literals, bitmap);
+            ApplyLiterals(data, literals, bitmap);
         });
 }
 
@@ -418,29 +578,34 @@ void
 NgramIndexReader::Candidates(std::string_view literal,
                              PatternOp op,
                              TargetBitmap& candidates) const {
-    const auto& pin = GetStorage();
-    const auto& storage = *pin;
-    AssertInfo(candidates.size() == storage.count_,
+    const auto& pin = GetData();
+    const auto& data = *pin;
+    if (native_view_ && op_ctx_ &&
+        op_ctx_->cancellation_token.isCancellationRequested())
+        ThrowInfo(FollyCancel, "NGRAM query cancelled");
+    AssertInfo(candidates.size() == data.count_,
                "NGRAM candidates size {} disagrees with count {}",
                candidates.size(),
-               storage.count_);
-    if (storage.count_ == 0 || candidates.none()) {
+               data.count_);
+    if (data.count_ == 0 || candidates.none()) {
         return;
     }
 
+    if (tantivy_view_)
+        (void)GetTantivyView();
     const auto owned = OwnString(literal);
     if (op == PatternOp::RegexMatch) {
         // AND the literals inside each branch, union the OR branches. Every
         // candidate is rechecked with the canonical RE2 matcher in phase 2.
-        const auto plan = PlanNgramRegex(owned, storage.min_gram_);
+        const auto plan = PlanNgramRegex(owned, data.min_gram_);
         AssertInfo(!plan.IsTrue(),
                    "NGRAM cannot handle the requested literal and operation");
         ApplyNgramRegexPlan(
             plan,
             candidates,
-            [this, &storage](const std::vector<std::string>& literals,
-                             TargetBitmap& bitmap) {
-                ApplyLiterals(storage, literals, bitmap);
+            [this, &data](const std::vector<std::string>& literals,
+                          TargetBitmap& bitmap) {
+                ApplyLiterals(data, literals, bitmap);
             });
         return;
     }
@@ -451,9 +616,8 @@ NgramIndexReader::Candidates(std::string_view literal,
             literals = split_by_wildcard(owned);
             if (std::any_of(literals.begin(),
                             literals.end(),
-                            [&storage](const auto& part) {
-                                return Utf8LiteralLength(part) <
-                                       storage.min_gram_;
+                            [&data](const auto& part) {
+                                return Utf8LiteralLength(part) < data.min_gram_;
                             })) {
                 literals.clear();
             }
@@ -463,31 +627,64 @@ NgramIndexReader::Candidates(std::string_view literal,
         case PatternOp::InnerMatch:
         case PatternOp::PrefixMatch:
         case PatternOp::PostfixMatch:
-            if (Utf8LiteralLength(owned) >= storage.min_gram_) {
+            if (Utf8LiteralLength(owned) >= data.min_gram_) {
                 literals.push_back(owned);
             }
             break;
     }
     AssertInfo(!literals.empty(),
                "NGRAM cannot handle the requested literal and operation");
-    ApplyLiterals(storage, literals, candidates);
+    ApplyLiterals(data, literals, candidates);
 }
 
 void
-NgramIndexReader::ApplyLiterals(const NgramIndexStorage& storage,
+NgramIndexReader::ApplyLiterals(const NgramIndexData& data,
                                 const std::vector<std::string>& literals,
                                 TargetBitmap& candidates) const {
     if (candidates.none()) {
         return;
     }
+    if (native_view_) {
+        // shortcut: intersect all necessary grams; add rarest-first early stopping
+        // only after native document-frequency lookup and I/O costs are measured.
+        const auto apply = [&](std::string_view term) {
+            native_view_->Execute(
+                avocet::In<avocet::Utf8>{{&term, 1}},
+                {{candidates.data(), candidates.size_in_elements()},
+                 candidates.size()},
+                avocet::ResultMode::Intersect);
+        };
+        for (const auto& part : literals) {
+            NgramTokenStream stream(
+                part, data.max_gram_, data.max_gram_, op_ctx_);
+            AssertInfo(stream.CharCount() >= data.min_gram_,
+                       "NGRAM literal is shorter than min_gram");
+            if (stream.CharCount() <= data.max_gram_) {
+                apply(part);
+            } else {
+                std::string_view previous;
+                while (const auto term = stream.Next()) {
+                    if (*term == previous)
+                        continue;
+                    apply(*term);
+                    previous = *term;
+                    if (candidates.none())
+                        return;
+                }
+            }
+            if (candidates.none())
+                return;
+        }
+        return;
+    }
     const auto pre_count = candidates.count();
     const auto pre_filter_hit_rate =
-        static_cast<double>(pre_count) / static_cast<double>(storage.count_);
-    if (ShouldUseBatchStrategy(storage, pre_filter_hit_rate)) {
+        static_cast<double>(pre_count) / static_cast<double>(data.count_);
+    if (ShouldUseBatchStrategy(data, pre_filter_hit_rate)) {
         for (const auto& part : literals) {
-            TargetBitmap hits(storage.count_);
-            storage.engine_->ngram_match_query(
-                part, storage.min_gram_, storage.max_gram_, &hits);
+            TargetBitmap hits(data.count_);
+            tantivy_view_->ngram_match_query(
+                part, data.min_gram_, data.max_gram_, &hits);
             candidates &= hits;
             if (candidates.none()) {
                 return;
@@ -496,66 +693,66 @@ NgramIndexReader::ApplyLiterals(const NgramIndexStorage& storage,
         return;
     }
 
-    const auto terms = storage.engine_->ngram_tokenize(
-        literals, storage.min_gram_, storage.max_gram_);
+    const auto terms =
+        tantivy_view_->ngram_tokenize(literals, data.min_gram_, data.max_gram_);
     AssertInfo(!terms.empty(),
                "NGRAM tokenizer returned no terms for a usable literal");
-    ApplyIterativeNgramFilter(storage, terms, storage.count_, candidates);
+    ApplyIterativeNgramFilter(data, terms, data.count_, candidates);
 }
 
 TargetBitmap
 NgramIndexReader::IsNull() const {
-    const auto& pin = GetStorage();
-    const auto& storage = *pin;
-    if (storage.all_valid_) {
-        return TargetBitmap(storage.count_);
+    const auto& pin = GetData();
+    const auto& data = *pin;
+    if (data.all_valid_) {
+        return TargetBitmap(data.count_);
     }
-    auto result = storage.valid_bitmap_.clone();
+    auto result = data.valid_bitmap_.clone();
     result.flip();
     return result;
 }
 
 TargetBitmap
 NgramIndexReader::IsNotNull() const {
-    const auto& pin = GetStorage();
-    const auto& storage = *pin;
-    if (storage.all_valid_) {
-        return TargetBitmap(storage.count_, true);
+    const auto& pin = GetData();
+    const auto& data = *pin;
+    if (data.all_valid_) {
+        return TargetBitmap(data.count_, true);
     }
-    return storage.valid_bitmap_.clone();
+    return data.valid_bitmap_.clone();
 }
 
 bool
-NgramIndexReader::ShouldUseBatchStrategy(const NgramIndexStorage& storage,
+NgramIndexReader::ShouldUseBatchStrategy(const NgramIndexData& data,
                                          double pre_filter_hit_rate) const {
-    return storage.avg_row_size_ >= kLargeRowThreshold ||
-           (storage.avg_row_size_ >= kMediumRowThreshold &&
+    return data.avg_row_size_ >= kLargeRowThreshold ||
+           (data.avg_row_size_ >= kMediumRowThreshold &&
             pre_filter_hit_rate > kPreFilterHitRateThreshold);
 }
 
 void
 NgramIndexReader::ApplyIterativeNgramFilter(
-    const NgramIndexStorage& storage,
+    const NgramIndexData& data,
     const std::vector<std::string>& sorted_terms,
     size_t total_count,
     TargetBitmap& bitset) const {
     auto max_iterations = kMaxIterations;
-    if (storage.avg_row_size_ < kSmallRowThreshold) {
+    if (data.avg_row_size_ < kSmallRowThreshold) {
         max_iterations = kMaxIterationsForSmallRow;
-    } else if (storage.avg_row_size_ < kMediumRowThreshold) {
+    } else if (data.avg_row_size_ < kMediumRowThreshold) {
         max_iterations = kMaxIterationsForMediumRow;
     }
 
     const auto iterations = std::min(sorted_terms.size(), max_iterations);
     for (size_t i = 0; i < iterations; ++i) {
         TargetBitmap term_bitset(total_count);
-        storage.engine_->ngram_term_posting_list(sorted_terms[i], &term_bitset);
+        tantivy_view_->ngram_term_posting_list(sorted_terms[i], &term_bitset);
         bitset &= term_bitset;
 
         const auto current_hit_rate = static_cast<double>(bitset.count()) /
                                       static_cast<double>(total_count);
         if (current_hit_rate < kBreakThreshold ||
-            (storage.avg_row_size_ < kSmallRowThreshold &&
+            (data.avg_row_size_ < kSmallRowThreshold &&
              current_hit_rate < kBreakThresholdForSmallRow)) {
             break;
         }

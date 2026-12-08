@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/Consts.h"
+#include "filemanager/OutputStream.h"
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
@@ -601,6 +602,26 @@ ArtifactBuildFailureCases() {
 
 class ArtifactBuilderTest : public ::testing::TestWithParam<FilterParam> {};
 
+TEST(ArtifactTestWriterTest, CapturesStreamedEntriesWithRelativeOffsets) {
+    TestArtifactData data;
+    TestArtifactWriter writer(data);
+    writer.WriteEntry("first", "prefix", 6);
+    writer.WriteEntryStream("streamed", [](milvus::OutputStream& stream) {
+        EXPECT_EQ(stream.Tell(), 0);
+        EXPECT_EQ(stream.Write("ab", 2), 2);
+        EXPECT_EQ(stream.Tell(), 2);
+        EXPECT_EQ(stream.Write("c", 1), 1);
+        EXPECT_EQ(stream.Tell(), 3);
+    });
+    writer.WriteEntryStream("empty", [](milvus::OutputStream&) {});
+    writer.Finish();
+    EXPECT_EQ(data.entries.at("streamed"),
+              (std::vector<uint8_t>{'a', 'b', 'c'}));
+    EXPECT_TRUE(data.entries.at("empty").empty());
+    EXPECT_EQ(writer.GetTotalBytesWritten(), 9);
+    EXPECT_ANY_THROW(writer.WriteEntry("streamed", "duplicate", 9));
+}
+
 TEST_P(ArtifactBuilderTest, ArtifactAndReaderOutliveBorrowedInput) {
     GetParam().run();
 }
@@ -635,6 +656,9 @@ INSTANTIATE_TEST_SUITE_P(ScalarBuilders,
                          FilterParamName);
 
 TEST(ArtifactBuilderInputTest, PreparedFilesRejectMissingAndEmptyPaths) {
+#ifndef BUILD_DISK_ANN
+    GTEST_SKIP() << "DiskANN is not enabled in this build";
+#else
     auto adapted = AdaptIndexType({
         .index_type = knowhere::IndexEnum::INDEX_DISKANN,
         .field_type = DataType::VECTOR_FLOAT,
@@ -669,6 +693,7 @@ TEST(ArtifactBuilderInputTest, PreparedFilesRejectMissingAndEmptyPaths) {
     EXPECT_ANY_THROW(std::move(*empty_offsets)
                          .Build({.raw_path = "/dev/null",
                                  .embedding_offsets_path = std::string{}}));
+#endif
 }
 
 TEST_F(VectorSideInputFixture,

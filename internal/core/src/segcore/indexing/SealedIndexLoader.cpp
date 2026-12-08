@@ -219,7 +219,8 @@ SealedIndexLoader::SealedIndexLoader(
             index_load_info_.index_files,
             file_manager_context_,
             storage::ArtifactStorageNamespace::Index,
-            &metadata_ctx.ctx);
+            &metadata_ctx.ctx,
+            scalar_version);
         resolved_family = index::ResolvePackedLoadFamily(
             adapted.family, packed_source->Metadata(), config_);
         config_ = index::AnnotateJsonProjectionCompleteness(
@@ -302,7 +303,8 @@ SealedIndexLoader::SealedIndexLoader(
                 index_load_info_.num_rows,
                 index_load_info_.index_files,
                 *packed_source,
-                *file_manager_context_.use_async_load);
+                *file_manager_context_.use_async_load,
+                &metadata_ctx.ctx);
         } else if (*file_manager_context_.use_async_load &&
                    file_manager_context_.Valid() &&
                    !index_load_info_.index_files.empty()) {

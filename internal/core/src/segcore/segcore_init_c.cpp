@@ -101,6 +101,21 @@ SegcoreSetStorageV3Enabled(const bool value) {
     config.set_storage_v3_enabled(value);
 }
 
+extern "C" CStatus
+SegcoreSetLocalTextIndexVersion(int64_t version) {
+    try {
+        if (version < 0) {
+            ThrowInfo(ConfigInvalid,
+                      "local text scalar version must be non-negative, got {}",
+                      version);
+        }
+        SegcoreConfig::default_config().set_local_text_index_version(version);
+        return milvus::SuccessCStatus();
+    } catch (const std::exception& error) {
+        return milvus::FailureCStatus(&error);
+    }
+}
+
 extern "C" void
 SegcoreSetEnableGrowingSourceFlush(const bool value) {
     milvus::segcore::SegcoreConfig& config =

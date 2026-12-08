@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <thread>
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -37,6 +38,8 @@
 #include "folly/ScopeGuard.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/InlineExecutor.h>
+#include "folly/coro/Baton.h"
+#include "folly/executors/ManualExecutor.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/scalar/bitmap/BitmapIndexReader.h"
@@ -1021,6 +1024,79 @@ TEST_F(LegacyIndexLoadTest, ReturnsTypedStorageAfterCancellationChecks) {
     }
 }
 
+TEST_F(LegacyIndexLoadTest,
+       SharedSourceSerializesFailureAndQueuedCancellation) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
+    ScalarTestData<int64_t> data({10, 20, 10});
+    const ScalarTestInput<int64_t> rows(data);
+    const auto artifact =
+        SerializeV1V2(*backend.Build(rows.View(), {.row_count = 3}));
+    auto source = std::make_shared<TestArtifactSource>(
+        artifact, storage::Generation::V1V2);
+    for (const bool cancel_waiter : {false, true}) {
+        LegacyIndexSource input{source, false};
+        auto copied = input;
+        folly::ManualExecutor executor;
+        folly::coro::Baton gate;
+        folly::CancellationSource cancellation;
+        OpContext first_ctx;
+        first_ctx.runtime_load_priority = 0;
+        OpContext second_ctx(cancellation.getToken());
+        second_ctx.runtime_load_priority = 1;
+        storage::LoadOptions options;
+        int entered = 0;
+        bool active = false;
+        LegacyLoad<std::unique_ptr<int64_t>> load =
+            [&](storage::FileSource&,
+                const storage::LoadOptions& opts,
+                bool) -> folly::coro::Task<std::unique_ptr<int64_t>> {
+            EXPECT_FALSE(active);
+            active = true;
+            auto finish = folly::makeGuard([&] { active = false; });
+            ++entered;
+            if (entered == 1) {
+                EXPECT_EQ(opts.op_ctx->runtime_load_priority, 0);
+                co_await gate;
+                throw std::runtime_error("injected first load failure");
+            }
+            EXPECT_EQ(opts.op_ctx->runtime_load_priority, 1);
+            co_return std::make_unique<int64_t>(42);
+        };
+        auto first = RunLegacyLoad<std::unique_ptr<int64_t>>(
+                         input, options, load, &first_ctx)
+                         .semi()
+                         .via(&executor);
+        executor.drain();
+        EXPECT_TRUE(active);
+        auto second = RunLegacyLoad<std::unique_ptr<int64_t>>(
+                          copied, options, load, &second_ctx)
+                          .semi()
+                          .via(&executor);
+        executor.drain();
+        EXPECT_EQ(entered, 1);
+        EXPECT_FALSE(second.isReady());
+        if (cancel_waiter)
+            cancellation.requestCancellation();
+        gate.post();
+        EXPECT_THROW(std::move(first).getVia(&executor), std::runtime_error);
+        if (cancel_waiter) {
+            ExpectError(FollyCancel,
+                        [&] { return std::move(second).getVia(&executor); });
+            EXPECT_EQ(entered, 1);
+            second_ctx.cancellation_token = {};
+            auto retry = RunLegacyLoad<std::unique_ptr<int64_t>>(
+                             copied, options, load, &second_ctx)
+                             .semi()
+                             .via(&executor);
+            EXPECT_EQ(*std::move(retry).getVia(&executor), 42);
+        } else {
+            EXPECT_EQ(*std::move(second).getVia(&executor), 42);
+        }
+        EXPECT_EQ(entered, 2);
+        EXPECT_FALSE(active);
+    }
+}
+
 TEST_F(LegacyIndexLoadTest, AsyncFamilyRunsOutsideLocalFilePool) {
     const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
     ScalarTestData<int64_t> data({10, 20, 10});
@@ -1306,6 +1382,125 @@ TEST_F(LegacyIndexLoadTest, AdditionalFamiliesPreserveAsyncQueryResults) {
             EXPECT_TRUE(std::filesystem::is_empty(staging_));
         }
     }
+}
+
+// The external fixture contains untouched objects from milvus_released_version_check.py.
+TEST_F(LegacyIndexLoadTest, DISABLED_ReleasedMilvusCorpus) {
+    const auto* fixture_path = std::getenv("AVOCET_RELEASED_READER_FIXTURE");
+    ASSERT_NE(fixture_path, nullptr);
+    std::ifstream fixture_file(fixture_path);
+    ASSERT_TRUE(fixture_file.good());
+    Config fixture;
+    fixture_file >> fixture;
+    ASSERT_EQ(fixture.at("server_version"), "2.6.5");
+    ASSERT_EQ(fixture.at("cases").size(), 8);
+    const std::filesystem::path objects =
+        fixture.at("objects").get<std::string>();
+    constexpr size_t rows = 2048;
+    const auto expect = [&](const TargetBitmap& actual,
+                            std::initializer_list<size_t> residues) {
+        ASSERT_EQ(actual.size(), rows);
+        for (size_t row = 0; row < rows; ++row) {
+            const bool hit =
+                std::find(residues.begin(), residues.end(), row % 8) !=
+                residues.end();
+            ASSERT_EQ(actual[row], hit) << "row=" << row;
+        }
+    };
+    std::map<std::string, size_t> covered;
+    for (const auto& item : fixture.at("cases")) {
+        const auto field = item.at("field").get<std::string>();
+        if (field == "j") {
+            continue;  // Historical corpus also contains retired JSON Flat artifacts.
+        }
+        SCOPED_TRACE(field);
+        ++covered[field];
+        Config params;
+        const char* family = nullptr;
+        if (field == "n") {
+            const auto& backend =
+                ScalarReaderBackends().Get<int64_t>("InvertedInt64");
+            params = backend.LoadParams({.row_count = rows});
+            family = families::kInverted;
+        } else {
+            ASSERT_TRUE(field == "s" || field == "text");
+            const auto* profile =
+                field == "s" ? "NgramVarcharMin2Max4Heap" : "TextVarcharV5Heap";
+            const auto& backend =
+                ScalarReaderBackends().Get<std::string_view>(profile);
+            params = backend.LoadParams({.row_count = rows});
+            family = field == "s" ? families::kNgram : families::kText;
+        }
+        params[FIELD_ID] = item.at("field_id");
+        params[SCALAR_INDEX_ENGINE_VERSION] = item.at("scalar_version");
+        if (field == "s") {
+            params[MIN_GRAM] = 2;
+            params[MAX_GRAM] = 2;
+        }
+        paths_.clear();
+        fs_ = std::make_shared<LegacyTestFileSystem>();
+        for (const auto& value : item.at("files")) {
+            const auto path = (objects / value.get<std::string>()).string();
+            std::ifstream input(path, std::ios::binary);
+            ASSERT_TRUE(input.good()) << path;
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                       {});
+            ASSERT_FALSE(bytes.empty()) << path;
+            paths_.push_back(path);
+            fs_->files.emplace(
+                path, std::make_shared<ControlledFile>(std::move(bytes)));
+        }
+        ASSERT_FALSE(paths_.empty());
+        context_.fs = fs_;
+        for (const bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            auto reader =
+                LoaderRegistry::Instance()
+                    .Lookup(family)
+                    .Load({IndexFiles{context_,
+                                      paths_,
+                                      LegacyIndexStorageConfig{
+                                          storage::V1SourceLayout::DiskFiles}},
+                           Options(params, mmap),
+                           TestIndexCacheConfig()})
+                    ->CreateReader(nullptr);
+            ASSERT_EQ(reader->Count(), rows);
+            if (field == "n") {
+                const auto* scalar =
+                    dynamic_cast<const IScalarPredicateReader<int64_t>*>(
+                        reader.get());
+                ASSERT_NE(scalar, nullptr);
+                const int64_t key = 3;
+                expect(scalar->In(1, &key), {3});
+                expect(scalar->NotIn(1, &key), {0, 1, 2, 4, 5, 6});
+            } else if (field == "s") {
+                const auto* ngram =
+                    dynamic_cast<const INgramReader*>(reader.get());
+                ASSERT_NE(ngram, nullptr);
+                ASSERT_TRUE(ngram->CanHandle("abcd", PatternOp::InnerMatch));
+                TargetBitmap candidates(rows, true);
+                ngram->Candidates("abcd", PatternOp::InnerMatch, candidates);
+                // The shared 2-grams also match abXbcYcd; residual filtering is separate.
+                expect(candidates, {0, 1, 2, 4});
+                EXPECT_FALSE(ngram->CanHandle("X", PatternOp::InnerMatch));
+            } else if (field == "text") {
+                const auto* text =
+                    dynamic_cast<const ITextMatchReader*>(reader.get());
+                ASSERT_NE(text, nullptr);
+                expect(text->MatchQuery("alpha", 1), {0, 1, 2});
+                expect(text->PhraseMatchQuery("alpha beta", 0), {0});
+                expect(text->PhraseMatchQuery("alpha beta", 1), {0, 1});
+            }
+            const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+            ASSERT_NE(nulls, nullptr);
+            expect(nulls->IsNull(), {7});
+            expect(nulls->IsNotNull(), {0, 1, 2, 3, 4, 5, 6});
+            ExpectNativeReads();
+            reader.reset();
+            EXPECT_TRUE(std::filesystem::is_empty(staging_));
+        }
+    }
+    for (const auto* field : {"n", "s", "text"}) EXPECT_EQ(covered[field], 2);
 }
 
 TEST_F(LegacyIndexLoadTest, InvertedSlicedNullOffsetsPreserveRows) {
@@ -2304,6 +2499,9 @@ TEST_F(LegacyIndexLoadTest, NullableTantivyMmapEstimateRetainsNullSidecar) {
 
 TEST_F(LegacyIndexLoadTest,
        DiskEstimateSelectsNativeBackendBeforeReadingEngineObjects) {
+#ifndef BUILD_DISK_ANN
+    GTEST_SKIP() << "DiskANN is not enabled in this build";
+#else
     PersistSorted();
     auto adapted = AdaptIndexType({
         .index_type = "DISKANN",
@@ -2351,6 +2549,7 @@ TEST_F(LegacyIndexLoadTest,
             EXPECT_FALSE(file->DirectReadCalls().empty());
         }
     }
+#endif
 }
 
 TEST_F(LegacyIndexLoadTest, DiskValidityEstimateDoesNotInspectNativeMetadata) {

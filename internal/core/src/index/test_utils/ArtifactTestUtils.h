@@ -28,6 +28,7 @@
 #include "index/IndexTypeAdapter.h"
 #include "index/PackedIndexLoad.h"
 #include "storage/LoadScheduling.h"
+#include "index/Utils.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/RemoteInputStream.h"
@@ -142,7 +143,6 @@ OpenV3(const ReaderBackend& backend,
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
-    auto source = storage::IndexEntryReader::Open(input, input->Size());
     storage::LoadOptions options;
     options.op_ctx = context;
     options.enable_mmap = backend.MmapRequested();
@@ -150,39 +150,30 @@ OpenV3(const ReaderBackend& backend,
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
+    const auto version =
+        GetValueFromConfig<int64_t>(options.params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    auto source = folly::coro::blockingWait(
+        OpenPackedIndexStream(std::move(input),
+                              0,
+                              version,
+                              use_async,
+                              proto::common::LoadPriority::HIGH));
     options.params = AnnotateJsonProjectionCompleteness(
-        std::move(options.params), source->Directory(), source->IndexMeta());
+        std::move(options.params), source.Directory(), source.Metadata());
     const auto family = ResolvePackedLoadFamily(
-        backend.Family(), source->IndexMeta(), options.params);
+        backend.Family(), source.Metadata(), options.params);
     const auto loader_entry = LoaderRegistry::Instance().Lookup(family);
     if (!loader_entry) {
         throw std::logic_error(backend.Name() + ": missing packed loader for " +
                                family);
     }
     const auto expected_caps = loader_entry.derive_caps(options.params);
-    IIndexReaderBasePtr reader;
-    if (use_async) {
-        const auto priority = proto::common::LoadPriority::HIGH;
-        auto async_source =
-            folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, priority),
-                storage::AsyncIndexEntryReader::Open(input, 0, priority)));
-        reader = loader_entry
-                     .Load({OpenedIndexSource{PackedIndexSource{
-                                std::shared_ptr<storage::AsyncIndexEntryReader>(
-                                    std::move(async_source))}},
-                            options,
-                            milvus::index::test::TestIndexCacheConfig()})
-                     ->CreateReader(nullptr);
-    } else {
-        reader = loader_entry
-                     .Load({OpenedIndexSource{PackedIndexSource{
-                                std::shared_ptr<storage::IndexEntryReader>(
-                                    std::move(source))}},
-                            options,
-                            milvus::index::test::TestIndexCacheConfig()})
-                     ->CreateReader(nullptr);
-    }
+    auto reader = loader_entry
+                      .Load({OpenedIndexSource{std::move(source)},
+                             options,
+                             milvus::index::test::TestIndexCacheConfig()})
+                      ->CreateReader(nullptr);
     CheckReaderBackend(reader, backend, expected_caps);
     return reader;
 }

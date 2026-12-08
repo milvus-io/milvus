@@ -942,7 +942,8 @@ func TestEmptySessionSetBoundsAnOverrideByThisBinary(t *testing.T) {
 	loadableVec := max(info.CurrentIndexVersion, info.MaxIndexVersion)
 	assert.Equal(t, loadableVec, m.GetMaximumIndexEngineVersion(),
 		"with no session the ceiling is the highest version this image can load")
-	assert.Equal(t, common.CurrentScalarIndexEngineVersion, m.GetMaximumScalarIndexEngineVersion())
+	loadableScalar := max(common.CurrentScalarIndexEngineVersion, common.MaximumScalarIndexEngineVersion)
+	assert.Equal(t, loadableScalar, m.GetMaximumScalarIndexEngineVersion())
 
 	p.Save(Params.DataCoordCfg.TargetVecIndexVersion.Key, strconv.Itoa(int(loadableVec)+5))
 	defer p.Reset(Params.DataCoordCfg.TargetVecIndexVersion.Key)
@@ -952,7 +953,7 @@ func TestEmptySessionSetBoundsAnOverrideByThisBinary(t *testing.T) {
 
 	assert.Equal(t, loadableVec, m.ResolveVecIndexVersion(),
 		"an override above what this image can load must be clamped to it")
-	assert.Equal(t, common.CurrentScalarIndexEngineVersion, m.ResolveScalarIndexVersion())
+	assert.Equal(t, loadableScalar, m.ResolveScalarIndexVersion())
 }
 
 // An override BELOW the bound is untouched: the clamp is a ceiling, not a
@@ -1084,4 +1085,46 @@ func TestTheCompiledInVersionIsReadOnlyWhenItIsTheAnswer(t *testing.T) {
 		m.GetCurrentIndexEngineVersion()
 		assert.Equal(t, 2, reads)
 	})
+}
+
+func TestAvocetVersionDuringRollingUpgrade(t *testing.T) {
+	paramtable.Init()
+	ext.ResetForTest()
+	t.Cleanup(ext.ResetForTest)
+	params := paramtable.Get()
+	target := Params.DataCoordCfg.TargetScalarIndexVersion.Key
+	force := Params.DataCoordCfg.ForceRebuildScalarSegmentIndex.Key
+	t.Cleanup(func() { params.Reset(target); params.Reset(force) })
+	for _, targetValue := range []string{"-1", "6"} {
+		t.Run("target="+targetValue, func(t *testing.T) {
+			params.Save(target, targetValue)
+			for _, forceValue := range []string{"false", "true"} {
+				params.Save(force, forceValue)
+				for _, oldMaximum := range []int32{0, 5} {
+					manager := NewIndexEngineVersionManager()
+					manager.Startup(map[string]*sessionutil.Session{
+						"new": {SessionRaw: sessionutil.SessionRaw{
+							ServerID: 1,
+							ScalarIndexEngineVersion: sessionutil.IndexEngineVersion{
+								MinimalIndexVersion: common.MinimalScalarIndexEngineVersion,
+								CurrentIndexVersion: common.CurrentScalarIndexEngineVersion,
+								MaximumIndexVersion: common.MaximumScalarIndexEngineVersion,
+							},
+						}},
+					})
+					assert.EqualValues(t, 6, common.ClampScalarIndexVersion(manager.ResolveScalarIndexVersion()))
+					old := &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{
+						ServerID: 2,
+						ScalarIndexEngineVersion: sessionutil.IndexEngineVersion{
+							CurrentIndexVersion: 5, MaximumIndexVersion: oldMaximum,
+						},
+					}}
+					manager.AddNode(old)
+					assert.EqualValues(t, 5, common.ClampScalarIndexVersion(manager.ResolveScalarIndexVersion()))
+					manager.RemoveNode(old)
+					assert.EqualValues(t, 6, common.ClampScalarIndexVersion(manager.ResolveScalarIndexVersion()))
+				}
+			}
+		})
+	}
 }

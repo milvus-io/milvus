@@ -78,6 +78,17 @@ AnnotateJsonProjectionCompleteness(
     const nlohmann::json& metadata);
 
 /**
+ * @brief Validate packed JSON projection metadata without allocating sidecars.
+ * @note Reader-only loads use this; sidecar loads must use the full Open plan.
+ */
+JsonProjectedOpenPlan
+PreparePackedJsonProjectedMetadata(
+    std::string_view family,
+    const storage::IndexEntryDirectory& directory,
+    const nlohmann::json& metadata,
+    const storage::LoadOptions& opts);
+
+/**
  * @brief Validate projection metadata and append non-exist sidecar
  * destinations.
  * @param row_count Known row bound; absent means stage the sidecar on disk.

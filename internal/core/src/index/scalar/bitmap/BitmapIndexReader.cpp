@@ -215,6 +215,13 @@ class BitmapIndexImpl final
     friend class BitmapIndexReaderImplCommon<T, Posting>;
     friend class ::milvus::index::JsonPathIndex;
 
+    // Retain the existence bytes and their cache charge for the JSON request.
+    std::shared_ptr<const TargetBitmap>
+    PinJsonExists(milvus::OpContext* context) const {
+        auto storage = PinStorage(context);
+        return {storage, storage->json_exists.get()};
+    }
+
     std::shared_ptr<const Storage>
     PinStorage(milvus::OpContext* op_ctx) const {
         if (const auto* resident =

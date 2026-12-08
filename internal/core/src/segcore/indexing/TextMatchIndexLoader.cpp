@@ -136,11 +136,16 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         op_ctx,
         index::GetValueFromConfig<int32_t>(config_, LOAD_PRIORITY).value_or(0));
     if (files && files->size() == 1 && files->front().ends_with(".v3")) {
+        const auto scalar_version =
+            index::GetValueFromConfig<int64_t>(
+                config_, index::SCALAR_INDEX_ENGINE_VERSION)
+                .value_or(3);
         auto resources = index::ScalarIndexFileLoadResource(
             DataType::VARCHAR,
             load_info_.index_size,
             {{index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
-             {index::SCALAR_INDEX_ENGINE_VERSION, "3"}},
+             {index::SCALAR_INDEX_ENGINE_VERSION,
+              std::to_string(scalar_version)}},
             load_info_.enable_mmap,
             load_info_.num_rows,
             *files,

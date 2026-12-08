@@ -20,10 +20,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #include <variant>
 #include "cachinglayer/CacheSlot.h"
+#include "avocet/inverted_index.h"
 
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
@@ -52,27 +55,18 @@ IsSupportedType(DataType type) {
 
 }  // namespace inverted_params
 
-template <typename T>
-/** @brief Owns the Tantivy engine, validity and optional backing directory. */
-struct InvertedIndexStorage {
-    InvertedIndexStorage(
-        std::shared_ptr<storage::LocalDirectory> directory,
-        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
-        DataType value_type,
-        bool nested,
-        bool mmap,
-        size_t engine_bytes,
-        size_t engine_path_bytes);
-    int64_t
-    MemoryUsage() const;
+/** @brief Immutable Milvus row semantics, independent of the query backend. */
+struct InvertedIndexData {
+    InvertedIndexData() = default;
+    // Validate and materialize one immutable row domain from persisted offsets.
+    InvertedIndexData(int64_t count,
+                      const std::vector<size_t>& null_offsets,
+                      DataType value_type,
+                      bool nested);
+
     cachinglayer::ResourceUsage
     CellByteSize() const;
 
-    // The engine is destroyed before the directory owner, so mapped files stay
-    // alive through the Tantivy reader's entire lifetime.
-    std::shared_ptr<storage::LocalDirectory> directory_;
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
     // Validity materialized once at open instead of replaying the null-offset
     // vector on every call. A sealed index has an immutable null set, and
     // IsNull/IsNotNull/NotIn are on the query hot path (profiled at 13.2% of
@@ -90,17 +84,52 @@ struct InvertedIndexStorage {
     std::shared_ptr<const TargetBitmap> json_exists;
     DataType value_type_{DataType::NONE};
     bool nested_{false};
+    int64_t count_{0};
+};
+
+template <typename T>
+/** @brief Owns one engine, validity and optional backing directory. */
+struct InvertedIndexStorage {
+    using NativeKey = std::
+        conditional_t<std::is_same_v<T, std::string_view>, avocet::Utf8, T>;
+    using NativeEngine = avocet::InvertedIndex<NativeKey>;
+    using Engine =
+        std::variant<std::shared_ptr<milvus::tantivy::TantivyIndexWrapper>,
+                     std::shared_ptr<NativeEngine>>;
+
+    InvertedIndexStorage(
+        std::shared_ptr<storage::LocalDirectory> directory,
+        Engine engine,
+        std::shared_ptr<const std::vector<size_t>> null_offsets,
+        DataType value_type,
+        bool nested,
+        bool mmap,
+        size_t engine_bytes,
+        size_t engine_path_bytes);
+    int64_t
+    MemoryUsage() const;
+    cachinglayer::ResourceUsage
+    CellByteSize() const;
+
+    // The engine is destroyed before the directory owner, so mapped files stay
+    // alive through the engine's entire lifetime.
+    std::shared_ptr<storage::LocalDirectory> directory_;
+    Engine engine_;
+    InvertedIndexData data_;
     bool mmap_{false};
     // Exact staged file bytes on mmap, or the file payload bytes copied into
     // Tantivy's RamDirectory. Tantivy exposes no measurement for its reader,
     // hash-map, Arc, or allocator overhead; that narrow engine accounting gap
     // is not replaced with an admission estimate here.
+    // Avocet cache mappings are charged separately; native loaders pass zero
+    // payload/path bytes here to avoid charging the same components twice.
+    // shortcut: direct-built Avocet heap payloads are not measured here; add
+    // measurement before registering directly built engines as cache cells.
     size_t engine_bytes_{0};
     // Heap bytes for the path string copied into TantivyIndexWrapper. The
     // wrapper exposes no accessor, so its source directory measures the copy
     // before heap-mode staging is released.
     size_t engine_path_bytes_{0};
-    uint32_t count_{0};
 };
 
 template <typename T>
@@ -124,6 +153,13 @@ class InvertedIndex final
         std::shared_ptr<const InvertedIndexStorage<T>> storage);
     InvertedIndex(
         std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexStorage<T>>> slot,
+        IndexMetadata metadata,
+        std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexData>> data_slot =
+            {});
+    // Both resources must describe the same immutable artifact generation.
+    InvertedIndex(
+        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> reader,
+        std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexData>> data_slot,
         IndexMetadata metadata);
     IndexMetadata
     Metadata() const override;
@@ -134,18 +170,43 @@ class InvertedIndex final
 
  private:
     friend class InvertedIndexReader<T>;
+    friend struct LoaderTestAccess;
     friend class JsonPathIndex;
+
+    // Retain the existence bytes and their cache charge for the JSON request.
+    std::shared_ptr<const TargetBitmap>
+    PinJsonExists(milvus::OpContext* context) const {
+        auto initialized = std::holds_alternative<CachedTantivy>(storage_)
+                               ? nullptr
+                               : PinStorage(context);
+        auto data = PinData(context, initialized);
+        return {data, data->json_exists.get()};
+    }
+
     std::shared_ptr<const InvertedIndexStorage<T>>
     PinStorage(milvus::OpContext* op_ctx) const;
+    std::shared_ptr<const InvertedIndexData>
+    PinData(milvus::OpContext* op_ctx,
+            const std::shared_ptr<const InvertedIndexStorage<T>>& initialized)
+        const;
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexStorage<T>>> slot;
         IndexMetadata metadata;
+        std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexData>> data_slot;
     };
-    std::variant<std::shared_ptr<const InvertedIndexStorage<T>>, CachedStorage>
+    struct CachedTantivy {
+        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> reader;
+        std::shared_ptr<cachinglayer::CacheSlot<InvertedIndexData>> data_slot;
+        IndexMetadata metadata;
+    };
+    std::variant<std::shared_ptr<const InvertedIndexStorage<T>>,
+                 CachedStorage,
+                 CachedTantivy>
         storage_;
 };
 
 template <typename T>
+/** @brief Bind one request view; calls on each reader must be serialized. */
 class InvertedIndexReader final
     : public IIndexReaderBase,
       public IScalarPredicateReader<T>,
@@ -166,7 +227,7 @@ class InvertedIndexReader final
 
     void
     Prefetch() const override {
-        (void)GetStorage();
+        (void)GetQueryData();
     }
 
     ReaderCaps
@@ -201,6 +262,7 @@ class InvertedIndexReader final
 
  private:
     friend class InvertedIndex<T>;
+    using NativeKey = typename InvertedIndexStorage<T>::NativeKey;
     InvertedIndexReader(std::shared_ptr<const InvertedIndex<T>> index,
                         milvus::OpContext* op_ctx);
 
@@ -214,25 +276,31 @@ class InvertedIndexReader final
     PatternMatchImpl(std::string_view pattern, PatternOp op) const;
 
     TargetBitmap
-    PatternQuery(const InvertedIndexStorage<T>& storage,
-                 std::string_view pattern) const;
+    PatternQuery(const InvertedIndexData& data, std::string_view pattern) const;
 
     void
-    ApplyValidityMask(const InvertedIndexStorage<T>& storage,
+    ApplyValidityMask(const InvertedIndexData& data,
                       TargetBitmap& bitset) const;
 
     TargetBitmap
-    InStorage(const InvertedIndexStorage<T>& storage,
-              size_t n,
-              const T* values) const;
+    InWithData(const InvertedIndexData& data, size_t n, const T* values) const;
+
+    // Execute into the caller-owned Milvus bitmap without copying result words.
+    TargetBitmap
+    ExecuteNative(const avocet::Query<NativeKey>& query, size_t count) const;
 
     std::shared_ptr<const InvertedIndex<T>> index_;
     milvus::OpContext* const op_ctx_;
-    mutable std::once_flag storage_once_;
-    mutable std::shared_ptr<const InvertedIndexStorage<T>> storage_;
+    mutable std::once_flag data_once_;
+    mutable std::once_flag query_once_;
+    mutable std::shared_ptr<const InvertedIndexData> data_;
+    mutable std::optional<milvus::tantivy::TantivyIndexView> tantivy_view_;
+    mutable std::unique_ptr<avocet::InvertedIndexView<NativeKey>> native_view_;
 
-    const std::shared_ptr<const InvertedIndexStorage<T>>&
-    GetStorage() const;
+    const std::shared_ptr<const InvertedIndexData>&
+    GetData() const;
+    const std::shared_ptr<const InvertedIndexData>&
+    GetQueryData() const;
 };
 
 }  // namespace milvus::index

@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include "index/test_utils/ScalarReaderFactory.h"
 
 #include <cstddef>
@@ -138,11 +139,13 @@ AddNestedProfile(BackendCatalog& catalog,
                  const char* family,
                  Config build_params = Config::object(),
                  std::vector<std::string> load_families = {},
-                 PatternQueryPolicies pattern = {}) {
+                 PatternQueryPolicies pattern = {},
+                 Config load_params = Config::object()) {
     BackendSpec spec;
     spec.name = name;
     spec.family = family;
     spec.build_params = build_params;
+    spec.load_params = load_params;
     spec.load_families = load_families;
     spec.pattern = pattern;
     spec.input_shape = BackendInputShape::NestedElements;
@@ -165,7 +168,8 @@ AddArrayRowsProfiles(BackendCatalog& catalog,
                      const char* family,
                      Config build_params = Config::object(),
                      std::vector<std::string> load_families = {},
-                     PatternQueryPolicies pattern = {}) {
+                     PatternQueryPolicies pattern = {},
+                     Config load_params = Config::object()) {
     const auto base =
         std::string(family_name) + std::string(type_name) + "Array";
     for (const auto mmap : {false, true}) {
@@ -181,6 +185,7 @@ AddArrayRowsProfiles(BackendCatalog& catalog,
             spec.family = family;
             spec.nullable = nullable;
             spec.build_params = build_params;
+            spec.load_params = load_params;
             spec.enable_mmap = mmap;
             spec.load_families = load_families;
             spec.pattern = pattern;
@@ -202,13 +207,15 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
                          const char* family,
                          Config build_params = Config::object(),
                          std::vector<std::string> load_families = {},
-                         PatternQueryPolicies pattern = {}) {
+                         PatternQueryPolicies pattern = {},
+                         Config load_params = Config::object()) {
         auto name = std::string(family_name) + std::string(type_name);
         catalog.Add<U>({
             .name = name,
             .family = family,
             .nullable = true,
             .build_params = build_params,
+            .load_params = load_params,
             .load_families = load_families,
             .pattern = pattern,
         });
@@ -217,6 +224,7 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
             .family = family,
             .nullable = true,
             .build_params = build_params,
+            .load_params = load_params,
             .enable_mmap = true,
             .load_families = load_families,
             .pattern = pattern,
@@ -226,6 +234,7 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
             .family = family,
             .nullable = false,
             .build_params = build_params,
+            .load_params = load_params,
             .load_families = load_families,
             .pattern = pattern,
         });
@@ -234,6 +243,7 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
             .family = family,
             .nullable = false,
             .build_params = std::move(build_params),
+            .load_params = std::move(load_params),
             .enable_mmap = true,
             .load_families = std::move(load_families),
             .pattern = pattern,
@@ -250,6 +260,48 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
     Config inverted_params = {{FIELD_ID, 101}};
     add.template operator()<T>(
         "Inverted", families::kInverted, inverted_params, {}, inverted);
+
+    const Config avocet_load = {
+        {SCALAR_INDEX_ENGINE_VERSION, AVOCET_MINIMUM_SCALAR_INDEX_VERSION}};
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        for (const bool spill : {false, true}) {
+            if constexpr (std::is_same_v<T, std::string_view>)
+                if (spill)
+                    continue;
+            const auto name =
+                std::string("InvertedAvocet") +
+                (std::string_view(mode) == "resident" ? "Resident"
+                                                      : "Additional") +
+                (spill ? "Spill" : "");
+            Config build = {{FIELD_ID, 101},
+                            {SCALAR_INDEX_ENGINE_VERSION,
+                             AVOCET_MINIMUM_SCALAR_INDEX_VERSION},
+                            {AVOCET_BUILD_MODE, mode}};
+            if (spill) {
+                build[AVOCET_BUILD_INPUT_BYTES] = 4096;
+                build[AVOCET_BUILD_SPILL_BYTES] = 67108864;
+                build["local_dir"] =
+                    std::filesystem::temp_directory_path().string();
+            }
+            add.template operator()<T>(
+                name, families::kInverted, build, {}, inverted, avocet_load);
+            AddNestedProfile<T>(catalog,
+                                name + std::string(type_name) + "Nested",
+                                families::kInverted,
+                                build,
+                                {},
+                                inverted,
+                                avocet_load);
+            AddArrayRowsProfiles<T>(catalog,
+                                    type_name,
+                                    name,
+                                    families::kInverted,
+                                    build,
+                                    {},
+                                    inverted,
+                                    avocet_load);
+        }
+    }
 
     const auto high_family = std::is_same_v<T, std::string_view>
                                  ? INVERTED_INDEX_TYPE
@@ -331,7 +383,8 @@ AddTextProfile(BackendCatalog& catalog,
                int engine_version,
                bool enable_mmap,
                bool consume,
-               std::string analyzer) {
+               std::string analyzer,
+               std::string_view avocet_mode = {}) {
     BackendSpec spec;
     spec.family = families::kText;
     spec.build_params = {
@@ -340,8 +393,16 @@ AddTextProfile(BackendCatalog& catalog,
         {"analyzer_name", "milvus_tokenizer"},
         {"analyzer_params", std::move(analyzer)},
     };
-    if (!consume) {
-        spec.complete_build_params = LocalBuildParams();
+    if (avocet_mode.empty()) {
+        // Tantivy files need the same analyzer registered again after reload.
+        spec.load_params = spec.build_params;
+        if (!consume) {
+            spec.complete_build_params = LocalBuildParams();
+        }
+    } else {
+        spec.build_params[AVOCET_BUILD_MODE] = avocet_mode;
+        // Native mode and analyzer come from the artifact, not load overrides.
+        spec.load_params = {{SCALAR_INDEX_ENGINE_VERSION, engine_version}};
     }
     spec.enable_mmap = enable_mmap;
     spec.field_type = value_type;
@@ -430,6 +491,42 @@ AddTextProfiles(BackendCatalog& catalog) {
                    true,
                    false,
                    jieba);
+    const struct {
+        const char* name;
+        DataType type;
+        const char* analyzer;
+    } variants[] = {{"Varchar", DataType::VARCHAR, standard},
+                    {"String", DataType::STRING, standard},
+                    {"Text", DataType::TEXT, standard},
+                    {"JiebaVarchar", DataType::VARCHAR, jieba}};
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        for (const auto& [name, type, analyzer] : variants) {
+            const auto prefix =
+                std::string("TextAvocet") +
+                (std::string_view(mode) == "resident" ? "Resident"
+                                                      : "Additional") +
+                name;
+            AddTextProfile(catalog,
+                           prefix + "Ram",
+                           type,
+                           AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+                           false,
+                           true,
+                           analyzer,
+                           mode);
+            for (const bool mmap : {false, true}) {
+                const auto profile = prefix + (mmap ? "Mmap" : "Heap");
+                AddTextProfile(catalog,
+                               profile,
+                               type,
+                               AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+                               mmap,
+                               false,
+                               analyzer,
+                               mode);
+            }
+        }
+    }
 }
 
 void
@@ -438,7 +535,8 @@ AddNgramScalarProfile(BackendCatalog& catalog,
                       DataType value_type,
                       int min_gram,
                       int max_gram,
-                      bool mmap) {
+                      bool mmap,
+                      const char* avocet_mode = nullptr) {
     BackendSpec spec;
     spec.family = families::kNgram;
     spec.build_params = {
@@ -447,7 +545,13 @@ AddNgramScalarProfile(BackendCatalog& catalog,
         {MAX_GRAM, max_gram},
         {SCALAR_INDEX_ENGINE_VERSION, 3},
     };
+    if (avocet_mode) {
+        spec.build_params[SCALAR_INDEX_ENGINE_VERSION] =
+            AVOCET_MINIMUM_SCALAR_INDEX_VERSION;
+        spec.build_params[AVOCET_BUILD_MODE] = avocet_mode;
+    }
     spec.load_params = spec.build_params;
+    spec.load_params.erase(AVOCET_BUILD_MODE);
     spec.complete_build_params = LocalBuildParams();
     spec.enable_mmap = mmap;
     spec.field_type = value_type;
@@ -475,29 +579,74 @@ AddNgramProfiles(BackendCatalog& catalog) {
     AddNgramScalarProfile(
         catalog, "NgramTextMin2Max4Mmap", DataType::TEXT, 2, 4, true);
 
-    for (const auto mmap : {false, true}) {
-        BackendSpec spec;
-        spec.name = mmap ? "NgramJsonVarcharMin2Max4Mmap"
-                         : "NgramJsonVarcharMin2Max4Heap";
-        spec.family = families::kNgram;
-        spec.nullable = true;
-        spec.build_params = {
-            {FIELD_ID, 101},
-            {MIN_GRAM, 2},
-            {MAX_GRAM, 4},
-            {SCALAR_INDEX_ENGINE_VERSION, 3},
-        };
-        spec.load_params = spec.build_params;
-        spec.load_params[INDEX_TYPE] = NGRAM_INDEX_TYPE;
-        spec.enable_mmap = mmap;
-        spec.input_shape = BackendInputShape::JsonProjected;
-        spec.field_type = DataType::JSON;
-        spec.build_field_type = DataType::JSON;
-        spec.value_type = DataType::VARCHAR;
-        spec.complete_build_params = CompleteJsonParams("VARCHAR", "/a", true);
-        spec.complete_load_params = CompleteJsonParams("VARCHAR", "/a", false);
-        spec.wrap_artifact = WrapJsonProjection("VARCHAR");
-        catalog.Add<JsonProjectedString>(std::move(spec));
+    const struct {
+        const char* name;
+        DataType type;
+        int min;
+        int max;
+    } variants[] = {{"VarcharMin2Max4", DataType::VARCHAR, 2, 4},
+                    {"VarcharMin3Max3", DataType::VARCHAR, 3, 3},
+                    {"StringMin2Max4", DataType::STRING, 2, 4},
+                    {"TextMin2Max4", DataType::TEXT, 2, 4}};
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        const auto prefix =
+            std::string("NgramAvocet") +
+            (std::string_view(mode) == "resident" ? "Resident" : "Additional");
+        for (const auto& [name, type, min, max] : variants) {
+            for (const bool mmap : {false, true}) {
+                AddNgramScalarProfile(catalog,
+                                      prefix + name + (mmap ? "Mmap" : "Heap"),
+                                      type,
+                                      min,
+                                      max,
+                                      mmap,
+                                      mode);
+            }
+        }
+    }
+
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds("")) {
+        const bool native = *mode != '\0';
+        const auto prefix =
+            native ? std::string("NgramAvocet") +
+                         (std::string_view(mode) == "resident" ? "Resident"
+                                                               : "Additional")
+                   : std::string("Ngram");
+        for (const bool mmap : {false, true}) {
+            BackendSpec spec;
+            const auto name =
+                prefix + "JsonVarcharMin2Max4" + (mmap ? "Mmap" : "Heap");
+            spec.family = families::kNgram;
+            spec.build_params = {
+                {FIELD_ID, 101},
+                {MIN_GRAM, 2},
+                {MAX_GRAM, 4},
+                {SCALAR_INDEX_ENGINE_VERSION,
+                 native ? AVOCET_MINIMUM_SCALAR_INDEX_VERSION : 3}};
+            if (native)
+                spec.build_params[AVOCET_BUILD_MODE] = mode;
+            spec.load_params = spec.build_params;
+            spec.load_params.erase(AVOCET_BUILD_MODE);
+            spec.load_params[INDEX_TYPE] = NGRAM_INDEX_TYPE;
+            spec.enable_mmap = mmap;
+            spec.input_shape = BackendInputShape::JsonProjected;
+            spec.field_type = DataType::JSON;
+            spec.build_field_type = DataType::JSON;
+            spec.value_type = DataType::VARCHAR;
+            spec.complete_build_params =
+                CompleteJsonParams("VARCHAR", "/a", true);
+            spec.complete_load_params =
+                CompleteJsonParams("VARCHAR", "/a", false);
+            spec.wrap_artifact = WrapJsonProjection("VARCHAR");
+            if (native) {
+                AddNullablePair<JsonProjectedString>(
+                    catalog, name, name + "NonNull", std::move(spec));
+            } else {
+                spec.name = name;
+                spec.nullable = true;
+                catalog.Add<JsonProjectedString>(std::move(spec));
+            }
+        }
     }
 }
 
@@ -591,6 +740,21 @@ AddProjectedProfileVariants(BackendCatalog& catalog,
             spec.array_element_type = array_element_type;
             spec.complete_load_params = CompleteJsonParams(cast, "/a", false);
             spec.wrap_artifact = WrapJsonProjection(cast);
+            if (std::string_view(family) == families::kInverted) {
+                for (const auto mode :
+                     milvus::index::test::AvocetTestBackendIds()) {
+                    auto native = spec;
+                    native.name += std::string_view(mode) == "resident"
+                                       ? "AvocetResident"
+                                       : "AvocetAdditional";
+                    native.build_params[SCALAR_INDEX_ENGINE_VERSION] =
+                        AVOCET_MINIMUM_SCALAR_INDEX_VERSION;
+                    native.build_params[AVOCET_BUILD_MODE] = mode;
+                    native.load_params[SCALAR_INDEX_ENGINE_VERSION] =
+                        AVOCET_MINIMUM_SCALAR_INDEX_VERSION;
+                    catalog.Add<InputT>(std::move(native));
+                }
+            }
             catalog.Add<InputT>(std::move(spec));
         }
     }

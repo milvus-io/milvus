@@ -19,7 +19,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +31,7 @@
 #include <vector>
 #include "filemanager/InputStream.h"
 #include "folly/CancellationToken.h"
+#include "folly/coro/Task.h"
 #include "storage/IndexEntryWriter.h"
 #include "common/EasyAssert.h"
 
@@ -89,7 +92,11 @@ class IndexEntryDirectory {
 
  private:
     friend std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
-        ParseIndexEntryDirectory(std::span<const uint8_t>, int64_t);
+    ParseIndexEntryDirectory(std::span<const uint8_t>,
+                             int64_t,
+                             std::pmr::memory_resource&,
+                             const folly::CancellationToken&,
+                             std::function<void(size_t)>);
 
     std::vector<EntryMeta> entries_;
 };
@@ -98,14 +105,42 @@ class IndexEntryDirectory {
 size_t
 IndexEntryDirectorySize(std::span<const uint8_t> footer, int64_t file_size);
 
-// Parse already-read directory bytes; no I/O or executor selection.
+// Parse already-read bytes. Scratch owns temporary JSON storage only; returned
+// entry/name/slice owners do not retain it. No I/O or executor selection.
+// If provided, reserve_storage is called once before constructing returned
+// storage, with its estimated bytes. The caller must retain/refund that budget
+// through owner destruction, including parse failure; callback errors propagate.
 std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
-ParseIndexEntryDirectory(std::span<const uint8_t> bytes, int64_t file_size);
+ParseIndexEntryDirectory(
+    std::span<const uint8_t> bytes,
+    int64_t file_size,
+    std::pmr::memory_resource& scratch = *std::pmr::get_default_resource(),
+    const folly::CancellationToken& token = {},
+    std::function<void(size_t)> reserve_storage = {});
 
 // Reads the V3 directory using the caller's input stream; never schedules work.
+// Scratch and reserve_storage follow ParseIndexEntryDirectory's contract.
 std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>
-ReadIndexEntryDirectory(const std::shared_ptr<milvus::InputStream>& input,
-                        int64_t file_size,
-                        const folly::CancellationToken& token);
+ReadIndexEntryDirectory(
+    const std::shared_ptr<milvus::InputStream>& input,
+    int64_t file_size,
+    const folly::CancellationToken& token,
+    std::pmr::memory_resource& scratch = *std::pmr::get_default_resource(),
+    std::function<void(size_t)> reserve_storage = {});
+
+/** @brief Await directory range reads with the same validation as the sync path.
+ * Retains input and drains issued reads before observing cancellation. Scratch
+ * is borrowed until task completion; returned directory owners do not retain it.
+ * The task owns reserve_storage until completion; its captured references must
+ * remain valid. Reservation lifetime follows ParseIndexEntryDirectory.
+ */
+folly::coro::Task<
+    std::pair<IndexEntryDirectory, std::optional<IndexFileEncryption>>>
+ReadIndexEntryDirectoryAsync(
+    std::shared_ptr<milvus::InputStream> input,
+    int64_t file_size,
+    folly::CancellationToken token,
+    std::pmr::memory_resource& scratch = *std::pmr::get_default_resource(),
+    std::function<void(size_t)> reserve_storage = {});
 
 }  // namespace milvus::storage

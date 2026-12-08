@@ -872,3 +872,12 @@ func constBlockDeclares(genDecl *ast.GenDecl, name string) bool {
 	}
 	return false
 }
+
+func TestAvocetBuildVersionSurvivesDataNodeClamp(t *testing.T) {
+	// Version 6 is the first Avocet format. Preserve it and all legacy versions
+	// while bounding versions this build does not support.
+	for version := int32(0); version <= 6; version++ {
+		assert.Equal(t, version, ClampScalarIndexVersion(version))
+	}
+	assert.Equal(t, int32(6), ClampScalarIndexVersion(7))
+}

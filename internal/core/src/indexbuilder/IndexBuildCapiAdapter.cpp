@@ -369,10 +369,13 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
 
     params[index::SCALAR_INDEX_ENGINE_VERSION] =
         info.current_scalar_index_version();
-    params[index::TANTIVY_INDEX_VERSION] =
-        info.current_scalar_index_version() <= 1
-            ? index::TANTIVY_INDEX_MINIMUM_VERSION
-            : index::TANTIVY_INDEX_LATEST_VERSION;
+    if (info.current_scalar_index_version() <
+        index::AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        params[index::TANTIVY_INDEX_VERSION] =
+            info.current_scalar_index_version() <= 1
+                ? index::TANTIVY_INDEX_MINIMUM_VERSION
+                : index::TANTIVY_INDEX_LATEST_VERSION;
+    }
 
     index::IndexTypeAdapterRequest adapter_request{
         .index_type = index_type,
@@ -405,6 +408,15 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     if (output.generation == storage::Generation::V3) {
         output.packed_file_name =
             index::PackedScalarIndexFileName(adapted.artifact_type);
+        if (info.current_scalar_index_version() >=
+                index::AVOCET_MINIMUM_SCALAR_INDEX_VERSION &&
+            (adapted.family == index::families::kInverted ||
+             adapted.family == index::families::kText ||
+             adapted.family == index::families::kNgram ||
+             adapted.family == index::families::kHybrid)) {
+            // Match native cache pages instead of decrypting up to 16 MiB per miss.
+            output.encrypted_slice_bytes = 1024 * 1024;
+        }
     }
 
     BuildRequest request{

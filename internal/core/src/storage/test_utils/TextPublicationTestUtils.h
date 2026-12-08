@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/Consts.h"
@@ -40,6 +41,12 @@ class TextPublicationFixture {
 
     ArtifactStats
     Publish(bool packed) {
+        return PublishVersion(packed ? 3 : 1);
+    }
+
+    // Exercise the same build adapter/publication route for each persisted engine version.
+    ArtifactStats
+    PublishVersion(int64_t scalar_version, std::string_view native_mode = {}) {
         proto::indexcgo::BuildIndexInfo info;
         info.set_collectionid(1);
         info.set_partitionid(2);
@@ -47,7 +54,7 @@ class TextPublicationFixture {
         info.set_buildid(1000);
         info.set_index_version(1);
         info.set_num_rows(3);
-        info.set_current_scalar_index_version(packed ? 3 : 1);
+        info.set_current_scalar_index_version(scalar_version);
         auto* field = info.mutable_field_schema();
         field->set_fieldid(101);
         field->set_name("text");
@@ -62,6 +69,11 @@ class TextPublicationFixture {
         auto* param = info.add_index_params();
         param->set_key(index::INDEX_TYPE);
         param->set_value(index::INVERTED_INDEX_TYPE);
+        if (!native_mode.empty()) {
+            auto* mode = info.add_index_params();
+            mode->set_key(index::AVOCET_BUILD_MODE);
+            mode->set_value(std::string(native_mode));
+        }
         info.mutable_storage_config()->set_storage_type("local");
         info.mutable_storage_config()->set_root_path(root->Path() + "/remote");
         const auto source = root->Path() + "/insert/1";

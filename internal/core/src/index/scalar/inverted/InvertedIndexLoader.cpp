@@ -14,16 +14,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/scalar/AvocetOptions.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/Crc32cUtil.h"
 #include "common/OpContext.h"
+#include "common/Utils.h"
 #include "index/scalar/inverted/InvertedIndexLoader.h"
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
 #include "index/LegacyIndexLoad-inl.h"
 #include "index/PackedIndexLoad-inl.h"
 #include "index/SingleCellIndexStorageTranslator.h"
+#include "index/TantivyCacheUtils.h"
+#include "index/LoadResource.h"
 #include "cachinglayer/Manager.h"
 
 #include <algorithm>
@@ -41,6 +46,7 @@
 
 #include "index/ParamUtils.h"
 #include "index/IndexLoadUtils.h"
+#include "index/scalar/AvocetArtifact.h"
 #include "index/scalar/PackedDirectoryLoad.h"
 #include <array>
 #include "common/Consts.h"
@@ -109,6 +115,34 @@ ValidatePackedNested(const nlohmann::json& metadata,
               "legacy nested inverted index (version {}) lacks "
               "persisted nested metadata",
               scalar_version);
+}
+
+// Mirror the dense host bitmap allocations without loading sidecar payloads.
+int64_t
+InvertedHostBytes(int64_t rows, bool nullable, bool json) {
+    const auto bitmap_bytes = (rows / 64 + (rows % 64 != 0)) * 8;
+    return sizeof(InvertedIndexData) + (nullable ? bitmap_bytes : 0) +
+           (json ? sizeof(TargetBitmap) + bitmap_bytes : 0);
+}
+
+// Resolve the reader before host admission to avoid nested private reservations.
+SingleCellIndexStorageTranslator<InvertedIndexData>::EstimateFn
+HostEstimator(const std::shared_ptr<TantivyRowCount>& rows,
+              const IndexCacheConfig& config,
+              bool nullable,
+              bool json) {
+    return [rows,
+            overhead = config.loading_overhead,
+            shared_overhead = config.shared_loading_overhead,
+            nullable,
+            json](OpContext* ctx)
+               -> folly::coro::Task<cachinglayer::LoadingResourceUsage> {
+        const auto count = co_await rows->Get(ctx);
+        co_return cachinglayer::LoadingResourceUsage{
+            {InvertedHostBytes(count, nullable, json), 0},
+            overhead,
+            shared_overhead};
+    };
 }
 
 /**
@@ -360,26 +394,24 @@ MaterializedBytes(const std::vector<std::string>& paths,
  * @brief Own the initialized engine and its backing directory until reader
  * creation.
  */
-struct InvertedLoadState {
+struct InvertedReaderState {
     // Declaration order makes the engine release before its backing directory.
     std::shared_ptr<storage::LocalDirectory> directory;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
-    std::shared_ptr<const std::vector<size_t>> null_offsets;
     RuntimeParams params;
     bool mmap{false};
     size_t engine_bytes{0};
 };
 
-// Materialize legacy Tantivy files, open the engine, then read sidecars using
-// its row count.
-folly::coro::Task<InvertedLoadState>
-LoadState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts,
-          RuntimeParams params) {
+// Materialize only Tantivy files; host sidecars use the returned reader count.
+folly::coro::Task<InvertedReaderState>
+LoadReaderState(bool use_async,
+                storage::FileSource& source,
+                const storage::LoadOptions& opts,
+                RuntimeParams params,
+                const PersistedEntries& entries,
+                const EffectiveLoadOptions& effective) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto effective = ResolveLoadOptions(opts);
-    const auto entries = ReadPersistedEntries(source);
 
     // Keep local owners intact until the state has acquired its own shared
     // references. On every exception the engine is released before directory.
@@ -434,7 +466,10 @@ LoadState(bool use_async,
                     "materialized inverted artifact is not a Tantivy index");
             }
             engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
-                directory->Path().c_str(), effective.mmap, SetBitsetSealed);
+                directory->Path().c_str(),
+                effective.mmap,
+                SetBitsetSealed,
+                directory);
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -443,19 +478,9 @@ LoadState(bool use_async,
         }
     }
 
-    auto null_offsets =
-        (co_await ReadNullOffsets(use_async,
-                                  opts,
-                                  source,
-                                  entries.has_null,
-                                  effective.directory_parent,
-                                  static_cast<size_t>(engine->count()),
-                                  params.nested));
-
-    InvertedLoadState result;
+    InvertedReaderState result;
     result.directory = directory;
     result.engine = engine;
-    result.null_offsets = std::move(null_offsets);
     result.params = std::move(params);
     result.mmap = effective.mmap;
     result.engine_bytes = engine_bytes;
@@ -496,17 +521,19 @@ DispatchInvertedType(DataType type, F&& make) {
 
 template <typename T>
 std::unique_ptr<InvertedIndexStorage<T>>
-MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
+MakeStorage(const InvertedReaderState& state,
+            std::shared_ptr<const std::vector<size_t>> null_offsets,
+            const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
                "inverted load state requires an engine");
-    AssertInfo(state.null_offsets != nullptr,
+    AssertInfo(null_offsets != nullptr,
                "inverted load state requires immutable null offsets");
     auto storage = std::make_unique<InvertedIndexStorage<T>>(
         state.mmap ? state.directory : nullptr,
         state.engine,
-        state.null_offsets,
+        std::move(null_offsets),
         state.params.value_type,
         state.params.nested,
         state.mmap,
@@ -515,11 +542,11 @@ MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
     if (!state.params.nested) {
         const auto rows =
             GetValueFromConfig<int64_t>(opts.params, INDEX_NUM_ROWS_KEY);
-        if (rows && *rows > 0 && *rows != storage->count_) {
+        if (rows && *rows > 0 && *rows != storage->data_.count_) {
             ThrowInfo(
                 DataFormatBroken,
                 "inverted index count {} disagrees with metadata count {}",
-                storage->count_,
+                storage->data_.count_,
                 *rows);
         }
     }
@@ -530,16 +557,17 @@ MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
  * @brief Per-load payload owners and decoding state, retained by IndexLoadPlan.
  */
 struct PackedInvertedState {
+    std::optional<size_t> row_count;
     PackedDirectoryTargets targets;
     RuntimeParams runtime;
     EffectiveLoadOptions effective;
     JsonProjectedOpenPlan projection;
 };
 
-folly::coro::Task<InvertedLoadState>
-FinishPackedState(IndexLoadPlan& plan,
-                  const storage::LoadOptions& opts,
-                  bool use_async) {
+folly::coro::Task<InvertedReaderState>
+FinishPackedReaderState(IndexLoadPlan& plan,
+                        const storage::LoadOptions& opts,
+                        bool use_async) {
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
@@ -554,7 +582,10 @@ FinishPackedState(IndexLoadPlan& plan,
                       "materialized Inverted artifact is not a Tantivy index");
         }
         engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
-            directory->Path().c_str(), state->effective.mmap, SetBitsetSealed);
+            directory->Path().c_str(),
+            state->effective.mmap,
+            SetBitsetSealed,
+            directory);
 
         materialized_bytes =
             MaterializedBytes(state->targets.paths, !state->effective.mmap);
@@ -564,14 +595,9 @@ FinishPackedState(IndexLoadPlan& plan,
     } else {
         local_io();
     }
-    auto null_offsets =
-        FinishPackedNullOffsets(state->targets,
-                                static_cast<size_t>(engine->count()),
-                                state->runtime.nested);
-    InvertedLoadState loaded;
+    InvertedReaderState loaded;
     loaded.directory = directory;
     loaded.engine = engine;
-    loaded.null_offsets = null_offsets;
     loaded.params = state->runtime;
     loaded.mmap = state->effective.mmap;
     loaded.engine_bytes = materialized_bytes;
@@ -582,14 +608,171 @@ folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
 FinishPackedStorage(IndexLoadPlan& plan,
                     const storage::LoadOptions& opts,
                     bool use_async) {
-    auto storage =
-        MakeStorage<T>(co_await FinishPackedState(plan, opts, use_async), opts);
+    auto reader = co_await FinishPackedReaderState(plan, opts, use_async);
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
-    storage->json_exists =
-        FinishPackedJsonExists(std::move(state->projection), storage->count_);
+    auto null_offsets =
+        FinishPackedNullOffsets(state->targets,
+                                static_cast<size_t>(reader.engine->count()),
+                                state->runtime.nested);
+    auto storage = MakeStorage<T>(reader, std::move(null_offsets), opts);
+    storage->data_.json_exists = FinishPackedJsonExists(
+        std::move(state->projection), storage->data_.count_);
     co_return storage;
+}
+
+// Validate persisted metadata without opening components or registering cells.
+folly::coro::Task<avocet::InvertedIndexInfo>
+InspectNativeMetadata(const storage::PackedIndexFile& file,
+                      const storage::LoadOptions& options,
+                      milvus::OpContext* context) {
+    auto components = OpenAvocetComponents(
+        file,
+        GetValueFromConfig<int64_t>(options.params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1));
+    const auto runtime = ParseRuntimeParams(options.params);
+    const auto info =
+        co_await avocet::InspectInvertedIndexAsync(components, context);
+    const auto count = info.document_count;
+    const auto rows =
+        GetValueFromConfig<int64_t>(options.params, INDEX_NUM_ROWS_KEY);
+    if (!runtime.nested && rows && *rows > 0 && *rows != count)
+        ThrowInfo(DataFormatBroken,
+                  "inverted index count {} disagrees with metadata count {}",
+                  count,
+                  *rows);
+    ValidateAvocetBackendOptions(options.params);
+    const auto backend_options = AvocetProperties(options.params);
+    DispatchInvertedType<void>(runtime.value_type, [&]<typename T>() {
+        avocet::ValidateInvertedIndexBackend<
+            typename InvertedIndexStorage<T>::NativeKey>(info, backend_options);
+    });
+    co_return info;
+}
+
+// Open a stable Avocet handle; its component cache owns payload residency.
+template <typename T>
+folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
+LoadAvocetHandle(const storage::PackedIndexFile& file,
+                 storage::LoadOptions options,
+                 milvus::OpContext* parent) {
+    IndexLoadContext context(parent, 0);
+    context.ctx.cancellation_token = folly::cancellation_token_merge(
+        context.ctx.cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    const auto& token = context.ctx.cancellation_token;
+    storage::ThrowIfCancelled(token, "load Avocet index");
+    options.op_ctx = &context.ctx;
+    co_await InspectNativeMetadata(file, options, &context.ctx);
+    const auto runtime = ParseRuntimeParams(options.params);
+    auto components = OpenAvocetComponents(
+        file,
+        GetValueFromConfig<int64_t>(options.params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1));
+    const auto effective = ResolveLoadOptions(options);
+    std::shared_ptr<storage::LocalDirectory> directory;
+    avocet::LoadConfig config;
+    ValidateAvocetBackendOptions(options.params);
+    config.options = AvocetProperties(options.params);
+    config.local_file_io = MakeAvocetLocalFileIO(&context.ctx);
+    if (effective.mmap) {
+        directory = CreateInvertedIndexDirectory(effective.directory_parent);
+        config.backing = avocet::CacheBacking::LocalFile;
+        config.local_directory = directory->Path();
+    }
+    auto engine = co_await avocet::OpenInvertedIndexAsync<
+        typename InvertedIndexStorage<T>::NativeKey>(
+        std::move(components), std::move(config), &context.ctx);
+    auto result = std::make_unique<InvertedIndexStorage<T>>(
+        directory,
+        std::move(engine),
+        std::make_shared<const std::vector<size_t>>(),
+        runtime.value_type,
+        runtime.nested,
+        effective.mmap,
+        0,
+        0);
+    storage::ThrowIfCancelled(token, "publish Avocet handle");
+    co_return result;
+}
+
+// Reload only host sidecars; offsets are transient and the bitmaps are charged
+// to their own cache cell. The caller has already validated the document count.
+folly::coro::Task<std::unique_ptr<InvertedIndexData>>
+LoadAvocetData(const storage::PackedIndexFile& file,
+               storage::LoadOptions options,
+               milvus::OpContext* parent,
+               uint64_t count) {
+    IndexLoadContext context(parent, 0);
+    context.ctx.cancellation_token = folly::cancellation_token_merge(
+        context.ctx.cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    const auto& token = context.ctx.cancellation_token;
+    storage::ThrowIfCancelled(token, "load Avocet index");
+    options.op_ctx = &context.ctx;
+    const auto runtime = ParseRuntimeParams(options.params);
+    std::unique_ptr<InvertedIndexData> data;
+    {
+        auto null_offsets = std::vector<size_t>{};
+        if (file.Directory().HasEntry(INDEX_NULL_OFFSET)) {
+            const auto bytes =
+                file.Directory().At(INDEX_NULL_OFFSET).plaintext_size;
+            if (bytes % sizeof(size_t) != 0 ||
+                (!runtime.nested && bytes / sizeof(size_t) > count))
+                ThrowInfo(DataFormatBroken,
+                          "invalid Avocet null-offset byte size");
+            null_offsets.resize(bytes / sizeof(size_t));
+            co_await ReadAvocetSidecarAsync(
+                file, INDEX_NULL_OFFSET, null_offsets.data(), bytes, token);
+        }
+        data = std::make_unique<InvertedIndexData>(
+            count, null_offsets, runtime.value_type, runtime.nested);
+    }
+    IndexLoadPlan sidecars;
+    auto projection = PreparePackedJsonProjectedOpen(families::kInverted,
+                                                     file.Directory(),
+                                                     file.IndexMeta(),
+                                                     options,
+                                                     sidecars,
+                                                     count);
+    for (const auto& entry : sidecars.entries) {
+        const auto& target = std::get<storage::MemoryEntryTarget>(entry.target);
+        co_await ReadAvocetSidecarAsync(
+            file, entry.name, target.data, target.bytes, token);
+    }
+    data->json_exists = FinishPackedJsonExists(std::move(projection), count);
+    storage::ThrowIfCancelled(token, "publish Avocet host data");
+    co_return data;
+}
+
+// Host cache reloads inspect only the bounded header, never open an engine.
+folly::coro::Task<std::unique_ptr<InvertedIndexData>>
+LoadAvocetData(const storage::PackedIndexFile& file,
+               storage::LoadOptions options,
+               milvus::OpContext* parent) {
+    IndexLoadContext context(parent, 0);
+    context.ctx.cancellation_token = folly::cancellation_token_merge(
+        context.ctx.cancellation_token,
+        co_await folly::coro::co_current_cancellation_token);
+    const auto info =
+        co_await InspectNativeMetadata(file, options, &context.ctx);
+    co_return co_await LoadAvocetData(
+        file, std::move(options), &context.ctx, info.document_count);
+}
+
+// Complete loading retained for direct coroutine callers; production caches
+// use the same handle/data loaders with independent lifetimes.
+template <typename T>
+folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
+LoadAvocetStorage(const storage::PackedIndexFile& file,
+                  storage::LoadOptions options,
+                  milvus::OpContext* parent) {
+    auto result = co_await LoadAvocetHandle<T>(file, options, parent);
+    auto data =
+        co_await LoadAvocetData(file, options, parent, result->data_.count_);
+    result->data_ = std::move(*data);
+    co_return result;
 }
 
 }  // namespace
@@ -600,9 +783,36 @@ InvertedIndexLoader::Create(OpenedIndexSource source,
     auto loader = std::unique_ptr<InvertedIndexLoader>(
         new InvertedIndexLoader(std::move(source), std::move(options)));
     (void)DeriveCaps(loader->options_.params);
+    const auto version =
+        GetValueFromConfig<int64_t>(loader->options_.params,
+                                    SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    if (version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        const auto* packed = std::get_if<PackedIndexSource>(&*loader->source_);
+        if (!packed ||
+            !std::holds_alternative<std::shared_ptr<storage::PackedIndexFile>>(
+                packed->reader))
+            ThrowInfo(DataFormatBroken,
+                      "scalar version requires an Avocet packed source");
+    }
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
         (void)ReadPersistedEntries(*legacy->source);
+        for (const auto* name :
+             {INDEX_NULL_OFFSET, INDEX_NON_EXIST_OFFSET_FILE_NAME}) {
+            if (!legacy->source->HasEntry(name))
+                continue;
+            const auto bytes = co_await legacy->source->EntrySizeAsync(
+                name, legacy->use_async);
+            if (bytes < 0 || bytes > std::numeric_limits<int64_t>::max() -
+                                         loader->legacy_sidecar_bytes_) {
+                ThrowInfo(DataFormatBroken,
+                          "inverted sidecar sizes exceed resource domain");
+            }
+            loader->legacy_sidecar_bytes_ += bytes;
+            if (std::string_view(name) == INDEX_NULL_OFFSET)
+                loader->legacy_has_nulls_ = bytes != 0;
+        }
     } else if (const auto* packed =
                    std::get_if<PackedIndexSource>(&*loader->source_)) {
         const auto runtime = ParseRuntimeParams(loader->options_.params);
@@ -644,28 +854,395 @@ InvertedIndexLoader::LoadTyped(milvus::OpContext* context,
                                  runtime.value_type,
                                  count};
     const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
-    const bool use_async =
-        legacy ? legacy->use_async
-               : std::holds_alternative<
-                     std::shared_ptr<storage::AsyncIndexEntryReader>>(
-                     std::get<PackedIndexSource>(*source_).reader);
-    auto source = std::move(*source_);
+    if (legacy) {
+        return LoadLegacySplit<T>(context, cache, metadata);
+    }
+    if (const auto* packed = std::get_if<PackedIndexSource>(&*source_);
+        packed &&
+        !std::holds_alternative<std::shared_ptr<storage::PackedIndexFile>>(
+            packed->reader)) {
+        return LoadPackedSplit<T>(context, cache, metadata);
+    }
+    auto cache_config = cache;
+    auto data_config = cache;
+    auto native_file = std::get<std::shared_ptr<storage::PackedIndexFile>>(
+        std::get<PackedIndexSource>(*source_).reader);
+    // Divide the existing host budget: stable handle metadata is resident,
+    // while bitmaps and offset scratch belong to the evictable data cell.
+    cache_config.meta.support_eviction = false;
+    const auto handle_bytes = std::min<int64_t>(
+        cache.loaded_usage.memory_bytes,
+        kScalarIndexFixedResidentBytes - sizeof(InvertedIndexData));
+    cache_config.loaded_usage = {handle_bytes, 0};
+    cache_config.loading_overhead = {};
+    cache_config.shared_loading_overhead = {};
+    data_config.key += ".host";
+    data_config.loaded_usage.memory_bytes -= handle_bytes;
+    int64_t sidecar_bytes = 0;
+    for (const auto* name :
+         {INDEX_NULL_OFFSET, INDEX_NON_EXIST_OFFSET_FILE_NAME}) {
+        if (native_file->Directory().HasEntry(name))
+            sidecar_bytes += std::min<uint64_t>(
+                std::max<int64_t>(0, cache.storage_bytes - sidecar_bytes),
+                native_file->Directory().At(name).plaintext_size);
+    }
+    data_config.storage_bytes = sidecar_bytes;
+    cache_config.storage_bytes -= sidecar_bytes;
     source_.reset();
-    auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
-        return LoadStorage<T>(source, options, ctx);
+    auto load = [file = native_file, options = options_](OpContext* ctx) {
+        return LoadAvocetHandle<T>(*file, options, ctx);
     };
     auto slot =
         cachinglayer::Manager::GetInstance()
             .CreateCacheSlot<InvertedIndexStorage<T>>(
                 std::make_unique<
                     SingleCellIndexStorageTranslator<InvertedIndexStorage<T>>>(
-                    cache, use_async, std::move(load)),
+                    std::move(cache_config), false, std::move(load)),
                 context);
-    auto index = std::make_shared<InvertedIndex<T>>(std::move(slot), metadata);
+    auto load_data = [file = std::move(native_file),
+                      options = options_](OpContext* ctx) {
+        return LoadAvocetData(*file, options, ctx);
+    };
+    auto data_slot =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<InvertedIndexData>(
+            std::make_unique<
+                SingleCellIndexStorageTranslator<InvertedIndexData>>(
+                std::move(data_config), false, std::move(load_data)),
+            context);
+    auto index = std::make_shared<InvertedIndex<T>>(
+        std::move(slot), metadata, std::move(data_slot));
     if (auto spec = JsonProjectedSpec(options_.params, count)) {
         return JsonPathIndex::FromStorage(std::move(index), std::move(*spec));
     }
+    return index;
+}
+
+template <typename T>
+IndexPtr
+InvertedIndexLoader::LoadLegacySplit(milvus::OpContext* context,
+                                     const IndexCacheConfig& cache,
+                                     IndexMetadata metadata) {
+    using Resource = milvus::tantivy::TantivyReaderResource;
+    auto source = std::get<LegacyIndexSource>(std::move(*source_));
+    source_.reset();
+    auto reader_config = cache;
+    auto host_config = cache;
+    host_config.key += ".host";
+    const auto rows = metadata.count.value_or(0);
+    const bool json =
+        ReadDataTypeParam(options_.params, "field_type") == DataType::JSON;
+    const auto host_bytes = std::min<int64_t>(
+        cache.loaded_usage.memory_bytes,
+        InvertedHostBytes(
+            rows, legacy_has_nulls_ && !metadata.caps.nested, json));
+    host_config.loaded_usage = {host_bytes, 0};
+    reader_config.loaded_usage.memory_bytes -= host_bytes;
+    host_config.storage_bytes =
+        std::min(cache.storage_bytes, legacy_sidecar_bytes_);
+    reader_config.storage_bytes -= host_config.storage_bytes;
+
+    ShareLegacyIndexScratch(cache, reader_config, host_config);
+    auto load_reader = [source, options = options_](OpContext* ctx) mutable {
+        return RunLegacyLoad<std::unique_ptr<Resource>>(
+            source,
+            options,
+            [](storage::FileSource& files,
+               const storage::LoadOptions& opts,
+               bool async) -> folly::coro::Task<std::unique_ptr<Resource>> {
+                (void)PrepareJsonProjectedOpen(
+                    families::kInverted, files, opts);
+                const auto runtime = ParseRuntimeParams(opts.params);
+                const auto effective = ResolveLoadOptions(opts);
+                const auto entries = ReadPersistedEntries(files);
+                auto reader = co_await LoadReaderState(
+                    async, files, opts, runtime, entries, effective);
+                auto storage = MakeStorage<T>(
+                    reader,
+                    std::make_shared<const std::vector<size_t>>(),
+                    opts);
+                auto usage = storage->CellByteSize();
+                // Preserve the existing reader accounting, excluding the host object.
+                usage.memory_bytes -= sizeof(InvertedIndexData);
+                co_return std::make_unique<Resource>(
+                    reader.engine->CreateView(), usage);
+            },
+            ctx);
+    };
+    auto wrapper = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
+        std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+            std::move(reader_config), source.use_async, std::move(load_reader)),
+        context);
+    auto row_count = std::make_shared<TantivyRowCount>(wrapper);
+    auto estimate_host =
+        HostEstimator(row_count,
+                      host_config,
+                      legacy_has_nulls_ && !metadata.caps.nested,
+                      json);
+    auto load_host =
+        [source, options = options_, row_count](OpContext* ctx) mutable
+        -> folly::coro::Task<std::unique_ptr<InvertedIndexData>> {
+        // External admission may skip estimation; resolve before the source lock.
+        const auto count = co_await row_count->Get(ctx);
+        co_return co_await RunLegacyLoad<std::unique_ptr<InvertedIndexData>>(
+            source,
+            options,
+            [count](storage::FileSource& files,
+                    const storage::LoadOptions& opts,
+                    bool async)
+                -> folly::coro::Task<std::unique_ptr<InvertedIndexData>> {
+                auto projection =
+                    PrepareJsonProjectedOpen(families::kInverted, files, opts);
+                const auto runtime = ParseRuntimeParams(opts.params);
+                const auto effective = ResolveLoadOptions(opts);
+                auto nulls =
+                    co_await ReadNullOffsets(async,
+                                             opts,
+                                             files,
+                                             files.HasEntry(INDEX_NULL_OFFSET),
+                                             effective.directory_parent,
+                                             count,
+                                             runtime.nested);
+                auto data = std::make_unique<InvertedIndexData>(
+                    count, *nulls, runtime.value_type, runtime.nested);
+                nulls.reset();
+                data->json_exists = co_await LoadJsonExists(
+                    async, std::move(projection), files, count);
+                co_return data;
+            },
+            ctx);
+    };
+    auto host =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<InvertedIndexData>(
+            std::make_unique<
+                SingleCellIndexStorageTranslator<InvertedIndexData>>(
+                std::move(host_config),
+                source.use_async,
+                std::move(load_host),
+                std::move(estimate_host)),
+            context);
+    auto index =
+        std::make_shared<InvertedIndex<T>>(wrapper, std::move(host), metadata);
+    if (auto spec = JsonProjectedSpec(options_.params, metadata.count))
+        return JsonPathIndex::FromStorage(std::move(index), std::move(*spec));
+    return index;
+}
+
+// Keep the packed global stream group, dividing its work between the two cells.
+template <typename T>
+IndexPtr
+InvertedIndexLoader::LoadPackedSplit(milvus::OpContext* context,
+                                     const IndexCacheConfig& cache,
+                                     IndexMetadata metadata) {
+    using Resource = milvus::tantivy::TantivyReaderResource;
+    auto source = std::get<PackedIndexSource>(std::move(*source_));
+    source_.reset();
+    const bool async =
+        std::holds_alternative<std::shared_ptr<storage::AsyncIndexEntryReader>>(
+            source.reader);
+    const auto& directory = source.Directory();
+    const bool has_null = directory.HasEntry(INDEX_NULL_OFFSET);
+    const auto null_bytes =
+        has_null ? directory.At(INDEX_NULL_OFFSET).plaintext_size : uint64_t{0};
+    auto read_scratch = has_null
+                            ? EstimatePackedEntryReadScratch(
+                                  directory.At(INDEX_NULL_OFFSET), async, true)
+                                  .total_bytes
+                            : uint64_t{0};
+    const bool json =
+        ReadDataTypeParam(options_.params, "field_type") == DataType::JSON;
+    const auto non_exist_bytes =
+        json && directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)
+            ? directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size
+            : uint64_t{0};
+    if (non_exist_bytes != 0)
+        read_scratch = SaturatingAdd(
+            read_scratch,
+            EstimatePackedEntryReadScratch(
+                directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME), async, true)
+                .total_bytes);
+    auto reader_config = cache;
+    auto host_config = cache;
+    host_config.key += ".host";
+    const auto rows = metadata.count.value_or(0);
+    const auto host_bytes = std::min<int64_t>(
+        cache.loaded_usage.memory_bytes,
+        InvertedHostBytes(rows, has_null && !metadata.caps.nested, json));
+    host_config.loaded_usage = {host_bytes, 0};
+    reader_config.loaded_usage.memory_bytes -= host_bytes;
+    host_config.storage_bytes = std::min<uint64_t>(
+        cache.storage_bytes, SaturatingAdd(null_bytes, non_exist_bytes));
+    reader_config.storage_bytes -= host_config.storage_bytes;
+    host_config.shared_loading_overhead = {
+        static_cast<int64_t>(std::min<uint64_t>(
+            cache.shared_loading_overhead.memory_bytes, read_scratch)),
+        0};
+    reader_config.shared_loading_overhead.memory_bytes -=
+        host_config.shared_loading_overhead.memory_bytes;
+    const auto private_scratch = SaturatingAdd(
+        null_bytes,
+        read_scratch - host_config.shared_loading_overhead.memory_bytes);
+    host_config.loading_overhead = {
+        static_cast<int64_t>(std::min<uint64_t>(
+            cache.loading_overhead.memory_bytes, private_scratch)),
+        0};
+    reader_config.loading_overhead.memory_bytes -=
+        host_config.loading_overhead.memory_bytes;
+
+    // The whole-cell estimate includes non-exist offsets in resident memory.
+    // They survive only through host decoding, so move that allowance to scratch.
+    const auto projection_scratch = static_cast<int64_t>(std::min<uint64_t>(
+        std::min(reader_config.loaded_usage.memory_bytes,
+                 std::numeric_limits<int64_t>::max() -
+                     host_config.loading_overhead.memory_bytes),
+        non_exist_bytes));
+    reader_config.loaded_usage.memory_bytes -= projection_scratch;
+    host_config.loading_overhead.memory_bytes += projection_scratch;
+
+    if (metadata.caps.nested) {
+        // Nested offsets are parent rows; stage them without an element-count bound.
+        // Keep the original file peak, including mmap's sidecar resident allowance.
+        auto remaining = null_bytes;
+        auto move_file_budget = [&](int64_t& from, int64_t& to) {
+            const auto bytes = static_cast<int64_t>(std::min<uint64_t>(
+                remaining,
+                std::min(from, std::numeric_limits<int64_t>::max() - to)));
+            from -= bytes;
+            to += bytes;
+            remaining -= bytes;
+        };
+        move_file_budget(reader_config.loading_overhead.file_bytes,
+                         host_config.loading_overhead.file_bytes);
+        move_file_budget(reader_config.shared_loading_overhead.file_bytes,
+                         host_config.shared_loading_overhead.file_bytes);
+        move_file_budget(reader_config.loaded_usage.file_bytes,
+                         host_config.loading_overhead.file_bytes);
+    }
+
+    // Both plans validate the same immutable inventory before allocating targets.
+    auto plan = [](const storage::IndexEntryDirectory& entries,
+                   const nlohmann::json& meta,
+                   const storage::LoadOptions& opts,
+                   PackedDirectoryPart part,
+                   std::optional<size_t> count) {
+        auto state = std::make_shared<PackedInvertedState>();
+        IndexLoadPlan result;
+        result.load_context = state;
+        state->row_count = count;
+        state->runtime = ParseRuntimeParams(opts.params);
+        state->effective = ResolveLoadOptions(opts);
+        if (part == PackedDirectoryPart::Reader) {
+            state->projection = PreparePackedJsonProjectedMetadata(
+                kFamily, entries, meta, opts);
+            state->targets.directory =
+                CreateInvertedIndexDirectory(state->effective.directory_parent);
+        } else {
+            state->projection = PreparePackedJsonProjectedOpen(
+                kFamily, entries, meta, opts, result, count);
+        }
+        if (part == PackedDirectoryPart::Nulls && state->runtime.nested &&
+            entries.HasEntry(INDEX_NULL_OFFSET)) {
+            state->targets.null_directory =
+                CreateInvertedIndexDirectory(state->effective.directory_parent);
+        }
+        const std::array<std::string_view, 2> reserved{
+            INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME};
+        PlanPackedDirectory(entries,
+                            meta,
+                            reserved,
+                            false,
+                            state->effective.mmap,
+                            state->targets,
+                            result,
+                            state->runtime.nested ? std::nullopt : count,
+                            part);
+        return result;
+    };
+    auto load_reader = [source, options = options_, plan](
+                           OpContext* ctx) mutable {
+        PackedPlanFn reader_plan = [plan](const auto& entries,
+                                          const auto& meta,
+                                          const auto& opts) {
+            return plan(
+                entries, meta, opts, PackedDirectoryPart::Reader, std::nullopt);
+        };
+        PackedFinish<std::unique_ptr<Resource>> finish =
+            +[](IndexLoadPlan& targets,
+                const storage::LoadOptions& opts,
+                bool async) -> folly::coro::Task<std::unique_ptr<Resource>> {
+            auto reader =
+                co_await FinishPackedReaderState(targets, opts, async);
+            auto storage = MakeStorage<T>(
+                reader, std::make_shared<const std::vector<size_t>>(), opts);
+            auto usage = storage->CellByteSize();
+            usage.memory_bytes -= sizeof(InvertedIndexData);
+            co_return std::make_unique<Resource>(reader.engine->CreateView(),
+                                                 usage);
+        };
+        return RunPackedIndexLoad<std::unique_ptr<Resource>>(
+            source, options, std::move(reader_plan), std::move(finish), ctx);
+    };
+    auto wrapper = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
+        std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+            std::move(reader_config), async, std::move(load_reader)),
+        context);
+    auto row_count = std::make_shared<TantivyRowCount>(wrapper);
+    auto estimate_host = HostEstimator(
+        row_count, host_config, has_null && !metadata.caps.nested, json);
+    auto load_host =
+        [source, options = options_, plan, row_count](OpContext* ctx) mutable
+        -> folly::coro::Task<std::unique_ptr<InvertedIndexData>> {
+        const auto count = co_await row_count->Get(ctx);
+        PackedPlanFn host_plan = [plan, count](const auto& entries,
+                                               const auto& meta,
+                                               const auto& opts) {
+            return plan(entries, meta, opts, PackedDirectoryPart::Nulls, count);
+        };
+        PackedFinish<std::unique_ptr<InvertedIndexData>> finish =
+            +[](IndexLoadPlan& targets,
+                const storage::LoadOptions& opts,
+                bool async)
+            -> folly::coro::Task<std::unique_ptr<InvertedIndexData>> {
+            const auto& state =
+                std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
+                    targets.load_context);
+            const auto count = state->row_count.value();
+            std::shared_ptr<const std::vector<size_t>> nulls;
+            auto read_nulls = [&] {
+                nulls = FinishPackedNullOffsets(
+                    state->targets, count, state->runtime.nested);
+            };
+            if (async && state->targets.null_file) {
+                const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+                co_await storage::RunLocalFileIOAsync(read_nulls, priority);
+            } else {
+                read_nulls();
+            }
+            auto data =
+                std::make_unique<InvertedIndexData>(count,
+                                                    *nulls,
+                                                    state->runtime.value_type,
+                                                    state->runtime.nested);
+            data->json_exists =
+                FinishPackedJsonExists(std::move(state->projection), count);
+            co_return data;
+        };
+        co_return co_await RunPackedIndexLoad<
+            std::unique_ptr<InvertedIndexData>>(
+            source, options, std::move(host_plan), std::move(finish), ctx);
+    };
+    auto host =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<InvertedIndexData>(
+            std::make_unique<
+                SingleCellIndexStorageTranslator<InvertedIndexData>>(
+                std::move(host_config),
+                async,
+                std::move(load_host),
+                std::move(estimate_host)),
+            context);
+    auto index =
+        std::make_shared<InvertedIndex<T>>(wrapper, std::move(host), metadata);
+    if (auto spec = JsonProjectedSpec(options_.params, metadata.count))
+        return JsonPathIndex::FromStorage(std::move(index), std::move(*spec));
     return index;
 }
 
@@ -675,6 +1252,11 @@ InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
                                  const storage::LoadOptions& options,
                                  milvus::OpContext* context) {
     if (auto* packed = std::get_if<PackedIndexSource>(&source)) {
+        if (const auto* native =
+                std::get_if<std::shared_ptr<storage::PackedIndexFile>>(
+                    &packed->reader)) {
+            return LoadAvocetStorage<T>(**native, options, context);
+        }
         return RunPackedIndexLoad<std::unique_ptr<InvertedIndexStorage<T>>>(
             *packed, options, &PlanPacked, &FinishPackedStorage<T>, context);
     }
@@ -687,16 +1269,40 @@ InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kInverted, files, opts);
-            auto storage = MakeStorage<T>(
-                co_await LoadState(
-                    use_async, files, opts, ParseRuntimeParams(opts.params)),
-                opts);
-            storage->json_exists = co_await LoadJsonExists(
-                use_async, std::move(projection), files, storage->count_);
+            const auto params = ParseRuntimeParams(opts.params);
+            // Preserve option validation before inspecting the artifact inventory.
+            const auto effective = ResolveLoadOptions(opts);
+            const auto entries = ReadPersistedEntries(files);
+            std::unique_ptr<InvertedIndexStorage<T>> storage;
+            {
+                auto reader = co_await LoadReaderState(
+                    use_async, files, opts, params, entries, effective);
+                auto null_offsets = co_await ReadNullOffsets(
+                    use_async,
+                    opts,
+                    files,
+                    entries.has_null,
+                    effective.directory_parent,
+                    static_cast<size_t>(reader.engine->count()),
+                    params.nested);
+                storage = MakeStorage<T>(reader, std::move(null_offsets), opts);
+            }
+            storage->data_.json_exists = co_await LoadJsonExists(
+                use_async, std::move(projection), files, storage->data_.count_);
             co_return storage;
         },
         context);
 }
+
+// Direct storage-loading tests still exercise these compatibility paths.
+template folly::coro::Task<std::unique_ptr<InvertedIndexStorage<int64_t>>>
+InvertedIndexLoader::LoadStorage<int64_t>(OpenedIndexSource&,
+                                          const storage::LoadOptions&,
+                                          milvus::OpContext*);
+template folly::coro::Task<std::unique_ptr<InvertedIndexStorage<double>>>
+InvertedIndexLoader::LoadStorage<double>(OpenedIndexSource&,
+                                         const storage::LoadOptions&,
+                                         milvus::OpContext*);
 
 IndexPtr
 InvertedIndexLoader::Load(milvus::OpContext* context,

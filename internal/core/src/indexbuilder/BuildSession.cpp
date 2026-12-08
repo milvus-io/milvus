@@ -573,22 +573,36 @@ BuildSession::BuildFromSource() {
 }
 
 void
-BuildSession::LoadData() {
+BuildSession::LoadData(folly::CancellationToken cancellation_token) {
     AssertInfo(state_ == State::Ready,
                "index-build session cannot load input more than once");
     state_ = State::Failed;
-    materializer_ = Materialize();
+    build_context_.cancellation_token = std::move(cancellation_token);
+    CheckCancellation();
+    auto materializer = Materialize();
+    CheckCancellation();
+    materializer_ = std::move(materializer);
     state_ = State::Loaded;
 }
 
 void
-BuildSession::Build() {
+BuildSession::CheckCancellation() const {
+    if (build_context_.cancellation_token.isCancellationRequested()) {
+        ThrowInfo(FollyCancel, "index build cancelled");
+    }
+}
+
+void
+BuildSession::Build(folly::CancellationToken cancellation_token) {
     AssertInfo(state_ == State::Loaded,
                "index-build session requires prepared input");
+    build_context_.cancellation_token = std::move(cancellation_token);
     try {
+        CheckCancellation();
         if (materializer_) {
-            product_.emplace(
-                BuildProduct::FromArtifact(std::move(*materializer_).Build()));
+            auto artifact = std::move(*materializer_).Build();
+            CheckCancellation();
+            product_.emplace(BuildProduct::FromArtifact(std::move(artifact)));
         } else {
             product_.emplace(BuildProduct::SkippedEmpty());
         }
@@ -601,6 +615,7 @@ BuildSession::Build() {
         if (error.get_error_code() != DataIsEmpty) {
             throw;
         }
+        CheckCancellation();
         product_.emplace(BuildProduct::SkippedEmpty());
         state_ = State::SkippedEmpty;
     } catch (...) {
@@ -796,6 +811,7 @@ BuildSession::Materialize() {
                           req_.field_id.get());
             }
             while (missing_rows > 0) {
+                CheckCancellation();
                 const auto batch_rows = MissingBatchRows(
                     field_spec_.estimated_missing_row_bytes, missing_rows);
                 materializer.Add(
@@ -832,8 +848,10 @@ BuildSession::Materialize() {
                                        int64_t row_limit,
                                        const auto& consume,
                                        const auto& on_missing) {
+            CheckCancellation();
             int64_t decoded_rows = 0;
             const auto consume_batch = [&](FieldDataPtr batch) {
+                CheckCancellation();
                 AssertInfo(batch != nullptr,
                            "{} source produced a null field-data batch",
                            label);
@@ -1046,6 +1064,7 @@ BuildSession::Materialize() {
                 noop_missing);
             add_missing_rows(*materializer, req_.expected_rows - decoded_rows);
             for (auto& batch : batches) {
+                CheckCancellation();
                 materializer->Add(batch);
                 batch.reset();
             }
@@ -1125,7 +1144,8 @@ BuildSession::Materialize() {
                                                     req_.value_type,
                                                     req_.expected_rows,
                                                     req_.family,
-                                                    req_.params);
+                                                    req_.params,
+                                                    &build_context_);
         };
         auto materializer = make_materializer();
         ValidateInputSpec(materializer->InputSpec());
@@ -1172,7 +1192,9 @@ BuildSession::Publish() const {
         const bool is_index = req_.output.storage_namespace ==
                               storage::ArtifactStorageNamespace::Index;
         auto writer = manager.CreateIndexEntryWriterUnified(
-            req_.output.packed_file_name, is_index);
+            req_.output.packed_file_name,
+            is_index,
+            req_.output.encrypted_slice_bytes);
         if (writer == nullptr) {
             ThrowInfo(FileCreateFailed,
                       "failed to create V3 artifact writer for {}",

@@ -308,8 +308,10 @@ class FileManagerImpl : public milvus::FileManager {
     }
 
     std::unique_ptr<IndexEntryWriter>
-    CreateIndexEntryWriterUnified(const std::string& filename,
-                                  bool is_index_file = true) {
+    CreateIndexEntryWriterUnified(
+        const std::string& filename,
+        bool is_index_file = true,
+        size_t encrypted_slice_bytes = DEFAULT_INDEX_FILE_SLICE_SIZE) {
         if (plugin_context_) {
             auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
             if (cipher_plugin) {
@@ -323,7 +325,8 @@ class FileManagerImpl : public milvus::FileManager {
                     cipher_plugin,
                     plugin_context_->ez_id,
                     plugin_context_->collection_id,
-                    GetLocalTempDir());
+                    GetLocalTempDir(),
+                    encrypted_slice_bytes);
             }
         }
         return std::make_unique<IndexEntryDirectStreamWriter>(

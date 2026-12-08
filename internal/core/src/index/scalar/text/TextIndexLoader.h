@@ -66,10 +66,16 @@ class TextIndexLoader final : public IndexLoader {
     std::optional<OpenedIndexSource> source_;
     // Retained options never keep the Create caller's op_ctx.
     storage::LoadOptions options_;
+    int64_t legacy_null_bytes_{0};
 
     TextIndexLoader(OpenedIndexSource source, storage::LoadOptions options)
         : source_(std::move(source)), options_(std::move(options)) {
     }
+
+    IndexPtr
+    LoadTantivy(milvus::OpContext* context,
+                const IndexCacheConfig& cache,
+                IndexMetadata metadata);
 
     static folly::coro::Task<std::unique_ptr<TextIndexStorage>>
     LoadStorage(OpenedIndexSource& source,

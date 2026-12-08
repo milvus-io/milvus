@@ -88,6 +88,17 @@ class SegcoreConfig {
         interim_index_target_version_ = target_version;
     }
 
+    // Sealed local Text builds capture this scalar version at segment creation.
+    int64_t
+    get_local_text_index_version() const {
+        return local_text_index_version_;
+    }
+
+    void
+    set_local_text_index_version(int64_t version) {
+        local_text_index_version_ = version;
+    }
+
     void
     set_storage_v3_enabled(bool storage_v3_enabled) {
         this->storage_v3_enabled_ = storage_v3_enabled;
@@ -349,6 +360,7 @@ class SegcoreConfig {
     inline static std::string sparse_bm25_index_algo_;
     inline static bool enable_interim_segment_index_ = false;
     inline static int32_t interim_index_target_version_ = -1;
+    int64_t local_text_index_version_ = 2;
     inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;
     inline static int64_t nlist_ = 100;

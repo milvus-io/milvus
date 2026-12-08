@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
@@ -24,6 +25,9 @@
 #include "folly/ScopeGuard.h"
 #include "index/LoadResource.h"
 #include "index/Families.h"
+#include "index/contracts/Registry.h"
+#include "index/contracts/build/ScalarBuildInput.h"
+#include "segcore/indexing/TextMatchIndexLoader.h"
 #include "index/Meta.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
 #include "monitor/Monitor.h"
@@ -746,8 +750,12 @@ TEST(ScalarIndexV3ResourceTest,
             EXPECT_EQ(fs->sync_opens, async ? 0 : 1);
             EXPECT_EQ(fs->async_opens, async ? 1 : 0);
             ASSERT_NE(fs->input, nullptr);
-            EXPECT_EQ(fs->input->ReadAtCalls() == 0, async);
-            EXPECT_EQ(fs->input->AsyncReadCalls() > 0, async);
+            EXPECT_GT(fs->input->ReadAtCalls(), 0);
+            EXPECT_EQ(fs->input->AsyncReadCalls(), 0);
+            EXPECT_EQ(fs->input->IOExecutorReadAtCalls() > 0, async);
+            if (async)
+                EXPECT_EQ(fs->input->IOExecutorReadAtCalls(),
+                          fs->input->ReadAtCalls());
         }
     }
 }
@@ -1336,8 +1344,114 @@ TEST(ScalarIndexV3ResourceTest,
         EXPECT_EQ(fs->sync_opens, use_async ? 0 : 1);
         EXPECT_EQ(fs->async_opens, use_async ? 1 : 0);
         ASSERT_NE(fs->input, nullptr);
-        EXPECT_EQ(fs->input->ReadAtCalls() == 0, use_async);
-        EXPECT_EQ(fs->input->AsyncReadCalls() > 0, use_async);
+        EXPECT_GT(fs->input->ReadAtCalls(), 0);
+        EXPECT_EQ(fs->input->AsyncReadCalls(), 0);
+        EXPECT_EQ(fs->input->IOExecutorReadAtCalls() > 0, use_async);
+        if (use_async)
+            EXPECT_EQ(fs->input->IOExecutorReadAtCalls(),
+                      fs->input->ReadAtCalls());
     }
+}
+TEST(ScalarIndexV3ResourceTest, AvocetTranslatorsHonorPinnedReadMode) {
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds())
+        for (bool text : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << mode << text);
+            ResourceFixture fixture;
+            fixture.context.fieldDataMeta.field_schema.set_data_type(
+                proto::schema::DataType::VarChar);
+            Config params{{INDEX_TYPE, INVERTED_INDEX_TYPE},
+                          {FIELD_ID, 101},
+                          {"field_type", DataType::VARCHAR},
+                          {"value_type", DataType::VARCHAR},
+                          {"nested", false},
+                          {"field_name", "text"},
+                          {"analyzer_params", "{}"},
+                          {SCALAR_INDEX_ENGINE_VERSION, 6},
+                          {AVOCET_BUILD_MODE, mode},
+                          {INDEX_NUM_ROWS_KEY, 4}};
+            auto builder =
+                BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance()
+                    .Create(text ? families::kText : families::kInverted,
+                            params);
+            ASSERT_NE(builder, nullptr);
+            const std::string_view values[] = {
+                "red fox", "ignored", "blue", "red fox"};
+            const bool valid[] = {true, false, true, true};
+            const ScalarBuildBatch<std::string_view> batch{
+                values, ValidityView::FromExpanded(valid)};
+            auto artifact = std::move(*builder).Build({{&batch, 1}});
+            storage::MemFileManagerImpl manager(fixture.context);
+            const auto path = (text ? manager.GetRemoteTextLogPrefix()
+                                    : manager.GetRemoteIndexObjectPrefix()) +
+                              "/native-resource.v3";
+            {
+                auto writer =
+                    manager.CreateIndexEntryWriterUnified(path, !text);
+                artifact->Serialize(*writer);
+                writer->Finish();
+            }
+            const auto bytes = fixture.Size(path);
+            params[INDEX_FILES] = std::vector<std::string>{path};
+            auto fs =
+                std::make_shared<RecordingOpenFileSystem>(fixture.context.fs);
+            fixture.context.fs = fs;
+            std::optional<cachinglayer::LoadingResourceUsage> sync_estimate;
+            for (bool async : {false, true}) {
+                SCOPED_TRACE(async);
+                fixture.context.use_async_load = async;
+                fs->sync_opens = fs->async_opens = 0;
+                cachinglayer::LoadingResourceUsage estimate;
+                if (text) {
+                    segcore::TextMatchIndexLoader loader(
+                        {false,
+                         3,
+                         101,
+                         "{}",
+                         static_cast<int64_t>(bytes),
+                         4,
+                         "disable",
+                         ""},
+                        fixture.context,
+                        params);
+                    estimate = loader.EstimatedResources();
+                } else {
+                    segcore::LoadIndexInfo info{};
+                    info.collection_id = 1;
+                    info.partition_id = 2;
+                    info.segment_id = 3;
+                    info.field_id = 101;
+                    info.field_type = DataType::VARCHAR;
+                    info.element_type = DataType::NONE;
+                    info.index_engine_version = 6;
+                    info.index_params = {{INDEX_TYPE, INVERTED_INDEX_TYPE},
+                                         {SCALAR_INDEX_ENGINE_VERSION, "6"}};
+                    info.index_files = {path};
+                    info.index_size = bytes;
+                    info.num_rows = 4;
+                    info.warmup_policy = "disable";
+                    segcore::SealedIndexLoader loader(
+                        &info, tracer::TraceContext{}, fixture.context, params);
+                    estimate = loader.EstimatedResources();
+                }
+                EXPECT_GE(estimate.resident.memory_bytes,
+                          kScalarIndexFixedResidentBytes + 8);
+                if (!async)
+                    sync_estimate = estimate;
+                else {
+                    EXPECT_EQ(estimate.resident, sync_estimate->resident);
+                    EXPECT_EQ(estimate.private_overhead,
+                              sync_estimate->private_overhead);
+                    EXPECT_EQ(estimate.shared_overhead,
+                              sync_estimate->shared_overhead);
+                }
+                EXPECT_EQ(fs->sync_opens, async ? 0 : 1);
+                EXPECT_EQ(fs->async_opens, async ? 1 : 0);
+                ASSERT_NE(fs->input, nullptr);
+                EXPECT_GT(fs->input->ReadAtCalls(), 0);
+                EXPECT_EQ(fs->input->AsyncReadCalls(), 0);
+                EXPECT_EQ(fs->input->IOExecutorReadAtCalls(),
+                          async ? fs->input->ReadAtCalls() : 0);
+            }
+        }
 }
 }  // namespace milvus::index

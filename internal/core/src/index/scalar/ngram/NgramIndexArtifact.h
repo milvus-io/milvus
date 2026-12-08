@@ -18,15 +18,16 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "storage/artifact/Artifact.h"
+#include "avocet/inverted_index.h"
 #include "storage/artifact/FileSink.h"
 
-// The ARTIFACT of the ngram family. Like the other tantivy families it is
-// file-shaped; the one extra thing it persists is the average row size that the
-// reader's cost policy needs.
+// Owns the completed NGRAM build. The host writer publishes its components;
+// native mode, gram bounds and row-size metadata are fixed at build time.
 
 namespace milvus::storage {
 class LocalDirectory;
@@ -40,6 +41,16 @@ CreateNgramIndexDirectory(const std::string& parent);
 class NgramIndexArtifact final : public storage::Artifact {
  public:
     NgramIndexArtifact(std::shared_ptr<storage::LocalDirectory> directory,
+                       std::vector<size_t> null_offsets,
+                       size_t avg_row_size);
+
+    struct NativeBuild {
+        avocet::IndexBuildResult result;
+        int64_t scalar_version;
+        uintptr_t min_gram;
+        uintptr_t max_gram;
+    };
+    NgramIndexArtifact(NativeBuild native,
                        std::vector<size_t> null_offsets,
                        size_t avg_row_size);
 
@@ -57,6 +68,7 @@ class NgramIndexArtifact final : public storage::Artifact {
     SerializeImpl(Output& sink) const;
 
     std::shared_ptr<storage::LocalDirectory> directory_;
+    std::optional<NativeBuild> native_;
     std::vector<size_t> null_offsets_;
     size_t avg_row_size_{0};
 };

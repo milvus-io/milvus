@@ -507,19 +507,20 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 		attempt := &StatsTaskInfo{}
 		mgr.LoadOrStoreStatsTask(clusterID, taskID, attempt)
 		req := &workerpb.CreateStatsRequest{
-			EnableManifestDelta: enableDelta,
-			ClusterID:           clusterID,
-			TaskID:              taskID,
-			CollectionID:        1,
-			PartitionID:         2,
-			SegmentID:           103,
-			TargetSegmentID:     103,
-			TaskVersion:         1,
-			NumRows:             10,
-			StorageVersion:      storage.StorageV3,
-			SubJobType:          sub,
-			ManifestPath:        baseManifest,
-			StorageConfig:       cfg,
+			EnableManifestDelta:       enableDelta,
+			CurrentScalarIndexVersion: common.MaximumScalarIndexEngineVersion + 1,
+			ClusterID:                 clusterID,
+			TaskID:                    taskID,
+			CollectionID:              1,
+			PartitionID:               2,
+			SegmentID:                 103,
+			TargetSegmentID:           103,
+			TaskVersion:               1,
+			NumRows:                   10,
+			StorageVersion:            storage.StorageV3,
+			SubJobType:                sub,
+			ManifestPath:              baseManifest,
+			StorageConfig:             cfg,
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{
 					FieldID:    fieldID,
@@ -534,7 +535,8 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 		st.manifestPath = baseManifest
 
 		buildMock := mockey.Mock(indexcgowrapper.CreateIndex).To(
-			func(_ context.Context, _ *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+			func(_ context.Context, build *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+				require.Equal(t, common.MaximumScalarIndexEngineVersion, build.GetCurrentScalarIndexVersion())
 				return manifestStatsTextIndex{}, nil
 			}).Build()
 		defer buildMock.UnPatch()
@@ -556,12 +558,14 @@ func TestStandaloneTextIndexJobNegotiatesManifestCommit(t *testing.T) {
 		info := mgr.GetStatsTaskInfo(clusterID, taskID)
 		require.Equal(t, baseManifest, info.BaseManifest)
 		require.NotEmpty(t, info.TextStatsLogs[fieldID].GetFiles())
+		require.Equal(t, common.MaximumScalarIndexEngineVersion, info.TextStatsLogs[fieldID].GetCurrentScalarIndexVersion())
 		stats, _, err := packed.NewStatsResolver(info.Manifest, cfg).WithJSONKeyStats(info.JSONKeyStatsLogs).TextAndJSONIndexStats()
 		require.NoError(t, err)
 		if !enableDelta || sub == indexpb.StatsSubJob_Sort {
 			require.NotEqual(t, baseManifest, info.Manifest)
 			require.NotNil(t, stats[fieldID], "worker must commit stats for legacy requests and Sort")
 			require.Equal(t, taskID, stats[fieldID].GetBuildID())
+			require.Equal(t, common.MaximumScalarIndexEngineVersion, stats[fieldID].GetCurrentScalarIndexVersion())
 			require.NotEmpty(t, stats[fieldID].GetFiles())
 		} else {
 			require.Equal(t, baseManifest, info.Manifest)

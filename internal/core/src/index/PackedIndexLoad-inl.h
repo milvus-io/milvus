@@ -62,6 +62,9 @@ RunPackedIndexLoad(PackedIndexSource& source,
         co_await folly::coro::co_current_cancellation_token;
     const auto token =
         folly::cancellation_token_merge(operation_token, caller_token);
+    storage::ThrowIfCancelled(token, "wait for packed index source");
+    auto lock = co_await source.load_mutex->co_scoped_lock();
+    storage::ThrowIfCancelled(token, "load packed index source");
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(
                 &source.reader)) {

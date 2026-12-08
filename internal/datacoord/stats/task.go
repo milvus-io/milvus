@@ -834,7 +834,7 @@ func (st *StatsTask) commitTextIndexStats(ctx context.Context, result *workerpb.
 				// Pin current_scalar_index_version to the value the worker actually
 				// built the index with (echoed per entry), not a fresh resolve which
 				// could drift from the shipped index.
-				Stats: packed.TextIndexStatEntries(textStats, pinnedScalarIndexVersion(textStats)),
+				Stats: packed.TextIndexStatEntries(textStats),
 			},
 		},
 		CatalogMutation: meta.SegmentCatalogMutation{TextStats: textStats},
@@ -910,15 +910,6 @@ func statsAlreadyCommitted[T any](existing, incoming map[int64]T, buildID func(T
 		}
 	}
 	return true
-}
-
-// pinnedScalarIndexVersion returns the current_scalar_index_version the worker
-// built the text index with, echoed identically on every entry.
-func pinnedScalarIndexVersion(textStats map[int64]*datapb.TextIndexStats) int32 {
-	for _, ts := range textStats {
-		return ts.GetCurrentScalarIndexVersion()
-	}
-	return 0
 }
 
 // jsonKeyStatEntriesForManifest rebuilds JSON key StatEntries with absolute file

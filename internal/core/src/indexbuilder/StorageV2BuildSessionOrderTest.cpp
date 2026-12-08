@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include <gtest/gtest.h>
 
 #include <arrow/api.h>
@@ -20,10 +21,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <numeric>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -31,12 +39,18 @@
 
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/PackedIndexLoad.h"
+#include "indexbuilder/index_c.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
+#include "folly/ScopeGuard.h"
 #include "knowhere/comp/index_param.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/metadata.h"
+#include "milvus-storage/format/parquet/file_reader.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/MemFileManagerImpl.h"
+#include "storage/test_utils/TrackingFileSystem.h"
+#include "segcore/segment_c.h"
 
 namespace milvus::indexbuilder::test {
 namespace {
@@ -70,7 +84,8 @@ class StorageV2BuildSessionOrderTest : public SourceBuildTest {
     WriteColumn(const PreparedBuild& prepared,
                 int64_t field_id,
                 int64_t log_id,
-                const std::shared_ptr<arrow::Array>& values) const {
+                const std::shared_ptr<arrow::Array>& values,
+                int64_t rows_per_group = 0) const {
         const auto& fs = prepared.file_manager_context.fs;
         ASSERT_TRUE(
             fs->CreateDir(directory_->Path() + "/" + std::to_string(field_id))
@@ -88,16 +103,24 @@ class StorageV2BuildSessionOrderTest : public SourceBuildTest {
             *schema, arrow::default_memory_pool(), sink);
         ASSERT_TRUE(writer_result.ok()) << writer_result.status().ToString();
         auto writer = std::move(writer_result).ValueOrDie();
-        ASSERT_TRUE(writer->NewBufferedRowGroup().ok());
-        ASSERT_TRUE(writer
-                        ->WriteRecordBatch(*arrow::RecordBatch::Make(
-                            schema, values->length(), {values}))
-                        .ok());
         milvus_storage::GroupFieldIDList groups;
         groups.AddFieldIDList(milvus_storage::FieldIDList({field_id}));
         milvus_storage::RowGroupMetadataVector row_groups;
-        row_groups.Add(milvus_storage::RowGroupMetadata(
-            values->length() * 16, values->length(), 0));
+        if (rows_per_group == 0)
+            rows_per_group = values->length();
+        ASSERT_GT(rows_per_group, 0);
+        for (int64_t offset = 0; offset < values->length();
+             offset += rows_per_group) {
+            const auto rows =
+                std::min(rows_per_group, values->length() - offset);
+            ASSERT_TRUE(writer->NewBufferedRowGroup().ok());
+            ASSERT_TRUE(writer
+                            ->WriteRecordBatch(*arrow::RecordBatch::Make(
+                                schema, rows, {values->Slice(offset, rows)}))
+                            .ok());
+            row_groups.Add(
+                milvus_storage::RowGroupMetadata(rows * 16, rows, offset));
+        }
         ASSERT_TRUE(
             writer
                 ->AddKeyValueMetadata(arrow::key_value_metadata(
@@ -122,6 +145,235 @@ class StorageV2BuildSessionOrderTest : public SourceBuildTest {
         ASSERT_NO_FATAL_FAILURE(WriteColumn(prepared, field_id, log_id, array));
     }
 };
+
+class StorageV2NativeCancellationTest
+    : public StorageV2BuildSessionOrderTest,
+      public testing::WithParamInterface<std::tuple<const char*, bool>> {
+ protected:
+    // Load through the actual C status boundary when requested, retaining its code.
+    void
+    Load(BuildSession& session,
+         const folly::CancellationToken& token,
+         CLoadCancellationSource source) const {
+        if (!std::get<1>(GetParam())) {
+            session.LoadData(token);
+            return;
+        }
+        const auto status = LoadIndexDataWithCancellation(&session, source);
+        const auto release = folly::makeGuard([&] {
+            if (status.error_code != Success)
+                std::free(const_cast<char*>(status.error_msg));
+        });
+        if (status.error_code != Success)
+            throw SegcoreError(static_cast<ErrorCode>(status.error_code),
+                               status.error_msg);
+    }
+
+    // Capture names and sizes, so a failed load cannot silently publish files.
+    auto
+    Files() const {
+        std::vector<std::pair<std::string, uintmax_t>> files;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(directory_->Path()))
+            if (entry.is_regular_file())
+                files.emplace_back(entry.path().string(), entry.file_size());
+        std::sort(files.begin(), files.end());
+        return files;
+    }
+
+    void
+    CheckCancellation(bool before_read) {
+        constexpr int64_t rows = 1024;
+        auto prepared =
+            Prepare(DataType::INT64,
+                    DataType::NONE,
+                    false,
+                    index::INVERTED_INDEX_TYPE,
+                    rows,
+                    1,
+                    {{index::AVOCET_BUILD_MODE, std::get<0>(GetParam())}},
+                    6);
+        arrow::Int64Builder builder;
+        for (int64_t row = 0; row < rows; ++row)
+            ASSERT_TRUE(builder.Append(row).ok());
+        std::shared_ptr<arrow::Array> values;
+        ASSERT_TRUE(builder.Finish(&values).ok());
+        ASSERT_NO_FATAL_FAILURE(
+            WriteColumn(prepared, 100, 2, values, rows / 4));
+        prepared.request.source = StorageV2BuildSource{{{Path(100, 2)}}};
+        auto staging =
+            storage::LocalDirectory::CreateOwned(directory_->Path(),
+                                                 "cancel-stage-XXXXXX",
+                                                 "StorageV2 cancellation");
+        prepared.request.staging_parent = staging->Path();
+        prepared.request.params["local_dir"] = staging->Path();
+
+        // Two worker blocks, each containing two physical row groups.
+        const auto previous_slice =
+            FILE_SLICE_SIZE.exchange(DEFAULT_FIELD_MAX_MEMORY_LIMIT / 2);
+        const auto restore_slice =
+            folly::makeGuard([&] { FILE_SLICE_SIZE.store(previous_slice); });
+        auto metadata_reader = milvus_storage::FileRowGroupReader::Make(
+            prepared.file_manager_context.fs, Path(100, 2));
+        ASSERT_TRUE(metadata_reader.ok());
+        const auto metadata =
+            (*metadata_reader)->file_metadata()->GetParquetMetadata();
+        ASSERT_EQ(metadata->num_row_groups(), 4);
+        std::array<int64_t, 2> offsets;
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            const auto column = metadata->RowGroup(i * 2)->ColumnChunk(0);
+            offsets[i] = column->has_dictionary_page()
+                             ? column->dictionary_page_offset()
+                             : column->data_page_offset();
+        }
+        ASSERT_TRUE((*metadata_reader)->Close().ok());
+        const auto original_fs = prepared.file_manager_context.fs;
+        auto workers = std::make_shared<storage::test::WorkerReadState>();
+        prepared.file_manager_context.fs =
+            std::make_shared<storage::test::TrackingFileSystem>(original_fs,
+                                                                workers);
+        const auto before_files = Files();
+        BuildSession session(prepared.request, prepared.file_manager_context);
+        folly::CancellationSource cancellation;
+        const auto c_source = NewLoadCancellationSource();
+        const auto release_source =
+            folly::makeGuard([&] { ReleaseLoadCancellationSource(c_source); });
+        const auto cancel = [&] {
+            cancellation.requestCancellation();
+            CancelLoadCancellationSource(c_source);
+        };
+        const auto expect_cancelled = [&](auto&& operation) {
+            try {
+                operation();
+                ADD_FAILURE() << "cancelled StorageV2 load succeeded";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), FollyCancel);
+            }
+        };
+        if (before_read) {
+            // Count every open as a worker open in this synchronous call.
+            workers->caller = std::thread::id{};
+            cancel();
+            expect_cancelled(
+                [&] { Load(session, cancellation.getToken(), c_source); });
+            EXPECT_EQ(workers->opened.load(), 0);
+        } else {
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::array<bool, 2> entered{};
+            std::array<bool, 2> release{};
+            workers->before_read = [&](int64_t position, int64_t) {
+                const auto found =
+                    std::find(offsets.begin(), offsets.end(), position);
+                if (found == offsets.end())
+                    return arrow::Status::OK();
+                std::unique_lock lock(mutex);
+                const auto block = found - offsets.begin();
+                entered[block] = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return release[block]; });
+                return arrow::Status::OK();
+            };
+            auto pending = std::async(std::launch::async, [&] {
+                workers->caller = std::this_thread::get_id();
+                Load(session, cancellation.getToken(), c_source);
+            });
+            // Drain even when a fatal test assertion returns early.
+            const auto drain = folly::makeGuard([&] {
+                {
+                    const std::lock_guard lock(mutex);
+                    release.fill(true);
+                    cv.notify_all();
+                }
+                if (pending.valid())
+                    pending.wait();
+            });
+            {
+                std::unique_lock lock(mutex);
+                ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+                    return entered[0] && entered[1];
+                }));
+            }
+            EXPECT_EQ(workers->active.load(), 2);
+            cancel();
+            {
+                const std::lock_guard lock(mutex);
+                release[0] = true;
+                cv.notify_all();
+            }
+            // The first block can now reach the cancelled consumer while the
+            // second still owns its file. Cancellation must drain that sibling.
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (workers->active.load() == 2 &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            EXPECT_EQ(workers->active.load(), 1);
+            EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+                      std::future_status::timeout);
+            {
+                const std::lock_guard lock(mutex);
+                release.fill(true);
+                cv.notify_all();
+            }
+            expect_cancelled([&] { pending.get(); });
+            EXPECT_EQ(workers->opened.load(), 2);
+        }
+        EXPECT_EQ(workers->active.load(), 0);
+        EXPECT_THROW(session.LoadData(), SegcoreError);
+        EXPECT_THROW(session.TryReserveBuild(), SegcoreError);
+        EXPECT_THROW(session.Build(), SegcoreError);
+        EXPECT_THROW(session.Publish(), SegcoreError);
+        EXPECT_EQ(Files(), before_files);
+        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+
+        // Recreate the one-shot session, then verify the actual published native index.
+        prepared.file_manager_context.fs = original_fs;
+        const auto stats = Publish(prepared);
+        ASSERT_EQ(stats.Files().size(), 1);
+        const auto source = index::InspectPackedIndexFile(
+            {stats.Files()[0].file_name},
+            prepared.file_manager_context,
+            prepared.request.output.storage_namespace,
+            nullptr,
+            6);
+        EXPECT_EQ(source.Metadata().at("inverted_engine"), "avocet");
+        EXPECT_EQ(source.Metadata().at(index::SCALAR_INDEX_ENGINE_VERSION), 6);
+        for (const bool mmap : {false, true}) {
+            const auto reader = Open(prepared, stats, mmap);
+            const auto* predicate =
+                dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(
+                    reader.get());
+            ASSERT_NE(predicate, nullptr);
+            for (int64_t row = 0; row < rows; ++row) {
+                const auto hits = predicate->In(1, &row);
+                ASSERT_EQ(hits.size(), rows);
+                ASSERT_EQ(hits.count(), 1);
+                ASSERT_TRUE(hits[row]);
+            }
+        }
+        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+    }
+};
+
+TEST_P(StorageV2NativeCancellationTest, PrecancelDoesNotOpenParquet) {
+    CheckCancellation(true);
+}
+
+TEST_P(StorageV2NativeCancellationTest, InflightDrainsAndRebuilds) {
+    CheckCancellation(false);
+}
+
+INSTANTIATE_TEST_SUITE_P(Avocet,
+                         StorageV2NativeCancellationTest,
+                         testing::Combine(
+                             ::testing::ValuesIn(
+                                 milvus::index::test::AvocetTestBackendIds()),
+                             testing::Bool()),
+                         [](const auto& info) {
+                             return std::string(std::get<0>(info.param)) +
+                                    (std::get<1>(info.param) ? "Capi" : "Cpp");
+                         });
 
 TEST_F(StorageV2BuildSessionOrderTest, BothReadersSortNumericBinlogIds) {
     const auto prepared = Prepare(

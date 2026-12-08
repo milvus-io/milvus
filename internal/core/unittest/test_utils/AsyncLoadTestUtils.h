@@ -16,6 +16,7 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 #include <arrow/util/future.h>
+#include <arrow/util/thread_pool.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -108,6 +109,8 @@ class AsyncTrackingRandomAccessFile : public arrow::io::RandomAccessFile {
     arrow::Result<int64_t>
     ReadAt(int64_t position, int64_t nbytes, void* out) override {
         read_at_calls_.fetch_add(1);
+        if (io_context().executor()->OwnsThisThread())
+            io_executor_read_at_calls_.fetch_add(1);
         return CopyRange(position, nbytes, out);
     }
 
@@ -141,8 +144,15 @@ class AsyncTrackingRandomAccessFile : public arrow::io::RandomAccessFile {
         return async_read_calls_.load();
     }
 
+    // Distinguish scheduled fallback reads from blocking the caller on ReadAt.
+    size_t
+    IOExecutorReadAtCalls() const {
+        return io_executor_read_at_calls_.load();
+    }
+
     void
     ResetCounters() {
+        io_executor_read_at_calls_.store(0);
         read_at_calls_.store(0);
         async_read_calls_.store(0);
     }
@@ -193,6 +203,7 @@ class AsyncTrackingRandomAccessFile : public arrow::io::RandomAccessFile {
     int64_t position_{0};
     std::atomic<size_t> size_calls_{0};
     std::atomic<size_t> read_at_calls_{0};
+    std::atomic<size_t> io_executor_read_at_calls_{0};
     std::atomic<size_t> async_read_calls_{0};
     bool closed_{false};
 };

@@ -32,6 +32,7 @@
 
 namespace milvus::storage {
 class V1RemoteSource;
+struct EntryMeta;
 }
 
 namespace milvus::index {
@@ -71,6 +72,17 @@ struct ScalarIndexLoadResources {
     cachinglayer::ResourceUsage shared_overhead;
 };
 
+// Bounded packed read scratch, in bytes: total work and largest admitted task.
+// Used by both whole-index admission and reader/sidecar budget partitioning.
+struct PackedEntryReadScratch {
+    uint64_t total_bytes;
+    uint64_t max_task_bytes;
+};
+PackedEntryReadScratch
+EstimatePackedEntryReadScratch(const storage::EntryMeta& entry,
+                               bool use_async_load,
+                               bool may_write_files);
+
 // Borrow an opened legacy source so inspection can be reused by its first load.
 // The caller binds token/priority and keeps the source alive through the task.
 folly::coro::Task<LoadResourceRequest>
@@ -105,8 +117,12 @@ ScalarIndexFileLoadResource(
 
 /**
  * @brief Estimate packed scalar loading resources from inspected metadata.
- * @param source Borrowed directory and metadata; this calculation performs no I/O.
+ * @param source Borrowed source. Native Avocet reads a bounded format header;
+ * legacy estimates use only the already-inspected directory and metadata.
  * @param use_async_load Pinned loading mode used by the caller.
+ * @param op_ctx Borrowed during native header inspection; never retained.
+ * @note Native results reserve only the outer host storage. The engine admits
+ * its own component pages, cache metadata and loading scratch separately.
  */
 ScalarIndexLoadResources
 PackedScalarIndexLoadResource(
@@ -117,6 +133,20 @@ PackedScalarIndexLoadResource(
     int64_t num_rows,
     const std::vector<std::string>& index_files,
     const PackedIndexSource& source,
-    bool use_async_load);
+    bool use_async_load,
+    milvus::OpContext* op_ctx = nullptr);
+
+// Await native header inspection on the caller's executor. All referenced inputs
+// and op_ctx are borrowed until task completion; legacy estimates perform no IO.
+folly::coro::Task<ScalarIndexLoadResources>
+PackedScalarIndexLoadResourceAsync(
+    DataType field_type,
+    uint64_t index_size,
+    const std::map<std::string, std::string>& index_params,
+    bool mmap_enable,
+    int64_t num_rows,
+    const std::vector<std::string>& index_files,
+    const PackedIndexSource& source,
+    milvus::OpContext* op_ctx = nullptr);
 
 }  // namespace milvus::index

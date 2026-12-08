@@ -19,12 +19,17 @@
 #include <cstddef>
 #include <optional>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "common/EasyAssert.h"
 #include "nlohmann/json.hpp"
+
+namespace milvus {
+class OutputStream;
+}
 
 namespace milvus::storage {
 
@@ -57,6 +62,15 @@ class IndexEntryWriter {
     WriteEntry(const std::string& name, const void* data, size_t size) = 0;
     virtual void
     WriteEntry(const std::string& name, int fd, size_t size) = 0;
+    // Produce one contiguous entry synchronously. The borrowed stream's Tell()
+    // is entry-relative; do not close or retain it. The writer owns CRC/layout.
+    // After a producer or output failure, discard the writer and its output.
+    virtual void
+    WriteEntryStream(
+        const std::string& name,
+        const std::function<void(milvus::OutputStream&)>& produce) {
+        ThrowInfo(Unsupported, "index writer does not support entry producers");
+    }
     template <typename T>
     void
     PutMeta(const std::string& key, T&& value) {

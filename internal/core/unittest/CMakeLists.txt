@@ -96,6 +96,8 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/FieldIndexCapabilityTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/SealedIndexLoaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/TextMatchIndexLoaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/SegmentTextMatchTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/SegmentTextFieldLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LegacyIndexLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildInputMaterializerTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/MaterializerArrayTest.cpp
@@ -149,6 +151,11 @@ set(INDEX_TEST_SUPPORT_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/TestArtifactIO.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/TextAndCandidateDataSets.cpp
         )
+if (LINUX OR APPLE)
+    list(APPEND INDEX_TEST_SUPPORT_FILES
+            ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildSessionTest.cpp
+            ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/StorageV2BuildSessionOrderTest.cpp)
+endif()
 list(REMOVE_ITEM MILVUS_TEST_FILES ${INDEX_TEST_FILES})
 
 # This acceptance target exercises only the current index contracts. Keep it
@@ -264,6 +271,9 @@ target_link_libraries(
         GEOS::geos_c
         "$<COMPILE_ONLY:milvus_core>"
         "$<TARGET_FILE:milvus_core>"
+        # Native API tests also use archive objects not pulled into milvus_core.
+        # Keep its transitive static dependencies inside the shared runtime.
+        "$<TARGET_FILE:avocet>"
         "$<TARGET_FILE:milvus-storage>"
         "$<TARGET_FILE:knowhere>"
         "$<TARGET_FILE:milvus-common>"

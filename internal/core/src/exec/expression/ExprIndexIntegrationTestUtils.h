@@ -19,13 +19,17 @@
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include <arrow/io/memory.h>
+#include <gtest/gtest.h>
+#include <folly/coro/BlockingWait.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +39,7 @@
 #include "common/LoadInfo.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
+#include "index/PackedIndexLoad.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "indexbuilder/BuildInputMaterializer.h"
@@ -220,6 +225,17 @@ BuildIndex(FieldId field_id,
         rows += chunk->get_num_rows();
     }
     AssertInfo(!chunks.empty(), "consumer index fixture needs input batches");
+    const auto* native_mode = std::getenv("AVOCET_EXPRESSION_BUILD_MODE");
+    const bool use_native =
+        native_mode && *native_mode &&
+        !params.contains(index::SCALAR_INDEX_ENGINE_VERSION) &&
+        (index_type == index::INVERTED_INDEX_TYPE ||
+         index_type == index::NGRAM_INDEX_TYPE);
+    if (use_native) {
+        params[index::SCALAR_INDEX_ENGINE_VERSION] =
+            index::AVOCET_MINIMUM_SCALAR_INDEX_VERSION;
+        params[index::AVOCET_BUILD_MODE] = native_mode;
+    }
     params[index::FIELD_ID] = field_id.get();
     if (!params.contains(index::SCALAR_INDEX_ENGINE_VERSION)) {
         params[index::SCALAR_INDEX_ENGINE_VERSION] = 3;
@@ -245,12 +261,22 @@ BuildIndex(FieldId field_id,
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             buffer->Finish().ValueOrDie()));
-    auto source = storage::IndexEntryReader::Open(input, input->Size());
+    auto source = folly::coro::blockingWait(index::OpenPackedIndexStream(
+        input,
+        0,
+        adapted.params.at(index::SCALAR_INDEX_ENGINE_VERSION).get<int64_t>(),
+        false,
+        proto::common::LoadPriority::HIGH));
+    if (use_native) {
+        AssertInfo(source.Metadata().value(index::INVERTED_ENGINE, "") ==
+                       index::AVOCET_ENGINE,
+                   "native expression fixture produced a legacy index");
+    }
     const auto family = index::ResolvePackedLoadFamily(
-        adapted.family, source->IndexMeta(), adapted.params);
+        adapted.family, source.Metadata(), adapted.params);
     auto load_params = std::move(adapted.params);
     load_params = index::AnnotateJsonProjectionCompleteness(
-        std::move(load_params), source->Directory(), source->IndexMeta());
+        std::move(load_params), source.Directory(), source.Metadata());
     const auto loader = index::LoaderRegistry::Instance().Lookup(family);
     AssertInfo(static_cast<bool>(loader), "missing consumer fixture loader");
     storage::LoadOptions options;
@@ -258,13 +284,14 @@ BuildIndex(FieldId field_id,
     options.mmap_dir_path = "/tmp";
     options.params = load_params;
     const auto caps = loader.derive_caps(load_params);
-    auto owner = loader.Load(
-        {index::OpenedIndexSource{index::PackedIndexSource{
-             std::shared_ptr<storage::IndexEntryReader>(std::move(source))}},
-         options,
-         milvus::index::test::TestIndexCacheConfig()});
+    auto owner = loader.Load({index::OpenedIndexSource{std::move(source)},
+                              options,
+                              milvus::index::test::TestIndexCacheConfig()});
     auto reader = owner->CreateReader(nullptr);
     AssertInfo(reader != nullptr, "consumer fixture loader returned no reader");
+    if (use_native) {
+        ::testing::Test::RecordProperty("avocet_expression_mode", native_mode);
+    }
     return {std::move(owner),
             std::move(reader),
             family,
@@ -284,7 +311,8 @@ InstallIndex(segcore::SegmentSealed& segment,
     info.field_type = field_type;
     info.element_type = element_type;
     info.index_id = NextFixtureId();
-    info.index_engine_version = 3;
+    info.index_engine_version =
+        opened.params.value(index::SCALAR_INDEX_ENGINE_VERSION, 3);
     info.index_family = opened.family;
     info.index_value_type = opened.reader->ValueType();
     info.index_caps = opened.caps;

@@ -65,6 +65,11 @@ class TestArtifactWriter final : public storage::IndexEntryWriter {
     }
 
     void
+    WriteEntryStream(
+        const std::string& name,
+        const std::function<void(milvus::OutputStream&)>& produce) override;
+
+    void
     Finish() override {
         for (const auto& [key, value] : meta_json_.items()) {
             artifact_.metadata.emplace(key, value);
@@ -107,7 +112,7 @@ class TestArtifactSink final : public storage::FileSink {
     storage::Generation generation_;
 };
 
-class TestArtifactSource final : public storage::FileSource {
+class TestArtifactSource : public storage::FileSource {
  public:
     explicit TestArtifactSource(
         const TestArtifactData& artifact,

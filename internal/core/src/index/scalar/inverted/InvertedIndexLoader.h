@@ -75,6 +75,8 @@ class InvertedIndexLoader final : public IndexLoader {
     std::optional<OpenedIndexSource> source_;
     // Retained options never keep the Create caller's op_ctx.
     storage::LoadOptions options_;
+    int64_t legacy_sidecar_bytes_{0};
+    bool legacy_has_nulls_{false};
 
     InvertedIndexLoader(OpenedIndexSource source, storage::LoadOptions options)
         : source_(std::move(source)), options_(std::move(options)) {
@@ -83,6 +85,18 @@ class InvertedIndexLoader final : public IndexLoader {
     template <typename T>
     IndexPtr
     LoadTyped(milvus::OpContext* context, const IndexCacheConfig& cache);
+
+    template <typename T>
+    IndexPtr
+    LoadLegacySplit(milvus::OpContext* context,
+                    const IndexCacheConfig& cache,
+                    IndexMetadata metadata);
+
+    template <typename T>
+    IndexPtr
+    LoadPackedSplit(milvus::OpContext* context,
+                    const IndexCacheConfig& cache,
+                    IndexMetadata metadata);
 
     template <typename T>
     static folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>

@@ -31,11 +31,25 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/util/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestInitLocalTextIndexVersion(t *testing.T) {
+	t.Cleanup(func() {
+		require.NoError(t, initLocalTextIndexVersion(common.CurrentScalarIndexEngineVersion))
+	})
+	for _, version := range []int32{0, 5, 6} {
+		require.NoError(t, initLocalTextIndexVersion(version))
+	}
+	err := initLocalTextIndexVersion(-1)
+	require.Error(t, err)
+	assert.Equal(t, int32(merr.CodeConfigInvalid), merr.Code(err))
+	assert.False(t, merr.IsRetryableErr(err))
+}
 
 func TestInitSparseInterimIndexAlgorithms(t *testing.T) {
 	params := &paramtable.ComponentParam{}

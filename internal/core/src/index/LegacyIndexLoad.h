@@ -32,8 +32,8 @@ using LegacyLoadFn = LegacyLoad<IndexPtr>;
 
 /**
  * @brief Execute family decoding with a per-call legacy source context.
- * @param source Shared source and pinned transport; no concurrent use is
- * allowed.
+ * @param source Shared source and pinned transport. Copies serialize their
+ * operations, including context reset and cleanup; recursive use is not allowed.
  * @param options Fixed family configuration; copied with context for this call.
  * @param load Family payload decoder; owns its targets until I/O and cleanup
  * finish.

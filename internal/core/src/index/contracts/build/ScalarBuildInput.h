@@ -18,8 +18,18 @@
 #include <span>
 
 #include "common/ValidityView.h"
+#include "common/EasyAssert.h"
+#include "common/OpContext.h"
 
 namespace milvus::index {
+
+// Preserve typed cancellation while preparing native scalar input; borrow only for this call.
+inline void
+CheckScalarBuildCancellation(const milvus::OpContext* context) {
+    if (context && context->cancellation_token.isCancellationRequested()) {
+        ThrowInfo(FollyCancel, "scalar index build cancelled");
+    }
+}
 
 // One stable, non-owning scalar batch. Values are logical-row aligned, including
 // nullable rows. An empty validity view means every row is valid; callers and
@@ -38,6 +48,8 @@ struct ScalarBuildBatch {
 template <typename T>
 struct ScalarBuildInput {
     std::span<const ScalarBuildBatch<T>> batches;
+    // Borrowed until synchronous Build returns; nullptr disables cancellation.
+    milvus::OpContext* op_context{nullptr};
 };
 
 }  // namespace milvus::index

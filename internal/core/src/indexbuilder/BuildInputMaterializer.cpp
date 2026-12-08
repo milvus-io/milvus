@@ -180,8 +180,10 @@ class TypedMaterializerBase : public BuildInputMaterializer {
  public:
     TypedMaterializerBase(int64_t expected_rows,
                           const index::IndexFamily& family,
-                          const index::BuildParams& params)
+                          const index::BuildParams& params,
+                          milvus::OpContext* op_context)
         : expected_rows_(expected_rows),
+          op_context_(op_context),
           builder_(
               index::BuilderRegistry<index::ScalarBuildInput<T>>::Instance()
                   .Create(family, params)) {
@@ -219,7 +221,7 @@ class TypedMaterializerBase : public BuildInputMaterializer {
                    "scalar source produced {} rows, expected {}",
                    rows_seen_,
                    expected_rows_);
-        index::ScalarBuildInput<T> input{batches};
+        index::ScalarBuildInput<T> input{batches, op_context_};
         auto builder = std::move(builder_);
         try {
             return std::move(*builder).Build(input);
@@ -232,6 +234,7 @@ class TypedMaterializerBase : public BuildInputMaterializer {
  private:
     int64_t expected_rows_{0};
     int64_t rows_seen_{0};
+    milvus::OpContext* const op_context_;
     std::unique_ptr<index::IArtifactBuilder<index::ScalarBuildInput<T>>>
         builder_;
     index::BuilderInputSpec spec_;
@@ -244,8 +247,9 @@ class FixedMaterializer final : public TypedMaterializerBase<T> {
     FixedMaterializer(DataType source_type,
                       int64_t expected_rows,
                       const index::IndexFamily& family,
-                      const index::BuildParams& params)
-        : TypedMaterializerBase<T>(expected_rows, family, params),
+                      const index::BuildParams& params,
+                      milvus::OpContext* op_context)
+        : TypedMaterializerBase<T>(expected_rows, family, params, op_context),
           source_type_(source_type) {
     }
 
@@ -298,8 +302,9 @@ class StringMaterializer final
     StringMaterializer(DataType source_type,
                        int64_t expected_rows,
                        const index::IndexFamily& family,
-                       const index::BuildParams& params)
-        : TypedMaterializerBase(expected_rows, family, params),
+                       const index::BuildParams& params,
+                       milvus::OpContext* op_context)
+        : TypedMaterializerBase(expected_rows, family, params, op_context),
           source_type_(source_type) {
     }
 
@@ -354,8 +359,9 @@ class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
     ArrayViewMaterializer(DataType element_type,
                           int64_t expected_rows,
                           const index::IndexFamily& family,
-                          const index::BuildParams& params)
-        : TypedMaterializerBase(expected_rows, family, params),
+                          const index::BuildParams& params,
+                          milvus::OpContext* op_context)
+        : TypedMaterializerBase(expected_rows, family, params, op_context),
           element_type_(element_type) {
     }
 
@@ -414,8 +420,9 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
     NestedArrayMaterializer(DataType element_type,
                             int64_t expected_rows,
                             const index::IndexFamily& family,
-                            const index::BuildParams& params)
-        : TypedMaterializerBase<T>(expected_rows, family, params),
+                            const index::BuildParams& params,
+                            milvus::OpContext* op_context)
+        : TypedMaterializerBase<T>(expected_rows, family, params, op_context),
           element_type_(element_type) {
     }
 
@@ -471,8 +478,9 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
 
     NestedBoolMaterializer(int64_t expected_rows,
                            const index::IndexFamily& family,
-                           const index::BuildParams& params)
-        : TypedMaterializerBase(expected_rows, family, params) {
+                           const index::BuildParams& params,
+                           milvus::OpContext* op_context)
+        : TypedMaterializerBase(expected_rows, family, params, op_context) {
     }
 
     void
@@ -536,8 +544,9 @@ class NestedStringMaterializer final
     NestedStringMaterializer(DataType element_type,
                              int64_t expected_rows,
                              const index::IndexFamily& family,
-                             const index::BuildParams& params)
-        : TypedMaterializerBase(expected_rows, family, params),
+                             const index::BuildParams& params,
+                             milvus::OpContext* op_context)
+        : TypedMaterializerBase(expected_rows, family, params, op_context),
           element_type_(element_type) {
     }
 
@@ -704,9 +713,10 @@ BuildInputMaterializerPtr
 MakeFixed(DataType source_type,
           int64_t expected_rows,
           const index::IndexFamily& family,
-          const index::BuildParams& params) {
+          const index::BuildParams& params,
+          milvus::OpContext* op_context) {
     return std::make_unique<FixedMaterializer<T>>(
-        source_type, expected_rows, family, params);
+        source_type, expected_rows, family, params, op_context);
 }
 
 template <typename T>
@@ -714,9 +724,10 @@ BuildInputMaterializerPtr
 MakeNested(DataType element_type,
            int64_t expected_rows,
            const index::IndexFamily& family,
-           const index::BuildParams& params) {
+           const index::BuildParams& params,
+           milvus::OpContext* op_context) {
     return std::make_unique<NestedArrayMaterializer<T>>(
-        element_type, expected_rows, family, params);
+        element_type, expected_rows, family, params, op_context);
 }
 
 }  // namespace
@@ -726,13 +737,14 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                                  DataType value_type,
                                  int64_t expected_rows,
                                  const index::IndexFamily& family,
-                                 const index::BuildParams& params) {
+                                 const index::BuildParams& params,
+                                 milvus::OpContext* op_context) {
     AssertInfo(params.is_object(), "build parameters must be an object");
     if (source_type == DataType::JSON) {
         AssertInfo(!ParseNested(params),
                    "JSON build input supports only the row coordinate domain");
         return MakeJsonBuildMaterializer(
-            value_type, expected_rows, family, params);
+            value_type, expected_rows, family, params, op_context);
     }
 
     const auto nested = ParseNested(params);
@@ -751,7 +763,7 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                 value_type,
                 element_type);
             return std::make_unique<ArrayViewMaterializer>(
-                element_type, expected_rows, family, params);
+                element_type, expected_rows, family, params, op_context);
         }
         AssertInfo(index::ScalarValueTypesMatch(value_type, element_type),
                    "nested ARRAY value type {} conflicts with element type {}",
@@ -760,25 +772,25 @@ MakeScalarBuildInputMaterializer(DataType source_type,
         switch (value_type) {
             case DataType::BOOL:
                 return std::make_unique<NestedBoolMaterializer>(
-                    expected_rows, family, params);
+                    expected_rows, family, params, op_context);
             case DataType::INT8:
                 return MakeNested<int8_t>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::INT16:
                 return MakeNested<int16_t>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::INT32:
                 return MakeNested<int32_t>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::INT64:
                 return MakeNested<int64_t>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::FLOAT:
                 return MakeNested<float>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::DOUBLE:
                 return MakeNested<double>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             case DataType::STRING:
             case DataType::VARCHAR:
             case DataType::TEXT:
@@ -787,7 +799,7 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                         element_type, value_type, expected_rows, params);
                 }
                 return std::make_unique<NestedStringMaterializer>(
-                    element_type, expected_rows, family, params);
+                    element_type, expected_rows, family, params, op_context);
             default:
                 ThrowInfo(Unsupported,
                           "unsupported nested ARRAY value type {}",
@@ -803,30 +815,32 @@ MakeScalarBuildInputMaterializer(DataType source_type,
                value_type);
     switch (value_type) {
         case DataType::BOOL:
-            return MakeFixed<bool>(source_type, expected_rows, family, params);
+            return MakeFixed<bool>(
+                source_type, expected_rows, family, params, op_context);
         case DataType::INT8:
             return MakeFixed<int8_t>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         case DataType::INT16:
             return MakeFixed<int16_t>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         case DataType::INT32:
             return MakeFixed<int32_t>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         case DataType::INT64:
             return MakeFixed<int64_t>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         case DataType::FLOAT:
-            return MakeFixed<float>(source_type, expected_rows, family, params);
+            return MakeFixed<float>(
+                source_type, expected_rows, family, params, op_context);
         case DataType::DOUBLE:
             return MakeFixed<double>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         case DataType::STRING:
         case DataType::VARCHAR:
         case DataType::TEXT:
         case DataType::GEOMETRY:
             return std::make_unique<StringMaterializer>(
-                source_type, expected_rows, family, params);
+                source_type, expected_rows, family, params, op_context);
         default:
             ThrowInfo(Unsupported,
                       "unsupported scalar build value type {}",

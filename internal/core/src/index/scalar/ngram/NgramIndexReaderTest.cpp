@@ -20,6 +20,9 @@
 #include "index/Meta.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/test_utils/ArtifactTestUtils.h"
+#include "index/test_utils/LoaderTestAccess.h"
+#include "index/scalar/json/JsonPathIndexReader.h"
+#include "index/scalar/ngram/JsonProjectedString.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "test_utils/Constants.h"
 
@@ -443,6 +446,443 @@ TEST(NgramRegexPlanTest, AppliesBranchesAsUnionOfIntersections) {
                  TargetBitmap(rows.size()));
 }
 
+TEST(NgramIndexCacheTest, HostReloadDoesNotReadTantivyPayloads) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>(kBackend);
+    for (const bool nullable : {false, true}) {
+        ScalarTestData<std::string_view> data(
+            {"apple", "banana", "banana", "pear"});
+        if (nullable)
+            data.validity.reset(3);
+        else
+            data.validity_present = false;
+        const ScalarTestInput<std::string_view> input(data);
+        auto artifact = backend.Build(input.View(), {.row_count = 4});
+        for (const bool packed : {false, true}) {
+            for (const bool async : {false, true}) {
+                for (const bool mmap : {false, true}) {
+                    for (const bool known : {false, true}) {
+                        SCOPED_TRACE(::testing::Message()
+                                     << nullable << packed << async << mmap
+                                     << known);
+                        auto persisted = packed ? SerializeV3(*artifact)
+                                                : SerializeV1V2(*artifact);
+                        std::shared_ptr<arrow::Buffer> bytes;
+                        std::vector<storage::EntryMeta> entries;
+                        auto source = [&]() -> OpenedIndexSource {
+                            if (!packed)
+                                return LegacyIndexSource{
+                                    std::make_shared<TestArtifactSource>(
+                                        persisted, storage::Generation::V1V2),
+                                    async};
+                            bytes = MakePackedArtifactBuffer(persisted);
+                            auto input =
+                                std::make_shared<storage::RemoteInputStream>(
+                                    std::make_shared<arrow::io::BufferReader>(
+                                        bytes));
+                            auto result =
+                                folly::coro::blockingWait(OpenPackedIndexStream(
+                                    input,
+                                    0,
+                                    3,
+                                    async,
+                                    proto::common::LoadPriority::HIGH));
+                            entries = result.Directory().Entries();
+                            return result;
+                        }();
+                        auto staging = storage::LocalDirectory::CreateOwned(
+                            "/tmp", "ngram-host-XXXXXX", "ngram host reload");
+                        storage::LoadOptions options;
+                        options.params = backend.LoadParams({.row_count = 4});
+                        if (known)
+                            options.params[INDEX_NUM_ROWS_KEY] = 4;
+                        else
+                            options.params.erase(INDEX_NUM_ROWS_KEY);
+                        options.enable_mmap = mmap;
+                        options.mmap_dir_path = staging->Path();
+                        auto config = TestIndexCacheConfig();
+                        config.meta.cache_warmup_policy =
+                            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+                        config.meta.support_eviction = true;
+                        config.loading_overhead = {65536, 65536};
+                        config.shared_loading_overhead = {65536, 0};
+                        auto group =
+                            cachinglayer::Manager::CreateLoadingOverheadGroup(
+                                cachinglayer::LoadingOverheadDimension::kMemory,
+                                cachinglayer::LoadingOverheadPolicy::Executor(
+                                    1));
+                        config.meta.loading_overhead_config =
+                            cachinglayer::LoadingOverheadConfig{
+                                cachinglayer::LoadingOverheadGroupBinding{
+                                    group, 65536},
+                                std::nullopt};
+                        auto index = std::dynamic_pointer_cast<NgramIndex>(
+                            LoaderRegistry::Instance()
+                                .Lookup(backend.Family())
+                                .Load({std::move(source), options, config}));
+                        ASSERT_NE(index, nullptr);
+                        EXPECT_EQ(index->Metadata().count.has_value(), known);
+                        auto host =
+                            LoaderTestAccess::TantivyHostDataSlot(*index);
+                        auto reader_slot =
+                            LoaderTestAccess::TantivyReaderSlot(*index);
+                        ASSERT_NE(host, nullptr);
+                        EXPECT_EQ(host->meta()
+                                      ->loading_overhead_config->memory->group,
+                                  group);
+                        auto reader = index->CreateReader(nullptr);
+                        auto* ngram = dynamic_cast<INgramReader*>(reader.get());
+                        ASSERT_NE(ngram, nullptr);
+                        auto query = [&] {
+                            TargetBitmap hits(4, true);
+                            ngram->Candidates(
+                                "banana", PatternOp::InnerMatch, hits);
+                            return hits.count();
+                        };
+                        EXPECT_EQ(query(), 2);
+                        EXPECT_EQ(host->size_of_cell(0).memory_bytes,
+                                  sizeof(NgramIndexData) + (nullable ? 8 : 0));
+                        EXPECT_FALSE(host->ManualEvict(0));
+                        reader.reset();
+                        ASSERT_TRUE(host->ManualEvict(0));
+                        ASSERT_TRUE(reader_slot->ManualEvict(0));
+                        uint8_t* null_byte = nullptr;
+                        if (packed) {
+                            for (const auto& entry : entries) {
+                                if (entry.plaintext_size == 0 ||
+                                    entry.name == "ngram_avg_row_size" ||
+                                    entry.name ==
+                                        storage::MILVUS_V3_META_ENTRY_NAME)
+                                    continue;
+                                const auto offset =
+                                    std::get<storage::PlainEntrySource>(
+                                        entry.source)
+                                        .remote_offset;
+                                if (entry.name == INDEX_NULL_OFFSET)
+                                    null_byte = bytes->mutable_data() + offset;
+                                else
+                                    bytes->mutable_data()[offset] ^= 1;
+                            }
+                        } else {
+                            for (auto& [name, payload] : persisted.entries) {
+                                if (name == INDEX_NULL_OFFSET) {
+                                    if (!payload.empty())
+                                        null_byte = payload.data();
+                                } else if (name != "ngram_avg_row_size") {
+                                    payload.clear();
+                                }
+                            }
+                        }
+                        reader = index->CreateReader(nullptr);
+                        auto* nulls = dynamic_cast<INullReader*>(reader.get());
+                        ASSERT_NE(nulls, nullptr);
+                        if (nullable) {
+                            ASSERT_NE(null_byte, nullptr);
+                            const auto original = *null_byte;
+                            *null_byte =
+                                4;  // Invalid offset for legacy; checksum mismatch for packed.
+                            EXPECT_THROW(nulls->IsNull(), SegcoreError);
+                            *null_byte = original;
+                        }
+                        EXPECT_EQ(nulls->IsNull().count(), nullable ? 1 : 0);
+                        EXPECT_FALSE(reader_slot->IsCached(0));
+                        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+                        ngram = dynamic_cast<INgramReader*>(reader.get());
+                        EXPECT_THROW(query(), SegcoreError);
+                        EXPECT_EQ(nulls->IsNull().count(), nullable ? 1 : 0);
+                        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(NgramIndexCacheTest, JsonHostReloadPreservesExistsAndAverageSize) {
+    const auto& backend = ScalarReaderBackends().Get<JsonProjectedString>(
+        "NgramJsonVarcharMin2Max4Heap");
+    const auto data =
+        ScalarDataSets()
+            .Get<JsonProjectedString>("JsonProjectedNgramTriState")
+            .make_data();
+    const ScalarTestInput<JsonProjectedString> rows(data);
+    const BackendCaseMetadata metadata{data.values.size(), data.metadata};
+    auto artifact = backend.Build(rows.View(), metadata);
+    for (const bool packed : {false, true}) {
+        for (const bool async : {false, true}) {
+            for (const bool mmap : {false, true}) {
+                for (const bool known : {false, true}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << packed << async << mmap << known);
+                    auto persisted = packed ? SerializeV3(*artifact)
+                                            : SerializeV1V2(*artifact);
+                    std::shared_ptr<arrow::Buffer> bytes;
+                    std::vector<storage::EntryMeta> entries;
+                    storage::LoadOptions options;
+                    options.params = backend.LoadParams(metadata);
+                    auto source = [&]() -> OpenedIndexSource {
+                        if (!packed) {
+                            auto files = std::make_shared<TestArtifactSource>(
+                                persisted, storage::Generation::V1V2);
+                            options.params = AnnotateJsonProjectionCompleteness(
+                                options.params, *files);
+                            return LegacyIndexSource{files, async};
+                        }
+                        bytes = MakePackedArtifactBuffer(persisted);
+                        auto input =
+                            std::make_shared<storage::RemoteInputStream>(
+                                std::make_shared<arrow::io::BufferReader>(
+                                    bytes));
+                        auto result =
+                            folly::coro::blockingWait(OpenPackedIndexStream(
+                                input,
+                                0,
+                                3,
+                                async,
+                                proto::common::LoadPriority::HIGH));
+                        entries = result.Directory().Entries();
+                        options.params = AnnotateJsonProjectionCompleteness(
+                            options.params,
+                            result.Directory(),
+                            result.Metadata());
+                        return result;
+                    }();
+                    if (known)
+                        options.params[INDEX_NUM_ROWS_KEY] = data.values.size();
+                    else
+                        options.params.erase(INDEX_NUM_ROWS_KEY);
+                    auto staging = storage::LocalDirectory::CreateOwned(
+                        "/tmp",
+                        "ngram-json-host-XXXXXX",
+                        "ngram JSON host reload");
+                    options.enable_mmap = mmap;
+                    options.mmap_dir_path = staging->Path();
+                    auto cache = TestIndexCacheConfig();
+                    cache.meta.cache_warmup_policy =
+                        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+                    cache.meta.support_eviction = true;
+                    cache.loading_overhead = {65536, 65536};
+                    auto outer = std::dynamic_pointer_cast<JsonPathIndex>(
+                        LoaderRegistry::Instance()
+                            .Lookup(backend.Family())
+                            .Load({std::move(source), options, cache}));
+                    ASSERT_NE(outer, nullptr);
+                    auto inner = std::dynamic_pointer_cast<NgramIndex>(
+                        LoaderTestAccess::ChildIndex(*outer));
+                    ASSERT_NE(inner, nullptr);
+                    auto host = LoaderTestAccess::TantivyHostDataSlot(*inner);
+                    auto reader_slot =
+                        LoaderTestAccess::TantivyReaderSlot(*inner);
+                    auto reader = outer->CreateReader(nullptr);
+                    auto check = [&] {
+                        auto* json =
+                            dynamic_cast<IJsonIndexReader*>(reader.get());
+                        ASSERT_NE(json, nullptr);
+                        auto exists = json->Exists("/a");
+                        EXPECT_EQ(exists.count(), 3);
+                        for (auto row : {0, 3, 5}) EXPECT_TRUE(exists[row]);
+                        auto resolved = json->Resolve(
+                            "/a", json->CastTypesOf("/a").front());
+                        ASSERT_TRUE(resolved);
+                        EXPECT_EQ(
+                            dynamic_cast<const INullReader*>(resolved.get())
+                                ->IsNull()
+                                .count(),
+                            1);
+                    };
+                    check();
+                    reader.reset();
+                    ASSERT_TRUE(host->ManualEvict(0));
+                    ASSERT_TRUE(reader_slot->ManualEvict(0));
+                    for (auto& [name, payload] : persisted.entries) {
+                        if (!packed && name != INDEX_NULL_OFFSET &&
+                            name != INDEX_NON_EXIST_OFFSET_FILE_NAME &&
+                            name != INDEX_TYPE && name != "ngram_avg_row_size")
+                            payload.clear();
+                    }
+                    for (const auto& entry : entries) {
+                        if (entry.plaintext_size &&
+                            entry.name != INDEX_NULL_OFFSET &&
+                            entry.name != INDEX_NON_EXIST_OFFSET_FILE_NAME &&
+                            entry.name != INDEX_TYPE &&
+                            entry.name != "ngram_avg_row_size" &&
+                            entry.name != storage::MILVUS_V3_META_ENTRY_NAME)
+                            bytes->mutable_data()
+                                [std::get<storage::PlainEntrySource>(
+                                     entry.source)
+                                     .remote_offset] ^= 1;
+                    }
+                    for (const auto* name : {INDEX_NULL_OFFSET,
+                                             INDEX_NON_EXIST_OFFSET_FILE_NAME,
+                                             "ngram_avg_row_size"}) {
+                        // Legacy artifacts deliberately omit the average-size sidecar.
+                        if (!packed &&
+                            std::string_view(name) == "ngram_avg_row_size")
+                            continue;
+                        std::vector<uint8_t> saved;
+                        uint8_t* corrupt = nullptr;
+                        uint8_t original = 0;
+                        if (packed) {
+                            const auto found =
+                                std::find_if(entries.begin(),
+                                             entries.end(),
+                                             [&](const auto& entry) {
+                                                 return entry.name == name;
+                                             });
+                            ASSERT_NE(found, entries.end());
+                            ASSERT_GT(found->plaintext_size, 0);
+                            corrupt = bytes->mutable_data() +
+                                      std::get<storage::PlainEntrySource>(
+                                          found->source)
+                                          .remote_offset;
+                            original = *corrupt;
+                            *corrupt ^= 1;
+                        } else {
+                            saved = persisted.entries.at(name);
+                            persisted.entries.at(name) = {0};
+                        }
+                        reader = outer->CreateReader(nullptr);
+                        EXPECT_THROW(
+                            dynamic_cast<IJsonIndexReader*>(reader.get())
+                                ->Exists("/a"),
+                            SegcoreError);
+                        if (packed)
+                            *corrupt = original;
+                        else
+                            persisted.entries.at(name) = std::move(saved);
+                        check();
+                        EXPECT_FALSE(reader_slot->IsCached(0));
+                        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+                        reader.reset();
+                        ASSERT_TRUE(host->ManualEvict(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(NgramIndexCacheTest, IndependentHostPinsAndReaderRetry) {
+    using Resource = tantivy::TantivyReaderResource;
+    for (const size_t avg_row_size : {size_t{5}, size_t{4096}}) {
+        SCOPED_TRACE(avg_row_size);
+        auto directory = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "ngram-split-XXXXXX", "ngram split cache");
+        auto engine = std::make_shared<tantivy::TantivyIndexWrapper>(
+            "ngram", directory->Path().c_str(), uintptr_t{2}, uintptr_t{4});
+        const std::vector<std::string> values{"apple", "banana", "ignored"};
+        engine->add_data<std::string>(values.data(), values.size(), 0);
+        engine->finish();
+        engine->create_reader(SetBitsetSealed);
+        auto config = TestIndexCacheConfig();
+        config.meta.cache_warmup_policy =
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        config.meta.support_eviction = true;
+        int reader_loads = 0;
+        auto wrapper = std::make_shared<tantivy::TantivyIndexWrapper>(
+            std::make_unique<SingleCellIndexStorageTranslator<Resource>>(
+                config,
+                false,
+                [&, engine](OpContext*)
+                    -> folly::coro::Task<std::unique_ptr<Resource>> {
+                    if (++reader_loads == 1)
+                        throw std::runtime_error(
+                            "injected ngram reader failure");
+                    co_return std::make_unique<Resource>(
+                        engine->CreateView(),
+                        cachinglayer::ResourceUsage{1024, 0});
+                }));
+        int host_loads = 0;
+        uint32_t host_count = 3;
+        uintptr_t host_min_gram = 2;
+        config.key += ".host";
+        auto host =
+            cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<NgramIndexData>(
+                    std::make_unique<
+                        SingleCellIndexStorageTranslator<NgramIndexData>>(
+                        config,
+                        false,
+                        [&](OpContext*) -> folly::coro::Task<
+                                            std::unique_ptr<NgramIndexData>> {
+                            ++host_loads;
+                            auto data = std::make_unique<NgramIndexData>(
+                                host_count,
+                                std::vector<size_t>{2},
+                                DataType::VARCHAR,
+                                host_min_gram,
+                                4,
+                                avg_row_size);
+                            auto exists = std::make_shared<TargetBitmap>(
+                                host_count, true);
+                            exists->reset(2);
+                            data->json_exists = std::move(exists);
+                            co_return data;
+                        }));
+        const IndexMetadata metadata{
+            ReaderCaps{.ngram_candidates = true, .exact = false},
+            Domain::Row,
+            DataType::VARCHAR,
+            std::nullopt};
+        auto index =
+            std::make_shared<NgramIndex>(wrapper, host, metadata, 2, 4);
+        auto reader = index->CreateReader(nullptr);
+        auto* nulls = dynamic_cast<INullReader*>(reader.get());
+        auto* ngram = dynamic_cast<INgramReader*>(reader.get());
+        ASSERT_NE(nulls, nullptr);
+        ASSERT_NE(ngram, nullptr);
+        EXPECT_TRUE(nulls->IsNull()[2]);
+        EXPECT_EQ(reader_loads, 0);
+        EXPECT_EQ(host_loads, 1);
+        auto exists = LoaderTestAccess::JsonExists(*index);
+        ASSERT_NE(exists, nullptr);
+        EXPECT_EQ(exists->count(), 2);
+        TargetBitmap hits(3, true);
+        EXPECT_THROW(ngram->Candidates("apple", PatternOp::InnerMatch, hits),
+                     std::runtime_error);
+        EXPECT_EQ(hits.count(), 3);
+        ngram->Candidates("apple", PatternOp::InnerMatch, hits);
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[0]);
+        EXPECT_EQ(reader_loads, 2);
+        reader.reset();
+        EXPECT_FALSE(host->ManualEvict(0));
+        exists.reset();
+        ASSERT_TRUE(host->ManualEvict(0));
+        auto reader_slot = LoaderTestAccess::TantivyReaderSlot(*index);
+        ASSERT_TRUE(reader_slot->ManualEvict(0));
+        reader = index->CreateReader(nullptr);
+        nulls = dynamic_cast<INullReader*>(reader.get());
+        EXPECT_TRUE(nulls->IsNull()[2]);
+        EXPECT_EQ(reader_loads, 2);
+        EXPECT_EQ(host_loads, 2);
+        reader->Prefetch();
+        EXPECT_EQ(reader_loads, 3);
+        reader.reset();
+        ASSERT_TRUE(host->ManualEvict(0));
+        host_count = 4;
+        reader = index->CreateReader(nullptr);
+        ngram = dynamic_cast<INgramReader*>(reader.get());
+        TargetBitmap mismatched(4, true);
+        EXPECT_THROW(
+            ngram->Candidates("apple", PatternOp::InnerMatch, mismatched),
+            SegcoreError);
+        EXPECT_EQ(mismatched.count(), 4);
+        EXPECT_THROW(reader->Prefetch(), SegcoreError);
+        auto known_metadata = metadata;
+        known_metadata.count = 3;
+        auto known =
+            std::make_shared<NgramIndex>(wrapper, host, known_metadata, 2, 4);
+        EXPECT_THROW(known->CreateReader(nullptr)->Prefetch(), SegcoreError);
+        reader.reset();
+        ASSERT_TRUE(host->ManualEvict(0));
+        host_count = 3;
+        host_min_gram = 1;
+        EXPECT_THROW(index->CreateReader(nullptr)->Prefetch(), SegcoreError);
+        EXPECT_EQ(reader_loads, 3);
+    }
+}
+
 TEST(NgramIndexCacheTest, FreshSlotUsesEachReadersContext) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
@@ -584,6 +1024,45 @@ TEST(NgramIndexOwnershipTest, ReadersRetainEngineAndBackingDirectory) {
     second.reset();
     EXPECT_TRUE(engine_lifetime.expired());
     EXPECT_TRUE(directory_lifetime.expired());
+}
+
+TEST(NgramIndexOwnershipTest,
+     QueryViewSurvivesWrapperReleaseForBothStrategies) {
+    for (const size_t avg_row_size : {size_t{5}, size_t{4096}}) {
+        auto directory = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "ngram-view-XXXXXX", "ngram view test");
+        auto engine = std::make_shared<tantivy::TantivyIndexWrapper>(
+            "ngram", directory->Path().c_str(), uintptr_t{2}, uintptr_t{4});
+        const std::vector<std::string> values{"apple", "banana", "ignored"};
+        engine->add_data<std::string>(values.data(), values.size(), 0);
+        engine->finish();
+        engine->create_reader(SetBitsetSealed);
+        auto index = std::make_shared<NgramIndex>(
+            directory,
+            engine,
+            std::make_shared<const std::vector<size_t>>(std::vector<size_t>{2}),
+            DataType::VARCHAR,
+            2,
+            4,
+            avg_row_size,
+            true,
+            0);
+        auto reader = index->CreateReader(nullptr);
+        reader->Prefetch();
+        engine->free();
+        engine.reset();
+        index.reset();
+        directory.reset();
+
+        const auto& ngram = dynamic_cast<const INgramReader&>(*reader);
+        TargetBitmap hits(values.size(), true);
+        ngram.Candidates("apple", PatternOp::InnerMatch, hits);
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[0]);
+        const auto& nulls = dynamic_cast<const INullReader&>(*reader);
+        EXPECT_TRUE(nulls.IsNull()[2]);
+        EXPECT_EQ(nulls.IsNotNull().count(), 2);
+    }
 }
 
 TEST(NgramFfiBoundaryTest, EmbeddedNulCrossesFfiIntact) {

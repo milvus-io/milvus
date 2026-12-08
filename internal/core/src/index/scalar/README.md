@@ -24,9 +24,10 @@ concrete family by field shape, nested state, version and the low/high-cardinali
 and then hands the same complete input to that family; the Hybrid Artifact records the selector. The
 platform AUTOINDEX configuration is not part of the Hybrid policy here.
 
-`TextIndexArtifact::IntoStorage() &&` transfers the completed Tantivy engine, null state and
-directory owner into `TextIndexStorage`. The caller places that storage in a cache slot or
-constructs a resident `TextIndex`. Hybrid and JSON projected Artifacts only wrap the serialized
+`TextIndexArtifact::IntoStorage() &&` transfers the completed engine, null state and any
+directory owner into `TextIndexStorage`. Native dictionaries retain their build buffers;
+their object and buffer capacities are charged to the storage memory tier. The caller places
+that storage in a cache slot or constructs a resident `TextIndex`. Hybrid and JSON projected Artifacts only wrap the serialized
 state of the selection or projection.
 
 Numeric and string readers of the same family may share a query flow templated on the value type,

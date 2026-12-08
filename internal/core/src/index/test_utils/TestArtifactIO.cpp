@@ -30,10 +30,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <arrow/buffer.h>
+#include <arrow/io/memory.h>
+
 #include "common/EasyAssert.h"
 #include "storage/artifact/ArtifactStats.h"
+#include "storage/RemoteOutputStream.h"
 
 namespace milvus::index::test {
+
+void
+TestArtifactWriter::WriteEntryStream(
+    const std::string& name,
+    const std::function<void(milvus::OutputStream&)>& produce) {
+    auto buffer = arrow::io::BufferOutputStream::Create().ValueOrDie();
+    storage::RemoteOutputStream stream(buffer);
+    produce(stream);
+    const auto bytes = buffer->Finish().ValueOrDie();
+    WriteEntry(name, bytes->data(), bytes->size());
+}
+
 namespace {
 
 std::vector<uint8_t>

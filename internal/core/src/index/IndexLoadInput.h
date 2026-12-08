@@ -17,12 +17,14 @@
 #pragma once
 
 #include <memory>
+#include "folly/coro/Mutex.h"
 #include <utility>
 #include "index/IndexCacheConfig.h"
 #include <variant>
 #include <vector>
 #include "storage/AsyncIndexEntryReader.h"
 #include "storage/IndexEntryReader.h"
+#include "storage/PackedIndexFile.h"
 #include "storage/FileManager.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
@@ -57,29 +59,38 @@ struct IndexFiles {
 
 /**
  * @brief Shared legacy logical-entry source and its fixed transport mode.
- * @note The source must be non-null. Operations sharing it must be sequential;
- * a borrowed-source adapter requires the original owner to outlive those calls.
+ * @note Copies share the operation lock used by RunLegacyLoad. Independent
+ * wrappers around the same FileSource must still be used sequentially; a
+ * borrowed-source adapter requires the original owner to outlive those calls.
  */
 struct LegacyIndexSource {
     std::shared_ptr<storage::FileSource> source;
     bool use_async{false};
+    // Context binding and all temporary resources stay inside one operation.
+    std::shared_ptr<folly::coro::Mutex> load_mutex{
+        std::make_shared<folly::coro::Mutex>()};
 };
 
 /**
  * @brief Packed artifact source with an already-parsed entry directory and
  * metadata.
  *
- * The reader alternative fixes the transport mode. Directory and metadata are
- * properties of this source, not capabilities of every index loader.
- * @pre The selected reader is non-null and is not used concurrently.
+ * Legacy readers fix the download transport mode; PackedIndexFile supplies
+ * concurrent entry-relative ReadAt streams. Directory and metadata belong to
+ * the source, not to every loader.
+ * @pre The selected owner is non-null. Legacy readers are used sequentially.
  */
 struct PackedIndexSource {
     std::variant<std::shared_ptr<storage::IndexEntryReader>,
-                 std::shared_ptr<storage::AsyncIndexEntryReader>>
+                 std::shared_ptr<storage::AsyncIndexEntryReader>,
+                 std::shared_ptr<storage::PackedIndexFile>>
         reader;
+    // Used only by the whole-entry loader; native ReadAt streams stay concurrent.
+    std::shared_ptr<folly::coro::Mutex> load_mutex{
+        std::make_shared<folly::coro::Mutex>()};
 
     /**
-     * @return Entry locations owned by the retained reader. No I/O is issued.
+     * @return Entry locations owned by the retained source. No I/O is issued.
      */
     const storage::IndexEntryDirectory&
     Directory() const {
@@ -90,7 +101,7 @@ struct PackedIndexSource {
             reader);
     }
 
-    /** @return Parsed index properties owned by the retained reader. */
+    /** @return Parsed index properties owned by the retained source. */
     const nlohmann::json&
     Metadata() const {
         return std::visit(

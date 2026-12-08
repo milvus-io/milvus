@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <glog/logging.h>
+#include <folly/CancellationToken.h>
 #include <string.h>
 #include <cstdint>
 #include <exception>
@@ -276,10 +277,18 @@ CreateIndexBuilder(CIndex* res_index,
 
 CStatus
 LoadIndexData(CIndex index) {
-    SCOPE_CGO_CALL_METRIC();
+    return LoadIndexDataWithCancellation(index, nullptr);
+}
+
+CStatus
+LoadIndexDataWithCancellation(CIndex index, void* cancellation_source) {
+    milvus::monitor::FuncScopeMetric scope_metric("LoadIndexData");
     try {
         auto& session = RequireBuildSession(index);
-        session.LoadData();
+        const auto* source =
+            static_cast<const folly::CancellationSource*>(cancellation_source);
+        session.LoadData(source ? source->getToken()
+                                : folly::CancellationToken{});
         return SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -298,9 +307,18 @@ TryReserveIndexBuild(CIndex index, bool* admitted) {
 
 CStatus
 BuildIndex(CIndex index) {
-    SCOPE_CGO_CALL_METRIC();
+    return BuildIndexWithCancellation(index, nullptr);
+}
+
+CStatus
+BuildIndexWithCancellation(CIndex index, void* cancellation_source) {
+    // Both C entry points measure the same operation under the existing label.
+    milvus::monitor::FuncScopeMetric scope_metric("BuildIndex");
     try {
-        RequireBuildSession(index).Build();
+        auto& session = RequireBuildSession(index);
+        const auto* source =
+            static_cast<const folly::CancellationSource*>(cancellation_source);
+        session.Build(source ? source->getToken() : folly::CancellationToken{});
         return SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

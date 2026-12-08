@@ -15,9 +15,11 @@
 // limitations under the License.
 
 #include "index/scalar/inverted/InvertedIndexBuilder.h"
+#include "index/scalar/AvocetArtifact.h"
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -41,11 +43,14 @@ using inverted_params::IsSupportedType;
 template <typename T>
 size_t
 CountNullOffsets(const ScalarBuildInput<T>& input, size_t max_count) {
+    CheckScalarBuildCancellation(input.op_context);
     size_t total = 0;
     for (const auto& batch : input.batches) {
         size_t invalid = 0;
         if (batch.validity) {
             for (size_t i = 0; i < batch.values.size(); ++i) {
+                if (i % 4096 == 0)
+                    CheckScalarBuildCancellation(input.op_context);
                 invalid += batch.validity[i] ? 0 : 1;
             }
         }
@@ -135,6 +140,7 @@ ParseBuildParams(const Config& params,
                  DataType default_type,
                  bool array_builder) {
     InvertedBuildParams result;
+    result.avocet_input_spill = AvocetInputSpill::Read(params);
     result.field_name =
         std::to_string(ParseIntegral(params, FIELD_ID, 0, true));
     result.field_type =
@@ -247,6 +253,26 @@ ParseBuildParams(const Config& params,
                   "invalid inverted engine versions scalar={} tantivy={}",
                   engine_version,
                   configured_tantivy);
+    }
+    result.scalar_version = engine_version;
+    if (engine_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        result.avocet_options = AvocetProperties(params);
+        if (configured_tantivy != 0) {
+            ThrowInfo(
+                DataTypeInvalid,
+                "Avocet scalar version {} conflicts with Tantivy version {}",
+                engine_version,
+                configured_tantivy);
+        }
+        ValidateAvocetBackendOptions(params);
+        return result;
+    }
+    if (params.contains(AVOCET_BUILD_MODE) ||
+        params.contains("avocet_backend") ||
+        params.contains(AVOCET_RESIDENT_DICTIONARY)) {
+        ThrowInfo(DataTypeInvalid,
+                  "Avocet backend selection requires scalar version >= {}",
+                  AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
     }
     result.tantivy_index_version =
         configured_tantivy != 0 ? static_cast<uint32_t>(configured_tantivy)
@@ -447,13 +473,204 @@ FinishBuilder(std::shared_ptr<storage::LocalDirectory> directory,
         std::move(directory), std::move(null_offsets), nested);
 }
 
+template <typename T>
+storage::ArtifactPtr
+BuildNative(const InvertedBuildParams& params,
+            const ScalarBuildInput<T>& input) {
+    using Key = std::conditional_t<std::is_same_v<T, std::string_view>,
+                                   avocet::Utf8,
+                                   T>;
+    CheckScalarBuildCancellation(input.op_context);
+    size_t total = 0;
+    for (const auto& batch : input.batches) {
+        CheckScalarBuildCancellation(input.op_context);
+        CheckAppend(total, batch.values.size());
+        total += batch.values.size();
+    }
+    std::vector<size_t> nulls;
+    if (!params.nested) {
+        nulls.reserve(CountNullOffsets(input, nulls.max_size()));
+    }
+    avocet::BuildSpec spec{avocet::ReadPolicy::Pinned, total};
+    if constexpr (std::is_same_v<Key, avocet::Utf8>)
+        spec = MakeAvocetBuildSpec(total);
+    const auto directory = CreateAvocetBuildDirectory(params.local_dir);
+    if (directory) spec.payload_directory = directory->Path();
+    if (params.avocet_input_spill)
+        params.avocet_input_spill->ApplyTo(spec);
+    avocet::InvertedIndexBuilder<Key> builder(spec, params.avocet_options);
+    // Bound adapter scratch independently of the caller's materialized batches.
+    const size_t chunk_rows = std::min(total, size_t{4096});
+    std::vector<uint64_t> offsets;
+    offsets.reserve(chunk_rows + 1);
+    std::unique_ptr<T[]> compact;
+    size_t base = 0;
+    for (const auto& batch : input.batches) {
+        for (size_t begin = 0; begin < batch.values.size();) {
+            CheckScalarBuildCancellation(input.op_context);
+            const auto count =
+                std::min(chunk_rows, batch.values.size() - begin);
+            std::span<const T> keys = batch.values.subspan(begin, count);
+            offsets.clear();
+            if (batch.validity && !params.nested) {
+                if (!compact)
+                    compact = std::make_unique_for_overwrite<T[]>(chunk_rows);
+                size_t key_count = 0;
+                offsets.push_back(0);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto row = begin + i;
+                    if (batch.validity[row]) {
+                        compact[key_count++] = batch.values[row];
+                    } else {
+                        nulls.push_back(base + row);
+                    }
+                    offsets.push_back(key_count);
+                }
+                keys = {compact.get(), key_count};
+            } else {
+                if (batch.validity) {
+                    for (size_t i = 0; i < count; ++i) {
+                        AssertInfo(batch.validity[begin + i],
+                                   "nested inverted input requires absent or "
+                                   "all-true validity");
+                    }
+                }
+                offsets.resize(count + 1);
+                std::iota(offsets.begin(), offsets.end(), uint64_t{0});
+            }
+            builder.AddDocuments({keys, offsets}, input.op_context);
+            begin += count;
+        }
+        base += batch.values.size();
+    }
+    return std::make_unique<InvertedIndexArtifact>(
+        std::move(builder).Finish(input.op_context),
+        std::move(nulls),
+        params.scalar_version);
+}
+
+// Materialized ARRAY rows remain whole documents; only valid elements become keys.
+// Batch scratch is reused; a row larger than 4096 keys is submitted whole.
+template <typename T>
+storage::ArtifactPtr
+BuildNativeArray(const InvertedBuildParams& params,
+                 const ScalarBuildInput<ArrayView>& input) {
+    using Key = std::conditional_t<std::is_same_v<T, std::string_view>,
+                                   avocet::Utf8,
+                                   T>;
+    CheckScalarBuildCancellation(input.op_context);
+    size_t total = 0;
+    for (const auto& batch : input.batches) {
+        CheckScalarBuildCancellation(input.op_context);
+        CheckAppend(total, batch.values.size());
+        total += batch.values.size();
+    }
+    std::vector<size_t> nulls;
+    nulls.reserve(CountNullOffsets(input, nulls.max_size()));
+    avocet::BuildSpec spec{avocet::ReadPolicy::Pinned, total};
+    if constexpr (std::is_same_v<Key, avocet::Utf8>)
+        spec = MakeAvocetBuildSpec(total);
+    const auto directory = CreateAvocetBuildDirectory(params.local_dir);
+    if (directory) spec.payload_directory = directory->Path();
+    if (params.avocet_input_spill)
+        params.avocet_input_spill->ApplyTo(spec);
+    avocet::InvertedIndexBuilder<Key> builder(spec, params.avocet_options);
+    constexpr size_t kBatchSize = 4096;
+    std::vector<uint64_t> offsets;
+    offsets.reserve(std::min(total, kBatchSize) + 1);
+    offsets.push_back(0);
+    std::unique_ptr<T[]> keys;
+    size_t capacity = 0, key_count = 0, row = 0;
+    const auto flush = [&] {
+        builder.AddDocuments({{keys.get(), key_count}, offsets},
+                             input.op_context);
+        key_count = 0;
+        offsets.resize(1);
+    };
+    for (const auto& batch : input.batches) {
+        for (size_t i = 0; i < batch.values.size(); ++i, ++row) {
+            if (i % 4096 == 0)
+                CheckScalarBuildCancellation(input.op_context);
+            const auto& array = batch.values[i];
+            const bool valid = !batch.validity || batch.validity[i];
+            if (valid) {
+                AssertInfo(
+                    array.length() >= 0 &&
+                        ScalarValueTypesMatch(array.get_element_type(),
+                                              params.value_type),
+                    "materialized ARRAY row {} has incompatible shape/type",
+                    row);
+            }
+            const auto length = valid ? static_cast<size_t>(array.length()) : 0;
+            if (offsets.size() > kBatchSize ||
+                (offsets.size() > 1 &&
+                 length > kBatchSize - std::min(key_count, kBatchSize))) {
+                flush();
+            }
+            const auto required = key_count + length;
+            if (required > capacity) {
+                // A larger row is admitted only after the previous batch was flushed.
+                capacity = std::max({kBatchSize, required, capacity * 2});
+                keys = std::make_unique_for_overwrite<T[]>(capacity);
+            }
+            if (!valid) {
+                nulls.push_back(row);
+            } else {
+                for (int element = 0; element < array.length(); ++element) {
+                    if (element % 4096 == 0)
+                        CheckScalarBuildCancellation(input.op_context);
+                    if (!array.is_element_valid(element))
+                        continue;
+                    if constexpr (std::is_same_v<T, int8_t> ||
+                                  std::is_same_v<T, int16_t>) {
+                        const auto value =
+                            array.get_data_unchecked<int32_t>(element);
+                        AssertInfo(value >= std::numeric_limits<T>::min() &&
+                                       value <= std::numeric_limits<T>::max(),
+                                   "materialized ARRAY row {} element {} "
+                                   "exceeds target range",
+                                   row,
+                                   element);
+                        keys[key_count++] = static_cast<T>(value);
+                    } else if constexpr (std::is_same_v<T, std::string_view>) {
+                        keys[key_count++] =
+                            array.get_data_unchecked<T>(element);
+                    } else {
+                        keys[key_count++] =
+                            static_cast<const T*>(array.data())[element];
+                    }
+                }
+            }
+            offsets.push_back(key_count);
+        }
+    }
+    if (offsets.size() > 1)
+        flush();
+    return std::make_unique<InvertedIndexArtifact>(
+        std::move(builder).Finish(input.op_context),
+        std::move(nulls),
+        params.scalar_version);
+}
+
 }  // namespace
 
 template <typename T>
 InvertedIndexBuilder<T>::InvertedIndexBuilder(InvertedBuildParams params)
-    : params_(std::move(params)),
-      directory_(CreateInvertedIndexDirectory(params_.local_dir)),
-      engine_(CreateEngine(params_, directory_)) {
+    : params_(std::move(params)) {
+    ValidateAvocetOptionsVersion(params_.avocet_options,
+                                 params_.scalar_version);
+    if (params_.avocet_input_spill)
+        params_.avocet_input_spill->Validate(
+            params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+            params_.local_dir);
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        AssertInfo(
+            params_.tantivy_index_version == 0 && !params_.single_segment,
+            "Avocet builder cannot use Tantivy options");
+    } else {
+        directory_ = CreateInvertedIndexDirectory(params_.local_dir);
+        engine_ = CreateEngine(params_, directory_);
+    }
 }
 
 template <typename T>
@@ -511,6 +728,10 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
 template <typename T>
 storage::ArtifactPtr
 InvertedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
+    AssertInfo(!std::exchange(consumed_, true), "inverted builder is already consumed");
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        return BuildNative(params_, input);
+    }
     if (!params_.nested) {
         null_offsets_.reserve(
             CountNullOffsets(input, null_offsets_.max_size()));
@@ -528,9 +749,21 @@ InvertedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
 }
 
 InvertedArrayIndexBuilder::InvertedArrayIndexBuilder(InvertedBuildParams params)
-    : params_(std::move(params)),
-      directory_(CreateInvertedIndexDirectory(params_.local_dir)),
-      engine_(CreateEngine(params_, directory_)) {
+    : params_(std::move(params)) {
+    ValidateAvocetOptionsVersion(params_.avocet_options,
+                                 params_.scalar_version);
+    if (params_.avocet_input_spill)
+        params_.avocet_input_spill->Validate(
+            params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+            params_.local_dir);
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        AssertInfo(
+            params_.tantivy_index_version == 0 && !params_.single_segment,
+            "Avocet builder cannot use Tantivy options");
+    } else {
+        directory_ = CreateInvertedIndexDirectory(params_.local_dir);
+        engine_ = CreateEngine(params_, directory_);
+    }
 }
 
 InvertedArrayIndexBuilder::~InvertedArrayIndexBuilder() = default;
@@ -579,6 +812,33 @@ InvertedArrayIndexBuilder::AddBatch(const ScalarBuildBatch<ArrayView>& batch) {
 
 storage::ArtifactPtr
 InvertedArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
+    AssertInfo(!std::exchange(consumed_, true), "inverted builder is already consumed");
+    if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        switch (params_.value_type) {
+            case DataType::BOOL:
+                return BuildNativeArray<bool>(params_, input);
+            case DataType::INT8:
+                return BuildNativeArray<int8_t>(params_, input);
+            case DataType::INT16:
+                return BuildNativeArray<int16_t>(params_, input);
+            case DataType::INT32:
+                return BuildNativeArray<int32_t>(params_, input);
+            case DataType::INT64:
+            case DataType::TIMESTAMPTZ:
+                return BuildNativeArray<int64_t>(params_, input);
+            case DataType::FLOAT:
+                return BuildNativeArray<float>(params_, input);
+            case DataType::DOUBLE:
+                return BuildNativeArray<double>(params_, input);
+            case DataType::STRING:
+            case DataType::VARCHAR:
+            case DataType::TEXT:
+                return BuildNativeArray<std::string_view>(params_, input);
+            default:
+                ThrowInfo(UnexpectedError,
+                          "unsupported native ARRAY element type");
+        }
+    }
     null_offsets_.reserve(CountNullOffsets(input, null_offsets_.max_size()));
     for (const auto& batch : input.batches) {
         AddBatch(batch);

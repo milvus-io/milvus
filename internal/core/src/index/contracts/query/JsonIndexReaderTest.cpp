@@ -1049,6 +1049,44 @@ AddProjectedScalarCases(IndexTestCases& cases) {
 void
 AddProjectedArrayCases(IndexTestCases& cases) {
     constexpr auto shape = BackendInputShape::JsonProjected;
+    for (const auto& [name, cast] : {std::pair{"Bool", "ARRAY_BOOL"},
+                                     std::pair{"Double", "ARRAY_DOUBLE"},
+                                     std::pair{"Varchar", "ARRAY_VARCHAR"}}) {
+        AddProjectedRoutingCases<ArrayView>(
+            cases,
+            std::string("JsonProjectedArray") + name + "AllValid",
+            Cast(cast),
+            {0, 1, 2, 3, 4, 5, 6},
+            {0, 1, 2, 3, 4, 5, 6});
+    }
+    AddMembershipCase<ArrayView, bool>(cases,
+                                       "ArrayBoolAllValidNotIn",
+                                       "JsonProjectedArrayBoolAllValid",
+                                       shape,
+                                       "/a",
+                                       Cast("ARRAY_BOOL"),
+                                       {true},
+                                       true,
+                                       {1, 2, 4, 5, 6});
+    AddMembershipCase<ArrayView, double>(cases,
+                                         "ArrayDoubleAllValidNotIn",
+                                         "JsonProjectedArrayDoubleAllValid",
+                                         shape,
+                                         "/a",
+                                         Cast("ARRAY_DOUBLE"),
+                                         {2.0},
+                                         true,
+                                         {1, 2, 4, 5, 6});
+    AddMembershipCase<ArrayView, std::string_view>(
+        cases,
+        "ArrayVarcharAllValidNotIn",
+        "JsonProjectedArrayVarcharAllValid",
+        shape,
+        "/a",
+        Cast("ARRAY_VARCHAR"),
+        {"alpha"},
+        true,
+        {1, 2, 4, 5, 6});
     AddProjectedRoutingCases<ArrayView>(cases,
                                         "JsonProjectedArrayBool",
                                         Cast("ARRAY_BOOL"),

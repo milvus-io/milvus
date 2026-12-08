@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -45,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -68,9 +70,9 @@ type emptyIndex struct {
 	deleted bool
 }
 
-func (*emptyIndex) LoadData() error                { return nil }
+func (*emptyIndex) LoadData(context.Context) error { return nil }
 func (*emptyIndex) TryReserveBuild() (bool, error) { return true, nil }
-func (*emptyIndex) Build() error                   { return nil }
+func (*emptyIndex) Build(context.Context) error    { return nil }
 func (index *emptyIndex) Delete() error {
 	index.deleted = true
 	return nil
@@ -173,6 +175,45 @@ func (suite *IndexBuildTaskSuite) TestBuildMemoryIndex() {
 	suite.NoError(err)
 }
 
+func (suite *IndexBuildTaskSuite) TestCancellationReachesNativeLoadAndBuild() {
+	for _, mode := range []string{"resident"} {
+		for _, phase := range []string{"load", "build"} {
+			suite.Run(mode+"/"+phase, func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				builder, err := indexcgowrapper.CreateIndexBuilder(ctx, &indexcgopb.BuildIndexInfo{
+					CollectionID: 1, PartitionID: 2, SegmentID: 3, BuildID: 4,
+					FieldSchema: &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_VarChar},
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: "INVERTED"},
+						{Key: "avocet_build_mode", Value: mode},
+					},
+					CurrentScalarIndexVersion: 6,
+					StorageConfig:             &indexcgopb.StorageConfig{StorageType: "local", RootPath: suite.rootPath},
+				})
+				suite.Require().NoError(err)
+				defer func() { suite.NoError(builder.Delete()) }()
+				if phase == "build" {
+					suite.Require().NoError(builder.LoadData(context.Background()))
+				}
+				task := NewIndexBuildTask(ctx, cancel, &workerpb.CreateJobRequest{BuildID: 4}, nil, nil, nil, nil, taskcommon.Resource{})
+				task.index = builder
+				cancel()
+				if phase == "load" {
+					err = task.LoadData(ctx)
+				} else {
+					err = task.Execute(ctx)
+				}
+				suite.ErrorIs(err, merr.ErrSegcoreFollyCancel)
+				suite.Equal(indexpb.JobState_JobStateRetry, getStateFromError(err))
+				stats, err := builder.UpLoad()
+				suite.Error(err)
+				suite.Nil(stats)
+			})
+		}
+	}
+}
+
 func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation() {
 	for _, when := range []string{"before native call", "while handling native error"} {
 		suite.Run(when, func() {
@@ -203,7 +244,7 @@ func (suite *IndexBuildTaskSuite) TestBuildReturnsNativeErrorAfterCancellation()
 				defer log.UnPatch()
 			}
 			// A real native call without LoadData reports its invalid state.
-			err = builder.Build()
+			err = builder.Build(ctx)
 			suite.Require().Error(err)
 			suite.ErrorIs(ctx.Err(), context.Canceled)
 			suite.NotErrorIs(err, context.Canceled)
@@ -242,12 +283,12 @@ func (suite *IndexBuildTaskSuite) TestBuildLatencyExcludesAdmissionWait() {
 		return &emptyIndex{}, nil
 	}).Build()
 	defer create.UnPatch()
-	load := mockey.Mock((*emptyIndex).LoadData).To(func(*emptyIndex) error {
+	load := mockey.Mock((*emptyIndex).LoadData).To(func(*emptyIndex, context.Context) error {
 		elapsed.Add(int64(3 * time.Second))
 		return nil
 	}).Build()
 	defer load.UnPatch()
-	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex) error {
+	build := mockey.Mock((*emptyIndex).Build).To(func(*emptyIndex, context.Context) error {
 		elapsed.Add(int64(5 * time.Second))
 		return nil
 	}).Build()
@@ -533,8 +574,7 @@ func (suite *AnalyzeTaskSuite) TestAnalyze() {
 		Dim: 1,
 	}
 
-	cm, err := dependency.NewDefaultFactory(true).NewPersistentStorageChunkManager(ctx)
-	suite.NoError(err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(suite.T().TempDir()))
 	blobs, err := suite.serializeData()
 	suite.NoError(err)
 	dataPath := metautil.BuildInsertLogPath(cm.RootPath(), suite.collectionID, suite.partitionID, suite.segmentID,

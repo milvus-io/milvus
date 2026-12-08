@@ -19,11 +19,14 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include "tantivy-index-view.h"
 #include <string>
 #include <string_view>
 #include <vector>
 #include <variant>
 #include "cachinglayer/CacheSlot.h"
+#include "avocet/inverted_index.h"
 
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
@@ -46,27 +49,17 @@ class LocalDirectory;
 
 namespace milvus::index {
 
-/** @brief Owns the Tantivy engine, validity and optional backing directory. */
-struct NgramIndexStorage {
-    NgramIndexStorage(
-        std::shared_ptr<storage::LocalDirectory> directory,
-        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
-        DataType value_type,
-        uintptr_t min_gram,
-        uintptr_t max_gram,
-        size_t avg_row_size,
-        bool mmap,
-        size_t engine_bytes);
-    int64_t
-    MemoryUsage() const;
+/** @brief Host validity and query parameters, independent of the query engine. */
+struct NgramIndexData {
+    NgramIndexData(uint32_t count,
+                   const std::vector<size_t>& null_offsets,
+                   DataType value_type,
+                   uintptr_t min_gram,
+                   uintptr_t max_gram,
+                   size_t avg_row_size);
     cachinglayer::ResourceUsage
     CellByteSize() const;
 
-    // Mmap readers keep the unique materialized directory alive. Heap readers
-    // own a Tantivy RamDirectory copy and therefore leave this null.
-    std::shared_ptr<storage::LocalDirectory> directory_;
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
     // Validity materialized once at open instead of replaying the null-offset
     // vector on every IsNull/IsNotNull call, which sit on the query hot path.
     // The offset vector is not retained: it would duplicate the same
@@ -84,12 +77,40 @@ struct NgramIndexStorage {
     // Persisted as `ngram_avg_row_size` and used only by the cost policy above.
     size_t avg_row_size_{0};
 
+    uint32_t count_{0};
+};
+
+/** @brief Owns one immutable engine, validity and optional backing directory. */
+struct NgramIndexStorage {
+    using Engine =
+        std::variant<std::shared_ptr<milvus::tantivy::TantivyIndexWrapper>,
+                     std::shared_ptr<avocet::InvertedIndex<avocet::Utf8>>>;
+    NgramIndexStorage(std::shared_ptr<storage::LocalDirectory> directory,
+                      Engine engine,
+                      std::shared_ptr<const std::vector<size_t>> null_offsets,
+                      DataType value_type,
+                      uintptr_t min_gram,
+                      uintptr_t max_gram,
+                      size_t avg_row_size,
+                      bool mmap,
+                      size_t engine_bytes);
+    int64_t
+    MemoryUsage() const;
+    cachinglayer::ResourceUsage
+    CellByteSize() const;
+
+    // Mmap readers keep the unique materialized directory alive. Heap readers
+    // own a Tantivy RamDirectory copy and therefore leave this null.
+    std::shared_ptr<storage::LocalDirectory> directory_;
+    Engine engine_;
+    NgramIndexData data_;
+
     bool mmap_{false};
-    // Exact retained staged bytes on mmap, or the managed-file payload copied
-    // into Tantivy's RamDirectory. Rust reader/allocator overhead is not
+    // Retained staged bytes on mmap, managed-file bytes in Tantivy RamDirectory,
+    // or directly built native dictionary capacity. Reopened native payloads are
+    // charged by their own cache and must pass zero here. Rust reader/allocator overhead is not
     // exposed by the binding and is intentionally not replaced by an estimate.
     size_t engine_bytes_{0};
-    uint32_t count_{0};
 };
 
 class NgramIndexReader;
@@ -99,7 +120,7 @@ class NgramIndex final : public IIndex,
                          public std::enable_shared_from_this<NgramIndex> {
  public:
     NgramIndex(std::shared_ptr<storage::LocalDirectory> directory,
-               std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
+               NgramIndexStorage::Engine engine,
                std::shared_ptr<const std::vector<size_t>> null_offsets,
                DataType value_type,
                uintptr_t min_gram,
@@ -111,7 +132,15 @@ class NgramIndex final : public IIndex,
     NgramIndex(std::shared_ptr<cachinglayer::CacheSlot<NgramIndexStorage>> slot,
                IndexMetadata metadata,
                uintptr_t min_gram,
-               uintptr_t max_gram);
+               uintptr_t max_gram,
+               std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>>
+                   data_slot = {});
+    NgramIndex(
+        std::shared_ptr<tantivy::TantivyIndexWrapper> reader,
+        std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> data_slot,
+        IndexMetadata metadata,
+        uintptr_t min_gram,
+        uintptr_t max_gram);
     IndexMetadata
     Metadata() const override;
     IIndexReaderBasePtr
@@ -121,9 +150,24 @@ class NgramIndex final : public IIndex,
 
  private:
     friend class NgramIndexReader;
+    friend struct LoaderTestAccess;
     friend class JsonPathIndex;
+
+    // Retain the existence bytes and their cache charge for the JSON request.
+    std::shared_ptr<const TargetBitmap>
+    PinJsonExists(milvus::OpContext* context) const {
+        auto storage = std::holds_alternative<CachedTantivy>(storage_)
+                           ? nullptr
+                           : PinStorage(context);
+        auto data = PinData(context, storage);
+        return {data, data->json_exists.get()};
+    }
+
     std::shared_ptr<const NgramIndexStorage>
     PinStorage(milvus::OpContext* op_ctx) const;
+    std::shared_ptr<const NgramIndexData>
+    PinData(milvus::OpContext* op_ctx,
+            const std::shared_ptr<const NgramIndexStorage>& initialized) const;
     std::pair<uintptr_t, uintptr_t>
     GramBounds() const;
     struct CachedStorage {
@@ -131,8 +175,18 @@ class NgramIndex final : public IIndex,
         IndexMetadata metadata;
         uintptr_t min_gram;
         uintptr_t max_gram;
+        std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> data_slot;
     };
-    std::variant<std::shared_ptr<const NgramIndexStorage>, CachedStorage>
+    struct CachedTantivy {
+        std::shared_ptr<tantivy::TantivyIndexWrapper> reader;
+        std::shared_ptr<cachinglayer::CacheSlot<NgramIndexData>> data_slot;
+        IndexMetadata metadata;
+        uintptr_t min_gram;
+        uintptr_t max_gram;
+    };
+    std::variant<std::shared_ptr<const NgramIndexStorage>,
+                 CachedStorage,
+                 CachedTantivy>
         storage_;
 };
 
@@ -140,25 +194,22 @@ class NgramIndexReader final : public IIndexReaderBase,
                                public INgramReader,
                                public INullReader {
  public:
-    NgramIndexReader(
-        std::shared_ptr<storage::LocalDirectory> directory,
-        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
-        DataType value_type,
-        uintptr_t min_gram,
-        uintptr_t max_gram,
-        size_t avg_row_size,
-        bool mmap,
-        size_t engine_bytes);
+    NgramIndexReader(std::shared_ptr<storage::LocalDirectory> directory,
+                     NgramIndexStorage::Engine engine,
+                     std::shared_ptr<const std::vector<size_t>> null_offsets,
+                     DataType value_type,
+                     uintptr_t min_gram,
+                     uintptr_t max_gram,
+                     size_t avg_row_size,
+                     bool mmap,
+                     size_t engine_bytes);
 
     ~NgramIndexReader() override;
 
     // ---- IIndexReaderBase ----------------------------------------
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
-    }
+    Prefetch() const override;
 
     ReaderCaps
     Caps() const override;
@@ -213,28 +264,35 @@ class NgramIndexReader final : public IIndexReaderBase,
     // Cost policy: for a very selective pre-filter, tokenize and intersect
     // iteratively instead of running the full ngram match query.
     bool
-    ShouldUseBatchStrategy(const NgramIndexStorage& storage,
+    ShouldUseBatchStrategy(const NgramIndexData& data,
                            double pre_filter_hit_rate) const;
 
     // AND-merges every literal's candidates using the cost policy above.
     void
-    ApplyLiterals(const NgramIndexStorage& storage,
+    ApplyLiterals(const NgramIndexData& data,
                   const std::vector<std::string>& literals,
                   TargetBitmap& candidates) const;
 
     void
-    ApplyIterativeNgramFilter(const NgramIndexStorage& storage,
+    ApplyIterativeNgramFilter(const NgramIndexData& data,
                               const std::vector<std::string>& sorted_terms,
                               size_t total_count,
                               TargetBitmap& bitset) const;
 
     std::shared_ptr<const NgramIndex> index_;
     milvus::OpContext* const op_ctx_;
-    mutable std::once_flag storage_once_;
-    mutable std::shared_ptr<const NgramIndexStorage> storage_;
+    mutable std::once_flag data_once_;
+    mutable std::once_flag reader_once_;
+    mutable std::shared_ptr<const NgramIndexData> data_;
+    mutable std::optional<tantivy::TantivyIndexView> tantivy_view_;
+    // Each request owns a serial View; different readers can query concurrently.
+    mutable std::unique_ptr<avocet::InvertedIndexView<avocet::Utf8>>
+        native_view_;
 
-    const std::shared_ptr<const NgramIndexStorage>&
-    GetStorage() const;
+    const std::shared_ptr<const NgramIndexData>&
+    GetData() const;
+    tantivy::TantivyIndexView&
+    GetTantivyView() const;
 };
 
 }  // namespace milvus::index

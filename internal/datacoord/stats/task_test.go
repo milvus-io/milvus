@@ -1363,6 +1363,7 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			Files:                     files,
 			CurrentScalarIndexVersion: 7,
 		},
+		501: {FieldID: 501, Version: 1, BuildID: s.taskID, Files: []string{basePath + "/_stats/text_index.501/milvus_packed_inverted_index.v3"}, CurrentScalarIndexVersion: 5},
 	}
 
 	testCases := []struct {
@@ -1384,7 +1385,7 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			// Result already persisted (same BuildID): the idempotent-replay guard
 			// short-circuits before any manifest transaction.
 			name:           "already_applied_skip",
-			preStats:       map[int64]*datapb.TextIndexStats{500: {FieldID: 500, BuildID: s.taskID}},
+			preStats:       map[int64]*datapb.TextIndexStats{500: {FieldID: 500, BuildID: s.taskID}, 501: {FieldID: 501, BuildID: s.taskID}},
 			logs:           freshStats,
 			expectCommit:   false,
 			expectManifest: currentManifest,
@@ -1414,11 +1415,18 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 					// Rebased on the segment's current manifest (version 2), not the
 					// worker's plan-time base.
 					s.Equal(currentManifest, baseManifest)
-					s.Require().Len(updates.Stats, 1)
-					s.Equal("text_index.500", updates.Stats[0].Key)
-					s.Equal(files, updates.Stats[0].Files)
-					// Scalar index version pinned to the value the worker built with.
-					s.Equal("7", updates.Stats[0].Metadata["current_scalar_index_version"])
+					s.Require().Len(updates.Stats, 2)
+					for _, entry := range updates.Stats {
+						_, fieldID, ok := packed.ParseStatKey(entry.Key)
+						s.Require().True(ok)
+						s.Require().Contains(freshStats, fieldID)
+						s.Equal(freshStats[fieldID].GetFiles(), entry.Files)
+						if fieldID == 500 {
+							s.Equal("7", entry.Metadata["current_scalar_index_version"])
+						} else {
+							s.Equal("5", entry.Metadata["current_scalar_index_version"])
+						}
+					}
 					return meta.MockManifestUpdateResult(committedManifest, updates), nil
 				}).Build()
 			defer mockCommit.UnPatch()

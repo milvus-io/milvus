@@ -14,13 +14,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <future>
+#include <latch>
+#include <thread>
+#include "config/ConfigKnowhere.h"
+#include "folly/ScopeGuard.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
+#include "knowhere/thread_pool.h"
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,14 +40,21 @@
 #include "common/Array.h"
 #include "index/Families.h"
 #include "index/Meta.h"
+#include "index/PackedIndexLoad.h"
+#include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/scalar/inverted/InvertedIndexBuilder.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "indexbuilder/BuildSession.h"
+#include "indexbuilder/index_c.h"
+#include "segcore/segment_c.h"
+#include <cstdlib>
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "knowhere/version.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/InsertData.h"
+#include "storage/LocalChunkManager.h"
 #include "storage/PayloadReader.h"
 #include "storage/Util.h"
 #include "milvus-storage/properties.h"
@@ -134,6 +151,49 @@ class BuildSessionTest : public ::testing::Test {
 
     std::shared_ptr<storage::LocalDirectory> remote_;
 };
+
+TEST_F(BuildSessionTest, NativeEncryptionPolicyUsesBuildVersionAndFamily) {
+    struct Case {
+        schemapb::DataType type;
+        const char* index_type;
+        BuildPurpose purpose;
+        bool native;
+    };
+    const Case cases[] = {
+        {schemapb::Int64, "INVERTED", BuildPurpose::ScalarIndex, true},
+        {schemapb::VarChar, "NGRAM", BuildPurpose::ScalarIndex, true},
+        {schemapb::Text, "INVERTED", BuildPurpose::TextIndex, true},
+        {schemapb::JSON, "INVERTED", BuildPurpose::ScalarIndex, true},
+        {schemapb::Int64, "HYBRID", BuildPurpose::ScalarIndex, true},
+        {schemapb::Int64, "BITMAP", BuildPurpose::ScalarIndex, false},
+        {schemapb::Int64, "STL_SORT", BuildPurpose::ScalarIndex, false},
+    };
+    for (const auto& item : cases) {
+        for (const auto version : {0, 3, 5, 6}) {
+            SCOPED_TRACE(std::string(item.index_type) + "/" +
+                         std::to_string(static_cast<int>(item.type)) + "/" +
+                         std::to_string(version));
+            auto info = BuildInfo(item.type, item.index_type, 1, version);
+            if (item.purpose == BuildPurpose::TextIndex) {
+                auto* analyzer = info.mutable_field_schema()->add_type_params();
+                analyzer->set_key("enable_analyzer");
+                analyzer->set_value("true");
+            }
+            if (item.type == schemapb::JSON) {
+                auto* cast = info.add_index_params();
+                cast->set_key(JSON_CAST_TYPE);
+                cast->set_value("VARCHAR");
+                auto* path = info.add_index_params();
+                path->set_key(JSON_PATH);
+                path->set_value("/values");
+            }
+            const auto prepared = AdaptBuildIndexInfo(info, item.purpose);
+            EXPECT_EQ(
+                prepared.request.output.encrypted_slice_bytes,
+                item.native && version == 6 ? 1024 * 1024 : 16 * 1024 * 1024);
+        }
+    }
+}
 
 TEST_F(BuildSessionTest, ScalarAndTextManifestInputsKeepTalonConfiguration) {
     for (const uint32_t stages : {uint32_t{0}, uint32_t{1}, UINT32_MAX}) {
@@ -249,8 +309,12 @@ TEST_F(BuildSessionTest, ResidentVectorsBuildAfterLoading) {
 TEST_F(BuildSessionTest, AllNullVectorsReleasePreparedAllocation) {
     constexpr int64_t rows = 8;
     constexpr int64_t dim = 4;
-    for (const auto* type : {knowhere::IndexEnum::INDEX_HNSW,
-                             knowhere::IndexEnum::INDEX_DISKANN}) {
+    for (const auto* type : {
+             knowhere::IndexEnum::INDEX_HNSW,
+#ifdef BUILD_DISK_ANN
+             knowhere::IndexEnum::INDEX_DISKANN,
+#endif
+         }) {
         auto info = BuildInfo(schemapb::DataType::FloatVector, type, rows, 3);
         info.set_dim(dim);
         info.set_current_index_version(
@@ -277,8 +341,12 @@ TEST_F(BuildSessionTest, AllNullVectorsReleasePreparedAllocation) {
 }
 
 TEST_F(BuildSessionTest, EmptyVectorSourceSkipsPersistence) {
-    for (const auto* type : {knowhere::IndexEnum::INDEX_HNSW,
-                             knowhere::IndexEnum::INDEX_DISKANN}) {
+    for (const auto* type : {
+             knowhere::IndexEnum::INDEX_HNSW,
+#ifdef BUILD_DISK_ANN
+             knowhere::IndexEnum::INDEX_DISKANN,
+#endif
+         }) {
         SCOPED_TRACE(type);
         auto info = BuildInfo(schemapb::DataType::FloatVector, type, 0, 3);
         info.set_dim(4);
@@ -1042,6 +1110,526 @@ TEST_F(BuildSessionTest, EmptyScalarSourceSkipsPersistence) {
         }
     }
 }
+
+// Cancel only after a real builder finishes, to exercise the session's result boundary.
+class CancelAfterNativeBuild final
+    : public index::IArtifactBuilder<
+          index::ScalarBuildInput<std::string_view>> {
+ public:
+    CancelAfterNativeBuild(std::shared_ptr<folly::CancellationSource> source,
+                           bool empty)
+        : source_(std::move(source)), empty_(empty) {
+    }
+    storage::ArtifactPtr
+        Build(const index::ScalarBuildInput<std::string_view>& input) &&
+        override {
+        EXPECT_NE(input.op_context, nullptr);
+        if (input.op_context)
+            EXPECT_EQ(input.op_context->build_id, 1000);
+        auto artifact = index::InvertedIndexBuilder<std::string_view>(
+                            {.field_name = "values",
+                             .field_type = DataType::VARCHAR,
+                             .value_type = DataType::VARCHAR,
+                             .scalar_version = 6})
+                            .Build(input);
+        source_->requestCancellation();
+        if (empty_)
+            ThrowInfo(DataIsEmpty, "injected empty result after cancellation");
+        return artifact;
+    }
+
+ private:
+    std::shared_ptr<folly::CancellationSource> source_;
+    const bool empty_;
+};
+
+TEST_F(BuildSessionTest, CancelledResultCannotBecomeArtifactOrSkippedEmpty) {
+    for (const bool empty : {false, true}) {
+        SCOPED_TRACE(empty);
+        auto source = std::make_shared<folly::CancellationSource>();
+        const std::string family =
+            empty ? "test_cancel_empty" : "test_cancel_artifact";
+        index::BuilderRegistry<
+            index::ScalarBuildInput<std::string_view>>::Instance()
+            .Register(family, [source, empty](const index::BuildParams&) {
+                return std::make_unique<CancelAfterNativeBuild>(source, empty);
+            });
+        auto info = BuildInfo(
+            schemapb::DataType::VarChar, index::INVERTED_INDEX_TYPE, 2, 6);
+        info.add_insert_files(InsertPath());
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        prepared.request.family = family;
+        auto data =
+            storage::CreateFieldData(DataType::VARCHAR, DataType::NONE, false);
+        const std::string values[] = {"alpha", "beta"};
+        data->FillFieldData(values, 2);
+        WriteInsert(prepared.file_manager_context, data);
+        BuildSession session(prepared.request, prepared.file_manager_context);
+        session.LoadData();
+        const auto before = RemoteEntries();
+        try {
+            session.Build(source->getToken());
+            ADD_FAILURE() << "cancelled result was retained";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), FollyCancel);
+        }
+        EXPECT_THROW(session.Publish(), SegcoreError);
+        EXPECT_EQ(RemoteEntries(), before);
+    }
+}
+
+// Exercise source decoding and the real native builders, including JSON projection.
+class NativeBuildSessionCancellationTest
+    : public BuildSessionTest,
+      public testing::WithParamInterface<std::tuple<const char*, int>> {
+ protected:
+    PreparedBuild
+    Prepare(size_t rows, const std::string& staging) {
+        const auto [mode, family] = GetParam();
+        const bool json = family == 4 || family == 5 || family == 7;
+        const bool array = family == 6;
+        const bool ngram = family == 2 || family == 5;
+        const auto type = json          ? schemapb::DataType::JSON
+                          : array       ? schemapb::DataType::Array
+                          : family == 1 ? schemapb::DataType::Text
+                                        : schemapb::DataType::VarChar;
+        auto info = BuildInfo(
+            type,
+            ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE,
+            rows,
+            6);
+        const auto param = [&](const std::string& key,
+                               const std::string& value) {
+            auto* p = info.add_index_params();
+            p->set_key(key);
+            p->set_value(value);
+        };
+        param(index::AVOCET_BUILD_MODE, mode);
+        if (ngram) {
+            param(index::MIN_GRAM, "2");
+            param(index::MAX_GRAM, "3");
+        }
+        if (json) {
+            param(JSON_PATH, "/v");
+            param(JSON_CAST_TYPE, family == 7 ? "ARRAY_VARCHAR" : "VARCHAR");
+        }
+        if (array)
+            info.mutable_field_schema()->set_element_type(
+                schemapb::DataType::VarChar);
+        if (family == 1) {
+            auto* p = info.mutable_field_schema()->add_type_params();
+            p->set_key("enable_analyzer");
+            p->set_value("true");
+        }
+        if (rows)
+            info.add_insert_files(InsertPath());
+        auto prepared = AdaptBuildIndexInfo(
+            info,
+            family == 1 ? BuildPurpose::TextIndex : BuildPurpose::ScalarIndex);
+        prepared.request.staging_parent = staging;
+        prepared.request.params["local_dir"] = staging;
+        if (rows) {
+            auto data = storage::CreateFieldData(
+                static_cast<DataType>(type),
+                array ? DataType::VARCHAR : DataType::NONE,
+                false);
+            if (json) {
+                std::vector<Json> values;
+                values.reserve(rows);
+                for (size_t row = 0; row < rows; ++row)
+                    values.emplace_back(std::string_view(
+                        family == 7 ? R"({"v":["alpha","beta"]})"
+                        : row % 2   ? R"({"v":"alpha"})"
+                                    : R"({"v":"beta"})"));
+                data->FillFieldData(values.data(), rows);
+            } else if (array) {
+                schemapb::ScalarField values;
+                values.mutable_string_data()->add_data("alpha");
+                values.mutable_string_data()->add_data("beta");
+                std::vector<Array> arrays(rows, Array(values));
+                data->FillFieldData(arrays.data(), rows);
+            } else {
+                std::vector<std::string> values;
+                values.reserve(rows);
+                for (size_t row = 0; row < rows; ++row)
+                    values.push_back(row % 2 ? "alpha" : "beta");
+                data->FillFieldData(values.data(), rows);
+            }
+            WriteInsert(prepared.file_manager_context, data);
+        }
+        return prepared;
+    }
+
+    void
+    RunLoadPrecancel(bool through_c_api);
+
+    void
+    RunLoadCancellation(bool through_c_api);
+
+    void
+    RunPrecancel(bool through_c_api);
+
+    void
+    RunCancellationAndRetry(bool through_c_api);
+
+    // Decode the actual C status without changing its native error code.
+    static void
+    RequireCapiSuccess(CStatus status) {
+        auto release = folly::makeGuard([&] {
+            if (status.error_code != Success)
+                std::free(const_cast<char*>(status.error_msg));
+        });
+        if (status.error_code != Success) {
+            throw SegcoreError(static_cast<ErrorCode>(status.error_code),
+                               status.error_msg ? status.error_msg
+                                                : "missing C status message");
+        }
+    }
+
+    // Cancellation poisons this one-shot session and must not publish or retain staging.
+    void
+    ExpectCancelled(BuildSession& session,
+                    auto&& build,
+                    const std::vector<std::string>& remote,
+                    const std::string& staging) {
+        try {
+            build();
+            ADD_FAILURE() << "cancelled build returned successfully";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), FollyCancel);
+        }
+        EXPECT_THROW(session.Publish(), SegcoreError);
+        EXPECT_THROW(session.Build(), SegcoreError);
+        EXPECT_EQ(RemoteEntries(), remote);
+        EXPECT_TRUE(std::filesystem::is_empty(staging));
+    }
+};
+
+// Observe real binlog I/O and optionally hold its destination until released.
+class LoadDataChunkManager : public storage::LocalChunkManager {
+ public:
+    using LocalChunkManager::LocalChunkManager;
+    uint64_t
+    Size(const std::string& path) override {
+        ++sizes;
+        return LocalChunkManager::Size(path);
+    }
+    uint64_t
+    Read(const std::string& path, void* output, uint64_t bytes) override {
+        ++reads;
+        if (on_read)
+            on_read();
+        return LocalChunkManager::Read(path, output, bytes);
+    }
+    std::atomic<size_t> sizes{0}, reads{0};
+    std::function<void()> on_read;
+};
+
+void
+NativeBuildSessionCancellationTest::RunLoadPrecancel(bool through_c_api) {
+    auto staging = storage::LocalDirectory::CreateOwned(
+        "/tmp", "load-cancel-XXXXXX", "load cancellation");
+    for (const size_t rows : {0, 16}) {
+        SCOPED_TRACE(rows);
+        auto prepared = Prepare(rows, staging->Path());
+        auto chunks = std::make_shared<LoadDataChunkManager>(remote_->Path());
+        prepared.file_manager_context.chunkManagerPtr = chunks;
+        BuildSession session(prepared.request, prepared.file_manager_context);
+        folly::CancellationSource cancel;
+        cancel.requestCancellation();
+        auto source = NewLoadCancellationSource();
+        auto release_source =
+            folly::makeGuard([&] { ReleaseLoadCancellationSource(source); });
+        CancelLoadCancellationSource(source);
+        ExpectCancelled(
+            session,
+            [&] {
+                if (through_c_api)
+                    RequireCapiSuccess(
+                        LoadIndexDataWithCancellation(&session, source));
+                else
+                    session.LoadData(cancel.getToken());
+            },
+            RemoteEntries(),
+            staging->Path());
+        EXPECT_EQ(chunks->sizes, 0);
+        EXPECT_EQ(chunks->reads, 0);
+        EXPECT_THROW(session.TryReserveBuild(), SegcoreError);
+        EXPECT_THROW(session.LoadData(), SegcoreError);
+    }
+}
+
+void
+NativeBuildSessionCancellationTest::RunLoadCancellation(bool through_c_api) {
+    auto staging = storage::LocalDirectory::CreateOwned(
+        "/tmp", "load-cancel-XXXXXX", "load cancellation");
+    auto prepared = Prepare(16, staging->Path());
+    auto chunks = std::make_shared<LoadDataChunkManager>(remote_->Path());
+    prepared.file_manager_context.chunkManagerPtr = chunks;
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::latch release{1};
+    chunks->on_read = [&] {
+        entered.set_value();
+        release.wait();
+    };
+    BuildSession session(prepared.request, prepared.file_manager_context);
+    folly::CancellationSource cancel;
+    auto source = NewLoadCancellationSource();
+    auto release_source =
+        folly::makeGuard([&] { ReleaseLoadCancellationSource(source); });
+    const auto before = RemoteEntries();
+    auto pending = std::async(std::launch::async, [&] {
+        if (through_c_api)
+            RequireCapiSuccess(LoadIndexDataWithCancellation(&session, source));
+        else
+            session.LoadData(cancel.getToken());
+    });
+    auto drain = folly::makeGuard([&] {
+        release.count_down();
+        pending.wait();
+    });
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    cancel.requestCancellation();
+    CancelLoadCancellationSource(source);
+    EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    drain.dismiss();
+    release.count_down();
+    ExpectCancelled(
+        session, [&] { pending.get(); }, before, staging->Path());
+    EXPECT_THROW(session.TryReserveBuild(), SegcoreError);
+    EXPECT_THROW(session.LoadData(), SegcoreError);
+    EXPECT_EQ(chunks->reads, 1);
+
+    chunks->on_read = {};
+    BuildSession retry(prepared.request, prepared.file_manager_context);
+    if (through_c_api)
+        ASSERT_NO_THROW(
+            RequireCapiSuccess(LoadIndexDataWithCancellation(&retry, nullptr)));
+    else
+        ASSERT_NO_THROW(retry.LoadData());
+    ASSERT_NO_THROW(retry.Build());
+    const auto stats = retry.Publish();
+    EXPECT_EQ(stats.Files().size(), 1);
+    EXPECT_GT(stats.MemSize(), 0);
+    EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+}
+
+void
+NativeBuildSessionCancellationTest::RunPrecancel(bool through_c_api) {
+    auto staging = storage::LocalDirectory::CreateOwned(
+        "/tmp", "session-cancel-XXXXXX", "cancel staging");
+    for (const size_t rows : {0, 16}) {
+        SCOPED_TRACE(rows);
+        auto prepared = Prepare(rows, staging->Path());
+        BuildSession session(prepared.request, prepared.file_manager_context);
+        session.LoadData();
+        const auto before = RemoteEntries();
+        folly::CancellationSource cancel;
+        cancel.requestCancellation();
+        auto c_source = NewLoadCancellationSource();
+        auto release =
+            folly::makeGuard([&] { ReleaseLoadCancellationSource(c_source); });
+        CancelLoadCancellationSource(c_source);
+        ExpectCancelled(
+            session,
+            [&] {
+                if (through_c_api)
+                    RequireCapiSuccess(
+                        BuildIndexWithCancellation(&session, c_source));
+                else
+                    session.Build(cancel.getToken());
+            },
+            before,
+            staging->Path());
+    }
+}
+
+void
+NativeBuildSessionCancellationTest::RunCancellationAndRetry(
+    bool through_c_api) {
+    auto staging = storage::LocalDirectory::CreateOwned(
+        "/tmp", "session-cancel-XXXXXX", "cancel staging");
+    auto prepared = Prepare(40000, staging->Path());
+    BuildSession session(prepared.request, prepared.file_manager_context);
+    session.LoadData();
+    const auto before = RemoteEntries();
+    const auto previous = knowhere::ThreadPool::GetGlobalBuildThreadPoolSize();
+    auto restore = folly::makeGuard([&] {
+        config::KnowhereInitBuildThreadPool(std::max<size_t>(1, previous));
+    });
+    config::KnowhereInitBuildThreadPool(4);
+    auto pool = knowhere::ThreadPool::GetGlobalBuildThreadPool();
+    folly::CancellationSource cancel;
+    auto c_source = NewLoadCancellationSource();
+    auto release_source =
+        folly::makeGuard([&] { ReleaseLoadCancellationSource(c_source); });
+    std::latch entered(4), release(1), exited(4);
+    auto unblock = folly::makeGuard([&] { release.count_down(); });
+    for (size_t i = 0; i < 4; ++i)
+        pool->GetPool().add([&] {
+            entered.count_down();
+            release.wait();
+            exited.count_down();
+        });
+    entered.wait();
+    auto pending = std::async(std::launch::async, [&] {
+        if (through_c_api)
+            RequireCapiSuccess(BuildIndexWithCancellation(&session, c_source));
+        else
+            session.Build(cancel.getToken());
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pool->GetPool().getTaskQueueSize() == 0 &&
+           pending.wait_for(std::chrono::milliseconds(0)) !=
+               std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool queued = pool->GetPool().getTaskQueueSize() != 0;
+    cancel.requestCancellation();
+    CancelLoadCancellationSource(c_source);
+    if (queued)
+        EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(20)),
+                  std::future_status::timeout);
+    unblock.dismiss();
+    release.count_down();
+    exited.wait();
+    ExpectCancelled(
+        session, [&] { pending.get(); }, before, staging->Path());
+    EXPECT_TRUE(queued) << "session never submitted sorting work";
+
+    BuildSession retry(prepared.request, prepared.file_manager_context);
+    retry.LoadData();
+    folly::CancellationSource active;
+    auto fresh_source = NewLoadCancellationSource();
+    auto release_fresh =
+        folly::makeGuard([&] { ReleaseLoadCancellationSource(fresh_source); });
+    if (through_c_api)
+        ASSERT_NO_THROW(RequireCapiSuccess(
+            BuildIndexWithCancellation(&retry, fresh_source)));
+    else
+        ASSERT_NO_THROW(retry.Build(active.getToken()));
+    const auto stats = retry.Publish();
+    ASSERT_EQ(stats.Files().size(), 1);
+    EXPECT_GT(stats.MemSize(), 0);
+    storage::LoadOptions options;
+    options.params = prepared.request.params;
+    auto source =
+        index::InspectPackedIndexFile({stats.Files()[0].file_name},
+                                      prepared.file_manager_context,
+                                      prepared.request.output.storage_namespace,
+                                      nullptr,
+                                      6);
+    options.params = index::AnnotateJsonProjectionCompleteness(
+        std::move(options.params), source.Directory(), source.Metadata());
+    auto reader = index::LoaderRegistry::Instance()
+                      .Lookup(prepared.request.family)
+                      .Load({index::OpenedIndexSource{std::move(source)},
+                             options,
+                             index::test::TestIndexCacheConfig()})
+                      ->CreateReader(nullptr);
+    EXPECT_EQ(reader->Count(), 40000);
+    EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+}
+
+TEST_P(NativeBuildSessionCancellationTest, LoadPrecancelDoesNotReadInput) {
+    RunLoadPrecancel(false);
+}
+TEST_P(NativeBuildSessionCancellationTest, LoadCancellationDrainsAndRebuilds) {
+    RunLoadCancellation(false);
+}
+TEST_P(NativeBuildSessionCancellationTest, CapiLoadPrecancelDoesNotReadInput) {
+    RunLoadPrecancel(true);
+}
+TEST_P(NativeBuildSessionCancellationTest,
+       CapiLoadCancellationDrainsAndRebuilds) {
+    RunLoadCancellation(true);
+}
+
+TEST_P(NativeBuildSessionCancellationTest,
+       PrecancelCannotPublishEvenEmptyInput) {
+    RunPrecancel(false);
+}
+TEST_P(NativeBuildSessionCancellationTest,
+       CancelDuringFinishThenRebuildAndPublish) {
+    RunCancellationAndRetry(false);
+}
+TEST_P(NativeBuildSessionCancellationTest,
+       CapiPrecancelCannotPublishEvenEmptyInput) {
+    RunPrecancel(true);
+}
+TEST_P(NativeBuildSessionCancellationTest,
+       CapiCancelDuringFinishThenRebuildAndPublish) {
+    RunCancellationAndRetry(true);
+}
+
+TEST_F(BuildSessionTest, CapiCancellationPreservesInvalidStateErrors) {
+    auto source = NewLoadCancellationSource();
+    auto release =
+        folly::makeGuard([&] { ReleaseLoadCancellationSource(source); });
+    CancelLoadCancellationSource(source);
+    auto prepared = AdaptBuildIndexInfo(
+        BuildInfo(
+            schemapb::DataType::VarChar, index::INVERTED_INDEX_TYPE, 0, 6),
+        BuildPurpose::ScalarIndex);
+    BuildSession session(prepared.request, prepared.file_manager_context);
+    for (auto handle :
+         {static_cast<CIndex>(nullptr), static_cast<CIndex>(&session)}) {
+        auto status = BuildIndexWithCancellation(handle, source);
+        auto free_status = folly::makeGuard([&] {
+            if (status.error_code != Success)
+                std::free(const_cast<char*>(status.error_msg));
+        });
+        EXPECT_EQ(status.error_code, UnexpectedError);
+        ASSERT_NE(status.error_msg, nullptr);
+        EXPECT_NE(
+            std::string(status.error_msg)
+                .find(handle ? "requires prepared input" : "handle was null"),
+            std::string::npos);
+    }
+    session.LoadData();
+    auto status = BuildIndexWithCancellation(&session, nullptr);
+    auto free_status = folly::makeGuard([&] {
+        if (status.error_code != Success)
+            std::free(const_cast<char*>(status.error_msg));
+    });
+    EXPECT_EQ(status.error_code, Success);
+}
+
+TEST_F(BuildSessionTest, CapiLoadKeepsLegacyEntryAndStateValidation) {
+    auto check = [](CStatus status, ErrorCode expected) {
+        auto release = folly::makeGuard([&] {
+            if (status.error_code != Success)
+                std::free(const_cast<char*>(status.error_msg));
+        });
+        EXPECT_EQ(status.error_code, expected);
+    };
+    check(LoadIndexDataWithCancellation(nullptr, nullptr), UnexpectedError);
+    auto prepared = AdaptBuildIndexInfo(
+        BuildInfo(
+            schemapb::DataType::VarChar, index::INVERTED_INDEX_TYPE, 0, 6),
+        BuildPurpose::ScalarIndex);
+    for (const bool legacy : {false, true}) {
+        SCOPED_TRACE(legacy);
+        BuildSession session(prepared.request, prepared.file_manager_context);
+        check(legacy ? LoadIndexData(&session)
+                     : LoadIndexDataWithCancellation(&session, nullptr),
+              Success);
+        check(LoadIndexDataWithCancellation(&session, nullptr),
+              UnexpectedError);
+        check(BuildIndex(&session), Success);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ModesAndFamilies,
+    NativeBuildSessionCancellationTest,
+    testing::Combine(
+        ::testing::ValuesIn(milvus::index::test::AvocetTestBackendIds()),
+        testing::Values(0, 1, 2, 4, 5, 6, 7)));
 
 }  // namespace
 }  // namespace milvus::indexbuilder

@@ -46,13 +46,16 @@ struct PackedDirectoryTargets {
     std::shared_ptr<std::vector<size_t>> null_offsets;
 };
 
+// Select destinations before allocation; all phases still validate inventory.
+enum class PackedDirectoryPart { All, Reader, Nulls };
+
 /**
  * @brief Validate the packed inventory and append engine/null destinations.
- * @pre targets.directory exists and plan retains the family state owning
- * targets.
- * @param row_count Known row bound; absent means stage null offsets on disk
- * until the engine supplies a bound. No remote payloads are read during
- * planning.
+ * @pre Reader targets require targets.directory; null-only targets require a
+ * row_count or a separately owned targets.null_directory for staging. The plan
+ * retains the family state owning targets.
+ * @param row_count Known bound in the offsets' row domain; absent means stage
+ * offsets on disk before decoding. No remote payloads are read during planning.
  * @param retain_files Keep committed engine files for file-backed readers.
  */
 inline void
@@ -63,7 +66,8 @@ PlanPackedDirectory(const storage::IndexEntryDirectory& directory,
                     bool retain_files,
                     PackedDirectoryTargets& targets,
                     IndexLoadPlan& plan,
-                    std::optional<size_t> row_count = std::nullopt) {
+                    std::optional<size_t> row_count = std::nullopt,
+                    PackedDirectoryPart part = PackedDirectoryPart::All) {
     const auto names =
         ReadRequiredIndexMeta<std::vector<std::string>>(metadata, FILE_NAMES);
     const auto has_null = ReadRequiredIndexMeta<bool>(metadata, HAS_NULL);
@@ -106,16 +110,18 @@ PlanPackedDirectory(const storage::IndexEntryDirectory& directory,
                       "packed index inventory disagrees with metadata");
         }
     }
-    targets.paths.reserve(names.size());
-    plan.entries.reserve(plan.entries.size() + names.size() + has_null);
-    for (const auto& name : names) {
-        const auto bytes = directory.At(name).plaintext_size;
-        auto path = targets.directory->Path() + "/" + name;
-        auto file = std::make_shared<storage::IndexFileTarget>(
-            path, bytes, retain_files);
-        plan.entries.push_back(
-            {name, storage::FileEntryTarget{std::move(file), 0, bytes}});
-        targets.paths.push_back(std::move(path));
+    if (part != PackedDirectoryPart::Nulls) {
+        targets.paths.reserve(names.size());
+        plan.entries.reserve(plan.entries.size() + names.size() + has_null);
+        for (const auto& name : names) {
+            const auto bytes = directory.At(name).plaintext_size;
+            auto path = targets.directory->Path() + "/" + name;
+            auto file = std::make_shared<storage::IndexFileTarget>(
+                path, bytes, retain_files);
+            plan.entries.push_back(
+                {name, storage::FileEntryTarget{std::move(file), 0, bytes}});
+            targets.paths.push_back(std::move(path));
+        }
     }
     size_t null_bytes = 0;
     if (has_null) {
@@ -126,6 +132,8 @@ PlanPackedDirectory(const storage::IndexEntryDirectory& directory,
                       null_bytes);
         }
     }
+    if (part == PackedDirectoryPart::Reader)
+        return;
     if (!has_null || row_count.has_value()) {
         if (row_count && null_bytes / sizeof(size_t) > *row_count) {
             ThrowInfo(DataFormatBroken,
@@ -142,14 +150,16 @@ PlanPackedDirectory(const storage::IndexEntryDirectory& directory,
                      null_bytes}});
         }
     } else {
-        // Engine row count is unavailable until open. Stage untrusted sidecar
-        // sizes without allocating their entire declared payload on the heap.
-        targets.null_directory = storage::LocalDirectory::CreateOwned(
-            std::filesystem::path(targets.directory->Path())
-                .parent_path()
-                .string(),
-            "packed-null-XXXXXX",
-            "packed null offsets");
+        // No usable row bound: defer allocating the declared payload until
+        // after staging, including parent offsets outside the engine domain.
+        if (!targets.null_directory) {
+            targets.null_directory = storage::LocalDirectory::CreateOwned(
+                std::filesystem::path(targets.directory->Path())
+                    .parent_path()
+                    .string(),
+                "packed-null-XXXXXX",
+                "packed null offsets");
+        }
         targets.null_file = std::make_shared<storage::IndexFileTarget>(
             targets.null_directory->Path() + "/" + INDEX_NULL_OFFSET,
             null_bytes,

@@ -93,7 +93,8 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	if segment.GetCollectionID() != collectionID {
 		return nil, nil, merr.WrapErrSegmentNotFound(segmentID, fmt.Sprintf("segment does not belong to collection %d", collectionID))
 	}
-	if segment.GetTransformStartAfterTimetick() == 0 {
+	start := meta.SegmentTransformStart(segment)
+	if start == 0 {
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", segmentID)
 	}
 	var manifestIndexes *querypb.QueryViewManifestIndexes
@@ -114,6 +115,7 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 		return nil, nil, err
 	}
 	cloned := segment.Clone()
+	cloned.TransformStartAfterTimetick = start
 	segmentutil.ReCalcRowCount(segment.SegmentInfo, cloned.SegmentInfo)
 	// Expand compressed log IDs on the snapshot, preserving the compact
 	// representation in the metadata cache.

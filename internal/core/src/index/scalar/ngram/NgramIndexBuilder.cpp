@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "index/scalar/ngram/NgramIndexBuilder.h"
+#include "index/scalar/AvocetArtifact.h"
 
 #include <algorithm>
 #include <limits>
@@ -31,6 +32,7 @@
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/ngram/NgramIndexArtifact.h"
+#include "index/scalar/ngram/NgramTokenStream.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "tantivy-wrapper.h"
 
@@ -58,11 +60,29 @@ ParseBuildParams(const Config& params) {
         ThrowInfo(DataTypeInvalid, "NGRAM build parameters must be an object");
     }
     ValidateRowDomain(params);
-    // TANTIVY_INDEX_VERSION is not consulted: the build adapter writes the
-    // generic scalar writer version into every request, and the ngram writer
-    // binding always creates Tantivy v7.
-
     NgramBuildParams result;
+    result.avocet_input_spill = AvocetInputSpill::Read(params);
+    const auto version =
+        ParseUnsigned(params, SCALAR_INDEX_ENGINE_VERSION, 2, false);
+    if (version > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        ThrowInfo(DataTypeInvalid, "NGRAM scalar version is out of range");
+    }
+    result.scalar_version = static_cast<int64_t>(version);
+    if (version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+        result.avocet_options = AvocetProperties(params);
+        if (ParseUnsigned(params, TANTIVY_INDEX_VERSION, 0, false) != 0) {
+            ThrowInfo(DataTypeInvalid,
+                      "native NGRAM conflicts with Tantivy version");
+        }
+        ValidateAvocetBackendOptions(params);
+    } else if (params.contains(AVOCET_BUILD_MODE) ||
+               params.contains("avocet_backend") ||
+               params.contains(AVOCET_RESIDENT_DICTIONARY)) {
+        ThrowInfo(DataTypeInvalid,
+                  "Avocet backend selection requires scalar version >= {}",
+                  AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
+    }
+    // Legacy requests may carry a generic Tantivy version; NGRAM always writes v7.
     const auto field_id = ParseUnsigned(params, FIELD_ID, 0, true);
     if (field_id > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         ThrowInfo(DataTypeInvalid, "NGRAM field_id is out of range");
@@ -132,6 +152,13 @@ CheckAppend(size_t current, size_t count) {
 
 NgramBuildParams
 ValidateBuildParams(NgramBuildParams params) {
+    ValidateAvocetOptionsVersion(params.avocet_options, params.scalar_version);
+    if (params.avocet_input_spill)
+        params.avocet_input_spill->Validate(
+            params.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION,
+            params.local_dir);
+    AssertInfo(params.scalar_version >= 0,
+               "NGRAM scalar version must be non-negative");
     AssertInfo(!params.field_name.empty(),
                "NGRAM builder requires a field identity");
     AssertInfo(IsStringDataType(params.value_type),
@@ -148,23 +175,32 @@ ValidateBuildParams(NgramBuildParams params) {
 class NgramBuilderCore {
  public:
     explicit NgramBuilderCore(NgramBuildParams params)
-        : params_(ValidateBuildParams(std::move(params))),
-          directory_(CreateNgramIndexDirectory(params_.local_dir)),
-          engine_(std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
-              params_.field_name.c_str(),
-              directory_->Path().c_str(),
-              params_.min_gram,
-              params_.max_gram)) {
+        : params_(ValidateBuildParams(std::move(params))) {
+        if (params_.scalar_version < AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+            directory_ = CreateNgramIndexDirectory(params_.local_dir);
+            engine_ = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
+                params_.field_name.c_str(),
+                directory_->Path().c_str(),
+                params_.min_gram,
+                params_.max_gram);
+        }
     }
 
     template <typename T>
     void
-    ReserveNullOffsets(const ScalarBuildInput<T>& input) {
+    PrepareInput(const ScalarBuildInput<T>& input) {
+        CheckScalarBuildCancellation(input.op_context);
         size_t total = 0;
+        size_t rows = 0;
         for (const auto& batch : input.batches) {
+            CheckScalarBuildCancellation(input.op_context);
+            CheckAppend(rows, batch.values.size());
+            rows += batch.values.size();
             size_t invalid = 0;
             if constexpr (std::is_same_v<T, JsonProjectedString>) {
                 for (size_t i = 0; i < batch.values.size(); ++i) {
+                    if (i % 4096 == 0)
+                        CheckScalarBuildCancellation(input.op_context);
                     invalid += batch.values[i].state ==
                                        JsonProjectedStringState::FieldNull
                                    ? 1
@@ -172,6 +208,8 @@ class NgramBuilderCore {
                 }
             } else if (batch.validity) {
                 for (size_t i = 0; i < batch.values.size(); ++i) {
+                    if (i % 4096 == 0)
+                        CheckScalarBuildCancellation(input.op_context);
                     invalid += batch.validity[i] ? 0 : 1;
                 }
             }
@@ -182,10 +220,21 @@ class NgramBuilderCore {
             total += invalid;
         }
         null_offsets_.reserve(total);
+        if (params_.scalar_version >= AVOCET_MINIMUM_SCALAR_INDEX_VERSION) {
+            auto spec = MakeAvocetBuildSpec(rows);
+            directory_ = CreateAvocetBuildDirectory(params_.local_dir);
+            if (directory_) spec.payload_directory = directory_->Path();
+            if (params_.avocet_input_spill)
+                params_.avocet_input_spill->ApplyTo(spec);
+            native_ =
+                std::make_unique<avocet::InvertedIndexBuilder<avocet::Utf8>>(
+                    spec, params_.avocet_options);
+        }
     }
 
     void
-    AddBatch(const ScalarBuildBatch<std::string_view>& batch) {
+    AddBatch(const ScalarBuildBatch<std::string_view>& batch,
+             milvus::OpContext* context) {
         AddRows(
             batch.values.size(),
             [&batch](size_t i) {
@@ -193,22 +242,37 @@ class NgramBuilderCore {
                            ? JsonProjectedStringState::FieldNull
                            : JsonProjectedStringState::Value;
             },
-            [&batch](size_t i) { return batch.values[i]; });
+            [&batch](size_t i) { return batch.values[i]; },
+            context);
     }
 
     void
-    AddBatch(const ScalarBuildBatch<JsonProjectedString>& batch) {
+    AddBatch(const ScalarBuildBatch<JsonProjectedString>& batch,
+             milvus::OpContext* context) {
         AssertInfo(!batch.validity,
                    "JSON NGRAM tri-state input must not carry a separate "
                    "validity view");
         AddRows(
             batch.values.size(),
             [&batch](size_t i) { return batch.values[i].state; },
-            [&batch](size_t i) { return batch.values[i].value; });
+            [&batch](size_t i) { return batch.values[i].value; },
+            context);
     }
 
     storage::ArtifactPtr
-    Finish() && {
+    Finish(milvus::OpContext* context) && {
+        const auto avg_row_size =
+            valid_rows_ == 0 ? 0 : total_bytes_ / valid_rows_;
+        if (native_) {
+            return std::make_unique<NgramIndexArtifact>(
+                NgramIndexArtifact::NativeBuild{
+                    std::move(*native_).Finish(context),
+                    params_.scalar_version,
+                    params_.min_gram,
+                    params_.max_gram},
+                std::move(null_offsets_),
+                avg_row_size);
+        }
         // On every failure path the writer must be destroyed before its
         // directory owner removes the files it may still reference.
         auto directory = std::move(directory_);
@@ -218,8 +282,6 @@ class NgramBuilderCore {
         engine->finish();
         engine.reset();
 
-        const auto avg_row_size =
-            valid_rows_ == 0 ? 0 : total_bytes_ / valid_rows_;
         return std::make_unique<NgramIndexArtifact>(
             std::move(directory), std::move(null_offsets), avg_row_size);
     }
@@ -227,12 +289,17 @@ class NgramBuilderCore {
  private:
     template <typename StateAt, typename ValueAt>
     void
-    AddRows(size_t n, StateAt state_at, ValueAt value_at) {
+    AddRows(size_t n,
+            StateAt state_at,
+            ValueAt value_at,
+            milvus::OpContext* context) {
         CheckAppend(count_, n);
 
         size_t added_bytes = 0;
         size_t added_rows = 0;
         for (size_t i = 0; i < n; ++i) {
+            if (i % 4096 == 0)
+                CheckScalarBuildCancellation(context);
             switch (state_at(i)) {
                 case JsonProjectedStringState::FieldNull:
                 case JsonProjectedStringState::NoValue:
@@ -260,13 +327,32 @@ class NgramBuilderCore {
         }
 
         std::string owned;
+        // shortcut: retain one row's gram views; use bounded occurrence batches
+        // when the engine supports external builds of very large text rows.
+        std::vector<std::string_view> grams;
         for (size_t i = 0; i < n; ++i) {
+            if (i % 4096 == 0)
+                CheckScalarBuildCancellation(context);
             const auto offset = count_ + i;
             const auto state = state_at(i);
-            if (state != JsonProjectedStringState::Value) {
-                if (state == JsonProjectedStringState::FieldNull) {
-                    null_offsets_.push_back(offset);
+            if (state == JsonProjectedStringState::FieldNull) {
+                null_offsets_.push_back(offset);
+            }
+            if (native_) {
+                grams.clear();
+                if (state == JsonProjectedStringState::Value) {
+                    NgramTokenStream stream(value_at(i),
+                                            params_.min_gram,
+                                            params_.max_gram,
+                                            context);
+                    while (const auto gram = stream.Next())
+                        grams.push_back(*gram);
                 }
+                const uint64_t offsets[] = {0, grams.size()};
+                native_->AddDocuments({grams, offsets}, context);
+                continue;
+            }
+            if (state != JsonProjectedStringState::Value) {
                 const std::string* empty = nullptr;
                 engine_->add_array_data(empty, 0, static_cast<int64_t>(offset));
                 continue;
@@ -283,6 +369,7 @@ class NgramBuilderCore {
     // The writer must be destroyed before its directory owner.
     std::shared_ptr<storage::LocalDirectory> directory_;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
+    std::unique_ptr<avocet::InvertedIndexBuilder<avocet::Utf8>> native_;
     std::vector<size_t> null_offsets_;
     size_t total_bytes_{0};
     size_t valid_rows_{0};
@@ -300,11 +387,13 @@ NgramIndexBuilder<T>::~NgramIndexBuilder() = default;
 template <typename T>
 storage::ArtifactPtr
 NgramIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
-    core_->ReserveNullOffsets(input);
+    AssertInfo(core_ != nullptr, "NGRAM builder has already been consumed");
+    auto core = std::move(core_);
+    core->PrepareInput(input);
     for (const auto& batch : input.batches) {
-        core_->AddBatch(batch);
+        core->AddBatch(batch, input.op_context);
     }
-    return std::move(*core_).Finish();
+    return std::move(*core).Finish(input.op_context);
 }
 
 namespace {

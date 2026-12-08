@@ -32,6 +32,10 @@ SegcoreSetEnableInterminSegmentIndex(const bool);
 CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
+// Startup-only scalar version for newly created sealed segments' local Text builds.
+CStatus
+SegcoreSetLocalTextIndexVersion(int64_t version);
+
 void
 SegcoreSetStorageV3Enabled(const bool);
 

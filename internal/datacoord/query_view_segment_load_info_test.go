@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -80,6 +81,51 @@ func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 	require.ErrorIs(t, merr.Error(infos[0].GetStatus()), merr.ErrServiceNotReady)
 	require.Nil(t, infos[0].LoadInfo)
 	require.Empty(t, indexes)
+}
+
+func TestQueryViewSegmentLoadInfoLegacyReplayCursor(t *testing.T) {
+	patchIndexes := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).Return([]*model.Index(nil), map[int64]map[UniqueID]*model.SegmentIndex(nil)).Build()
+	defer patchIndexes.UnPatch()
+	for _, tc := range []struct {
+		name    string
+		segment *datapb.SegmentInfo
+		want    uint64
+	}{
+		{"ordinary", &datapb.SegmentInfo{StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 100},
+		{"explicit_wins", &datapb.SegmentInfo{TransformStartAfterTimetick: 300, CommitTimestamp: 200, StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 300},
+		{"committed_import", &datapb.SegmentInfo{IsImporting: true, CommitTimestamp: 200, StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 200},
+		{"unknown", &datapb.SegmentInfo{}, 0},
+		{"zero_start", &datapb.SegmentInfo{StartPosition: &msgpb.MsgPosition{}}, 0},
+		{"uncommitted_import", &datapb.SegmentInfo{IsImporting: true, StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 0},
+		{"compacted", &datapb.SegmentInfo{CreatedByCompaction: true, StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 0},
+		{"compaction_parents", &datapb.SegmentInfo{CompactionFrom: []int64{9}, StartPosition: &msgpb.MsgPosition{Timestamp: 100}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.segment.ID, tc.segment.CollectionID = 10, 1
+			tc.segment.StorageVersion = storage.StorageV2
+			original := proto.Clone(tc.segment)
+			patchSegment := mockey.Mock((*meta.Meta).GetSegment).Return(&meta.SegmentInfo{SegmentInfo: tc.segment}).Build()
+			defer patchSegment.UnPatch()
+			im := &index.IndexMeta{}
+			s := &Server{meta: &meta.Meta{IndexCatalog: im}, domainMetas: domainMetas{indexMeta: im}}
+			s.UpdateStateCode(commonpb.StateCode_Healthy)
+			results, _, err := s.GetQueryViewSegmentLoadInfos(t.Context(), 1, []int64{10}, types.QueryViewIndexFull)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.True(t, proto.Equal(original, tc.segment), "loading must not mutate cached metadata")
+			if tc.want == 0 {
+				require.ErrorIs(t, merr.Error(results[0].Status), merr.ErrServiceNotReady)
+				require.True(t, results[0].Status.GetRetriable())
+				require.Nil(t, results[0].LoadInfo)
+				return
+			}
+			require.NoError(t, merr.Error(results[0].Status))
+			require.Equal(t, tc.want, results[0].LoadInfo.GetTransformStartAfterTimetick())
+			require.True(t, proto.Equal(tc.segment.GetStartPosition(), results[0].LoadInfo.GetStartPosition()))
+			require.Equal(t, tc.segment.GetStorageVersion(), results[0].LoadInfo.GetStorageVersion())
+			require.Empty(t, results[0].LoadInfo.GetManifestPath())
+		})
+	}
 }
 
 func TestQueryViewSegmentLoadInfoBatchIsolation(t *testing.T) {

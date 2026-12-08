@@ -17,9 +17,11 @@
 package packed
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -75,15 +77,16 @@ func TestFieldBinlogStatEntry(t *testing.T) {
 func TestTextIndexStatEntries(t *testing.T) {
 	textStats := map[int64]*datapb.TextIndexStats{
 		10: {
-			FieldID:    10,
-			Version:    5,
-			BuildID:    42,
-			Files:      []string{"file1", "file2"},
-			LogSize:    1000,
-			MemorySize: 2000,
+			FieldID:                   10,
+			Version:                   5,
+			BuildID:                   42,
+			Files:                     []string{"file1", "file2"},
+			LogSize:                   1000,
+			MemorySize:                2000,
+			CurrentScalarIndexVersion: 3,
 		},
 	}
-	entries := TextIndexStatEntries(textStats, 3)
+	entries := TextIndexStatEntries(textStats)
 	assert.Len(t, entries, 1)
 	e := entries[0]
 	assert.Equal(t, "text_index.10", e.Key)
@@ -117,4 +120,20 @@ func TestJSONKeyStatEntries(t *testing.T) {
 	assert.Equal(t, "500", e.Metadata["log_size"])
 	assert.Equal(t, "800", e.Metadata["memory_size"])
 	assert.Equal(t, "2", e.Metadata["json_key_stats_data_format"])
+}
+
+func TestTextIndexStatEntriesPreserveBuiltVersions(t *testing.T) {
+	stats := map[int64]*datapb.TextIndexStats{
+		10: {CurrentScalarIndexVersion: 0},
+		11: {CurrentScalarIndexVersion: 5},
+		12: {CurrentScalarIndexVersion: 6},
+	}
+	entries := TextIndexStatEntries(stats)
+	require.Len(t, entries, len(stats))
+	for _, entry := range entries {
+		_, fieldID, ok := ParseStatKey(entry.Key)
+		require.True(t, ok)
+		require.Contains(t, stats, fieldID)
+		assert.Equal(t, fmt.Sprint(stats[fieldID].GetCurrentScalarIndexVersion()), entry.Metadata["current_scalar_index_version"])
+	}
 }

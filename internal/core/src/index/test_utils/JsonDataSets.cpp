@@ -284,6 +284,21 @@ RegisterJsonDataSets(DataCatalog& catalog) {
         .logical_value_type = DataType::VARCHAR,
         .make_data = MakeProjectedArrayVarchar,
     });
+    for (const auto name : {"JsonProjectedArrayBool",
+                            "JsonProjectedArrayDouble",
+                            "JsonProjectedArrayVarchar"}) {
+        auto dataset = catalog.Get<ArrayView>(name);
+        dataset.name += "AllValid";
+        dataset.requires_nullable = false;
+        dataset.make_data = [make = std::move(dataset.make_data)] {
+            auto data = make();
+            data.validity.set();
+            data.validity_present = false;
+            SetProjectedMetadata(data, {});
+            return data;
+        };
+        catalog.Add<ArrayView>(std::move(dataset));
+    }
 }
 
 }  // namespace milvus::index::test

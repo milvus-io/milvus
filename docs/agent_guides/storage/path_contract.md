@@ -44,6 +44,15 @@ Explore is a separate layout: local temporary manifests live under
   consuming boundary.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+- Native Text artifacts explicitly materialized for local queries use
+  `<configured parent>/text_native_<unique suffix>/index.v3`. An empty parent
+  selects the system temporary directory. The Text storage owns only the unique
+  child directory, including any Avocet mmap cache files. The Index and its
+  outstanding readers retain the storage; its destruction or failed construction
+  removes that directory. These are disposable local query files, not manifest
+  artifacts or remote GC objects.
+  The sealed segment caller supplies its configured mmap root even for heap
+  caches, falling back to `localStorage.path` when that root is empty.
 - Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
@@ -70,6 +79,40 @@ Only after installation succeeds are fields, aggregate statistics and disk
 accounting published. An obsolete entry can be detached under the oracle lock
 and physically removed after unlocking without waiting for a replacement's
 remote download. The sync still waits for that entry's local readers and removal.
+
+Nested Tantivy Inverted host-cache reloads stage parent-row NULL offsets in
+`<configured parent>/inverted_<unique suffix>/index_null_offset`, reusing the
+legacy Inverted sidecar directory helper. An empty parent uses the system
+temporary directory. The per-load plan owns only this child and removes it on
+success or failure; cached readers never retain it. The reader's own directory
+and files have independent ownership. These files are disposable query scratch,
+not manifest artifacts or remote GC objects.
+
+Sealed Tantivy Text uses independent reader and validity cache cells. Legacy
+NULL reloads reuse `<configured parent>/text_null_<unique suffix>/index_null_offset`;
+the per-load owner removes the child on success or failure. Packed NULL reloads
+decode directly into memory. Reader files use a separate `text_loaded_<unique suffix>`
+child, retained by mmap readers and released after RAM reader initialization.
+Neither cache owns the configured parent or the other cache's temporary files.
+
+Sealed Tantivy Ngram also separates reader and host-data ownership. Legacy NULL
+reloads use a distinct `<configured parent>/ngram_<unique suffix>/index_null_offset`
+child and remove it after decoding or failure. Its reader has a separate child
+with the same prefix; mmap views retain that child, RAM readers release it after
+initialization. Packed NULL/existence/average-row-size reloads use memory targets
+and create no reader directory. Existing JSON sidecar helpers retain ownership
+of any legacy existence scratch independently of the reader.
+
+Native Avocet builds with nonempty `local_dir` validate that the parent is
+absolute and contains no NUL before creating `<local_dir>/avocet_build_<suffix>/` through `LocalDirectory`. The build owns only that child, never its
+configured parent. Postings/positions use anonymous `O_TMPFILE` files; this filesystem
+capability is required, and unsupported filesystems fail without a heap fallback.
+The child is removed when the build scope ends, on success or failure. Finished
+artifacts own the anonymous descriptors and read-only mappings independently of
+the directory, releasing them with their last owner. Empty `local_dir` keeps
+native payloads in heap. These are disposable local build bytes, without fsync,
+manifest entries, remote keys or cache registration; publication still writes
+through the existing artifact writer. They do not bound input/sort memory.
 
 ## Manifest index artifacts
 

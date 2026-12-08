@@ -16,6 +16,9 @@
 
 #include "index/IndexLoader.h"
 #include "index/contracts/Registry.h"
+#include "index/Meta.h"
+#include "index/PackedIndexLoad.h"
+#include "index/Utils.h"
 #include "common/OpContext.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
@@ -126,6 +129,10 @@ OpenIndexSource(const IndexLoadRequest& request) {
             .storage_namespace;
     const bool is_index_file =
         storage_namespace == storage::ArtifactStorageNamespace::Index;
+    const auto scalar_version =
+        GetValueFromConfig<int64_t>(request.options.params,
+                                    SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
     if (use_async) {
         // Stream opening must drain before manager/input owners leave this frame.
         auto metadata_lease =
@@ -139,14 +146,14 @@ OpenIndexSource(const IndexLoadRequest& request) {
         storage::ThrowIfCancelled(token, "open packed index");
         auto input = std::move(opened).value();
         metadata_lease.Release();
-        auto source = co_await storage::AsyncIndexEntryReader::Open(
+        auto source = co_await OpenPackedIndexStream(
             std::move(input),
             files.context.fieldDataMeta.collection_id,
+            scalar_version,
+            use_async,
             priority,
             token);
-        co_return OpenedIndexSource{
-            PackedIndexSource{std::shared_ptr<storage::AsyncIndexEntryReader>(
-                std::move(source))}};
+        co_return OpenedIndexSource{std::move(source)};
     }
     const auto pool_priority = milvus::PriorityForLoad(priority);
     auto open =
@@ -154,21 +161,20 @@ OpenIndexSource(const IndexLoadRequest& request) {
             auto input =
                 manager.OpenInputStream(files.paths.front(), is_index_file);
             AssertInfo(input != nullptr, "Failed to open packed index");
-            auto size = input->Size();
-            return std::pair{std::move(input), size};
+            return input;
         }).semi();
-    auto [input, size] = co_await folly::coro::co_withCancellation(
+    auto input = co_await folly::coro::co_withCancellation(
         folly::CancellationToken{}, std::move(open));
     storage::ThrowIfCancelled(token, "open packed index");
-    auto source = co_await storage::IndexEntryReader::OpenAsync(
+    auto source = co_await OpenPackedIndexStream(
         std::move(input),
-        size,
         files.context.fieldDataMeta.collection_id,
-        pool_priority,
+        scalar_version,
+        use_async,
+        priority,
         token);
 
-    co_return OpenedIndexSource{PackedIndexSource{
-        std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};
+    co_return OpenedIndexSource{std::move(source)};
 }
 
 // Open the requested source and create prepared family load state. Source

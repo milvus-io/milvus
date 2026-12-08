@@ -37,6 +37,7 @@ add_subdirectory(rocksdb)
 add_subdirectory(rdkafka)
 add_subdirectory(simdjson)
 add_subdirectory(tantivy)
+add_subdirectory(avocet)
 add_subdirectory(libsais)
 
 if (LINUX AND NOT USE_TSAN)

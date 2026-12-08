@@ -40,116 +40,11 @@
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "storage/Util.h"
+#include "storage/test_utils/TrackingFileSystem.h"
 #include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::storage::test {
 namespace {
-
-// Count actual worker reader lifetimes, including readers still opening or
-// unwinding. Caller-thread metadata reads are deliberately excluded.
-struct WorkerReadState {
-    std::thread::id caller = std::this_thread::get_id();
-    std::atomic<size_t> opened{0};
-    std::atomic<size_t> active{0};
-    std::function<arrow::Status(int64_t, int64_t)> before_read;
-};
-
-class TrackedInputFile : public arrow::io::RandomAccessFile {
- public:
-    TrackedInputFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
-                     std::shared_ptr<WorkerReadState> state)
-        : file_(std::move(file)), state_(std::move(state)) {
-    }
-
-    ~TrackedInputFile() override {
-        (void)file_->Close();
-        --state_->active;
-    }
-
-    arrow::Status
-    Close() override {
-        return file_->Close();
-    }
-
-    bool
-    closed() const override {
-        return file_->closed();
-    }
-
-    arrow::Result<int64_t>
-    Tell() const override {
-        return file_->Tell();
-    }
-
-    arrow::Status
-    Seek(int64_t position) override {
-        return file_->Seek(position);
-    }
-
-    arrow::Result<int64_t>
-    GetSize() override {
-        return file_->GetSize();
-    }
-
-    arrow::Result<int64_t>
-    Read(int64_t nbytes, void* out) override {
-        return file_->Read(nbytes, out);
-    }
-
-    arrow::Result<std::shared_ptr<arrow::Buffer>>
-    Read(int64_t nbytes) override {
-        return file_->Read(nbytes);
-    }
-
-    arrow::Result<int64_t>
-    ReadAt(int64_t position, int64_t nbytes, void* out) override {
-        if (state_->before_read) {
-            ARROW_RETURN_NOT_OK(state_->before_read(position, nbytes));
-        }
-        return file_->ReadAt(position, nbytes, out);
-    }
-
-    arrow::Result<std::shared_ptr<arrow::Buffer>>
-    ReadAt(int64_t position, int64_t nbytes) override {
-        if (state_->before_read) {
-            ARROW_RETURN_NOT_OK(state_->before_read(position, nbytes));
-        }
-        return file_->ReadAt(position, nbytes);
-    }
-
- private:
-    std::shared_ptr<arrow::io::RandomAccessFile> file_;
-    std::shared_ptr<WorkerReadState> state_;
-};
-
-class TrackingFileSystem : public arrow::fs::SubTreeFileSystem {
- public:
-    TrackingFileSystem(milvus_storage::ArrowFileSystemPtr fs,
-                       std::shared_ptr<WorkerReadState> state)
-        : SubTreeFileSystem("", std::move(fs)), state_(std::move(state)) {
-    }
-
-    using SubTreeFileSystem::OpenInputFile;
-
-    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
-    OpenInputFile(const std::string& path) override {
-        if (std::this_thread::get_id() == state_->caller) {
-            return SubTreeFileSystem::OpenInputFile(path);
-        }
-        ++state_->opened;
-        ++state_->active;
-        auto failed_open = folly::makeGuard([&] { --state_->active; });
-        ARROW_ASSIGN_OR_RAISE(auto file,
-                              SubTreeFileSystem::OpenInputFile(path));
-        std::shared_ptr<arrow::io::RandomAccessFile> tracked =
-            std::make_shared<TrackedInputFile>(std::move(file), state_);
-        failed_open.dismiss();
-        return tracked;
-    }
-
- private:
-    std::shared_ptr<WorkerReadState> state_;
-};
 
 class StorageV2FieldDataVisitorTest : public ::testing::Test {
  protected:

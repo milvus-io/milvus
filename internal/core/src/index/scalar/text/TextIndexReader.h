@@ -20,10 +20,13 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include "tantivy-index-view.h"
 #include <string_view>
 #include <vector>
 #include <variant>
 #include "cachinglayer/CacheSlot.h"
+#include "avocet/inverted_index.h"
 
 #include "common/Types.h"
 #include "index/SharedValidityBitmap.h"
@@ -34,9 +37,10 @@
 
 namespace milvus::tantivy {
 struct TantivyIndexWrapper;
-}
+struct Tokenizer;
+}  // namespace milvus::tantivy
 
-// Text-match reader over a composed, stable tantivy snapshot. Construction and
+// Text-match reader over a composed, stable engine snapshot. Construction and
 // loading are separate from querying. Validity is frozen with the same
 // snapshot so match results and SQL validity always share one row generation.
 
@@ -46,26 +50,39 @@ class LocalDirectory;
 
 namespace milvus::index {
 
-/** @brief Owns a Tantivy snapshot, validity and its backing directory. */
+struct TextIndexData {
+    SharedValidityBitmap::Snapshot validity;
+    cachinglayer::ResourceUsage
+    CellByteSize() const;
+};
+
+/** @brief Owns one text engine, validity and its backing directory. */
 struct TextIndexStorage {
-    TextIndexStorage(
-        std::shared_ptr<storage::LocalDirectory> directory,
-        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
-        int64_t count,
-        DataType value_type,
-        bool file_backed,
-        size_t payload_bytes);
+    /** @brief Positioned sealed engine and analyzer prototype cloned by each request. */
+    struct Native {
+        std::shared_ptr<avocet::InvertedIndex<avocet::Utf8>> engine;
+        std::shared_ptr<milvus::tantivy::Tokenizer> analyzer;
+    };
+    using Engine =
+        std::variant<std::shared_ptr<milvus::tantivy::TantivyIndexWrapper>,
+                     Native>;
+
+    TextIndexStorage(std::shared_ptr<storage::LocalDirectory> directory,
+                     Engine engine,
+                     std::shared_ptr<const std::vector<size_t>> null_offsets,
+                     int64_t count,
+                     DataType value_type,
+                     bool file_backed,
+                     size_t payload_bytes);
 
     // Growing snapshots share complete words and own a private partial word.
-    TextIndexStorage(
-        std::shared_ptr<storage::LocalDirectory> directory,
-        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        SharedValidityBitmap::Snapshot validity,
-        int64_t count,
-        DataType value_type,
-        bool file_backed,
-        size_t payload_bytes);
+    TextIndexStorage(std::shared_ptr<storage::LocalDirectory> directory,
+                     Engine engine,
+                     SharedValidityBitmap::Snapshot validity,
+                     int64_t count,
+                     DataType value_type,
+                     bool file_backed,
+                     size_t payload_bytes);
 
     int64_t
     MemoryUsage() const;
@@ -77,7 +94,7 @@ struct TextIndexStorage {
 
     // Composed immutable engine snapshot. Writer locks, commit timing, and append
     // state belong to the growing owner, not this query reader.
-    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine_;
+    Engine engine_;
 
     SharedValidityBitmap::Snapshot validity_;
 
@@ -112,7 +129,14 @@ class TextIndex final : public IIndex,
 
     explicit TextIndex(std::shared_ptr<const TextIndexStorage> storage,
                        Domain domain = Domain::Row);
-    TextIndex(std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot,
+    TextIndex(
+        std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot,
+        IndexMetadata metadata,
+        std::shared_ptr<cachinglayer::CacheSlot<TextIndexData>> data_slot = {});
+
+    // Sealed reader and validity have independent cache lifetimes.
+    TextIndex(std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> reader,
+              std::shared_ptr<cachinglayer::CacheSlot<TextIndexData>> data_slot,
               IndexMetadata metadata);
 
     IndexMetadata
@@ -124,17 +148,31 @@ class TextIndex final : public IIndex,
 
  private:
     friend class TextIndexReader;
+    friend struct LoaderTestAccess;
     std::shared_ptr<const TextIndexStorage>
     PinStorage(milvus::OpContext* op_ctx) const;
+    std::shared_ptr<const SharedValidityBitmap::Snapshot>
+    PinValidity(
+        milvus::OpContext* op_ctx,
+        const std::shared_ptr<const TextIndexStorage>& initialized) const;
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot;
         IndexMetadata metadata;
+        std::shared_ptr<cachinglayer::CacheSlot<TextIndexData>> data_slot;
     };
-    std::variant<std::shared_ptr<const TextIndexStorage>, CachedStorage>
+    struct CachedTantivy {
+        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> reader;
+        std::shared_ptr<cachinglayer::CacheSlot<TextIndexData>> data_slot;
+        IndexMetadata metadata;
+    };
+    std::variant<std::shared_ptr<const TextIndexStorage>,
+                 CachedStorage,
+                 CachedTantivy>
         storage_;
     const Domain domain_;
 };
 
+/** @brief Binds one request; calls on the same reader must be serialized. */
 class TextIndexReader final : public IIndexReaderBase,
                               public ITextMatchReader,
                               public INullReader {
@@ -170,9 +208,7 @@ class TextIndexReader final : public IIndexReaderBase,
     // ---- IIndexReaderBase ----------------------------------------
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
-    }
+    Prefetch() const override;
 
     ReaderCaps
     Caps() const override;
@@ -219,11 +255,25 @@ class TextIndexReader final : public IIndexReaderBase,
 
     std::shared_ptr<const TextIndex> index_;
     milvus::OpContext* const op_ctx_;
-    mutable std::once_flag storage_once_;
-    mutable std::shared_ptr<const TextIndexStorage> storage_;
+    mutable std::once_flag view_once_;
+    mutable std::once_flag tantivy_count_once_;
+    mutable std::shared_ptr<const SharedValidityBitmap::Snapshot> validity_;
+    mutable std::optional<tantivy::TantivyIndexView> tantivy_view_;
+    mutable std::unique_ptr<avocet::InvertedIndexView<avocet::Utf8>>
+        native_view_;
+    mutable std::unique_ptr<milvus::tantivy::Tokenizer> native_analyzer_;
 
-    const std::shared_ptr<const TextIndexStorage>&
-    GetStorage() const;
+    const SharedValidityBitmap::Snapshot&
+    GetValidity() const;
+
+    // Bind the reader only for text queries and validate the validity row domain.
+    tantivy::TantivyIndexView&
+    GetTantivyView() const;
+
+    TargetBitmap
+    ExecuteNative(const avocet::Query<avocet::Utf8>& query,
+                  size_t count,
+                  avocet::ResultMode mode = avocet::ResultMode::Union) const;
 };
 
 }  // namespace milvus::index

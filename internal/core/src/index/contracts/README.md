@@ -195,6 +195,9 @@ Completed text and vector Artifacts expose concrete consuming methods:
 `TextIndexArtifact::IntoStorage() &&` and `VectorMemArtifact::IntoEngine() &&`.
 Neither method implicitly performs serialize/load or other I/O. A caller that needs both
 persistence and direct queries must finish persisting before consuming the Artifact.
+`TextIndexArtifact::MaterializeLocalStorage(load_config, op_ctx) &&` explicitly
+writes a native artifact to an owned local V3 file and opens it for cached queries.
+The storage retains that directory until the Index and all its readers release it.
 
 `LoaderEntry::Load` opens the persisted source, then calls `LoaderEntry::create` to create the
 internal `IndexLoader`. After asynchronous preparation completes, its synchronous `Load`

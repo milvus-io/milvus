@@ -1,6 +1,7 @@
 // Copyright (C) 2019-2020 Zilliz. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 #include <fmt/core.h>
+#include <arrow/builder.h>
 #include <folly/CancellationToken.h>
 #include <gtest/gtest.h>
 #include <atomic>
@@ -8,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -17,6 +20,7 @@
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/Chunk.h"
+#include "common/ChunkWriter.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/PrometheusClient.h"
@@ -24,6 +28,10 @@
 #include "common/Types.h"
 #include "common/common_type_c.h"
 #include "common/protobuf_utils.h"
+#include "index/Meta.h"
+#include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/ITextMatchReader.h"
+#include "mmap/ChunkedColumn.h"
 #include "gtest/gtest.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
@@ -33,6 +41,7 @@
 #include "segcore/Utils.h"
 #include "segcore/segment_c.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
+#include "test_utils/cachinglayer_test_utils.h"
 
 using namespace milvus;
 using namespace milvus::segcore;
@@ -92,6 +101,128 @@ TEST(LoadCancellationSegment, CreateTextIndexCancellationSealed) {
             }
         },
         SegcoreError);
+}
+
+namespace {
+class CancellingTextColumn : public ChunkedVariableColumn<std::string> {
+ public:
+    using ChunkedVariableColumn<std::string>::ChunkedVariableColumn;
+
+    void
+    BulkRawStringAt(milvus::OpContext* context,
+                    std::function<void(std::string_view, size_t, bool)> consume,
+                    const int64_t* offsets,
+                    int64_t count) const override {
+        ChunkedVariableColumn<std::string>::BulkRawStringAt(
+            context,
+            [&](std::string_view text, size_t offset, bool valid) {
+                if (before_row)
+                    before_row(offset);
+                consume(text, offset, valid);
+                ++delivered;
+            },
+            offsets,
+            count);
+    }
+
+    std::function<void(size_t)> before_row;
+    mutable size_t delivered{0};
+};
+}  // namespace
+
+TEST(LoadCancellationSegment, NativeTextBuildCancellationCanRetry) {
+    constexpr size_t rows = 2048;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    std::map<std::string, std::string> analyzer_params;
+    auto text =
+        schema->AddDebugVarcharField(FieldName("text"),
+                                     DataType::VARCHAR,
+                                     65535,
+                                     true,
+                                     true,
+                                     true,
+                                     analyzer_params,
+                                     std::nullopt);
+    schema->set_primary_field_id(pk);
+    auto config = SegcoreConfig::default_config();
+    config.set_local_text_index_version(
+        index::AVOCET_MINIMUM_SCALAR_INDEX_VERSION);
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 51600, config);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(51600);
+    info.set_num_of_rows(rows);
+    sealed->SetLoadInfo(info);
+
+    arrow::StringBuilder values;
+    for (size_t row = 0; row < rows; ++row) {
+        ASSERT_TRUE((row % 17 == 0 ? values.AppendNull()
+                                   : values.Append(row % 3 == 0 ? "alpha beta"
+                                                                : "beta gamma"))
+                        .ok());
+    }
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(values.Finish(&array).ok());
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.push_back(create_chunk((*schema)[text], {array}));
+    auto slot = Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::make_unique<TestChunkTranslator>(std::vector<int64_t>{rows},
+                                              "cancel-native-text",
+                                              std::move(chunks)),
+        nullptr);
+    auto column = std::make_shared<CancellingTextColumn>(slot, (*schema)[text]);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->row_count = rows;
+    runtime->fields[text] = column;
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    const auto original = sealed->TestGetPublishedStateSnapshot();
+
+    folly::CancellationSource cancellation;
+    OpContext context(cancellation.getToken());
+    column->before_row = [&](size_t row) {
+        if (row == 1024) {
+            EXPECT_TRUE(sealed->TestHasPendingTextIndex(text));
+            cancellation.requestCancellation();
+        }
+    };
+    try {
+        segment->CreateTextIndex(text, &context);
+        FAIL() << "cancelled text build succeeded";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), FollyCancel);
+    }
+    EXPECT_EQ(column->delivered, 1024);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), original);
+    EXPECT_FALSE(sealed->TestHasPendingTextIndex(text));
+    EXPECT_FALSE(sealed->TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+    EXPECT_TRUE(original->runtime->indexes.Entries(text).empty());
+
+    column->before_row = {};
+    column->delivered = 0;
+    OpContext retry_context;
+    ASSERT_NO_THROW(segment->CreateTextIndex(text, &retry_context));
+    EXPECT_EQ(column->delivered, rows);
+    EXPECT_FALSE(sealed->TestHasPendingTextIndex(text));
+    EXPECT_TRUE(sealed->TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+    EXPECT_TRUE(original->runtime->indexes.Entries(text).empty());
+    const auto entries = segment->IndexRegistrations(text);
+    ASSERT_EQ(entries.size(), 1);
+    auto reader =
+        segment->CreateIndexReader(&retry_context, entries.front().key);
+    auto* match = dynamic_cast<const index::ITextMatchReader*>(reader.get());
+    auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(match, nullptr);
+    ASSERT_NE(nulls, nullptr);
+    const auto alpha = match->MatchQuery("alpha", 1);
+    const auto missing = nulls->IsNull();
+    ASSERT_EQ(alpha.size(), rows);
+    ASSERT_EQ(missing.size(), rows);
+    for (size_t row = 0; row < rows; ++row) {
+        EXPECT_EQ(alpha[row], row % 17 != 0 && row % 3 == 0) << row;
+        EXPECT_EQ(missing[row], row % 17 == 0) << row;
+    }
 }
 
 // Test for Segment CreateTextIndex cancellation (growing segment)

@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/AvocetTestBackends.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include <gtest/gtest.h>
@@ -40,6 +41,7 @@
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/test_utils/TextPublicationTestUtils.h"
@@ -57,6 +59,9 @@ class TextLoadFileSystem : public arrow::fs::SubTreeFileSystem {
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
     OpenInputFile(const std::string& path) override {
         ++sync_opens;
+        if (std::filesystem::path(path).filename().string().starts_with(
+                index::INDEX_NULL_OFFSET))
+            ++sync_null_opens;
         return SubTreeFileSystem::OpenInputFile(path);
     }
 
@@ -78,9 +83,11 @@ class TextLoadFileSystem : public arrow::fs::SubTreeFileSystem {
     void
     ResetCounts() {
         sync_opens = 0;
+        sync_null_opens = 0;
         async_opens = 0;
     }
     std::atomic<int> sync_opens{};
+    std::atomic<int> sync_null_opens{};
     std::atomic<int> async_opens{};
     std::map<std::string, std::shared_ptr<test::ControlledDirectReadFile>>
         controlled;
@@ -168,6 +175,160 @@ TEST_F(TextMatchIndexLoaderTest, CachedIndexCreatesRequestReaders) {
     }
 }
 
+TEST_F(TextMatchIndexLoaderTest, NativePublicationUsesDeclaredVersion) {
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        storage::text_test::TextPublicationFixture fixture;
+        const auto stats = fixture.PublishVersion(6, mode);
+        for (bool mmap : {false, true}) {
+            for (bool async : {false, true}) {
+                milvus::storage::SetLoadAsyncReadEnabled(async);
+                auto config = fixture.LoadConfig(stats, mmap);
+                config[index::SCALAR_INDEX_ENGINE_VERSION] = 6;
+                TextMatchIndexLoader loader(
+                    {mmap, 3, 101, "{}", stats.MemSize(), 3, "disable", ""},
+                    fixture.context,
+                    config);
+                const auto usage = loader.EstimatedResources();
+                EXPECT_EQ(usage.resident.file_bytes, 0);
+                EXPECT_EQ(usage.shared_overhead.memory_bytes, 0);
+                auto owner = loader.CreateIndex(nullptr);
+                auto reader = owner->CreateReader(nullptr);
+                owner.reset();
+                CheckTextReader(*reader);
+                const auto* text =
+                    dynamic_cast<const index::ITextMatchReader*>(reader.get());
+                EXPECT_EQ(text->PhraseMatchQuery("alpha", 0).count(), 1);
+                EXPECT_EQ(text->FuzzyMatchQuery("alpa", 1).count(), 1);
+            }
+        }
+    }
+}
+
+TEST_F(TextMatchIndexLoaderTest, SegmentPreservesNativeTextVersion) {
+    auto& settings = SegcoreConfig::default_config();
+    const auto old_lazy = settings.get_lazy_index_slot_enabled();
+    auto restore = folly::makeGuard(
+        [&] { settings.set_lazy_index_slot_enabled(old_lazy); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    std::map<std::string, std::string> analyzer_params;
+    const auto field = schema->AddDebugVarcharField(FieldName("text"),
+                                                    DataType::VARCHAR,
+                                                    64,
+                                                    true,
+                                                    true,
+                                                    true,
+                                                    analyzer_params,
+                                                    std::nullopt);
+    schema->set_primary_field_id(pk);
+    for (const auto mode : milvus::index::test::AvocetTestBackendIds()) {
+        storage::text_test::TextPublicationFixture fixture;
+        const auto stats = fixture.PublishVersion(6, mode);
+        const auto config = fixture.LoadConfig(stats, false);
+        auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+        info->set_collectionid(1);
+        info->set_partitionid(2);
+        info->set_fieldid(field.get());
+        info->set_buildid(1000);
+        info->set_version(1);
+        info->set_index_size(stats.MemSize());
+        info->set_current_scalar_index_version(6);
+        info->set_warmup_policy("disable");
+        info->set_base_path(config.at(STATS_BASE_PATH_KEY).get<std::string>());
+        *info->mutable_schema() = schema->operator[](field).ToProto();
+        for (const auto& file : stats.Files()) info->add_files(file.file_name);
+        for (bool lazy : {false, true}) {
+            settings.set_lazy_index_slot_enabled(lazy);
+            for (bool mmap : {false, true}) {
+                info->set_enable_mmap(mmap);
+                auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+                auto* sealed =
+                    dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+                ASSERT_NE(sealed, nullptr);
+                proto::segcore::SegmentLoadInfo load;
+                load.set_segmentid(3);
+                load.set_num_of_rows(3);
+                sealed->SetLoadInfo(load);
+                auto request =
+                    std::make_shared<proto::indexcgo::LoadTextIndexInfo>(*info);
+                sealed->TestLoadTextIndexFromFiles(request);
+                request.reset();
+                const auto entries = sealed->IndexRegistrations(field);
+                ASSERT_EQ(entries.size(), 1);
+                auto reader =
+                    sealed->CreateIndexReader(nullptr, entries.front().key);
+                segment.reset();
+                CheckTextReader(*reader);
+            }
+        }
+    }
+}
+
+TEST_F(TextMatchIndexLoaderTest, NativeVersionConflictsAndCancellation) {
+    storage::text_test::TextPublicationFixture fixture;
+    const auto stats = fixture.PublishVersion(6, "resident");
+    const TextMatchIndexLoadInfo info{
+        false, 3, 101, "{}", stats.MemSize(), 3, "disable", ""};
+    auto config = fixture.LoadConfig(stats, false);
+    for (const auto version : {0, 5, 7}) {
+        if (version)
+            config[index::SCALAR_INDEX_ENGINE_VERSION] = version;
+        else
+            config.erase(index::SCALAR_INDEX_ENGINE_VERSION);
+        try {
+            TextMatchIndexLoader loader(info, fixture.context, config);
+            loader.CreateIndex(nullptr)->CreateReader(nullptr)->Prefetch();
+            FAIL() << "missing or conflicting native version accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+    config[index::SCALAR_INDEX_ENGINE_VERSION] = 6;
+    folly::CancellationSource cancel;
+    OpContext operation(cancel.getToken());
+    cancel.requestCancellation();
+    try {
+        TextMatchIndexLoader loader(info, fixture.context, config, &operation);
+        FAIL() << "cancelled metadata inspection accepted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), FollyCancel);
+    }
+    TextMatchIndexLoader loader(info, fixture.context, config);
+    try {
+        loader.CreateIndex(&operation);
+        FAIL() << "cancelled text load accepted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), FollyCancel);
+    }
+    CheckTextReader(*loader.CreateIndex(nullptr)->CreateReader(nullptr));
+}
+
+TEST_F(TextMatchIndexLoaderTest,
+       LegacyVersionsStayReadableAndCannotBecomeNative) {
+    for (const auto version : {1, 3, 5}) {
+        storage::text_test::TextPublicationFixture fixture;
+        const auto stats = fixture.PublishVersion(version);
+        const TextMatchIndexLoadInfo info{
+            false, 3, 101, "{}", stats.MemSize(), 3, "disable", ""};
+        auto config = fixture.LoadConfig(stats, false);
+        for (bool explicit_version : {false, true}) {
+            if (explicit_version)
+                config[index::SCALAR_INDEX_ENGINE_VERSION] = version;
+            TextMatchIndexLoader loader(info, fixture.context, config);
+            CheckTextReader(
+                *loader.CreateIndex(nullptr)->CreateReader(nullptr));
+        }
+        config[index::SCALAR_INDEX_ENGINE_VERSION] = 6;
+        try {
+            TextMatchIndexLoader loader(info, fixture.context, config);
+            loader.CreateIndex(nullptr)->CreateReader(nullptr)->Prefetch();
+            FAIL() << "legacy text file accepted as native";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
+        }
+    }
+}
+
 TEST_F(TextMatchIndexLoaderTest, LegacyResourceEstimateIncludesNullableBitmap) {
     milvus::storage::SetLoadAsyncReadEnabled(false);
     storage::text_test::TextPublicationFixture fixture;
@@ -225,8 +386,9 @@ TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
             auto first = translator.CreateIndex(nullptr)->CreateReader(nullptr);
             CheckTextReader(*first);
             EXPECT_EQ(fs->async_opens.load() > 0, planned_async);
-            // Sync legacy reads use ChunkManager rather than Arrow.
-            EXPECT_EQ(fs->sync_opens.load(), 0);
+            // Only the NULL size probe uses Arrow; payloads use ChunkManager.
+            EXPECT_EQ(fs->sync_opens.load(), planned_async ? 0 : 1);
+            EXPECT_EQ(fs->sync_null_opens.load(), fs->sync_opens.load());
             fs->ResetCounts();
             folly::CancellationSource cancel;
             cancel.requestCancellation();
@@ -241,8 +403,9 @@ TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
             first.reset();
             CheckTextReader(*second);
             EXPECT_EQ(fs->async_opens.load() > 0, planned_async);
-            // Sync legacy reads use ChunkManager rather than Arrow.
-            EXPECT_EQ(fs->sync_opens.load(), 0);
+            // Only the NULL size probe uses Arrow; payloads use ChunkManager.
+            EXPECT_EQ(fs->sync_opens.load(), planned_async ? 0 : 1);
+            EXPECT_EQ(fs->sync_null_opens.load(), fs->sync_opens.load());
             const auto repeated = translator.EstimatedResources();
             EXPECT_EQ(estimate.resident, repeated.resident);
             EXPECT_EQ(estimate.private_overhead, repeated.private_overhead);
@@ -434,7 +597,7 @@ TEST_F(TextMatchIndexLoaderTest,
                     options.params = config;
                     options.params["field_type"] = DataType::VARCHAR;
                     options.params["value_type"] = DataType::VARCHAR;
-                    options.params["nested"] = false;
+                    options.params["nested"] = true;
                     options.params["analyzer_params"] = "{}";
                     fs->ResetCounts();
                     auto reader =
@@ -449,6 +612,8 @@ TEST_F(TextMatchIndexLoaderTest,
                                    options,
                                    milvus::index::test::TestIndexCacheConfig()})
                             ->CreateReader(nullptr);
+                    EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+                    EXPECT_TRUE(reader->Caps().nested);
                     CheckTextReader(*reader);
                     const bool expected_async =
                         pinned ? planned_async : current_async;

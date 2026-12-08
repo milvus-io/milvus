@@ -54,7 +54,8 @@ using PackedFinishFn = PackedFinish<IndexPtr>;
 /**
  * @brief Plan, read, initialize and commit one packed storage or index generation.
  * @param source Opened packed source; legacy sources cannot enter this
- * operation.
+ * operation. Copies share a coroutine lock across planning, I/O and cleanup;
+ * recursive loading through the same source is not supported.
  * @param options Fixed family configuration, owned by the task before it starts.
  * @param plan Family target allocation; does not read payloads.
  * @param finish Family storage/index initialization after all target writes finish.
@@ -73,11 +74,26 @@ RunPackedIndexLoad(PackedIndexSource& source,
                    std::type_identity_t<PackedFinish<Result>> finish,
                    milvus::OpContext* context);
 
+/** @brief Read metadata and select the engine's packed source.
+ * Avocet requires scalar version >= 6; metadata reads follow use_async.
+ * Other formats retain their existing sync/async entry readers.
+ * The cancellation token is used during opening, never retained by Avocet.
+ */
+folly::coro::Task<PackedIndexSource>
+OpenPackedIndexStream(std::shared_ptr<InputStream> input,
+                      int64_t collection_id,
+                      int64_t scalar_version,
+                      bool use_async,
+                      proto::common::LoadPriority priority,
+                      folly::CancellationToken token = {});
+
 /**
  * @brief Inspect one packed file's directory and metadata without loading
  * payloads.
  * @note Blocking family-selection boundary; stream opening and metadata reads
  * follow the pinned mode, or the global configuration when no mode is pinned.
+ * Avocet metadata follows the selected InputStream I/O method; payload streams
+ * independently provide plaintext ReadAt/ReadAtAsync.
  * @param op_ctx Borrowed during inspection for cancellation and load priority.
  * @return A packed source retaining the selected reader.
  */
@@ -86,7 +102,8 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
                        const storage::FileManagerContext& context,
                        storage::ArtifactStorageNamespace storage_namespace =
                            storage::ArtifactStorageNamespace::Index,
-                       milvus::OpContext* op_ctx = nullptr);
+                       milvus::OpContext* op_ctx = nullptr,
+                       int64_t scalar_version = 1);
 
 }  // namespace milvus::index
 

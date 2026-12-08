@@ -14,6 +14,7 @@
 #include "ChunkedSegmentSealedImpl.h"
 #include "exec/expression/ExprCache.h"
 #include "segcore/default_fs.h"
+#include "segcore/indexing/IndexLoadUtils.h"
 
 #include <cxxabi.h>
 #include <fmt/core.h>
@@ -763,15 +764,15 @@ class CompletedTextStorageTranslator final
         std::unique_ptr<index::TextIndexStorage> storage,
         std::string key,
         int64_t segment_id,
-        bool file_backed,
         const std::string& shard)
         : storage_(std::move(storage)),
           key_(std::move(key)),
           segment_id_(segment_id),
           usage_(storage_ != nullptr ? storage_->CellByteSize()
                                      : cachinglayer::ResourceUsage{}),
-          meta_(file_backed ? cachinglayer::StorageType::DISK
-                            : cachinglayer::StorageType::MEMORY,
+          meta_(storage_ != nullptr && storage_->file_backed_
+                    ? cachinglayer::StorageType::DISK
+                    : cachinglayer::StorageType::MEMORY,
                 cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
                 getCellDataType(/* is_vector */ false, /* is_index */ true),
                 CacheWarmupPolicy::CacheWarmupPolicy_Sync,
@@ -6242,18 +6243,24 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     const auto declared_row_count = static_cast<size_t>(row_count);
     const bool elements = field_meta.uses_element_text_domain();
     size_t document_count = elements ? 0 : declared_row_count;
+    // Element-domain text retains the existing streaming Tantivy builder.
+    const auto scalar_version =
+        elements ? int64_t{2} : segcore_config_.get_local_text_index_version();
+    const bool native_text =
+        scalar_version >= index::AVOCET_MINIMUM_SCALAR_INDEX_VERSION;
     index::TextIndexBuildParams params{
         .field_name = unique_id,
         .value_type = elements ? DataType::VARCHAR : field_meta.get_data_type(),
         .analyzer_name = "milvus_tokenizer",
         .analyzer_params = field_meta.get_analyzer_params(),
-        .tantivy_index_version = index::TANTIVY_INDEX_LATEST_VERSION,
+        .tantivy_index_version =
+            native_text ? 0 : index::TANTIVY_INDEX_LATEST_VERSION,
         .unique_id = unique_id,
         .local_dir =
-            cfg.GetScalarIndexEnableMmap() ? cfg.GetMmapPath() : std::string{}};
-    index::TextIndexBuilder builder(std::move(params));
-    // Release source cursors and pins before finalizing the index.
-    {
+            cfg.GetScalarIndexEnableMmap() ? cfg.GetMmapPath() : std::string{},
+        .scalar_version = scalar_version};
+    auto produce = [&](const index::TextIndexBuildSource::ConsumeBatch&
+                           consume) {
         auto it = target_runtime->fields.find(field_id);
         std::shared_ptr<ChunkStorage> column =
             it != target_runtime->fields.end() ? it->second : nullptr;
@@ -6302,9 +6309,8 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                                 batch.values.data_as<ArrayView>()[i]);
                         }
                     }
-                    builder.AddBatch(
-                        {documents.values,
-                         ValidityView::FromExpanded(documents.Validity())});
+                    consume({documents.values,
+                             ValidityView::FromExpanded(documents.Validity())});
                     document_count += documents.values.size();
                     rows += batch.size;
                 }
@@ -6367,7 +6373,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                         views[i] = texts[entry.text_index];
                         validity[i] = true;
                     }
-                    builder.AddBatch(index::ScalarBuildBatch<std::string_view>{
+                    consume(index::ScalarBuildBatch<std::string_view>{
                         views,
                         field_meta.is_nullable()
                             ? ValidityView::FromExpanded(validity.data())
@@ -6452,7 +6458,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                                        expected_offset + i);
                         }
                     }
-                    builder.AddBatch(index::ScalarBuildBatch<std::string_view>{
+                    consume(index::ScalarBuildBatch<std::string_view>{
                         {batch.values.data_as<std::string_view>(),
                          static_cast<size_t>(batch.size)},
                         field_meta.is_nullable() ? batch.validity
@@ -6564,7 +6570,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                         views[i] = values[i];
                     }
                 }
-                builder.AddBatch(index::ScalarBuildBatch<std::string_view>{
+                consume(index::ScalarBuildBatch<std::string_view>{
                     std::span<const std::string_view>(views.data(), batch_size),
                     (elements ? field_meta.is_element_nullable()
                               : field_meta.is_nullable())
@@ -6577,16 +6583,36 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                     "ChunkedSegmentSealedImpl::CreateTextIndex()");
             }
         }
+        // Check for cancellation before finalizing
+        CheckCancellation(op_ctx,
+                          id_,
+                          field_id.get(),
+                          "ChunkedSegmentSealedImpl::CreateTextIndex()");
+    };
+    std::unique_ptr<index::TextIndexArtifact> artifact;
+    if (elements) {
+        index::TextIndexBuilder builder(std::move(params));
+        produce([&](const auto& batch) { builder.AddBatch(batch); });
+        artifact = std::move(builder).Finish(document_count);
+    } else {
+        index::TextIndexBuildSource source{.row_count = declared_row_count,
+                                           .produce = std::move(produce),
+                                           .op_context = op_ctx};
+        artifact =
+            std::move(index::TextIndexBuilder(std::move(params))).Build(source);
     }
-
-    // Check for cancellation before finalizing
-    CheckCancellation(op_ctx,
-                      id_,
-                      field_id.get(),
-                      "ChunkedSegmentSealedImpl::CreateTextIndex()");
-
-    auto artifact = std::move(builder).Finish(document_count);
-    auto storage = std::move(*artifact).IntoStorage();
+    std::unique_ptr<index::TextIndexStorage> storage;
+    if (native_text) {
+        avocet::LoadConfig load_config;
+        load_config.backing = cfg.GetScalarIndexEnableMmap()
+                                  ? avocet::CacheBacking::LocalFile
+                                  : avocet::CacheBacking::Memory;
+        load_config.local_directory = LocalStagingRoot(cfg.GetMmapPath());
+        storage = std::move(*artifact).MaterializeLocalStorage(
+            std::move(load_config), op_ctx);
+    } else {
+        storage = std::move(*artifact).IntoStorage();
+    }
     const index::IndexMetadata metadata{
         index::ReaderCaps{.text_match = true, .nested = elements},
         elements ? index::Domain::Element : index::Domain::Row,
@@ -6597,7 +6623,6 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
         std::move(storage),
         fmt::format("seg_{}_local_text_{}", id_, field_id.get()),
         id_,
-        cfg.GetScalarIndexEnableMmap(),
         load_info != nullptr ? load_info->GetInsertChannel() : std::string{});
     auto slot = cachinglayer::Manager::GetInstance()
                     .CreateCacheSlot<index::TextIndexStorage>(
@@ -6701,6 +6726,10 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
     config[milvus::LOAD_PRIORITY] = info_proto.load_priority();
     config[milvus::index::ENABLE_MMAP] = info_proto.enable_mmap();
     config[milvus::index::COLLECTION_ID] = info_proto.collectionid();
+    if (info_proto.current_scalar_index_version() > 0) {
+        config[milvus::index::SCALAR_INDEX_ENGINE_VERSION] =
+            info_proto.current_scalar_index_version();
+    }
     if (info_proto.warmup_policy() != "") {
         config[milvus::index::WARMUP] = info_proto.warmup_policy();
     }
