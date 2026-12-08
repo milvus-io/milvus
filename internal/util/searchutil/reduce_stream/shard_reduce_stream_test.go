@@ -62,7 +62,7 @@ func TestShardReduceStreamDeduplicatesAcrossChunks(t *testing.T) {
 						}
 					}
 				}
-				stream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 2, Topk: 3, MetricType: metric}, []ReduceStream{left, right}, chunkBytes, "")
+				stream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 2, Topk: 3, MetricType: metric}, []ReduceStream{left, right}, chunkBytes)
 				require.NoError(t, err)
 				defer stream.Close()
 				ids := make([][]int64, 2)
@@ -99,7 +99,7 @@ func TestShardReduceStreamPreservesElementHitIdentity(t *testing.T) {
 	stream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"}, []ReduceStream{
 		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: first}}},
 		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: second}}},
-	}, 1<<20, "")
+	}, 1<<20)
 	require.NoError(t, err)
 	defer stream.Close()
 	chunk := recvChunk(t, stream)
@@ -117,7 +117,7 @@ func TestOrderedReduceStreamPreservesCrossVChannelDuplicates(t *testing.T) {
 	} {
 		child, err := NewShardReduceStream(request, []ReduceStream{
 			&fakeReduceStream{recv: []fakeStreamRecv{{chunk: newSearchChunk(1, 3, hits)}}},
-		}, 1, "")
+		}, 1)
 		require.NoError(t, err)
 		children = append(children, child)
 	}

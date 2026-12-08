@@ -19,7 +19,6 @@ package segments
 import (
 	"context"
 	"math"
-	"time"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
@@ -29,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -47,10 +45,10 @@ func ReduceSearchOnQueryNode(ctx context.Context, results []*internalpb.SearchRe
 	if info.GetIsAdvance() {
 		return ReduceAdvancedSearchResults(ctx, results)
 	}
-	return ReduceSearchResults(ctx, results, info, "")
+	return ReduceSearchResults(ctx, results, info)
 }
 
-func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo, proxyQueryType string) (*internalpb.SearchResults, error) {
+func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
 	results = lo.Filter(results, func(result *internalpb.SearchResults, _ int) bool {
 		return result != nil && (result.GetSlicedBlob() != nil || result.GetResultData() != nil)
 	})
@@ -82,7 +80,7 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 		}
 	}
 
-	searchResultData, err := DecodeSearchResults(ctx, results, proxyQueryType)
+	searchResultData, err := DecodeSearchResults(ctx, results)
 	if err != nil {
 		mlog.Warn(ctx, "shard leader decode search results errors", mlog.Err(err))
 		return nil, err
@@ -248,8 +246,7 @@ func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffset
 	return sel
 }
 
-// DecodeSearchResults observes blob decoding for callers that supply a Proxy query type.
-func DecodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, proxyQueryType string) ([]*schemapb.SearchResultData, error) {
+func DecodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
 	_, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "DecodeSearchResults")
 	defer sp.End()
 
@@ -261,12 +258,7 @@ func DecodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 		} else if partialSearchResult.SlicedBlob != nil {
 			var partialResultData schemapb.SearchResultData
 			// Decode with the configured fast or standard protobuf decoder.
-			start := time.Now()
 			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
-			if proxyQueryType != "" {
-				elapsed := time.Since(start)
-				metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), proxyQueryType).Observe(float64(elapsed) / float64(time.Millisecond))
-			}
 			if err != nil {
 				return nil, err
 			}

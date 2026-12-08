@@ -23,7 +23,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -247,11 +246,9 @@ func (s *shardViewQueryClient) SearchStreams(
 	request.setupCtx, request.registerCancel = nil, nil
 	req = &request
 
-	queryType := metrics.SearchLabel
 	requests := []*internalpb.SearchRequest{req.Req}
 	var err error
 	if req.Req.GetIsAdvanced() {
-		queryType = metrics.HybridSearchLabel
 		requests, err = viewquery.BuildSubSearchRequests(req.Req)
 		if err != nil {
 			return nil, nil, err
@@ -375,7 +372,7 @@ func (s *shardViewQueryClient) SearchStreams(
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
-				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes, queryType)
+				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
 			}
 			if err != nil {
 				cancelWorkers()

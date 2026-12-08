@@ -20,7 +20,6 @@ import (
 	"context"
 	"io"
 	"sync"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -28,12 +27,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -67,11 +64,10 @@ func (b *orderedOutputBuffer) isEmpty() bool {
 }
 
 type orderedChildBuffer struct {
-	proxyQueryType string // Set only on worker streams consumed by Proxy.
-	units          []searchReduceUnit
-	cursor         int
-	groupKey       func(int) (uint64, []any)
-	sizeRow        func(int64) int64 // Sizes fields and group keys in the current source Chunk.
+	units    []searchReduceUnit
+	cursor   int
+	groupKey func(int) (uint64, []any)
+	sizeRow  func(int64) int64 // Sizes fields and group keys in the current source Chunk.
 }
 
 // reducibleByteSize counts a Unit's payload while its source Chunk is still buffered.
@@ -115,7 +111,7 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 }
 
 func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
-	data, err := decodeChunk(chunk, nq, topK, b.proxyQueryType)
+	data, err := decodeChunk(chunk, nq, topK)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +157,7 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 	return data, nil
 }
 
-func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64, proxyQueryType string) (*schemapb.SearchResultData, error) {
+func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
 	if chunk.GetNumQueries() != 0 && chunk.GetNumQueries() != nq {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk nq %d does not match request nq %d", chunk.GetNumQueries(), nq)
 	}
@@ -172,13 +168,7 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64, proxyQueryType
 	data := chunk.GetResultData()
 	if data == nil && len(chunk.GetSlicedBlob()) > 0 {
 		data = &schemapb.SearchResultData{}
-		start := time.Now()
-		err := fastpb.UnmarshalSearchResultData(chunk.GetSlicedBlob(), data)
-		if proxyQueryType != "" {
-			elapsed := time.Since(start)
-			metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), proxyQueryType).Observe(float64(elapsed) / float64(time.Millisecond))
-		}
-		if err != nil {
+		if err := fastpb.UnmarshalSearchResultData(chunk.GetSlicedBlob(), data); err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "decode Search Chunk")
 		}
 	}
@@ -409,17 +399,13 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 }
 
 // NewShardReduceStream merges worker results within one vchannel, deduplicating hits per query.
-func NewShardReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStream, chunkBytes int, proxyQueryType string) (ReduceStream, error) {
+func NewShardReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
 	stream, err := NewReduceStream(request, childStreams, chunkBytes)
 	if err != nil {
 		return nil, err
 	}
-	shard := stream.(*OrderedReduceStream)
-	shard.seenPKs = make(map[any]struct{})
-	shard.groupOffset = 0
-	for i := range shard.childBuffers {
-		shard.childBuffers[i].proxyQueryType = proxyQueryType
-	}
+	stream.(*OrderedReduceStream).seenPKs = make(map[any]struct{})
+	stream.(*OrderedReduceStream).groupOffset = 0
 	return stream, nil
 }
 

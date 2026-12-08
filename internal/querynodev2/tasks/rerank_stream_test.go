@@ -125,7 +125,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 				require.NoError(t, task.ExecuteOnSegments(ts.segs[worker*2:worker*2+2]))
 				result := task.SearchResult()
 				require.NoError(t, merr.Error(result.GetStatus()))
-				data, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result}, "")
+				data, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
 				require.NoError(t, err)
 				require.Len(t, data, 1)
 				require.Equal(t, []int64{tc.count, tc.count}, data[0].Topks, "L1 limit is per worker and vector")
@@ -135,7 +135,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 					require.NoError(t, err)
 					baseline := NewSearchTask(ctx, ts.collection, ts.manager, request, int64(worker+1))
 					require.NoError(t, baseline.ExecuteOnSegments(ts.segs[worker*2:worker*2+2]))
-					unboosted, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{baseline.SearchResult()}, "")
+					unboosted, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{baseline.SearchResult()})
 					require.NoError(t, err)
 					require.Len(t, unboosted, 1)
 					require.NotEqual(t, unboosted[0].GetScores(), data[0].GetScores(), "boost must affect worker scores")
@@ -181,7 +181,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 							require.NoError(t, err)
 							children = append(children, &rerankChunkStream{chunks: chunks})
 						}
-						stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes, "")
+						stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes)
 						require.NoError(t, err)
 						shardStreams = append(shardStreams, stream)
 					}
@@ -189,7 +189,7 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 					// reference for the final score-ordered candidate window as well.
 					batch, err := segments.ReduceSearchOnQueryNode(ctx, batchShards, info)
 					require.NoError(t, err)
-					decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{batch}, "")
+					decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{batch})
 					require.NoError(t, err)
 					require.Len(t, decoded, 1)
 					type hit struct {

@@ -436,7 +436,7 @@ func (suite *ResultSuite) TestReduceSearchOnQueryNode_ZeroCopyEmptyResultBeforeF
 	})
 	suite.NoError(err)
 	if suite.NotNil(out) {
-		reduced, err := DecodeSearchResults(ctx, []*internalpb.SearchResults{out}, "")
+		reduced, err := DecodeSearchResults(ctx, []*internalpb.SearchResults{out})
 		suite.NoError(err)
 		if suite.Len(reduced, 1) {
 			suite.Equal([]int64{1}, reduced[0].GetIds().GetIntId().GetData())
@@ -530,7 +530,7 @@ func (suite *ResultSuite) TestDecodeSearchResults_ResultDataAndBlob() {
 		{SlicedBlob: blob},       // legacy path
 		{},                       // empty — should be skipped
 		{SlicedBlob: nil},        // nil blob — should be skipped
-	}, "")
+	})
 	suite.NoError(err)
 	suite.Len(decoded, 2)
 	suite.Same(resultData, decoded[0])            // zero-copy: same pointer
@@ -560,7 +560,7 @@ func (suite *ResultSuite) TestReduceSearchResults_FilterIncludesResultData() {
 		},
 		nil, // should be filtered out
 		{},  // no data — should be filtered out
-	}, reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metric.IP).WithPkType(schemapb.DataType_Int64), "")
+	}, reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metric.IP).WithPkType(schemapb.DataType_Int64))
 	suite.NoError(err)
 	suite.Same(resultData, out.GetResultData())
 }

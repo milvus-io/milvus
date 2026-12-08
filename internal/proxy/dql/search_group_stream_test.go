@@ -100,7 +100,7 @@ func runGroupedSearchComparison(t *testing.T, request *internalpb.SearchRequest,
 		batch, err := segments.ReduceSearchOnQueryNode(context.Background(), batchInputs, info)
 		require.NoError(t, err)
 		batchShards = append(batchShards, batch)
-		stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes, "")
+		stream, err := searchreducestream.NewShardReduceStream(request, children, chunkBytes)
 		require.NoError(t, err)
 		streams = append(streams, stream)
 	}

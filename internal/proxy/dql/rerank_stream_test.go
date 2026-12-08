@@ -248,7 +248,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							batch, err := segments.ReduceSearchOnQueryNode(ctx, batchWorkers, info)
 							require.NoError(t, err)
 							batchShards = append(batchShards, batch)
-							stream, err := searchreducestream.NewShardReduceStream(task.SearchRequest, workers, chunkBytes, "")
+							stream, err := searchreducestream.NewShardReduceStream(task.SearchRequest, workers, chunkBytes)
 							require.NoError(t, err)
 							vchannels = append(vchannels, stream)
 						}

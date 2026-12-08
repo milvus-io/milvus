@@ -173,7 +173,7 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 						batch, err := segments.ReduceSearchOnQueryNode(ctx, batchInputs, info)
 						require.NoError(t, err)
 						batchShards = append(batchShards, batch)
-						stream, err := searchreducestream.NewShardReduceStream(task.SearchRequest, children, chunkBytes, "")
+						stream, err := searchreducestream.NewShardReduceStream(task.SearchRequest, children, chunkBytes)
 						require.NoError(t, err)
 						vchannels = append(vchannels, stream)
 					}

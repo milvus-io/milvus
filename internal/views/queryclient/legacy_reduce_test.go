@@ -6,18 +6,13 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -67,14 +62,6 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	require.EqualValues(t, 100, results[0].GetMvccTimestamp())
 }
 
-func proxyDecodeCount(t *testing.T, label string) uint64 {
-	t.Helper()
-	var sample dto.Metric
-	h := metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), label).(prometheus.Metric)
-	require.NoError(t, h.Write(&sample))
-	return sample.GetHistogram().GetSampleCount()
-}
-
 func TestLegacyShardSearchReduction(t *testing.T) {
 	setupTestReplicaRouting(t)
 	paramtable.Init()
@@ -84,37 +71,21 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			if advanced {
 				req.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3, MetricType: "IP"}, {Nq: 1, Topk: 3, MetricType: "IP"}}
 			}
-			search := proxyDecodeCount(t, metrics.SearchLabel)
-			hybrid := proxyDecodeCount(t, metrics.HybridSearchLabel)
 			var inputs []*internalpb.SearchResults
 			for i, ids := range [][]int64{{1, 2}, {1, 3}} {
 				data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: shardTestIDs(ids...), Scores: []float32{1, 0.5}}
 				r := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data, ScannedTotalBytes: 10, IsRecallEvaluation: i == 1, CostAggregation: &internalpb.CostAggregation{ResponseTime: int64(i + 1), TotalRelatedDataSize: 10}}
-				blob, err := proto.Marshal(data)
-				require.NoError(t, err)
 				if advanced {
 					r.ResultData = nil
 					r.IsAdvanced = true
 					for j := int64(0); j < 2; j++ {
 						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
-						if j == 0 {
-							r.SubResults[j].SlicedBlob, r.SubResults[j].ResultData = blob, nil
-						}
 					}
-				} else {
-					r.SlicedBlob, r.ResultData = blob, nil
 				}
 				inputs = append(inputs, r)
 			}
 			result, err := reduceLegacyShardSearch(t.Context(), req, inputs)
 			require.NoError(t, err)
-			if advanced {
-				require.Equal(t, hybrid+2, proxyDecodeCount(t, metrics.HybridSearchLabel))
-				require.Equal(t, search, proxyDecodeCount(t, metrics.SearchLabel))
-			} else {
-				require.Equal(t, search+2, proxyDecodeCount(t, metrics.SearchLabel))
-				require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
-			}
 			var data []*schemapb.SearchResultData
 			if advanced {
 				require.Len(t, result.SubResults, 2)
@@ -144,23 +115,6 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			require.True(t, result.IsRecallEvaluation)
 		})
 	}
-}
-
-func TestFailedDecodeCountsOnlyOnProxy(t *testing.T) {
-	paramtable.Init()
-	inputs := []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}, {SlicedBlob: []byte{0xff}}}
-	search := proxyDecodeCount(t, metrics.SearchLabel)
-	hybrid := proxyDecodeCount(t, metrics.HybridSearchLabel)
-
-	_, err := segments.ReduceSearchOnQueryNode(t.Context(), inputs, reduce.NewReduceSearchResultInfo(1, 1))
-	require.Error(t, err)
-	require.Equal(t, search, proxyDecodeCount(t, metrics.SearchLabel))
-	require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
-
-	_, err = reduceLegacyShardSearch(t.Context(), &internalpb.SearchRequest{Nq: 1, Topk: 1}, inputs)
-	require.Error(t, err)
-	require.Equal(t, search+1, proxyDecodeCount(t, metrics.SearchLabel))
-	require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
 }
 
 func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {

@@ -9,7 +9,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -106,14 +105,14 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		}
 		for i, sub := range req.GetSubReqs() {
 			subInfo := reduce.NewReduceSearchResultInfo(sub.GetNq(), sub.GetTopk()).WithMetricType(sub.GetMetricType()).WithGroupSize(sub.GetGroupSize()).WithGroupByFieldIdsFromProto(sub.GetGroupByFieldId(), req.GetGroupByFieldIds())
-			reduced[i], err = segments.ReduceSearchResults(ctx, buckets[i], subInfo, metrics.HybridSearchLabel)
+			reduced[i], err = segments.ReduceSearchResults(ctx, buckets[i], subInfo)
 			if err != nil {
 				return nil, err
 			}
 		}
 		result, err = segments.ReduceAdvancedSearchResults(ctx, reduced)
 	} else {
-		result, err = segments.ReduceSearchResults(ctx, inputs, info, metrics.SearchLabel)
+		result, err = segments.ReduceSearchOnQueryNode(ctx, inputs, info)
 	}
 	if err != nil {
 		return nil, err
