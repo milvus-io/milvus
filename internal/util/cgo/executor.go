@@ -26,6 +26,16 @@ func initExecutor() {
 	searchPoolSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
 	setSearchThreadNum(searchPoolSize)
 
+	// Startup-only: no watcher and no native pool allocation when disabled.
+	if pt.QueryNodeCfg.RequeryPoolEnabled.GetAsBool() {
+		threadCount := pt.QueryNodeCfg.RequeryPoolConcurrency.GetAsInt()
+		C.executor_init_requery_thread_num(C.int(threadCount))
+		mlog.Info(context.TODO(), "Requery uses a dedicated native executor", mlog.Bool("requery_pool_enabled", true),
+			mlog.Int("effective_cpus", hardware.GetCPUNum()), mlog.Int("thread_count", threadCount))
+	} else {
+		mlog.Info(context.TODO(), "Requery uses the shared native search executor", mlog.Bool("requery_pool_enabled", false))
+	}
+
 	resetSearchThreadNum := func(evt *config.Event) {
 		if evt.HasUpdated {
 			pt := paramtable.Get()

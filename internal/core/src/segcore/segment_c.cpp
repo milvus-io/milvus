@@ -574,11 +574,17 @@ AsyncRetrieve(CTraceContext c_trace,
               bool ignore_non_pk,
               int32_t consistency_level,
               uint64_t collection_ttl,
-              uint64_t entity_ttl_physical_time_us) {
+              uint64_t entity_ttl_physical_time_us,
+              bool is_requery) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
+    auto requery_executor =
+        is_requery ? milvus::futures::getRequeryCPUExecutor() : nullptr;
+    const auto fanout_priority =
+        requery_executor ? folly::Executor::HI_PRI : folly::Executor::MID_PRI;
     auto future = milvus::futures::Future<CRetrieveResult>::async(
-        milvus::futures::getSearchCPUExecutor(),
+        requery_executor ? requery_executor
+                         : milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
         [c_trace,
          segment,
@@ -586,6 +592,7 @@ AsyncRetrieve(CTraceContext c_trace,
          timestamp,
          limit_size,
          ignore_non_pk,
+         fanout_priority,
          consistency_level,
          collection_ttl,
          entity_ttl_physical_time_us](folly::CancellationToken cancel_token) {
@@ -614,7 +621,8 @@ AsyncRetrieve(CTraceContext c_trace,
                                   cancel_token,
                                   consistency_level,
                                   collection_ttl,
-                                  entity_ttl_physical_time_us);
+                                  entity_ttl_physical_time_us,
+                                  fanout_priority);
 
             auto c_result = CreateLeakedCRetrieveResultFromProto(
                 std::move(retrieve_result));

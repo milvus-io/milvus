@@ -55,6 +55,7 @@
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
 #include "folly/CancellationToken.h"
+#include "folly/Executor.h"
 #include "folly/FBVector.h"
 #include "geos_c.h"
 #include "index/Index.h"
@@ -208,7 +209,8 @@ class SegmentInterface {
              const folly::CancellationToken& cancel_token,
              int32_t consistency_level,
              Timestamp collection_ttl,
-             int64_t entity_ttl_physical_time_us = 0) const = 0;
+             int64_t entity_ttl_physical_time_us = 0,
+             int8_t fanout_priority = folly::Executor::MID_PRI) const = 0;
 
     // Only used for test
     std::unique_ptr<proto::segcore::RetrieveResults>
@@ -643,7 +645,8 @@ class SegmentInternalInterface : public SegmentInterface {
              const folly::CancellationToken& cancel_token,
              int32_t consistency_level,
              Timestamp collection_ttl,
-             int64_t entity_ttl_physical_time_us = 0) const override;
+             int64_t entity_ttl_physical_time_us = 0,
+             int8_t fanout_priority = folly::Executor::MID_PRI) const override;
 
     std::unique_ptr<proto::segcore::RetrieveResults>
     Retrieve(tracer::TraceContext* trace_ctx,
@@ -891,7 +894,8 @@ class SegmentInternalInterface : public SegmentInterface {
         int64_t size,
         bool ignore_non_pk,
         bool fill_ids,
-        milvus::OpContext* op_ctx = nullptr) const;
+        milvus::OpContext* op_ctx = nullptr,
+        int8_t fanout_priority = folly::Executor::MID_PRI) const;
 
     // return whether field mmap or not
     virtual bool

@@ -454,6 +454,81 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
     });
 }
 
+TEST_F(RetrieveOutputFieldsTest, OnlyIsolatedRequeryPassesQueuedFanoutWork) {
+    AssertCompletesInChild([&] {
+        auto* fanout = milvus::futures::getSearchFanoutCPUExecutor();
+        fanout->setNumThreads(1);
+        proto::plan::PlanNode node;
+        node.add_output_field_ids(pk.get());
+        node.add_output_field_ids(first.get());
+        node.mutable_query()->set_limit(4);
+        plan = query::ProtoParser(schema).CreateRetrievePlan(node);
+        auto expected = segment->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(expected->fields_data_size(), 2);
+
+        // The native Requery executor is initialized only once per process.
+        for (bool enabled : {false, true}) {
+            if (enabled) {
+                executor_init_requery_thread_num(1);
+            }
+            for (bool is_requery : {false, true}) {
+                SCOPED_TRACE(testing::Message() << "enabled=" << enabled
+                                                << ", requery=" << is_requery);
+                std::promise<void> started, release;
+                auto gate = release.get_future();
+                fanout->add([&] {
+                    started.set_value();
+                    gate.wait();
+                });
+                started.get_future().wait();
+
+                std::atomic<int> reads{0};
+                segment->before_fetch = [&](FieldId, OpContext*) { ++reads; };
+                std::promise<int> reads_before_regular;
+                fanout->add(
+                    [&] { reads_before_regular.set_value(reads.load()); });
+                auto* future = AsyncRetrieve({},
+                                             segment.get(),
+                                             plan.get(),
+                                             MAX_TIMESTAMP,
+                                             DEFAULT_MAX_OUTPUT_SIZE,
+                                             false,
+                                             0,
+                                             0,
+                                             0,
+                                             is_requery);
+                auto destroy_future =
+                    folly::makeGuard([&] { future_destroy(future); });
+                // Hold the worker until the regular task and both fields queue.
+                while (fanout->getTaskQueueSize() < 3 &&
+                       !future_is_ready(future)) {
+                    std::this_thread::sleep_for(1ms);
+                }
+                release.set_value();
+                EXPECT_EQ(reads_before_regular.get_future().get(),
+                          enabled && is_requery ? 2 : 0);
+                while (!future_is_ready(future)) {
+                    std::this_thread::sleep_for(1ms);
+                }
+                segment->before_fetch = {};
+                EXPECT_EQ(reads.load(), 2);
+                void* raw = nullptr;
+                auto status = future_leak_and_get(future, &raw);
+                ASSERT_EQ(status.error_code, 0) << status.error_msg;
+                auto* result = static_cast<CRetrieveResult*>(raw);
+                auto destroy_result =
+                    folly::makeGuard([&] { DeleteRetrieveResult(result); });
+                proto::segcore::RetrieveResults actual;
+                ASSERT_TRUE(actual.ParseFromArray(result->proto_blob,
+                                                  result->proto_size));
+                EXPECT_EQ(actual.SerializeAsString(),
+                          expected->SerializeAsString());
+            }
+        }
+    });
+}
+
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
     AssertCompletesInChild([&] {
         auto* search = milvus::futures::getSearchCPUExecutor();

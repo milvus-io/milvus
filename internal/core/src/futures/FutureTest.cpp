@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <atomic>
+#include <future>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/common_type_c.h"
+#include "futures/Executor.h"
 #include "futures/Future.h"
 #include "futures/LeakyResult.h"
 #include "futures/Ready.h"
@@ -350,6 +352,32 @@ TEST_F(SearchFanoutPoolDeathTest, PreservesTaskMetricsAndPoolSampling) {
     });
 }
 
+TEST_F(SearchFanoutPoolDeathTest, HighPriorityWorkPassesQueuedDefaultWork) {
+    RunInChild([] {
+        auto* pool = getSearchFanoutCPUExecutor();
+        pool->setNumThreads(1);
+        std::promise<void> started, release;
+        auto gate = release.get_future();
+        auto running = Submit([&] {
+            started.set_value();
+            gate.wait();
+        });
+        started.get_future().wait();
+
+        std::vector<int> order;
+        auto regular = Submit([&] { order.push_back(1); });
+        pool->addWithPriority([&] { order.push_back(2); },
+                              folly::Executor::HI_PRI);
+        pool->addWithPriority([&] { order.push_back(3); },
+                              folly::Executor::HI_PRI);
+        release.set_value();
+        running.get();
+        regular.get();
+        pool->join();
+        EXPECT_EQ(order, (std::vector<int>{2, 3, 1}));
+    });
+}
+
 TEST_F(SearchFanoutPoolDeathTest, DispatchesOnlyParallelOutputWork) {
     RunInChild([] {
         using namespace milvus;
@@ -646,6 +674,49 @@ class FutureTestEvent {
 };
 
 }  // namespace
+
+TEST(Futures, RequeryExecutorIsolation) {
+    executor_init_requery_thread_num(2);
+    auto* requery = getRequeryCPUExecutor();
+    ASSERT_NE(requery, nullptr);
+    ASSERT_EQ(requery->numThreads(), 2);
+    // Reinitialization must preserve the startup-only executor and its size.
+    executor_init_requery_thread_num(3);
+    EXPECT_EQ(getRequeryCPUExecutor(), requery);
+    EXPECT_EQ(requery->numThreads(), 2);
+
+    auto* regular = getSearchCPUExecutor();
+    ASSERT_NE(regular, requery);
+    const auto regular_threads = regular->numThreads();
+    regular->setNumThreads(1);
+
+    auto check_progress = [](folly::CPUThreadPoolExecutor* blocked,
+                             folly::CPUThreadPoolExecutor* available) {
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::vector<std::shared_ptr<FutureTestEvent>> started;
+        for (size_t i = 0; i < blocked->numThreads(); ++i) {
+            auto event = std::make_shared<FutureTestEvent>();
+            started.push_back(event);
+            blocked->add([event, released] {
+                event->signal();
+                released.wait();
+            });
+        }
+        for (const auto& event : started) {
+            EXPECT_TRUE(event->wait());
+        }
+        auto completed = std::make_shared<FutureTestEvent>();
+        available->add([completed] { completed->signal(); });
+        // All workers in the other pool remain blocked until this check ends.
+        EXPECT_TRUE(completed->wait());
+        release.set_value();
+    };
+
+    check_progress(regular, requery);
+    check_progress(requery, regular);
+    regular->setNumThreads(regular_threads);
+}
 
 TEST(Futures, ReadyBeforeQueuedProducer) {
     folly::CPUThreadPoolExecutor executor(1);

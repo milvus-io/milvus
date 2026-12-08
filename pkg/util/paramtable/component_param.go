@@ -64,6 +64,7 @@ const (
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultSearchFanoutPoolSizeRatio           = 2
+	DefaultRequeryPoolConcurrencyRatio         = 0.5
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -4534,18 +4535,20 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize   ParamItem `refreshable:"true"`
+	RequeryPoolEnabled     ParamItem `refreshable:"false"`
+	RequeryPoolConcurrency ParamItem `refreshable:"false"`
+	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
+	MaxQueueWait           ParamItem `refreshable:"true"`
+	MaxReadConcurrency     ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
+	MaxGroupNQ             ParamItem `refreshable:"true"`
+	NQMergeRatio           ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap    ParamItem `refreshable:"true"`
+	TopKMergeRatio         ParamItem `refreshable:"true"`
+	CPURatio               ParamItem `refreshable:"true"`
+	GracefulStopTimeout    ParamItem `refreshable:"false"`
+	MigrateDataTimeout     ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -4670,6 +4673,17 @@ func formatDurationWithMillisecondFallback(v string) string {
 		return v + "ms"
 	}
 	return v
+}
+
+func resolveRequeryPoolSize(ratio float64, cpuNum int) int {
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio <= 0 {
+		ratio = DefaultRequeryPoolConcurrencyRatio
+	}
+	size := math.Ceil(float64(max(1, cpuNum)) * min(ratio, 4))
+	if size > math.MaxInt32 {
+		panic("resolved requeryPool size exceeds a positive 32-bit integer")
+	}
+	return max(1, int(size))
 }
 
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
@@ -5589,9 +5603,27 @@ Max read concurrency must greater than or equal to 1, and less than or equal to 
 		Key:          "queryNode.scheduler.unsolvedQueueSize",
 		Version:      "2.0.0",
 		DefaultValue: "1024",
-		Export:       true,
+		Doc: `Per-queue waiting task limit; non-positive values disable queue-length rejection for both queues.
+Read-task ready metrics aggregate both queues; CostAggregation.TotalNQ sums their waiting NQ.`,
+		Export: true,
 	}
 	p.MaxUnsolvedQueueSize.Init(base.mgr)
+
+	p.RequeryPoolEnabled = ParamItem{
+		Key: "queryNode.scheduler.requeryPool.enabled", Version: "3.0.8",
+		DefaultValue: "false", Export: true,
+		Doc: "Isolate Requery in dedicated Go and native execution pools; requires restart.",
+	}
+	p.RequeryPoolEnabled.Init(base.mgr)
+	p.RequeryPoolConcurrency = ParamItem{
+		Key: "queryNode.scheduler.requeryPool.concurrencyRatio", Version: "3.0.8",
+		DefaultValue: strconv.FormatFloat(DefaultRequeryPoolConcurrencyRatio, 'g', -1, 64), Export: true,
+		Formatter: func(v string) string {
+			return strconv.Itoa(resolveRequeryPoolSize(getAsFloat(v), hardware.GetCPUNum()))
+		},
+		Doc: "Go Requery concurrency and native worker count per effective CPU, rounded up to at least one and capped at 4 times the effective CPU count; requires restart. Invalid, non-positive or non-finite ratios use the default ratio of 0.5.",
+	}
+	p.RequeryPoolConcurrency.Init(base.mgr)
 
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",

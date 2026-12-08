@@ -28,6 +28,12 @@
 #include "folly/futures/Future.h"
 #include "futures/future_c_types.h"
 
+extern "C" int
+executor_get_requery_thread_num_for_test() {
+    auto executor = milvus::futures::getRequeryCPUExecutor();
+    return executor == nullptr ? 0 : executor->numThreads();
+}
+
 extern "C" CFuture*
 future_create_test_case(int interval, int loop_cnt, int case_no) {
     auto future = milvus::futures::Future<int>::async(

@@ -270,7 +270,8 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                    const folly::CancellationToken& cancel_token,
                                    int32_t consistency_level,
                                    Timestamp collection_ttl,
-                                   int64_t entity_ttl_physical_time_us) const {
+                                   int64_t entity_ttl_physical_time_us,
+                                   int8_t fanout_priority) const {
     std::shared_lock lck(mutex_);
     tracer::AutoSpan span("Retrieve", tracer::GetRootSpan(), true);
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
@@ -335,7 +336,8 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                         retrieve_results.result_offsets_.size(),
                         ignore_non_pk,
                         true,
-                        &fte_op_ctx);
+                        &fte_op_ctx,
+                        fanout_priority);
     } else if (!plan->plan_node_->pipeline_field_ids_.empty()) {
         // Non-aggregation ORDER BY (single-project or two-project mode):
         // Pipeline output contains [pk, sort_cols, ..., hidden columns].
@@ -565,7 +567,8 @@ SegmentInternalInterface::FillTargetEntry(
     int64_t size,
     bool ignore_non_pk,
     bool fill_ids,
-    milvus::OpContext* op_ctx) const {
+    milvus::OpContext* op_ctx,
+    int8_t fanout_priority) const {
     tracer::AutoSpan span("FillTargetEntry", tracer::GetRootSpan());
 
     if (size == 0) {
@@ -667,8 +670,8 @@ SegmentInternalInterface::FillTargetEntry(
         return col;
     };
 
-    auto fetched_fields =
-        FetchOutputFields(field_ids, get_segment_id(), op_ctx, fetch_one);
+    auto fetched_fields = FetchOutputFields(
+        field_ids, get_segment_id(), op_ctx, fetch_one, fanout_priority);
 
     for (auto& fetched : fetched_fields) {
         auto field_id = fetched.field_id;

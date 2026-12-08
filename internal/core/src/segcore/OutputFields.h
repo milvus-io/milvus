@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <folly/Executor.h>
 #include <folly/ScopeGuard.h>
 
 #include <future>
@@ -84,7 +85,8 @@ std::vector<FetchedOutputField>
 FetchOutputFields(const std::vector<FieldId>& field_ids,
                   int64_t segment_id,
                   milvus::OpContext* op_ctx,
-                  FetchField fetch_field) {
+                  FetchField fetch_field,
+                  int8_t fanout_priority = folly::Executor::MID_PRI) {
     std::vector<FetchedOutputField> fetched_fields;
     fetched_fields.reserve(field_ids.size());
     if (field_ids.empty()) {
@@ -132,7 +134,7 @@ FetchOutputFields(const std::vector<FieldId>& field_ids,
         auto task = std::make_shared<std::packaged_task<FetchedOutputField()>>(
             [fetch_one, field_id]() mutable { return fetch_one(field_id); });
         futures.emplace_back(task->get_future());
-        executor->add([task] { (*task)(); });
+        executor->addWithPriority([task] { (*task)(); }, fanout_priority);
     }
 
     for (auto& future : futures) {

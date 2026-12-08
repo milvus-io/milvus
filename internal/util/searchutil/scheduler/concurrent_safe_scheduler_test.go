@@ -119,12 +119,12 @@ func (s *SchedulerSuite) TestConsumeRecvChan() {
 		ch := make(chan addTaskReq, 10)
 		close(ch)
 		scheduler := &scheduler{
-			policy:           newFIFOPolicy(),
-			receiveChan:      ch,
-			execChan:         make(chan *queuedTask),
-			pool:             conc.NewPool[any](10, conc.WithPreAlloc(true)),
-			schedulerCounter: schedulerCounter{},
-			lifetime:         lifetime.NewLifetime(lifetime.Initializing),
+			policy:         newFIFOPolicy(),
+			receiveChan:    ch,
+			execChan:       make(chan *queuedTask),
+			pool:           conc.NewPool[any](10, conc.WithPreAlloc(true)),
+			regularCounter: schedulerCounter{},
+			lifetime:       lifetime.NewLifetime(lifetime.Initializing),
 		}
 
 		task := newMockTask(mockTaskConfig{
@@ -147,9 +147,9 @@ func (s *SchedulerSuite) TestConsumeRecvChan() {
 func (s *SchedulerSuite) TestConsumeRecvChanUsesLoopTimestampForBatch() {
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		receiveChan:      make(chan addTaskReq, 1),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		receiveChan:    make(chan addTaskReq, 1),
+		regularCounter: schedulerCounter{},
 	}
 
 	firstErrCh := make(chan error, 1)
@@ -178,12 +178,12 @@ func (s *SchedulerSuite) TestConsumeRecvChanUsesLoopTimestampForBatch() {
 
 func (s *SchedulerSuite) TestHandleAddTaskRequestRejectsWhenWaitingQueueFull() {
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{nq: 1}),
 		err:  errCh,
 	}, 1, time.Now())
@@ -192,7 +192,7 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestRejectsWhenWaitingQueueFull() {
 	s.Equal(int64(1), scheduler.GetWaitingTaskTotal())
 
 	errCh = make(chan error, 1)
-	keepConsuming = scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming = scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{nq: 1}),
 		err:  errCh,
 	}, 1, time.Now())
@@ -204,8 +204,8 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestRejectsWhenWaitingQueueFull() {
 func (s *SchedulerSuite) TestHandleAddTaskRequestCleansExpiredTasksBeforeQueueLimit() {
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
@@ -214,10 +214,10 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestCleansExpiredTasksBeforeQueueLi
 	queued := newQueuedTask(expiredTask, now.Add(-time.Second))
 	added, err := scheduler.policy.Push(queued)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queued.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{nq: 1}),
 		err:  errCh,
 	}, 1, now)
@@ -231,8 +231,8 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestCleansExpiredTasksBeforeQueueLi
 func (s *SchedulerSuite) TestHandleAddTaskRequestSkipsCleanupBeforeQueueFull() {
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
@@ -241,10 +241,10 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestSkipsCleanupBeforeQueueFull() {
 	queued := newQueuedTask(expiredTask, now.Add(-time.Second))
 	added, err := scheduler.policy.Push(queued)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queued.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{nq: 1}),
 		err:  errCh,
 	}, 2, now)
@@ -262,8 +262,8 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestCleansTasksNearDeadlineBeforeQu
 
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(30*time.Millisecond))
@@ -272,10 +272,10 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestCleansTasksNearDeadlineBeforeQu
 	queued := newQueuedTask(nearDeadlineTask, now.Add(-time.Second))
 	added, err := scheduler.policy.Push(queued)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queued.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{nq: 1}),
 		err:  errCh,
 	}, 1, now)
@@ -292,10 +292,10 @@ func (s *SchedulerSuite) TestAddReturnsContextErrorWhenReceiveBlocks() {
 	defer cancel()
 
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		receiveChan:      make(chan addTaskReq),
-		schedulerCounter: schedulerCounter{},
-		lifetime:         lifetime.NewLifetime(lifetime.Working),
+		policy:         newFIFOPolicy(),
+		receiveChan:    make(chan addTaskReq),
+		regularCounter: schedulerCounter{},
+		lifetime:       lifetime.NewLifetime(lifetime.Working),
 	}
 
 	err := scheduler.Add(newMockTask(mockTaskConfig{ctx: ctx, nq: 1}))
@@ -305,20 +305,20 @@ func (s *SchedulerSuite) TestAddReturnsContextErrorWhenReceiveBlocks() {
 func (s *SchedulerSuite) TestHandleAddTaskRequestDoesNotRejectByQueueDelayDeadline() {
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	queued := newQueuedTask(newMockTask(mockTaskConfig{nq: 1}), now.Add(-time.Second))
 	newTaskAdded, err := scheduler.policy.Push(queued)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(newTaskAdded), queued.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(newTaskAdded), queued.NQ())
 
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(100*time.Millisecond))
 	defer cancel()
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{ctx: ctx, nq: 1}),
 		err:  errCh,
 	}, 0, now)
@@ -331,15 +331,15 @@ func (s *SchedulerSuite) TestHandleAddTaskRequestDoesNotRejectByQueueDelayDeadli
 func (s *SchedulerSuite) TestHandleAddTaskRequestAcceptsDeadlineWhenQueueEmpty() {
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(100*time.Millisecond))
 	defer cancel()
 
 	errCh := make(chan error, 1)
-	keepConsuming := scheduler.handleAddTaskRequest(addTaskReq{
+	keepConsuming := scheduler.handleAddRegularTaskRequest(addTaskReq{
 		task: newMockTask(mockTaskConfig{ctx: ctx, nq: 1}),
 		err:  errCh,
 	}, 0, now)
@@ -356,9 +356,9 @@ func (s *SchedulerSuite) TestSetupExecListenerRecordsPoppedExpiredTask() {
 
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		execChan:         make(chan *queuedTask),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		execChan:       make(chan *queuedTask),
+		regularCounter: schedulerCounter{},
 	}
 
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), now.Add(-time.Millisecond))
@@ -367,9 +367,9 @@ func (s *SchedulerSuite) TestSetupExecListenerRecordsPoppedExpiredTask() {
 	queued := newQueuedTask(expiredTask, now.Add(-time.Second))
 	added, err := scheduler.policy.Push(queued)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queued.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
-	task, nq, execChan := scheduler.setupExecListener(nil, now)
+	task, nq, execChan := scheduler.setupExecListener(nil, now, scheduler.policy, &scheduler.regularCounter, &scheduler.head, scheduler.execChan)
 
 	s.False(task.valid())
 	s.Zero(nq)
@@ -387,9 +387,9 @@ func (s *SchedulerSuite) TestClearQueuedTasksRemovesPolicyAndCurrentTask() {
 
 	now := time.Now()
 	scheduler := &scheduler{
-		policy:           newFIFOPolicy(),
-		execChan:         make(chan *queuedTask),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		execChan:       make(chan *queuedTask),
+		regularCounter: schedulerCounter{},
 	}
 
 	policyTask := newMockTask(mockTaskConfig{username: "clear", nq: 3})
@@ -399,16 +399,16 @@ func (s *SchedulerSuite) TestClearQueuedTasksRemovesPolicyAndCurrentTask() {
 	queuedPolicyTask := newQueuedTask(policyTask, now.Add(-time.Second))
 	added, err := scheduler.policy.Push(queuedPolicyTask)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queuedPolicyTask.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queuedPolicyTask.NQ())
 	queuedKeepTask := newQueuedTask(keepTask, now.Add(-time.Second))
 	added, err = scheduler.policy.Push(queuedKeepTask)
 	s.NoError(err)
-	scheduler.updateWaitingTaskCounter(int64(added), queuedKeepTask.NQ())
-	scheduler.updateWaitingTaskCounter(1, currentTask.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(int64(added), queuedKeepTask.NQ())
+	scheduler.regularCounter.updateWaitingTaskCounter(1, currentTask.NQ())
 
 	result, remaining := scheduler.clearQueuedTasks(func(task Task) bool {
 		return task.Username() == "clear"
-	}, "test", currentTask, now)
+	}, "test", currentTask, now, scheduler.policy, &scheduler.regularCounter)
 
 	s.Equal(ClearResult{QueuedCleared: 2, QueuedNQCleared: 10}, result)
 	s.False(remaining.valid())
@@ -637,8 +637,8 @@ func (s *SchedulerSuite) TestExpirySweepAsksTheGroup() {
 	paramtable.Init()
 	now := time.Now()
 	sched := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 
 	// The owner's client is gone, but another request in the group is not.
@@ -648,15 +648,15 @@ func (s *SchedulerSuite) TestExpirySweepAsksTheGroup() {
 	queued := newQueuedTask(group, now.Add(-time.Second))
 	added, err := sched.policy.Push(queued)
 	s.NoError(err)
-	sched.updateWaitingTaskCounter(int64(added), queued.NQ())
+	sched.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
-	sched.cleanupExpiredTasks(now)
+	sched.cleanupExpiredTasks(now, sched.policy, &sched.regularCounter)
 	s.Zero(group.finished, "a group with a live request stays in the queue")
 	s.Equal(int64(1), sched.GetWaitingTaskTotal())
 	s.Equal(int64(3), sched.GetWaitingTaskTotalNQ())
 
 	group.ready = true
-	sched.cleanupExpiredTasks(now)
+	sched.cleanupExpiredTasks(now, sched.policy, &sched.regularCounter)
 	s.Equal(1, group.finished, "once all of it is done it is taken out, as a group")
 	s.Zero(sched.GetWaitingTaskTotal())
 	s.Zero(sched.GetWaitingTaskTotalNQ())
@@ -681,16 +681,16 @@ func (s *SchedulerSuite) TestClearFinishesTasksUnrun() {
 	paramtable.Init()
 	now := time.Now()
 	sched := &scheduler{
-		policy:           newFIFOPolicy(),
-		schedulerCounter: schedulerCounter{},
+		policy:         newFIFOPolicy(),
+		regularCounter: schedulerCounter{},
 	}
 	task := &unrunMock{MockTask: newMockTask(mockTaskConfig{nq: 3}).(*MockTask)}
 	queued := newQueuedTask(task, now.Add(-time.Second))
 	added, err := sched.policy.Push(queued)
 	s.NoError(err)
-	sched.updateWaitingTaskCounter(int64(added), queued.NQ())
+	sched.regularCounter.updateWaitingTaskCounter(int64(added), queued.NQ())
 
-	result, _ := sched.clearQueuedTasks(nil, "maintenance", nil, now)
+	result, _ := sched.clearQueuedTasks(nil, "maintenance", nil, now, sched.policy, &sched.regularCounter)
 
 	s.Equal(int64(1), result.QueuedCleared)
 	s.Require().Len(task.finishedWith, 1, "finished once, as a task that never ran")
