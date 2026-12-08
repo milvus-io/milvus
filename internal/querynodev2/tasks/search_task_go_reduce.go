@@ -406,6 +406,9 @@ func (t *SearchTask) executeFastReduce(req *segcore.SearchRequest, results []*se
 	}
 	var q, row int64
 	for i, nq := range t.originNqs {
+		if err := t.ctx.Err(); err != nil {
+			return err
+		}
 		topks := reduced.Topks[q : q+nq : q+nq]
 		end := row
 		for _, k := range topks {
@@ -511,6 +514,9 @@ func lateMaterializeOutputFields(
 }
 
 func lateMaterializeOutputFieldsOrdered(ctx context.Context, results []*segments.SearchResult, plan *segcore.SearchPlan, segIndices []int32, segOffsets []int64, searchResultData *schemapb.SearchResultData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	protoBytes, err := segcore.FillOutputFieldsOrdered(ctx, results, plan, segIndices, segOffsets)
 	if err != nil {
 		return err

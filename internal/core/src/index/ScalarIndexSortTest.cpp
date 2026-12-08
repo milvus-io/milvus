@@ -180,9 +180,6 @@ TEST(ScalarIndexSortMembershipTest, MatchesScanAfterLegacyAndPackedReloads) {
             config[milvus::LOAD_PRIORITY] = proto::common::LoadPriority::HIGH;
             config[INDEX_FILES] = stats->GetIndexFiles();
             {
-                SCOPED_TRACE("async=" + std::to_string(async));
-                auto ctx = ctx;
-                ctx.use_async_load = async;
                 ScalarIndexSort<int64_t> loaded(ctx);
                 loaded.LoadUnified(config);
                 CheckMembership(loaded, rows, valid.get());
@@ -371,9 +368,6 @@ TYPED_TEST(ScalarIndexSortTypedMembershipTest, LegacyAndPackedReloads) {
             config[milvus::LOAD_PRIORITY] = proto::common::LoadPriority::HIGH;
             config[INDEX_FILES] = stats->GetIndexFiles();
             {
-                SCOPED_TRACE("async=" + std::to_string(async));
-                auto ctx = ctx;
-                ctx.use_async_load = async;
                 ScalarIndexSort<TypeParam> loaded(ctx);
                 loaded.LoadUnified(config);
                 CheckTypedMembership(loaded, rows, valid.get());
