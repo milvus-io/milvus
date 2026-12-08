@@ -387,8 +387,8 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 	return validateFieldSchemas(fieldSchemas, false, false)
 }
 
-func checkFieldParams(params []*commonpb.KeyValuePair, kind string, fromSnapshot bool) error {
-	if fromSnapshot {
+func checkFieldParams(params []*commonpb.KeyValuePair, kind string, allowStored bool) error {
+	if allowStored {
 		// Old snapshots may repeat identical pairs. Keep conflicting values visible to validation.
 		params = lo.UniqBy(params, func(p *commonpb.KeyValuePair) [2]string {
 			return [2]string{p.GetKey(), p.GetValue()}
@@ -426,10 +426,11 @@ func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, ve
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
-		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", fromSnapshot); err != nil {
+		allowStored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
+		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", allowStored); err != nil {
 			return err
 		}
-		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", fromSnapshot); err != nil {
+		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", allowStored); err != nil {
 			return err
 		}
 		if fieldSchema.GetDefaultValue() != nil {
@@ -447,8 +448,7 @@ func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, ve
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				stored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
-				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), stored); err != nil {
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), allowStored); err != nil {
 					return err
 				}
 				continue
@@ -525,7 +525,7 @@ func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, ve
 					return merr.WrapErrParameterInvalidErr(err, "invalid default json value, milvus only supports json map")
 				}
 			default:
-				panic("default value unsupport data type")
+				return merr.WrapErrParameterInvalidMsg("unsupported or empty default value for field %s", fieldSchema.GetName())
 			}
 		}
 	}

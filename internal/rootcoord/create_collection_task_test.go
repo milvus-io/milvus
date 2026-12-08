@@ -1762,6 +1762,17 @@ func TestPrepareSchemaRestoredGeometryDefaults(t *testing.T) {
 	schema.Fields[2].IndexParams = nil
 	schema.Fields[2].DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 5}}
 	require.ErrorContains(t, prepare(commonpb.MsgType_RestoreSnapshot), "invalid default value for geometry field")
+
+	schema.Fields[2] = &schemapb.FieldSchema{
+		FieldID: 102, Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err := prepare(commonpb.MsgType_CreateCollection)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
+	err = prepare(commonpb.MsgType_RestoreSnapshot)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }
 
 func TestPrepareSchemaMilvusTableGeometryDefaults(t *testing.T) {
@@ -1796,6 +1807,32 @@ func TestPrepareSchemaMilvusTableGeometryDefaults(t *testing.T) {
 	}
 	require.NoError(t, prepare(false))
 	require.ErrorContains(t, prepare(true), "invalid default value for geometry field")
+
+	dupPairs := func(v1, v2 string) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{
+			{Key: common.MmapEnabledKey, Value: v1},
+			{Key: common.MmapEnabledKey, Value: v2},
+		}
+	}
+	source.Fields[2].TypeParams = dupPairs("true", "true")
+	target.Fields[2].TypeParams = dupPairs("true", "true")
+	source.Fields[3].IndexParams = dupPairs("true", "true")
+	target.Fields[3].IndexParams = dupPairs("true", "true")
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "duplicated type param")
+
+	source.Fields[2].TypeParams = dupPairs("true", "false")
+	target.Fields[2].TypeParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated type param")
+	source.Fields[2].TypeParams = nil
+	target.Fields[2].TypeParams = nil
+
+	source.Fields[3].IndexParams = dupPairs("true", "false")
+	target.Fields[3].IndexParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated index param")
+	source.Fields[3].IndexParams = nil
+	target.Fields[3].IndexParams = nil
+
 	target.Fields[3].DefaultValue = nil
 	require.ErrorContains(t, prepare(false), "definition mismatch")
 }
