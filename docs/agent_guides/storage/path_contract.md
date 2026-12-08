@@ -319,7 +319,8 @@ source boundary. Remote keys remain complete keys, defaulting to
 `<storage-root>/file_resource`; local sources default to
 `<localStorage.path>/file_resource`. Local relative paths resolve to absolute
 paths before registration is persisted. Admission rejects out-of-range paths
-before backend probes and bounds actual reads as well as size metadata.
+before backend probes. `common.fileResource.maxFileSize` limits both reported
+size and actual reads to 64 MiB by default. Set it to `0` for unlimited size.
 Registered resource downloads retain their recorded path across operator policy
 changes and remain bounded by the object's reported size, with atomic cache
 publication only after a complete download.

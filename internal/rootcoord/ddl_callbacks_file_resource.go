@@ -85,14 +85,12 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 				sizeChecked = true
 				continue
 			}
-			if maxFileSize > 0 {
-				if size < 0 {
-					return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", req.GetPath(), size)
-				}
-				if size > maxFileSize {
-					return merr.WrapErrParameterTooLarge("file resource", fmt.Sprintf(
-						"size %d exceeds common.fileResource.maxFileSize %d", size, maxFileSize))
-				}
+			if size < 0 {
+				return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", req.GetPath(), size)
+			}
+			if maxFileSize > 0 && size > maxFileSize {
+				return merr.WrapErrParameterTooLarge("file resource", fmt.Sprintf(
+					"size %d exceeds common.fileResource.maxFileSize %d", size, maxFileSize))
 			}
 			id, err := c.tsoAllocator.GenerateTSO(1)
 			if err != nil {
