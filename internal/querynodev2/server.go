@@ -559,14 +559,16 @@ func (node *QueryNode) Stop() error {
 			// preparation rejection, migration waiting, and physical resource drain.
 			queryViews.Go(func() {
 				defer finishViews()
-				if err := views.handler.Close(migrationCtx); err != nil {
+				err := views.handler.Close(migrationCtx)
+				// Keep Ready views serviceable throughout migration. Once it ends,
+				// cancel queued work before waiting for its pinned reads to drain.
+				views.scheduler.Close()
+				if err != nil {
 					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
 					// Cancellation ends migration, not native ownership. Join the
 					// same cleanup before allowing segcore to be destroyed.
 					_ = views.handler.Close(context.WithoutCancel(node.ctx))
 				}
-				// Ready views can still submit reads until migration and local drain finish.
-				views.scheduler.Close()
 			})
 		}
 		if err != nil {

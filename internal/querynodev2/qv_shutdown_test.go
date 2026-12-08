@@ -124,7 +124,7 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 					t.Fatal("cleanup was not joined")
 				}
 				require.False(t, nativeClosed.Load())
-				require.False(t, schedulerClosed.Load(), "segment scheduler closed during View drain")
+				require.Equal(t, mode != "migrated", schedulerClosed.Load(), "forced drain must cancel scheduler work before waiting for View references")
 				switch mode {
 				case "migrated":
 					require.NoError(t, <-closeError)

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -330,6 +331,31 @@ func TestFetchFieldsData_ArrowMatchesRetrieveByOffsets(t *testing.T) {
 	}
 }
 
+func TestSingleWinningSegmentFieldBudget(t *testing.T) {
+	fx := setupArrowFetchFixture(t, 2)
+	defer fx.teardown()
+	merged := &MergedResultWithOffsets{
+		IDs: makeSegcoreIntIDs([]int64{1}), Selections: []OffsetSelection{{SegmentIndex: 1, Offset: 0}},
+	}
+	legacy := &segcorepb.RetrieveResults{Ids: merged.IDs}
+	_, err := fetchFieldsProto(fx.ctx, fx.segments, fx.manager, fx.plan, merged, legacy)
+	require.NoError(t, err)
+	require.NotEmpty(t, legacy.FieldsData)
+	for _, arrowMode := range []bool{false, true} {
+		fields, err := newQueryFieldReads(fx.plan, fx.segments, merged, arrowMode, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
+		require.NoError(t, err)
+		defer fields.Release()
+		require.NoError(t, fields.Fetch(fx.ctx, 0))
+		result, err := fields.assemble(fx.collection.Schema(), merged)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(legacy, result))
+		fields.limit = 1
+		_, err = fields.assemble(fx.collection.Schema(), merged)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		fields.Release()
+	}
+}
+
 func TestQueryFieldReadsElementResults(t *testing.T) {
 	fx := setupArrowFetchFixture(t, 2)
 	defer fx.teardown()
@@ -369,14 +395,13 @@ func TestQueryFieldReadsElementResults(t *testing.T) {
 				require.NoError(t, err)
 				fields.limit--
 			} else {
-				limit := &params.QuotaConfig.MaxOutputSize
-				old := limit.GetValue()
-				t.Cleanup(func() { require.NoError(t, params.Save(limit.Key, old)) })
-				require.NoError(t, params.Save(limit.Key, "1"))
+				fields.limit = 1
 			}
 			result, err = fields.assemble(schema, merged)
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.Nil(t, result)
+			fields.Release()
+			require.Empty(t, fields.order.Records)
 		})
 	}
 }
@@ -628,4 +653,56 @@ func BenchmarkOverheadRatio_SearchVsRetrieve(b *testing.B) {
 	b.ReportMetric(protoAvg, "retrieve-proto-ns/op")
 	b.ReportMetric(arrowAvg/(searchAvg+arrowAvg)*100, "arrow-overhead-%")
 	b.ReportMetric(protoAvg/(searchAvg+protoAvg)*100, "proto-overhead-%")
+}
+
+func TestQueryFieldBudgetUsesPinnedWinningSegments(t *testing.T) {
+	fx := setupArrowFetchFixture(t, 2)
+	defer fx.teardown()
+	pins := 0
+	var pin func(*LocalSegment) error
+	defer mockey.Mock((*LocalSegment).PinIfNotReleased).Origin(&pin).To(func(s *LocalSegment) error {
+		err := pin(s)
+		if err == nil {
+			pins++
+		}
+		return err
+	}).Build().UnPatch()
+	var unpin func(*LocalSegment)
+	defer mockey.Mock((*LocalSegment).Unpin).Origin(&unpin).To(func(s *LocalSegment) { pins--; unpin(s) }).Build().UnPatch()
+	checked := false
+	defer mockey.Mock(segcore.CheckRetrieveFieldBudget).To(func(plan *segcore.RetrievePlan, selected []segcore.CSegment, counts []int64, _ int64) error {
+		checked = true
+		require.Same(t, fx.plan, plan)
+		require.Len(t, selected, 2)
+		require.Len(t, counts, 2)
+		require.Equal(t, 2, pins)
+		return context.Canceled
+	}).Build().UnPatch()
+	_, err := newQueryFieldReads(fx.plan, fx.segments, fx.merged, true, 1024)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, checked)
+	require.Zero(t, pins)
+	// Even a partial acquisition releases the first segment.
+	_, err = newQueryFieldReads(fx.plan, []Segment{fx.segments[0], nil}, fx.merged, true, 1024)
+	require.Error(t, err)
+	require.Zero(t, pins)
+}
+
+func TestRetrieveBudgetRejectsInvalidArguments(t *testing.T) {
+	fx := setupArrowFetchFixture(t, 1)
+	defer fx.teardown()
+	native := fx.segments[0].(*LocalSegment).csegment
+	for _, tc := range []struct {
+		plan         *segcore.RetrievePlan
+		seg          segcore.CSegment
+		count, limit int64
+	}{
+		{nil, native, 1, 10},
+		{&segcore.RetrievePlan{}, native, 1, 10},
+		{fx.plan, nil, 1, 10},
+		{fx.plan, native, -1, 10},
+		{fx.plan, native, 1, -1},
+	} {
+		require.Error(t, segcore.CheckRetrieveFieldBudget(tc.plan, []segcore.CSegment{tc.seg}, []int64{tc.count}, tc.limit))
+	}
 }

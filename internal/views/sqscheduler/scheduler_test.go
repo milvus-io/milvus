@@ -421,7 +421,10 @@ func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
 
 func TestSQSchedulerFullGPUStillDispatchesCPU(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
+	key := cfg.MaxGpuReadConcurrency.Key
+	pt := paramtable.Get()
+	require.NoError(t, pt.Save(key, "1"))
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
 	setExecutionSlots(t, "2")
 	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
 	defer s.Close()
@@ -436,6 +439,32 @@ func TestSQSchedulerFullGPUStillDispatchesCPU(t *testing.T) {
 	cpu := blockingRead(t.Context(), "query", 1, make(chan int, 1), closedGate())
 	require.NoError(t, receive(t, launchRead(s, cpu)))
 	require.Empty(t, started)
+	require.NoError(t, pt.Save(key, "2"))
+	require.Equal(t, 1, receive(t, started))
 	unblock()
 	require.NoError(t, receive(t, done))
+}
+
+func TestSQShutdownWaitsForHandleOwner(t *testing.T) {
+	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
+	require.NoError(t, err)
+	h := begin.Payload
+	defer h.Close()
+	released := make(chan struct{})
+	h.own(func() { close(released) })
+	stopped := make(chan struct{})
+	go func() { s.Close(); close(stopped) }()
+	receive(t, h.Context().Done())
+	require.True(t, viewerror.AsViewError(context.Cause(h.Context())).IsOnShutdown())
+	select {
+	case <-stopped:
+		t.Fatal("scheduler stopped while the RPC owned the handle")
+	case <-released:
+		t.Fatal("scheduler released an RPC-owned resource")
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.Close()
+	receive(t, released)
+	receive(t, stopped)
 }

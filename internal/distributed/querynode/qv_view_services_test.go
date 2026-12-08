@@ -146,10 +146,13 @@ func TestLazyQNSegmentManagerCloseDoesNotInitialize(t *testing.T) {
 	mockey.PatchConvey("closing unused QueryView RPC services must not allocate a runtime", t, func() {
 		m := &lazyQNSegmentManager{build: func() qnview.SegmentManager { t.Fatal("unexpected lazy initialization"); return nil }}
 		m.Close()
+		require.Nil(t, m.get())
 		resources := &qnview.SegmentResourceManager{}
 		closed := mockey.Mock((*qnview.SegmentResourceManager).Close).Return().Build()
-		m.manager = resources
+		m = &lazyQNSegmentManager{manager: resources}
 		m.Close()
+		m.Close()
+		require.Nil(t, m.get())
 		require.EqualValues(t, 1, closed.Times())
 	})
 }

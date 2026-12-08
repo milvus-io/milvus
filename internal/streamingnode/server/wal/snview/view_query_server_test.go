@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -28,7 +29,9 @@ func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
 		if wrapped {
 			manager.wal = wrappedTestWAL{WAL: raw, raw: raw}
 		}
-		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), nil)
+		scheduler := sqscheduler.NewSQScheduler(0, metrics.StreamingNodeSQScheduler)
+		defer scheduler.Close()
+		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), scheduler)
 		channel := types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW}
 		req := &viewpb.SearchOnViewRequest{
 			LegacyReq: &internalpb.SearchRequest{CollectionID: 10},
@@ -48,7 +51,9 @@ func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
 
 func TestPChannelViewQueryServerRejectsMismatchedPChannelMetadata(t *testing.T) {
 	manager := &fakeViewQueryWALManager{wal: &fakeViewQueryWAL{}}
-	server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), nil)
+	scheduler := sqscheduler.NewSQScheduler(0, metrics.StreamingNodeSQScheduler)
+	defer scheduler.Close()
+	server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), optimizer.NewNoopLocalOptimizer(), scheduler)
 
 	_, err := server.SearchOnView(newIncomingViewSyncContext(types.PChannelInfo{
 		Name:       "other",

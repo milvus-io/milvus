@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/optimizer"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -47,7 +49,9 @@ func TestSNHandler_Phase2RecoveryRPC(t *testing.T) {
 				require.True(t, ok)
 				// Empty growing results exercise the real RPC server and task
 				// provider without needing native segment execution.
-				server := viewquery.NewFramework(h, optimizer.NewNoopLocalOptimizer(), nil)
+				scheduler := sqscheduler.NewSQScheduler(0, metrics.StreamingNodeSQScheduler)
+				defer scheduler.Close()
+				server := viewquery.NewFramework(h, optimizer.NewNoopLocalOptimizer(), scheduler)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				result := make(chan error, 1)

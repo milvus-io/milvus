@@ -1544,7 +1544,12 @@ SplitSearchResultByNQ(CSearchResult input,
                       CSearchResult* outputs) {
     SCOPE_CGO_CALL_METRIC();
     try {
+        AssertInfo(input && nqs && outputs && count > 0,
+                   "invalid NQ split arguments");
         const auto& src = *static_cast<const milvus::SearchResult*>(input);
+        AssertInfo(
+            count <= src.total_nq_ && src.result_offsets_.empty(),
+            "expected a raw search result with one query per slice or more");
         const auto& prefix = src.topk_per_nq_prefix_sum_;
         const auto size = src.seg_offsets_.size();
         AssertInfo(src.primary_keys_.empty() &&
@@ -1636,7 +1641,9 @@ SplitSearchResultByNQ(CSearchResult input,
 
 uint64_t
 GetSearchResultFeatureBits(CSearchResult result) {
-    return static_cast<const milvus::SearchResult*>(result)->scan_feature_bits_;
+    return result ? static_cast<const milvus::SearchResult*>(result)
+                        ->scan_feature_bits_
+                  : 0;
 }
 
 void

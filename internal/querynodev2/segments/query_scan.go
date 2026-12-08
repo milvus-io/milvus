@@ -114,6 +114,7 @@ func (q *QueryScan) Release() {
 			f.Release()
 		}
 	}
+	q.scanned = nil
 }
 
 func (q *QueryScan) Reduce(ctx context.Context) (*QueryOutputPlan, error) {

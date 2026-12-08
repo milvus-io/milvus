@@ -28,6 +28,9 @@ func (r *SearchResult) Release() {
 // SplitByNQ returns independently owned segment results for nonempty
 // member slices, before candidate selection, PK fill or Arrow export.
 func (r *SearchResult) SplitByNQ(nqs []int64) ([]*SearchResult, error) {
+	if r == nil || r.cSearchResult == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing search result to split")
+	}
 	if len(nqs) == 0 {
 		return nil, merr.WrapErrServiceInternalMsg("empty NQ split")
 	}
@@ -45,6 +48,9 @@ func (r *SearchResult) SplitByNQ(nqs []int64) ([]*SearchResult, error) {
 
 // ScanFeatureBits returns the features of this segment scan.
 func (r *SearchResult) ScanFeatureBits() uint64 {
+	if r == nil || r.cSearchResult == nil {
+		return 0
+	}
 	return uint64(C.GetSearchResultFeatureBits(r.cSearchResult))
 }
 

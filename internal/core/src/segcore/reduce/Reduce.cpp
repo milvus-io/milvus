@@ -111,6 +111,9 @@ ReduceHelper::FinishRefineSegment() {
     }
     if (plan_->plan_node_->search_info_.global_refine_enable_ &&
         CanUseGlobalRefine()) {
+        AssertInfo(
+            result->topk_per_nq_prefix_sum_.size() == result->total_nq_ + 1,
+            "refine requires selected candidates for every query");
         RefineDistances();
     }
     FillPrimaryKey();

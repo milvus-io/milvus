@@ -44,14 +44,15 @@ type SQMeta struct {
 
 // A handle owns the input and intermediate resources of one logical RPC.
 type SQHandle struct {
-	rank      uint64 // assigned on first successful admission under scheduler.mu
-	scheduler *SQScheduler
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	meta      SQMeta
-	mu        sync.Mutex
-	closed    bool
-	releases  []func()
+	rank       uint64 // assigned on first successful admission under scheduler.mu
+	scheduler  *SQScheduler
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	meta       SQMeta
+	mu         sync.Mutex
+	closed     bool
+	releases   []func()
+	stageReady chan struct{} // guarded by scheduler.mu
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
@@ -89,6 +90,22 @@ func (h *SQHandle) Fail(cause error) error {
 	h.cancel(cause)
 	return context.Cause(h.ctx)
 }
+
+// StageReady wakes a coordinator multiplexing several futures on this handle.
+// Notifications coalesce; on each wake inspect all outstanding futures. The
+// initial wake includes stages that finished before subscription.
+func (h *SQHandle) StageReady() <-chan struct{} {
+	h.scheduler.mu.Lock()
+	defer h.scheduler.mu.Unlock()
+	if h.stageReady == nil {
+		h.stageReady = make(chan struct{}, 1)
+		h.stageReady <- struct{}{}
+	}
+	return h.stageReady
+}
+
+// Context also cancels coordinator-side preparation when the worker stops.
+func (h *SQHandle) Context() context.Context { return h.ctx }
 
 func (h *SQHandle) Close() {
 	h.mu.Lock()

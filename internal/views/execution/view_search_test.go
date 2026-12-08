@@ -22,6 +22,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestMissingViewSearchResult(t *testing.T) {
+	for _, empty := range []*segments.SearchResult{nil, {}} {
+		require.Zero(t, empty.ScanFeatureBits())
+		_, err := empty.SplitByNQ([]int64{1})
+		require.Error(t, err)
+	}
+}
+
 func TestViewSearchRawNQSlices(t *testing.T) {
 	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 3, TopK: 1})
 	defer ts.Cleanup()
@@ -240,6 +248,24 @@ type clearOnFreeAllocator struct{ memory.Allocator }
 func (a clearOnFreeAllocator) Free(buf []byte) {
 	clear(buf)
 	a.Allocator.Free(buf)
+}
+
+func TestFailedViewRerankReleasesInputs(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	frame, err := chain.FromSearchResultData(&schemapb.SearchResultData{
+		Ids:   &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{42}}}},
+		Topks: []int64{1}, Scores: []float32{1},
+	}, alloc, nil)
+	require.NoError(t, err)
+	hits := &ViewSearchHits{
+		parts: []*ViewSearchPart{{PreparedViewSearch: &PreparedViewSearch{search: &Search{}, chains: &preparedQueryNodeFunctionChains{}}}},
+		l1:    &viewL1Inputs{reduced: &mergeResult{DF: frame}},
+	}
+	require.Positive(t, alloc.CurrentAlloc())
+	require.Error(t, hits.Rerank(t.Context()))
+	alloc.AssertSize(t, 0)
+	hits.Release()
+	alloc.AssertSize(t, 0)
 }
 
 func TestViewSearchStringIDsAfterReduceRelease(t *testing.T) {

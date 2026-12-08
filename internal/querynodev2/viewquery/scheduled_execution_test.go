@@ -56,6 +56,22 @@ type nativeReadable struct {
 func (s nativeReadable) Collection() *segments.Collection { return s.collection }
 func (s nativeReadable) QuerySegment() segments.Segment   { return s.read }
 
+type gatedSearchSegment struct {
+	segments.Segment
+	started chan<- struct{}
+	gate    <-chan struct{}
+}
+
+func (s gatedSearchSegment) Search(ctx context.Context, req *segments.SearchRequest) (*segments.SearchResult, error) {
+	close(s.started)
+	select {
+	case <-s.gate:
+		return s.Segment.Search(ctx, req)
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
 // Exercise native plan construction, both segment scans, cross-segment refine,
 // Arrow export and the NQ split. Only the provider's pin identity is substituted.
 func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
@@ -137,6 +153,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		server := framework.NewFramework(handler, optimizer.NewNoopLocalOptimizer(), scheduler)
 		var pins atomic.Int64
 		var beforePin func(int64)
+		reads := []segments.Segment{handles[0].Segment().(nativeReadable).read, handles[1].Segment().(nativeReadable).read}
 		defer mockey.Mock((*qnview.QNQueryViewHandler).OpenScope).To(func(_ *qnview.QNQueryViewHandler, _ context.Context, scope framework.ReadScope) (*framework.OpenedReadScope, error) {
 			id := scope.PartitionIDs[0]
 			return &framework.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
@@ -144,7 +161,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 					beforePin(id)
 				}
 				pins.Add(1)
-				seg := handles[id-1].Segment().(nativeReadable).read
+				seg := reads[id-1]
 				return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, 2, "v1", []sqscheduler.PinnedSegment{{Segment: seg}}, func() { pins.Add(-1) }), nil
 			}}, nil
 		}).Build().UnPatch()
@@ -220,6 +237,26 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.EqualValues(t, 1, pins.Load())
 			unblock()
 			require.Eventually(t, func() bool { return pins.Load() == 0 }, 5*time.Second, time.Millisecond)
+		})
+		t.Run("a ready sibling reduces while the first scan waits", func(t *testing.T) {
+			previous := cfg.MaxReadConcurrency.SwapTempValue("2")
+			defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+			started, gate := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(gate) })
+			reduce := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "search_reduce")
+			before := executiontest.HistogramSampleCount(t, reduce)
+			first := reads[0]
+			reads[0] = gatedSearchSegment{Segment: first, started: started, gate: gate}
+			defer func() { reads[0] = first }()
+			done := make(chan error, 1)
+			req := makeRequest()
+			go func() { _, err := server.SearchOnView(t.Context(), req); done <- err }()
+			defer func() {
+				unblock()
+				require.NoError(t, receive(t, done))
+			}()
+			receive(t, started)
+			require.Eventually(t, func() bool { return executiontest.HistogramSampleCount(t, reduce) > before }, 5*time.Second, time.Millisecond)
 		})
 		t.Run("subresults preserve indices across skipped search", func(t *testing.T) {
 			res, err := server.SearchOnView(t.Context(), makeRequest())

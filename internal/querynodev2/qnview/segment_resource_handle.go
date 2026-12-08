@@ -36,7 +36,7 @@ func (h *resourceSegmentHandle) dropRef() {
 func BorrowSearchHandle(handle SealedSegmentHandle) func() {
 	h := handle.(*resourceSegmentHandle)
 	h.borrowers.Add(1)
-	return h.dropRef
+	return sync.OnceFunc(h.dropRef)
 }
 
 func (m *SegmentResourceManager) SealedPKCandidates(key qviews.QueryViewKey, partitions []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget {

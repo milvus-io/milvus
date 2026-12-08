@@ -61,6 +61,12 @@ func (r *stageRequest) publish() {
 		}
 	}
 	close(out.done)
+	if r.owner.stageReady != nil {
+		select {
+		case r.owner.stageReady <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func invalidStage() error { return merr.WrapErrServiceInternalMsg("invalid query stage input") }

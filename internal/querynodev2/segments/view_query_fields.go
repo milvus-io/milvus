@@ -46,14 +46,16 @@ func newQueryFieldReads(plan *segcore.RetrievePlan, segs []Segment, merged *Merg
 	// A single winner is checked by its native read. For multiple winners
 	// retain the aggregate preflight of the original Arrow operator.
 	if arrowMode && len(f.active) > 1 {
+		var pins fieldReadPins
+		defer pins.release()
 		native := make([]segcore.CSegment, len(f.active))
 		counts := make([]int64, len(f.active))
 		for j, i := range f.active {
-			seg, _, err := queryScanNativeSegment(segs[i])
+			segment, err := pins.borrow(segs[i])
 			if err != nil {
 				return nil, err
 			}
-			native[j], counts[j] = seg, int64(len(f.groups[i]))
+			native[j], counts[j] = segment, int64(len(f.groups[i]))
 		}
 		if err := segcore.CheckRetrieveFieldBudget(plan, native, counts, limit); err != nil {
 			return nil, err
@@ -86,6 +88,7 @@ func (f *QueryFieldReads) Release() {
 			record.Release()
 		}
 	}
+	f.order.Records = nil
 }
 
 func (f *QueryFieldReads) record() (arrow.Record, error) {
@@ -147,7 +150,7 @@ func (f *QueryFieldReads) assemble(schema *schemapb.CollectionSchema, merged *Me
 		return ret, nil
 	}
 	if !f.useArrow {
-		if err := assembleFetchedFields(f.results, merged, ret); err != nil {
+		if err := assembleFetchedFields(f.results, merged, ret, f.limit); err != nil {
 			return nil, err
 		}
 		return ret, nil

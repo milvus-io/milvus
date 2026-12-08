@@ -374,6 +374,7 @@ func (h *ViewSearchHits) Release() {
 	if l == nil {
 		return
 	}
+	h.l1 = nil
 	if l.reduced != nil {
 		l.reduced.DF.Release()
 	}
@@ -385,6 +386,7 @@ func (h *ViewSearchHits) Release() {
 }
 
 func (h *ViewSearchHits) Rerank(ctx context.Context) error {
+	defer h.Release()
 	p := h.parts[0]
 	l := h.l1
 	p.search.ctx = ctx

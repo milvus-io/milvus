@@ -90,6 +90,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 	pt := paramtable.Get()
 	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
+	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -397,15 +398,14 @@ func (s *SQScheduler) Close() {
 	pt := paramtable.Get()
 	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
+	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
 	s.mu.Lock()
-	var handles []*SQHandle
 	if !s.closed {
 		s.closed = true
 		close(s.stop)
 		cause := viewerror.NewOnShutdownError("QueryView scheduler is closing")
 		for h := range s.handles {
 			h.cancel(cause)
-			handles = append(handles, h)
 		}
 		for r := range s.requests {
 			s.abort(r, cause)
@@ -413,8 +413,6 @@ func (s *SQScheduler) Close() {
 		s.changed.Broadcast()
 	}
 	s.mu.Unlock()
-	for _, h := range handles {
-		h.Close()
-	}
+	// Coordinators own their handles until they finish using stage results.
 	s.wg.Wait()
 }

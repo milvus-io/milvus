@@ -313,13 +313,13 @@ func fetchFieldsProto(
 		return nil, err
 	}
 
-	if err := assembleFetchedFields(segmentResults, merged, ret); err != nil {
+	if err := assembleFetchedFields(segmentResults, merged, ret, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()); err != nil {
 		return nil, err
 	}
 	return []any{ret}, nil
 }
 
-func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults) error {
+func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults, maxOutputSize int64) error {
 	for _, r := range segmentResults {
 		if r != nil && len(r.GetFieldsData()) != 0 {
 			ret.FieldsData = typeutil.PrepareResultFieldData(r.GetFieldsData(), int64(len(merged.Selections)))
@@ -339,7 +339,6 @@ func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *
 	}
 
 	segmentResOffset := make([]int64, len(segmentResults))
-	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	var retSize int64
 
 	for _, sel := range merged.Selections {
@@ -376,31 +375,15 @@ func fetchFieldsAsRecord(
 	merged *MergedResultWithOffsets,
 	maxOutputSize int64,
 ) (arrow.Record, error) {
-	var pinned []*LocalSegment
-	defer func() {
-		for _, segment := range pinned {
-			segment.Unpin()
-		}
-	}()
-	cSegments := make([]segcore.CSegment, len(validSegments))
+	var pins fieldReadPins
+	defer pins.release()
+	native := make([]segcore.CSegment, len(validSegments))
 	for i, segment := range validSegments {
-		switch segment := segment.(type) {
-		case *LocalSegment:
-			if err := segment.PinIfNotReleased(); err != nil {
-				return nil, err
-			}
-			pinned = append(pinned, segment)
-			cSegments[i] = segment.csegment
-		case *sealedReadState:
-			// QueryOnView retains the read state and schema through Arrow refill.
-			cSegments[i] = segment.native
-		case *viewQueryGrowingSegment:
-			// QueryOnView holds the growing handles through execution and
-			// Arrow conversion. This adapter only borrows their C segments.
-			cSegments[i] = segment.csegment
-		default:
-			return nil, merr.WrapErrServiceInternalMsg("unsupported segment %T for Arrow field retrieval", segment)
+		handle, err := pins.borrow(segment)
+		if err != nil {
+			return nil, err
 		}
+		native[i] = handle
 	}
 
 	segIndices := make([]int32, len(merged.Selections))
@@ -412,6 +395,27 @@ func fetchFieldsAsRecord(
 
 	return retrySegmentReadGate(ctx, SegmentTypeSealed,
 		func() (arrow.Record, error) {
-			return segcore.FillRetrieveFieldsOrdered(ctx, cSegments, retrievePlan, segIndices, segOffsets, maxOutputSize)
+			return segcore.FillRetrieveFieldsOrdered(ctx, native, retrievePlan, segIndices, segOffsets, maxOutputSize)
 		}, waitSegmentReadGateRetry)
+}
+
+// QueryView handles already retain their exact native read state. Direct
+// LocalSegment callers need a pin for the duration of the native call.
+type fieldReadPins struct{ locals []*LocalSegment }
+
+func (p *fieldReadPins) borrow(segment Segment) (segcore.CSegment, error) {
+	if local, ok := segment.(*LocalSegment); ok && local != nil {
+		if err := local.PinIfNotReleased(); err != nil {
+			return nil, err
+		}
+		p.locals = append(p.locals, local)
+	}
+	handle, _, err := queryScanNativeSegment(segment)
+	return handle, err
+}
+
+func (p *fieldReadPins) release() {
+	for _, local := range p.locals {
+		local.Unpin()
+	}
 }

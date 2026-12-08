@@ -13,6 +13,7 @@ import (
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -20,11 +21,14 @@ import (
 func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
 	provider := &snview.SNQueryViewHandler{}
 	opt := optimizer.NewNoopLocalOptimizer()
-	server := viewquery.NewFramework(provider, opt, nil)
+	scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer scheduler.Close()
+	server := viewquery.NewFramework(provider, opt, scheduler)
 	releases := 0
 	marker := viewerror.NewViewInvalidated("optimizer rejected plan")
 	pin := mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, _ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 		require.NotNil(t, scope.SchemaVersion)
+		require.True(t, scope.SkipGrowing)
 		return &viewquery.OpenedReadScope{Release: func() { releases++ }}, nil
 	}).Build()
 	defer pin.UnPatch()
@@ -41,12 +45,12 @@ func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
 		return optimizer.LocalOptimization{}, marker
 	}).Build()
 	defer queryOpt.UnPatch()
-	search := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{Topk: 4, PlaceholderGroup: vectors, SerializedExprPlan: plan}}
+	search := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{IgnoreGrowing: true, Topk: 4, PlaceholderGroup: vectors, SerializedExprPlan: plan}}
 	copy := proto.CloneOf(search)
 	_, err := server.SearchOnView(t.Context(), search)
 	require.Same(t, marker, err)
 	require.True(t, proto.Equal(search, copy))
-	query := &viewpb.QueryOnViewRequest{ShardId: search.ShardId, Version: search.Version, Mvcc: search.Mvcc, LegacyReq: &internalpb.RetrieveRequest{Limit: 9}}
+	query := &viewpb.QueryOnViewRequest{ShardId: search.ShardId, Version: search.Version, Mvcc: search.Mvcc, LegacyReq: &internalpb.RetrieveRequest{Limit: 9, IgnoreGrowing: true}}
 	_, err = server.QueryOnView(t.Context(), query)
 	require.Same(t, marker, err)
 	require.EqualValues(t, 9, query.LegacyReq.Limit)
@@ -61,7 +65,9 @@ func TestFrameworkHybridSkipsAndEmptySelections(t *testing.T) {
 	req := &viewpb.SearchOnViewRequest{ShardId: shard, Version: version, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{
 		IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, Nq: 2}, {Nq: 3}},
 	}, SubSelections: []*viewpb.SegmentSelection{nil, selection}}
-	server := viewquery.NewFramework(provider, optimizer.NewNoopLocalOptimizer(), nil)
+	scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer scheduler.Close()
+	server := viewquery.NewFramework(provider, optimizer.NewNoopLocalOptimizer(), scheduler)
 	var releases int
 	pin := mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, _ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 		require.Same(t, selection, scope.Selection)
@@ -82,4 +88,36 @@ func TestFrameworkHybridSkipsAndEmptySelections(t *testing.T) {
 	req.LegacyReq.SubReqs = nil
 	_, err = server.SearchOnView(t.Context(), req)
 	require.ErrorContains(t, err, "no sub-requests")
+}
+
+func TestFrameworkShutdownWakesFirstViewAcquisition(t *testing.T) {
+	for _, op := range []string{"search", "query"} {
+		t.Run(op, func(t *testing.T) {
+			scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+			defer scheduler.Close()
+			provider := &snview.SNQueryViewHandler{}
+			server := viewquery.NewFramework(provider, optimizer.NewNoopLocalOptimizer(), scheduler)
+			entered := make(chan struct{})
+			defer mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, ctx context.Context, _ viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).Build().UnPatch()
+			shard := &viewpb.ShardID{Vchannel: "p0_1v0"}
+			version := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}
+			done := make(chan error, 1)
+			go func() {
+				if op == "search" {
+					_, err := server.SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{ShardId: shard, Version: version, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{}})
+					done <- err
+				} else {
+					_, err := server.QueryOnView(t.Context(), &viewpb.QueryOnViewRequest{ShardId: shard, Version: version, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.RetrieveRequest{}})
+					done <- err
+				}
+			}()
+			<-entered
+			scheduler.Close()
+			require.True(t, viewerror.AsViewError(<-done).IsOnShutdown())
+		})
+	}
 }

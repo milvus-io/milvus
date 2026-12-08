@@ -70,6 +70,7 @@ func (m *lazyQNSegmentManager) Release(req qnview.ReleaseSegments) {
 func (m *lazyQNSegmentManager) Close() {
 	m.mu.Lock()
 	manager := m.manager
+	m.manager, m.build = nil, nil
 	m.mu.Unlock()
 	if manager != nil {
 		manager.Close()

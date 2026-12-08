@@ -104,7 +104,7 @@ func (h *SQHandle) SubmitSubSearchSegments(input SQInput[[]SearchSegmentsInput])
 func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	reads, req := in.Reads, in.Plan
 	r := newStageRequest(h.ctx, "search", len(reads.Segments))
-	r.gpu = reads.Collection.IsGpuIndex()
+	r.gpu = !req.GetFilterOnly() && reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: reads, req: req}
 	r.search.prepare()
 	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), deferRefine: r.search.deferRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
@@ -156,7 +156,9 @@ func searchPhase[T any](h *SQHandle, b *searchState, name string, count int, vis
 	if err := h.retain(&b.refs); err != nil {
 		return nil, err
 	}
-	return submitWork(newStageRequest(h.ctx, name, count), h.scheduler, h, true, b.reads.Collection.IsGpuIndex(), visit, result, b.drop)
+	// Exact-distance refinement can call back into the vector index.
+	gpu := name == "local_refine" && b.reads.Collection.IsGpuIndex()
+	return submitWork(newStageRequest(h.ctx, name, count), h.scheduler, h, true, gpu, visit, result, b.drop)
 }
 func emptyValue() struct{} { return struct{}{} }
 func project[A, B any](f *Future[A], err error, convert func(A) B) (*Future[B], error) {

@@ -266,10 +266,10 @@ func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
 	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
 }
 
-// The scheduler calls Borrow while the submitting RPC still owns the handle.
+// A borrower must hold a live handle when it acquires another reference.
 func (h *readSchemaHandle) Borrow() func() {
 	h.refs.Add(1)
-	return h.dropRef
+	return sync.OnceFunc(h.dropRef)
 }
 
 func (h *readSchemaHandle) Release() { h.once.Do(h.dropRef) }

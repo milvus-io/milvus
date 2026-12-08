@@ -16,9 +16,11 @@ import (
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -122,7 +124,9 @@ func TestFullyPrunedViewStillValidatesPin(t *testing.T) {
 	manager.queryErr = viewerror.NewViewInvalidated("resource preparation failed")
 	handler := NewQNQueryViewHandler(manager)
 	opt := &fakeLocalOptimizer{selection: &viewpb.SegmentSelection{Mode: viewpb.SegmentSelection_None}}
-	server := viewquery.NewFramework(handler, opt, nil)
+	scheduler := sqscheduler.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer scheduler.Close()
+	server := viewquery.NewFramework(handler, opt, scheduler)
 	var releases int
 	lease := &QueryViewLease{
 		Meta:    &viewpb.QueryViewMeta{},

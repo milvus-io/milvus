@@ -43,6 +43,7 @@
 #include "common/QueryResult.h"
 #include "common/Schema.h"
 #include "common/Json.h"
+#include "exec/QueryContext.h"
 #include "futures/Executor.h"
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"
@@ -214,6 +215,33 @@ class InstrumentedGrowingSearchSegment
 
     std::function<void(FieldId, milvus::OpContext*)> before_read;
 };
+
+TEST(SearchResultExport, TraceBelongsToTheExecutingQuery) {
+    milvus::SearchInfo shared{};
+    milvus::exec::QueryContext first("a", nullptr, 0, 0);
+    milvus::exec::QueryContext second("b", nullptr, 0, 0);
+    milvus::tracer::TraceContext trace_a{nullptr, nullptr, 1};
+    milvus::tracer::TraceContext trace_b{nullptr, nullptr, 2};
+    first.set_search_info(shared, &trace_a);
+    second.set_search_info(shared, &trace_b);
+    EXPECT_EQ(first.get_search_info().trace_ctx_.traceFlags, 1);
+    EXPECT_EQ(second.get_search_info().trace_ctx_.traceFlags, 2);
+    EXPECT_EQ(shared.trace_ctx_.traceFlags, 0);
+}
+
+TEST(SearchResultExport, SplitRejectsAlreadyReducedOffsets) {
+    milvus::SearchResult result;
+    result.total_nq_ = 1;
+    result.unity_topK_ = 0;
+    result.result_offsets_ = {0};
+    int64_t nq = 1;
+    CSearchResult output{};
+    auto status = SplitSearchResultByNQ(&result, &nq, 1, &output);
+    ASSERT_NE(status.error_code, 0);
+    EXPECT_EQ(output, nullptr);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(GetSearchResultFeatureBits(nullptr), 0);
+}
 
 TEST(SearchResultExport, SplitNQPreservesElementRowsAndGroupBoundaries) {
     milvus::SearchResult raw;

@@ -97,17 +97,17 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 	pruned := make([][]int64, len(requests))
 	inputs := make([]sq.SearchSegmentsInput, 0, len(requests))
 	indices := make([]int, 0, len(requests))
-	var h *sq.SQHandle
+	begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "search", RequestID: input.ReqID, Username: input.Username}})
+	if err != nil {
+		return nil, err
+	}
+	h := begin.Payload
+	defer closeHandle(h, &err)
+	ctx = h.Context()
 	defer func() {
 		for _, in := range inputs {
 			in.Prepared.Release()
 			in.Reads.Release()
-		}
-		if h != nil {
-			if err != nil {
-				err = h.Fail(err)
-			}
-			h.Close()
 		}
 	}()
 	for i, search := range requests {
@@ -130,14 +130,6 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			reads.Release()
 			results[i] = emptySearchResults(search)
 			continue
-		}
-		if h == nil {
-			begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "search", RequestID: input.ReqID, Username: input.Username}})
-			if err != nil {
-				reads.Release()
-				return nil, err
-			}
-			h = begin.Payload
 		}
 		search.MvccTimestamp = reads.ReadTimestamp
 		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
@@ -163,15 +155,8 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 	}
 	execute := workerQueryExecute.Begin()
 	defer execute.EndError(&err)
-	for slot, scan := range scans {
-		i := indices[slot]
-		results[i], err = finishSearch(h, scan)
-		if err != nil {
-			return nil, err
-		}
-		if input.IsAdvanced && !merr.Ok(results[i].GetStatus()) {
-			return nil, merr.Error(results[i].GetStatus())
-		}
+	if err = finishSearches(h, scans, indices, results, input.IsAdvanced); err != nil {
+		return nil, err
 	}
 	for i, ids := range pruned {
 		if len(ids) > 0 {
@@ -194,10 +179,26 @@ func await[T any](f *sq.Future[T], err error) (out sq.SQOutput[T], _ error) {
 	return f.Await()
 }
 
-func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error) {
+// Preserve the scheduler's first failure even when a provider returns ctx.Err().
+func closeHandle(h *sq.SQHandle, err *error) {
+	if *err != nil {
+		*err = h.Fail(*err)
+	}
+	h.Close()
+}
+
+func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest) (_ *internalpb.RetrieveResults, err error) {
 	in := req.LegacyReq
+	begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "query", RequestID: in.ReqID, Username: in.Username}})
+	if err != nil {
+		return nil, err
+	}
+	h := begin.Payload
+	defer closeHandle(h, &err)
+	ctx = h.Context()
 	scope := readScope(req.ShardId, req.Version, req.Mvcc, in.PartitionIDs)
 	scope.SchemaVersion = &in.SchemaVersion
+	scope.SkipGrowing = in.IgnoreGrowing
 	scope.Selection = req.SegmentSelection
 	query := proto.CloneOf(in)
 	reads, _, err := optimizeAndPin(ctx, f.provider, scope, query, f.optimizer.OptimizeRetrieve, false)
@@ -210,12 +211,6 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 	}
 	query.MvccTimestamp = reads.ReadTimestamp
 	plan := &querypb.QueryRequest{Req: query, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope}
-	begin, err := f.scheduler.BeginSQ(ctx, sq.SQInput[sq.SQMeta]{Payload: sq.SQMeta{Operation: "query", RequestID: query.ReqID, Username: query.Username}})
-	if err != nil {
-		return nil, err
-	}
-	h := begin.Payload
-	defer h.Close()
 	rows, err := await(h.SubmitQuerySegments(sq.SQInput[sq.QuerySegmentsInput]{Payload: sq.QuerySegmentsInput{Reads: reads, Plan: plan}}))
 	if err != nil {
 		return nil, err
@@ -231,49 +226,4 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 		}
 	}
 	return reduced.Payload.Result(), nil
-}
-
-func finishSearch(h *sq.SQHandle, scan *sq.Future[sq.SearchCandidates]) (*internalpb.SearchResults, error) {
-	candidates, err := scan.Await()
-	if err != nil {
-		return nil, err
-	}
-	if filter := candidates.Payload.FilterResult(); filter != nil {
-		return filter, nil
-	}
-	if candidates.Payload.NeedsLocalRefine() {
-		selected, err := await(h.SubmitRefineSelection(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}))
-		if err != nil {
-			return nil, err
-		}
-		candidates, err = await(h.SubmitLocalRefine(sq.SQInput[sq.RefineSelection]{Payload: selected.Payload}))
-		if err != nil {
-			return nil, err
-		}
-	}
-	hits, err := await(h.SubmitSearchReduce(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}))
-	if err != nil {
-		return nil, err
-	}
-	if hits.Payload.ReadyResult != nil {
-		return hits.Payload.ReadyResult, nil
-	}
-	if hits.Payload.NeedsRerankInputs() {
-		if _, err := await(h.SubmitRerankInputs(sq.SQInput[sq.SearchHits]{Payload: hits.Payload})); err != nil {
-			return nil, err
-		}
-	}
-	if hits.Payload.NeedsRerank() {
-		hits, err = await(h.SubmitRerank(sq.SQInput[sq.SearchHits]{Payload: hits.Payload}))
-		if err != nil {
-			return nil, err
-		}
-	}
-	if hits.Payload.NeedsFetch() {
-		if _, err = await(h.SubmitFetchFields(sq.SQInput[sq.FieldSelection]{Payload: hits.Payload})); err != nil {
-			return nil, err
-		}
-	}
-	out, err := await(h.SubmitSearchResult(sq.SQInput[sq.SearchHits]{Payload: hits.Payload}))
-	return out.Payload, err
 }
