@@ -136,7 +136,6 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	// autocommit CAS has no transaction identity to recover its outcome: a
 	// resend could conflict with its own successful first append.
 	localCAS := isLocalCASAutocommit(msg)
-	adoptionDelay := 100 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
@@ -169,20 +168,6 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
 		}
 		if sErr := status.AsStreamingError(err); sErr != nil {
-			if sErr.IsSplitAdoptionPending() {
-				// The target stream can overtake its source on a standby. Keep
-				// the same Activate in flight, outside every server admission lock.
-				select {
-				case <-ctx.Done():
-					return nil, errors.Mark(ctx.Err(), errs.ErrCanceledOrDeadlineExceed)
-				case <-time.After(adoptionDelay):
-				}
-				if p.lifetime.GetState() != typeutil.LifetimeStateWorking {
-					return nil, errs.ErrClosed
-				}
-				adoptionDelay = min(2*adoptionDelay, time.Second)
-				continue
-			}
 			if sErr.IsPartialUpdateRetryableCAS() {
 				// Proxy must re-query and rebuild the row instead of retrying the
 				// transaction with stale merged fields.
