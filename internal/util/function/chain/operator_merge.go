@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strings"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
@@ -53,6 +55,7 @@ const (
 	MergeParamK         = "k"
 	MergeParamWeights   = "weights"
 	MergeParamNormScore = "norm_score"
+	MergeParamDiagnostics = "diagnostics"
 )
 
 func init() {
@@ -65,6 +68,7 @@ type mergeSpec struct {
 	weights    []float64
 	weightsSet bool
 	normalize  bool
+	diagnostics bool
 }
 
 // NewMergeOpFromReprWithContext creates a MergeOp from its declarative
@@ -83,7 +87,7 @@ func NewMergeOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBu
 		return nil, merr.WrapErrServiceInternal("merge_op: search runtime metric types are empty")
 	}
 
-	opts := []MergeOption{withExpectedInputs(len(metricTypes)), WithScoresRewritten(buildCtx.Search.ScoresRewritten)}
+	opts := []MergeOption{withExpectedInputs(len(metricTypes)), WithScoresRewritten(buildCtx.Search.ScoresRewritten), WithMergeDiagnostics(spec.diagnostics)}
 	switch spec.strategy {
 	case MergeStrategyRRF:
 		opts = append(opts, WithRRFK(spec.rrfK))
@@ -159,7 +163,7 @@ func parseMergeSpec(repr *OperatorRepr) (*mergeSpec, error) {
 	}
 	strategy := MergeStrategy(strings.ToLower(strings.TrimSpace(strategyName)))
 
-	allowed := map[string]struct{}{MergeParamStrategy: {}}
+	allowed := map[string]struct{}{MergeParamStrategy: {}, MergeParamDiagnostics: {}}
 	switch strategy {
 	case MergeStrategyRRF:
 		allowed[MergeParamK] = struct{}{}
@@ -180,6 +184,10 @@ func parseMergeSpec(repr *OperatorRepr) (*mergeSpec, error) {
 	}
 
 	spec := &mergeSpec{strategy: strategy, rrfK: 60}
+	spec.diagnostics, err = reader.Bool(MergeParamDiagnostics, false, false)
+	if err != nil {
+		return nil, err
+	}
 	switch strategy {
 	case MergeStrategyRRF:
 		spec.rrfK, err = reader.Float64(MergeParamK, false, 60)
@@ -256,6 +264,7 @@ type MergeOp struct {
 	sortDescending bool            // pre-computed: true means larger score = better match
 	scoreNormFuncs []normalizeFunc // pre-computed per-input normalization; nil entry = no-op
 	expectedInputs int             // derived runtime input count; zero skips the check for legacy builders
+	diagnostics    bool            // emit aggregate counts only when explicitly enabled and tracing is recording
 }
 
 // mergeConfig collects construction-time parameters from functional options.
@@ -270,6 +279,7 @@ type mergeConfig struct {
 	normalize       bool
 	forceDescending bool
 	expectedInputs  int
+	diagnostics     bool
 }
 
 // MergeOption is a functional option for MergeOp.
@@ -308,6 +318,13 @@ func WithMetricTypes(metricTypes []string) MergeOption {
 func withExpectedInputs(count int) MergeOption {
 	return func(cfg *mergeConfig) {
 		cfg.expectedInputs = count
+	}
+}
+
+// WithMergeDiagnostics opts into aggregate merge-stage tracing when a sampled span is recording.
+func WithMergeDiagnostics(enabled bool) MergeOption {
+	return func(cfg *mergeConfig) {
+		cfg.diagnostics = enabled
 	}
 }
 
@@ -362,6 +379,7 @@ func NewMergeOp(strategy MergeStrategy, opts ...MergeOption) *MergeOp {
 		sortDescending: sortDesc,
 		scoreNormFuncs: normFuncs,
 		expectedInputs: cfg.expectedInputs,
+		diagnostics:    cfg.diagnostics,
 	}
 }
 
@@ -600,6 +618,16 @@ type scoreCollectFunc func(inputs []*DataFrame, chunkIdx int, layout *mergeInput
 func (op *MergeOp) mergeWithScoreCollector(ctx *types.FuncContext, inputs []*DataFrame, layout *mergeInputLayout, collectFn scoreCollectFunc) (*DataFrame, error) {
 	numChunks := layout.numChunks
 
+	// No timing, extra scan or diagnostic allocation occurs on the default path.
+	var diagnostics *mergeDiagnostics
+	var span trace.Span
+	if op.diagnostics {
+		span = trace.SpanFromContext(ctx.Context())
+		if span.IsRecording() && span.SpanContext().IsSampled() {
+			diagnostics = newMergeDiagnostics(len(inputs))
+		}
+	}
+
 	builder := NewDataFrameBuilder()
 	defer builder.Release()
 
@@ -621,6 +649,10 @@ func (op *MergeOp) mergeWithScoreCollector(ctx *types.FuncContext, inputs []*Dat
 		candidateScores, candidateLocs, err := collectFn(inputs, chunkIdx, layout)
 		if err != nil {
 			return nil, err
+		}
+
+		if diagnostics != nil {
+			diagnostics.addChunk(inputs, chunkIdx, layout)
 		}
 
 		scores, locs := sortAndExtractResults(candidateScores, candidateLocs, op.SortDescending())
@@ -677,6 +709,9 @@ func (op *MergeOp) mergeWithScoreCollector(ctx *types.FuncContext, inputs []*Dat
 	}
 
 	success = true
+	if diagnostics != nil {
+		diagnostics.emit(span, op.strategy, numChunks)
+	}
 	return builder.Build(), nil
 }
 
