@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	util "github.com/milvus-io/milvus/pkg/v3/util"
@@ -55,6 +57,8 @@ type createCollectionTask struct {
 	header          *message.CreateCollectionMessageHeader
 	body            *message.CreateCollectionRequest
 	preserveFieldID bool
+	// Set only for a snapshot stored by this cluster, never from request properties.
+	restoreAnalyzerDefinitions bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -259,7 +263,23 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	fileResourceIds, err := t.validateSchemaAnalyzerFileResources(ctx, schema)
+	return validateFieldDataType(schema.GetFields())
+}
+
+func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, schema *schemapb.CollectionSchema) error {
+	var fileResourceIds []int64
+	var err error
+	if t.restoreAnalyzerDefinitions {
+		previous := &model.Collection{
+			Fields:            model.UnmarshalFieldModels(schema.GetFields()),
+			StructArrayFields: model.UnmarshalStructArrayFieldModels(schema.GetStructArrayFields()),
+			Functions:         model.UnmarshalFunctionModels(schema.GetFunctions()),
+			FileResourceIds:   schema.GetFileResourceIds(),
+		}
+		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
+	} else {
+		fileResourceIds, err = t.validateSchemaAnalyzerFileResources(ctx, schema)
+	}
 	if err != nil {
 		return err
 	}
@@ -274,19 +294,22 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		t.heldFileResourceIds = schema.FileResourceIds
 	}
 
-	return validateFieldDataType(schema.GetFields())
+	return nil
 }
 
 func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *schemapb.CollectionSchema) ([]int64, error) {
+	if err := resolveSchemaAnalyzerPaths(schema, nil); err != nil {
+		return nil, err
+	}
 	analyzerInfos, err := collectAnalyzerInfos(schema)
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAnalyzerInfos(ctx, analyzerInfos)
+	return c.validateAnalyzerInfos(ctx, analyzerInfos, nil, nil)
 }
 
-func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*querypb.AnalyzerInfo) ([]int64, error) {
-	if len(analyzerInfos) == 0 {
+func (c *Core) validateAnalyzerInfos(ctx context.Context, changed, retained []*querypb.AnalyzerInfo, bindings []*internalpb.FileResourceInfo) ([]int64, error) {
+	if len(changed)+len(retained) == 0 {
 		return nil, nil
 	}
 
@@ -305,8 +328,11 @@ func (c *Core) validateAnalyzerInfos(ctx context.Context, analyzerInfos []*query
 		return nil, err
 	}
 
+	for _, info := range retained {
+		info.PreviouslyAdmitted = true
+	}
 	resp, err := c.mixCoord.ValidateAnalyzer(ctx, &querypb.ValidateAnalyzerRequest{
-		AnalyzerInfos: analyzerInfos,
+		AnalyzerInfos: append(changed, retained...), AdmittedResources: bindings,
 	})
 	if err != nil {
 		return nil, err
@@ -866,7 +892,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	return t.validateIfCollectionExists(ctx)
+	if err := t.validateIfCollectionExists(ctx); err != nil {
+		return err
+	}
+	return t.admitCollectionAnalyzers(ctx, t.body.CollectionSchema)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
@@ -880,6 +909,14 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
+		// Compare legacy spellings and pinned paths without reopening an admitted file.
+		previous := existedCollInfo.ToCollectionSchemaPB()
+		if !maps.Equal(analyzerFunctionInputs(previous), analyzerFunctionInputs(t.body.CollectionSchema)) {
+			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different analyzer function inputs, collection: %s", t.Req.GetCollectionName())
+		}
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, previous); err != nil {
+			return err
+		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
 		existedColl := withoutInternalStructSubFieldParams(existedCollInfo)
 		newColl := withoutInternalStructSubFieldParams(newCollInfo)
@@ -1021,20 +1058,21 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.Ana
 	return analyzerInfos, nil
 }
 
-// validateAnalyzer validates active match/BM25 fields and fields with
-// enable_analyzer=true. Analyzer params are ignored while analyzer is disabled.
+// validateAnalyzer covers every consumed analyzer, including MinHash inputs
+// whose runner consumes analyzer_params without enable_analyzer.
 func validateAnalyzer(collSchema *schemapb.CollectionSchema, fieldSchema *schemapb.FieldSchema, analyzerInfos *[]*querypb.AnalyzerInfo) error {
 	h := typeutil.CreateFieldSchemaHelper(fieldSchema)
 	matchEnabled := typeutil.IsTextMatchEnabled(fieldSchema)
-	active := matchEnabled || typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	bm25 := typeutil.IsBm25FunctionInputField(collSchema, fieldSchema)
+	active := matchEnabled || bm25
 	if active && !h.EnableAnalyzer() {
 		return merr.WrapErrParameterInvalidMsg("field %s which has enable_match or is input of BM25 function must also enable_analyzer", fieldSchema.Name)
 	}
-	if !h.EnableAnalyzer() {
+	if !h.EnableAnalyzer() && !typeutil.IsMinHashFunctionInputField(collSchema, fieldSchema) {
 		return nil
 	}
 
-	if params, ok := h.GetMultiAnalyzerParams(); ok {
+	if params, ok := h.GetMultiAnalyzerParams(); ok && bm25 {
 		if matchEnabled {
 			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", fieldSchema.Name)
 		}
