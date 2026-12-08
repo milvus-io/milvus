@@ -1532,7 +1532,7 @@ TEST_P(DefaultValueChunkTranslatorTest,
     auto [views, valid] = string_chunk->StringViews(std::nullopt);
     ASSERT_EQ(views.size(), static_cast<size_t>(row_count));
     for (size_t i = 0; i < views.size(); ++i) {
-        EXPECT_TRUE(valid.empty() || valid[i]);
+        EXPECT_TRUE(!valid || valid[i]);
         EXPECT_EQ(views[i], expected_wkb);
     }
 }
