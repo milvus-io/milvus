@@ -5297,6 +5297,16 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     generated.row_ids_ = ids;
     generated.timestamps_.assign(ids.begin(), ids.end());
     ScopedSchemaHandle handle(*schema);
+    // Each parameter combination needs a fresh manifest: the writer appends
+    // files when the base path already contains a committed version.
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("milvus_match_struct_text_" +
+          std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    auto directory_guard =
+        folly::makeGuard([&] { std::filesystem::remove_all(path); });
     for (bool sealed : {false, true}) {
         SCOPED_TRACE(sealed);
         std::unique_ptr<SegmentInternalInterface> segment;
@@ -5345,7 +5355,6 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
                     storage_schema->ConvertToLoonArrowSchema(),
                     n,
                     std::move(columns));
-                const auto path = TestRemotePath + "/struct-text";
                 auto version = test::WriteRecordBatchesToV3(
                     storage_schema,
                     path,
