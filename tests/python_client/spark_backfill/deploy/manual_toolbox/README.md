@@ -53,7 +53,7 @@ procedure in this document.
 | Scala | `2.13.16` |
 | Java | `21.0.8` |
 | Connector ref | `main` (resolved when each Pod builds) |
-| Conan | `2.25.1` |
+| Conan | `2.33.0` |
 | Avro C++ | `1.12.2` (locally exported Conan recipe, revision recorded in `evidence/avro-reference.txt`) |
 | Rust | `1.96.0` |
 | Hadoop AWS package | `org.apache.hadoop:hadoop-aws:3.4.1` |
@@ -182,7 +182,7 @@ The source build needs access to:
 - A pip package index.
 - The Rust toolchain and crate registry.
 
-The current script uses Conan `2.25.1` and the Milvus `default-conan-local2` remote, matching the checked-out `milvus-storage` revision's CI configuration.
+The current script uses Conan `2.33.0` and the Milvus `default-conan-local2` remote, matching the checked-out `milvus-storage` revision's CI configuration.
 
 The Rust bridge also needs `pkg-config` and `libssl-dev` to discover and link
 OpenSSL, `libclang-dev` for Rust bindgen, and `protobuf-compiler` for Lance's

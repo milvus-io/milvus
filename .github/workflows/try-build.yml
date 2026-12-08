@@ -1,0 +1,372 @@
+name: Try Build C++
+
+run-name: Try build C++ on ${{ inputs.runner }}${{ inputs.compiler != 'runner-native' && format(' ({0} {1})', inputs.compiler, inputs.build_type) || format(' ({0})', inputs.build_type) }}
+
+# Manually triggered workflow to compile Milvus's C++ part (make build-cpp:
+# conan deps + milvus_core + knowhere/milvus-storage/tantivy) on runner/compiler
+# environments that are not covered by the regular CI matrix. It deliberately
+# does NOT build the Go server or the pyudf runtime wheel, so it stays within a
+# GitHub-hosted runner's capability (bounded parallelism, cold build).
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub-hosted runner to use'
+        required: true
+        type: choice
+        options:
+          - ubuntu-22.04
+          - ubuntu-24.04
+          - macos-15
+          - macos-26
+        default: ubuntu-24.04
+      compiler:
+        description: 'compiler toolchain (runner-native = runner default compiler)'
+        required: true
+        type: choice
+        options:
+          - runner-native
+          - gcc-11
+          - gcc-12
+          - gcc-13
+          - gcc-14
+          - gcc-15
+          - gcc-16
+          - clang-15
+          - clang-16
+          - clang-17
+          - clang-19
+          - clang-21
+          - clang-22
+          - clang-23
+        default: runner-native
+      jobs:
+        description: 'build parallelism (keep low: milvus_core TUs are heavy and runners have ~16GB)'
+        required: false
+        type: number
+        default: 2
+      build_type:
+        description: 'build type (Release = fastest; Debug/RelWithDebInfo are much slower/heavier)'
+        required: true
+        type: choice
+        options:
+          - Release
+          - Debug
+          - RelWithDebInfo
+          - MinSizeRel
+        default: Release
+      extra_options:
+        description: 'extra conan options appended to CONAN_EXTRA (e.g. -o \&:with_asan=True)'
+        required: false
+        default: ''
+
+concurrency:
+  # run_id makes every manual dispatch its own group, so different
+  # runner/compiler combinations can run in parallel instead of being
+  # serialized on the branch ref.
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  try-build-cpp:
+    name: Try build C++ (${{ github.event.inputs.runner }} / ${{ github.event.inputs.compiler }})
+    runs-on: ${{ github.event.inputs.runner }}
+    timeout-minutes: 300
+    env:
+      # macOS runners ship CMake 4.x, which rejects recipes declaring
+      # cmake_minimum_required < 3.5 (e.g. bzip2/1.0.8). This env var makes
+      # those configure steps proceed.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Dependency
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/conan-venv"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt update && sudo apt install -y ninja-build libaio-dev libssl-dev \
+              libclang-dev pkg-config protobuf-compiler ccache python3 python3-pip \
+              python3-venv git
+            # ubuntu-22.04 ships cmake 3.22 (milvus needs >= 3.26), so install a
+            # recent cmake from PyPI into the venv instead of relying on apt.
+            # PEP 668 (EXTERNALLY-MANAGED) on 24.04 is handled by the venv.
+            "$RUNNER_TEMP/conan-venv/bin/python" -m pip install conan==2.33.0 "cmake<4"
+          else
+            # milvus C++ needs OpenMP (milvus-common), OpenBLAS, ninja, ccache, pkg-config.
+            brew install libomp ninja openblas ccache pkg-config
+            "$RUNNER_TEMP/conan-venv/bin/python" -m pip install conan==2.33.0 "cmake<4"
+          fi
+          echo "$RUNNER_TEMP/conan-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain
+        if: github.event.inputs.compiler != 'runner-native'
+        env:
+          INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+          INPUT_RUNNER: ${{ github.event.inputs.runner }}
+        run: |
+          set -euo pipefail
+          COMPILER_TYPE=${INPUT_COMPILER%%-*}      # gcc or clang
+          COMPILER_VERSION=${INPUT_COMPILER##*-}  # e.g. 12, 16, 23
+          BIN_DIR="$RUNNER_TEMP/toolchain-bin"
+          mkdir -p "$BIN_DIR"
+          case "$RUNNER_OS/$COMPILER_TYPE" in
+            macOS/clang)
+              brew install "llvm@$COMPILER_VERSION"
+              # Resolve the requested compiler to absolute paths. CC/CXX are
+              # honored before any PATH/name search, so nothing can silently
+              # drift to the runner default (CMake otherwise finds /usr/bin/c++
+              # = Apple clang first: its name search tries "c++" before
+              # "clang++", and Homebrew llvm is keg-only so /opt/homebrew/bin
+              # has no clang++ at all).
+              BREW_LLVM="$(brew --prefix "llvm@$COMPILER_VERSION")"
+              CC="$BREW_LLVM/bin/clang"
+              CXX="$BREW_LLVM/bin/clang++"
+              # Build tools that ignore CC/CXX and invoke clang/clang++/cc/c++
+              # by name (b2, meson, autoconf, some CMake internals) must also
+              # hit the requested toolchain, so expose it under every common
+              # name in a prepended BIN_DIR instead of relying on PATH order.
+              ln -sf "$CC"  "$BIN_DIR/clang"
+              ln -sf "$CXX" "$BIN_DIR/clang++"
+              ln -sf "$CC"  "$BIN_DIR/cc"
+              ln -sf "$CXX" "$BIN_DIR/c++"
+              echo "$BIN_DIR" >> "$GITHUB_PATH"
+              # Export the macOS SDK so compilers invoked without an explicit
+              # -isysroot (e.g. Boost.Build/b2, raw autotools) can still find
+              # the system headers. Old clang (e.g. 15.0.7) cannot auto-detect
+              # very new SDKs and otherwise fails with "unistd.h not found".
+              echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+              ;;
+            macOS/gcc)
+              brew install "gcc@$COMPILER_VERSION"
+              BREW_GCC="$(brew --prefix "gcc@$COMPILER_VERSION")"
+              CC="$BREW_GCC/bin/gcc-$COMPILER_VERSION"
+              CXX="$BREW_GCC/bin/g++-$COMPILER_VERSION"
+              ln -sf "$CC"  "$BIN_DIR/gcc"
+              ln -sf "$CXX" "$BIN_DIR/g++"
+              ln -sf "$CC"  "$BIN_DIR/cc"
+              ln -sf "$CXX" "$BIN_DIR/c++"
+              echo "$BIN_DIR" >> "$GITHUB_PATH"
+              # Same rationale as macOS/clang: let gcc reach the SDK headers.
+              echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+              ;;
+            Linux/clang)
+              wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+              chmod +x /tmp/llvm.sh
+              sudo /tmp/llvm.sh "$COMPILER_VERSION"
+              CC="/usr/bin/clang-$COMPILER_VERSION"
+              CXX="/usr/bin/clang++-$COMPILER_VERSION"
+              ln -sf "$CC"  "$BIN_DIR/clang"
+              ln -sf "$CXX" "$BIN_DIR/clang++"
+              ln -sf "$CC"  "$BIN_DIR/cc"
+              ln -sf "$CXX" "$BIN_DIR/c++"
+              echo "$BIN_DIR" >> "$GITHUB_PATH"
+              ;;
+            Linux/gcc)
+              # gcc-16 is not packaged for ubuntu-22.04 (apt/PPA), and the
+              # Homebrew-on-Linux fallback for it bundles glibc 2.39 which
+              # mismatches ubuntu-22.04's glibc 2.35, so the combination can
+              # never build. Fail early instead of installing a toolchain that
+              # is doomed to fail later.
+              if [ "$INPUT_RUNNER" = "ubuntu-22.04" ] && [ "$COMPILER_VERSION" = "16" ]; then
+                echo "::error::gcc-16 on ubuntu-22.04 is unsupported (Homebrew gcc@16 bundles glibc 2.39 vs system glibc 2.35); dispatch ubuntu-24.04 instead." >&2
+                exit 1
+              fi
+              # Prefer the distro's gcc when it provides this version. Homebrew
+              # gcc@N on Linux pulls in Homebrew's own glibc (e.g. 2.39) whose
+              # headers leak into the build and mismatch the system libc
+              # (ubuntu-22.04 glibc 2.35), breaking configure detection and
+              # links against the older system libc.
+              sudo apt-get update
+              GCC_BIN=""
+              if sudo apt-get install -y --no-install-recommends "gcc-$COMPILER_VERSION" "g++-$COMPILER_VERSION"; then
+                GCC_BIN="/usr/bin"
+              elif sudo apt-get install -y --no-install-recommends software-properties-common \
+                && sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test \
+                && sudo apt-get update \
+                && sudo apt-get install -y --no-install-recommends "gcc-$COMPILER_VERSION" "g++-$COMPILER_VERSION"; then
+                # The Ubuntu toolchain PPA ships a distro-glibc-consistent gcc
+                # (e.g. gcc-13 on ubuntu-22.04, where the distro apt lacks it).
+                GCC_BIN="/usr/bin"
+              else
+                # Fall back to Homebrew for versions not packaged by the distro
+                # or the toolchain PPA (e.g. gcc-15/16 on ubuntu-22.04/24.04).
+                # Only viable where Homebrew's glibc (2.39) matches the system
+                # libc (ubuntu-24.04 glibc 2.39).
+                NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+                eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+                brew install "gcc@$COMPILER_VERSION"
+                GCC_BIN="$(brew --prefix "gcc@$COMPILER_VERSION")/bin"
+                # Newer GCC emits .base64 pseudo-ops that need binutils >= 2.43;
+                # the runner's system as is older, so prefer the binutils bundled
+                # with Homebrew gcc.
+                echo "$(brew --prefix binutils)/bin" >> "$GITHUB_PATH"
+              fi
+              CC="$GCC_BIN/gcc-$COMPILER_VERSION"
+              CXX="$GCC_BIN/g++-$COMPILER_VERSION"
+              ln -sf "$CC"  "$BIN_DIR/gcc"
+              ln -sf "$CXX" "$BIN_DIR/g++"
+              ln -sf "$CC"  "$BIN_DIR/cc"
+              ln -sf "$CXX" "$BIN_DIR/c++"
+              echo "$BIN_DIR" >> "$GITHUB_PATH"
+              ;;
+            *)
+              echo "Unsupported OS/compiler combination: $RUNNER_OS/$INPUT_COMPILER" >&2
+              exit 1
+              ;;
+          esac
+          # Absolute paths defeat every name-resolution path: CMake honors
+          # CC/CXX env before its "cc"/"c++" name search, and name-calling
+          # tools hit the BIN_DIR symlinks prepended above.
+          echo "CC=$CC" >> "$GITHUB_ENV"
+          echo "CXX=$CXX" >> "$GITHUB_ENV"
+
+      - name: Guard unsupported macOS/gcc
+        # scripts/setenv.sh (Darwin) configures a Homebrew clang toolchain and
+        # clang/libc++-specific flags, so gcc dispatches on macOS cannot build
+        # the Milvus C++ part. Fail early instead of aborting mid-build.
+        if: startsWith(github.event.inputs.runner, 'macos') && startsWith(github.event.inputs.compiler, 'gcc-')
+        run: |
+          echo "::error::macOS/gcc dispatches are not supported by the Milvus C++ build (scripts/setenv.sh Darwin sets a Homebrew clang toolchain and clang/libc++ flags). Dispatch a clang version on macOS (e.g. clang-23) or use ubuntu-* for gcc." >&2
+          exit 1
+
+      - name: Verify toolchain matches the requested compiler
+        if: github.event.inputs.compiler != 'runner-native'
+        env:
+          INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+        run: |
+          set -euo pipefail
+          COMPILER_VERSION=${INPUT_COMPILER##*-}
+
+          for TOOL in "$CC" "$CXX"; do
+            if [ ! -x "$TOOL" ]; then
+              echo "::error::$INPUT_COMPILER: resolved compiler '$TOOL' is not executable" >&2
+              exit 1
+            fi
+          done
+
+          # Fail fast when the resolved compiler's reported major version does
+          # not match the requested one. This is the tripwire for the class of
+          # bug where the build silently used the runner default compiler
+          # while the Conan profile claimed the requested version.
+          check_major_version() {
+            local tool="$1" name="$2" line ver major
+            line="$("$tool" --version 2>&1 | head -n 1)"
+            echo "::notice::$name=$tool ($line)"
+            ver="$(grep -oE '[0-9]+(\.[0-9]+)+' <<<"$line" | head -n 1)"
+            major="${ver%%.*}"
+            if [ "$major" != "$COMPILER_VERSION" ]; then
+              echo "::error::$name='$tool' reported '$line' but compiler '$INPUT_COMPILER' requires major version $COMPILER_VERSION" >&2
+              exit 1
+            fi
+          }
+          check_major_version "$CC"  "CC"
+          check_major_version "$CXX" "CXX"
+
+      - name: Compute Conan compiler settings
+        if: github.event.inputs.compiler != 'runner-native'
+        id: toolchain
+        env:
+          INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+        run: |
+          set -euo pipefail
+          COMPILER_TYPE=${INPUT_COMPILER%%-*}
+          COMPILER_VERSION=${INPUT_COMPILER##*-}
+          case "$COMPILER_TYPE" in
+            gcc)
+              COMPILER=gcc
+              LIBCXX=libstdc++11
+              ;;
+            clang)
+              COMPILER=clang
+              if [ "$RUNNER_OS" = "macOS" ]; then
+                LIBCXX=libc++
+              else
+                LIBCXX=libstdc++11
+              fi
+              ;;
+            *)
+              echo "Unsupported compiler: $INPUT_COMPILER" >&2
+              exit 1
+              ;;
+          esac
+          echo "Using compiler=$COMPILER/$COMPILER_VERSION (libcxx=$LIBCXX)"
+          echo "compiler=$COMPILER" >> "$GITHUB_OUTPUT"
+          echo "compiler_version=$COMPILER_VERSION" >> "$GITHUB_OUTPUT"
+          echo "libcxx=$LIBCXX" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Conan
+        run: |
+          conan profile detect --force \
+          && conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 --force
+
+      # Install a Conan post_build hook that logs free disk after each dependency
+      # builds, so a build (e.g. Debug) that exhausts the ~16 GB runner can be
+      # traced to the package that pushed it over the edge. Only try-build.yml
+      # changes; the hook file is written into the runner's Conan home at build
+      # time. Use `conan config home` so it lands wherever 3rdparty_build.sh
+      # resolves the Conan home.
+      - name: Install disk-log hook
+        run: |
+          CONAN_HOME="$(conan config home)"
+          mkdir -p "${CONAN_HOME}/extensions/hooks"
+          cat > "${CONAN_HOME}/extensions/hooks/hook_disk.py" << 'EOF'
+          import subprocess
+
+          def post_build(conanfile):
+              out = subprocess.run(["df", "-h", "/"], capture_output=True, text=True).stdout
+              line = out.strip().splitlines()[-1]
+              print(f"[disk] after building {conanfile.ref}: {line}", flush=True)
+          EOF
+
+      - name: Build C++ (make build-cpp)
+        env:
+          INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+          INPUT_EXTRA_OPTIONS: ${{ github.event.inputs.extra_options }}
+          INPUT_JOBS: ${{ github.event.inputs.jobs }}
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type }}
+          COMPILER: ${{ steps.toolchain.outputs.compiler }}
+          COMPILER_VERSION: ${{ steps.toolchain.outputs.compiler_version }}
+          LIBCXX: ${{ steps.toolchain.outputs.libcxx }}
+        run: |
+          set -euo pipefail
+          # 3rdparty_build.sh pins conan 2.25.1; the try-build installs 2.33.0
+          # (first release whose settings know gcc-16/clang-23), so tell the
+          # script to accept it instead of downgrading.
+          export CONAN_REQUIRED_VERSION=2.33.0
+
+          CONAN_EXTRA=""
+          if [ "$INPUT_COMPILER" != "runner-native" ]; then
+            CONAN_EXTRA="-s compiler=$COMPILER -s compiler.version=$COMPILER_VERSION -s compiler.libcxx=$LIBCXX"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # OpenSSL source builds on macOS need header padding for Conan's
+            # install_name_tool rpath rewrite. The conf must be a list, so no
+            # surrounding single quotes (they would be passed verbatim and
+            # CMakeToolchain would reject the str value).
+            CONAN_EXTRA="$CONAN_EXTRA -c tools.build:exelinkflags=[\"-Wl,-headerpad_max_install_names\"] -c tools.build:sharedlinkflags=[\"-Wl,-headerpad_max_install_names\"]"
+          fi
+          if [ -n "$INPUT_EXTRA_OPTIONS" ]; then
+            CONAN_EXTRA="$CONAN_EXTRA $INPUT_EXTRA_OPTIONS"
+          fi
+          export CONAN_EXTRA
+
+          # Bound parallelism so the heavy milvus_core build stays within a
+          # runner's memory budget (~16GB) instead of OOMing.
+          export jobs="${INPUT_JOBS:-2}"
+          export CONAN_CPU_COUNT="$jobs"
+
+          make build-cpp mode="${INPUT_BUILD_TYPE:-Release}"
+
+      - name: Print build summary
+        run: |
+          echo "Runner/OS: ${{ github.event.inputs.runner }} ($RUNNER_OS)"
+          echo "Requested compiler: ${{ github.event.inputs.compiler }}"
+          if [ "${{ github.event.inputs.compiler }}" != "runner-native" ]; then
+            echo "CC: $CC ($($CC --version 2>&1 | head -n 1))"
+            echo "CXX: $CXX ($($CXX --version 2>&1 | head -n 1))"
+          else
+            echo "Compiler: runner-native (runner default: $($(command -v c++ || command -v cc) --version 2>&1 | head -n 1))"
+          fi
+          echo "C++ library artifacts: $(ls -1 internal/core/output/lib/*.so internal/core/output/lib/*.dylib 2>/dev/null | tr '\n' ' ')"

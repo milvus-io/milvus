@@ -65,23 +65,41 @@ case "${unameOut}" in
       export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$MILVUS_LIB_DIRS"
       export RPATH=$MILVUS_LIB_DIRS;;
     Darwin*)
-      # detect llvm version by valid list (supports LLVM 14-21)
-      # Prefer 19+ on macOS: libc++ 17/18 has a chrono operator<< that conflicts
-      # with arrow's vendored date library; libc++ 19 resolves it.
-      for llvm_version in 21 20 19 18 17 16 15 14 NOT_FOUND ; do
-        if brew ls --versions llvm@${llvm_version} > /dev/null 2>&1; then
-          break
+      # If the caller already selected a toolchain (e.g. the manual try-build
+      # workflow dispatched a specific Homebrew LLVM), respect it instead of
+      # overriding with the highest installed LLVM. Derive its prefix so the
+      # libc++/libomp flags below use the same runtime.
+      if [[ -n "${CC:-}" && -n "${CXX:-}" ]]; then
+        # Validate the caller-supplied toolchain is a Homebrew LLVM clang: the
+        # Darwin build links against its libc++ and relies on its clang flags,
+        # so a preset Apple clang or any other compiler must not bypass the
+        # required toolchain silently (it would produce a broken build).
+        if [[ "${CC}" != */llvm*/bin/clang || "${CXX}" != */llvm*/bin/clang++ ]]; then
+          echo "ERROR: CC/CXX are preset but not a Homebrew LLVM clang (CC=${CC:-unset}, CXX=${CXX:-unset}). The macOS build requires the Homebrew LLVM/libc++ toolchain. Run: brew install llvm@17" >&2
+          exit 1
         fi
-      done
-      if [ "${llvm_version}" = "NOT_FOUND" ] ; then
-        echo "ERROR: Valid LLVM (14-18) not installed. Run: brew install llvm@17"
-        exit 1
+        llvm_prefix="$(dirname "$(dirname "${CC}")")"
+        export CLANG_TOOLS_PATH="${llvm_prefix}/bin"
+        export ASM=${llvm_prefix}/bin/clang
+      else
+        # detect llvm version by valid list (supports LLVM 14-21)
+        # Prefer 19+ on macOS: libc++ 17/18 has a chrono operator<< that conflicts
+        # with arrow's vendored date library; libc++ 19 resolves it.
+        for llvm_version in 21 20 19 18 17 16 15 14 NOT_FOUND ; do
+          if brew ls --versions llvm@${llvm_version} > /dev/null 2>&1; then
+            break
+          fi
+        done
+        if [ "${llvm_version}" = "NOT_FOUND" ] ; then
+          echo "ERROR: Valid LLVM (14-18) not installed. Run: brew install llvm@17"
+          exit 1
+        fi
+        llvm_prefix="$(brew --prefix llvm@${llvm_version})"
+        export CLANG_TOOLS_PATH="${llvm_prefix}/bin"
+        export CC=${llvm_prefix}/bin/clang
+        export CXX=${llvm_prefix}/bin/clang++
+        export ASM=${llvm_prefix}/bin/clang
       fi
-      llvm_prefix="$(brew --prefix llvm@${llvm_version})"
-      export CLANG_TOOLS_PATH="${llvm_prefix}/bin"
-      export CC=${llvm_prefix}/bin/clang
-      export CXX=${llvm_prefix}/bin/clang++
-      export ASM=${llvm_prefix}/bin/clang
       macos_sdk_path="$(xcrun --show-sdk-path)"
       # LLVM from Homebrew doesn't set TARGET_OS_OSX=1 (unlike Apple's clang), causing
       # macOS SDK headers to exclude macOS-specific APIs. Define it explicitly.
