@@ -2535,7 +2535,7 @@ func TestExecuteFastReduceCanceledBetweenSlices(t *testing.T) {
 
 func TestFastReduceAdjacentScoresMatchArrow(t *testing.T) {
 	const vectorField = 107
-	// Squared distances to zero are 2^-5 and its next float32 neighbour.
+	// Squared distances to zero are 2^-5 and the next larger float32 value.
 	// Assign the smaller PK to the farther row to distinguish a score tie.
 	ts := setupTestSegments(t, 2, 1, setupOpts{SkipSearchReq: true, MutateInsertData: func(seg int, data *storage.InsertData) {
 		data.Data[109].(*storage.Int64FieldData).Data[0] = []int64{5989, 7175}[seg]
