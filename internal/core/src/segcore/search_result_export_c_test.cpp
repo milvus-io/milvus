@@ -5239,11 +5239,12 @@ TEST(SearchResultExport, FastReduceRefillBatchSizes) {
     CountingSegment* segments[] = {&first, &second};
     for (auto* segment : segments) {
         auto base = segment->PreInsert(40);
+        auto insert_record = *data.raw_;
         segment->Insert(base,
                         40,
                         data.row_ids_.data(),
                         data.timestamps_.data(),
-                        std::make_shared<InsertRecordProto>(*data.raw_));
+                        &insert_record);
     }
     int64_t nq = 1, topk = 4;
     auto bytes = BuildSimpleVectorSearchPlan(vec, topk);
@@ -5318,11 +5319,12 @@ TEST(SearchResultExport, FastReduceGlobalRefineAndStorageCost) {
     RefiningSegment segment(schema);
     auto data = DataGen(schema, 4);
     auto base = segment.PreInsert(4);
+    auto insert_record = *data.raw_;
     segment.Insert(base,
                    4,
                    data.row_ids_.data(),
                    data.timestamps_.data(),
-                   std::make_shared<InsertRecordProto>(*data.raw_));
+                   &insert_record);
     auto bytes = BuildSimpleVectorSearchPlan(vec, 2);
     auto plan = milvus::query::CreateSearchPlanByExpr(
         schema, bytes.data(), bytes.size());
