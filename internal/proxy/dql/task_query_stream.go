@@ -133,6 +133,10 @@ func consumeQueryResultStream(ctx context.Context, stream queryutil.ReduceStream
 	maxOutputBytes := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	positional := len(req.GetGroupByFieldIds()) != 0 || len(req.GetAggregates()) != 0
 	limit := req.GetLimit()
+	if len(req.GetGroupByFieldIds()) > 0 && len(req.GetOrderByFields()) > 0 {
+		// Grouped Chunks are unordered. Retain every group for final ordering and pagination.
+		limit = typeutil.Unlimited
+	}
 	// ORDER BY keys need not follow PK order. A later candidate can still
 	// reveal a cross-vchannel duplicate after the client window is full.
 	drain := len(req.GetOrderByFields()) != 0 && len(req.GetGroupByFieldIds()) == 0

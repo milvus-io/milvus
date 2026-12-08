@@ -148,21 +148,58 @@ func (s *reduceStreamSuite) TestQueryAndSearch() {
 			s.Require().Equal(prototext.Format(batch), prototext.Format(stream), "Batch vs. ReduceStream")
 		}
 	}
+	sortRowsByInt64Column := func(fields []*schemapb.FieldData, keyColName string) {
+		keyIdx := slices.IndexFunc(fields, func(fd *schemapb.FieldData) bool { return fd.GetFieldName() == keyColName })
+		s.Require().GreaterOrEqual(keyIdx, 0)
+		keys := fields[keyIdx].GetScalars().GetLongData().GetData()
+		order := make([]int, len(keys))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int { return cmp.Compare(keys[a], keys[b]) })
+		for _, fd := range fields {
+			if valid := fd.GetValidData(); len(valid) == len(order) {
+				reordered := make([]bool, len(order))
+				for i, idx := range order {
+					reordered[i] = valid[idx]
+				}
+				fd.ValidData = reordered
+			}
+			switch data := fd.GetScalars().GetData().(type) {
+			case *schemapb.ScalarField_LongData:
+				src := data.LongData.GetData()
+				dst := make([]int64, len(order))
+				for i, idx := range order {
+					dst[i] = src[idx]
+				}
+				data.LongData.Data = dst
+			case *schemapb.ScalarField_DoubleData:
+				src := data.DoubleData.GetData()
+				dst := make([]float64, len(order))
+				for i, idx := range order {
+					dst[i] = src[idx]
+				}
+				data.DoubleData.Data = dst
+			}
+		}
+	}
 	window := kv("limit", strconv.Itoa(limit))
 	group := kv("group_by_fields", groupField)
 	for _, tc := range []struct {
-		name   string
-		fields []string
-		params []*commonpb.KeyValuePair
+		name      string
+		fields    []string
+		params    []*commonpb.KeyValuePair
+		unordered bool
 	}{
-		{"limited_offset", []string{integration.Int64Field, groupField}, []*commonpb.KeyValuePair{window, kv("offset", "2")}},
-		{"unlimited", []string{integration.Int64Field, groupField}, nil},
-		{"iterator", []string{integration.Int64Field}, []*commonpb.KeyValuePair{window, kv("iterator", "true")}},
-		{"order_by", []string{integration.Int64Field, groupField}, []*commonpb.KeyValuePair{window, kv("offset", "2"), kv("order_by_fields", groupField+":desc,"+integration.Int64Field+":asc")}},
-		{"group_by_keys", []string{groupField}, []*commonpb.KeyValuePair{group, kv("offset", "2"), kv("limit", "3")}},
-		{"group_by_count", []string{groupField, "count(*)", "avg(" + integration.Int64Field + ")"}, []*commonpb.KeyValuePair{group, kv("offset", "1"), kv("limit", "3")}},
-		{"group_by_order_by", []string{groupField, "count(*)", "sum(" + integration.Int64Field + ")"}, []*commonpb.KeyValuePair{group, kv("order_by_fields", groupField+":desc"), kv("limit", "3")}},
-		{"global_aggregates", []string{"count(*)", "sum(" + groupField + ")", "avg(" + groupField + ")", "min(" + groupField + ")", "max(" + groupField + ")"}, nil},
+		{"limited_offset", []string{integration.Int64Field, groupField}, []*commonpb.KeyValuePair{window, kv("offset", "2")}, false},
+		{"unlimited", []string{integration.Int64Field, groupField}, nil, false},
+		{"iterator", []string{integration.Int64Field}, []*commonpb.KeyValuePair{window, kv("iterator", "true")}, false},
+		{"order_by", []string{integration.Int64Field, groupField}, []*commonpb.KeyValuePair{window, kv("offset", "2"), kv("order_by_fields", groupField+":desc,"+integration.Int64Field+":asc")}, false},
+		// GROUP BY without ORDER BY has no guaranteed group order; compare the full group set.
+		{"group_by_keys", []string{groupField}, []*commonpb.KeyValuePair{group, kv("limit", "8")}, true},
+		{"group_by_count", []string{groupField, "count(*)", "avg(" + integration.Int64Field + ")"}, []*commonpb.KeyValuePair{group, kv("limit", "8")}, true},
+		{"group_by_order_by", []string{groupField, "count(*)", "sum(" + integration.Int64Field + ")"}, []*commonpb.KeyValuePair{group, kv("order_by_fields", groupField+":desc"), kv("offset", "1"), kv("limit", "3")}, false},
+		{"global_aggregates", []string{"count(*)", "sum(" + groupField + ")", "avg(" + groupField + ")", "min(" + groupField + ")", "max(" + groupField + ")"}, nil, false},
 	} {
 		s.Run("query_"+tc.name, func() {
 			compare(true, func(ctx context.Context) proto.Message {
@@ -174,6 +211,9 @@ func (s *reduceStreamSuite) TestQueryAndSearch() {
 				slices.SortFunc(result.FieldsData, func(a, b *schemapb.FieldData) int {
 					return cmp.Compare(a.GetFieldName(), b.GetFieldName())
 				})
+				if tc.unordered {
+					sortRowsByInt64Column(result.FieldsData, groupField)
+				}
 				return &milvuspb.QueryResults{FieldsData: result.GetFieldsData(), OutputFields: result.GetOutputFields()}
 			})
 		})
