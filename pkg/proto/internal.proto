@@ -186,6 +186,8 @@ message SubSearchResults {
   int64 req_index = 7;
   // pre-decoded SearchResultData, avoids re-marshal/unmarshal between delegator and proxy
   schema.SearchResultData result_data = 8;
+  // Reserved for 3.0 Hybrid SearchStream per-index end marker (stream_end).
+  reserved 9;
 }
 
 message SearchResults {
