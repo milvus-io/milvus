@@ -60,10 +60,8 @@ func (p *RoundRobinAssignPolicy) AssignSegment(
 ) []SegmentAssignPlan {
 	balanceBatchSize := math.MaxInt64
 
-	// Filter nodes
+	nodes = newCommonSegmentNodeFilter(p.nodeManager).FilterNodes(ctx, nodes, forceAssign)
 	if !forceAssign {
-		filter := newCommonSegmentNodeFilter(p.nodeManager)
-		nodes = filter.FilterNodes(ctx, nodes, forceAssign)
 		balanceBatchSize = paramtable.Get().QueryCoordCfg.BalanceSegmentBatchSize.GetAsInt()
 	}
 	if len(nodes) == 0 {
