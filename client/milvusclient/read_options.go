@@ -890,9 +890,9 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 	return opt
 }
 
-// WithOrderByFields sorts query results by the given scalar fields.
-// Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// WithOrderByFields sorts query results by scalar fields or a grouped count(*).
+// Each spec accepts an optional :asc or :desc suffix (default asc).
+// A grouped query ordered by count(*) can omit the limit to return every group.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)

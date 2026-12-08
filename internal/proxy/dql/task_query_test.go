@@ -897,6 +897,32 @@ func TestQueryTask_all(t *testing.T) {
 			assert.Error(t, err, "non-aggregation with empty expr and no limit should fail")
 			assert.Contains(t, err.Error(), "empty expression should be used with limit")
 		}
+
+		t.Run("global count winner is second on both workers", func(t *testing.T) {
+			task := makeTask(expr, []string{testInt64Field, "count(*)"}, 1, testInt64Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: "count(*):desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			require.EqualValues(t, typeutil.Unlimited, task.GetLimit())
+			require.EqualValues(t, typeutil.Unlimited, task.plan.GetQuery().GetLimit())
+			require.Empty(t, task.GetOrderByFields())
+			require.Empty(t, task.plan.GetQuery().GetOrderByFields())
+
+			groupID := task.GetGroupByFieldIds()[0]
+			countID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, localWinner := range []int64{10, 20} {
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					makeTestInt64Field(groupID, testInt64Field, []int64{localWinner, 30}),
+					makeTestInt64Field(countID, "count(*)", []int64{6, 5}),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int64{30}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+			require.Equal(t, []int64{10}, task.result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+		})
 	})
 
 	t.Run("test order by without limit", func(t *testing.T) {

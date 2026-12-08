@@ -1182,6 +1182,52 @@ func TestQueryTaskGroupedOrderByDrainErrors(t *testing.T) {
 	}
 }
 
+func TestQueryTaskGroupCountOrderOutputQuota(t *testing.T) {
+	// One projected Int64 fits; neither two groups nor a group plus the
+	// hidden count fit. The same budget must apply at both entry points.
+	quota := &paramtable.Get().QuotaConfig.MaxOutputSize
+	old := quota.GetValue()
+	require.NoError(t, paramtable.Get().Save(quota.Key, "12"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(quota.Key, old)) })
+
+	for _, streaming := range []bool{false, true} {
+		for _, limit := range []int64{1, typeutil.Unlimited} {
+			t.Run(fmt.Sprintf("stream=%t/limit=%d", streaming, limit), func(t *testing.T) {
+				legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
+				task := newQueryViewQueryTask(t, legacy, typeutil.Unlimited)
+				task.ctx = t.Context()
+				task.schema = mustNewSchemaInfo(testSchema())
+				task.request.OutputFields = []string{"val"}
+				task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{"count(*):desc"}, limit: limit}
+				require.NoError(t, task.createPlan(t.Context()))
+
+				partial := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{
+					makeTestInt64Field(101, "val", []int64{11, 22, 33}),
+					makeTestInt64Field(0, "count(*)", []int64{5, 8, 2}),
+				}}
+				if streaming {
+					child := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: partial}}}
+					merged, err := queryreducestream.NewReduceStream(task.RetrieveRequest, task.schema.CollectionSchema,
+						[]queryreducestream.ReduceStream{child}, 1)
+					require.NoError(t, err)
+					legacy.queryResult.Stream = merged
+				} else {
+					legacy.queryResult.Results = []*internalpb.RetrieveResults{partial}
+				}
+				require.NoError(t, task.Execute(t.Context()))
+				err := task.PostExecute(t.Context())
+				if limit == typeutil.Unlimited {
+					require.ErrorContains(t, err, "maxOutputSize")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, task.result.GetFieldsData(), 1)
+				require.Equal(t, []int64{22}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+			})
+		}
+	}
+}
+
 func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	task := newQueryViewQueryTask(t, nil, 1)
 	task.GroupByFieldIds = []int64{101}

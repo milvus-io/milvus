@@ -294,6 +294,44 @@ class TestQueryAggregation(TestBase):
             {"category": "category_2", "count(*)": 40, "sum(score)": 3900},
         ]
 
+    @pytest.mark.tags(CaseLabel.L0)
+    @pytest.mark.parametrize(
+        "order, pagination, expected",
+        [
+            (["count(*):desc"], {"limit": 1}, [("category_0", 3)]),
+            (
+                ["count(*):asc"], {},
+                [("category_2", 2), ("category_3", 2), ("category_4", 2), ("category_0", 3), ("category_1", 3)],
+            ),
+            (
+                ["count(*):desc", "category:desc"], {"limit": 2, "offset": 1},
+                [("category_0", 3), ("category_4", 2)],
+            ),
+        ],
+    )
+    def test_query_group_by_order_by_count(self, order, pagination, expected):
+        rows = self._query({
+            "collectionName": self.collection_name,
+            "filter": "id < 12",
+            "outputFields": ["category", "count(*)"],
+            "groupByFields": ["category"],
+            "orderByFields": order,
+            **pagination,
+        })
+        assert [(row["category"], row["count(*)"]) for row in rows] == expected
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_query_group_by_hidden_count(self):
+        rows = self._query({
+            "collectionName": self.collection_name,
+            "filter": "id < 12",
+            "outputFields": ["category"],
+            "groupByFields": ["category"],
+            "orderByFields": ["count(*):asc"],
+            "limit": 2,
+        })
+        assert rows == [{"category": "category_2"}, {"category": "category_3"}]
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_query_global_count_star_keeps_legacy_limit_behavior(self):
         """

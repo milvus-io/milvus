@@ -27,6 +27,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// GroupCountStarID identifies the grouped COUNT(*) result column in the final
+// Proxy sort. It is not a stored field and must never be sent to a segment.
+const GroupCountStarID int64 = -1
+
 // OrderByField defines a single sort key for ORDER BY operations.
 // This is the shared type used across proxy, delegator, and querynode levels.
 type OrderByField struct {
@@ -105,7 +109,7 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 // Format: ["field1:asc", "field2:desc:nulls_first"] or ["field1", "field2:desc"]
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
-func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema, resultFields ...*schemapb.FieldSchema) ([]*OrderByField, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
@@ -113,6 +117,9 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 	// Build field name to schema map
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
 	for _, field := range schema.Fields {
+		fieldNameToSchema[field.Name] = field
+	}
+	for _, field := range resultFields {
 		fieldNameToSchema[field.Name] = field
 	}
 

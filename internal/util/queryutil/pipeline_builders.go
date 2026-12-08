@@ -153,7 +153,11 @@ func ComputeGroupByOrderPositions(
 		}
 		// Check aggregates (ORDER BY on aggregation field)
 		for j, aggDef := range aggregates {
-			if obf.FieldID == aggDef.GetFieldId() {
+			matches := obf.FieldID == aggDef.GetFieldId()
+			if obf.FieldID == orderby.GroupCountStarID {
+				matches = aggDef.GetOp() == planpb.AggregateOp_count && aggDef.GetFieldId() == 0
+			}
+			if matches {
 				positions[i] = len(groupByFieldIDs) + j
 				found = true
 				break
