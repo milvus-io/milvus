@@ -24,7 +24,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
@@ -183,14 +182,6 @@ func OpenQueryReduceStream(ctx context.Context, client querypb.QueryNodeClient, 
 	if status.Code(err) == codes.Unimplemented {
 		cancel()
 		rpc = nil
-		// Older unary peers select arbitrary groups unless the internal request names
-		// the key order. Sorting a truncated response here cannot recover missing keys.
-		if len(req.GetReq().GetGroupByFieldIds()) > 0 && len(req.GetReq().GetOrderByFields()) == 0 {
-			req = proto.Clone(req).(*querypb.QueryRequest)
-			for _, id := range req.Req.GroupByFieldIds {
-				req.Req.OrderByFields = append(req.Req.OrderByFields, &planpb.OrderByField{FieldId: id, Ascending: true})
-			}
-		}
 		if worker {
 			first, err = client.QuerySegments(ctx, req)
 		} else {
@@ -236,7 +227,6 @@ type queryChildBuffer struct {
 	pos          int64
 	hasMore      bool // Worker pagination metadata, not the availability of another Chunk.
 	hadRows      bool
-	groupColumns []agg.FieldAccessor   // Positional group keys and aggregate partials in this Chunk.
 	orderColumns []*schemapb.FieldData // Proxy ORDER BY columns for the current vchannel Chunk.
 }
 
@@ -264,9 +254,9 @@ type OrderedReduceStream struct {
 	outputBytes           int64                                             // Shard field bytes: selected rows, or current ORDER BY winners.
 	maxOutputBytes        int64                                             // Captured output quota.
 	orderBy               []*planpb.OrderByField                            // Plain ORDER BY keys, in request order.
-	orderByChunks         []*internalpb.RetrieveResults                     // Ranked shard window or a pending oversized group.
+	orderByChunks         []*internalpb.RetrieveResults                     // Ranked shard ORDER BY window or prepared unordered group Chunks.
 	seenPKs               map[any]struct{}                                  // Proxy ORDER BY: duplicate PKs need not be adjacent.
-	groups                *orderedGroups                                    // GROUP BY merges ordered heads; globals fold into a single partial.
+	groups                *unorderedGroups                                  // GROUP BY merges unordered hash buckets; globals fold into a single partial.
 	initErr               error                                             // Aggregate schema or ordering error, returned by the first Recv.
 	closed                bool                                              // Whether child streams and retained buffers were released.
 	finished              bool                                              // No further rows can be selected.
@@ -281,7 +271,7 @@ func NewOrderedReduceStream(req *internalpb.RetrieveRequest, schema *schemapb.Co
 		maxOutputBytes:  paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(),
 	}
 	if len(req.GetGroupByFieldIds()) > 0 || len(req.GetAggregates()) > 0 {
-		s.groups, s.initErr = newOrderedGroups(req, schema)
+		s.groups, s.initErr = newUnorderedGroups(req, schema)
 	} else if !shard && len(s.orderBy) > 0 {
 		s.seenPKs = make(map[any]struct{})
 	}
@@ -315,7 +305,7 @@ func (s *OrderedReduceStream) accept(i int, chunk *internalpb.RetrieveResults) e
 	meta.HasMoreResult = meta.HasMoreResult || chunk.GetHasMoreResult()
 	buffer[i].hasMore = buffer[i].hasMore || chunk.GetHasMoreResult()
 	if s.groups != nil {
-		return s.groups.accept(&buffer[i], chunk)
+		return s.groups.accept(chunk)
 	}
 	rows := typeutil.GetSizeOfIDs(chunk.GetIds())
 	if chunk.GetElementLevel() && len(chunk.GetElementIndices()) != rows {

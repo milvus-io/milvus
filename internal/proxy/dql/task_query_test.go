@@ -2233,3 +2233,36 @@ func TestConsumeOrderByStreamPastWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestConsumeQueryGroupByRetainsAllGroupsForOrderBy(t *testing.T) {
+	makeChunk := func() *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			FieldsData: []*schemapb.FieldData{
+				getFieldData("g", 100, schemapb.DataType_Int64, []int64{30, 10, 20}, 1),
+			},
+		}
+	}
+	t.Run("with_order_by_retains_all_groups", func(t *testing.T) {
+		req := &internalpb.RetrieveRequest{
+			Limit:           1,
+			GroupByFieldIds: []int64{100},
+			OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true}},
+		}
+		s := &orderByTestStream{end: io.EOF, first: makeChunk()}
+		got, err := consumeQueryResultStream(t.Context(), s, req)
+		require.NoError(t, err)
+		require.True(t, s.drained)
+		require.Equal(t, []int64{30, 10, 20}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
+	t.Run("without_order_by_caps_at_limit", func(t *testing.T) {
+		req := &internalpb.RetrieveRequest{
+			Limit:           2,
+			GroupByFieldIds: []int64{100},
+		}
+		s := &orderByTestStream{end: io.EOF, first: makeChunk()}
+		got, err := consumeQueryResultStream(t.Context(), s, req)
+		require.NoError(t, err)
+		require.Equal(t, []int64{30, 10}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
+}

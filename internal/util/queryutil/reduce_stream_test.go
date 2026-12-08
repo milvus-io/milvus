@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -183,7 +184,7 @@ func TestAggregateStreamsBlockedWorker(t *testing.T) {
 	for _, grouped := range []bool{true, false} {
 		name := "global_waits_for_tail"
 		if grouped {
-			name = "group_limit_leaves_tail_unread"
+			name = "group_waits_for_tail"
 		}
 		t.Run(name, func(t *testing.T) {
 			req := &internalpb.RetrieveRequest{Limit: 1, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count}}}
@@ -210,36 +211,32 @@ func TestAggregateStreamsBlockedWorker(t *testing.T) {
 			var out *internalpb.RetrieveResults
 			var err error
 			go func() { defer close(done); out, err = root.Recv() }()
-			if grouped {
-				select {
-				case <-done:
-				case <-blocked.waiting:
-					t.Fatal("read beyond the complete group window")
-				case <-time.After(5 * time.Second):
-					t.Fatal("group did not arrive")
-				}
-			} else {
-				select {
-				case <-blocked.waiting:
-				case <-done:
-					t.Fatal("global count returned before reading the last worker partial")
-				case <-time.After(5 * time.Second):
-					t.Fatal("did not request last worker partial")
-				}
-				release()
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Fatal("global count did not finish")
-				}
+			select {
+			case <-blocked.waiting:
+			case <-done:
+				t.Fatal("aggregate stream returned before reading the last worker partial")
+			case <-time.After(5 * time.Second):
+				t.Fatal("did not request last worker partial")
+			}
+			release()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("aggregate stream did not finish")
 			}
 			require.NoError(t, err)
-			want := int64(21)
 			if grouped {
-				want = 10
-				require.Equal(t, []int64{1}, out.FieldsData[0].GetScalars().GetLongData().Data)
+				keys := out.FieldsData[0].GetScalars().GetLongData().GetData()
+				counts := out.FieldsData[1].GetScalars().GetLongData().GetData()
+				require.Len(t, keys, 2)
+				got := map[int64]int64{}
+				for i, k := range keys {
+					got[k] = counts[i]
+				}
+				require.Equal(t, map[int64]int64{1: 10, 2: 11}, got)
+			} else {
+				require.Equal(t, []int64{21}, out.FieldsData[0].GetScalars().GetLongData().GetData())
 			}
-			require.Equal(t, []int64{want}, out.FieldsData[len(out.FieldsData)-1].GetScalars().GetLongData().Data)
 			_, err = root.Recv()
 			require.ErrorIs(t, err, io.EOF)
 		})
@@ -338,24 +335,74 @@ func TestQueryChunkBoundaries(t *testing.T) {
 	}
 }
 
-func TestOrderedGroupLimitAndQuota(t *testing.T) {
+func TestUnorderedGroupMaxGroupsAndMultiChunk(t *testing.T) {
 	paramtable.Init()
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "key", DataType: schemapb.DataType_Int64}}}
-	for _, limit := range []int64{2, -1} {
-		req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Limit: limit}
-		input := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{makeInt64Field(100, "key", []int64{1, 2, 3})}}
-		s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, input)}, true, 128)
-		s.groups.maxGroups = 2
-		out, err := s.Recv()
-		if limit < 0 {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "key", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+	}}
+	// Unordered GROUP BY retains all groups regardless of req.Limit (so Proxy
+	// PostExecute can sort GROUP BY + ORDER BY) and enforces common.groupBy.maxGroups.
+	t.Run("max_groups_enforced", func(t *testing.T) {
+		for _, limit := range []int64{2, -1} {
+			req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Limit: limit}
+			input := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{makeInt64Field(100, "key", []int64{1, 2, 3})}}
+			s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, input)}, true, 128)
+			s.groups.maxGroups = 2
+			out, err := s.Recv()
 			require.ErrorContains(t, err, "too many groups (3)")
 			require.Nil(t, out)
-		} else {
-			require.NoError(t, err)
-			require.Equal(t, []int64{1, 2}, out.FieldsData[0].GetScalars().GetLongData().Data)
+			require.NoError(t, s.Close())
 		}
-		require.NoError(t, s.Close())
-	}
+	})
+
+	t.Run("merges_aggregates_and_preserves_all_groups_for_order_by", func(t *testing.T) {
+		req := &internalpb.RetrieveRequest{
+			GroupByFieldIds: []int64{100},
+			Aggregates: []*planpb.Aggregate{
+				{Op: planpb.AggregateOp_count},
+				{Op: planpb.AggregateOp_sum, FieldId: 101},
+			},
+			OrderByFields: []*planpb.OrderByField{{FieldId: 100, Ascending: false}},
+			Limit:         1,
+		}
+		a := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+			makeInt64Field(100, "key", []int64{1, 2}),
+			makeInt64Field(0, "count", []int64{2, 1}),
+			makeInt64Field(101, "sum", []int64{10, 5}),
+		}}
+		b := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+			makeInt64Field(100, "key", []int64{2, 3}),
+			makeInt64Field(0, "count", []int64{3, 4}),
+			makeInt64Field(101, "sum", []int64{15, 40}),
+		}}
+		s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, a), splitTestQuery(t, b)}, true, 1)
+		defer s.Close()
+		got := map[int64][2]int64{}
+		chunks := 0
+		for {
+			chunk, err := s.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			chunks++
+			keys := chunk.FieldsData[0].GetScalars().GetLongData().GetData()
+			counts := chunk.FieldsData[1].GetScalars().GetLongData().GetData()
+			sums := chunk.FieldsData[2].GetScalars().GetLongData().GetData()
+			for i, k := range keys {
+				_, dup := got[k]
+				require.False(t, dup)
+				got[k] = [2]int64{counts[i], sums[i]}
+			}
+		}
+		require.Equal(t, 3, chunks)
+		require.Equal(t, map[int64][2]int64{
+			1: {2, 10},
+			2: {4, 20},
+			3: {4, 40},
+		}, got)
+	})
 }
 
 func TestQueryChunkBoundariesWithoutPK(t *testing.T) {
@@ -371,18 +418,27 @@ func TestQueryChunkBoundariesWithoutPK(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "key", DataType: schemapb.DataType_VarChar}}}
 	s := NewOrderedReduceStream(&internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Limit: -1}, schema, []ReduceStream{child}, true, 10)
 	defer s.Close()
-	want := [][]string{keys[:1], keys[1:2], keys[2:]}
-	require.Len(t, child.chunks, len(want))
-	for i, values := range want {
+	wantSplit := [][]string{keys[:1], keys[1:2], keys[2:]}
+	require.Len(t, child.chunks, len(wantSplit))
+	for i, values := range wantSplit {
 		require.Equal(t, values, child.chunks[i].GetFieldsData()[0].GetScalars().GetStringData().GetData())
 	}
-	for _, values := range want {
+	var got []string
+	for {
 		chunk, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		require.NoError(t, err)
-		require.Equal(t, values, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+		vals := chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()
+		for _, v := range vals {
+			if len(v) > 10 {
+				require.Len(t, vals, 1, "oversized group key must be emitted alone")
+			}
+		}
+		got = append(got, vals...)
 	}
-	_, err := s.Recv()
-	require.ErrorIs(t, err, io.EOF)
+	require.ElementsMatch(t, keys, got)
 }
 
 func TestGlobalAggregateEmptyAndLateError(t *testing.T) {
@@ -518,51 +574,69 @@ func (w *unaryGroupWorker) QuerySegments(_ context.Context, req *querypb.QueryRe
 	return &internalpb.RetrieveResults{Status: merr.Success()}, nil
 }
 
-func TestUnaryGroupWorkerGetsKeyOrderBeforeLimit(t *testing.T) {
+func TestUnaryGroupWorkerPreservesUnorderedRequest(t *testing.T) {
 	req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{GroupByFieldIds: []int64{201, 200}, Limit: 1}}
 	w := &unaryGroupWorker{}
 	_, stream, err := OpenQueryReduceStream(t.Context(), w, req, 32, true)
 	require.NoError(t, err)
 	require.NoError(t, stream.Close())
 	require.Empty(t, req.Req.OrderByFields)
-	require.Len(t, w.request.Req.OrderByFields, 2)
-	for i, field := range w.request.Req.OrderByFields {
-		require.Equal(t, req.Req.GroupByFieldIds[i], field.FieldId)
-		require.True(t, field.Ascending)
-		require.False(t, field.NullsFirst)
-	}
+	require.Empty(t, w.request.Req.OrderByFields)
 }
 
-func TestOrderedGroupsCompositeNullableKeys(t *testing.T) {
+func TestUnorderedGroupsCompositeNullableKeys(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "a", DataType: schemapb.DataType_Int64, Nullable: true},
 		{FieldID: 101, Name: "b", DataType: schemapb.DataType_Int64},
 	}}
-	req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100, 101}, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: false}}, Limit: -1}
-	child := func(keys, second []int64, valid []bool) ReduceStream {
+	req := &internalpb.RetrieveRequest{
+		GroupByFieldIds: []int64{100, 101},
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count}},
+		Limit:           -1,
+	}
+	child := func(keys, second, counts []int64, valid []bool) ReduceStream {
 		a := makeInt64Field(100, "a", keys)
 		typeutil.SetFieldDataValidData(a, valid)
-		return splitTestQuery(t, &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{a, makeInt64Field(101, "b", second)}})
+		return splitTestQuery(t, &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+			a, makeInt64Field(101, "b", second), makeInt64Field(0, "count", counts),
+		}})
 	}
 	stream := NewOrderedReduceStream(req, schema, []ReduceStream{
-		child([]int64{2, 0, 1}, []int64{7, 7, 5}, []bool{true, false, true}),
-		child([]int64{1, 0, 2}, []int64{7, 7, 5}, []bool{true, false, true}),
+		child([]int64{2, 0, 1}, []int64{7, 7, 5}, []int64{1, 2, 3}, []bool{true, false, true}),
+		child([]int64{1, 0, 2}, []int64{7, 7, 5}, []int64{4, 5, 6}, []bool{true, false, true}),
 	}, false, 1)
 	defer stream.Close()
-	// Sort b DESC, break ties by a ASC NULLS LAST. Merge the two (NULL,7) heads.
-	for _, key := range []struct {
+	type groupKey struct {
 		a, b  int64
 		valid bool
-	}{{1, 7, true}, {2, 7, true}, {0, 7, false}, {1, 5, true}, {2, 5, true}} {
-		got, err := stream.Recv()
-		require.NoError(t, err)
-		require.Equal(t, []int64{key.a}, got.FieldsData[0].GetScalars().GetLongData().Data)
-		require.Equal(t, []bool{key.valid}, typeutil.GetFieldDataValidData(got.FieldsData[0]))
-		require.Equal(t, []int64{key.b}, got.FieldsData[1].GetScalars().GetLongData().Data)
 	}
-	_, err := stream.Recv()
-	require.ErrorIs(t, err, io.EOF)
+	got := map[groupKey]int64{}
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		aVals := chunk.FieldsData[0].GetScalars().GetLongData().GetData()
+		aValid := typeutil.GetFieldDataValidData(chunk.FieldsData[0])
+		bVals := chunk.FieldsData[1].GetScalars().GetLongData().GetData()
+		counts := chunk.FieldsData[2].GetScalars().GetLongData().GetData()
+		for i := range aVals {
+			k := groupKey{a: aVals[i], b: bVals[i], valid: aValid[i]}
+			_, dup := got[k]
+			require.False(t, dup)
+			got[k] = counts[i]
+		}
+	}
+	// Merge the two (NULL,7) rows across children without depending on arrival order.
+	require.Equal(t, map[groupKey]int64{
+		{1, 7, true}:  4,
+		{2, 7, true}:  1,
+		{0, 7, false}: 7,
+		{1, 5, true}:  3,
+		{2, 5, true}:  6,
+	}, got)
 }
 
 func TestSplitRetrieveResultReusesSingleChunk(t *testing.T) {
