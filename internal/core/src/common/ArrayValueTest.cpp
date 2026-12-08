@@ -43,6 +43,7 @@
 #include "folly/CancellationToken.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "gtest/gtest.h"
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/config.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -419,6 +420,10 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
     load_info.set_insert_channel("nested-array-v3-test");
 
     if (growing) {
+        const auto uncompressed_bytes =
+            milvus_storage::GetArrowArrayMemorySize(nested_array);
+        (*load_info.mutable_field_uncompressed_sizes())[nested_field.get()] =
+            uncompressed_bytes;
         auto segment = segcore::CreateGrowingSegment(
             schema, empty_index_meta, load_info.segmentid());
         segment->SetLoadInfo(load_info);
@@ -428,10 +433,8 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
         CFieldLogicalSize size{};
         ASSERT_EQ(GetGrowingFieldLogicalSizes(segment.get(), &field, 1, &size),
                   1);
-        const auto& large_value =
-            rows[0].array_data().data(0).string_data().data(0);
-        EXPECT_EQ(size.payload_bytes, large_value.size() + 6);
-        EXPECT_EQ(size.validity_bits, 6);
+        EXPECT_EQ(size.payload_bytes, uncompressed_bytes);
+        EXPECT_EQ(size.validity_bits, 0);
 
         const auto arrow_projection = ArrowListToScalarFieldProto(
             *std::static_pointer_cast<arrow::ListArray>(nested_array),

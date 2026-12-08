@@ -176,13 +176,17 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			}
 			visible := walview.VisibleSegment{
 				SegmentID: 1000, PartitionID: 10, Schema: schema,
-				Assignment: &streamingpb.SegmentAssignmentMeta{CollectionId: 1, CheckpointTimeTick: checkpoint,
-					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: uint64(tc.rows)}},
+				Assignment: &streamingpb.SegmentAssignmentMeta{
+					CollectionId: 1, CheckpointTimeTick: checkpoint,
+					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: uint64(tc.rows)},
+				},
 				Data: walview.SegmentSnapshotData{
-					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: tc.path,
+					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+						ManifestPath: tc.path,
 						Statistics: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{
 							Version: 1, RowCount: int64(tc.rows), Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 999}},
-						}}},
+						}},
+					},
 					InsertMessages: []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 1000, checkpoint)},
 				},
 			}
