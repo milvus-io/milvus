@@ -328,7 +328,9 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 	for i := int64(10); i <= 11; i++ {
 		require.NoError(t, im.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: i, FieldID: i + 90}))
 	}
-	manifest := packed.MarshalManifestPath(path.Join(t.TempDir(), "insert_log/1/2/3"), 1)
+	root := t.TempDir()
+	indexFile := path.Join(root, "index")
+	manifest := packed.MarshalManifestPath(path.Join(root, "insert_log/1/2/3"), 1)
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Dropped, StorageVersion: storage.StorageV3,
 		ManifestPath: manifest, ManifestHasIndex: true,
@@ -339,19 +341,20 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 	})))
 	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
 	require.Equal(t, []int64{3}, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
-	discover := mockey.Mock((*GarbageCollector).GetDroppedSegmentIndexFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, GcBlockReason) {
-			return im.GetAllSegmentIndexSummaries(segmentID), map[string]struct{}{"index": {}}, GcNotBlocked
+	discover := mockey.Mock((*GarbageCollector).getManifestIndexFiles).To(
+		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, _ *meta.SegmentInfo) (map[string]struct{}, bool, error) {
+			return map[string]struct{}{indexFile: {}}, false, nil
 		}).Build()
 	defer discover.UnPatch()
-	remove := mockey.Mock((*GarbageCollector).RemoveDroppedSegmentFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}) error {
-			require.Contains(t, files, "index")
+	remove := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).To(
+		func(_ *GarbageCollector, _ context.Context, files []string) []storage.RemoveResult {
+			require.Equal(t, []string{indexFile}, files)
 			require.Empty(t, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
-			return merr.ErrServiceUnavailable
+			return []storage.RemoveResult{{Path: indexFile, Err: merr.ErrServiceUnavailable}}
 		}).Build()
 	defer remove.UnPatch()
-	gc := &GarbageCollector{Meta: mt, Option: GcTestDomainOption(dm, GcOption{})}
+	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	gc := &GarbageCollector{Meta: mt, Option: GcTestDomainOption(dm, GcOption{Cli: cli})}
 	io := NewGCManifestReadIO(t)
 	failedWrite := mockey.Mock((*kvdatacoord.Catalog).Update).To(
 		func(_ *kvdatacoord.Catalog, _ context.Context, _ ...metastore.UpdateAction) error {
