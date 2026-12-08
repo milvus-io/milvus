@@ -725,7 +725,12 @@ queryNode:
     maxDiskUsagePercentageForMmapAlloc: 50 # disk percentage used in mmap chunk manager
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
+    # Per-queue waiting task limit; non-positive values disable queue-length rejection for both queues.
+    # Read-task ready metrics aggregate both queues; CostAggregation.TotalNQ sums their waiting NQ.
     unsolvedQueueSize: 1024
+    requeryPool:
+      enabled: false # Isolate Requery in dedicated Go and native execution pools; requires restart.
+      concurrencyRatio: 0.5 # Go Requery concurrency and native worker count per effective CPU, rounded up to at least one and capped at 4 times the effective CPU count; requires restart. Invalid, non-positive or non-finite ratios use the default ratio of 0.5.
     # The share of the time a read task has left when it is queued that it may wait in the queue.
     # A task that would wait longer is refused as too many requests, so that the Proxy can turn to another replica.
     # Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.

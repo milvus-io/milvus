@@ -574,11 +574,15 @@ AsyncRetrieve(CTraceContext c_trace,
               bool ignore_non_pk,
               int32_t consistency_level,
               uint64_t collection_ttl,
-              uint64_t entity_ttl_physical_time_us) {
+              uint64_t entity_ttl_physical_time_us,
+              bool is_requery) {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
+    auto requery_executor =
+        is_requery ? milvus::futures::getRequeryCPUExecutor() : nullptr;
     auto future = milvus::futures::Future<CRetrieveResult>::async(
-        milvus::futures::getSearchCPUExecutor(),
+        requery_executor ? requery_executor
+                         : milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
         [c_trace,
          segment,
