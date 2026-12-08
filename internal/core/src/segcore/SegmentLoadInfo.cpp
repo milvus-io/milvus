@@ -492,7 +492,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
                                     (*fields)[child_field_id].is_vector();
             gained_skippable_index |=
                 iter != current_fields.end() && !skipped_before && skips_now;
-            const bool restore_raw = skipped_before && !skips_now;
+            const bool restore_raw =
+                !prefer_field_data && skipped_before && !skips_now;
             if (!group_mapping_differs && !group_files_changed &&
                 !restore_raw) {
                 continue;
@@ -617,7 +618,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             bool was_default_filled =
                 fields_filled_with_default_.count(fid) > 0;
             const bool restore_raw =
-                IndexSkipsRawFieldData(fid, old_fields) &&
+                !prefer_field_data && IndexSkipsRawFieldData(fid, old_fields) &&
                 !new_info.IndexSkipsRawFieldData(fid, fields);
             bool is_new_field = cur_iter == cur_field_to_files.end() &&
                                 !was_default_filled && !restore_raw;

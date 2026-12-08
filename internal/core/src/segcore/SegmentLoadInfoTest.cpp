@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
@@ -4364,6 +4365,40 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
         const auto diff = raw.ComputeDiff(built, fields);
         EXPECT_EQ(diff.field_data_to_drop.contains(sparse), !shared);
         EXPECT_FALSE(diff.field_data_to_drop.contains(ordinary));
+    }
+}
+
+TEST_F(SegmentLoadInfoTest,
+       RemovingIndexKeepsPreferredRawColumnInBinlogAndManifest) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+
+    const auto fields = LoadFieldsFor(schema_);
+    const auto vec = FieldId(101);
+    proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    for (bool manifest : {true, false}) {
+        if (!manifest) {
+            proto_.clear_manifest_path();
+        }
+        auto next = proto_;
+        next.clear_index_infos();
+        SegmentLoadInfo current(proto_, fields);
+        SegmentLoadInfo target(next, fields);
+        ASSERT_TRUE(current.FieldIndexHasRawData(vec));
+        if (manifest) {
+            auto groups = MakeColumnGroups({{{vec.get()}, {"/cg/vector"}}});
+            current.SetColumnGroupsForTesting(groups);
+            target.SetColumnGroupsForTesting(groups);
+        }
+        const auto diff = current.ComputeDiff(target, fields);
+        EXPECT_TRUE(diff.indexes_to_drop.contains(vec));
+        EXPECT_TRUE(diff.binlogs_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyreplace.empty());
     }
 }
 
