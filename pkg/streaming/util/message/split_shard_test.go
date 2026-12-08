@@ -3,6 +3,7 @@ package message_test
 import (
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSplitTargetOrdinalPresence(t *testing.T) {
@@ -67,6 +69,13 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 	_, err := message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{}).
 		WithBody(&message.ActivateSplitMessageBody{}).WithBroadcast(channels).BuildBroadcast()
 	require.Error(t, err)
+	require.True(t, errors.Is(err, merr.ErrServiceInternal))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+
+	require.Panics(t, func() {
+		_, _ = message.NewActivateSplitMessageBuilderV2().
+			WithBody(&message.ActivateSplitMessageBody{}).WithBroadcast(channels).BuildBroadcast()
+	})
 
 	activate := message.NewActivateSplitMessageBuilderV2().WithHeader(&message.ActivateSplitMessageHeader{
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source, TargetVchannels: channels[1:], FenceTimeTick: 40,
@@ -84,6 +93,17 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 		replica.WithBarrierTimeTick(18)
 		require.Equal(t, uint64(18), replica.BarrierTimeTick())
 	}
+	// Primary-cluster _btt must also be stripped on non-ActivateSplit replicated messages.
+	insert := message.NewInsertMessageBuilderV1().WithHeader(&message.InsertMessageHeader{CollectionId: 5}).
+		WithBody(&msgpb.InsertRequest{}).WithVChannel(source).MustBuildMutable()
+	insert.WithBarrierTimeTick(55)
+	require.Equal(t, uint64(55), insert.BarrierTimeTick())
+	insertID := walimplstest.NewTestMessageID(2)
+	insertImmutable := insert.WithTimeTick(56).WithLastConfirmed(insertID).IntoImmutableMessage(insertID)
+	insertReplica := message.MustNewReplicateMessage("primary", message.ImmutableMessageToMilvusMessage("", insertImmutable))
+	require.Zero(t, insertReplica.BarrierTimeTick())
+	insertReplica.WithBarrierTimeTick(22)
+	require.Equal(t, uint64(22), insertReplica.BarrierTimeTick())
 	retire := message.NewRetireSplitShardMessageBuilderV2().WithHeader(&message.RetireSplitShardMessageHeader{
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source,
 	}).WithBody(&message.RetireSplitShardMessageBody{}).WithVChannel(source).MustBuildMutable()

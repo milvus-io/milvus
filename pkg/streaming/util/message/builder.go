@@ -72,11 +72,9 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
 	m.properties.Delete(messageWALTerm)
-	if m.MessageType() == MessageTypeActivateSplit {
-		// The receiving cluster must attach its own persisted source fence before
-		// admission. A primary TSO bound is meaningless in its allocator.
-		m.properties.Delete(messageBarrierTimeTick)
-	}
+	// A primary-cluster TSO barrier is meaningless in a secondary cluster's
+	// independent TSO allocator and must never leak across replication.
+	m.properties.Delete(messageBarrierTimeTick)
 	m.WithReplicateHeader(&ReplicateHeader{
 		ClusterID:              clustrID,
 		MessageID:              msg.MessageID(),
@@ -382,9 +380,9 @@ func (b *mutableMesasgeBuilder[H, B]) BuildBroadcast() (BroadcastMutableMessage,
 		panic("a broadcast message builder not ready for vchannel field")
 	}
 
-	if header, ok := any(b.header).(*ActivateSplitMessageHeader); ok {
+	if header, ok := any(b.header).(*ActivateSplitMessageHeader); ok && header != nil {
 		if header.GetFenceTimeTick() == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("ActivateSplit requires a source fence timetick")
+			return nil, merr.WrapErrServiceInternalMsg("ActivateSplit requires a source fence timetick")
 		}
 		// Each split copy inherits this property. AllocateForAppend waits until
 		// the local allocator reaches the fence before assigning its next tick.
