@@ -173,6 +173,11 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				// transaction with stale merged fields.
 				return nil, err
 			}
+			if sErr.IsSplitAdoptionPending() {
+				// Surface to callers (broadcaster backoff heap or replicate stream)
+				// instead of tight-spinning while local split adoption commits.
+				return nil, err
+			}
 			// if the error is txn unavailable or unrecoverable error,
 			// it cannot be retried forever.
 			// we should mark it and return.

@@ -486,6 +486,45 @@ type partialUpdateCASRejectProducer struct {
 	producer.Producer
 }
 
+func TestResumableProducerReturnsSplitAdoptionPendingError(t *testing.T) {
+	rejectProducer := &splitAdoptionPendingRejectProducer{}
+	appendCalls := 0
+	m := mockey.Mock((*splitAdoptionPendingRejectProducer).Append).To(
+		func(*splitAdoptionPendingRejectProducer, context.Context, message.MutableMessage) (*types.AppendResult, error) {
+			appendCalls++
+			if appendCalls > 1 {
+				return nil, context.Canceled
+			}
+			return nil, status.NewSplitAdoptionPending("source Fence delayed")
+		},
+	).Build()
+	defer m.UnPatch()
+	m = mockey.Mock((*splitAdoptionPendingRejectProducer).IsAvailable).Return(true).Build()
+	defer m.UnPatch()
+	m = mockey.Mock((*splitAdoptionPendingRejectProducer).Available).Return(make(chan struct{})).Build()
+	defer m.UnPatch()
+	m = mockey.Mock((*splitAdoptionPendingRejectProducer).Close).Return().Build()
+	defer m.UnPatch()
+
+	rp := NewResumableProducer(func(context.Context, *handler.ProducerOptions) (producer.Producer, error) {
+		return rejectProducer, nil
+	}, &ProducerOptions{PChannel: "split-adoption-pending"})
+	defer rp.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := rp.produceInternal(ctx, createRealInsertMessage(t, "test-v"))
+
+	require.Error(t, err)
+	require.True(t, status.AsStreamingError(err).IsSplitAdoptionPending())
+	require.Nil(t, result)
+	require.Equal(t, 1, appendCalls)
+}
+
+type splitAdoptionPendingRejectProducer struct {
+	producer.Producer
+}
+
 func TestResumableProducer_ProduceAfterClose(t *testing.T) {
 	p := mock_producer.NewMockProducer(t)
 	p.EXPECT().Available().Return(make(chan struct{})).Maybe()
