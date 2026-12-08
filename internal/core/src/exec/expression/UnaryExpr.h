@@ -946,6 +946,30 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     Eval(EvalCtx& context, VectorPtr& result) override;
 
     bool
+    IsLinearScanScalarIndexPath() const override {
+        if (!selected_index_entry_.has_value()) {
+            return false;
+        }
+        const auto& family = selected_index_entry_->family;
+        if (expr_->op_type_ == proto::plan::OpType::InnerMatch ||
+            expr_->op_type_ == proto::plan::OpType::PostfixMatch) {
+            return family == index::families::kSort ||
+                   family == index::families::kMarisa;
+        }
+        if (expr_->op_type_ == proto::plan::OpType::Match) {
+            if (family == index::families::kMarisa) {
+                return true;
+            }
+            if (family == index::families::kSort) {
+                return extract_fixed_prefix_from_pattern(
+                           expr_->val_.string_val())
+                    .empty();
+            }
+        }
+        return false;
+    }
+
+    bool
     SupportsJsonStatsExecPath() const override {
         return true;
     }
