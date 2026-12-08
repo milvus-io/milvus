@@ -50,7 +50,7 @@ type hybridSubStream struct {
 	mu      sync.Mutex                  // Protects pending, ended and closed.
 	pending []*internalpb.SearchResults // Released as Recv takes Chunks, or on Close.
 	ready   chan struct{}               // Wakes the single consumer when data or EOF arrives.
-	ended   bool                        // The leader sent EOF for this ReqIndex (physical EOF for old leaders).
+	ended   bool                        // Physical RPC EOF closed this vchannel.
 	closed  bool                        // The final reducer no longer needs hits; other indexes stay open.
 
 	// Only the physical reader updates these counters, including after Close.
@@ -67,16 +67,6 @@ func (s *hybridSubStream) notify() {
 }
 
 func (s *hybridSubStream) accept(sub *internalpb.SubSearchResults, req *internalpb.SubSearchRequest) error {
-	if s.ended {
-		return merr.WrapErrServiceInternalMsg("Hybrid Search data or duplicate end after ReqIndex %d ended", sub.GetReqIndex())
-	}
-	if sub.GetStreamEnd() {
-		if sub.GetResultData() != nil || len(sub.GetSlicedBlob()) != 0 {
-			return merr.WrapErrServiceInternalMsg("Hybrid Search end marker contains data")
-		}
-		s.end()
-		return nil
-	}
 	chunk := &internalpb.SearchResults{
 		MetricType: sub.GetMetricType(), NumQueries: req.GetNq(), TopK: req.GetTopk(),
 		ResultData: sub.GetResultData(), SlicedBlob: sub.GetSlicedBlob(),
@@ -182,15 +172,10 @@ func ReduceHybridSearchStreams(ctx context.Context, req *internalpb.SearchReques
 			inputs[i][ch] = channel[i]
 		}
 		group.Go(func() error {
-			var modern, legacy bool
 			for {
 				frame, err := stream.Recv()
 				if err == io.EOF {
-					for index, s := range channel {
-						if modern && !s.ended {
-							return merr.WrapErrServiceInternalMsg("missing Hybrid Search end for ReqIndex %d", index)
-						}
-						// An old leader (or unary fallback) has no per-index EOF.
+					for _, s := range channel {
 						s.end()
 					}
 					return nil
@@ -209,11 +194,6 @@ func ReduceHybridSearchStreams(ctx context.Context, req *internalpb.SearchReques
 					index := sub.GetReqIndex()
 					if sub == nil || index < 0 || index >= int64(len(subs)) {
 						return merr.WrapErrServiceInternalMsg("invalid Hybrid Search ReqIndex %d", index)
-					}
-					modern = modern || sub.StreamEnd != nil
-					legacy = legacy || sub.StreamEnd == nil
-					if modern && legacy {
-						return merr.WrapErrServiceInternalMsg("mixed Hybrid Search framing on one vchannel")
 					}
 					if err := channel[index].accept(sub, subs[index]); err != nil {
 						return err

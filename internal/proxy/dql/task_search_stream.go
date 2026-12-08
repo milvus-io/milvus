@@ -258,9 +258,9 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 	}
 	t.queryChannelsNode.Insert(channel, nodeID)
 	stream := &grpcSearchStream{rpc: rpc, first: first, cancel: cancel}
-	if subs := first.GetSubResults(); len(subs) > 0 && subs[0] != nil && subs[0].StreamEnd != nil {
-		// The live Hybrid leader can send B before A finishes. Its cost
-		// covers all sub-searches, so it arrives once, in the trailing summary.
+	if rpc != nil && first.GetIsAdvanced() && first.GetCostAggregation() == nil {
+		// A streaming Hybrid leader sends per-sub-search Chunks before all
+		// sub-searches finish; its combined cost arrives in the trailing summary.
 		stream.reportCost = func(cost *internalpb.CostAggregation) { t.lb.UpdateCostMetrics(nodeID, cost) }
 	} else {
 		t.lb.UpdateCostMetrics(nodeID, first.GetCostAggregation())

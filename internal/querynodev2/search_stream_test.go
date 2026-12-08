@@ -119,7 +119,6 @@ func TestReduceStreamRPC(t *testing.T) {
 	first, err := legacy.Recv()
 	require.NoError(t, err)
 	require.Len(t, first.GetSubResults(), 1)
-	require.Nil(t, first.SubResults[0].StreamEnd)
 	require.EqualValues(t, 7, first.GetScannedTotalBytes())
 	_, err = legacy.Recv()
 	require.ErrorIs(t, err, io.EOF)

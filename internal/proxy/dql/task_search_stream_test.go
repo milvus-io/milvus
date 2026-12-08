@@ -285,7 +285,7 @@ func TestHybridSearchStreamReportsCostFromLeaderSummary(t *testing.T) {
 	cost := &internalpb.CostAggregation{TotalRelatedDataSize: 37}
 	qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(ctx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
 		return &testLeaderSearchStream{ctx: ctx, chunks: []*internalpb.SearchResults{
-			{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{StreamEnd: proto.Bool(true)}}}, {IsAdvanced: true, CostAggregation: cost},
+			{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{ReqIndex: 0}}}, {IsAdvanced: true, CostAggregation: cost},
 		}, send: func(open *querypb.SearchStreamRequest) {
 			require.EqualValues(t, 1, open.GetChunkBytes())
 		}}, nil
@@ -417,17 +417,11 @@ func TestHybridGroupReduceStreamBatchParity(t *testing.T) {
 			require.EqualValues(t, 1, open.GetChunkBytes())
 		}}
 		require.NoError(t, searchreducestream.SplitHybridSearchResult(proto.CloneOf(batch[i]), 1, func(chunk *internalpb.SearchResults) error {
-			if i == 0 {
-				chunk.SubResults[0].StreamEnd = proto.Bool(false)
-			}
 			rpc.chunks = append(rpc.chunks, chunk)
 			return nil
 		}))
-		// One leader sends explicit per-index EOF. The old leader uses physical EOF.
 		if i == 0 {
-			for index := range op.subReqs {
-				rpc.chunks = append(rpc.chunks, &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{ReqIndex: int64(index), StreamEnd: proto.Bool(true)}}})
-			}
+			rpc.chunks = append(rpc.chunks, &internalpb.SearchResults{IsAdvanced: true, CostAggregation: &internalpb.CostAggregation{}})
 		}
 		nodes[i].EXPECT().SearchStream(mock.Anything).RunAndReturn(func(ctx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
 			rpc.ctx = ctx
