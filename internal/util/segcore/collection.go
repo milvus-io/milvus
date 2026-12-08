@@ -256,7 +256,8 @@ func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, 
 	readCollectionSchemas.Lock()
 	entry := readCollectionSchemas.entries[key]
 	if entry == nil {
-		owner, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
+		// Only bindings consume keys. The pool owner holds the parsed schema.
+		owner, err := createCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
 		if err != nil {
 			readCollectionSchemas.Unlock()
 			return nil, err
