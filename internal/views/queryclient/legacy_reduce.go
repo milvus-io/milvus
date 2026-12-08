@@ -77,11 +77,13 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	}
 	costs := make([]*internalpb.CostAggregation, 0, len(inputs))
 	var scannedRemote, scannedTotal int64
+	var featureBits uint64
 	var topkReduce, recallEvaluation bool
 	for _, input := range inputs {
 		costs = append(costs, input.GetCostAggregation())
 		scannedRemote += input.GetScannedRemoteBytes()
 		scannedTotal += input.GetScannedTotalBytes()
+		featureBits |= input.GetFeatureBits()
 		topkReduce = topkReduce || input.GetIsTopkReduce()
 		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
 	}
@@ -119,6 +121,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	}
 	// Preserve accounting even for empty worker results discarded by reducers.
 	result.ScannedRemoteBytes, result.ScannedTotalBytes = scannedRemote, scannedTotal
+	result.FeatureBits |= featureBits
 	result.IsTopkReduce, result.IsRecallEvaluation = topkReduce, recallEvaluation
 	result.CostAggregation = cost
 	result.Status = merr.Success()
