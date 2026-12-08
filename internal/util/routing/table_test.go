@@ -22,7 +22,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -166,12 +169,12 @@ func TestSplitExistingResiduesAndLimit(t *testing.T) {
 		t.Fatal(m, assignments, err)
 	}
 	for _, children := range [][2]string{{"u", "t2"}, {"", "t2"}, {"a", "a"}} {
-		if _, _, err = table.SplitResidues("s", children); err == nil {
-			t.Fatalf("invalid children %q", children)
+		if _, _, err = table.SplitResidues("s", children); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+			t.Fatalf("invalid children %q: got %v", children, err)
 		}
 	}
-	if _, _, err = table.SplitResidues("missing", [2]string{"one", "two"}); err == nil {
-		t.Fatal("accepted missing source")
+	if _, _, err = table.SplitResidues("missing", [2]string{"one", "two"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+		t.Fatalf("accepted missing source or wrong error class: %v", err)
 	}
 	names := make([]string, MaxShardModulus)
 	for i := range names {
@@ -181,8 +184,8 @@ func TestSplitExistingResiduesAndLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = table.SplitResidues("1", [2]string{"one", "two"}); err == nil {
-		t.Fatal("exceeded modulus cap")
+	if _, _, err = table.SplitResidues("1", [2]string{"one", "two"}); !errors.Is(err, merr.ErrServiceResourceInsufficient) || merr.GetErrorType(err) != merr.SystemError {
+		t.Fatalf("exceeded modulus cap or wrong error class: %v", err)
 	}
 }
 
@@ -199,8 +202,8 @@ func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, source := range []string{"left", "right", "u", "s"} {
-		if _, _, err := table.SplitResidues(source, [2]string{"c0", "c1"}); err == nil {
-			t.Fatalf("expected SplitResidues(%q) to reject preparing table", source)
+		if _, _, err := table.SplitResidues(source, [2]string{"c0", "c1"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
+			t.Fatalf("expected SplitResidues(%q) to reject preparing table with SystemError, got %v", source, err)
 		}
 	}
 }

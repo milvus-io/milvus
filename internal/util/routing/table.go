@@ -144,11 +144,11 @@ func (t *ShardRoutingTable) LocateByRawOffset(offset uint64) RouteTarget {
 // SplitResidues returns the complete next residue image in ascending order.
 func (t *ShardRoutingTable) SplitResidues(source string, children [2]string) (uint32, map[string][]uint32, error) {
 	if children[0] == "" || children[1] == "" || children[0] == children[1] {
-		return 0, nil, merr.WrapErrParameterInvalidMsg("split requires two distinct child names")
+		return 0, nil, merr.WrapErrServiceInternalMsg("split requires two distinct child names")
 	}
 	for _, target := range t.targets {
 		if target.Preparing() {
-			return 0, nil, merr.WrapErrParameterInvalidMsg("collection already has a preparing shard split on %q", target.PhysicalWriteVChannel)
+			return 0, nil, merr.WrapErrServiceInternalMsg("collection already has a preparing shard split on %q", target.PhysicalWriteVChannel)
 		}
 	}
 	assignments := make(map[string][]uint32, len(t.targets)+1)
@@ -158,7 +158,7 @@ func (t *ShardRoutingTable) SplitResidues(source string, children [2]string) (ui
 	}
 	owned := assignments[source]
 	if len(owned) == 0 || assignments[children[0]] != nil || assignments[children[1]] != nil {
-		return 0, nil, merr.WrapErrParameterInvalidMsg("invalid split of %q into %q", source, children)
+		return 0, nil, merr.WrapErrServiceInternalMsg("invalid split of %q into %q", source, children)
 	}
 	modulus := uint32(len(t.slots))
 	if len(owned) == 1 {
