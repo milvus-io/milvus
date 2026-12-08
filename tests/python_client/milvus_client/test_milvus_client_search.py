@@ -4890,6 +4890,8 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
         index_params.add_index(default_vector_field_name, index_type="FLAT", metric_type="COSINE")
         self.create_collection(client, collection_name, schema=schema, index_params=index_params)
         # 2. insert with different data distribution
+        # The 2.6 JSON flat index also matches array elements for scalar equality (#46460).
+        scalar_value = 7 if supported_json_cast_type == "JSON" else 1
         vectors = cf.gen_vectors(default_nb + 60, default_dim)
         rows = [
             {
@@ -4956,7 +4958,7 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
                 default_primary_key_field_name: i,
                 default_vector_field_name: vectors[i],
                 default_string_field_name: str(i),
-                json_field_name: {"a": 1},
+                json_field_name: {"a": scalar_value},
             }
             for i in range(default_nb + 50, default_nb + 60)
         ]
@@ -5088,7 +5090,7 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
                 "limit": default_limit,
             },
         )
-        expr = f"{json_field_name}['a'] == 1"
+        expr = f"{json_field_name}['a'] == {scalar_value}"
         insert_ids = [i for i in range(default_nb + 50, default_nb + 60)]
         self.search(
             client,
