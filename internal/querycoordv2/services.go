@@ -96,11 +96,9 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		QueryServiceAvailable: make([]bool, 0, len(collectionSet)),
 	}
 	for _, collectionID := range collections {
-		collection := s.meta.GetCollection(ctx, collectionID)
-		percentage := s.meta.CalculateLoadPercentage(ctx, collectionID)
-		loadFields := s.meta.GetLoadFields(ctx, collectionID)
+		collection, percentage := s.meta.GetCollectionWithLoadPercentage(ctx, collectionID)
 		refreshProgress := int64(0)
-		if percentage < 0 {
+		if collection == nil || percentage < 0 {
 			if isGetAll {
 				// The collection is released during this,
 				// ignore it
@@ -168,7 +166,7 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		resp.QueryServiceAvailable = append(resp.QueryServiceAvailable, queryServiceAvailable)
 		resp.RefreshProgress = append(resp.RefreshProgress, refreshProgress)
 		resp.LoadFields = append(resp.LoadFields, &schemapb.LongArray{
-			Data: loadFields,
+			Data: collection.GetLoadFields(),
 		})
 	}
 

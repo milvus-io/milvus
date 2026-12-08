@@ -3780,7 +3780,7 @@ func TestSearchPartialResultQueryScope(t *testing.T) {
 					worker2.EXPECT().SearchSegments(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{Status: merr.Status(merr.ErrServiceUnavailable)}, nil)
 				case "offline":
 					// Include an offline segment in the other partition as well.
-					sd.distribution.MarkOfflineSegments(2, 4)
+					sd.distribution.MarkOfflineSegments(2, []int64{2, 4})
 					if filter == "pk" {
 						// Offline candidates are unknown, so PK filtering conservatively keeps
 						// both offline segments. Limit the partition to the queried one.
