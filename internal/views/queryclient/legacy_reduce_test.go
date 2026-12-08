@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -11,8 +12,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -65,32 +69,60 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 func TestLegacyShardSearchReduction(t *testing.T) {
 	setupTestReplicaRouting(t)
 	paramtable.Init()
-	for _, advanced := range []bool{false, true} {
-		t.Run(map[bool]string{false: "plain", true: "hybrid"}[advanced], func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		advanced bool
+		zeroCopy bool
+	}{
+		{name: "plain"},
+		{name: "plain zero-copy", zeroCopy: true},
+		{name: "hybrid", advanced: true},
+		{name: "hybrid zero-copy", advanced: true, zeroCopy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setting := &paramtable.Get().QueryNodeCfg.EnableResultZeroCopy
+			previous := setting.SwapTempValue(strconv.FormatBool(tc.zeroCopy))
+			t.Cleanup(func() { setting.SwapTempValue(previous) })
+			advanced := tc.advanced
 			req := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", IsAdvanced: advanced}
 			if advanced {
 				req.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3, MetricType: "IP"}, {Nq: 1, Topk: 3, MetricType: "IP"}}
 			}
-			var inputs []*internalpb.SearchResults
+			search := proxyDecodeCount(t, metrics.SearchLabel)
+			hybrid := proxyDecodeCount(t, metrics.HybridSearchLabel)
+			shard := qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}
+			collector := newLegacySearchCollector()
 			for i, ids := range [][]int64{{1, 2}, {1, 3}} {
 				data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: shardTestIDs(ids...), Scores: []float32{1, 0.5}}
 				r := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data, ScannedTotalBytes: 10, IsRecallEvaluation: i == 1, CostAggregation: &internalpb.CostAggregation{ResponseTime: int64(i + 1), TotalRelatedDataSize: 10}}
+				blob, err := proto.Marshal(data)
+				require.NoError(t, err)
 				if advanced {
 					r.ResultData = nil
 					r.IsAdvanced = true
 					for j := int64(0); j < 2; j++ {
 						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
+						if j == 0 {
+							r.SubResults[j].SlicedBlob, r.SubResults[j].ResultData = blob, nil
+						}
 					}
+				} else {
+					r.SlicedBlob, r.ResultData = blob, nil
 				}
-				inputs = append(inputs, r)
+				require.NoError(t, collector.Add(shard, &viewpb.SearchOnViewResponse{LegacyResults: r}))
 			}
-			result, err := reduceLegacyShardSearch(t.Context(), req, inputs)
+			results, err := collector.Reduce(t.Context(), req, []ShardPlan{{ShardID: shard}})
 			require.NoError(t, err)
+			require.Len(t, results, 1)
+			result := results[0]
+			require.Equal(t, search+1, proxyDecodeCount(t, metrics.SearchLabel))
+			require.Equal(t, hybrid, proxyDecodeCount(t, metrics.HybridSearchLabel))
 			var data []*schemapb.SearchResultData
 			if advanced {
 				require.Len(t, result.SubResults, 2)
 				for i, sub := range result.SubResults {
 					require.EqualValues(t, i, sub.ReqIndex)
+					require.Equal(t, tc.zeroCopy, sub.GetResultData() != nil)
 					decoded := &schemapb.SearchResultData{}
 					if sub.ResultData != nil {
 						decoded = sub.ResultData
@@ -101,6 +133,7 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 				}
 			} else {
 				decoded := result.ResultData
+				require.Equal(t, tc.zeroCopy, decoded != nil)
 				if decoded == nil {
 					decoded = &schemapb.SearchResultData{}
 					require.NoError(t, proto.Unmarshal(result.SlicedBlob, decoded))
@@ -115,6 +148,28 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			require.True(t, result.IsRecallEvaluation)
 		})
 	}
+}
+
+func TestShardDecodeLatencySkipsPassthroughFailuresAndQueryNode(t *testing.T) {
+	paramtable.Init()
+	req := &internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}
+	data := &schemapb.SearchResultData{NumQueries: 1, TopK: 1, Ids: shardTestIDs(42), Topks: []int64{1}, Scores: []float32{1}}
+	blob, err := proto.Marshal(data)
+	require.NoError(t, err)
+	encoded := &internalpb.SearchResults{MetricType: "IP", SlicedBlob: blob}
+	predecoded := &internalpb.SearchResults{MetricType: "IP", ResultData: data, SlicedBlob: blob}
+	before := proxyDecodeCount(t, metrics.SearchLabel)
+
+	result, err := reduceLegacyShardSearch(t.Context(), req, []*internalpb.SearchResults{{}, encoded})
+	require.NoError(t, err)
+	require.Same(t, encoded, result)
+	_, err = reduceLegacyShardSearch(t.Context(), req, []*internalpb.SearchResults{predecoded, predecoded})
+	require.NoError(t, err)
+	_, err = reduceLegacyShardSearch(t.Context(), req, []*internalpb.SearchResults{encoded, {SlicedBlob: []byte{0xff}}})
+	require.Error(t, err)
+	_, err = segments.ReduceSearchOnQueryNode(t.Context(), []*internalpb.SearchResults{encoded, encoded}, reduce.NewReduceSearchResultInfo(1, 1))
+	require.NoError(t, err)
+	require.Equal(t, before, proxyDecodeCount(t, metrics.SearchLabel))
 }
 
 func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {

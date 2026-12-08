@@ -105,14 +105,14 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		}
 		for i, sub := range req.GetSubReqs() {
 			subInfo := reduce.NewReduceSearchResultInfo(sub.GetNq(), sub.GetTopk()).WithMetricType(sub.GetMetricType()).WithGroupSize(sub.GetGroupSize()).WithGroupByFieldIdsFromProto(sub.GetGroupByFieldId(), req.GetGroupByFieldIds())
-			reduced[i], err = segments.ReduceSearchResults(ctx, buckets[i], subInfo)
+			reduced[i], err = segments.ReduceSearchResultsOnProxy(ctx, buckets[i], subInfo)
 			if err != nil {
 				return nil, err
 			}
 		}
 		result, err = segments.ReduceAdvancedSearchResults(ctx, reduced)
 	} else {
-		result, err = segments.ReduceSearchOnQueryNode(ctx, inputs, info)
+		result, err = segments.ReduceSearchResultsOnProxy(ctx, inputs, info)
 	}
 	if err != nil {
 		return nil, err
