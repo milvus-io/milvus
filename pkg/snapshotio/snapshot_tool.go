@@ -17,7 +17,6 @@
 package snapshotio
 
 import (
-	"context"
 	"fmt"
 	"path"
 	"slices"
@@ -28,13 +27,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-const ExportedSnapshotFilesPath = "files"
+const exportedSnapshotFilesPath = "files"
 
 type SnapshotFileType string
 
@@ -61,34 +59,6 @@ type SnapshotFileRef struct {
 	SegmentID      int64
 }
 
-// ValidateExternalSnapshotDataFiles checks metadata/Avro references only. Native
-// references are checked by DataNode's pinned inventory before any task writes;
-// missing objects fail copying instead of requiring per-object existence probes.
-func ValidateExternalSnapshotDataFiles(
-	ctx context.Context,
-	metadataFilePath string,
-	snapshot *SnapshotData,
-) error {
-	if snapshot == nil {
-		return merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
-	}
-	collector := &snapshotFileRefCollector{byPath: make(map[string]SnapshotFileRef)}
-	for _, segment := range snapshot.Segments {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if segment.GetStorageVersion() >= StorageV3 {
-			if _, err := collector.addStorageV3ManifestRoot(segment); err != nil {
-				return err
-			}
-			collector.addSegmentSupplements(segment)
-		} else {
-			collector.addLegacySegment(segment)
-		}
-	}
-	return ValidateExternalSnapshotPaths(metadataFilePath, snapshot, collector.refs())
-}
-
 type snapshotFileRefCollector struct {
 	byPath map[string]SnapshotFileRef
 	// raw keeps provenance and URI spelling until the caller selects copy inputs.
@@ -101,7 +71,7 @@ func (c *snapshotFileRefCollector) addLegacySegment(segment *datapb.SegmentDescr
 	c.addFieldBinlogRefs(segment.GetBinlogs(), segment, SnapshotFileTypeInsertBinlog)
 	c.addTextIndexRefs(segment.GetTextIndexFiles(), segment)
 	c.addJSONIndexRefs(segment.GetJsonKeyIndexFiles(), segment)
-	if segment.GetStorageVersion() == StorageV2 && segment.GetManifestPath() != "" {
+	if segment.GetStorageVersion() == storageV2 && segment.GetManifestPath() != "" {
 		c.add(SnapshotFileRef{Path: segment.GetManifestPath(), Type: SnapshotFileTypeStorageV2Manifest, SegmentID: segment.GetSegmentId()})
 	}
 	c.addSegmentSupplements(segment)
@@ -115,14 +85,14 @@ func (c *snapshotFileRefCollector) addSegmentSupplements(segment *datapb.Segment
 }
 
 func (c *snapshotFileRefCollector) addStorageV3ManifestRoot(segment *datapb.SegmentDescription) (string, error) {
-	basePath, _, err := native.UnmarshalManifestPath(segment.GetManifestPath())
+	basePath, _, err := unmarshalManifestPath(segment.GetManifestPath())
 	if err != nil {
 		return "", merr.WrapErrDataIntegrity(err, "failed to parse manifest path for segment %d", segment.GetSegmentId())
 	}
 	if basePath == "" {
 		return "", merr.WrapErrDataIntegrityMsg("storage v3 segment %d requires manifest base path", segment.GetSegmentId())
 	}
-	normalizedBasePath := NormalizeSnapshotObjectPath(basePath)
+	normalizedBasePath := normalizeSnapshotObjectPath(basePath)
 	if normalizedBasePath == "" {
 		return "", merr.WrapErrDataIntegrityMsg("storage v3 segment %d requires manifest object prefix", segment.GetSegmentId())
 	}
@@ -196,7 +166,7 @@ func (c *snapshotFileRefCollector) add(ref SnapshotFileRef) {
 		return
 	}
 	if ref.NormalizedPath == "" {
-		ref.NormalizedPath = NormalizeSnapshotObjectPath(ref.Path)
+		ref.NormalizedPath = normalizeSnapshotObjectPath(ref.Path)
 	}
 	if ref.NormalizedPath == "" {
 		return
@@ -221,20 +191,20 @@ func (c *snapshotFileRefCollector) refs() []SnapshotFileRef {
 	return refs
 }
 
-func validateStorageV3LOBFiles(segment *datapb.SegmentDescription, sourceBasePath, rewrittenBasePath, sourceRoot, targetRoot string, lobFileInfos []native.LobFileInfo) error {
+func validateStorageV3LOBFiles(segment *datapb.SegmentDescription, sourceBasePath, rewrittenBasePath, sourceRoot, targetRoot string, lobFileInfos []format.LobFileInfo) error {
 	for _, info := range lobFileInfos {
 		// LOB files are referenced through manifest metadata rather than normal
 		// binlog lists. Validate both source and rewritten paths stay under the
 		// expected LOB root so export cannot smuggle files across bundle roots.
 		context := fmt.Sprintf("storage v3 lob file segment %d field %d", segment.GetSegmentId(), info.FieldID)
-		normalizedSource := NormalizeSnapshotObjectPath(info.Path)
-		sourceLOBRoot := NormalizeSnapshotObjectPath(storageV3LOBBasePath(sourceBasePath, info.FieldID))
+		normalizedSource := normalizeSnapshotObjectPath(info.Path)
+		sourceLOBRoot := normalizeSnapshotObjectPath(storageV3LOBBasePath(sourceBasePath, info.FieldID))
 		if !isSnapshotPathUnderRoot(normalizedSource, sourceLOBRoot) {
 			return merr.WrapErrDataIntegrityMsg("%s %q is outside manifest LOB root %q", context, info.Path, sourceLOBRoot)
 		}
 		rewritten := exportedSnapshotPath(sourceRoot, normalizedSource, targetRoot)
-		rewrittenLOBRoot := NormalizeSnapshotObjectPath(storageV3LOBBasePath(rewrittenBasePath, info.FieldID))
-		if !isSnapshotPathUnderRoot(NormalizeSnapshotObjectPath(rewritten), rewrittenLOBRoot) {
+		rewrittenLOBRoot := normalizeSnapshotObjectPath(storageV3LOBBasePath(rewrittenBasePath, info.FieldID))
+		if !isSnapshotPathUnderRoot(normalizeSnapshotObjectPath(rewritten), rewrittenLOBRoot) {
 			return merr.WrapErrDataIntegrityMsg("%s rewritten path %q is outside rewritten manifest LOB root %q", context, rewritten, rewrittenLOBRoot)
 		}
 	}
@@ -353,17 +323,10 @@ func rewriteJSONKeyIndexPaths(indexes map[int64]*datapb.JsonKeyStats, segmentID 
 }
 
 func exportedSnapshotPath(sourceRoot, src, targetRoot string) string {
-	return format.ExportedSnapshotObjectPath(NormalizeSnapshotObjectPath(sourceRoot), src, targetRoot)
+	return format.ExportedSnapshotObjectPath(normalizeSnapshotObjectPath(sourceRoot), src, targetRoot)
 }
 
-// WithoutJSONFlatIndexFiles projects old snapshots into physical copy/export
-// inputs. Definitions remain available to RestoreIndexes; the source is immutable.
-func WithoutJSONFlatIndexFiles(snapshot *SnapshotData) *SnapshotData {
-	filtered, _ := withoutJSONFlatIndexFiles(snapshot)
-	return filtered
-}
-
-func withoutJSONFlatIndexFiles(snapshot *SnapshotData) (*SnapshotData, []int64) {
+func withoutJSONFlatIndexFiles(snapshot *snapshotData) (*snapshotData, []int64) {
 	retired := make(map[int64]struct{})
 	for _, index := range snapshot.Indexes {
 		if indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(snapshot.Collection.GetSchema(), index.GetFieldID()).GetDataType(), index.GetIndexParams()) {

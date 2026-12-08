@@ -38,7 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -51,7 +51,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -78,7 +77,7 @@ func importStateV2ToCopySegmentTaskState(state datapb.ImportTaskStateV2) datapb.
 }
 
 func objectstorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
-	return snapshotadapter.ObjectStorageConfigFromIndexConfig(config)
+	return snapshotstorage.ObjectStorageConfigFromIndexConfig(config)
 }
 
 func firstExternalSourceURI(sources []*datapb.CopySegmentSource) (string, error) {
@@ -642,7 +641,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 		return merr.Status(err), nil
 	}
 
-	var sourceCM snapshotstorage.ChunkManager = targetCM
+	var sourceCM storage.ChunkManager = targetCM
 	sourceStorageConfig := req.GetStorageConfig()
 	targetBucket := req.GetStorageConfig().GetBucketName()
 	sourceBucket := targetBucket
@@ -658,7 +657,7 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 			return merr.Status(err), nil
 		}
 
-		resolved, err := snapshotadapter.ResolveForeignStorage(
+		resolved, err := snapshotstorage.ResolveForeignStorage(
 			ctx,
 			objectstorageConfigFromIndexConfig(req.GetStorageConfig()),
 			snapshotstorage.DirectionCopySource,

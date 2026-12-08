@@ -20,13 +20,14 @@ import (
 	"context"
 	"strings"
 
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func commitSnapshotExportMetadata(
 	ctx context.Context,
-	targetCM snapshotstorage.ChunkManager,
+	targetCM storage.ChunkManager,
 	targetRoot string,
 	metadataURI string,
 ) error {
@@ -47,7 +48,7 @@ func commitSnapshotExportMetadata(
 
 func cleanupSnapshotExportStagingMetadata(
 	ctx context.Context,
-	targetCM snapshotstorage.ChunkManager,
+	targetCM storage.ChunkManager,
 	targetRoot string,
 ) error {
 	if targetCM == nil || strings.TrimSpace(targetRoot) == "" {

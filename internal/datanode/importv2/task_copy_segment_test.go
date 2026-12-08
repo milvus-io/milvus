@@ -37,7 +37,6 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -899,7 +898,7 @@ func TestCopySegmentTask_SegmentPipeline(t *testing.T) {
 			var once sync.Once
 			unblock := func() { once.Do(func() { close(release) }) }
 			defer unblock()
-			defer mockey.Mock(prepareSegmentCopy).To(func(ctx context.Context, _ snapshotstorage.ChunkManager, _ *indexpb.StorageConfig, source *datapb.CopySegmentSource, _ *datapb.CopySegmentTarget) (*segmentCopyPlan, error) {
+			defer mockey.Mock(prepareSegmentCopy).To(func(ctx context.Context, _ storage.ChunkManager, _ *indexpb.StorageConfig, source *datapb.CopySegmentSource, _ *datapb.CopySegmentTarget) (*segmentCopyPlan, error) {
 				if source.SegmentId == 444 {
 					close(blocked)
 					select {

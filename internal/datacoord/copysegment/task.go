@@ -41,7 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -2189,7 +2188,7 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 	return nil
 }
 
-func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotadapter.ManifestIndexReader) (*snapshotstorage.SnapshotData, error) {
+func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader) (*snapshotstorage.SnapshotData, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {
 		return nil, merr.WrapErrServiceInternalMsg(
@@ -2201,9 +2200,9 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 		var loaded *snapshotstorage.SnapshotData
 		var err error
 		if job.GetExternal() {
-			resolved, resolveErr := snapshotadapter.ResolveForeignStorage(
+			resolved, resolveErr := snapshotstorage.ResolveForeignStorage(
 				ctx,
-				snapshotadapter.InstanceConfigFromParamtable(Params),
+				snapshotstorage.InstanceConfigFromParamtable(Params),
 				snapshotstorage.DirectionRestore,
 				job.GetSnapshotS3Location(),
 				job.GetExternalSpec(),
@@ -2218,7 +2217,7 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				true,
 			)
 			if err == nil {
-				err = snapshotadapter.ResolveSnapshotIndexFiles(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes)
+				err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes)
 			}
 		} else {
 			loaded, err = snapshots.ReadSnapshotData(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true)

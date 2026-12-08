@@ -31,30 +31,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// ManifestIndexReader reads the index entries of a pinned StorageV3 manifest.
-type ManifestIndexReader func(context.Context, string) ([]storagev2.ManifestIndexInfo, error)
-
-// ResolveSnapshotIndexFilesWithConcurrency fills the missing file records of a
-// snapshot read from storage. The explicit records and the pinned BuildIDs
-// together define the inventory. The caller owns the snapshot and supplies the
-// source storage root, storage type, concurrency limit and manifest reader.
-func ResolveSnapshotIndexFilesWithConcurrency(ctx context.Context, snapshot *SnapshotData, rootPath, storageType string, concurrency int, read ManifestIndexReader) error {
-	_, err := resolveSnapshotIndexFiles(ctx, snapshot, rootPath, storageType, concurrency, read, true)
-	return err
-}
+// manifestIndexReader reads the index entries of a pinned StorageV3 manifest.
+type manifestIndexReader func(context.Context, string) ([]storagev2.ManifestIndexInfo, error)
 
 // resolveSnapshotShardIndexFiles resolves deferred manifest index files for a
 // subset of segments (such as one distributed export shard) against the
-// snapshot's global BuildID inventory. Unlike ResolveSnapshotIndexFilesWithConcurrency,
-// it does not require this slice alone to account for every global BuildID;
-// instead it returns the BuildIDs accounted for by these segments (both
-// explicit Avro records and manifest-resolved entries) so finalization can
-// verify global completeness across all shards.
-func resolveSnapshotShardIndexFiles(ctx context.Context, snapshot *SnapshotData, rootPath, storageType string, concurrency int, read ManifestIndexReader) ([]int64, error) {
+// snapshot's global BuildID inventory. It returns the BuildIDs accounted for by
+// these segments so finalization can verify global completeness across all shards.
+func resolveSnapshotShardIndexFiles(ctx context.Context, snapshot *snapshotData, rootPath, storageType string, concurrency int, read manifestIndexReader) ([]int64, error) {
 	return resolveSnapshotIndexFiles(ctx, snapshot, rootPath, storageType, concurrency, read, false)
 }
 
-func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, rootPath, storageType string, concurrency int, read ManifestIndexReader, requireComplete bool) ([]int64, error) {
+func resolveSnapshotIndexFiles(ctx context.Context, snapshot *snapshotData, rootPath, storageType string, concurrency int, read manifestIndexReader, requireComplete bool) ([]int64, error) {
 	if snapshot == nil || !snapshot.IndexFilesFromManifest {
 		return nil, nil
 	}
@@ -96,7 +84,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, root
 	var refs []SnapshotFileRef
 	checkSourceRoot := hasURITransportScheme(snapshot.MetadataPath)
 	for _, segment := range snapshot.Segments {
-		if !segment.GetManifestHasIndex() || segment.GetStorageVersion() != StorageV3 {
+		if !segment.GetManifestHasIndex() || segment.GetStorageVersion() != storageV3 {
 			continue
 		}
 		revision, err := storagev2.ParseManifestPath(segment.GetManifestPath())
@@ -116,7 +104,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, root
 		})
 	}
 	if checkSourceRoot {
-		if err := ValidateExternalSnapshotPaths(snapshot.MetadataPath, snapshot, refs); err != nil {
+		if err := validateExternalSnapshotPaths(snapshot.MetadataPath, snapshot, refs); err != nil {
 			return nil, err
 		}
 	}
@@ -168,7 +156,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, root
 	return ids, nil
 }
 
-func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read ManifestIndexReader, collectionID int64,
+func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read manifestIndexReader, collectionID int64,
 	segment *datapb.SegmentDescription, manifestPath string, pending typeutil.UniqueSet, definitions map[int64]*indexpb.IndexInfo,
 ) ([]*indexpb.IndexFilePathInfo, error) {
 	if err := ctx.Err(); err != nil {

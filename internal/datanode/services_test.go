@@ -47,7 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -60,7 +60,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -1363,7 +1362,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 		s.node.storageFactory = factory
 		defer func() { s.node.storageFactory = originalFactory }()
 
-		mockResolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).
+		mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).
 			Return(nil, merr.WrapErrServiceInternalMsg("resolve source storage failed")).
 			Build()
 		defer mockResolve.UnPatch()
@@ -1382,7 +1381,7 @@ func (s *DataNodeServicesSuite) TestCopySegment() {
 
 func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesForeignSource() {
 	targetCM := &struct{ storage.ChunkManager }{}
-	sourceCM := &struct{ snapshotstorage.ChunkManager }{}
+	sourceCM := &struct{ storage.ChunkManager }{}
 	sourceStorageConfig := &indexpb.StorageConfig{
 		BucketName: "foreign-bucket",
 		RootPath:   "foreign-root",
@@ -1434,7 +1433,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesForeignSo
 	defer mockTaskID.UnPatch()
 
 	resolveCalled := false
-	mResolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).To(
+	mResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).To(
 		func(
 			ctx context.Context,
 			instanceCfg *objectstorage.Config,
@@ -1463,7 +1462,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesForeignSo
 			copyPermits chan struct{},
 			gotReq *datapb.CopySegmentRequest,
 			manager importv2.TaskManager,
-			gotSourceCM snapshotstorage.ChunkManager,
+			gotSourceCM storage.ChunkManager,
 			gotTargetCM storage.ChunkManager,
 			gotSourceStorageConfig *indexpb.StorageConfig,
 			gotStore objectstore.ObjectStore,
@@ -1502,7 +1501,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesForeignSo
 
 func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesSameBucketSourceRoot() {
 	targetCM := &struct{ storage.ChunkManager }{}
-	sourceCM := &struct{ snapshotstorage.ChunkManager }{}
+	sourceCM := &struct{ storage.ChunkManager }{}
 	sourceStorageConfig := &indexpb.StorageConfig{
 		BucketName: "shared-bucket",
 		RootPath:   "source-root",
@@ -1546,7 +1545,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesSameBucke
 	defer mockTaskID.UnPatch()
 
 	resolveCalled := false
-	mockResolve := mockey.Mock(snapshotadapter.ResolveForeignStorage).To(
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).To(
 		func(
 			_ context.Context,
 			instanceCfg *objectstorage.Config,
@@ -1575,7 +1574,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotResolvesSameBucke
 			copyPermits chan struct{},
 			gotReq *datapb.CopySegmentRequest,
 			_ importv2.TaskManager,
-			gotSourceCM snapshotstorage.ChunkManager,
+			gotSourceCM storage.ChunkManager,
 			gotTargetCM storage.ChunkManager,
 			gotSourceStorageConfig *indexpb.StorageConfig,
 			gotStore objectstore.ObjectStore,
@@ -1671,7 +1670,7 @@ func (s *DataNodeServicesSuite) TestCopySegmentExternalSnapshotUsesRawCredential
 			copyPermits chan struct{},
 			gotReq *datapb.CopySegmentRequest,
 			manager importv2.TaskManager,
-			gotSourceCM snapshotstorage.ChunkManager,
+			gotSourceCM storage.ChunkManager,
 			gotTargetCM storage.ChunkManager,
 			gotSourceStorageConfig *indexpb.StorageConfig,
 			gotStore objectstore.ObjectStore,
@@ -2383,7 +2382,7 @@ func TestSnapshotExportRangeTask_ContinuousExecution(t *testing.T) {
 		copied.Add(1)
 		return int64(1), nil
 	}).Build().UnPatch()
-	defer mockey.Mock(snapshotadapter.ResolveForeignStorage).To(func(context.Context, *objectstorage.Config, snapshotstorage.Direction, string, string) (*snapshotstorage.ResolvedForeignStorage, error) {
+	defer mockey.Mock(snapshotstorage.ResolveForeignStorage).To(func(context.Context, *objectstorage.Config, snapshotstorage.Direction, string, string) (*snapshotstorage.ResolvedForeignStorage, error) {
 		initializations.Add(1)
 		return &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target"}, nil
 	}).Build().UnPatch()
@@ -2426,7 +2425,7 @@ func TestSnapshotExportRangeTask_CancelAndShutdown(t *testing.T) {
 		<-drain
 		return 0, ctx.Err()
 	}).Build().UnPatch()
-	defer mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target"}, nil).Build().UnPatch()
+	defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target"}, nil).Build().UnPatch()
 	e := newSnapshotExportExecutor(context.Background())
 	require.NoError(t, e.create(req, taskcommon.Resource{CPU: 2, Memory: 64 << 20}))
 	select {
@@ -2482,7 +2481,7 @@ func TestSnapshotExportRangeTask_StorageFailuresAndRPC(t *testing.T) {
 			if scenario == "initialization" {
 				resolveErr = merr.ErrIoPermissionDenied
 			}
-			defer mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target"}, resolveErr).Build().UnPatch()
+			defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target"}, resolveErr).Build().UnPatch()
 			if scenario == "corrupt source" {
 				require.NoError(t, cm.Write(context.Background(), req.SnapshotMetadataPath, []byte("corrupt")))
 			}
@@ -2602,7 +2601,7 @@ func TestSnapshotExportRangeTask_ExpiryAndAdmission(t *testing.T) {
 func TestSnapshotExportRangeTask_ClientCleanupAndExpiryTimer(t *testing.T) {
 	req, cm := snapshotExportRangeRequest(t, 0)
 	defer mockey.Mock((*snapshotWholeCopyStorage).Copy).Return(int64(0), nil).Build().UnPatch()
-	defer mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: &snapshotWholeCopyStorage{}}, nil).Build().UnPatch()
+	defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: &snapshotWholeCopyStorage{}}, nil).Build().UnPatch()
 	defer mockey.Mock((*storage.RemoteChunkManager).UnderlyingObjectStorage).Return(&snapshotWholeClosingStorage{}).Build().UnPatch()
 	var closed atomic.Bool
 	defer mockey.Mock((*snapshotWholeClosingStorage).Close).To(func() error { closed.Store(true); return nil }).Build().UnPatch()
@@ -2664,7 +2663,7 @@ func TestSnapshotExportRangeTask_SharedCopyPoolLimit(t *testing.T) {
 				return 0, ctx.Err()
 			}).Build()
 			defer copy.UnPatch()
-			defer mockey.Mock(snapshotadapter.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+			defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
 				ForeignCM: cm, ForeignStorageConfig: &indexpb.StorageConfig{}, TargetStore: targetStore, ForeignBucket: "target",
 			}, nil).Build().UnPatch()
 			e := newSnapshotExportExecutor(context.Background(), make(chan struct{}, tc.limit))

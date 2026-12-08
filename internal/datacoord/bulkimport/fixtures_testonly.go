@@ -33,14 +33,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -67,7 +66,7 @@ func NewCapturingImportMeta(t *testing.T, saved *[]*datapb.ImportJob) ImportMeta
 
 func PatchSnapshotImportInstance(t *testing.T) {
 	t.Helper()
-	patch := mockey.Mock(snapshotadapter.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
+	patch := mockey.Mock(snapshotstorage.InstanceConfigFromParamtable).To(func(*paramtable.ComponentParam) *objectstorage.Config {
 		return &objectstorage.Config{Address: "localhost:9000", BucketName: "source", CloudProvider: "aws"}
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
@@ -95,10 +94,10 @@ func SnapshotImportTestSchema() *schemapb.CollectionSchema {
 	}
 }
 
-func SnapshotImportTestData(layout datapb.SnapshotLayout) *sharedsnapshot.SnapshotData {
+func SnapshotImportTestData(layout datapb.SnapshotLayout) *snapshotstorage.SnapshotData {
 	sourceSchema := proto.Clone(SnapshotImportTestSchema()).(*schemapb.CollectionSchema)
 	sourceSchema.Name = "source"
-	return &sharedsnapshot.SnapshotData{
+	return &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 1},
 		Collection: &datapb.CollectionDescription{
 			Schema:     sourceSchema,

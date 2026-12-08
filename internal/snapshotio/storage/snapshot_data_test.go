@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -50,7 +51,7 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -1403,7 +1404,7 @@ func TestValidateSnapshotDataFiles_DefersMissingFileToCopy(t *testing.T) {
 	require.NoError(t, err)
 	// Validation accepts the reference, but execution must still fail on the
 	// actual missing object rather than report a successful restore.
-	err = snapshotstorage.CopyFiles(context.Background(), []snapshotstorage.FileCopy{{SourcePath: missingPath}},
+	err = sharedsnapshot.CopyFiles(context.Background(), []snapshotstorage.FileCopy{{SourcePath: missingPath}},
 		make(chan struct{}, 1), func(ctx context.Context, item snapshotstorage.FileCopy) error {
 			_, err := cm.Read(ctx, item.SourcePath)
 			return err
@@ -1448,7 +1449,7 @@ func TestValidateSnapshotDataFiles_StorageV3MetadataOnly(t *testing.T) {
 		t.Error("job validation must not query native LOBs")
 		return nil, merr.ErrServiceInternal
 	}).Build().UnPatch()
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(string, *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(context.Context, string, *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
 		t.Error("job validation must not read native manifests")
 		return nil, merr.ErrServiceInternal
 	}).Build().UnPatch()
@@ -3007,6 +3008,18 @@ func (*snapshotPlanStore) Copy(context.Context, objectstore.CopyRequest) (int64,
 	return 0, merr.ErrServiceInternal
 }
 
+type recordingCopyStore struct {
+	objectstore.ObjectStore
+	onCopy func(string)
+}
+
+func (s *recordingCopyStore) Copy(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
+	if s.onCopy != nil {
+		s.onCopy(req.Source.Key)
+	}
+	return s.ObjectStore.Copy(ctx, req)
+}
+
 func mockSnapshotLocalCopy(t *testing.T, source, target storage.ChunkManager) *atomic.Int64 {
 	t.Helper()
 	copies := &atomic.Int64{}
@@ -3196,9 +3209,20 @@ func TestSnapshotExportCopyTimeSizes(t *testing.T) {
 				t.Error("preparation must not query object sizes")
 				return 0, merr.ErrIoKeyNotFound
 			}).Build().UnPatch()
-			cfg := &indexpb.StorageConfig{Address: "s3.us-west-2.amazonaws.com", BucketName: "target", CloudProvider: objectstorage.CloudProviderAWS, Region: "us-west-2", UseSSL: true}
-			items, err := snapshotstorage.BuildSnapshotExportFilesForTest(ctx, cm, cm, "source", "target", snapshot, "s3://target/export", cfg, cfg)
+			inv, err := sharedsnapshot.EnumerateSegmentFiles(ctx, snapshot.Segments[0], nil)
 			require.NoError(t, err)
+			items, err := sharedsnapshot.PlanFileCopies(inv.Files, func(ref sharedsnapshot.SnapshotFileRef) (snapshotstorage.FileCopy, error) {
+				return snapshotstorage.FileCopy{
+					SourcePath:      ref.Path,
+					DestinationPath: path.Join("export/files", strings.TrimPrefix(ref.Path, cm.RootPath()+"/")),
+				}, nil
+			})
+			require.NoError(t, err)
+			items = append(items, snapshotstorage.FileCopy{
+				SourcePath:      snapshot.ManifestPaths[0],
+				DestinationPath: "export/snapshots/100/manifests/1.avro",
+				IsMetadata:      true,
+			})
 			require.Len(t, items, 3)
 			var copied, completed int64
 			copy := mockey.Mock((*snapshotPlanStore).Copy).To(func(_ *snapshotPlanStore, _ context.Context, req objectstore.CopyRequest) (int64, error) {
@@ -3295,23 +3319,37 @@ func TestSnapshotExportRewrittenV6Manifests(t *testing.T) {
 					require.NoError(t, os.Rename(sourceRoot, movedSource))
 					_, metadataPath = snapshotstorage.GetSnapshotPaths(movedSource, 100, 1)
 				}
-				mockSnapshotLocalCopy(t, source, target)
+				copies := mockSnapshotLocalCopy(t, source, target)
 				for generation := 0; generation < 2; generation++ {
-					snapshot, err := snapshotstorage.NewSnapshotReader(source).ReadSnapshot(ctx, metadataPath, true)
-					require.NoError(t, err)
-					original := proto.Clone(snapshot.Segments[0])
+					copies.Store(0)
 					destination := path.Join(root, fmt.Sprintf("export-%d", generation))
-					plan, err := snapshotstorage.BuildSnapshotExportPlanForTest(ctx, source, target, "bucket", "bucket", snapshot, destination, &indexpb.StorageConfig{}, nil)
-					require.NoError(t, err)
-					require.Len(t, plan.Items, 2, "data and generated Avro are both counted")
-					// The decoded records are sufficient; source Avro is not reread/copied.
-					require.NoError(t, source.Remove(ctx, snapshot.ManifestPaths[0]))
+					req := &datapb.SnapshotExportCopyRequest{
+						JobId:                1,
+						TaskId:               1,
+						SnapshotId:           1,
+						CollectionId:         100,
+						SegmentStart:         0,
+						SegmentEnd:           1,
+						SnapshotMetadataPath: metadataPath,
+						SourceStorageConfig:  &indexpb.StorageConfig{},
+						TargetUri:            destination,
+					}
+					resolved := &snapshotstorage.ResolvedForeignStorage{
+						ForeignCM:            target,
+						ForeignBucket:        "bucket",
+						ForeignStorageConfig: &indexpb.StorageConfig{},
+						TargetStore:          &snapshotPlanStore{},
+					}
 					var copiedBytes atomic.Int64
-					require.NoError(t, snapshotstorage.CopySnapshotExportPlanForTest(ctx, plan, "bucket", "bucket", &snapshotPlanStore{}, target, make(chan struct{}, 2), func(size int64) { copiedBytes.Add(size) }))
-					require.EqualValues(t, len("payload"), copiedBytes.Load())
-					err = snapshotstorage.PrepareSnapshotExportMetadataForTest(ctx, target, snapshot, plan.SnapshotExportPlan)
+					resp, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, source, resolved, make(chan struct{}, 2), func(_, bytes, _ int64) {
+						copiedBytes.Store(bytes)
+					})
 					require.NoError(t, err)
-					require.True(t, proto.Equal(original, snapshot.Segments[0]), "export must not mutate the source segment")
+					require.EqualValues(t, 2, resp.GetTotalFiles(), "data and generated Avro are both counted")
+					require.EqualValues(t, 1, copies.Load(), "source Avro is rewritten instead of copied")
+					require.EqualValues(t, len("payload"), copiedBytes.Load())
+					fin, err := snapshotstorage.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: resp}}, source, resolved)
+					require.NoError(t, err)
 					staging := snapshotstorage.GetSnapshotStagingMetadataPath(destination)
 					staged, err := target.Read(ctx, staging)
 					require.NoError(t, err)
@@ -3319,9 +3357,10 @@ func TestSnapshotExportRewrittenV6Manifests(t *testing.T) {
 					require.NoError(t, err)
 					require.EqualValues(t, snapshotio.SnapshotFormatVersion, prepared.GetFormatVersion())
 					require.Empty(t, prepared.GetSnapshotInfo().GetPinIds())
-					_, err = snapshotstorage.NewSnapshotWriter(target).CommitStagedMetadata(ctx, staging, plan.MetadataURI, plan.MetadataURI)
+					_, err = snapshotstorage.NewSnapshotWriter(target).CommitStagedMetadata(ctx, staging, fin.MetadataURI, fin.MetadataURI)
 					require.NoError(t, err)
-					copiedManifest, err := target.Read(ctx, plan.ManifestPaths[0])
+					dstManifestDir, _ := snapshotstorage.GetSnapshotPaths(destination, 100, 1)
+					copiedManifest, err := target.Read(ctx, snapshotstorage.GetSegmentManifestPath(dstManifestDir, 1001))
 					require.NoError(t, err)
 					require.NotEqual(t, rawManifest, copiedManifest)
 					written, err := snapshotio.ParseSegmentManifest(copiedManifest, snapshotio.SnapshotFormatVersion)
@@ -3332,9 +3371,9 @@ func TestSnapshotExportRewrittenV6Manifests(t *testing.T) {
 					_, metadataPath = snapshotstorage.GetSnapshotPaths(moved, 100, 1)
 					restored, err := snapshotstorage.NewSnapshotReader(target).ReadSnapshot(ctx, metadataPath, true)
 					require.NoError(t, err)
-					resolved := restored.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath()
-					require.Equal(t, path.Join(moved, "files/insert/data"), resolved)
-					payload, err := target.Read(ctx, resolved)
+					resolvedPath := restored.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath()
+					require.Equal(t, path.Join(moved, "files/insert/data"), resolvedPath)
+					payload, err := target.Read(ctx, resolvedPath)
 					require.NoError(t, err)
 					require.Equal(t, "payload", string(payload))
 				}
@@ -3696,13 +3735,13 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 				Stats: []packed.StatEntry{{Key: "text_index.100", Files: []string{path.Join(base, "unreferenced")}}},
 			})
 			require.NoError(t, err)
-			original, err := snapshotstorage.ReadNativeManifestFiles(manifest, cfg)
+			original, err := packed.ReadManifestFiles(ctx, manifest, cfg)
 			require.NoError(t, err)
 			require.NotEmpty(t, original.ColumnFiles)
 			require.NotEmpty(t, original.LobFiles)
 			manifestBytes, err := cm.Read(ctx, original.ManifestFile)
 			require.NoError(t, err)
-			decoded, err := snapshotstorage.DecodeManifest(manifestBytes, base)
+			decoded, err := sharedsnapshot.DecodeManifest(manifestBytes, base)
 			require.NoError(t, err)
 			decoded.ManifestFile = original.ManifestFile
 			require.Equal(t, original, decoded)
@@ -3734,26 +3773,48 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 			defer walk.UnPatch()
 			verifyPublicSnapshotCopy(t, cm, cfg, metadata, schema, text)
 			for generation := 0; generation < 2; generation++ {
-				source, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadata, true)
-				require.NoError(t, err)
 				bundle := path.Join(root, fmt.Sprintf("bundle-%d", generation))
-				before := proto.Clone(source.Segments[0])
-				plan, err := snapshotstorage.BuildSnapshotExportPlanForTest(ctx, cm, cm, "bucket", "bucket", source, bundle, cfg, cfg)
+				var copiedSources []string
+				var copyMu sync.Mutex
+				recorder := &recordingCopyStore{
+					ObjectStore: &snapshotPlanStore{},
+					onCopy: func(src string) {
+						copyMu.Lock()
+						copiedSources = append(copiedSources, src)
+						copyMu.Unlock()
+					},
+				}
+				req := &datapb.SnapshotExportCopyRequest{
+					JobId:                1,
+					TaskId:               1,
+					SnapshotId:           1,
+					CollectionId:         100,
+					SegmentStart:         0,
+					SegmentEnd:           1,
+					SnapshotMetadataPath: metadata,
+					SourceStorageConfig:  cfg,
+					TargetUri:            bundle,
+				}
+				resolved := &snapshotstorage.ResolvedForeignStorage{
+					ForeignCM:            cm,
+					ForeignBucket:        "bucket",
+					ForeignStorageConfig: cfg,
+					TargetStore:          recorder,
+				}
+				resp, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 				require.NoError(t, err)
-				require.True(t, proto.Equal(before, source.Segments[0]), "planning must not mutate the source segment")
 				var hasLegacyStat, hasAvroIndex bool
-				for _, item := range plan.Items {
-					hasLegacyStat = hasLegacyStat || strings.HasSuffix(item.SourcePath, "stats_log/100/1/1001/100/10")
-					hasAvroIndex = hasAvroIndex || strings.HasSuffix(item.SourcePath, "legacy.idx")
-					require.NotContains(t, item.SourcePath, "unreferenced")
-					require.NotContains(t, item.SourcePath, "manifest-2.avro")
+				for _, src := range copiedSources {
+					hasLegacyStat = hasLegacyStat || strings.HasSuffix(src, "stats_log/100/1/1001/100/10")
+					hasAvroIndex = hasAvroIndex || strings.HasSuffix(src, "legacy.idx")
+					require.NotContains(t, src, "unreferenced")
+					require.NotContains(t, src, "manifest-2.avro")
 				}
 				require.True(t, hasLegacyStat)
 				require.Equal(t, avroWins, hasAvroIndex)
-				require.NoError(t, snapshotstorage.CopySnapshotExportPlanForTest(ctx, plan, "bucket", "bucket", &snapshotPlanStore{}, cm, make(chan struct{}, 2), nil))
-				err = snapshotstorage.PrepareSnapshotExportMetadataForTest(ctx, cm, source, plan.SnapshotExportPlan)
+				fin, err := snapshotstorage.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: resp}}, cm, resolved)
 				require.NoError(t, err)
-				_, err = snapshotstorage.NewSnapshotWriter(cm).CommitStagedMetadata(ctx, snapshotstorage.GetSnapshotStagingMetadataPath(bundle), plan.MetadataURI, plan.MetadataURI)
+				_, err = snapshotstorage.NewSnapshotWriter(cm).CommitStagedMetadata(ctx, snapshotstorage.GetSnapshotStagingMetadataPath(bundle), fin.MetadataURI, fin.MetadataURI)
 				require.NoError(t, err)
 				moved := path.Join(root, fmt.Sprintf("moved-%d", generation))
 				if generation == 0 {
@@ -3766,7 +3827,7 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 				} else {
 					require.NoError(t, os.Rename(bundle, moved))
 				}
-				_, err = cm.Read(ctx, plan.MetadataURI)
+				_, err = cm.Read(ctx, fin.MetadataURI)
 				require.Error(t, err, "old metadata must be unavailable after relocation")
 				_, metadata = snapshotstorage.GetSnapshotPaths(moved, 100, 1)
 				got, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadata, true)
@@ -3780,7 +3841,7 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, infos, 1)
 				require.Equal(t, segment.GetManifestPath(), infos[0].FilePath, "Restore and milvus-table resolve the same native entry point")
-				files, err := snapshotstorage.ReadNativeManifestFiles(got.Segments[0].GetManifestPath(), cfg)
+				files, err := packed.ReadManifestFiles(ctx, got.Segments[0].GetManifestPath(), cfg)
 				require.NoError(t, err)
 				copiedManifest, err := cm.Read(ctx, files.ManifestFile)
 				require.NoError(t, err)
@@ -3865,7 +3926,7 @@ func TestSnapshotExportManifestInventoryValidation(t *testing.T) {
 			}
 			cfg := &indexpb.StorageConfig{BucketName: "source", RootPath: "frozen-root", AccessKeyID: "frozen-key"}
 			calls := 0
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(_ string, config *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, _ string, config *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
 				require.Same(t, cfg, config, "worker must use the frozen source configuration")
 				calls++
 				return files, readErr
@@ -3910,7 +3971,7 @@ func TestSnapshotExportManifestInventoryConcurrency(t *testing.T) {
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			defer unblock()
 			var calls atomic.Int64
-			read := mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(string, *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
+			read := mockey.Mock(packed.ReadManifestFiles).To(func(context.Context, string, *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
 				n := calls.Add(1)
 				started <- struct{}{}
 				if mode == "failure" && n == 2 {
@@ -3982,20 +4043,20 @@ func TestEnumerateSegmentFiles(t *testing.T) {
 		Indexes:    []packed.ManifestIndexInfo{{Path: "unselected-index-metadata"}},
 	}
 	segment := &datapb.SegmentDescription{
-		SegmentId: 3, StorageVersion: snapshotstorage.StorageV3, NumOfRows: 1, ManifestPath: manifest,
+		SegmentId: 3, StorageVersion: storage.StorageV3, NumOfRows: 1, ManifestPath: manifest,
 		Binlogs: logs("not-a-physical-v3-insert"), Deltalogs: logs("", native.DeltaFiles[0], "root/delta_log/1/2/3/3"),
 		Statslogs: logs("root/stats_log/1/2/3/100/4"), Bm25Statslogs: logs("root/bm25_stats/1/2/3/100/5"),
 		TextIndexFiles: map[int64]*datapb.TextIndexStats{100: {Files: []string{"stale-text-index"}}},
 		IndexFiles:     []*indexpb.IndexFilePathInfo{{IndexFilePaths: []string{"selected-index"}}},
 	}
 	before := proto.Clone(segment)
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(got string, gotCfg *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotio.NativeManifestFiles, error) {
 		require.Equal(t, manifest, got)
 		require.Same(t, cfg, gotCfg)
 		return native, nil
 	}).Build().UnPatch()
-	got, err := snapshotstorage.EnumerateSegmentFiles(ctx, segment, func(_ context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
-		return snapshotstorage.ReadNativeManifestFiles(p, cfg)
+	got, err := sharedsnapshot.EnumerateSegmentFiles(ctx, segment, func(readCtx context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
+		return packed.ReadManifestFiles(readCtx, p, cfg)
 	})
 	require.True(t, proto.Equal(before, segment))
 	require.NoError(t, err)
@@ -4013,15 +4074,15 @@ func TestEnumerateSegmentFiles(t *testing.T) {
 
 func TestEnumerateSegmentFiles_EmptyPinnedManifest(t *testing.T) {
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
-	segment := &datapb.SegmentDescription{StorageVersion: snapshotstorage.StorageV3, ManifestPath: packed.MarshalManifestPath(path.Join(cfg.RootPath, "insert_log/1/2/3"), 0)}
-	got, err := snapshotstorage.EnumerateSegmentFiles(context.Background(), segment, func(_ context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
-		return snapshotstorage.ReadNativeManifestFiles(p, cfg)
+	segment := &datapb.SegmentDescription{StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(path.Join(cfg.RootPath, "insert_log/1/2/3"), 0)}
+	got, err := sharedsnapshot.EnumerateSegmentFiles(context.Background(), segment, func(readCtx context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
+		return packed.ReadManifestFiles(readCtx, p, cfg)
 	})
 	require.NoError(t, err)
 	require.Empty(t, got.Files)
 	segment.NumOfRows = 1
-	got, err = snapshotstorage.EnumerateSegmentFiles(context.Background(), segment, func(_ context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
-		return snapshotstorage.ReadNativeManifestFiles(p, cfg)
+	got, err = sharedsnapshot.EnumerateSegmentFiles(context.Background(), segment, func(readCtx context.Context, p string) (*snapshotio.NativeManifestFiles, error) {
+		return packed.ReadManifestFiles(readCtx, p, cfg)
 	})
 	require.Error(t, err)
 	require.Nil(t, got)
@@ -4084,7 +4145,7 @@ func TestSnapshotExportShards_CopyAndFinalize(t *testing.T) {
 	snapshot.Segments[1].ManifestPath = packed.MarshalManifestPath(base, 1)
 	snapshot.Segments[1].Deltalogs = snapshot.Segments[1].Binlogs
 	snapshot.Segments[1].Binlogs = nil
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(&snapshotio.NativeManifestFiles{ManifestFile: native}, nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestFiles).Return(&snapshotio.NativeManifestFiles{ManifestFile: native}, nil).Build().UnPatch()
 
 	cfg := &indexpb.StorageConfig{Address: "s3.us-west-2.amazonaws.com", BucketName: "source", CloudProvider: objectstorage.CloudProviderAWS, Region: "us-west-2", UseSSL: true}
 	req, resolved := snapshotExportFixture(t, ctx, source, target, snapshot, cfg)
@@ -4217,7 +4278,7 @@ func TestDeduplicateFileCopies(t *testing.T) {
 			{SourcePath: "files/lob", DestinationPath: "target/lob"},
 			{SourcePath: "files/lob", DestinationPath: "other/lob"},
 		}
-		unique, err := snapshotstorage.DeduplicateFileCopies(items)
+		unique, err := sharedsnapshot.DeduplicateFileCopies(items)
 		require.NoError(t, err)
 		require.Equal(t, []snapshotstorage.FileCopy{
 			{SourcePath: "s3://bucket/files/lob", DestinationPath: "target/lob"},
@@ -4227,7 +4288,7 @@ func TestDeduplicateFileCopies(t *testing.T) {
 		require.Empty(t, items[2], "release references in the discarded tail")
 	})
 	t.Run("conflict returns no usable plan", func(t *testing.T) {
-		unique, err := snapshotstorage.DeduplicateFileCopies([]snapshotstorage.FileCopy{
+		unique, err := sharedsnapshot.DeduplicateFileCopies([]snapshotstorage.FileCopy{
 			{SourcePath: "files/one", DestinationPath: "target"},
 			{SourcePath: "files/two", DestinationPath: "target"},
 		})
@@ -4240,12 +4301,12 @@ func TestDeduplicateFileCopies(t *testing.T) {
 			{SourcePath: "two", DestinationPath: "target//a"},
 			{SourcePath: "three", DestinationPath: "target/./a"},
 		}
-		unique, err := snapshotstorage.DeduplicateFileCopies(items)
+		unique, err := sharedsnapshot.DeduplicateFileCopies(items)
 		require.NoError(t, err)
 		require.Len(t, unique, 3)
 	})
 	t.Run("empty", func(t *testing.T) {
-		unique, err := snapshotstorage.DeduplicateFileCopies(nil)
+		unique, err := sharedsnapshot.DeduplicateFileCopies(nil)
 		require.NoError(t, err)
 		require.Nil(t, unique)
 	})
@@ -4258,56 +4319,77 @@ func TestSnapshotExportShards_MetadataOnlyFinalization(t *testing.T) {
 			defer cancel()
 			source := &snapshotShardChunkManager{objects: make(map[string][]byte)}
 			target := &snapshotShardChunkManager{objects: make(map[string][]byte)}
-			data := &snapshotstorage.SnapshotData{
-				MetadataPath: "source/snapshots/100/metadata/1.json", SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100}, Collection: &datapb.CollectionDescription{}, SegmentIDs: []int64{2, 1}, ManifestPaths: []string{"source/1.avro", "source/2.avro"}, ManifestFormatVersion: 5,
-				StorageManifests: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "source/native"}},
+			metadata := &datapb.SnapshotMetadata{
+				FormatVersion:         5,
+				SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "source/snapshots/100/metadata/1.json"},
+				Collection:            &datapb.CollectionDescription{},
+				SegmentIds:            []int64{2, 1},
+				ManifestList:          []string{"source/1.avro", "source/2.avro"},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "source/native"}},
 			}
+			metadataPath := "source/snapshots/100/metadata/1.json"
 			cfg := &indexpb.StorageConfig{}
 			req := &datapb.SnapshotExportCopyRequest{SnapshotId: 1, CollectionId: 100, TargetUri: path.Join(t.TempDir(), "destination")}
-			var readErr error
 			switch mode {
 			case "reexport", "missing bundle root":
-				data.Layout = datapb.SnapshotLayout_SnapshotLayoutSelfContained
-				data.MetadataPath = "old-bundle/snapshots/100/metadata/1.json"
-				data.StorageManifests[0].Manifest = packed.MarshalManifestPath("old-bundle/files/native", 7)
+				metadata.Layout = datapb.SnapshotLayout_SnapshotLayoutSelfContained
+				metadataPath = "old-bundle/snapshots/100/metadata/1.json"
+				metadata.SnapshotInfo.S3Location = metadataPath
+				metadata.ManifestList = []string{
+					"old-bundle/snapshots/100/manifests/1/1.avro",
+					"old-bundle/snapshots/100/manifests/1/2.avro",
+				}
+				metadata.Storagev2ManifestList[0].Manifest = packed.MarshalManifestPath("old-bundle/files/native", 7)
 				if mode == "missing bundle root" {
-					data.MetadataPath = "not-a-bundle.json"
+					metadataPath = "not-a-bundle.json"
+					metadata.SnapshotInfo.S3Location = metadataPath
 				}
 			case "legacy IDs":
-				data.SegmentIDs = nil
+				metadata.SegmentIds = nil
 			case "identity":
-				data.SnapshotInfo.Id = 9
-			case "read failure":
-				readErr = merr.ErrServiceUnavailable
+				metadata.SnapshotInfo.Id = 9
 			case "canceled":
 				cancel()
 			case "native decode":
-				data.StorageManifests[0].Manifest = "{broken"
+				metadata.Storagev2ManifestList[0].Manifest = "{broken"
 			case "unknown native":
-				data.StorageManifests[0].SegmentId = 9
+				metadata.Storagev2ManifestList[0].SegmentId = 9
 			case "duplicate segment":
-				data.SegmentIDs = []int64{1, 1}
+				metadata.SegmentIds = []int64{1, 1}
 			case "missing segment":
-				data.SegmentIDs = []int64{1, 3}
+				metadata.SegmentIds = []int64{1, 3}
 			case "invalid path":
-				data.ManifestPaths[0] = "source/one.avro"
+				metadata.ManifestList[0] = "source/one.avro"
 			case "URI failure":
 				cfg = nil
 			}
-			defer mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(data, readErr).Build().UnPatch()
+			rawMeta, err := protojson.Marshal(metadata)
+			require.NoError(t, err)
+			source.objects[metadataPath] = rawMeta
+			if mode == "read failure" {
+				var read func(*snapshotShardChunkManager, context.Context, string) ([]byte, error)
+				defer mockey.Mock((*snapshotShardChunkManager).Read).Origin(&read).To(func(cm *snapshotShardChunkManager, ctx context.Context, key string) ([]byte, error) {
+					if cm == source {
+						return nil, merr.ErrServiceUnavailable
+					}
+					return read(cm, ctx, key)
+				}).Build().UnPatch()
+			}
 			if mode == "write failure" {
 				defer mockey.Mock((*snapshotShardChunkManager).Write).Return(merr.ErrServiceUnavailable).Build().UnPatch()
 			}
 			if mode == "canceled after staging" {
 				var read func(*snapshotShardChunkManager, context.Context, string) ([]byte, error)
 				defer mockey.Mock((*snapshotShardChunkManager).Read).Origin(&read).To(func(cm *snapshotShardChunkManager, ctx context.Context, key string) ([]byte, error) {
-					data, err := read(cm, ctx, key)
-					cancel()
-					return data, err
+					got, err := read(cm, ctx, key)
+					if cm == target {
+						cancel()
+					}
+					return got, err
 				}).Build().UnPatch()
 			}
 
-			req.SnapshotMetadataPath = data.MetadataPath
+			req.SnapshotMetadataPath = metadataPath
 			tasks := []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 2, Result: &datapb.SnapshotExportCopyResponse{TaskId: 1, State: datapb.ImportTaskStateV2_Completed, TotalFiles: 2, CopiedFiles: 2}}}
 			result, err := snapshotstorage.FinalizeSnapshotExport(ctx, req, tasks, source, &snapshotstorage.ResolvedForeignStorage{ForeignCM: target, ForeignStorageConfig: cfg})
 			if mode != "plain native" && mode != "reexport" && mode != "legacy IDs" {
@@ -4655,7 +4737,7 @@ func verifyPublicSnapshotCopy(t *testing.T, cm storage.ChunkManager, cfg *indexp
 		require.NoError(t, err)
 
 		target := path.Join(t.TempDir(), "public")
-		result, err := snapshotstorage.CopySnapshot(ctx, io, io, snapshotstorage.CopyRequest{SourceMetadataURI: metadata, TargetRoot: target}, snapshotstorage.Options{Concurrency: 2})
+		result, err := sharedsnapshot.CopySnapshot(ctx, io, io, sharedsnapshot.CopyRequest{SourceMetadataURI: metadata, TargetRoot: target}, sharedsnapshot.Options{Concurrency: 2})
 		require.NoError(t, err)
 		require.Equal(t, prepared.TotalFiles, result.TotalFiles)
 		require.Equal(t, prepared.TotalBytes, result.TotalBytes)
@@ -4674,7 +4756,7 @@ func verifyPublicSnapshotCopy(t *testing.T, cm storage.ChunkManager, cfg *indexp
 			b, err := protojson.Marshal(segment)
 			require.NoError(t, err)
 			require.JSONEq(t, strings.ReplaceAll(string(a), workerRoot, "TARGET"), strings.ReplaceAll(string(b), target, "TARGET"))
-			files, err := snapshotstorage.ReadNativeManifestFiles(segment.ManifestPath, cfg)
+			files, err := packed.ReadManifestFiles(ctx, segment.ManifestPath, cfg)
 			require.NoError(t, err)
 			require.NotEmpty(t, files.ColumnFiles)
 			require.NotEmpty(t, files.DeltaFiles)
@@ -4763,7 +4845,7 @@ func TestPublicSnapshotCopy(t *testing.T) {
 						return store.cm.Write(ctx, object.Key, b)
 					}).Build().UnPatch()
 				}
-				result, err := snapshotstorage.CopySnapshot(ctx, localObjectStore{cm: source}, localObjectStore{cm: target, copy: copyObject}, snapshotstorage.CopyRequest{SourceMetadataURI: sourceURI, TargetRoot: targetRoot}, snapshotstorage.Options{Concurrency: 2})
+				result, err := sharedsnapshot.CopySnapshot(ctx, localObjectStore{cm: source}, localObjectStore{cm: target, copy: copyObject}, sharedsnapshot.CopyRequest{SourceMetadataURI: sourceURI, TargetRoot: targetRoot}, sharedsnapshot.Options{Concurrency: 2})
 				if mode == "bucket root" || mode == "empty bucket root" {
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					require.Empty(t, target.objects)
@@ -4791,9 +4873,9 @@ func TestPublicSnapshotCopy(t *testing.T) {
 	}
 	t.Run("validation", func(t *testing.T) {
 		ctx := context.Background()
-		_, err := snapshotstorage.CopySnapshot(ctx, nil, nil, snapshotstorage.CopyRequest{}, snapshotstorage.Options{})
+		_, err := sharedsnapshot.CopySnapshot(ctx, nil, nil, sharedsnapshot.CopyRequest{}, sharedsnapshot.Options{})
 		require.Error(t, err)
-		_, err = snapshotstorage.CopySnapshot(ctx, nil, nil, snapshotstorage.CopyRequest{}, snapshotstorage.Options{Concurrency: 1})
+		_, err = sharedsnapshot.CopySnapshot(ctx, nil, nil, sharedsnapshot.CopyRequest{}, sharedsnapshot.Options{Concurrency: 1})
 		require.Error(t, err)
 	})
 }
@@ -4809,12 +4891,12 @@ func TestManifestSerdePathParity(t *testing.T) {
 		Stats: []packed.StatEntry{{Key: "rows", Files: refs}},
 	})
 	require.NoError(t, err)
-	original, err := snapshotstorage.ReadNativeManifestFiles(manifest, cfg)
+	original, err := packed.ReadManifestFiles(ctx, manifest, cfg)
 	require.NoError(t, err)
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
 	data, err := cm.Read(ctx, original.ManifestFile)
 	require.NoError(t, err)
-	decoded, err := snapshotstorage.DecodeManifest(data, base)
+	decoded, err := sharedsnapshot.DecodeManifest(data, base)
 	require.NoError(t, err)
 	decoded.ManifestFile = original.ManifestFile
 	require.Equal(t, original, decoded)

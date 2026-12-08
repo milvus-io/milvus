@@ -45,7 +45,7 @@ func EnumerateSegmentFiles(ctx context.Context, segment *datapb.SegmentDescripti
 		return nil, merr.WrapErrServiceInternalMsg("segment is nil")
 	}
 	collector := &snapshotFileRefCollector{raw: true}
-	if segment.GetStorageVersion() < StorageV3 {
+	if segment.GetStorageVersion() < storageV3 {
 		collector.addLegacySegment(segment)
 		return &SegmentInventory{Files: collector.refs()}, nil
 	}

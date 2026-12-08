@@ -25,14 +25,11 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
-	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -170,14 +167,14 @@ func (e *snapshotExportExecutor) create(req *datapb.SnapshotExportCopyRequest, r
 
 func (e *snapshotExportExecutor) execute(ctx context.Context, t *snapshotExportExecution) error {
 	req := t.req
-	sourceConfig := snapshotadapter.ObjectStorageConfigFromIndexConfig(req.GetSourceStorageConfig())
+	sourceConfig := snapshotstorage.ObjectStorageConfigFromIndexConfig(req.GetSourceStorageConfig())
 	sourceConfig.SkipBucketCheck = true
 	sourceCM, err := storage.NewRemoteChunkManager(ctx, sourceConfig)
 	if err != nil {
 		return err
 	}
 	defer closeSnapshotExportClient(sourceCM)
-	resolved, err := snapshotadapter.ResolveForeignStorage(ctx, sourceConfig, snapshotstorage.DirectionExport, req.GetTargetUri(), req.GetExternalSpec())
+	resolved, err := snapshotstorage.ResolveForeignStorage(ctx, sourceConfig, snapshotstorage.DirectionExport, req.GetTargetUri(), req.GetExternalSpec())
 	if err != nil {
 		return err
 	}
@@ -192,13 +189,11 @@ func (e *snapshotExportExecutor) execute(ctx context.Context, t *snapshotExportE
 	if permits == nil {
 		permits = newNodeSnapshotCopyPermits()
 	}
-	result, err := snapshotstorage.ExecuteSnapshotExportWithManifestReader(ctx, req, sourceCM, execResolved, permits, func(copied, copiedBytes, total int64) {
+	result, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, sourceCM, execResolved, permits, func(copied, copiedBytes, total int64) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		t.response.CopiedFiles, t.response.CopiedBytes = copied, copiedBytes
 		t.response.TotalFiles = total
-	}, func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
-		return packed.ReadManifestFiles(ctx, descriptor, req.GetSourceStorageConfig())
 	})
 	if err != nil {
 		return err
@@ -209,7 +204,7 @@ func (e *snapshotExportExecutor) execute(ctx context.Context, t *snapshotExportE
 	return nil
 }
 
-func closeSnapshotExportClient(cm snapshotstorage.ChunkManager) {
+func closeSnapshotExportClient(cm storage.ChunkManager) {
 	if remote, ok := cm.(*storage.RemoteChunkManager); ok {
 		if closer, ok := remote.UnderlyingObjectStorage().(io.Closer); ok {
 			_ = closer.Close()

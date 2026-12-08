@@ -33,7 +33,6 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -56,7 +55,7 @@ type CopySegmentTask struct {
 	req            *datapb.CopySegmentRequest          // Original request with source/target pairs
 	manager        TaskManager                         // Task manager for state updates and coordination
 
-	sourceCM            snapshotstorage.ChunkManager
+	sourceCM            storage.ChunkManager
 	targetCM            storage.ChunkManager
 	sourceStorageConfig *indexpb.StorageConfig
 	targetStore         objectstore.ObjectStore
@@ -73,7 +72,7 @@ func NewCopySegmentTask(
 	copyPermits chan struct{},
 	req *datapb.CopySegmentRequest,
 	manager TaskManager,
-	sourceCM snapshotstorage.ChunkManager,
+	sourceCM storage.ChunkManager,
 	targetCM storage.ChunkManager,
 	sourceStorageConfig *indexpb.StorageConfig,
 	targetStore objectstore.ObjectStore,

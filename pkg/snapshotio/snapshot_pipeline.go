@@ -18,9 +18,8 @@
 // segment file inventory APIs for external backup tools and Milvus servers.
 //
 // External callers should use CopySnapshot, DecodeManifest, EnumerateSegmentFiles,
-// PlanFileCopies, and ExecuteFileCopies. Functions taking internal DataCoord/DataNode
-// RPC types (such as ExecuteSnapshotExport and FinalizeSnapshotExport) exist for
-// Milvus server adapters and are not part of the minimal backup API.
+// PlanFileCopies, and ExecuteFileCopies. Distributed coordinators and workers
+// can compose CopySegmentRange and PrepareSegmentRanges over objectstore interfaces.
 package snapshotio
 
 import (
@@ -34,38 +33,77 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type (
-	Options      struct{ Concurrency int }
-	segmentRange struct{ Start, End int64 }
-	CopyRequest  struct {
-		SourceMetadataURI string
-		TargetRoot        string
-	}
-)
+// Options configures a standalone CopySnapshot call.
+type Options struct {
+	Concurrency int
+}
 
-type rangeResult struct {
+// CopyRequest identifies a complete source metadata URI and destination root URI.
+type CopyRequest struct {
+	SourceMetadataURI string
+	TargetRoot        string
+}
+
+// CopyResult reports the published metadata URI and copied data statistics.
+type CopyResult struct {
+	MetadataURI            string
+	TotalFiles, TotalBytes int64
+}
+
+// RangeCopyRequest configures a single segment-range copy over explicit object
+// storage boundaries without server RPC or ChunkManager coupling.
+type RangeCopyRequest struct {
+	Source               objectstore.ObjectReader
+	Target               objectstore.ObjectStore
+	SourceBucket         string
+	SourceRoot           string
+	SourceMetadataPath   string
+	ExpectedSnapshotID   int64
+	ExpectedCollectionID int64
+	TargetBucket         string
+	TargetRoot           string
+	SegmentStart         int64
+	SegmentEnd           int64
+	Permits              chan struct{}
+	ReadManifest         ManifestReader
+	Progress             func(copiedFiles, copiedBytes, totalFiles int64)
+}
+
+// RangeCopyResult summarizes one completed segment-range copy for later
+// finalization by PrepareSegmentRanges.
+type RangeCopyResult struct {
 	SourceMetadataURI                    string
 	SnapshotID, CollectionID             int64
 	TargetRoot                           string
-	Range                                segmentRange
+	SegmentStart, SegmentEnd             int64
 	CopiedFiles, CopiedBytes, TotalFiles int64
 	ResolvedBuildIDs                     []int64
 	RetiredBuildIDs                      []int64
 }
 
-// publication describes the staged metadata and final destination.
-type publication struct {
-	StagingMetadataURI     string
-	MetadataURI            string
-	TotalFiles, TotalBytes int64
+// PrepareRangesRequest validates completed range results and writes staged
+// self-contained snapshot metadata without publishing the final metadata object.
+type PrepareRangesRequest struct {
+	Source               objectstore.ObjectReader
+	Target               objectstore.ObjectStore
+	SourceBucket         string
+	SourceRoot           string
+	SourceMetadataPath   string
+	ExpectedSnapshotID   int64
+	ExpectedCollectionID int64
+	TargetBucket         string
+	TargetRoot           string
+	Ranges               []RangeCopyResult
 }
-type CopyResult struct {
+
+// PreparedExport describes staged metadata ready for atomic publication.
+type PreparedExport struct {
+	StagingMetadataURI     string
 	MetadataURI            string
 	TotalFiles, TotalBytes int64
 }
@@ -79,46 +117,47 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	if source == nil {
 		return nil, merr.WrapErrParameterMissingMsg("source reader is required")
 	}
-	bucket, _, _, err := ParseForeignURI(req.SourceMetadataURI)
+	bucket, _, _, err := format.ParseObjectURI(req.SourceMetadataURI, false)
 	if err != nil {
 		return nil, err
 	}
 	if bucket == "" && !filepath.IsAbs(req.SourceMetadataURI) {
 		return nil, merr.WrapErrParameterInvalidMsg("snapshot metadata URI must be an absolute path or remote URI")
 	}
-	root, ok := DeriveSnapshotRootPath(req.SourceMetadataURI)
+	root, ok := deriveSnapshotRootPath(req.SourceMetadataURI)
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("snapshot metadata URI requires a snapshot root")
 	}
-	resolved, err := resolveSnapshotTarget(target, req.TargetRoot)
+	targetIO, err := resolveSnapshotTarget(target, req.TargetRoot)
 	if err != nil {
 		return nil, err
 	}
-	if (bucket == "") != (resolved.ForeignBucket == "") {
+	if (bucket == "") != (targetIO.bucket == "") {
 		return nil, merr.WrapErrParameterInvalidMsg("snapshot source and target must both use remote URIs or both use local paths")
 	}
-	sourceCM := &chunkManagerAdapter{reader: source, bucket: bucket, root: root}
-	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.SourceMetadataURI, false)
+	sourceIO := &objectStoreIO{reader: source, bucket: bucket, root: root}
+	snapshot, err := newSnapshotReader(sourceIO).readSnapshot(ctx, req.SourceMetadataURI, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateSnapshotMetadataLocation(req.SourceMetadataURI, snapshot.SnapshotInfo); err != nil {
+	if err := validateSnapshotMetadataLocation(req.SourceMetadataURI, snapshot.SnapshotInfo); err != nil {
 		return nil, err
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
-	var ranges []rangeResult
+	var ranges []RangeCopyResult
 	if count := int64(len(snapshot.ManifestPaths)); count > 0 {
-		result, err := copyRange(ctx, copyRangeRequest{
+		result, err := copyRange(ctx, copyRangeInternalRequest{
 			snapshot:   snapshot,
-			sourceCM:   sourceCM,
-			resolved:   resolved,
+			sourceIO:   sourceIO,
+			targetIO:   targetIO,
 			targetRoot: req.TargetRoot,
-			segRange:   segmentRange{End: count},
+			start:      0,
+			end:        count,
 			permits:    make(chan struct{}, options.Concurrency),
 			readManifest: func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
-				return readManifestBytes(ctx, sourceCM, bucket, descriptor)
+				return readManifestBytes(ctx, sourceIO, bucket, descriptor)
 			},
 		})
 		if err != nil {
@@ -126,39 +165,109 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 		}
 		ranges = append(ranges, *result)
 	}
-	prepared, err := prepareRanges(ctx, snapshot, sourceCM.RootPath(), bucket, req.TargetRoot, resolved, ranges)
+	prepared, err := prepareRanges(ctx, snapshot, sourceIO.root, bucket, req.TargetRoot, targetIO, ranges)
 	if err != nil {
 		return nil, err
 	}
-	return publishSnapshot(ctx, resolved, *prepared)
+	return publishSnapshot(ctx, targetIO, *prepared)
 }
 
-func resolveSnapshotTarget(target objectstore.ObjectStore, targetRoot string) (*ResolvedForeignStorage, error) {
+// CopySegmentRange copies one segment range [SegmentStart, SegmentEnd) for a
+// distributed export worker and returns scalar completion statistics.
+func CopySegmentRange(ctx context.Context, req RangeCopyRequest) (*RangeCopyResult, error) {
+	if req.Source == nil {
+		return nil, merr.WrapErrParameterMissingMsg("source reader is required")
+	}
+	if req.Target == nil {
+		return nil, merr.WrapErrParameterMissingMsg("target store is required")
+	}
+	sourceIO := &objectStoreIO{reader: req.Source, bucket: req.SourceBucket, root: req.SourceRoot}
+	targetIO := &objectStoreIO{
+		reader: req.Target,
+		store:  req.Target,
+		bucket: req.TargetBucket,
+		root:   strings.TrimSuffix(normalizeSnapshotObjectPath(req.TargetRoot), "/"),
+	}
+	snapshot, err := newSnapshotReader(sourceIO).readSnapshot(ctx, req.SourceMetadataPath, false)
+	if err != nil {
+		return nil, err
+	}
+	if req.ExpectedSnapshotID > 0 && snapshot.SnapshotInfo.GetId() != req.ExpectedSnapshotID ||
+		req.ExpectedCollectionID > 0 && snapshot.SnapshotInfo.GetCollectionId() != req.ExpectedCollectionID {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
+	}
+	readManifest := req.ReadManifest
+	if readManifest == nil {
+		readManifest = func(ctx context.Context, descriptor string) (*format.NativeManifestFiles, error) {
+			return readManifestBytes(ctx, sourceIO, req.SourceBucket, descriptor)
+		}
+	}
+	return copyRange(ctx, copyRangeInternalRequest{
+		snapshot:     snapshot,
+		sourceIO:     sourceIO,
+		targetIO:     targetIO,
+		targetRoot:   req.TargetRoot,
+		start:        req.SegmentStart,
+		end:          req.SegmentEnd,
+		permits:      req.Permits,
+		readManifest: readManifest,
+		progress:     req.Progress,
+	})
+}
+
+// PrepareSegmentRanges validates complete shard range results and writes staged
+// self-contained snapshot metadata without publishing the final metadata object.
+func PrepareSegmentRanges(ctx context.Context, req PrepareRangesRequest) (*PreparedExport, error) {
+	if req.Source == nil {
+		return nil, merr.WrapErrParameterMissingMsg("source reader is required")
+	}
+	if req.Target == nil {
+		return nil, merr.WrapErrParameterMissingMsg("target store is required")
+	}
+	sourceIO := &objectStoreIO{reader: req.Source, bucket: req.SourceBucket, root: req.SourceRoot}
+	targetIO := &objectStoreIO{
+		reader: req.Target,
+		store:  req.Target,
+		bucket: req.TargetBucket,
+		root:   strings.TrimSuffix(normalizeSnapshotObjectPath(req.TargetRoot), "/"),
+	}
+	snapshot, err := newSnapshotReader(sourceIO).readSnapshot(ctx, req.SourceMetadataPath, false)
+	if err != nil {
+		return nil, err
+	}
+	if req.ExpectedSnapshotID > 0 && snapshot.SnapshotInfo.GetId() != req.ExpectedSnapshotID ||
+		req.ExpectedCollectionID > 0 && snapshot.SnapshotInfo.GetCollectionId() != req.ExpectedCollectionID {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity changed")
+	}
+	snapshot.SnapshotInfo.S3Location = req.SourceMetadataPath
+	return prepareRanges(ctx, snapshot, req.SourceRoot, req.SourceBucket, req.TargetRoot, targetIO, req.Ranges)
+}
+
+func resolveSnapshotTarget(target objectstore.ObjectStore, targetRoot string) (*objectStoreIO, error) {
 	if target == nil {
 		return nil, merr.WrapErrParameterMissingMsg("target store is required")
 	}
-	bucket, key, _, err := ParseForeignURI(targetRoot)
+	bucket, key, _, err := format.ParseObjectURI(targetRoot, false)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSuffix(key, "/") == "" {
 		return nil, merr.WrapErrParameterInvalidMsg("target root requires a non-empty path prefix")
 	}
-	if _, err := snapshotTargetObjectURI(targetRoot, GetSnapshotStagingMetadataPath(key)); err != nil {
+	if _, err := snapshotTargetObjectURI(targetRoot, getSnapshotStagingMetadataPath(key)); err != nil {
 		return nil, err
 	}
-	cm := &chunkManagerAdapter{reader: target, store: target, bucket: bucket, root: key}
-	return &ResolvedForeignStorage{ForeignBucket: bucket, ForeignCM: cm, TargetStore: target}, nil
+	return &objectStoreIO{reader: target, store: target, bucket: bucket, root: key}, nil
 }
 
-func publishSnapshot(ctx context.Context, resolved *ResolvedForeignStorage, p publication) (*CopyResult, error) {
+func publishSnapshot(ctx context.Context, targetIO *objectStoreIO, p PreparedExport) (*CopyResult, error) {
 	if p.TotalFiles < 0 || p.TotalBytes < 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("negative publication statistics")
 	}
-	if err := ValidateSnapshotObjectPathForBucket(resolved.ForeignCM, "staging metadata", p.StagingMetadataURI, resolved.ForeignBucket); err != nil {
+	if err := validateSnapshotObjectPathForBucket("staging metadata", p.StagingMetadataURI, targetIO.bucket); err != nil {
 		return nil, err
 	}
-	stagingKey := NormalizeSnapshotObjectPath(p.StagingMetadataURI)
+	stagingKey := normalizeSnapshotObjectPath(p.StagingMetadataURI)
 	staging, err := snapshotTargetObjectURI(p.StagingMetadataURI, stagingKey)
 	if err != nil {
 		return nil, err
@@ -170,74 +279,59 @@ func publishSnapshot(ctx context.Context, resolved *ResolvedForeignStorage, p pu
 	if staging != expected {
 		return nil, merr.WrapErrParameterInvalidMsg("publication URIs must use the same storage location")
 	}
-	_, err = NewSnapshotWriter(resolved.ForeignCM).CommitStagedMetadata(ctx, p.StagingMetadataURI, p.MetadataURI, p.MetadataURI)
+	_, err = newSnapshotWriter(targetIO).commitStagedMetadata(ctx, p.StagingMetadataURI, p.MetadataURI, p.MetadataURI)
 	if err != nil {
 		return nil, err
 	}
 	return &CopyResult{MetadataURI: p.MetadataURI, TotalFiles: p.TotalFiles, TotalBytes: p.TotalBytes}, nil
 }
 
-type chunkManagerAdapter struct {
+type objectStoreIO struct {
 	reader       objectstore.ObjectReader
 	store        objectstore.ObjectStore
 	bucket, root string
 }
 
-func (s *chunkManagerAdapter) RootPath() string   { return s.root }
-func (s *chunkManagerAdapter) BucketName() string { return s.bucket }
-func (s *chunkManagerAdapter) Read(ctx context.Context, key string) ([]byte, error) {
+func (s *objectStoreIO) Read(ctx context.Context, key string) ([]byte, error) {
 	data, err := s.reader.Read(ctx, objectstore.Object{Bucket: s.bucket, Key: key})
 	return data, objectstorage.ToMilvusIoError(key, err)
 }
 
-func (s *chunkManagerAdapter) Write(ctx context.Context, key string, data []byte) error {
+func (s *objectStoreIO) Write(ctx context.Context, key string, data []byte) error {
 	if s.store == nil {
 		return merr.Wrap(merr.ErrServiceUnimplemented, "source store is read-only")
 	}
 	return objectstorage.ToMilvusIoError(key, s.store.Write(ctx, objectstore.Object{Bucket: s.bucket, Key: key}, data))
 }
 
-func (s *chunkManagerAdapter) Remove(context.Context, string) error {
-	return merr.Wrap(merr.ErrServiceUnimplemented, "caller owns snapshot cleanup")
-}
-
-func (s *chunkManagerAdapter) MultiRemove(context.Context, []string) error {
-	return merr.Wrap(merr.ErrServiceUnimplemented, "caller owns snapshot cleanup")
-}
-
-type copyRangeRequest struct {
-	snapshot     *SnapshotData
-	sourceCM     ChunkManager
-	sourceConfig *indexpb.StorageConfig
-	resolved     *ResolvedForeignStorage
+type copyRangeInternalRequest struct {
+	snapshot     *snapshotData
+	sourceIO     *objectStoreIO
+	targetIO     *objectStoreIO
 	targetRoot   string
-	segRange     segmentRange
+	start, end   int64
 	permits      chan struct{}
 	readManifest ManifestReader
 	progress     func(int64, int64, int64)
 }
 
-func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) {
+func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyResult, error) {
 	snapshot := req.snapshot
-	r := req.segRange
-	if r.Start < 0 || r.End <= r.Start || r.End > int64(len(snapshot.ManifestPaths)) {
+	if req.start < 0 || req.end <= req.start || req.end > int64(len(snapshot.ManifestPaths)) {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid snapshot manifest range")
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
-	readManifest := req.readManifest
-	if readManifest == nil {
-		readManifest = nativeManifestReader(req.sourceConfig)
-	}
 	data := *snapshot
-	data.ManifestPaths = snapshot.ManifestPaths[r.Start:r.End]
-	result := &rangeResult{
+	data.ManifestPaths = snapshot.ManifestPaths[req.start:req.end]
+	result := &RangeCopyResult{
 		SourceMetadataURI: snapshot.MetadataPath,
 		SnapshotID:        snapshot.SnapshotInfo.GetId(),
 		CollectionID:      snapshot.SnapshotInfo.GetCollectionId(),
 		TargetRoot:        req.targetRoot,
-		Range:             r,
+		SegmentStart:      req.start,
+		SegmentEnd:        req.end,
 	}
 	var mu sync.Mutex
 	var statsErr error
@@ -263,15 +357,14 @@ func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) 
 			req.progress(result.CopiedFiles, result.CopiedBytes, result.TotalFiles)
 		}
 	}
-	reader := NewSnapshotReader(req.sourceCM, WithManifestReadPermits(req.permits))
-	err := reader.visitSnapshotSegments(ctx, &data, data.oldRoot, data.newRoot, data.shouldRebase, func(ctx context.Context, one *SnapshotData) error {
+	reader := newSnapshotReader(req.sourceIO, req.permits)
+	err := reader.visitSnapshotSegments(ctx, &data, data.oldRoot, data.newRoot, data.shouldRebase, func(ctx context.Context, one *snapshotData) error {
 		segment := one.Segments[0]
 		// The visitor already binds the Avro identity; require its native entry point.
-		if segment.GetStorageVersion() == StorageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
+		if segment.GetStorageVersion() == storageV3 && segment.GetNumOfRows() > 0 && segment.GetManifestPath() == "" {
 			return merr.WrapErrDataIntegrityMsg("snapshot metadata is missing storage manifest for segment %d", segment.GetSegmentId())
 		}
-		bucket := sourceBucket(req.sourceCM, req.sourceConfig)
-		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceCM, req.resolved.ForeignCM, bucket, req.resolved.ForeignBucket, one, req.targetRoot, req.permits, readManifest)
+		items, ids, retired, err := planSnapshotExportFiles(ctx, req.sourceIO, req.targetIO, one, req.targetRoot, req.permits, req.readManifest)
 		if err != nil {
 			return err
 		}
@@ -289,11 +382,11 @@ func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) 
 			}
 			mu.Unlock()
 		}
-		sourceRoot, err := snapshotExportSourceRoot(one, req.sourceCM.RootPath())
+		sourceRoot, err := snapshotExportSourceRoot(one, req.sourceIO.root)
 		if err != nil {
 			return err
 		}
-		if err := copySnapshotExportSegment(ctx, bucket, items, one, sourceRoot, NormalizeSnapshotObjectPath(req.targetRoot), req.resolved, req.permits, update); err != nil {
+		if err := copySnapshotExportSegment(ctx, req.sourceIO.bucket, items, one, sourceRoot, normalizeSnapshotObjectPath(req.targetRoot), req.targetIO, req.permits, update); err != nil {
 			return err
 		}
 		return nil
@@ -323,33 +416,33 @@ func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) 
 
 func prepareRanges(
 	ctx context.Context,
-	snapshot *SnapshotData,
+	snapshot *snapshotData,
 	sourceRoot string,
 	srcBucket string,
 	targetRoot string,
-	resolved *ResolvedForeignStorage,
-	results []rangeResult,
-) (*publication, error) {
+	targetIO *objectStoreIO,
+	results []RangeCopyResult,
+) (*PreparedExport, error) {
 	plan, err := buildSnapshotExportMetadataPlan(snapshot, sourceRoot, targetRoot)
 	if err != nil {
 		return nil, err
 	}
 	// Empty snapshots also need overlap protection; they have no range copy.
-	if srcBucket == resolved.ForeignBucket && NormalizeSnapshotObjectPath(plan.MetadataURI) == NormalizeSnapshotObjectPath(snapshot.MetadataPath) {
+	if srcBucket == targetIO.bucket && normalizeSnapshotObjectPath(plan.MetadataURI) == normalizeSnapshotObjectPath(snapshot.MetadataPath) {
 		return nil, merr.WrapErrParameterInvalidMsg("export metadata would overwrite its source")
 	}
-	ranges := append([]rangeResult(nil), results...)
-	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Range.Start < ranges[j].Range.Start })
+	ranges := append([]RangeCopyResult(nil), results...)
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].SegmentStart < ranges[j].SegmentStart })
 	var next, totalFiles, totalBytes int64
 	for _, r := range ranges {
 		if r.SourceMetadataURI != snapshot.MetadataPath ||
 			r.SnapshotID != snapshot.SnapshotInfo.GetId() ||
 			r.CollectionID != snapshot.SnapshotInfo.GetCollectionId() ||
 			r.TargetRoot != targetRoot ||
-			r.Range.Start != next ||
-			r.Range.End <= next ||
-			r.Range.End > int64(len(snapshot.ManifestPaths)) ||
-			r.TotalFiles < r.Range.End-r.Range.Start ||
+			r.SegmentStart != next ||
+			r.SegmentEnd <= next ||
+			r.SegmentEnd > int64(len(snapshot.ManifestPaths)) ||
+			r.TotalFiles < r.SegmentEnd-r.SegmentStart ||
 			r.CopiedFiles != r.TotalFiles ||
 			r.CopiedBytes < 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("incomplete or conflicting snapshot range result")
@@ -357,7 +450,7 @@ func prepareRanges(
 		if r.CopiedFiles > math.MaxInt64-totalFiles || r.CopiedBytes > math.MaxInt64-totalBytes {
 			return nil, merr.WrapErrDataIntegrityMsg("export statistics overflow")
 		}
-		next = r.Range.End
+		next = r.SegmentEnd
 		totalFiles += r.CopiedFiles
 		totalBytes += r.CopiedBytes
 	}
@@ -395,25 +488,15 @@ func prepareRanges(
 		}
 		exportSnapshot = &copied
 	}
-	if err := prepareSnapshotExportMetadata(ctx, resolved.ForeignCM, exportSnapshot, plan); err != nil {
+	if err := prepareSnapshotExportMetadata(ctx, targetIO, exportSnapshot, plan); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	staging, err := snapshotTargetObjectURI(targetRoot, GetSnapshotStagingMetadataPath(plan.TargetRoot))
+	staging, err := snapshotTargetObjectURI(targetRoot, getSnapshotStagingMetadataPath(plan.TargetRoot))
 	if err != nil {
 		return nil, err
 	}
-	return &publication{StagingMetadataURI: staging, MetadataURI: plan.MetadataURI, TotalFiles: totalFiles, TotalBytes: totalBytes}, nil
-}
-
-func sourceBucket(cm ChunkManager, config *indexpb.StorageConfig) string {
-	if config != nil {
-		return config.GetBucketName()
-	}
-	if source, ok := cm.(bucketChunkManager); ok {
-		return source.BucketName()
-	}
-	return ""
+	return &PreparedExport{StagingMetadataURI: staging, MetadataURI: plan.MetadataURI, TotalFiles: totalFiles, TotalBytes: totalBytes}, nil
 }

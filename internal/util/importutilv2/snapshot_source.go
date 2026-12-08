@@ -23,14 +23,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -61,16 +60,16 @@ func SnapshotPathValidator(options Options, cm storage.ChunkManager) (func(strin
 		return nil, err
 	}
 	uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotSourceURI, options)
-	snapshot := &sharedsnapshot.SnapshotData{Layout: datapb.SnapshotLayout_SnapshotLayoutReferenced}
+	snapshot := &snapshotstorage.SnapshotData{Layout: datapb.SnapshotLayout_SnapshotLayoutReferenced}
 	if layout == "self-contained" {
 		snapshot.Layout = datapb.SnapshotLayout_SnapshotLayoutSelfContained
 	}
 	return func(path string) error {
-		if err := sharedsnapshot.ValidateSnapshotObjectPathForBucket(cm, "snapshot reference", path, ""); err != nil {
+		if err := snapshotstorage.ValidateSnapshotObjectPathForBucket(cm, "snapshot reference", path, ""); err != nil {
 			return err
 		}
-		return sharedsnapshot.ValidateSnapshotImportPaths(uri, snapshot, []sharedsnapshot.SnapshotFileRef{{
-			Path: path, NormalizedPath: sharedsnapshot.NormalizeSnapshotObjectPath(path),
+		return snapshotstorage.ValidateSnapshotImportPaths(uri, snapshot, []snapshotstorage.SnapshotFileRef{{
+			Path: path, NormalizedPath: snapshotstorage.NormalizeSnapshotObjectPath(path),
 		}})
 	}, nil
 }
@@ -85,16 +84,12 @@ func ResolveSnapshotImportStorage(ctx context.Context, cm storage.ChunkManager,
 		return cm, cfg, nil
 	}
 	spec, _ := funcutil.GetAttrByKeyFromRepeatedKV(ExternalSpec, options)
-	resolved, err := snapshotadapter.ResolveSnapshotReadStorage(ctx,
-		snapshotadapter.InstanceConfigFromParamtable(paramtable.Get()), metadataURI, spec)
+	resolved, err := snapshotstorage.ResolveSnapshotReadStorage(ctx,
+		snapshotstorage.InstanceConfigFromParamtable(paramtable.Get()), metadataURI, spec)
 	if err != nil {
 		return nil, nil, merr.Wrap(err, "failed to resolve snapshot import storage")
 	}
-	sourceCM, ok := resolved.ForeignCM.(storage.ChunkManager)
-	if !ok {
-		return nil, nil, merr.WrapErrServiceInternalMsg("snapshot import requires a full chunk manager")
-	}
-	return sourceCM, resolved.ForeignStorageConfig, nil
+	return resolved.ForeignCM, resolved.ForeignStorageConfig, nil
 }
 
 // ValidateSnapshotImportFiles runs on expanded/persisted input, not on the

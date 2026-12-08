@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package snapshotio
+package storage
 
 import (
 	"encoding/json"
@@ -74,7 +74,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 			"restore snapshot metadata URI must be a complete URI with scheme and host",
 		)
 	}
-	foreignRoot, err := deriveForeignRoot(direction, objectKey)
+	foreignRoot, err := DeriveForeignRoot(direction, objectKey)
 	if err != nil {
 		return "", "", "", "", err
 	}

@@ -26,7 +26,6 @@ import (
 
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
-	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -213,7 +212,7 @@ func TestResolveForeignStorageLayer1OverridesBucketRoot(t *testing.T) {
 	resolved, err := ResolveForeignStorage(
 		context.Background(),
 		instanceCfg,
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"s3://foreign-bucket/relocated",
 		"",
 	)
@@ -246,7 +245,7 @@ func TestResolveForeignStorageExportObjectKeyUsesInstanceBucket(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"export-root",
 		"",
 	)
@@ -274,7 +273,7 @@ func TestResolveForeignStorageRestoreDoesNotCreateForeignSourceBucket(t *testing
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"s3://foreign-bucket/root/snapshots/1/metadata/1.json",
 		"",
 	)
@@ -301,7 +300,7 @@ func TestResolveForeignStorageAppliesRawCredentialsFromExternalSpec(t *testing.T
 				CloudProvider:     objectstorage.CloudProviderAWS,
 				Region:            "us-west-2",
 			},
-			snapshotio.DirectionRestore,
+			DirectionRestore,
 			"s3://foreign-bucket/root/snapshots/1/metadata/1.json",
 			`{"extfs":{"cloud_provider":"aws","region":"us-west-2","access_key_id":"foreign-ak","access_key_value":"foreign-sk"}}`,
 		)
@@ -319,7 +318,7 @@ func TestResolveForeignStorageAppliesRawCredentialsFromExternalSpec(t *testing.T
 				UseIAM:        true,
 				CloudProvider: objectstorage.CloudProviderGCPNative,
 			},
-			snapshotio.DirectionRestore,
+			DirectionRestore,
 			"gs://foreign-bucket/root/snapshots/1/metadata/1.json",
 			`{"extfs":{"cloud_provider":"gcpnative","use_iam":"true"}}`,
 		)
@@ -339,7 +338,7 @@ func TestResolveForeignStorageAppliesRawCredentialsFromExternalSpec(t *testing.T
 				SecretAccessKeyID: "old-key",
 				CloudProvider:     objectstorage.CloudProviderAzure,
 			},
-			snapshotio.DirectionRestore,
+			DirectionRestore,
 			"azure://core.windows.net/foreign-container/root/snapshots/1/metadata/1.json",
 			`{"extfs":{"cloud_provider":"azure","access_key_id":"azure-account","access_key_value":"azure-key"}}`,
 		)
@@ -367,7 +366,7 @@ func TestResolveForeignStorageLayer2RestoreCopyClientPreservesSpecCredentialMode
 			CloudProvider:     objectstorage.CloudProviderAWS,
 			Region:            "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"s3://foreign-bucket/root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2","iam_endpoint":"foreign-iam","access_key_id":"foreign-ak","access_key_value":"foreign-sk"}}`,
 	)
@@ -398,7 +397,7 @@ func TestResolveForeignStorageCopySourceAcceptsSourceRoot(t *testing.T) {
 			CloudProvider:     objectstorage.CloudProviderAWS,
 			Region:            "us-west-2",
 		},
-		snapshotio.DirectionCopySource,
+		DirectionCopySource,
 		"s3://foreign-bucket/source-root/files",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2","access_key_id":"foreign-ak","access_key_value":"foreign-sk"}}`,
 	)
@@ -433,7 +432,7 @@ func TestResolveForeignStorageSkipsBucketChecks(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"s3://foreign-bucket/source-root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2","access_key_id":"foreign-ak","access_key_value":"foreign-sk"}}`,
 	)
@@ -455,7 +454,7 @@ func TestResolveForeignStorage_RejectsCrossCloud(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"gs://foreign/root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"gcpnative","region":"us-central1","use_iam":"true"}}`,
 	)
@@ -477,7 +476,7 @@ func TestResolveForeignStorage_RejectsIndependentS3CompatibleEndpoints(t *testin
 			BucketName:    "local",
 			CloudProvider: "minio",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"minio://minio-b.example.com:9000/foreign/root",
 		`{"extfs":{"cloud_provider":"minio","use_iam":"true"}}`,
 	)
@@ -498,7 +497,7 @@ func TestResolveForeignStorageRejectsGCPNativeDifferentCustomEndpoints(t *testin
 			BucketName:    "instance-bucket",
 			CloudProvider: objectstorage.CloudProviderGCPNative,
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"https://gcs-b.example.com/foreign-bucket/root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"gcpnative","use_iam":"true"}}`,
 	)
@@ -517,7 +516,7 @@ func TestResolveForeignStorageRejectsLocalInstanceConfig(t *testing.T) {
 		&objectstorage.Config{
 			RootPath: "/tmp/milvus",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"s3://foreign-bucket/root/manifest.json",
 		"",
 	)
@@ -539,7 +538,7 @@ func TestResolveForeignStorageLayer2RejectsSpecProviderWithoutEndpoint(t *testin
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"s3://foreign-bucket/root/manifest.json",
 		`{"extfs":{"cloud_provider":"aliyun"}}`,
 	)
@@ -561,7 +560,7 @@ func TestResolveForeignStorageLayer2DerivedEndpointSetsUseSSL(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"s3://foreign-bucket/root/manifest.json",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2"}}`,
 	)
@@ -583,7 +582,7 @@ func TestResolveForeignStorageLayer1RejectsDifferentURIFamily(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"gs://foreign-bucket/root/snapshots/1/metadata/1.json",
 		"",
 	)
@@ -605,7 +604,7 @@ func TestResolveForeignStorageLayer2RejectsURISchemeProviderMismatch(t *testing.
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"gs://foreign-bucket/root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2"}}`,
 	)
@@ -626,7 +625,7 @@ func TestResolveForeignStorageLayer1RejectsDifferentURIEndpoint(t *testing.T) {
 			BucketName:    "instance-bucket",
 			CloudProvider: "minio",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"minio://minio-b.example.com:9000/foreign-bucket/root/manifest.json",
 		"",
 	)
@@ -647,7 +646,7 @@ func TestResolveForeignStorageExportRawAKSK(t *testing.T) {
 			CloudProvider: objectstorage.CloudProviderAWS,
 			Region:        "us-west-2",
 		},
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"s3://foreign-bucket/root/manifest.json",
 		`{"extfs":{"cloud_provider":"aws","region":"us-west-2","access_key_id":"foreign-ak","access_key_value":"foreign-sk"}}`,
 	)
@@ -679,7 +678,7 @@ func TestResolveForeignStorageAzureCrossAccountExportWithSourceSAS(t *testing.T)
 	resolved, err := ResolveForeignStorage(
 		context.Background(),
 		azureInstanceCfg(),
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://backup-account.blob.core.windows.net/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key","source_sas_token":"?sv=2024-08-04&sig=abc"}}`,
 	)
@@ -716,7 +715,7 @@ func TestResolveForeignStorageAzureCrossAccountExportWithSourceSASDefaultPort(t 
 	resolved, err := ResolveForeignStorage(
 		context.Background(),
 		instanceCfg,
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://backup-account.blob.core.windows.net/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key","source_sas_token":"sv=2024-08-04&sig=abc"}}`,
 	)
@@ -745,7 +744,7 @@ func TestResolveForeignStorageAzureSameAccountExportDefaultPort(t *testing.T) {
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		instanceCfg,
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://instance-account.blob.core.windows.net/instance-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"instance-account","access_key_value":"instance-key"}}`,
 	)
@@ -768,7 +767,7 @@ func TestResolveForeignStorageAzureCrossAccountSourceSASNonDefaultPort(t *testin
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		instanceCfg,
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://backup-account.blob.core.windows.net/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key","source_sas_token":"sv=2024-08-04&sig=abc"}}`,
 	)
@@ -785,7 +784,7 @@ func TestResolveForeignStorageAzureCrossAccountRestoreWithSourceSAS(t *testing.T
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		azureInstanceCfg(),
-		snapshotio.DirectionRestore,
+		DirectionRestore,
 		"azure://backup-account.blob.core.windows.net/backup-container/root/snapshots/1/metadata/1.json",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key","source_sas_token":"sv=2024-08-04&sig=abc"}}`,
 	)
@@ -837,7 +836,7 @@ func TestResolveForeignStorageAzureCrossAccountRestoreConstructsRealClients(t *t
 		resolved, err := ResolveForeignStorage(
 			context.Background(),
 			instanceCfg,
-			snapshotio.DirectionRestore,
+			DirectionRestore,
 			"azure://backup-account.blob.core.windows.net/backup-container/root/snapshots/1/metadata/1.json",
 			externalSpec,
 		)
@@ -851,7 +850,7 @@ func TestResolveForeignStorageAzureCrossAccountRestoreConstructsRealClients(t *t
 		resolved, err := ResolveForeignStorage(
 			context.Background(),
 			instanceCfg,
-			snapshotio.DirectionCopySource,
+			DirectionCopySource,
 			"azure://backup-account.blob.core.windows.net/backup-container/root",
 			externalSpec,
 		)
@@ -871,7 +870,7 @@ func TestResolveForeignStorageAzureCrossAccountWithoutSASRejected(t *testing.T) 
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		azureInstanceCfg(),
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://backup-account.blob.core.windows.net/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key"}}`,
 	)
@@ -889,7 +888,7 @@ func TestResolveForeignStorageAzureSameAccountWithSASRejected(t *testing.T) {
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		azureInstanceCfg(),
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://instance-account.blob.core.windows.net/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"instance-account","access_key_value":"backup-key","source_sas_token":"sv=2024-08-04&sig=abc"}}`,
 	)
@@ -907,7 +906,7 @@ func TestResolveForeignStorageAzureCrossCloudSASRejected(t *testing.T) {
 	_, err := ResolveForeignStorage(
 		context.Background(),
 		azureInstanceCfg(),
-		snapshotio.DirectionExport,
+		DirectionExport,
 		"azure://backup-account.blob.core.chinacloudapi.cn/backup-container/export-root",
 		`{"extfs":{"cloud_provider":"azure","access_key_id":"backup-account","access_key_value":"backup-key","source_sas_token":"sv=2024-08-04&sig=abc"}}`,
 	)

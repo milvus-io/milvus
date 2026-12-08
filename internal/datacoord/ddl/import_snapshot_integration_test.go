@@ -31,14 +31,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	streamingutil "github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -50,18 +49,18 @@ func TestPrepareSnapshotImportMetadataOnly(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
 	uri := "s3://source/root/snapshots/1/metadata/2.json"
-	instance := mockey.Mock(snapshotadapter.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
 	physical := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(nil, merr.ErrIoKeyNotFound).Build()
 	defer physical.UnPatch()
-	validation := mockey.Mock(sharedsnapshot.ValidateExternalSnapshotDataFiles).Return(merr.ErrIoKeyNotFound).Build()
+	validation := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).Return(merr.ErrIoKeyNotFound).Build()
 	defer validation.UnPatch()
 	for _, layout := range []datapb.SnapshotLayout{datapb.SnapshotLayout_SnapshotLayoutReferenced, datapb.SnapshotLayout_SnapshotLayoutSelfContained} {
 		for _, count := range []int{400, 1024} {
 			t.Run(fmt.Sprintf("%s/%d", layout, count), func(t *testing.T) {
 				snapshot := bulkimport.SnapshotImportTestData(layout)
 				metadata := &datapb.SnapshotMetadata{
-					FormatVersion: int32(sharedsnapshot.SnapshotFormatVersion),
+					FormatVersion: int32(snapshotstorage.SnapshotFormatVersion),
 					SnapshotInfo:  snapshot.SnapshotInfo, Collection: snapshot.Collection, Layout: layout,
 				}
 				metadata.SnapshotInfo.S3Location = uri

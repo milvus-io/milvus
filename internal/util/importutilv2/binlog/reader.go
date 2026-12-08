@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
@@ -39,7 +40,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -409,7 +409,7 @@ func (r *reader) initStorageV3Manifest(manifestPath string, tsStart, tsEnd uint6
 			if err := r.validatePath(path); err != nil {
 				return err
 			}
-			deltaPaths[i] = sharedsnapshot.NormalizeSnapshotObjectPath(path)
+			deltaPaths[i] = snapshotstorage.NormalizeSnapshotObjectPath(path)
 		}
 	}
 	rr, err := storage.NewManifestRecordReader(r.ctx, manifestPath, r.schema, rwOptions...)
@@ -460,7 +460,7 @@ func (r *reader) collectStorageV3Files(manifestPath string) error {
 				return err
 			}
 		}
-		files[sharedsnapshot.NormalizeSnapshotObjectPath(fragment.FilePath)] = struct{}{}
+		files[snapshotstorage.NormalizeSnapshotObjectPath(fragment.FilePath)] = struct{}{}
 	}
 	textFields := typeutil.NewSet[int64]()
 	for _, field := range r.schema.GetFields() {
@@ -490,7 +490,7 @@ func (r *reader) collectStorageV3Files(manifestPath string) error {
 			}
 			// Positive manifest-reported sizes bypass Size() object lookups.
 			// Check these too, even if all rows referencing the LOB are deleted.
-			exists, err := r.cm.Exist(r.ctx, sharedsnapshot.NormalizeSnapshotObjectPath(lobFile.Path))
+			exists, err := r.cm.Exist(r.ctx, snapshotstorage.NormalizeSnapshotObjectPath(lobFile.Path))
 			if err != nil {
 				return merr.Wrap(err, "failed to check snapshot LOB")
 			}
@@ -516,7 +516,7 @@ func (r *reader) collectStorageV3Files(manifestPath string) error {
 			r.storageV3LobSize += lobFile.FileSizeBytes
 			continue
 		}
-		files[sharedsnapshot.NormalizeSnapshotObjectPath(lobFile.Path)] = struct{}{}
+		files[snapshotstorage.NormalizeSnapshotObjectPath(lobFile.Path)] = struct{}{}
 	}
 	r.storageV3Files = lo.Keys(files)
 	return nil
@@ -877,7 +877,7 @@ func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, bu
 				return "", err
 			}
 		}
-		path := sharedsnapshot.NormalizeSnapshotObjectPath(log.GetLogPath())
+		path := snapshotstorage.NormalizeSnapshotObjectPath(log.GetLogPath())
 		// Include string headers, retained slice entries and reader path copies.
 		if err := charge(int64(len(path)) + 64); err != nil {
 			return "", err

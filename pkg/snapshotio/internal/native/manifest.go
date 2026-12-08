@@ -25,9 +25,8 @@ import (
 	"path"
 	"unsafe"
 
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -36,33 +35,16 @@ import (
 // deciding destination layout. All Go values outlive the native manifest handle.
 type ManifestFiles = format.NativeManifestFiles
 
-// ReadManifestFiles opens exactly the recorded revision once and releases its
-// native handle before returning. Version zero has no physical manifest object.
-func ReadManifestFiles(manifestPath string, config *indexpb.StorageConfig) (*ManifestFiles, error) {
-	base, version, err := UnmarshalManifestPath(manifestPath)
-	if err != nil {
-		return nil, err
+func handleResult(result C.LoonFFIResult) error {
+	defer C.loon_ffi_free_result(&result)
+	if C.loon_ffi_is_success(&result) != 0 {
+		return nil
 	}
-	if base == "" || version < 0 {
-		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
+	message := C.GoString(C.loon_ffi_get_errmsg(&result))
+	if C.loon_ffi_is_retryable_errcode(result.err_code) != 0 {
+		return merr.Wrapf(objectstorage.ErrLoonTransient, "manifest operation failed (code=%d): %s", int(result.err_code), message)
 	}
-	if version == 0 {
-		return &ManifestFiles{}, nil
-	}
-	manifest, err := GetManifestHandle(manifestPath, config)
-	if err != nil {
-		return nil, err
-	}
-	if manifest == nil {
-		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
-	}
-	defer C.loon_manifest_destroy(manifest)
-	files, err := inventory(manifestPath, manifest)
-	if err != nil {
-		return nil, err
-	}
-	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
-	return files, nil
+	return merr.Wrapf(objectstorage.ErrLoonPermanent, "manifest operation failed (code=%d): %s", int(result.err_code), message)
 }
 
 // ProjectManifestFiles projects a borrowed, non-nil LoonManifest from the same

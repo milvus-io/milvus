@@ -30,7 +30,7 @@ func NewObjectStore(cm ChunkManager) objectstore.ObjectStore { return &chunkObje
 type chunkObjectStore struct{ cm ChunkManager }
 
 func (s *chunkObjectStore) forObject(object objectstore.Object) ChunkManager {
-	if remote, ok := s.cm.(*RemoteChunkManager); ok {
+	if remote, ok := s.cm.(*RemoteChunkManager); ok && object.Bucket != "" {
 		scoped := *remote
 		scoped.bucketName = object.Bucket
 		return &scoped

@@ -356,7 +356,8 @@ Key implementation entry points:
 
 - `internal/datacoord/snapshot/export_{manager,meta,checker,inspector,task,shards}.go`
 - `internal/datanode/snapshot_export.go`
-- `pkg/snapshotio/{snapshot_copy,snapshot_export_shards,snapshot_export_files,file_copy}.go`
+- `internal/snapshotio/storage/{snapshot_copy,snapshot_export_shards}.go`
+- `pkg/snapshotio/{snapshot_pipeline,snapshot_export,snapshot_export_files,file_copy}.go`
 - `internal/datanode/importv2/{task_copy_segment,copy_segment_utils}.go`
 - `internal/datacoord/copysegment/{task,job}.go`
 

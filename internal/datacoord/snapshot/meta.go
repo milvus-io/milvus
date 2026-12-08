@@ -16,13 +16,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
-	snapshotadapter "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -289,11 +288,11 @@ type SnapshotMeta struct {
 	reader       *snapshotstorage.SnapshotReader // Reads complete snapshot data from S3
 	writer       *snapshotstorage.SnapshotWriter // Writes complete snapshot data to S3
 
-	readManifestIndexes snapshotadapter.ManifestIndexReader
+	readManifestIndexes snapshotstorage.ManifestIndexReader
 }
 
 // SetManifestIndexReader installs the coordinator's shared reader before serving requests.
-func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotadapter.ManifestIndexReader) {
+func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestIndexReader) {
 	sm.readManifestIndexes = read
 }
 
@@ -1003,7 +1002,7 @@ func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64
 	snapshotData.SnapshotInfo.S3Location = snapshotInfo.S3Location
 
 	if includeSegments && snapshotData.IndexFilesFromManifest {
-		if err := snapshotadapter.ResolveSnapshotIndexFiles(ctx, snapshotData, meta.CreateStorageConfig(), sm.readManifestIndexes); err != nil {
+		if err := snapshotstorage.ResolveSnapshotIndexFiles(ctx, snapshotData, meta.CreateStorageConfig(), sm.readManifestIndexes); err != nil {
 			return nil, err
 		}
 	}
@@ -1012,7 +1011,7 @@ func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64
 
 func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 	ctx context.Context,
-	cm snapshotstorage.ChunkManager,
+	cm storage.ChunkManager,
 	snapshotS3Location string,
 	includeSegments bool,
 ) (*snapshotstorage.SnapshotData, error) {
@@ -1038,7 +1037,7 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 
 func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 	ctx context.Context,
-	cm snapshotstorage.ChunkManager,
+	cm storage.ChunkManager,
 	storageConfig *indexpb.StorageConfig,
 	snapshotS3Location string,
 	includeSegments bool,
@@ -1048,7 +1047,7 @@ func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 		return nil, err
 	}
 	if includeSegments {
-		if err := snapshotadapter.ResolveSnapshotIndexFiles(ctx, snapshotData, storageConfig, sm.readManifestIndexes); err != nil {
+		if err := snapshotstorage.ResolveSnapshotIndexFiles(ctx, snapshotData, storageConfig, sm.readManifestIndexes); err != nil {
 			return nil, err
 		}
 		if err := snapshotstorage.ValidateExternalSnapshotDataFiles(

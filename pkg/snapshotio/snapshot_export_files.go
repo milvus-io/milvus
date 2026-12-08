@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -32,7 +31,7 @@ import (
 // For summary-mode snapshots (IndexFilesFromManifest), it reuses the single
 // pinned manifest read to resolve deferred indexes and returns the BuildIDs
 // accounted for by these segments.
-func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *SnapshotData,
+func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	sourceRoot, targetRoot, sourceBucket string, permits chan struct{}, readManifest ManifestReader,
 ) ([]SnapshotFileRef, []int64, []int64, error) {
 	if permits != nil && cap(permits) == 0 {
@@ -83,8 +82,8 @@ func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *Sna
 		one := *snapshot
 		one.Segments = []*datapb.SegmentDescription{segment}
 		if snapshot.IndexFilesFromManifest {
-			var readIndexes ManifestIndexReader
-			if segment.GetStorageVersion() >= StorageV3 && segInventory.Manifest != nil {
+			var readIndexes manifestIndexReader
+			if segment.GetStorageVersion() >= storageV3 && segInventory.Manifest != nil {
 				readIndexes = func(context.Context, string) ([]storagev2.ManifestIndexInfo, error) {
 					return segInventory.Manifest.Indexes, nil
 				}
@@ -119,11 +118,11 @@ func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *Sna
 		}
 		// Validate original URI ownership before aliases can be deduplicated.
 		for _, ref := range segInventory.Files {
-			if err := ValidateSnapshotObjectPathForBucket(cm, "export source", ref.Path, sourceBucket); err != nil {
+			if err := validateSnapshotObjectPathForBucket("export source", ref.Path, sourceBucket); err != nil {
 				return err
 			}
 		}
-		if segment.GetStorageVersion() >= StorageV3 {
+		if segment.GetStorageVersion() >= storageV3 {
 			if err := collector.addExportManifestFiles(segment, sourceRoot, targetRoot, segInventory); err != nil {
 				return merr.Wrapf(err, "inventory segment %d", segment.GetSegmentId())
 			}
@@ -150,19 +149,19 @@ func listSnapshotExportFiles(ctx context.Context, cm ChunkManager, snapshot *Sna
 func (c *snapshotFileRefCollector) addExportManifestFiles(segment *datapb.SegmentDescription,
 	sourceRoot, targetRoot string, inventory *SegmentInventory,
 ) error {
-	base, _, err := native.UnmarshalManifestPath(segment.GetManifestPath())
+	base, _, err := unmarshalManifestPath(segment.GetManifestPath())
 	if err != nil {
 		return merr.Wrap(err, "parse export manifest descriptor")
 	}
 	files := inventory.Manifest
-	base = NormalizeSnapshotObjectPath(base)
+	base = normalizeSnapshotObjectPath(base)
 	destinationBase := exportedSnapshotPath(sourceRoot, base, targetRoot)
 	c.add(SnapshotFileRef{Path: base, Type: SnapshotFileTypeStorageV3ManifestRoot, SegmentID: segment.GetSegmentId()})
 	add := func(file string, kind SnapshotFileType) error {
 		if err := validateSnapshotPathReference(file); err != nil {
 			return err
 		}
-		normalized := NormalizeSnapshotObjectPath(file)
+		normalized := normalizeSnapshotObjectPath(file)
 		destination := exportedSnapshotPath(sourceRoot, normalized, targetRoot)
 		// Copying the manifest unchanged must preserve each resolved relative
 		// reference, even when it walks out to partition LOBs or legacy indexes.

@@ -19,26 +19,72 @@ package snapshotio
 import (
 	"net/url"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type bucketChunkManager interface {
-	BucketName() string
+func hasURITransportScheme(raw string) bool {
+	return strings.Contains(raw, "://")
 }
 
-// NormalizeSnapshotObjectPath converts snapshot URIs to chunk-manager object
-// keys so validation and copy code can compare URI and object-key references.
-func NormalizeSnapshotObjectPath(objectPath string) string {
+func canonicalForeignScheme(scheme string) string {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "s3", "s3a", "s3n":
+		return "s3"
+	case "gs", "gcs":
+		return "gs"
+	case "minio":
+		return "minio"
+	case "azure", "az", "abfs", "abfss", "wasb", "wasbs":
+		return "azure"
+	default:
+		return strings.ToLower(strings.TrimSpace(scheme))
+	}
+}
+
+func normalizeSnapshotObjectPath(objectPath string) string {
 	if hasURITransportScheme(objectPath) {
-		if _, key, _, err := ParseForeignURI(objectPath); err == nil {
+		if _, key, _, err := format.ParseObjectURI(objectPath, false); err == nil {
 			return key
 		}
 	}
 	return objectPath
+}
+
+// snapshotTargetObjectURI retains the target's transport and authority. Storage
+// clients and credentials belong to the caller, not the URI builder.
+func snapshotTargetObjectURI(target, key string) (string, error) {
+	bucket, root, endpoint, err := format.ParseObjectURI(target, true)
+	if err != nil {
+		return "", err
+	}
+	if err := format.ValidateObjectKey(key); err != nil {
+		return "", err
+	}
+	if bucket == "" {
+		// Preserve the existing absolute-path contract for local adapters.
+		if !filepath.IsAbs(target) {
+			return "", merr.WrapErrParameterInvalidMsg("target requires a complete URI or absolute local path")
+		}
+		return key, nil
+	}
+	u, _ := url.Parse(target) // Already validated by format.ParseObjectURI.
+	prefix := "/"
+	if endpoint != "" {
+		prefix += bucket + "/"
+	}
+	// Reject noncanonical roots rather than silently writing to a different prefix.
+	if strings.TrimSuffix(u.Path, "/") != strings.TrimSuffix(prefix+root, "/") {
+		return "", merr.WrapErrParameterInvalidMsg("target URI must not contain repeated path separators")
+	}
+	u.Path = prefix + key
+	u.RawPath = ""
+	return u.String(), nil
 }
 
 func validateSnapshotObjectPathShape(fieldName string, objectPath string) (string, error) {
@@ -46,7 +92,7 @@ func validateSnapshotObjectPathShape(fieldName string, objectPath string) (strin
 		return "", merr.WrapErrParameterMissingMsg("%s is required", fieldName)
 	}
 	if !hasURITransportScheme(objectPath) {
-		if err := validateRawObjectKey(objectPath); err != nil {
+		if err := format.ValidateObjectKey(objectPath); err != nil {
 			return "", merr.WrapErrParameterInvalidErr(err, "%s is invalid", fieldName)
 		}
 		return "", nil
@@ -64,14 +110,14 @@ func validateSnapshotObjectPathShape(fieldName string, objectPath string) (strin
 	if parsed.Host == "" {
 		return "", merr.WrapErrParameterInvalidMsg("%s URI must include a bucket or endpoint host", fieldName)
 	}
-	bucket, _, _, err := ParseForeignURI(objectPath)
+	bucket, _, _, err := format.ParseObjectURI(objectPath, false)
 	if err != nil {
 		return "", merr.WrapErrParameterInvalidErr(err, "%s is invalid", fieldName)
 	}
 	return bucket, nil
 }
 
-func ValidateSnapshotObjectPathForBucket(cm ChunkManager, fieldName string, objectPath string, expectedBucket string) error {
+func validateSnapshotObjectPathForBucket(fieldName string, objectPath string, expectedBucket string) error {
 	actualBucket, err := validateSnapshotObjectPathShape(fieldName, objectPath)
 	if err != nil {
 		return err
@@ -80,19 +126,14 @@ func ValidateSnapshotObjectPathForBucket(cm ChunkManager, fieldName string, obje
 		return nil
 	}
 	bucket := strings.TrimSpace(expectedBucket)
-	if bucket == "" {
-		if bucketCM, ok := cm.(bucketChunkManager); ok {
-			bucket = bucketCM.BucketName()
-		}
-	}
 	if bucket != "" && actualBucket != bucket {
 		return merr.WrapErrParameterInvalidMsg("%s bucket %q does not match configured bucket %q", fieldName, actualBucket, bucket)
 	}
 	return nil
 }
 
-// RedactSnapshotObjectPath removes embedded URI credentials before logging.
-func RedactSnapshotObjectPath(objectPath string) string {
+// redactSnapshotObjectPath removes embedded URI credentials before logging.
+func redactSnapshotObjectPath(objectPath string) string {
 	if !hasURITransportScheme(objectPath) {
 		return objectPath
 	}
@@ -109,26 +150,24 @@ func RedactSnapshotObjectPath(objectPath string) string {
 	return parsed.String()
 }
 
-// normalizeSnapshotPathReference rejects credential-bearing URI forms and
-// converts complete URIs to object keys while preserving local and relative paths.
 func normalizeSnapshotPathReference(filePath string) (string, error) {
 	if filePath == "" {
 		return "", nil
 	}
 	if !hasURITransportScheme(filePath) {
-		if err := validateRawObjectKey(filePath); err != nil {
+		if err := format.ValidateObjectKey(filePath); err != nil {
 			return "", merr.WrapErrDataIntegrityMsg(
 				"invalid snapshot object path %q",
-				RedactSnapshotObjectPath(filePath),
+				redactSnapshotObjectPath(filePath),
 			)
 		}
 		return filePath, nil
 	}
-	_, objectKey, _, err := ParseForeignURI(filePath)
+	_, objectKey, _, err := format.ParseObjectURI(filePath, false)
 	if err != nil {
 		return "", merr.WrapErrDataIntegrityMsg(
 			"invalid snapshot object path %q",
-			RedactSnapshotObjectPath(filePath),
+			redactSnapshotObjectPath(filePath),
 		)
 	}
 	return objectKey, nil
@@ -145,16 +184,16 @@ func parseSnapshotURIIdentity(objectPath string) (snapshotURIIdentity, bool, err
 	if !hasURITransportScheme(objectPath) {
 		return snapshotURIIdentity{}, false, nil
 	}
-	bucket, _, endpoint, err := ParseForeignURI(objectPath)
+	bucket, _, endpoint, err := format.ParseObjectURI(objectPath, false)
 	if err != nil {
 		return snapshotURIIdentity{}, false, merr.WrapErrDataIntegrityMsg(
 			"invalid snapshot object path %q",
-			RedactSnapshotObjectPath(objectPath),
+			redactSnapshotObjectPath(objectPath),
 		)
 	}
 	scheme, _, _ := strings.Cut(objectPath, "://")
 	return snapshotURIIdentity{
-		scheme:   CanonicalForeignScheme(scheme),
+		scheme:   canonicalForeignScheme(scheme),
 		bucket:   bucket,
 		endpoint: strings.ToLower(endpoint),
 	}, true, nil
@@ -170,24 +209,21 @@ func validateSnapshotURIIdentity(source snapshotURIIdentity, objectPath string) 
 	}
 	return merr.WrapErrDataIntegrityMsg(
 		"snapshot object URI %q does not match metadata source storage",
-		RedactSnapshotObjectPath(objectPath),
+		redactSnapshotObjectPath(objectPath),
 	)
 }
 
-func ValidateSelfContainedSnapshotMetadata(
+func validateSelfContainedSnapshotMetadata(
 	metadataFilePath string,
 	metadata *datapb.SnapshotMetadata,
 	segments []*datapb.SegmentDescription,
 ) error {
-	// Exported bundles must be closed over their bundle root. A malicious or
-	// malformed metadata file must not be able to make restore read files from
-	// outside the relocated snapshot bundle.
-	root, found := DeriveSnapshotRootPath(metadataFilePath)
+	root, found := deriveSnapshotRootPath(metadataFilePath)
 	if !found {
 		return merr.WrapErrDataIntegrityMsg("cannot derive snapshot root from metadata path %q", metadataFilePath)
 	}
-	root = NormalizeSnapshotObjectPath(root)
-	dataRoot := path.Join(root, ExportedSnapshotFilesPath)
+	root = normalizeSnapshotObjectPath(root)
+	dataRoot := path.Join(root, exportedSnapshotFilesPath)
 
 	checkPathUnderRoot := func(filePath, allowedRoot, rootName string) error {
 		if filePath == "" {
@@ -202,7 +238,7 @@ func ValidateSelfContainedSnapshotMetadata(
 		}
 		return merr.WrapErrDataIntegrityMsg(
 			"path %q is outside %s %q",
-			RedactSnapshotObjectPath(filePath),
+			redactSnapshotObjectPath(filePath),
 			rootName,
 			allowedRoot,
 		)
@@ -225,10 +261,9 @@ func ValidateSelfContainedSnapshotMetadata(
 	return nil
 }
 
-// ValidateExternalSnapshotPaths keeps manifests and data inside the source root.
-func ValidateExternalSnapshotPaths(
+func validateExternalSnapshotPaths(
 	metadataFilePath string,
-	snapshot *SnapshotData,
+	snapshot *snapshotData,
 	refs []SnapshotFileRef,
 ) error {
 	if snapshot == nil {
@@ -238,14 +273,14 @@ func ValidateExternalSnapshotPaths(
 	if err != nil {
 		return err
 	}
-	root, found := DeriveSnapshotRootPath(metadataFilePath)
+	root, found := deriveSnapshotRootPath(metadataFilePath)
 	if !found {
 		return merr.WrapErrDataIntegrityMsg("cannot derive snapshot root from metadata path")
 	}
-	root = NormalizeSnapshotObjectPath(root)
+	root = normalizeSnapshotObjectPath(root)
 	dataRoot := root
 	if snapshot.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		dataRoot = path.Join(root, ExportedSnapshotFilesPath)
+		dataRoot = path.Join(root, exportedSnapshotFilesPath)
 	}
 	for _, manifestPath := range snapshot.ManifestPaths {
 		if completeSourceURI {
@@ -260,7 +295,7 @@ func ValidateExternalSnapshotPaths(
 		if !isSnapshotPathUnderRoot(normalized, root) {
 			return merr.WrapErrDataIntegrityMsg(
 				"snapshot manifest path %q is outside source root %q",
-				RedactSnapshotObjectPath(manifestPath),
+				redactSnapshotObjectPath(manifestPath),
 				root,
 			)
 		}
@@ -274,7 +309,7 @@ func ValidateExternalSnapshotPaths(
 		if !isSnapshotPathUnderRoot(ref.NormalizedPath, dataRoot) {
 			return merr.WrapErrDataIntegrityMsg(
 				"snapshot data path %q is outside source root %q",
-				RedactSnapshotObjectPath(ref.Path),
+				redactSnapshotObjectPath(ref.Path),
 				dataRoot,
 			)
 		}
@@ -282,52 +317,14 @@ func ValidateExternalSnapshotPaths(
 	return nil
 }
 
-// ValidateSnapshotImportPaths enforces snapshot root confinement and, when
-// snapshot-source Import addresses metadata by a bucket-relative object key,
-// rejects internal references carrying any URI transport scheme so bare-key
-// imports remain cluster-neutral and cannot strip cross-storage URIs onto the
-// instance bucket.
-func ValidateSnapshotImportPaths(
-	metadataFilePath string,
-	snapshot *SnapshotData,
-	refs []SnapshotFileRef,
-) error {
-	if err := ValidateExternalSnapshotPaths(metadataFilePath, snapshot, refs); err != nil {
-		return err
-	}
-	if hasURITransportScheme(metadataFilePath) {
-		return nil
-	}
-	for _, manifestPath := range snapshot.ManifestPaths {
-		if hasURITransportScheme(manifestPath) {
-			return merr.WrapErrDataIntegrityMsg(
-				"snapshot object URI %q does not match metadata source storage",
-				RedactSnapshotObjectPath(manifestPath),
-			)
-		}
-	}
-	for _, ref := range refs {
-		if hasURITransportScheme(ref.Path) {
-			return merr.WrapErrDataIntegrityMsg(
-				"snapshot object URI %q does not match metadata source storage",
-				RedactSnapshotObjectPath(ref.Path),
-			)
-		}
-	}
-	return nil
-}
-
-// DeriveSnapshotRootPath returns the bundle root before the terminal
-// snapshots/{collectionID}/metadata/{snapshotID}.json anchor. An empty root
-// with found=true represents a bundle at the bucket root.
-func DeriveSnapshotRootPath(snapshotS3Location string) (root string, found bool) {
+func deriveSnapshotRootPath(snapshotS3Location string) (root string, found bool) {
 	locationPath := snapshotS3Location
 	if hasURITransportScheme(snapshotS3Location) {
 		parsed, err := url.Parse(snapshotS3Location)
 		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 			return "", false
 		}
-		if _, objectKey, _, parseErr := ParseForeignURI(snapshotS3Location); parseErr == nil {
+		if _, objectKey, _, parseErr := format.ParseObjectURI(snapshotS3Location, false); parseErr == nil {
 			locationPath = objectKey
 		} else {
 			locationPath = strings.TrimPrefix(parsed.Path, "/")
@@ -339,18 +336,16 @@ func DeriveSnapshotRootPath(snapshotS3Location string) (root string, found bool)
 		return "", false
 	}
 
-	root, _, _, found = deriveSnapshotBundleAnchor(cleanLocation)
+	root, _, _, found = format.SnapshotBundleAnchor(cleanLocation)
 	return root, found
 }
 
-// ValidateSnapshotMetadataLocation verifies that an external metadata URI uses
-// the canonical terminal anchor and agrees with the IDs declared in metadata.
-func ValidateSnapshotMetadataLocation(metadataFilePath string, snapshotInfo *datapb.SnapshotInfo) error {
+func validateSnapshotMetadataLocation(metadataFilePath string, snapshotInfo *datapb.SnapshotInfo) error {
 	normalizedPath, err := normalizeSnapshotPathReference(metadataFilePath)
 	if err != nil {
 		return err
 	}
-	_, collectionID, snapshotID, found := deriveSnapshotBundleAnchor(normalizedPath)
+	_, collectionID, snapshotID, found := format.SnapshotBundleAnchor(normalizedPath)
 	if !found {
 		return merr.WrapErrDataIntegrityMsg(
 			"snapshot metadata path must end with snapshots/{collectionID}/metadata/{snapshotID}.json",
@@ -404,12 +399,10 @@ func checkManifestPath(manifestPath string, checkPath func(string) error) error 
 	if manifestPath == "" {
 		return nil
 	}
-	// StorageV2 stores a plain object path, while StorageV3 packs its base path
-	// and version in JSON.
 	if !strings.HasPrefix(strings.TrimSpace(manifestPath), "{") {
 		return checkPath(manifestPath)
 	}
-	basePath, _, err := native.UnmarshalManifestPath(manifestPath)
+	basePath, _, err := unmarshalManifestPath(manifestPath)
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "failed to parse manifest path")
 	}
@@ -449,9 +442,7 @@ func checkSegmentSnapshotPaths(
 		}
 	}
 	manifestOwnedPathCheck := checkPath
-	if segment.GetStorageVersion() >= StorageV3 {
-		// StorageV3 text/JSON PB paths are placeholders. Validate URI safety, but
-		// do not require them to remain under the self-contained bundle root.
+	if segment.GetStorageVersion() >= storageV3 {
 		manifestOwnedPathCheck = checkManifestOwnedPath
 	}
 	for _, textIndex := range segment.GetTextIndexFiles() {
@@ -474,6 +465,112 @@ func checkSegmentSnapshotPaths(
 func checkFieldBinlogs(fieldBinlog *datapb.FieldBinlog, checkPath func(string) error) error {
 	for _, binlog := range fieldBinlog.GetBinlogs() {
 		if err := checkPath(binlog.GetLogPath()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type snapshotRootRebaser struct {
+	oldRoot      string
+	newRoot      string
+	sourceURI    snapshotURIIdentity
+	hasSourceURI bool
+}
+
+func newSnapshotRootRebaser(oldRoot, newRoot, originalLocation string) snapshotRootRebaser {
+	rebaser := snapshotRootRebaser{oldRoot: oldRoot, newRoot: newRoot}
+	if identity, ok, err := parseSnapshotURIIdentity(originalLocation); err == nil && ok {
+		rebaser.sourceURI = identity
+		rebaser.hasSourceURI = true
+	}
+	return rebaser
+}
+
+func (r snapshotRootRebaser) rebasePath(src string) string {
+	if src == "" {
+		return ""
+	}
+	if hasURITransportScheme(src) {
+		identity, ok, err := parseSnapshotURIIdentity(src)
+		if err != nil || !ok || !r.hasSourceURI || identity != r.sourceURI {
+			return src
+		}
+		src = normalizeSnapshotObjectPath(src)
+	}
+	return format.RebaseObjectPath(src, r.oldRoot, r.newRoot)
+}
+
+func (r snapshotRootRebaser) rebaseManifestPath(src string) (string, error) {
+	if src == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(src), "{") {
+		return r.rebasePath(src), nil
+	}
+	basePath, version, err := unmarshalManifestPath(src)
+	if err != nil {
+		return "", err
+	}
+	rebasedBasePath := r.rebasePath(basePath)
+	if rebasedBasePath == basePath {
+		return src, nil
+	}
+	return storagev2.MarshalManifestPath(rebasedBasePath, version), nil
+}
+
+func (r snapshotRootRebaser) rebaseSegment(segment *datapb.SegmentDescription) error {
+	includeManifestOwned := segment.GetStorageVersion() < storageV3
+	if err := rewriteSegmentFilePaths(segment, true, includeManifestOwned, func(src, _ string) (string, error) {
+		return r.rebasePath(src), nil
+	}); err != nil {
+		return err
+	}
+	if segment.GetManifestPath() != "" {
+		rewritten, err := r.rebaseManifestPath(segment.GetManifestPath())
+		if err != nil {
+			return merr.Wrapf(err, "failed to rebase manifest path for segment %d", segment.GetSegmentId())
+		}
+		segment.ManifestPath = rewritten
+	}
+	return nil
+}
+
+func rebaseSelfContainedSnapshotMetadata(metadata *datapb.SnapshotMetadata, oldRoot, newRoot string) error {
+	if metadata == nil {
+		return merr.WrapErrDataIntegrityMsg("snapshot metadata cannot be nil")
+	}
+	rebaser := newSnapshotRootRebaser(oldRoot, newRoot, metadata.GetSnapshotInfo().GetS3Location())
+	for i, manifestPath := range metadata.GetManifestList() {
+		metadata.ManifestList[i] = rebaser.rebasePath(manifestPath)
+	}
+	for i, manifest := range metadata.GetStoragev2ManifestList() {
+		if manifest == nil {
+			return merr.WrapErrDataIntegrityMsg("storage v2 manifest at index %d cannot be nil", i)
+		}
+		rewritten, err := rebaser.rebaseManifestPath(manifest.GetManifest())
+		if err != nil {
+			return merr.Wrapf(err, "failed to rebase storage v2 manifest for segment %d", manifest.GetSegmentId())
+		}
+		manifest.Manifest = rewritten
+	}
+	return nil
+}
+
+func rebaseSelfContainedSnapshotData(snapshot *snapshotData, oldRoot, newRoot string) error {
+	if snapshot == nil {
+		return merr.WrapErrDataIntegrityMsg("snapshot cannot be nil")
+	}
+	originalLocation := snapshot.originalLocation
+	if originalLocation == "" {
+		originalLocation = snapshot.SnapshotInfo.GetS3Location()
+	}
+	rebaser := newSnapshotRootRebaser(oldRoot, newRoot, originalLocation)
+	for i, segment := range snapshot.Segments {
+		if segment == nil {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)
+		}
+		if err := rebaser.rebaseSegment(segment); err != nil {
 			return err
 		}
 	}

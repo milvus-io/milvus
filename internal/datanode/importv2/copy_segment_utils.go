@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -36,7 +37,7 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -161,10 +162,10 @@ func buildIndexPathVersionByFile(source *datapb.CopySegmentSource) map[string]in
 
 // collectSegmentFiles selects Restore copy inputs from the shared raw inventory.
 // External native references retain their URI in the copied manifest, not a copy task.
-func collectSegmentFiles(ctx context.Context, sourceCM snapshotstorage.ChunkManager,
+func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
 	sourceStorageConfig *indexpb.StorageConfig, source *datapb.CopySegmentSource,
 ) (*SegmentFiles, error) {
-	inventory, err := snapshotstorage.EnumerateSegmentFiles(ctx, &datapb.SegmentDescription{
+	inventory, err := sharedsnapshot.EnumerateSegmentFiles(ctx, &datapb.SegmentDescription{
 		SegmentId: source.GetSegmentId(), NumOfRows: source.GetNumOfRows(),
 		StorageVersion: source.GetStorageVersion(), ManifestPath: source.GetManifestPath(),
 		Binlogs: source.GetInsertBinlogs(), Deltalogs: source.GetDeltaBinlogs(),
@@ -297,7 +298,7 @@ func generateMappingsFromFiles(
 
 // prepareSegmentCopy enumerates physical files and resolves target IDs without writing.
 // Logical PB summary paths are added only during completion, never to the copy plan.
-func prepareSegmentCopy(ctx context.Context, sourceCM snapshotstorage.ChunkManager, config *indexpb.StorageConfig,
+func prepareSegmentCopy(ctx context.Context, sourceCM storage.ChunkManager, config *indexpb.StorageConfig,
 	source *datapb.CopySegmentSource, target *datapb.CopySegmentTarget,
 ) (*segmentCopyPlan, error) {
 	// Validate the native manifest entry before opening it. Physical references
@@ -346,7 +347,7 @@ func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error)
 	for source := range plan.mappings {
 		sources = append(sources, source)
 	}
-	return snapshotstorage.PlanFileCopies(sources, func(source string) (snapshotstorage.FileCopy, error) {
+	return sharedsnapshot.PlanFileCopies(sources, func(source string) (snapshotstorage.FileCopy, error) {
 		return snapshotstorage.FileCopy{SourcePath: source, DestinationPath: plan.mappings[source]}, nil
 	})
 }
@@ -359,8 +360,8 @@ func copySegmentFiles(ctx context.Context, permits chan struct{}, items []snapsh
 	if targetStore == nil {
 		return nil, merr.WrapErrServiceInternalMsg("snapshot target store is nil")
 	}
-	report, err := snapshotstorage.ExecuteFileCopies(ctx, items, permits, func(copyCtx context.Context, file snapshotstorage.FileCopy) (snapshotstorage.FileCopyOutcome, error) {
-		var outcome snapshotstorage.FileCopyOutcome
+	report, err := sharedsnapshot.ExecuteFileCopies(ctx, items, permits, func(copyCtx context.Context, file snapshotstorage.FileCopy) (sharedsnapshot.FileCopyOutcome, error) {
+		var outcome sharedsnapshot.FileCopyOutcome
 		src, dst := file.SourcePath, file.DestinationPath
 		copySource := snapshotstorage.NormalizeSnapshotObjectPath(src)
 		mlog.Debug(copyCtx, "copying file",
@@ -1447,7 +1448,7 @@ func shortenJSONStatsFilePath(fullPath string, stats *datapb.JsonKeyStats) strin
 func CopySegmentAndIndexFiles(
 	ctx context.Context,
 	permits chan struct{},
-	sourceCM snapshotstorage.ChunkManager,
+	sourceCM storage.ChunkManager,
 	sourceStorageConfig *indexpb.StorageConfig,
 	targetStorageConfig *indexpb.StorageConfig,
 	targetStore objectstore.ObjectStore,

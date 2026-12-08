@@ -21,6 +21,9 @@ import (
 	"math"
 	"sync"
 
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -45,7 +48,7 @@ func DeduplicateFileCopies(items []FileCopy) ([]FileCopy, error) {
 	byDestination := make(map[string]string, len(items))
 	unique := items[:0]
 	for _, item := range items {
-		source := NormalizeSnapshotObjectPath(item.SourcePath)
+		source := normalizeSnapshotObjectPath(item.SourcePath)
 		if previous, exists := byDestination[item.DestinationPath]; exists {
 			if previous != source {
 				return nil, merr.WrapErrDataIntegrityMsg("copy plan maps different source objects to one destination")
@@ -137,4 +140,58 @@ func ExecuteFileCopies(ctx context.Context, items []FileCopy, permits chan struc
 		return err
 	})
 	return report, err
+}
+
+// CopyObjectFiles runs a validated copy plan through targetStore with bounded
+// concurrency. Raw provider SDK errors are classified into Milvus I/O errors
+// so retryable and permanent failures remain distinguishable.
+func CopyObjectFiles(
+	ctx context.Context,
+	items []FileCopy,
+	sourceBucket string,
+	targetBucket string,
+	targetStore objectstore.ObjectStore,
+	permits chan struct{},
+	completed func(int64),
+) error {
+	if targetStore == nil {
+		return merr.WrapErrServiceInternalMsg("target store cannot be nil")
+	}
+	_, err := ExecuteFileCopies(ctx, items, permits, func(ctx context.Context, file FileCopy) (FileCopyOutcome, error) {
+		size, err := targetStore.Copy(ctx, objectstore.CopyRequest{
+			Source:      objectstore.Object{Bucket: sourceBucket, Key: file.SourcePath},
+			Destination: objectstore.Object{Bucket: targetBucket, Key: file.DestinationPath},
+		})
+		if err != nil {
+			classified := classifyStoreCopyError(file, err)
+			return FileCopyOutcome{}, merr.Wrapf(
+				classified,
+				"failed to copy snapshot object %q/%q to %q/%q",
+				sourceBucket,
+				redactSnapshotObjectPath(file.SourcePath),
+				targetBucket,
+				redactSnapshotObjectPath(file.DestinationPath),
+			)
+		}
+		if size < 0 {
+			return FileCopyOutcome{}, merr.WrapErrDataIntegrityMsg(
+				"copied snapshot file %s returned negative size %d",
+				redactSnapshotObjectPath(file.DestinationPath),
+				size,
+			)
+		}
+		return FileCopyOutcome{Confirmed: true, Bytes: size}, nil
+	}, completed)
+	return err
+}
+
+func classifyStoreCopyError(file FileCopy, err error) error {
+	var sizeErr *objectstore.CopySizeError
+	if errors.As(err, &sizeErr) {
+		if sizeErr.Err == nil || merr.IsMilvusError(sizeErr.Err) || merr.IsCanceledOrTimeout(sizeErr.Err) {
+			return err
+		}
+		return &objectstore.CopySizeError{Err: objectstorage.ToMilvusIoError(file.DestinationPath, sizeErr.Err)}
+	}
+	return objectstorage.ToMilvusIoError(file.SourcePath, err)
 }

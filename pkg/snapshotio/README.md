@@ -42,16 +42,24 @@ The decoder uses milvus-storage's backup/restore-only `loon_manifest_deserialize
 API, then expands relative paths using the native section layout. It preserves
 external URIs and absolute local paths. Corrupt or unsupported manifests fail;
 there is no empty-inventory or native-I/O fallback. Milvus server Export/Restore
-retain their transaction reader; normal reads and commits never use raw serde.
+retain `packed.ReadManifestFiles` over server transactions and project handles
+via `ProjectNativeManifestFiles`; normal reads and commits never use raw serde.
 
-`TargetRoot` must be a complete, credential-free URI with a non-empty path prefix
-(for example, `https://s3.us-west-2.amazonaws.com/backup-bucket/backups/attempt-123`).
-Bare bucket roots (such as `s3://backup-bucket`) and `/` are rejected. Output
-and staging URIs retain its scheme, endpoint and bucket. Source and target
-storage configurations are not copy arguments; callers bind their injected
-stores to the URI locations. Target.Copy must have access to both copy endpoints;
-it does not receive credentials from Source. Absolute paths remain supported for
-local adapters. Remote URI roots with repeated separators are rejected.
+`SourceMetadataURI` and `TargetRoot` must be complete, credential-free remote
+URIs (both remote) or local absolute paths (both local). `TargetRoot` requires a
+non-empty path prefix (for example,
+`https://s3.us-west-2.amazonaws.com/backup-bucket/backups/attempt-123`); bare
+bucket roots (such as `s3://backup-bucket`) and `/` are rejected. Output and
+staging URIs retain `TargetRoot`'s scheme, endpoint and bucket. Source and
+target storage configurations are not copy arguments; callers bind their
+injected stores to the URI locations. Target.Copy must have access to both copy
+endpoints; it does not receive credentials from Source. Remote URI roots with
+repeated separators are rejected.
+
+Distributed server coordinators and workers share the same range execution and
+staging logic through `CopySegmentRange` and `PrepareSegmentRanges`, while server
+RPC adapters, `ChunkManager` wrappers, and cross-bucket endpoint/credential
+resolvers remain under `internal/snapshotio/storage`.
 
 Copies retain index definitions, build IDs and index files. Native manifests
 are copied unchanged, and Avro paths are rewritten into the target layout.

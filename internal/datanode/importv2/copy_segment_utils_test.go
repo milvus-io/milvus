@@ -34,6 +34,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -41,7 +42,6 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	snapshotstorage "github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -3587,7 +3587,7 @@ func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T)
 	require.Equal(t, int64(1), result.GetImportedRows())
 	require.Len(t, result.GetDeltalogs()[0].GetBinlogs(), 2)
 	require.Empty(t, result.GetDeltalogs()[0].GetBinlogs()[1].GetLogPath())
-	targetInventory, err := snapshotstorage.ReadNativeManifestFiles(result.GetManifestPath(), cfg)
+	targetInventory, err := packed.ReadManifestFiles(ctx, result.GetManifestPath(), cfg)
 	require.NoError(t, err)
 	for _, file := range append(append(targetInventory.ColumnFiles, targetInventory.DeltaFiles...), targetInventory.StatsFiles...) {
 		_, err := cm.Read(ctx, file)
@@ -3670,7 +3670,7 @@ func TestCopySegmentTask_SharedLOB(t *testing.T) {
 		require.NoError(t, cm.Write(ctx, data, []byte("data")))
 		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), cfg, &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data, EndIndex: 1}}}}})
 		require.NoError(t, err)
-		files, err := snapshotstorage.ReadNativeManifestFiles(manifest, cfg)
+		files, err := packed.ReadManifestFiles(ctx, manifest, cfg)
 		require.NoError(t, err)
 		files.LobFiles = []packed.LobFileInfo{{Path: lob}}
 		inventory[manifest] = files
@@ -3973,7 +3973,7 @@ func TestCopySegmentExternalPinnedManifest(t *testing.T) {
 		Stats:        []packed.StatEntry{{Key: "text_index.100", Files: []string{owned}}, {Key: "pk.100", Files: []string{externalStats}}},
 	})
 	require.NoError(t, err)
-	original, err := snapshotstorage.ReadNativeManifestFiles(manifest, cfg)
+	original, err := packed.ReadManifestFiles(ctx, manifest, cfg)
 	require.NoError(t, err)
 	originalBytes, err := cm.Read(ctx, original.ManifestFile)
 	require.NoError(t, err)
@@ -3997,7 +3997,7 @@ func TestCopySegmentExternalPinnedManifest(t *testing.T) {
 	target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: root}
 	result, copied, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "", source, target, nil)
 	require.NoError(t, err)
-	restored, err := snapshotstorage.ReadNativeManifestFiles(result.ManifestPath, cfg)
+	restored, err := packed.ReadManifestFiles(ctx, result.ManifestPath, cfg)
 	require.NoError(t, err)
 	targetBytes, err := cm.Read(ctx, restored.ManifestFile)
 	require.NoError(t, err)

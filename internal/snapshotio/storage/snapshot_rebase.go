@@ -14,15 +14,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package snapshotio
+package storage
 
 import (
 	"strings"
 
+	milvusstorage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	"github.com/milvus-io/milvus/pkg/v3/snapshotio/internal/native"
-	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -60,7 +60,7 @@ func (r snapshotRootRebaser) rebasePath(src string) string {
 		// A bucket-only move still needs to discard the original URI identity.
 		return normalized
 	}
-	rebased := format.RebaseObjectPath(normalized, r.oldRoot, r.newRoot)
+	rebased := snapshotio.RebaseObjectPath(normalized, r.oldRoot, r.newRoot)
 	if rebased != normalized {
 		return rebased
 	}
@@ -76,7 +76,7 @@ func (r snapshotRootRebaser) rebaseManifestPath(src string) (string, error) {
 	}
 	// StorageV3 manifest_path is a packed value whose base_path must be rebased
 	// and then marshaled back without changing the packed version.
-	basePath, version, err := native.UnmarshalManifestPath(src)
+	basePath, version, err := packed.UnmarshalManifestPath(src)
 	if err != nil {
 		return "", merr.WrapErrDataIntegrity(err, "failed to parse manifest path")
 	}
@@ -84,7 +84,7 @@ func (r snapshotRootRebaser) rebaseManifestPath(src string) (string, error) {
 	if rebasedBasePath == basePath {
 		return src, nil
 	}
-	return storagev2.MarshalManifestPath(rebasedBasePath, version), nil
+	return packed.MarshalManifestPath(rebasedBasePath, version), nil
 }
 
 func RebaseSelfContainedSnapshotMetadata(
@@ -179,7 +179,7 @@ func RebaseBareImportSelfContainedSnapshot(
 func (r snapshotRootRebaser) rebaseSegment(segment *datapb.SegmentDescription) error {
 	// StorageV3 insert and text/JSON files are addressed through the manifest;
 	// their PB paths are metadata placeholders rather than relocation inputs.
-	includeManifestOwnedPaths := segment.GetStorageVersion() < StorageV3
+	includeManifestOwnedPaths := segment.GetStorageVersion() < milvusstorage.StorageV3
 	if err := rewriteSegmentFilePaths(segment, includeManifestOwnedPaths, includeManifestOwnedPaths, func(src, _ string) (string, error) {
 		return r.rebasePath(src), nil
 	}); err != nil {

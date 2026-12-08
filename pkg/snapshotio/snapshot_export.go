@@ -19,47 +19,31 @@ package snapshotio
 import (
 	"context"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type SnapshotExportPlan struct {
+type snapshotExportPlan struct {
 	TargetRoot       string
 	MetadataURI      string
 	ManifestPaths    []string
 	StorageManifests []*datapb.StorageV2SegmentManifest
 }
 
-// buildSnapshotExportFiles validates all copy/write destinations before execution.
-// Avro destinations are rewritten from loaded records; DataCoord owns metadata.
-func buildSnapshotExportFiles(
-	ctx context.Context,
-	sourceCM ChunkManager,
-	targetCM ChunkManager,
-	sourceBucket string,
-	targetBucket string,
-	snapshot *SnapshotData,
-	targetPath string,
-	permits chan struct{},
-	readManifest ManifestReader,
-) ([]FileCopy, error) {
-	items, _, _, err := planSnapshotExportFiles(ctx, sourceCM, targetCM, sourceBucket, targetBucket, snapshot, targetPath, permits, readManifest)
-	return items, err
-}
-
 func planSnapshotExportFiles(
 	ctx context.Context,
-	sourceCM ChunkManager,
-	targetCM ChunkManager,
-	sourceBucket string,
-	targetBucket string,
-	snapshot *SnapshotData,
+	sourceIO *objectStoreIO,
+	targetIO *objectStoreIO,
+	snapshot *snapshotData,
 	targetPath string,
 	permits chan struct{},
 	readManifest ManifestReader,
@@ -80,26 +64,26 @@ func planSnapshotExportFiles(
 			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot index at index %d cannot be nil", i)
 		}
 	}
-	if sourceCM == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("source chunk manager cannot be nil")
+	if sourceIO == nil {
+		return nil, nil, nil, merr.WrapErrServiceInternalMsg("source reader cannot be nil")
 	}
-	if targetCM == nil {
-		return nil, nil, nil, merr.WrapErrServiceInternalMsg("target chunk manager cannot be nil")
+	if targetIO == nil {
+		return nil, nil, nil, merr.WrapErrServiceInternalMsg("target store cannot be nil")
 	}
 	// External collection manifests can reference lake fragments outside the
 	// snapshot file set, so they cannot yet form a self-contained export bundle.
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
 		return nil, nil, nil, merr.WrapErrParameterInvalidMsg("exporting external collections is not supported")
 	}
-	if err := ValidateSnapshotObjectPathForBucket(targetCM, "target_s3_path", targetPath, targetBucket); err != nil {
+	if err := validateSnapshotObjectPathForBucket("target_s3_path", targetPath, targetIO.bucket); err != nil {
 		return nil, nil, nil, err
 	}
-	targetRoot := strings.TrimSuffix(NormalizeSnapshotObjectPath(targetPath), "/")
+	targetRoot := strings.TrimSuffix(normalizeSnapshotObjectPath(targetPath), "/")
 	if targetRoot == "" {
 		return nil, nil, nil, merr.WrapErrParameterMissingMsg("target_s3_path cannot be empty")
 	}
 
-	_, metadataObjectPath := GetSnapshotPaths(
+	_, metadataObjectPath := getSnapshotPaths(
 		targetRoot,
 		snapshot.SnapshotInfo.GetCollectionId(),
 		snapshot.SnapshotInfo.GetId(),
@@ -108,18 +92,18 @@ func planSnapshotExportFiles(
 	if err != nil {
 		return nil, nil, nil, merr.Wrap(err, "failed to build snapshot metadata URI")
 	}
-	sourceRoot, err := snapshotExportSourceRoot(snapshot, sourceCM.RootPath())
+	sourceRoot, err := snapshotExportSourceRoot(snapshot, sourceIO.root)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, sourceCM, snapshot, sourceRoot, targetRoot, sourceBucket, permits, readManifest)
+	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, snapshot, sourceRoot, targetRoot, sourceIO.bucket, permits, readManifest)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if len(snapshot.ManifestPaths) != len(snapshot.Segments) {
 		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
 	}
-	sameBucket := strings.TrimSpace(sourceBucket) == strings.TrimSpace(targetBucket)
+	sameBucket := strings.TrimSpace(sourceIO.bucket) == strings.TrimSpace(targetIO.bucket)
 	items := make([]FileCopy, 0, len(refs)+len(snapshot.ManifestPaths))
 	for _, ref := range refs {
 		if ref.Type != SnapshotFileTypeStorageV3ManifestRoot {
@@ -134,13 +118,13 @@ func planSnapshotExportFiles(
 			return nil, nil, nil, err
 		}
 	}
-	manifestDir, _ := GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	manifestDir, _ := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
 	for i, src := range snapshot.ManifestPaths {
-		if err := ValidateSnapshotObjectPathForBucket(sourceCM, "snapshot manifest", src, sourceBucket); err != nil {
+		if err := validateSnapshotObjectPathForBucket("snapshot manifest", src, sourceIO.bucket); err != nil {
 			return nil, nil, nil, err
 		}
-		dst := GetSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
-		items = append(items, FileCopy{SourcePath: NormalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
+		dst := getSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
+		items = append(items, FileCopy{SourcePath: normalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
 	}
 	// Include the Avro manifests as well as data/index files in the shared
 	// destination check. A conflicting plan must fail before any provider write.
@@ -157,12 +141,118 @@ func planSnapshotExportFiles(
 	return items, resolvedBuildIDs, retiredBuildIDs, nil
 }
 
+// copySnapshotExportSegment consumes one visitor segment and its validated plan.
+// Progress reports deltas; the caller owns synchronization and overflow checks.
+func copySnapshotExportSegment(
+	ctx context.Context,
+	sourceBucket string,
+	items []FileCopy,
+	snapshot *snapshotData,
+	sourceRoot string,
+	targetRoot string,
+	targetIO *objectStoreIO,
+	permits chan struct{},
+	progress func(int64, int64, int64),
+) error {
+	if len(snapshot.Segments) != 1 || snapshot.Segments[0] == nil {
+		return merr.WrapErrServiceInternalMsg("export copy requires one segment")
+	}
+	if progress != nil {
+		progress(0, 0, int64(len(items)))
+	}
+	// The planner includes the generated Avro destination in conflict checks.
+	// Copy physical files first, then write that Avro from the decoded segment
+	// with retired JSON flat index entries excluded.
+	filtered, _ := withoutJSONFlatIndexFiles(snapshot)
+	segment := filtered.Segments[0]
+	manifestDir, _ := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	manifest := FileCopy{DestinationPath: getSegmentManifestPath(manifestDir, segment.GetSegmentId())}
+	files := slices.DeleteFunc(items, func(file FileCopy) bool {
+		return file.DestinationPath == manifest.DestinationPath
+	})
+	completed := func(size int64) {
+		if progress != nil {
+			progress(1, size, 0)
+		}
+	}
+	if err := CopyObjectFiles(ctx, files, sourceBucket, targetIO.bucket, targetIO.store, permits, completed); err != nil {
+		return err
+	}
+	// Encode under the same task permit; do not reread source Avro or mutate it.
+	if err := CopyFiles(ctx, []FileCopy{manifest}, permits, func(writeCtx context.Context, file FileCopy) error {
+		data, err := marshalSnapshotExportManifest(segment, sourceRoot, targetRoot)
+		if err != nil {
+			return err
+		}
+		if err := targetIO.Write(writeCtx, file.DestinationPath, data); err != nil {
+			return merr.Wrap(err, "failed to write exported snapshot manifest")
+		}
+		completed(0) // Count Avro as a file, excluding it from data/index bytes.
+		return nil
+	}); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func snapshotExportManifestSegmentID(manifest string) (int64, error) {
+	name := path.Base(normalizeSnapshotObjectPath(manifest))
+	id, err := strconv.ParseInt(strings.TrimSuffix(name, ".avro"), 10, 64)
+	if err != nil || id <= 0 || name != strconv.FormatInt(id, 10)+".avro" {
+		return 0, merr.WrapErrDataIntegrityMsg("snapshot manifest has no canonical segment identity: %s", manifest)
+	}
+	return id, nil
+}
+
+func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target string) (*snapshotExportPlan, error) {
+	targetRoot := strings.TrimSuffix(normalizeSnapshotObjectPath(target), "/")
+	manifestDir, metadata := getSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
+	uri, err := snapshotTargetObjectURI(target, metadata)
+	if err != nil {
+		return nil, err
+	}
+	sourceRoot, err = snapshotExportSourceRoot(snapshot, sourceRoot)
+	if err != nil {
+		return nil, err
+	}
+	plan := &snapshotExportPlan{TargetRoot: targetRoot, MetadataURI: uri}
+	segments := make([]*datapb.SegmentDescription, 0, len(snapshot.ManifestPaths))
+	for _, manifest := range snapshot.ManifestPaths {
+		id, err := snapshotExportManifestSegmentID(manifest)
+		if err != nil {
+			return nil, err
+		}
+		segments = append(segments, &datapb.SegmentDescription{SegmentId: id})
+		plan.ManifestPaths = append(plan.ManifestPaths, getSegmentManifestPath(manifestDir, id))
+	}
+	if err := validateSnapshotSegmentIDs(snapshot.SegmentIDs, segments); err != nil {
+		return nil, err
+	}
+	if err := applyStorageManifestPaths(snapshot.StorageManifests, segments); err != nil {
+		return nil, err
+	}
+	for _, entry := range snapshot.StorageManifests {
+		manifest := entry.GetManifest()
+		if strings.HasPrefix(strings.TrimSpace(manifest), "{") {
+			base, version, err := unmarshalManifestPath(manifest)
+			if err != nil {
+				return nil, merr.WrapErrDataIntegrity(err, "invalid storage manifest descriptor")
+			}
+			manifest = storagev2.MarshalManifestPath(exportedSnapshotPath(sourceRoot, normalizeSnapshotObjectPath(base), targetRoot), version)
+		} else {
+			manifest = exportedSnapshotPath(sourceRoot, normalizeSnapshotObjectPath(manifest), targetRoot)
+		}
+		plan.StorageManifests = append(plan.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: entry.GetSegmentId(), Manifest: manifest})
+	}
+	return plan, nil
+}
+
 // prepareSnapshotExportMetadata validates and stages the final metadata.
 func prepareSnapshotExportMetadata(
 	ctx context.Context,
-	targetCM ChunkManager,
-	snapshot *SnapshotData,
-	plan *SnapshotExportPlan,
+	targetIO *objectStoreIO,
+	snapshot *snapshotData,
+	plan *snapshotExportPlan,
 ) error {
 	if plan == nil || snapshot == nil || snapshot.SnapshotInfo == nil || snapshot.Collection == nil {
 		return merr.WrapErrServiceInternalMsg("snapshot export plan and metadata are required")
@@ -171,7 +261,7 @@ func prepareSnapshotExportMetadata(
 	info.PinIds, info.PinExpireAtMs = nil, nil
 	info.S3Location = plan.MetadataURI
 	metadata := &datapb.SnapshotMetadata{
-		FormatVersion:         SnapshotFormatVersion,
+		FormatVersion:         format.SnapshotFormatVersion,
 		SnapshotInfo:          info,
 		Collection:            snapshot.Collection,
 		Indexes:               snapshot.Indexes,
@@ -181,11 +271,11 @@ func prepareSnapshotExportMetadata(
 		BuildIds:              snapshot.BuildIDs,
 		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
 	}
-	return NewSnapshotWriter(targetCM).PrepareMetadataWithStaging(ctx, metadata, plan.MetadataURI, GetSnapshotStagingMetadataPath(plan.TargetRoot))
+	return newSnapshotWriter(targetIO).prepareMetadataWithStaging(ctx, metadata, plan.MetadataURI, getSnapshotStagingMetadataPath(plan.TargetRoot))
 }
 
 func rejectExportObjectOverlap(
-	snapshot *SnapshotData,
+	snapshot *snapshotData,
 	refs []SnapshotFileRef,
 	sourceRoot string,
 	targetRoot string,
@@ -193,7 +283,7 @@ func rejectExportObjectOverlap(
 ) error {
 	sourceObjects := make(map[string]struct{}, len(refs)+len(snapshot.ManifestPaths)+1)
 	addSource := func(objectPath string) {
-		if normalized := NormalizeSnapshotObjectPath(objectPath); normalized != "" {
+		if normalized := normalizeSnapshotObjectPath(objectPath); normalized != "" {
 			sourceObjects[normalized] = struct{}{}
 		}
 	}
@@ -211,7 +301,7 @@ func rejectExportObjectOverlap(
 	}
 
 	checkTarget := func(objectPath string) error {
-		normalized := NormalizeSnapshotObjectPath(objectPath)
+		normalized := normalizeSnapshotObjectPath(objectPath)
 		if normalized == "" {
 			return nil
 		}
@@ -226,13 +316,13 @@ func rejectExportObjectOverlap(
 	if err := checkTarget(metadataURI); err != nil {
 		return err
 	}
-	manifestDir, _ := GetSnapshotPaths(
+	manifestDir, _ := getSnapshotPaths(
 		targetRoot,
 		snapshot.SnapshotInfo.GetCollectionId(),
 		snapshot.SnapshotInfo.GetId(),
 	)
 	for _, segment := range snapshot.Segments {
-		if err := checkTarget(GetSegmentManifestPath(manifestDir, segment.GetSegmentId())); err != nil {
+		if err := checkTarget(getSegmentManifestPath(manifestDir, segment.GetSegmentId())); err != nil {
 			return err
 		}
 	}
@@ -246,13 +336,13 @@ func rejectExportObjectOverlap(
 
 // File planning, Avro rewriting and coordinator finalization use the same root.
 // Loaded self-contained paths are already rebased to the current bundle.
-func snapshotExportSourceRoot(snapshot *SnapshotData, sourceRoot string) (string, error) {
+func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string, error) {
 	if snapshot.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		bundleRoot, found := DeriveSnapshotRootPath(snapshot.MetadataPath)
+		bundleRoot, found := deriveSnapshotRootPath(snapshot.MetadataPath)
 		if !found {
 			return "", merr.WrapErrDataIntegrityMsg("self-contained export source has no bundle root")
 		}
-		return path.Join(bundleRoot, ExportedSnapshotFilesPath), nil
+		return path.Join(bundleRoot, exportedSnapshotFilesPath), nil
 	}
 	return sourceRoot, nil
 }
@@ -262,7 +352,7 @@ func snapshotExportSourceRoot(snapshot *SnapshotData, sourceRoot string) (string
 // unchanged; native manifests retain their relative references and copied bytes.
 func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot, targetRoot string) ([]byte, error) {
 	segment := proto.Clone(source).(*datapb.SegmentDescription)
-	includeManifestOwned := segment.GetStorageVersion() < StorageV3
+	includeManifestOwned := segment.GetStorageVersion() < storageV3
 	if !includeManifestOwned {
 		segment.Binlogs = nil // V3 insert paths are legacy placeholders, not files.
 		// The V5 flag cannot represent an unknown pre-V5 index section.
