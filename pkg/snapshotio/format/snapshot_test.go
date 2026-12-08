@@ -34,6 +34,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -768,4 +770,33 @@ func TestSnapshotFileRefCollectorJSONStatsClassification(t *testing.T) {
 	}
 	require.Equal(t, SnapshotFileTypeJSONKeyIndexFile, got["root/json-v1"])
 	require.Equal(t, SnapshotFileTypeJSONStatsFile, got["root/json-v2"])
+}
+
+func TestFilterJSONFlatIndexFiles(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, DataType: schemapb.DataType_JSON},
+			{FieldID: 102, DataType: schemapb.DataType_VarChar},
+		},
+	}
+	indexes := []*indexpb.IndexInfo{
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "json"}}},
+		{IndexID: 2, FieldID: 102, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+	}
+	seg := &datapb.SegmentDescription{
+		SegmentId: 10,
+		IndexFiles: []*indexpb.IndexFilePathInfo{
+			{IndexID: 1, FieldID: 101, BuildID: 1001},
+			{IndexID: 3, FieldID: 101, BuildID: 1003, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "23"}}},
+			{IndexID: 2, FieldID: 102, BuildID: 1002, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+			{IndexID: 4, FieldID: 101, BuildID: 1004, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "VARCHAR"}}},
+		},
+	}
+	filtered, remaining, retired := FilterJSONFlatIndexFiles(schema, indexes, []*datapb.SegmentDescription{seg, nil}, []int64{1001, 1002, 1003, 1004})
+	require.Len(t, filtered, 2)
+	require.Nil(t, filtered[1])
+	require.Len(t, seg.GetIndexFiles(), 4, "input segment must not be mutated")
+	require.Len(t, filtered[0].GetIndexFiles(), 2)
+	require.Equal(t, []int64{1002, 1004}, remaining)
+	require.Equal(t, []int64{1001, 1003}, retired)
 }

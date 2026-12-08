@@ -298,10 +298,6 @@ type bucketChunkManagerTarget struct {
 	bucketNameProvider
 }
 
-type existChunkManagerTarget struct {
-	storage.ChunkManager
-}
-
 // =========================== SnapshotWriter Tests ===========================
 
 func TestSnapshotMetadata_ChannelSeekPositionsRoundTrip(t *testing.T) {

@@ -21,14 +21,17 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
-	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -223,6 +226,22 @@ func storageV3LOBBasePath(manifestBasePath string, fieldID int64) string {
 	return path.Join(path.Dir(manifestBasePath), "lobs", fmt.Sprintf("%d", fieldID))
 }
 
+// isJSONFlatIndex mirrors indexparams.IsJSONFlatIndex without importing
+// pkg/v3/util/indexparams (which pulls paramtable/config/etcd/hardware into
+// lightweight format consumers such as tests/go_client).
+func isJSONFlatIndex(dataType schemapb.DataType, params []*commonpb.KeyValuePair) bool {
+	if dataType != schemapb.DataType_JSON {
+		return false
+	}
+	for _, param := range params {
+		if param.GetKey() == common.JSONCastTypeKey {
+			cast := strings.TrimSpace(param.GetValue())
+			return strings.EqualFold(cast, "JSON") || cast == strconv.Itoa(int(schemapb.DataType_JSON))
+		}
+	}
+	return false
+}
+
 // FilterJSONFlatIndexFiles clones segments that contain retired JSON flat index
 // entries so callers never mutate the input snapshot, and returns the filtered
 // segments, remaining build IDs, and sorted retired build IDs.
@@ -234,7 +253,7 @@ func FilterJSONFlatIndexFiles(
 ) (filteredSegments []*datapb.SegmentDescription, remainingBuildIDs []int64, retiredBuildIDs []int64) {
 	retired := make(map[int64]struct{})
 	for _, index := range indexes {
-		if indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
+		if isJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
 			retired[index.GetIndexID()] = struct{}{}
 		}
 	}
@@ -248,7 +267,7 @@ func FilterJSONFlatIndexFiles(
 		physical := make([]*indexpb.IndexFilePathInfo, 0, len(segment.GetIndexFiles()))
 		for _, info := range segment.GetIndexFiles() {
 			_, logical := retired[info.GetIndexID()]
-			if logical || indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, info.GetFieldID()).GetDataType(), info.GetIndexParams()) {
+			if logical || isJSONFlatIndex(typeutil.GetFieldByID(schema, info.GetFieldID()).GetDataType(), info.GetIndexParams()) {
 				removedBuilds[info.GetBuildID()] = struct{}{}
 				continue
 			}

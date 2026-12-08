@@ -43,14 +43,16 @@ const (
 	azureRequestBodyTooLg  = "RequestBodyTooLarge"
 
 	// S3-compatible error codes (AWS S3, MinIO, Aliyun OSS, Tencent COS, etc.)
-	minioNoSuchKey      = "NoSuchKey"
-	minioSlowDown       = "SlowDown"
-	minioTooMany        = "TooManyRequestsException"
-	minioAccessDenied   = "AccessDenied"
-	minioInvalidKeyId   = "InvalidAccessKeyId"
-	minioSigMismatch    = "SignatureDoesNotMatch"
-	minioNoSuchBucket   = "NoSuchBucket"
-	minioInvalidToken   = "InvalidToken"
+	minioNoSuchKey    = "NoSuchKey"
+	minioSlowDown     = "SlowDown"
+	minioTooMany      = "TooManyRequestsException"
+	minioAccessDenied = "AccessDenied"
+	minioInvalidKeyId = "InvalidAccessKeyId"
+	minioSigMismatch  = "SignatureDoesNotMatch"
+	minioNoSuchBucket = "NoSuchBucket"
+	// #nosec G101 -- cloud provider error code constants, not credentials.
+	minioInvalidToken = "InvalidToken"
+	// #nosec G101 -- cloud provider error code constants, not credentials.
 	minioExpiredToken   = "ExpiredToken"
 	minioInvalidArg     = "InvalidArgument"
 	minioInvalidRequest = "InvalidRequest"
@@ -58,6 +60,7 @@ const (
 	minioEntityTooLarge = "EntityTooLarge"
 	minioMaxMessage     = "MaxMessageLengthExceeded"
 	// Aliyun OSS specific error codes (S3-compatible, via MinIO client)
+	// #nosec G101 -- cloud provider error code constants, not credentials.
 	ossSecurityTokenExpired = "SecurityTokenExpired"
 	ossInvalidAccessKeyId   = "InvalidAccessKeyId.Inactive"
 )
@@ -125,6 +128,16 @@ func ToMilvusIoError(fileName string, err error) error {
 		}
 	}
 
+	// Check GCP cloud.google.com/go/storage sentinels before *googleapi.Error:
+	// storage >= v1.51 multi-wraps ErrBucketNotExist with a 404 *googleapi.Error,
+	// which would otherwise be misclassified as ErrIoKeyNotFound.
+	if IsGcsObjectNotExist(err) {
+		return merr.WrapErrIoKeyNotFound(fileName, err.Error())
+	}
+	if IsGcsBucketNotExist(err) {
+		return merr.WrapErrIoBucketNotFound(fileName, err)
+	}
+
 	var gcsErr *googleapi.Error
 	if errors.As(err, &gcsErr) {
 		switch gcsErr.Code {
@@ -145,15 +158,6 @@ func ToMilvusIoError(fileName string, err error) error {
 		default:
 			return merr.WrapErrIoFailed(fileName, err)
 		}
-	}
-
-	// GCP cloud.google.com/go/storage sentinel errors (not *googleapi.Error).
-	// The library wraps them with a multi-%w, so plain errors.Is misses them.
-	if IsGcsObjectNotExist(err) {
-		return merr.WrapErrIoKeyNotFound(fileName, err.Error())
-	}
-	if IsGcsBucketNotExist(err) {
-		return merr.WrapErrIoBucketNotFound(fileName, err)
 	}
 
 	if errors.Is(err, fs.ErrNotExist) {

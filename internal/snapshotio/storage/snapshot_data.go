@@ -46,8 +46,6 @@ const (
 
 // SnapshotData is the in-memory form of a stored snapshot.
 type SnapshotData struct {
-	oldRoot, newRoot string
-	shouldRebase     bool
 	originalLocation string
 
 	SnapshotInfo *datapb.SnapshotInfo
@@ -472,7 +470,6 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 	manifestVersion := metadata.GetFormatVersion()
 	manifestPaths := metadata.GetManifestList()
 	snapshotData := &SnapshotData{
-		oldRoot: oldRoot, newRoot: newRoot, shouldRebase: shouldRebase,
 		originalLocation:       metadata.GetSnapshotInfo().GetS3Location(),
 		SnapshotInfo:           metadata.GetSnapshotInfo(),
 		Collection:             metadata.GetCollection(),
