@@ -17,6 +17,7 @@ package storagev2
 import (
 	"strconv"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -73,7 +74,12 @@ func StorageProperties(config *indexpb.StorageConfig) map[string]string {
 	if version := config.GetSslTlsMinVersion(); version != "" && version != "default" {
 		properties["fs.tls_min_version"] = version
 	}
-	mode := config.GetTalonMode()
+	// Unscoped callers only enable Talon under the unrestricted policy,
+	// matching internal/storagev2/packed.MakePropertiesFromStorageConfig.
+	var mode uint32
+	if mask := config.GetTalonEnabledStages(); mask == 0 || mask == common.TalonStagesAll {
+		mode = config.GetTalonMode()
+	}
 	if config.GetStorageType() == "local" {
 		mode = 0
 	}

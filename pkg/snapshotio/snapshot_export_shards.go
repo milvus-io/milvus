@@ -251,7 +251,15 @@ func FinalizeSnapshotExport(
 			RetiredBuildIDs:   r.GetRetiredBuildIds(),
 		})
 	}
-	publication, err := prepareRanges(ctx, snapshot, targetURI, resolved, results)
+	publication, err := prepareRanges(
+		ctx,
+		snapshot,
+		sourceCM.RootPath(),
+		sourceBucket(sourceCM, req.GetSourceStorageConfig()),
+		targetURI,
+		resolved,
+		results,
+	)
 	if err != nil {
 		return nil, err
 	}

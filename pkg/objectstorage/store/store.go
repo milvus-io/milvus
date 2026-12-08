@@ -37,9 +37,18 @@ type CopyRequest struct {
 type CopySizeError struct{ Err error }
 
 func (e *CopySizeError) Error() string {
+	if e == nil || e.Err == nil {
+		return "copy completed but size unavailable"
+	}
 	return "copy completed but size unavailable: " + e.Err.Error()
 }
-func (e *CopySizeError) Unwrap() error { return e.Err }
+
+func (e *CopySizeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // ObjectReader reads complete objects. Implementations must support concurrent
 // calls and preserve provider errors so callers can classify failures.

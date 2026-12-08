@@ -345,9 +345,7 @@ func UnmarshalManifestPath(manifestPath string) (string, int64, error) {
 // ParseManifestPath decodes a manifest path together with the manifest size it
 // may record.
 func ParseManifestPath(manifestPath string) (ManifestJSON, error) {
-	var manifest ManifestJSON
-	err := json.Unmarshal([]byte(manifestPath), &manifest)
-	return manifest, err
+	return storagev2.ParseManifestPath(manifestPath)
 }
 
 // CommittedManifestPath returns the manifest path of a committed revision,
@@ -355,11 +353,7 @@ func ParseManifestPath(manifestPath string) (ManifestJSON, error) {
 // asking storage for it. Local storage records no size: a local read learns it
 // at no cost.
 func CommittedManifestPath(basePath string, version, size int64, storageType string) string {
-	manifest := ManifestJSON{ManifestVersion: version, BasePath: basePath}
-	if size > 0 && storageType != "local" {
-		manifest.Size = size
-	}
-	return marshalManifestPath(manifest)
+	return storagev2.CommittedManifestPath(basePath, version, size, storageType)
 }
 
 // openTransaction opens a loon transaction on the revision manifest names. A

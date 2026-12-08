@@ -611,6 +611,15 @@ func TestS3StoreOptions(t *testing.T) {
 	require.Error(t, err)
 	_, err = NewS3Store(&minio.Client{}, DefaultS3Options())
 	require.NoError(t, err)
+	_, err = NewS3Store(&minio.Client{}, S3Options{DisableMultipart: true})
+	require.NoError(t, err)
+
+	var nilSizeErr *CopySizeError
+	require.Equal(t, "copy completed but size unavailable", nilSizeErr.Error())
+	require.NoError(t, nilSizeErr.Unwrap())
+	emptySizeErr := &CopySizeError{}
+	require.Equal(t, "copy completed but size unavailable", emptySizeErr.Error())
+	require.NoError(t, emptySizeErr.Unwrap())
 }
 
 func TestS3StoreReadWrite(t *testing.T) {

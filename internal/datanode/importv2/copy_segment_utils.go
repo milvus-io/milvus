@@ -171,8 +171,8 @@ func collectSegmentFiles(ctx context.Context, sourceCM snapshotstorage.ChunkMana
 		Statslogs: source.GetStatsBinlogs(), Bm25Statslogs: source.GetBm25Binlogs(),
 		IndexFiles: source.GetIndexFiles(), TextIndexFiles: source.GetTextIndexFiles(),
 		JsonKeyIndexFiles: source.GetJsonKeyIndexFiles(),
-	}, func(_ context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
-		return snapshotstorage.ReadNativeManifestFiles(descriptor, sourceStorageConfig)
+	}, func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
+		return packed.ReadManifestFiles(ctx, descriptor, sourceStorageConfig)
 	})
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to enumerate segment files")

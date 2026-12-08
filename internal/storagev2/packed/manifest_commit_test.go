@@ -1128,4 +1128,15 @@ func TestReadManifestFilesPinnedRevision(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty.ManifestFile)
 	require.Empty(t, empty.ColumnFiles)
+
+	serverFiles, err := ReadManifestFiles(context.Background(), first, cfg)
+	require.NoError(t, err)
+	require.Equal(t, files, serverFiles)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = ReadManifestFiles(canceledCtx, first, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+	emptyServer, err := ReadManifestFiles(context.Background(), MarshalManifestPath(base, ManifestEarliest), cfg)
+	require.NoError(t, err)
+	require.Empty(t, emptyServer.ManifestFile)
 }

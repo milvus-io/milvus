@@ -67,7 +67,7 @@ func handleResult(result C.LoonFFIResult) error {
 	return merr.Wrapf(objectstorage.ErrLoonPermanent, "manifest operation failed (code=%d): %s", int(result.err_code), message)
 }
 
-func openTransaction(base string, version int64, config *indexpb.StorageConfig) (C.LoonTransactionHandle, error) {
+func openTransaction(base string, version, size int64, config *indexpb.StorageConfig) (C.LoonTransactionHandle, error) {
 	var handle C.LoonTransactionHandle
 	properties, err := makeProperties(config)
 	if err != nil {
@@ -77,16 +77,20 @@ func openTransaction(base string, version int64, config *indexpb.StorageConfig) 
 	cBase := C.CString(base)
 	defer C.free(unsafe.Pointer(cBase))
 	resolver := C.int32_t(C.LOON_TRANSACTION_RESOLVE_FAIL)
-	err = handleResult(C.loon_transaction_open(cBase, properties, C.int64_t(version), C.int64_t(-1), resolver, C.uint32_t(1), &handle))
+	readSize := size
+	if readSize <= 0 {
+		readSize = -1
+	}
+	err = handleResult(C.loon_transaction_open(cBase, properties, C.int64_t(version), C.int64_t(readSize), resolver, C.uint32_t(1), &handle))
 	return handle, err
 }
 
 func GetManifestHandle(descriptor string, config *indexpb.StorageConfig) (*C.LoonManifest, error) {
-	base, version, err := UnmarshalManifestPath(descriptor)
+	manifestInfo, err := storagev2.ParseManifestPath(descriptor)
 	if err != nil {
-		return nil, err
+		return nil, merr.WrapErrDataIntegrity(err, "invalid manifest descriptor")
 	}
-	handle, err := openTransaction(base, version, config)
+	handle, err := openTransaction(manifestInfo.BasePath, manifestInfo.ManifestVersion, manifestInfo.Size, config)
 	if err != nil {
 		return nil, err
 	}

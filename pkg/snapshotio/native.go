@@ -18,6 +18,7 @@ package snapshotio
 
 import (
 	"context"
+	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
@@ -27,9 +28,17 @@ import (
 )
 
 // ReadNativeManifestFiles reads the fixed revision recorded by a snapshot.
-// It is shared by export and Restore inventory; callers need no native handle.
+// Standalone callers use this helper; Milvus server Export and Restore inject
+// packed.ReadManifestFiles to retain process-wide CGO limits and metrics.
 func ReadNativeManifestFiles(manifestPath string, config *indexpb.StorageConfig) (*format.NativeManifestFiles, error) {
 	return native.ReadManifestFiles(manifestPath, config)
+}
+
+// ProjectNativeManifestFiles projects a borrowed, non-nil LoonManifest from the
+// same milvus-storage ABI into Go-owned file paths. The caller retains ownership
+// and frees the handle after this call returns.
+func ProjectNativeManifestFiles(handle unsafe.Pointer, manifestPath string) (*format.NativeManifestFiles, error) {
+	return native.ProjectManifestFiles(handle, manifestPath)
 }
 
 // DecodeManifest decodes one native manifest without performing storage I/O.

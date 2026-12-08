@@ -437,7 +437,7 @@ func azureEndpointCloudSuffix(cfg *objectstorage.Config) string {
 	return ""
 }
 
-// StorageConfigFromInstance captures the source configuration sent to export workers.
+// ObjectStorageConfigFromIndexConfig converts a StorageConfig proto into an objectstorage.Config.
 func ObjectStorageConfigFromIndexConfig(config *indexpb.StorageConfig) *objectstorage.Config {
 	cfg := &objectstorage.Config{}
 	if config == nil {

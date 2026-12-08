@@ -57,8 +57,11 @@ type S3Store struct {
 // NewS3Store retains the caller's client and never changes or closes it.
 // SDK errors are returned intact; callers may apply their boundary mapping.
 func NewS3Store(client *minio.Client, options S3Options) (*S3Store, error) {
-	if client == nil || options.MultipartThreshold < 0 || options.PartSize < minioCopyPartSize ||
-		options.PartSize > minioSingleCopyObjectMaxSize || options.PartConcurrency <= 0 || options.PartRetryAttempts <= 0 {
+	if client == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid S3 copy configuration")
+	}
+	if !options.DisableMultipart && (options.MultipartThreshold < 0 || options.PartSize < minioCopyPartSize ||
+		options.PartSize > minioSingleCopyObjectMaxSize || options.PartConcurrency <= 0 || options.PartRetryAttempts <= 0) {
 		return nil, merr.WrapErrParameterInvalidMsg("invalid S3 copy configuration")
 	}
 	return &S3Store{client: client, options: options}, nil

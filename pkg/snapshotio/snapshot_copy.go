@@ -114,6 +114,21 @@ func ExecuteSnapshotExport(
 	permits chan struct{},
 	progress func(int64, int64, int64),
 ) (*datapb.SnapshotExportCopyResponse, error) {
+	return ExecuteSnapshotExportWithManifestReader(ctx, req, sourceCM, resolved, permits, progress, nil)
+}
+
+// ExecuteSnapshotExportWithManifestReader is like ExecuteSnapshotExport, with
+// an optional ManifestReader override (used by Milvus server DataNode workers
+// to route native manifest reads through packed.ReadManifestFiles).
+func ExecuteSnapshotExportWithManifestReader(
+	ctx context.Context,
+	req *datapb.SnapshotExportCopyRequest,
+	sourceCM ChunkManager,
+	resolved *ResolvedForeignStorage,
+	permits chan struct{},
+	progress func(int64, int64, int64),
+	readManifest ManifestReader,
+) (*datapb.SnapshotExportCopyResponse, error) {
 	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.GetSnapshotMetadataPath(), false)
 	if err != nil {
 		return nil, err
@@ -134,6 +149,7 @@ func ExecuteSnapshotExport(
 		segRange:     segmentRange{Start: req.GetSegmentStart(), End: req.GetSegmentEnd()},
 		permits:      permits,
 		progress:     progress,
+		readManifest: readManifest,
 	})
 	if err != nil {
 		return nil, err

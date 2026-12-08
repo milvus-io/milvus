@@ -35,7 +35,7 @@ type SnapshotExportTestPlan struct {
 	sourceRoot string
 }
 
-// BuildSnapshotExportPlanForTest exposes real planners only in this package's tests.
+// BuildSnapshotExportPlanForTest exposes real planners to test-tagged integration fixtures.
 func BuildSnapshotExportPlanForTest(ctx context.Context, sourceCM, targetCM ChunkManager,
 	sourceBucket, targetBucket string, snapshot *SnapshotData, targetPath string,
 	targetConfig, sourceConfig *indexpb.StorageConfig,

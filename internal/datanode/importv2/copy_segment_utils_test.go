@@ -310,7 +310,7 @@ func TestCollectSegmentFiles_UsesSourceStorageConfigForV3(t *testing.T) {
 			cfg := &indexpb.StorageConfig{BucketName: "foreign-source", RootPath: "foreign-root"}
 			manifest := packed.MarshalManifestPath(prefix+"foreign-root/files/insert_log/100/1/10", 2)
 			calls := 0
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 				calls++
 				require.Equal(t, manifest, got)
 				require.Same(t, cfg, gotCfg)
@@ -331,7 +331,7 @@ func TestCollectSegmentFiles_LocalV3ManifestKeysAreCompletePaths(t *testing.T) {
 	base := path.Join(root, "insert_log/100/1/10")
 	manifest := packed.MarshalManifestPath(base, 2)
 	data, delta, lob := path.Join(base, "_data/0"), path.Join(base, "_delta/7"), path.Join(root, "insert_log/100/1/lobs/101/_data/0")
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, got string, gotCfg *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 		require.Equal(t, manifest, got)
 		require.Same(t, cfg, gotCfg)
 		return manifestInventoryForTest([]string{data}, []packed.LobFileInfo{{Path: lob, FieldID: 101}}), nil
@@ -2364,7 +2364,7 @@ func TestCopySegmentAndIndexFiles_ExternalTable(t *testing.T) {
 		SegmentId:      666,
 	}
 
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(manifestInventoryForTest([]string{
+	defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest([]string{
 		"files/insert_log/111/222/333/_data/0",
 		"files/insert_log/111/222/333/_metadata/manifest.json",
 	}, nil), nil).Build().UnPatch()
@@ -2417,7 +2417,7 @@ func TestCollectSegmentFiles_WithManifest(t *testing.T) {
 			if empty {
 				physical = nil
 			}
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(manifestInventoryForTest(physical, nil), nil).Build().UnPatch()
+			defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest(physical, nil), nil).Build().UnPatch()
 			files, err := collectSegmentFiles(context.Background(), nil, &indexpb.StorageConfig{BucketName: "test-bucket"},
 				&datapb.CopySegmentSource{
 					SegmentId: 333, StorageVersion: storage.StorageV3,
@@ -2587,7 +2587,7 @@ func TestCopySegmentAndIndexFiles_WithManifest(t *testing.T) {
 			if mode == "new revision" {
 				inventory.Indexes = []packed.ManifestIndexInfo{{IndexID: 1}}
 			}
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(inventory, nil).Build().UnPatch()
+			defer mockey.Mock(packed.ReadManifestFiles).Return(inventory, nil).Build().UnPatch()
 			defer mockey.Mock(packed.GetManifestIndexInfos).Return(inventory.Indexes, nil).Build().UnPatch()
 			republished := packed.MarshalManifestPath("files/insert_log/444/555/666", 3)
 			defer mockey.Mock(packed.CommitManifestUpdates).Return(republished, nil).Build().UnPatch()
@@ -2665,7 +2665,7 @@ func TestCopySegmentAndIndexFiles_LocalStorageV3UsesCompletePaths(t *testing.T) 
 	require.NoError(t, cm.Write(ctx, sourceDeltaPath, []byte("delta-data")))
 	require.NoError(t, cm.Write(ctx, sourcePathlessDeltaPath, []byte("pathless-delta-data")))
 
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(manifestInventoryForTest([]string{sourcePath, sourceDeltaPath, sourcePathlessDeltaPath}, nil), nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestFiles).Return(manifestInventoryForTest([]string{sourcePath, sourceDeltaPath, sourcePathlessDeltaPath}, nil), nil).Build().UnPatch()
 
 	source := &datapb.CopySegmentSource{
 		CollectionId:     111,
@@ -2784,7 +2784,7 @@ func TestCopySegmentAndIndexFiles_ExternalSourceToLocalCanonicalLayout(t *testin
 	// Mock the foreign provider's enumeration, but perform every destination
 	// write through a real LocalChunkManager. Manifest contents are opaque here;
 	// this test checks copy destinations, not native manifest deserialization.
-	mInventory := mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	mInventory := mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 		base, _, err := packed.UnmarshalManifestPath(manifest)
 		require.NoError(t, err)
 		_ = base
@@ -2945,7 +2945,7 @@ func TestCopySegmentAndIndexFiles_V3WithTextAndJsonStats(t *testing.T) {
 		NewBuildIds:    map[int64]int64{7000: 7777, 8000: 9000},
 	}
 
-	mInventory := mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(_ string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	mInventory := mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 		// The native manifest lists the physical TEXT/JSON files under _stats/.
 		return manifestInventoryForTest([]string{
 			"files/insert_log/111/222/333/_data/0",
@@ -3678,7 +3678,7 @@ func TestCopySegmentTask_SharedLOB(t *testing.T) {
 		req.Targets = append(req.Targets, &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: id + 10, TargetRootPath: root})
 	}
 	var prepared atomic.Int64
-	defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 		prepared.Add(1)
 		return inventory[manifest], nil
 	}).Build().UnPatch()
@@ -3748,7 +3748,7 @@ func TestCopySegmentTask_NativeReferenceValidationBeforeWrites(t *testing.T) {
 				req.Sources[1].ManifestPath = packed.MarshalManifestPath("", 1)
 			}
 			var reads, copies, commits, invalidCopies, invalidCommits atomic.Int64
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, manifest string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 				reads.Add(1)
 				base, _, err := packed.UnmarshalManifestPath(manifest)
 				if err != nil {
@@ -3848,7 +3848,7 @@ func TestPrepareSegmentCopy_ExternalCollectionValidation(t *testing.T) {
 			}
 			inventory := manifestInventoryForTest(paths, nil)
 			inventory.LobFiles = lobs
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).Return(inventory, nil).Build().UnPatch()
+			defer mockey.Mock(packed.ReadManifestFiles).Return(inventory, nil).Build().UnPatch()
 
 			plan, err := prepareSegmentCopy(context.Background(), nil, nil, source, target)
 			switch kind {
@@ -3935,7 +3935,7 @@ func TestCollectSegmentFilesExternalReferences(t *testing.T) {
 			}
 			before := append([]string(nil), native.ColumnFiles...)
 			calls := 0
-			defer mockey.Mock(snapshotstorage.ReadNativeManifestFiles).To(func(string, *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+			defer mockey.Mock(packed.ReadManifestFiles).To(func(context.Context, string, *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
 				calls++
 				return native, nil
 			}).Build().UnPatch()

@@ -26,6 +26,7 @@ package snapshotio
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -82,6 +83,9 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	if err != nil {
 		return nil, err
 	}
+	if bucket == "" && !filepath.IsAbs(req.SourceMetadataURI) {
+		return nil, merr.WrapErrParameterInvalidMsg("snapshot metadata URI must be an absolute path or remote URI")
+	}
 	root, ok := DeriveSnapshotRootPath(req.SourceMetadataURI)
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("snapshot metadata URI requires a snapshot root")
@@ -90,9 +94,15 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 	if err != nil {
 		return nil, err
 	}
+	if (bucket == "") != (resolved.ForeignBucket == "") {
+		return nil, merr.WrapErrParameterInvalidMsg("snapshot source and target must both use remote URIs or both use local paths")
+	}
 	sourceCM := &chunkManagerAdapter{reader: source, bucket: bucket, root: root}
 	snapshot, err := NewSnapshotReader(sourceCM).ReadSnapshot(ctx, req.SourceMetadataURI, false)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateSnapshotMetadataLocation(req.SourceMetadataURI, snapshot.SnapshotInfo); err != nil {
 		return nil, err
 	}
 	if typeutil.IsExternalCollection(snapshot.Collection.GetSchema()) {
@@ -116,7 +126,7 @@ func CopySnapshot(ctx context.Context, source objectstore.ObjectReader, target o
 		}
 		ranges = append(ranges, *result)
 	}
-	prepared, err := prepareRanges(ctx, snapshot, req.TargetRoot, resolved, ranges)
+	prepared, err := prepareRanges(ctx, snapshot, sourceCM.RootPath(), bucket, req.TargetRoot, resolved, ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -311,18 +321,21 @@ func copyRange(ctx context.Context, req copyRangeRequest) (*rangeResult, error) 
 	return result, nil
 }
 
-func prepareRanges(ctx context.Context, snapshot *SnapshotData, targetRoot string, resolved *ResolvedForeignStorage, results []rangeResult) (*publication, error) {
-	sourceRoot, _ := DeriveSnapshotRootPath(snapshot.MetadataPath)
+func prepareRanges(
+	ctx context.Context,
+	snapshot *SnapshotData,
+	sourceRoot string,
+	srcBucket string,
+	targetRoot string,
+	resolved *ResolvedForeignStorage,
+	results []rangeResult,
+) (*publication, error) {
 	plan, err := buildSnapshotExportMetadataPlan(snapshot, sourceRoot, targetRoot)
 	if err != nil {
 		return nil, err
 	}
 	// Empty snapshots also need overlap protection; they have no range copy.
-	sourceBucket, _, _, err := ParseForeignURI(snapshot.MetadataPath)
-	if err != nil {
-		return nil, err
-	}
-	if sourceBucket == resolved.ForeignBucket && NormalizeSnapshotObjectPath(plan.MetadataURI) == NormalizeSnapshotObjectPath(snapshot.MetadataPath) {
+	if srcBucket == resolved.ForeignBucket && NormalizeSnapshotObjectPath(plan.MetadataURI) == NormalizeSnapshotObjectPath(snapshot.MetadataPath) {
 		return nil, merr.WrapErrParameterInvalidMsg("export metadata would overwrite its source")
 	}
 	ranges := append([]rangeResult(nil), results...)

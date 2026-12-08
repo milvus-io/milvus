@@ -1151,8 +1151,6 @@ func TestSnapshotSegmentVisitorCancellationWhileWaitingForPermit(t *testing.T) {
 	require.Len(t, permits, 1)
 }
 
-// PrepareSnapshotExportMetadataForTest exposes metadata preparation to external tests.
-
 type testChunkManager struct{ root string }
 
 func newTestChunkManager(root string) *testChunkManager { return &testChunkManager{root} }
@@ -1776,4 +1774,191 @@ func TestCopySnapshotExportPlanClassifiesProviderErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProjectNativeManifestFilesNilHandle(t *testing.T) {
+	_, err := ProjectNativeManifestFiles(nil, `{"base_path":"root","ver":1}`)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+type memoryChunkManager struct {
+	root    string
+	objects map[string][]byte
+}
+
+func (m *memoryChunkManager) RootPath() string { return m.root }
+func (m *memoryChunkManager) Read(_ context.Context, key string) ([]byte, error) {
+	b, ok := m.objects[key]
+	if !ok {
+		return nil, merr.WrapErrIoKeyNotFound(key)
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (m *memoryChunkManager) Write(_ context.Context, key string, b []byte) error {
+	m.objects[key] = append([]byte(nil), b...)
+	return nil
+}
+
+func (m *memoryChunkManager) Remove(_ context.Context, key string) error {
+	delete(m.objects, key)
+	return nil
+}
+
+func (m *memoryChunkManager) MultiRemove(_ context.Context, keys []string) error {
+	for _, key := range keys {
+		delete(m.objects, key)
+	}
+	return nil
+}
+
+func TestFinalizeSnapshotExportSourceRootAndBareKeyOverlap(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("bare key empty snapshot rejects same-bucket overwrite", func(t *testing.T) {
+		source := &memoryChunkManager{root: "files", objects: make(map[string][]byte)}
+		data := &SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
+			Collection:   &datapb.CollectionDescription{},
+		}
+		metadata, _, err := NewSnapshotWriter(source).SaveToRootWithSize(ctx, data, "files", datapb.SnapshotLayout_SnapshotLayoutReferenced)
+		require.NoError(t, err)
+		req := &datapb.SnapshotExportCopyRequest{
+			SnapshotId:           1,
+			CollectionId:         100,
+			SnapshotMetadataPath: metadata,
+			SourceStorageConfig:  &indexpb.StorageConfig{BucketName: "same-bucket", RootPath: "files"},
+			TargetUri:            "s3://same-bucket/files",
+		}
+		resolved := &ResolvedForeignStorage{
+			ForeignBucket: "same-bucket",
+			ForeignCM:     source,
+			ForeignStorageConfig: &indexpb.StorageConfig{
+				Address:       "minio:9000",
+				CloudProvider: "minio",
+				BucketName:    "same-bucket",
+				RootPath:      "files",
+			},
+		}
+		_, err = FinalizeSnapshotExport(ctx, req, nil, source, resolved)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "overwrite its source")
+	})
+
+	t.Run("referenced snapshot uses sourceCM root consistently", func(t *testing.T) {
+		source := &memoryChunkManager{root: "legacy-root", objects: make(map[string][]byte)}
+		target := &memoryChunkManager{root: "exports/out", objects: make(map[string][]byte)}
+		segManifest := `{"base_path":"legacy-root/insert_log/100/1/10","ver":1}`
+		data := &SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 100},
+			Collection:   &datapb.CollectionDescription{},
+			Segments: []*datapb.SegmentDescription{{
+				SegmentId:      10,
+				PartitionId:    1,
+				StorageVersion: StorageV3,
+				ManifestPath:   segManifest,
+			}},
+		}
+		metadata, _, err := NewSnapshotWriter(source).SaveToRootWithSize(ctx, data, "other-root", datapb.SnapshotLayout_SnapshotLayoutReferenced)
+		require.NoError(t, err)
+		req := &datapb.SnapshotExportCopyRequest{
+			SnapshotId:           2,
+			CollectionId:         100,
+			SnapshotMetadataPath: metadata,
+			SourceStorageConfig:  &indexpb.StorageConfig{BucketName: "src-bucket", RootPath: "legacy-root"},
+			TargetUri:            "s3://dst-bucket/exports/out",
+		}
+		tasks := []*datapb.SnapshotExportCopyTask{{
+			TaskId:       1,
+			SegmentStart: 0,
+			SegmentEnd:   1,
+			Result: &datapb.SnapshotExportCopyResponse{
+				TaskId:      1,
+				State:       datapb.ImportTaskStateV2_Completed,
+				Status:      merr.Success(),
+				CopiedFiles: 1,
+				TotalFiles:  1,
+			},
+		}}
+		resolved := &ResolvedForeignStorage{
+			ForeignBucket: "dst-bucket",
+			ForeignCM:     target,
+			ForeignStorageConfig: &indexpb.StorageConfig{
+				Address:       "minio:9000",
+				CloudProvider: "minio",
+				BucketName:    "dst-bucket",
+				RootPath:      "exports/out",
+			},
+		}
+		res, err := FinalizeSnapshotExport(ctx, req, tasks, source, resolved)
+		require.NoError(t, err)
+		require.Equal(t, "minio://minio:9000/dst-bucket/exports/out/snapshots/100/metadata/2.json", res.MetadataURI)
+		stagingBytes, ok := target.objects[GetSnapshotStagingMetadataPath("exports/out")]
+		require.True(t, ok)
+		staged := &datapb.SnapshotMetadata{}
+		require.NoError(t, protojson.Unmarshal(stagingBytes, staged))
+		require.Len(t, staged.GetStoragev2ManifestList(), 1)
+		// sourceCM.RootPath() ("legacy-root") must be stripped cleanly, matching worker copyRange.
+		require.JSONEq(t, `{"base_path":"exports/out/files/insert_log/100/1/10","ver":1}`, staged.GetStoragev2ManifestList()[0].GetManifest())
+	})
+}
+
+func TestCopySnapshotSourceAndMetadataValidation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("rejects bare relative source metadata URI", func(t *testing.T) {
+		store := snapshotTestStore{}
+		_, err := CopySnapshot(ctx, store, store, CopyRequest{
+			SourceMetadataURI: "root/snapshots/100/metadata/1.json",
+			TargetRoot:        "s3://bucket/exports/attempt-1",
+		}, Options{Concurrency: 1})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("rejects mixing local source and remote target", func(t *testing.T) {
+		store := snapshotTestStore{}
+		_, err := CopySnapshot(ctx, store, store, CopyRequest{
+			SourceMetadataURI: "/tmp/root/snapshots/100/metadata/1.json",
+			TargetRoot:        "s3://bucket/exports/attempt-1",
+		}, Options{Concurrency: 1})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("rejects mismatched metadata identity before copying", func(t *testing.T) {
+		sourceCM := &memoryChunkManager{root: "src", objects: make(map[string][]byte)}
+		data := &SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 999, CollectionId: 100},
+			Collection:   &datapb.CollectionDescription{},
+			Segments: []*datapb.SegmentDescription{{
+				SegmentId:      10,
+				PartitionId:    1,
+				StorageVersion: StorageV2,
+				Binlogs:        []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "src/data"}}}},
+			}},
+		}
+		metaBytes, err := protojson.Marshal(&datapb.SnapshotMetadata{
+			FormatVersion: SnapshotFormatVersion,
+			SnapshotInfo:  data.SnapshotInfo,
+			Collection:    data.Collection,
+			ManifestList:  []string{"src/snapshots/100/manifests/segment_10.avro"},
+			SegmentIds:    []int64{10},
+			Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		})
+		require.NoError(t, err)
+		sourceCM.objects["src/snapshots/100/metadata/1.json"] = metaBytes
+		copied := false
+		reader := snapshotTestStore{read: func(ctx context.Context, obj objectstore.Object) ([]byte, error) {
+			return sourceCM.Read(ctx, obj.Key)
+		}}
+		target := snapshotTestStore{copy: func(context.Context, objectstore.CopyRequest) (int64, error) {
+			copied = true
+			return 0, nil
+		}}
+		_, err = CopySnapshot(ctx, reader, target, CopyRequest{
+			SourceMetadataURI: "s3://src-bucket/src/snapshots/100/metadata/1.json",
+			TargetRoot:        "s3://dst-bucket/exports/attempt-1",
+		}, Options{Concurrency: 1})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.False(t, copied, "copy must not execute when metadata location disagrees with snapshot_info")
+	})
 }

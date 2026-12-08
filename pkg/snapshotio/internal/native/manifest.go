@@ -65,6 +65,16 @@ func ReadManifestFiles(manifestPath string, config *indexpb.StorageConfig) (*Man
 	return files, nil
 }
 
+// ProjectManifestFiles projects a borrowed, non-nil LoonManifest from the same
+// milvus-storage ABI into Go-owned inventory paths. The caller keeps it alive
+// and immutable during this call and frees the handle after returning.
+func ProjectManifestFiles(handle unsafe.Pointer, manifestPath string) (*ManifestFiles, error) {
+	if handle == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
+	}
+	return inventory(manifestPath, (*C.LoonManifest)(handle))
+}
+
 // DecodeManifest uses the backup/restore-only codec. It borrows data for this
 // synchronous call; the returned inventory owns its strings after native cleanup.
 func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
