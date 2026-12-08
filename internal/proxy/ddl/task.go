@@ -1169,17 +1169,13 @@ func validateAddStructSubFieldRequest(schema *schemapb.CollectionSchema, plan *s
 	}
 	newField := proto.Clone(field).(*schemapb.FieldSchema)
 	newField.Name = rawName
-	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
-		parentExt := parent.GetExternalField()
-		if parentExt == "" {
-			parentExt = structPath
+	if typeutil.IsExternalCollection(schema) {
+		allowShortName := !typeutil.NewStorageColumnResolver(schema).IsMilvusTable()
+		mapping, err := schemautil.NormalizeExternalStructSubFieldMapping(parent, rawName, field.GetExternalField(), allowShortName)
+		if err != nil {
+			return err
 		}
-		expectedExt := storedStructSubFieldName(parentExt, rawName)
-		if field.GetExternalField() != "" && field.GetExternalField() != expectedExt {
-			return merr.WrapErrParameterInvalidMsg("struct %q child %q must map to %q; external_field=%q", structPath, rawName, expectedExt, field.GetExternalField())
-		}
-		// Mapping is validated above. Keep the common protected-role checks
-		// unchanged, and preserve the mapping on the actual request field.
+		field.ExternalField = mapping
 		newField.ExternalField = ""
 	}
 	if err := validateAddStructSubFieldProperties(&schemapb.StructArrayFieldSchema{Fields: []*schemapb.FieldSchema{newField}}); err != nil {
@@ -1215,6 +1211,9 @@ func validateAddStructSubFieldRequest(schema *schemapb.CollectionSchema, plan *s
 			mergedSchema.StructArrayFields[i].Fields = append(mergedSchema.StructArrayFields[i].Fields, proto.Clone(field).(*schemapb.FieldSchema))
 			break
 		}
+	}
+	if err := typeutil.ValidateExternalCollectionResolvedSchema(mergedSchema); err != nil {
+		return err
 	}
 	return validateTextStorageV3Enabled(mergedSchema)
 }

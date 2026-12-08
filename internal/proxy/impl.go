@@ -1023,13 +1023,6 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 	}
 
 	if typeutil.IsExternalCollection(dresp.GetSchema()) {
-		if !typeutil.NewStorageColumnResolver(dresp.GetSchema()).IsMilvusTable() {
-			// PyMilvus uses this status and reason to fall back to AddCollectionField.
-			return &milvuspb.AlterCollectionSchemaResponse{
-				AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg(
-					"alter collection schema operation is not supported for external collection %s", request.GetCollectionName())),
-			}, nil
-		}
 		action := request.GetAction()
 		if action == nil {
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("action is nil"))}, nil
@@ -1043,6 +1036,14 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 			}
 		case nil:
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("unknown action type in alter collection schema request"))}, nil
+		}
+		if !typeutil.NewStorageColumnResolver(dresp.GetSchema()).IsMilvusTable() &&
+			(plan == nil || plan.Kind != schemautil.AlterSchemaAddStructSubField) {
+			// PyMilvus uses this status and reason to fall back to AddCollectionField.
+			return &milvuspb.AlterCollectionSchemaResponse{
+				AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg(
+					"alter collection schema operation is not supported for external collection %s", request.GetCollectionName())),
+			}, nil
 		}
 		if plan == nil || (plan.Kind != schemautil.AlterSchemaAddField && plan.Kind != schemautil.AlterSchemaAddStructSubField) {
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrOperationNotSupportedMsg("external collections support only mapped milvus-table field additions"))}, nil
