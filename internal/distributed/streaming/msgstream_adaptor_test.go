@@ -31,7 +31,6 @@ func TestDelegatorMsgstreamFactory(t *testing.T) {
 			t.Errorf("NewTtMsgStream returned nil stream")
 		}
 	})
-
 }
 
 func TestDelegatorMsgstreamAdaptor(t *testing.T) {

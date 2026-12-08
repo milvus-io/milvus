@@ -75,7 +75,6 @@ func (s *NodeManagerSuite) TestNodeInfo() {
 	})
 	s.Equal(int64(1), node.ID())
 	s.Equal("localhost", node.Addr())
-
 }
 
 // TestMemCapacityFunctionality tests memory capacity related methods

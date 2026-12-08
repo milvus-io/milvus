@@ -202,7 +202,6 @@ func (suite *ServiceSuite) SetupSuite() {
 	suite.T().Cleanup(withStreamingQueryNodes(map[string]typeutil.UniqueSet{
 		meta.DefaultResourceGroupName: streamingNodes,
 	}))
-
 }
 
 func (suite *ServiceSuite) SetupTest() {
