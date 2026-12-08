@@ -531,6 +531,17 @@ StringIndexSort::Reverse_Lookup(size_t offset) const {
                                  idx_to_offsets_size_);
 }
 
+bool
+StringIndexSort::Reverse_Lookup(size_t offset, std::string& output) const {
+    assert(impl_ != nullptr);
+    return impl_->Reverse_Lookup(offset,
+                                 total_num_rows_,
+                                 valid_bitset_,
+                                 idx_to_offsets_ptr_,
+                                 idx_to_offsets_size_,
+                                 output);
+}
+
 int64_t
 StringIndexSort::Size() {
     return total_size_;
@@ -1334,6 +1345,26 @@ StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
     return std::nullopt;
 }
 
+bool
+StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
+                                          size_t total_num_rows,
+                                          const TargetBitmap& valid_bitset,
+                                          const int32_t* idx_to_offsets_ptr,
+                                          size_t idx_to_offsets_size,
+                                          std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        size_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx < unique_values_.size()) {
+            output = unique_values_[unique_idx];
+            return true;
+        }
+    }
+    return false;
+}
+
 int64_t
 StringIndexSortMemoryImpl::Size() {
     size_t size = 0;
@@ -1840,6 +1871,29 @@ StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
     }
 
     return std::nullopt;
+}
+
+bool
+StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
+                                        size_t total_num_rows,
+                                        const TargetBitmap& valid_bitset,
+                                        const int32_t* idx_to_offsets_ptr,
+                                        size_t idx_to_offsets_size,
+                                        std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        int32_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx >= 0 &&
+            static_cast<size_t>(unique_idx) < unique_count_) {
+            auto entry = GetEntry(unique_idx);
+            auto value = entry.get_string_view();
+            output.assign(value.data(), value.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 int64_t
