@@ -919,6 +919,7 @@ func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {
 		alterTask.SetLogger(mlog.With())
 
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		appendF := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 			resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 			for i := range msgs {
@@ -980,6 +981,7 @@ func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {
 
 		appendedCount := atomic.NewInt32(0)
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		appendF2 := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 			resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 			for i := range msgs {
@@ -1041,6 +1043,7 @@ func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {
 		// First call fails, subsequent calls succeed
 		callCount := atomic.NewInt32(0)
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		appendF := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 			resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 			count := callCount.Inc()
@@ -1104,6 +1107,7 @@ func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {
 		dropTask.SetLogger(mlog.With())
 
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		appendF := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 			resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 			for i := range msgs {
@@ -1160,6 +1164,7 @@ func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {
 
 		// WAL mock succeeds but never acks
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		mw.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 				resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
@@ -1223,6 +1228,7 @@ func TestDoForcePromoteFixIncompleteBroadcasts(t *testing.T) {
 		resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 		mw := mock_streaming.NewMockWALAccesser(t)
+		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 		streaming.SetWALForTest(mw)
 
 		metrics := newBroadcasterMetrics()

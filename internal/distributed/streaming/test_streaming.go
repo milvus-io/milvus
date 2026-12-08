@@ -160,6 +160,10 @@ func (n *noopWALAccesser) Replicate() ReplicateService {
 	return &noopReplicateService{}
 }
 
+func (n *noopWALAccesser) ControlChannel() string {
+	return funcutil.GetControlChannel("noop")
+}
+
 func (n *noopWALAccesser) Balancer() Balancer {
 	return &noopBalancer{}
 }

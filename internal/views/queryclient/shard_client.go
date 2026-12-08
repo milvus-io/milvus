@@ -956,7 +956,9 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 			planReq.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: params.consistencyLevel}
 		}
 	}
-	return s.queryPlanClient.GetQueryPlan(ctx, targetShardID, planReq)
+	var source *types.PChannelInfoAssigned
+	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), targetShardID, planReq)
+	return resp, source, err
 }
 
 // fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.

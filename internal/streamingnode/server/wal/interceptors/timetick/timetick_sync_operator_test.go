@@ -91,7 +91,7 @@ func TestTimeTickSyncOperator(t *testing.T) {
 			TimeTick:  mm.TimeTick(),
 		}, nil
 	})
-	tick, err := operator.Sync(context.Background(), true)
+	tick, err := operator.sync(context.Background(), true, nil)
 	assert.NoError(t, err)
 	assert.Greater(t, tick, ts)
 	assert.Equal(t, appended, tick)
@@ -101,7 +101,7 @@ func TestTimeTickSyncOperator(t *testing.T) {
 	pending, err := operator.AckManager().Allocate(context.Background())
 	assert.NoError(t, err)
 	defer pending.Ack(ack.OptSync())
-	tick, err = operator.Sync(context.Background(), true)
+	tick, err = operator.sync(context.Background(), true, nil)
 	assert.NoError(t, err)
 	assert.Zero(t, tick)
 }

@@ -55,11 +55,13 @@ type ModuleConfig struct {
 
 // VChannelRecoveryModule owns all recovery_storage state for one vchannel.
 type VChannelRecoveryModule struct {
-	localQueries          *localQueryResources
-	queryRetention        QueryRetention
-	queryObservedTimeTick uint64
-	queryBarrierTimeTick  uint64
-	summaryManager        *walsummary.Manager
+	queryResources          *queryresource.Manager
+	queryTransformLogStream wal.TransformLogStream
+	querySealed             map[int64]bool
+	queryRetention          QueryRetention
+	queryObservedTimeTick   uint64
+	queryBarrierTimeTick    uint64
+	summaryManager          *walsummary.Manager
 
 	// mu serializes WAL observation with snapshot state transitions. In
 	// particular, segments may grow when CreateSegment is observed while the
@@ -128,17 +130,15 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 		onL0Materialized:  config.OnL0Materialized,
 	}
 	if config.QueryRetention == nil {
-		module.localQueries = &localQueryResources{
-			Manager: queryresource.NewManager(queryresource.Config{
-				ChunkManager:     config.QueryStatsChunkManager,
-				Builders:         config.QueryRuntimeModuleBuilders,
-				Scheduler:        config.QueryScheduler,
-				Dispatcher:       config.QueryDispatcher,
-				LoadInfoProvider: config.QueryViewLoadInfoProvider,
-			}),
-			stream: config.TransformLogStream,
-			sealed: make(map[int64]bool),
-		}
+		module.queryResources = queryresource.NewManager(queryresource.Config{
+			ChunkManager:     config.QueryStatsChunkManager,
+			Builders:         config.QueryRuntimeModuleBuilders,
+			Scheduler:        config.QueryScheduler,
+			Dispatcher:       config.QueryDispatcher,
+			LoadInfoProvider: config.QueryViewLoadInfoProvider,
+		})
+		module.queryTransformLogStream = config.TransformLogStream
+		module.querySealed = make(map[int64]bool)
 	}
 	if config.VChannelMeta != nil {
 		if adoptVChannelMeta {
@@ -268,9 +268,9 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		return true, merr.Wrap(err, "admit L0 materialization")
 	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
-	if m.localQueries != nil {
-		m.localQueries.ObserveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
-		m.localQueries.TryBuildLocked(m.queryWALViewLocked)
+	if m.queryResources != nil {
+		m.queryResources.ObserveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
+		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
 	}
 	return true, nil
 }
@@ -579,9 +579,9 @@ func (m *VChannelRecoveryModule) SegmentDataUpdated(segmentID int64, view *segme
 func (m *VChannelRecoveryModule) markSegmentViewUpdated(segmentID int64, view *segment.SegmentView) {
 	m.mu.Lock()
 	m.markSegmentViewUpdatedLocked(segmentID, view)
-	if m.localQueries != nil {
+	if m.queryResources != nil {
 		m.publishSegmentSealedLocked(segmentID)
-		m.localQueries.TryBuildLocked(m.queryWALViewLocked)
+		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
 	}
 	completed := m.completeDropsLocked()
 	m.mu.Unlock()
@@ -865,8 +865,8 @@ func (m *VChannelRecoveryModule) completeSegmentCleanup(segmentID int64, view *s
 	}
 	delete(m.cleanupSegments, segmentID)
 	delete(m.segments, segmentID)
-	if m.localQueries != nil {
-		delete(m.localQueries.sealed, segmentID)
+	if m.queryResources != nil {
+		delete(m.querySealed, segmentID)
 	}
 	m.dirtyMu.Lock()
 	delete(m.dirtySegments, segmentID)

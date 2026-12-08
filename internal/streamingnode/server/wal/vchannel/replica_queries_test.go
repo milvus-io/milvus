@@ -206,7 +206,10 @@ func TestReplicaQueryRetentionAcrossWriterLifetimes(t *testing.T) {
 		})
 		require.NoError(t, err)
 		t.Cleanup(writer.Close)
-		require.Nil(t, writer.Module("v1").localQueries)
+		module := writer.Module("v1")
+		require.Nil(t, module.queryResources)
+		require.Nil(t, module.queryTransformLogStream)
+		require.Nil(t, module.querySealed)
 		require.Nil(t, writer.queryDispatcher)
 		_, owned := writer.GetQueryRuntime(key)
 		require.False(t, owned)
@@ -287,6 +290,31 @@ func TestReplicaQueryPinsDroppedChannel(t *testing.T) {
 	_, removed := acquireReplicaView(q, 12)
 	expectReplicaAdmission(t, removed, false)
 	q.Release(snview.ReleaseResource{Key: lateKey})
+}
+
+func TestQueryViewCapturePrefersCallerContext(t *testing.T) {
+	meta := &viewpb.QueryViewMeta{Vchannel: "v1"}
+	view := walview.VChannelWALView{
+		CaptureQueryView: func(*viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool {
+			t.Fatal("replica capture fell back to the local snapshot")
+			return false
+		},
+		CaptureQueryViewWithContext: func(ctx context.Context, target *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+			require.Same(t, meta, target)
+			if ctx.Err() != nil {
+				return false
+			}
+			install(walview.VChannelWALView{VChannel: target.Vchannel})
+			return true
+		},
+	}
+	installed := 0
+	install := func(v walview.VChannelWALView) { require.Equal(t, "v1", v.VChannel); installed++ }
+	require.True(t, view.Capture(t.Context(), meta, install))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.False(t, view.Capture(ctx, meta, install))
+	require.Equal(t, 1, installed)
 }
 
 func TestReplicaQueryCaptureReleasesPinOnShutdown(t *testing.T) {

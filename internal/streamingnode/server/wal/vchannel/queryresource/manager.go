@@ -577,8 +577,14 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 				return err
 			}
 		}
-		if err := runtime.PrepareQueryView(ctx, ref.meta.RequiredStreamingVersion); err != nil {
-			return err
+		var prepareErr error
+		if ref.meta.RequiredStreamingVersion > 0 {
+			prepareErr = runtime.PrepareQueryViewForVersion(ctx, ref.meta.RequiredStreamingVersion)
+		} else {
+			prepareErr = runtime.PrepareQueryView(ctx)
+		}
+		if prepareErr != nil {
+			return prepareErr
 		}
 		if err := ref.resources.prepare(ctx, m.loadInfoProvider); err != nil {
 			return err

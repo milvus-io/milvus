@@ -87,8 +87,8 @@ func (impl *timeTickSyncOperator) MVCCManager() *mvcc.MVCCManager {
 	return impl.interceptorBuildParam.MVCCManager
 }
 
-func (impl *timeTickSyncOperator) Sync(ctx context.Context, persisted bool) (uint64, error) {
-	return impl.sync(ctx, persisted, nil)
+func (impl *timeTickSyncOperator) Sync(ctx context.Context, persisted bool) {
+	_, _ = impl.sync(ctx, persisted, nil)
 }
 
 func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, persisted bool, barriers map[string]uint64) (map[string]uint64, error) {

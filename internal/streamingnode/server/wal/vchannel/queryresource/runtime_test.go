@@ -226,6 +226,23 @@ func TestQueryRuntimeBarrierFollowsObservedEvents(t *testing.T) {
 	require.ErrorIs(t, captured.ResourceEventBarrier(ctx), context.Canceled)
 }
 
+func TestPrepareQueryViewStreamingVersion(t *testing.T) {
+	runtime := NewQueryRuntime(&recordingModule{})
+	defer runtime.Close()
+	require.NoError(t, (*QueryRuntime)(nil).PrepareQueryView(t.Context()))
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 42), context.Canceled)
+	var versions []int64
+	view := testWALView(1, "ch", qviews.DataVersion{})
+	view.SyncShardAssignments = func(_ context.Context, version int64, _ func(walview.VChannelResourceEvent) bool) error {
+		versions = append(versions, version)
+		return nil
+	}
+	require.NoError(t, runtime.Initialize(t.Context(), view))
+	require.NoError(t, runtime.PrepareQueryView(t.Context()))
+	require.NoError(t, runtime.PrepareQueryViewForVersion(t.Context(), 42))
+	require.Equal(t, []int64{0, 42}, versions)
+}
+
 func TestQueryRuntimeCancelBlockedObserver(t *testing.T) {
 	runtime := NewQueryRuntime(&recordingModule{})
 	defer runtime.Close()

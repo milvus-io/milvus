@@ -930,12 +930,11 @@ type legacyPlanClient struct {
 	getQueryPlan func(context.Context, qviews.ShardID, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 }
 
-func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	if c.getQueryPlan != nil {
-		resp, err := c.getQueryPlan(ctx, shardID, request)
-		return resp, nil, err
+		return c.getQueryPlan(ctx, shardID, request)
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: c.plans[shardID.VChannel]}, nil, nil
+	return &viewpb.GetQueryPlanResponse{Plan: c.plans[shardID.VChannel]}, nil
 }
 
 func (c *legacyPlanClient) GetMVCCTimestamp(context.Context, qviews.ShardID, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {

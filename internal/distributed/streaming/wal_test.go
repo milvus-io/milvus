@@ -155,6 +155,15 @@ func TestWAL(t *testing.T) {
 	assert.Error(t, resp.UnwrapFirstError())
 }
 
+func TestWALControlChannelCompatibility(t *testing.T) {
+	w := &walAccesserImpl{ctx: t.Context()}
+	patch := mockey.Mock(cchannel.Get).Return("p0_vcchan", nil).Build()
+	defer patch.UnPatch()
+	require.Equal(t, "p0_vcchan", w.ControlChannel())
+	patch.Return("", context.Canceled)
+	require.PanicsWithValue(t, context.Canceled, func() { w.ControlChannel() })
+}
+
 func TestReleaseWithBlockedControlChannelLoader(t *testing.T) {
 	// The node owns the catalog loader. Closing an accessor must release its
 	// in-flight replication request even while the node waits for the binding.

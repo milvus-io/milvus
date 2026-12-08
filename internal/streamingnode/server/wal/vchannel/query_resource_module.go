@@ -3,7 +3,6 @@ package vchannel
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -13,14 +12,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-// localQueryResources adapts the non-replica WAL's in-memory recovery view.
-// A replica receives its live events from its own scanner and never creates this adapter.
-type localQueryResources struct {
-	*queryresource.Manager
-	stream wal.TransformLogStream
-	sealed map[int64]bool
-}
-
 func (m *VChannelRecoveryModule) acceptsQueryVersionLocked(version qviews.DataVersion) bool {
 	return !m.removed && m.vchannelView != nil && m.vchannelView.IsActive() && version.GTE(m.vchannelView.SegmentDataVersionSummary())
 }
@@ -29,7 +20,7 @@ func (m *VChannelRecoveryModule) oldestQueryVersionLocked() (qviews.DataVersion,
 	if m.queryRetention != nil {
 		return m.queryRetention.OldestDataVersion(m.vchannel)
 	}
-	return m.localQueries.OldestDataVersion()
+	return m.queryResources.OldestDataVersion()
 }
 
 func (m *VChannelRecoveryModule) AcquireQueryResource(req snview.AcquireResource) {
@@ -39,54 +30,54 @@ func (m *VChannelRecoveryModule) AcquireQueryResource(req snview.AcquireResource
 	m.mu.Lock()
 	requested := qviews.FromProtoDataVersion(req.Meta.GetVersion().GetDataVersion())
 	if !m.acceptsQueryVersionLocked(requested) {
-		m.localQueries.Reject(req)
+		m.queryResources.Reject(req)
 		m.mu.Unlock()
 		return
 	}
-	m.localQueries.AcquireLocked(req, m.queryWALViewLocked)
+	m.queryResources.AcquireLocked(req, m.queryWALViewLocked)
 	m.mu.Unlock()
 }
 
 func (m *VChannelRecoveryModule) ReleaseQueryResource(req snview.ReleaseResource) {
-	if m == nil || m.localQueries == nil {
+	if m == nil || m.queryResources == nil {
 		return
 	}
-	m.localQueries.Release(req)
+	m.queryResources.Release(req)
 	if m.runtime.Notifier != nil {
 		m.runtime.Notifier.NotifyModuleUpdated(moduleapi.ModuleNameSegment)
 	}
 }
 
 func (m *VChannelRecoveryModule) QueryRuntime(key qviews.QueryViewKey) (*queryresource.QueryRuntime, bool) {
-	if m == nil || m.localQueries == nil {
+	if m == nil || m.queryResources == nil {
 		return nil, false
 	}
-	return m.localQueries.QueryRuntime(key)
+	return m.queryResources.QueryRuntime(key)
 }
 
 func (m *VChannelRecoveryModule) QueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {
-	if m.localQueries == nil {
+	if m.queryResources == nil {
 		return nil, false
 	}
-	return m.localQueries.ReadRuntime(key)
+	return m.queryResources.ReadRuntime(key)
 }
 
 func (m *VChannelRecoveryModule) CloseQueryResources() {
-	if m == nil || m.localQueries == nil {
+	if m == nil || m.queryResources == nil {
 		return
 	}
-	m.localQueries.Close()
+	m.queryResources.Close()
 }
 
 func (m *VChannelRecoveryModule) observeQueryResourceEvent(ctx context.Context, event walview.VChannelResourceEvent) {
-	if m == nil || m.localQueries == nil {
+	if m == nil || m.queryResources == nil {
 		return
 	}
-	m.localQueries.ObserveEvent(ctx, event)
+	m.queryResources.ObserveEvent(ctx, event)
 }
 
 func (m *VChannelRecoveryModule) queryWALViewLocked(meta *viewpb.QueryViewMeta) (walview.VChannelWALView, bool) {
-	if m.vchannelView == nil || m.localQueries == nil || m.localQueries.stream == nil {
+	if m.vchannelView == nil || m.queryTransformLogStream == nil {
 		return walview.VChannelWALView{}, false
 	}
 	state, ok := m.vchannelView.WritePathRecoveryState()
@@ -108,7 +99,7 @@ func (m *VChannelRecoveryModule) queryWALViewLocked(meta *viewpb.QueryViewMeta) 
 	}
 	return walview.VChannelWALView{
 		PChannel: m.pchannel, VChannel: m.vchannel, CollectionID: state.CollectionID,
-		CaptureQueryView: func(_ context.Context, meta *viewpb.QueryViewMeta, captured func(walview.VChannelWALView)) bool {
+		CaptureQueryView: func(meta *viewpb.QueryViewMeta, captured func(walview.VChannelWALView)) bool {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			view, ok := m.queryWALViewLocked(meta)
@@ -122,7 +113,7 @@ func (m *VChannelRecoveryModule) queryWALViewLocked(meta *viewpb.QueryViewMeta) 
 		PrepareQueryView:      m.prepareQueryViewLocked,
 		BaseGrowingTimeTick:   m.queryObservedTimeTick, BaseTransformTimeTick: m.queryObservedTimeTick,
 		LoadInfoVersion: meta.GetLoadInfoVersion(), Schema: schema.GetSchema(), WriteSchema: state.Schema,
-		SegmentSnapshot: snapshot, TransformLogStream: m.localQueries.stream,
+		SegmentSnapshot: snapshot, TransformLogStream: m.queryTransformLogStream,
 		DeleteReplayStartAfterTimeTick: start,
 	}, true
 }
@@ -218,10 +209,10 @@ func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {
 	if meta.GetState() != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED || meta.GetSealedAtDataVersion() == nil {
 		return
 	}
-	if m.localQueries.sealed[id] {
+	if m.querySealed[id] {
 		return
 	}
-	m.localQueries.sealed[id] = true
+	m.querySealed[id] = true
 	m.observeQueryResourceEvent(context.TODO(), walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: id, VChannel: m.vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion())}})
 }
 
@@ -237,8 +228,8 @@ func (m *VChannelRecoveryModule) ObserveQueryBarrier(ctx context.Context, timeti
 		m.queryBarrierTimeTick = timetick
 		m.queryObservedTimeTick = max(m.queryObservedTimeTick, timetick)
 		m.observeQueryResourceEvent(ctx, walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: timetick}})
-		if m.localQueries != nil {
-			m.localQueries.TryBuildLocked(m.queryWALViewLocked)
+		if m.queryResources != nil {
+			m.queryResources.TryBuildLocked(m.queryWALViewLocked)
 		}
 	}
 	return true

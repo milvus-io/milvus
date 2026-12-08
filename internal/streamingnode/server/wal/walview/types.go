@@ -16,8 +16,10 @@ import (
 type VChannelWALView struct {
 	// CaptureQueryView captures a fresh snapshot and registers its consumer under
 	// the VChannel owner lock. The callback must not perform I/O.
-	CaptureQueryView func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
-	RuntimeContext   context.Context
+	CaptureQueryView func(*viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	// CaptureQueryViewWithContext lets replica snapshots observe caller cancellation.
+	CaptureQueryViewWithContext func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	RuntimeContext              context.Context
 
 	// WithResourceEventLock orders a barrier after all already observed WAL events.
 	WithResourceEventLock func(func())
@@ -49,6 +51,14 @@ type VChannelWALView struct {
 	SegmentSnapshot                VisibleSegmentSnapshot
 	TransformLogStream             wal.TransformLogStream
 	DeleteReplayStartAfterTimeTick uint64
+}
+
+// Capture registers a consumer against the requested snapshot, if available.
+func (v VChannelWALView) Capture(ctx context.Context, meta *viewpb.QueryViewMeta, capture func(VChannelWALView)) bool {
+	if v.CaptureQueryViewWithContext != nil {
+		return v.CaptureQueryViewWithContext(ctx, meta, capture)
+	}
+	return v.CaptureQueryView != nil && v.CaptureQueryView(meta, capture)
 }
 
 // VisibleSegmentSnapshot is the historical growing-side insert state captured at a WAL observe point.

@@ -87,6 +87,15 @@ func (w *walAccesserImpl) Local() Local {
 	return localServiceImpl{w}
 }
 
+// ControlChannel returns the control channel name of the wal.
+func (w *walAccesserImpl) ControlChannel() string {
+	name, err := w.getControlChannel(context.Background())
+	if err != nil {
+		panic(err)
+	}
+	return name
+}
+
 // RawAppend writes a record to the log.
 func (w *walAccesserImpl) RawAppend(ctx context.Context, msg message.MutableMessage, opts ...AppendOption) (*types.AppendResult, error) {
 	assertValidMessage(msg)

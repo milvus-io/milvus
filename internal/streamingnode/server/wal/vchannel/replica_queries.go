@@ -324,7 +324,7 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 		return q.syncAssignments(ctx, meta.Vchannel, &covered, required, enqueue)
 	}
 	view.WithResourceEventLock = func(work func()) { q.events.Lock(); defer q.events.Unlock(); work() }
-	view.CaptureQueryView = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
+	view.CaptureQueryViewWithContext = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
 		return q.capture(ctx, m, cb) == nil
 	}
 	install(view)

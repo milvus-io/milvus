@@ -207,7 +207,12 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 }
 
 // PrepareQueryView fences sealed handoffs before View resources are prepared.
-func (r *QueryRuntime) PrepareQueryView(ctx context.Context, required int64) (retErr error) {
+func (r *QueryRuntime) PrepareQueryView(ctx context.Context) error {
+	return r.PrepareQueryViewForVersion(ctx, 0)
+}
+
+// PrepareQueryViewForVersion fences sealed handoffs through the required streaming version.
+func (r *QueryRuntime) PrepareQueryViewForVersion(ctx context.Context, required int64) (retErr error) {
 	timer := runtimePrepareVersion.Begin()
 	defer timer.EndError(&retErr)
 	if r == nil {

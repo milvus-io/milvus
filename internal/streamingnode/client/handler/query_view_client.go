@@ -25,7 +25,7 @@ import (
 // QueryViewClient is the QueryView domain client under HandlerClient.
 type QueryViewClient interface {
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the shard pchannel.
-	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error)
+	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
 	// GetMVCCTimestamp returns query-plan MVCC frontiers from the StreamingNode owning the shard pchannel.
 	GetMVCCTimestamp(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error)
@@ -64,13 +64,17 @@ func (hc *handlerClientImpl) QueryViewClient() QueryViewClient {
 	return hc.queryViewClient
 }
 
-func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	// TODO: Route reads to RO replicas after QueryView directories are scoped to their physical WAL source.
 	level, samples := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel)
 	strong := samples && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong
-	return executeQueryPlanRPC(ctx, qvc, shardID.VChannel, strong, viewpb.QueryPlanService_GetQueryPlan_FullMethodName, func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetQueryPlanResponse, error) {
+	resp, route, err := executeQueryPlanRPC(ctx, qvc, shardID.VChannel, strong, viewpb.QueryPlanService_GetQueryPlan_FullMethodName, func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetQueryPlanResponse, error) {
 		return client.GetQueryPlan(ctx, req)
 	})
+	if err == nil {
+		contextutil.RecordQueryWALReplica(ctx, route)
+	}
+	return resp, err
 }
 
 func (qvc *queryViewClient) GetMVCCTimestamp(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
