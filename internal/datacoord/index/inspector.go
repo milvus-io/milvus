@@ -363,19 +363,20 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
 		return nil, false
 	}
-	// Function outputs are materialized by schema-bump reconciliation, which
-	// advances the segment schema version. A segment behind the collection schema
-	// version may lack them, so defer the whole segment until it catches up.
-	if len(collection.Schema.GetFunctions()) > 0 &&
+	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
+	if field == nil {
+		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
+			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
+		return nil, false
+	}
+	// Keep the schema-version gate for function outputs.
+	// Create/alter schema paths normalize FieldSchema.IsFunctionOutput.
+	// Ordinary fields retain the existing index-build path.
+	if typeutil.IsFunctionOutputField(collection.Schema, field) &&
 		segment.GetSchemaVersion() < collection.Schema.GetVersion() {
 		mlog.Debug(ctx, "segment schema behind collection, function outputs may be unmaterialized, defer index build",
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID),
 			mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()), mlog.Int32("collectionSchemaVersion", collection.Schema.GetVersion()))
-		return nil, false
-	}
-	if typeutil.GetFieldByID(collection.Schema, index.FieldID) == nil {
-		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
-			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
 		return nil, false
 	}
 	return collection, true
