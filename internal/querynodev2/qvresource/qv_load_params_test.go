@@ -87,7 +87,13 @@ func TestQueryViewPhysicalLoadFailureReleasesSegment(t *testing.T) {
 		{"finalize", (*fakeQVLoader).FinalizeLoad},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			patch := mockey.Mock(tc.method).Return(assert.AnError).Build()
+			builder := mockey.Mock(tc.method)
+			if tc.name == "data" {
+				builder.Return(nil, assert.AnError)
+			} else {
+				builder.Return(assert.AnError)
+			}
+			patch := builder.Build()
 			t.Cleanup(func() { patch.UnPatch() })
 			segment := &fakeQVSegment{id: 10}
 			physical := newQueryViewPhysicalSegmentLoader(nil, &fakeQVLoader{segment: segment})

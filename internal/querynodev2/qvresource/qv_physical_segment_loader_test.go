@@ -4,6 +4,7 @@ package qvresource
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,4 +169,52 @@ func TestQueryViewPhysicalSegmentLoaderPKCandidateErrorCancelsSegmentLoad(t *tes
 	require.ErrorIs(t, err, pkErr)
 	assert.False(t, loader.deltaCalled)
 	assert.Equal(t, 1, segment.releaseCount)
+}
+
+type callbackLoadReservation struct{ release func() }
+
+func (r callbackLoadReservation) Release() { r.release() }
+
+func TestPhysicalLoadReservationReleasedAfterCompanionAndCleanup(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
+			pkDone := make(chan struct{})
+			segment := &fakeQVSegment{id: 10, partitionID: 100}
+			released := 0
+			loader := &fakeQVLoader{
+				segment: segment,
+				pkCandidateHook: func(ctx context.Context) error {
+					defer close(pkDone)
+					if fail {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return nil
+				},
+				loadSegmentHook: func(context.Context) error {
+					if fail {
+						return assert.AnError
+					}
+					return nil
+				},
+				admission: callbackLoadReservation{release: func() {
+					released++
+					select {
+					case <-pkDone:
+					default:
+						t.Error("admission released before PK completed")
+					}
+					require.Equal(t, fail, segment.released)
+				}},
+			}
+			physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
+			_, err := physical.Load(context.Background(), &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}, fakeQVCollectionRuntime{collectionID: 1, schema: &schemapb.CollectionSchema{}})
+			if fail {
+				require.ErrorIs(t, err, assert.AnError)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, released)
+		})
+	}
 }
