@@ -308,22 +308,21 @@ func (s *DelegatorSuite) TestOrderedReduceStreamFirstChunk() {
 				first, err := rpc.Recv()
 				require.NoError(t, err)
 				if hybrid {
-					// A must send a hit and B its empty EOF without waiting for A's blocked worker.
-					var hit, emptyEnd bool
+					// A must send a hit and B its empty Chunk without waiting for A's blocked worker.
+					var hit, emptyChunk bool
 					for {
 						require.Len(t, first.GetSubResults(), 1)
 						sub := first.GetSubResults()[0]
 						if sub.GetReqIndex() == 0 {
-							require.False(t, sub.GetStreamEnd())
 							require.Len(t, sub.GetResultData().GetScores(), 1)
 							if grouped {
 								require.Len(t, sub.GetResultData().GetGroupByFieldValues(), 1)
 							}
 							hit = true
-						} else if sub.GetReqIndex() == 1 && sub.GetStreamEnd() {
-							emptyEnd = true
+						} else if sub.GetReqIndex() == 1 && len(sub.GetResultData().GetScores()) == 0 {
+							emptyChunk = true
 						}
-						if hit && emptyEnd {
+						if hit && emptyChunk {
 							break
 						}
 						first, err = rpc.Recv()

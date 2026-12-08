@@ -74,17 +74,14 @@ func TestUngroupedHybridSearchStream(t *testing.T) {
 		IsAdvanced: true, Nq: 1,
 		SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3}, {Nq: 1, Topk: 3}},
 	}
-	frame := func(index int64, end bool, ids ...int64) *internalpb.SearchResults {
-		sub := &internalpb.SubSearchResults{ReqIndex: index, MetricType: "IP", NumQueries: 1, TopK: 3, StreamEnd: proto.Bool(end)}
-		if !end {
-			data := newSearchData(1, 3)
-			data.Topks[0] = int64(len(ids))
-			for _, id := range ids {
-				typeutil.AppendPKs(data.Ids, id)
-				data.Scores = append(data.Scores, -float32(id))
-			}
-			sub.ResultData = data
+	frame := func(index int64, ids ...int64) *internalpb.SearchResults {
+		data := newSearchData(1, 3)
+		data.Topks[0] = int64(len(ids))
+		for _, id := range ids {
+			typeutil.AppendPKs(data.Ids, id)
+			data.Scores = append(data.Scores, -float32(id))
 		}
+		sub := &internalpb.SubSearchResults{ReqIndex: index, MetricType: "IP", NumQueries: 1, TopK: 3, ResultData: data}
 		return &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{sub}}
 	}
 	consume := func(i int, inputs []ReduceStream) (*internalpb.SubSearchResults, error) {
@@ -109,48 +106,38 @@ func TestUngroupedHybridSearchStream(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		release := make(chan struct{})
-		left := &testSearchStream{chunks: []*internalpb.SearchResults{frame(0, false, 1), frame(0, false, 2), frame(0, false, 3), frame(1, false, 9), frame(1, true), frame(0, true)}}
+		left := &testSearchStream{chunks: []*internalpb.SearchResults{frame(0, 1), frame(0, 2), frame(0, 3), frame(1, 9)}}
 		rightCtx, closeRight := context.WithCancel(ctx)
-		// B is empty on the right. Its EOF must be sufficient to finish B.
-		right := &gatedHybridStream{testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame(1, true)}}, release: release, ctx: rightCtx, cancel: closeRight}
-		bDone := make(chan *internalpb.SubSearchResults, 1)
-		right.last = frame(0, true)
-		done := make(chan error, 1)
+		right := &gatedHybridStream{testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame(1)}}, release: release, ctx: rightCtx, cancel: closeRight}
+		right.last = frame(0)
+		type hybridOut struct {
+			res *internalpb.SearchResults
+			err error
+		}
+		done := make(chan hybridOut, 1)
 		go func() {
-			_, err := ReduceHybridSearchStreams(ctx, req, []ReduceStream{left, right}, func(i int, streams []ReduceStream) (*internalpb.SubSearchResults, error) {
-				out, err := consume(i, streams)
-				if i == 1 && err == nil {
-					bDone <- out
-				}
-				return out, err
-			})
-			done <- err
+			res, err := ReduceHybridSearchStreams(ctx, req, []ReduceStream{left, right}, consume)
+			done <- hybridOut{res: res, err: err}
 		}()
 		select {
-		case b := <-bDone:
-			require.Equal(t, []int64{9}, b.ResultData.Ids.GetIntId().Data)
-		case err := <-done:
-			t.Fatalf("request ended before B: %v", err)
-		case <-ctx.Done():
-			t.Fatal("B waited for A")
-		}
-		select {
-		case <-done:
-			t.Fatal("fusion could start before A finished")
-		default:
+		case out := <-done:
+			t.Fatalf("fusion could start before physical EOF: %v", out.err)
+		case <-time.After(20 * time.Millisecond):
 		}
 		if cancelRequest {
 			cancel()
-			require.ErrorIs(t, <-done, context.Canceled)
+			require.ErrorIs(t, (<-done).err, context.Canceled)
 		} else {
 			close(release)
-			require.NoError(t, <-done)
+			out := <-done
+			require.NoError(t, out.err)
+			require.Equal(t, []int64{1, 2, 3}, out.res.SubResults[0].ResultData.Ids.GetIntId().Data)
+			require.Equal(t, []int64{9}, out.res.SubResults[1].ResultData.Ids.GetIntId().Data)
 		}
 		require.True(t, left.closed && right.closed)
 	}
-	t.Run("old leader unary blob and old streaming frame", func(t *testing.T) {
-		a, b := frame(0, false, 7), frame(1, false, 9)
-		a.SubResults[0].StreamEnd, b.SubResults[0].StreamEnd = nil, nil
+	t.Run("unary blob and multi-sub frame", func(t *testing.T) {
+		a, b := frame(0, 7), frame(1, 9)
 		var err error
 		b.SubResults[0].SlicedBlob, err = proto.Marshal(b.SubResults[0].ResultData)
 		require.NoError(t, err)
@@ -168,11 +155,9 @@ func TestUngroupedHybridSearchStream(t *testing.T) {
 		frames []*internalpb.SearchResults
 		want   string
 	}{
-		{"out of range", []*internalpb.SearchResults{frame(2, true)}, "invalid Hybrid Search ReqIndex"},
-		{"duplicate end", []*internalpb.SearchResults{frame(1, true), frame(1, true)}, "after ReqIndex"},
-		{"missing end", []*internalpb.SearchResults{frame(1, true)}, "missing Hybrid Search end"},
-		{"too many hits", []*internalpb.SearchResults{frame(0, false, 1, 2), frame(0, false, 3, 4)}, "exceeds topK"},
-		{"trailing error", []*internalpb.SearchResults{frame(0, true), frame(1, true), {Status: merr.Status(merr.ErrCollectionNotLoaded)}}, "not loaded"},
+		{"out of range", []*internalpb.SearchResults{frame(2)}, "invalid Hybrid Search ReqIndex"},
+		{"too many hits", []*internalpb.SearchResults{frame(0, 1, 2), frame(0, 3, 4)}, "exceeds topK"},
+		{"trailing error", []*internalpb.SearchResults{frame(0), frame(1), {Status: merr.Status(merr.ErrCollectionNotLoaded)}}, "not loaded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := ReduceHybridSearchStreams(t.Context(), req, []ReduceStream{&testSearchStream{chunks: tc.frames}}, consume)
@@ -202,15 +187,13 @@ func TestGroupedHybridWaitsForPhysicalEOF(t *testing.T) {
 		f.FieldId = id
 		data.GroupByFieldValues = append(data.GroupByFieldValues, f)
 	}
-	frame := &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{StreamEnd: proto.Bool(false), ResultData: data}}}
-	end := &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{StreamEnd: proto.Bool(true)}}}
+	frame := &internalpb.SearchResults{IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{ResultData: data}}}
 	release := make(chan struct{})
 	rpcCtx, closeRPC := context.WithCancel(ctx)
 	rpc := &gatedHybridStream{
-		testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame, end}},
+		testSearchStream: testSearchStream{chunks: []*internalpb.SearchResults{frame}},
 		ctx:              rpcCtx, cancel: closeRPC, release: release, last: &internalpb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)},
 	}
-	subDone := make(chan *schemapb.SearchResultData, 1)
 	consume := func(_ int, inputs []ReduceStream) (*internalpb.SubSearchResults, error) {
 		r := NewHybridGroupReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 2, GroupSize: 2, GroupByFieldIds: req.GroupByFieldIds}, inputs, schemapb.DataType_Int64, 1024, 1)
 		defer r.Close()
@@ -218,7 +201,6 @@ func TestGroupedHybridWaitsForPhysicalEOF(t *testing.T) {
 		for {
 			chunk, err := r.Recv()
 			if err == io.EOF {
-				subDone <- sub.ResultData
 				return sub, nil
 			}
 			if err != nil {
@@ -233,28 +215,27 @@ func TestGroupedHybridWaitsForPhysicalEOF(t *testing.T) {
 		done <- err
 	}()
 	select {
-	case got := <-subDone:
-		require.Equal(t, []int64{3}, got.GetTopks())
-		require.Len(t, got.GetGroupByFieldValues(), 2)
-		for i, f := range got.GetGroupByFieldValues() {
-			require.Equal(t, req.GroupByFieldIds[i], f.GetFieldId())
-			read := typeutil.GetDataIterator(f)
-			require.Nil(t, read(0))
-			require.Equal(t, int64(7), read(1))
-			require.Nil(t, read(2))
-		}
-	case <-ctx.Done():
-		t.Fatal("sub-search did not finish on its end marker")
-	}
-	select {
 	case err := <-done:
 		t.Fatalf("fusion received results before physical EOF: %v", err)
-	default:
+	case <-time.After(20 * time.Millisecond):
 	}
 	close(release)
 	require.ErrorIs(t, <-done, merr.ErrCollectionNotLoaded)
+	// Clean physical EOF preserves nullable composite group columns.
+	res, err := ReduceHybridSearchStreams(ctx, req, []ReduceStream{&testSearchStream{chunks: []*internalpb.SearchResults{frame}}}, consume)
+	require.NoError(t, err)
+	got := res.GetSubResults()[0].GetResultData()
+	require.Equal(t, []int64{3}, got.GetTopks())
+	require.Len(t, got.GetGroupByFieldValues(), 2)
+	for i, f := range got.GetGroupByFieldValues() {
+		require.Equal(t, req.GroupByFieldIds[i], f.GetFieldId())
+		read := typeutil.GetDataIterator(f)
+		require.Nil(t, read(0))
+		require.Equal(t, int64(7), read(1))
+		require.Nil(t, read(2))
+	}
 	// Repeating the data frame exceeds the four-hit window for this vchannel.
-	_, err := ReduceHybridSearchStreams(ctx, req, []ReduceStream{&testSearchStream{chunks: []*internalpb.SearchResults{frame, frame, end}}}, consume)
+	_, err = ReduceHybridSearchStreams(ctx, req, []ReduceStream{&testSearchStream{chunks: []*internalpb.SearchResults{frame, frame}}}, consume)
 	require.ErrorContains(t, err, "exceeds topK window")
 }
 

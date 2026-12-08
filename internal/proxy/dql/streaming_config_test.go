@@ -180,8 +180,12 @@ func TestSearchTaskStreamingConfigRefresh(t *testing.T) {
 					}
 				}
 				if tc.enabled {
+					chunks := []*internalpb.SearchResults{chunk}
+					if hybrid {
+						chunks = append(chunks, &internalpb.SearchResults{IsAdvanced: true, CostAggregation: &internalpb.CostAggregation{}})
+					}
 					qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
-						return &testLeaderSearchStream{ctx: rpcCtx, chunks: []*internalpb.SearchResults{chunk}, send: func(open *querypb.SearchStreamRequest) {
+						return &testLeaderSearchStream{ctx: rpcCtx, chunks: chunks, send: func(open *querypb.SearchStreamRequest) {
 							require.Equal(t, tc.wantBytes, open.GetChunkBytes())
 						}}, nil
 					}).Once()

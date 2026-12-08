@@ -22,7 +22,6 @@ import (
 	"math"
 
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
@@ -57,8 +56,8 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 }
 
 // streamHybridSubSearch runs under the caller's vchannel pin. Each invocation
-// owns its worker streams, not the shared leader RPC. End only this ReqIndex,
-// even for an empty result; other sub-searches can still be reading workers.
+// owns its worker streams, not the shared leader RPC. Physical RPC EOF closes
+// all sub-searches once every sub-search and the trailing summary finish.
 func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, rowCounts map[int64]int64, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 	var summary *internalpb.SearchResults
 	write := func(chunk *internalpb.SearchResults) error {
@@ -75,7 +74,7 @@ func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, 
 			}
 		}
 		return send(&internalpb.SearchResults{Status: merr.Success(), IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{
-			ReqIndex: int64(index), StreamEnd: proto.Bool(false), NumQueries: req.GetReq().GetNq(), TopK: req.GetReq().GetTopk(),
+			ReqIndex: int64(index), NumQueries: req.GetReq().GetNq(), TopK: req.GetReq().GetTopk(),
 			MetricType: chunk.GetMetricType(), ResultData: chunk.GetResultData(), SlicedBlob: chunk.GetSlicedBlob(),
 		}}})
 	}
@@ -83,9 +82,7 @@ func (sd *shardDelegator) streamHybridSubSearch(ctx context.Context, index int, 
 	if err = sendRemainingSearchResults(ctx, req, chunkBytes, results, err, write); err != nil {
 		return nil, err
 	}
-	return summary, send(&internalpb.SearchResults{Status: merr.Success(), IsAdvanced: true, SubResults: []*internalpb.SubSearchResults{{
-		ReqIndex: int64(index), StreamEnd: proto.Bool(true),
-	}}})
+	return summary, nil
 }
 
 func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.SearchRequest, streamChunkBytes int32, tasks []subTask[*querypb.SearchRequest], send func(*internalpb.SearchResults) error) (_ []*internalpb.SearchResults, err error) {
