@@ -1182,7 +1182,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	if err := update(actions); err != nil {
 		return err
 	}
-	m.Segments.PublishSegments(lo.Values(updatePack.Segments))
+	m.publishUpdatedSegments(lo.Values(updatePack.Segments))
 	for _, info := range publishedStats {
 		m.PartitionStats.ApplySavedPartitionStatsLocked(info, info.GetVersion())
 	}

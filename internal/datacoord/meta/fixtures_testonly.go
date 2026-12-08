@@ -578,7 +578,7 @@ func (f *legacyLocalPackedFixture) AssertReadable(t *testing.T, manifest, expect
 	}
 	require.Equal(t, f.pks, gotPKs)
 
-	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(100)
+	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)
 	require.Equal(t, []string{filepath.Join(base, "_stats/bloom_filter.100/42")}, statsPaths)
 	statsBytes, err := f.Cm.Read(context.Background(), statsPaths[0])

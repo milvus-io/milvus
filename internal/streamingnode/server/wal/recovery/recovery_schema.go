@@ -2,7 +2,6 @@ package recovery
 
 import (
 	"context"
-	"maps"
 	"slices"
 
 	"github.com/cockroachdb/errors"
@@ -11,9 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -25,10 +22,6 @@ import (
 // coordinator's version once when upgrading recovery metadata. Other versions
 // remain available for segment recovery and WAL replay.
 func (r *recoveryStorageImpl) alignCollectionSchema(ctx context.Context, vchannels map[string]*streamingpb.VChannelMeta) error {
-	if r.checkpoint.Magic == utility.RecoveryMagicSchemaMetadataAligned || r.checkpoint.Magic == utility.RecoveryMagicHotWALSwitch {
-		return nil
-	}
-	aligned := make(map[string]*streamingpb.VChannelMeta)
 	collections := make(map[int64]*schemapb.CollectionSchema)
 	for name, meta := range vchannels {
 		if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
@@ -69,20 +62,8 @@ func (r *recoveryStorageImpl) alignCollectionSchema(ctx context.Context, vchanne
 		matched.Schema.Properties = slices.DeleteFunc(matched.Schema.Properties, func(property *commonpb.KeyValuePair) bool {
 			return property.GetKey() == common.CollectionOnTruncatingKey
 		})
-		aligned[name] = updated
+		vchannels[name] = updated
 	}
-	checkpoint := r.checkpoint.Clone()
-	checkpoint.Magic = utility.RecoveryMagicSchemaMetadataAligned
-	// SaveRecoverySnapshot writes schema keys before the base and the magic
-	// last. An interrupted migration retains the old magic and repeats safely.
-	if err := resource.Resource().StreamingNodeCatalog().SaveRecoverySnapshot(ctx, r.channel.Name, &metastore.WALRecoverySnapshot{
-		VChannels: aligned, ConsumeCheckpoint: checkpoint.IntoProto(),
-	}); err != nil {
-		return merr.Wrap(err, "persist collection schema alignment")
-	}
-	maps.Copy(vchannels, aligned)
-	r.installCheckpoint(checkpoint)
-	r.Logger().Info(ctx, "aligned collection schema", mlog.Int("vchannels", len(aligned)), mlog.Int64("magic", checkpoint.Magic))
 	return nil
 }
 

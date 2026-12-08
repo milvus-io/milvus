@@ -34,7 +34,7 @@ func TestRecoverySnapshotSchemaPublication(t *testing.T) {
 					client, _ := kvfactory.GetEtcdAndPath()
 					store := etcdkv.NewEtcdKV(client, "schema-publication-"+uuid.NewString())
 					t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(ctx, "")) })
-					catalog := NewCataLog(store)
+					catalog := claimWriter(t, NewCataLog(store), "p1", 1)
 					cp := &streamingpb.WALCheckpoint{TimeTick: 100, Term: 1}
 					require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
 					old := &streamingpb.VChannelMeta{
@@ -86,7 +86,7 @@ func TestRecoverySnapshotSchemaPublication(t *testing.T) {
 					patch.UnPatch()
 
 					// Recovery claims ownership before loading partially published components.
-					reopened := NewCataLog(store)
+					reopened := claimWriter(t, NewCataLog(store), "p1", 2)
 					recoveredCP, err := reopened.GetConsumeCheckpoint(ctx, "p1")
 					require.NoError(t, err)
 					if completed < batches {
@@ -128,7 +128,7 @@ func TestRecoverySnapshotSchemaPublication(t *testing.T) {
 }
 
 func TestCatalogRejectsBaseWithOnlyFutureSchemas(t *testing.T) {
-	catalog := NewCataLog(newRootedMemoryKV("schema-visibility"))
+	catalog := newTestEtcdCatalog(t, t.Name())
 	meta := &streamingpb.VChannelMeta{
 		Vchannel: "v1", CheckpointTimeTick: 100,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{Schemas: []*streamingpb.CollectionSchemaOfVChannel{{
@@ -141,4 +141,75 @@ func TestCatalogRejectsBaseWithOnlyFutureSchemas(t *testing.T) {
 	_, err := catalog.ListVChannel(context.Background(), "p1")
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "missing schemas")
+}
+
+func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {
+	for completed := 0; completed <= 5; completed++ {
+		t.Run(fmt.Sprint(completed), func(t *testing.T) {
+			ctx := t.Context()
+			client, _ := kvfactory.GetEtcdAndPath()
+			store := etcdkv.NewEtcdKV(client, "legacy-migration-"+uuid.NewString())
+			t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+			old := &streamingpb.WALCheckpoint{TimeTick: 900, Term: 1, RecoveryMagic: 1}
+			// Pre-migration metadata exists without a writer-term key.
+			segment, err := proto.Marshal(&streamingpb.SegmentAssignmentMeta{SegmentId: 1})
+			require.NoError(t, err)
+			require.NoError(t, store.MultiSave(ctx, map[string]string{
+				buildConsumeCheckpointKey("p"):    checkpointBytesOf(t, old),
+				buildSegmentAssignmentKey("p", 1): string(segment),
+			}))
+			catalog := claimWriter(t, NewCataLog(store), "p", 1)
+			limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(2).Build()
+			defer limit.UnPatch()
+			snapshot := &metastore.WALRecoverySnapshot{
+				LegacyReplayAnchor: &streamingpb.WALCheckpoint{TimeTick: 100},
+				ConsumeCheckpoint:  &streamingpb.WALCheckpoint{Term: 1, RecoveryMagic: 2},
+				RemovedSegmentIDs:  []int64{1},
+				SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{2: {SegmentId: 2}, 3: {SegmentId: 3}, 4: {SegmentId: 4}},
+			}
+			count := 0
+			var original func(*recoverySnapshotKV, context.Context, map[string]string, []string, ...predicates.Predicate) error
+			patch := mockey.Mock((*recoverySnapshotKV).MultiSaveAndRemove).Origin(&original).To(func(k *recoverySnapshotKV, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+				count++
+				if count > completed {
+					return context.DeadlineExceeded
+				}
+				return original(k, ctx, saves, removes, guards...)
+			}).Build()
+			defer patch.UnPatch()
+			err = catalog.SaveRecoverySnapshot(ctx, "p", snapshot)
+			patch.UnPatch()
+			reopened := claimWriter(t, NewCataLog(store), "p", 2)
+			cp, readErr := reopened.GetConsumeCheckpoint(ctx, "p")
+			require.NoError(t, readErr)
+			anchor, readErr := reopened.GetLegacyReplayAnchor(ctx, "p")
+			require.NoError(t, readErr)
+			if completed < 5 {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.True(t, proto.Equal(old, cp))
+				if completed == 0 {
+					require.Nil(t, anchor)
+				} else {
+					require.True(t, proto.Equal(snapshot.LegacyReplayAnchor, anchor))
+				}
+				// Take ownership and retry the partially applied delta.
+				cp.Term++
+				require.NoError(t, reopened.SaveRecoverySnapshot(ctx, "p", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+				require.Error(t, catalog.SaveRecoverySnapshot(ctx, "p", snapshot))
+				snapshot.ConsumeCheckpoint.Term = cp.Term
+				require.NoError(t, reopened.SaveRecoverySnapshot(ctx, "p", snapshot))
+			} else {
+				require.NoError(t, err)
+			}
+			cp, err = reopened.GetConsumeCheckpoint(ctx, "p")
+			require.NoError(t, err)
+			require.True(t, proto.Equal(snapshot.ConsumeCheckpoint, cp))
+			anchor, err = reopened.GetLegacyReplayAnchor(ctx, "p")
+			require.NoError(t, err)
+			require.Nil(t, anchor)
+			segments, err := reopened.ListSegmentAssignment(ctx, "p")
+			require.NoError(t, err)
+			require.Len(t, segments, 3)
+		})
+	}
 }

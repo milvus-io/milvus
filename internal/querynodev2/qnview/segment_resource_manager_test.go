@@ -11,18 +11,19 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type resourceTestLoader struct{ PhysicalSegmentLoader }
@@ -464,15 +465,12 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
 			snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
 			snapshot.LoadInfo.ManifestPath = first
-			buildID := int64(30)
 			if f.manifest.Load() == secondVersion {
 				snapshot.LoadInfo.ManifestPath = second
 				snapshot.LoadInfo.TransformStartAfterTimetick = 55
-				buildID = 31
 			}
-			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{Summaries: []*datapb.SegmentIndexSummary{{
-				IndexId: 5, FieldId: 100, BuildId: buildID, IndexVersion: 1, HasArtifact: true,
-			}}}
+			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
+			snapshot.LiveIndexIDs = typeutil.NewUniqueSet(5)
 			return snapshot, nil
 		}).Build()
 
@@ -553,7 +551,6 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 func TestSegmentResourceLoadsStorageV3WithoutIndexSummaries(t *testing.T) {
 	mockey.PatchConvey("legacy index metadata and a shared StorageV3 manifest", t, func() {
 		params := paramtable.Get()
-		require.False(t, params.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool())
 		require.True(t, params.CommonCfg.UseLoonFFI.GetAsBool())
 		dir := t.TempDir()
 		base := filepath.Join(dir, "segment")
@@ -665,6 +662,63 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 	})
 }
 
+func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
+	mockey.PatchConvey("prepare filters removed definitions in the pinned manifest and catalog tasks", t, func() {
+		root := t.TempDir()
+		config := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+		base := filepath.Join(root, "insert_log/1/2/3")
+		path, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, &packed.ManifestUpdates{
+			Indexes: []packed.ManifestIndexInfo{{
+				IndexID: 5, FieldID: 100, ColumnName: "100", IndexName: "dropped",
+				IndexType: "HNSW", BuildID: 30, IndexVersion: 1, Path: "30/1", IndexFileKeys: []string{"removed.bin"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}},
+		})
+		require.NoError(t, err)
+		manager := &SegmentResourceManager{
+			estimator: &resourceTestEstimator{},
+			openManifest: func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
+				return packed.OpenLoadManifest(ctx, path, config)
+			},
+		}
+		var indexes []*querypb.FieldIndexInfo
+		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, error) {
+			indexes = info.GetIndexInfos()
+			return nil, merr.ErrServiceUnavailable
+		}).Build()
+		resource := &segmentResource{manager: manager, id: 3, collectionID: 1}
+		snapshot := resourceSnapshot(1, 3, 1)
+		snapshot.LoadInfo.PartitionID = 2
+		snapshot.LoadInfo.ManifestPath = path
+		snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{FinishedTasks: []*indexpb.IndexFilePathInfo{
+			{IndexID: 6, FieldID: 101, SegmentID: 3, BuildID: 31, IndexFilePaths: []string{"live.bin"}},
+			{IndexID: 7, FieldID: 102, SegmentID: 3, BuildID: 32, IndexFilePaths: []string{"unselected.bin"}},
+			{IndexID: 8, FieldID: 103, SegmentID: 3, BuildID: 33, IndexFilePaths: []string{"removed-task.bin"}},
+		}}
+		viewParam := &commonpb.KeyValuePair{Key: "ef", Value: "77"}
+		collection := &fakeCollectionRuntimeGuard{
+			schema: &schemapb.CollectionSchema{},
+			updatedIndexes: []*indexpb.IndexInfo{
+				{IndexID: 5, FieldID: 100},
+				{IndexID: 6, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{viewParam}},
+				{IndexID: 8, FieldID: 103},
+			},
+		}
+		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6, 7)
+		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Len(t, indexes, 1)
+		require.EqualValues(t, 6, indexes[0].GetIndexID())
+		require.Equal(t, []string{"live.bin"}, indexes[0].GetIndexFilePaths())
+		require.Contains(t, indexes[0].GetIndexParams(), viewParam)
+
+		snapshot.LiveIndexIDs = typeutil.NewUniqueSet()
+		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Empty(t, indexes)
+	})
+}
+
 func TestSegmentResourceRetriesWithCurrentManifestAfterArtifactRemoval(t *testing.T) {
 	mockey.PatchConvey("an unprepared ordinary binding retries with the current revision", t, func() {
 		root := t.TempDir()
@@ -701,11 +755,9 @@ func TestSegmentResourceRetriesWithCurrentManifestAfterArtifactRemoval(t *testin
 		f.getMock.To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
 			snapshot := resourceSnapshot(collectionID, segmentID, oldVersion)
 			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
+			snapshot.LiveIndexIDs = typeutil.NewUniqueSet(5)
 			if f.gets.Add(1) == 1 {
 				snapshot.LoadInfo.ManifestPath = old
-				snapshot.ManifestIndexes.Summaries = []*datapb.SegmentIndexSummary{{
-					IndexId: 5, FieldId: 100, BuildId: 30, IndexVersion: 1, HasArtifact: true,
-				}}
 			} else {
 				snapshot.LoadInfo.ManifestPath = manifest
 				snapshot.LoadInfo.TransformStartAfterTimetick = 55

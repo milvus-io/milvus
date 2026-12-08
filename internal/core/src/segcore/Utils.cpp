@@ -277,6 +277,45 @@ ParsePksFromIDs(std::vector<PkType>& pks,
     }
 }
 
+std::optional<PkType>
+LookupSegmentPk(const SegmentInternalInterface& segment,
+                FieldId pk_field_id,
+                int64_t offset,
+                milvus::OpContext* op_context,
+                SearchResult& search_result) {
+    if (offset < 0) {
+        return std::nullopt;
+    }
+    CheckCancellation(op_context,
+                      segment.get_segment_id(),
+                      pk_field_id.get(),
+                      "SearchIteratorV2TiePk");
+    milvus::OpContext local_ctx;
+    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    if (op_context != nullptr) {
+        local_ctx.cancellation_token = op_context->cancellation_token;
+        local_ctx.runtime_load_priority =
+            op_context->runtime_load_priority.value_or(
+                milvus::proto::common::LoadPriority::HIGH);
+    }
+    auto field_data =
+        segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
+    const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();
+    const auto total_bytes = local_ctx.storage_usage.scanned_total_bytes.load();
+    if (op_context != nullptr) {
+        op_context->storage_usage.scanned_cold_bytes.fetch_add(cold_bytes);
+        op_context->storage_usage.scanned_total_bytes.fetch_add(total_bytes);
+    }
+    search_result.search_storage_cost_.scanned_remote_bytes += cold_bytes;
+    search_result.search_storage_cost_.scanned_total_bytes += total_bytes;
+    if (field_data == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<PkType> pks(1);
+    ParsePksFromFieldData(pks, *field_data);
+    return pks[0];
+}
+
 int64_t
 GetSizeOfIdArray(const IdArray& data) {
     if (data.has_int_id()) {
@@ -1693,136 +1732,23 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
 }
 
 FieldDataPtr
-bulk_script_field_data(milvus::OpContext* op_ctx,
-                       FieldId fieldId,
-                       DataType dataType,
-                       const int64_t* seg_offsets,
-                       int64_t count,
-                       const segcore::SegmentInternalInterface* segment,
-                       TargetBitmap& valid_view,
-                       bool small_int_raw_type) {
-    FieldDataPtr ret = nullptr;
-    switch (dataType) {
-        case milvus::DataType::BOOL: {
-            FixedVector<bool> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<bool, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT8: {
-            FixedVector<int8_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view,
-                                    small_int_raw_type);
-            ret = std::make_shared<FieldDataImpl<int8_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT16: {
-            FixedVector<int16_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view,
-                                    small_int_raw_type);
-            ret = std::make_shared<FieldDataImpl<int16_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT32: {
-            FixedVector<int32_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<int32_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::TIMESTAMPTZ:
-        case milvus::DataType::INT64: {
-            FixedVector<int64_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<int64_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::FLOAT: {
-            FixedVector<float> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<float, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::DOUBLE: {
-            FixedVector<double> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<double, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::STRING:
-        case milvus::DataType::VARCHAR:
-        case milvus::DataType::TEXT: {
-            FixedVector<std::string> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<std::string, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        default: {
-            // The only caller is ProjectNode. dataType comes from the
-            // internally constructed projection schema, so reaching an
-            // unsupported type here is an execution capability / plan
-            // contract failure, not invalid caller data.
-            ThrowInfo(UnexpectedError,
-                      fmt::format("unsupported data type {}", dataType));
-        }
-    }
-
-    return ret;
+bulk_script_field_data(
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    const segcore::SegmentInternalInterface* segment,
+    TargetBitmap& valid_view,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot) {
+    return BulkSubscriptWithSnapshot(segment,
+                                     read_snapshot,
+                                     op_ctx,
+                                     fieldId,
+                                     dataType,
+                                     seg_offsets,
+                                     count,
+                                     valid_view);
 }
 
 // sortEqualScoresOneNQ sorts an equal-score run within [nq_begin, nq_end) by

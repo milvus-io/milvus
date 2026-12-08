@@ -50,9 +50,8 @@ func TestCopiedJSONFlatOwnershipSurvivesGCAndManifestReload(t *testing.T) {
 			ctx := context.Background()
 			root := t.TempDir()
 			for item, value := range map[*paramtable.ParamItem]string{
-				&Params.CommonCfg.StorageType:                     "local",
-				&Params.LocalStorageCfg.Path:                      root,
-				&Params.DataCoordCfg.SegmentIndexSummariesEnabled: "false",
+				&Params.CommonCfg.StorageType: "local",
+				&Params.LocalStorageCfg.Path:  root,
 			} {
 				old := item.GetValue()
 				require.NoError(t, Params.Save(item.Key, value))
@@ -143,12 +142,13 @@ func TestCopiedJSONFlatOwnershipSurvivesGCAndManifestReload(t *testing.T) {
 					require.NoError(t, err, "published artifact must remain readable: %s", file)
 					require.Equal(t, want, got)
 				}
-				for _, buildID := range []int64{9001, 9002} {
-					record, ok := im.GetIndexJob(buildID)
-					require.True(t, ok)
-					require.True(t, record.ManifestPublished)
-					require.Equal(t, commonpb.IndexState_Finished, record.IndexState)
+				var builds []int64
+				for _, summary := range im.GetAllSegmentIndexSummaries(2001) {
+					builds = append(builds, summary.BuildID)
+					require.True(t, summary.HasArtifact)
+					require.Equal(t, commonpb.IndexState_Finished, summary.IndexState)
 				}
+				require.ElementsMatch(t, []int64{9001, 9002}, builds)
 				physical := im.GetPhysicalIndexesForCollection(100)
 				require.Len(t, physical, 1)
 				require.EqualValues(t, 300, physical[0].IndexID)

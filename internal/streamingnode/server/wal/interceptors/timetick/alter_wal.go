@@ -11,11 +11,6 @@ import (
 // appendAlterWAL runs under TimeTickSyncMu and the exclusive PChannel lock.
 func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	op := impl.operator
-	if storage, ok := op.interceptorBuildParam.RecoveryStorage.(interface{ EnableWALSwitch(context.Context) error }); ok {
-		if err := storage.EnableWALSwitch(ctx); err != nil {
-			return nil, err
-		}
-	}
 	manager := op.AckManager()
 	boundary, err := manager.AllocateForAppend(ctx, msg.BarrierTimeTick())
 	if err != nil {

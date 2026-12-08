@@ -5,7 +5,7 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 ## Supported Backends
 
 - **Kafka**: Production-grade distributed log. Uses confluent-kafka-go. Message properties stored as Kafka headers.
-- **Pulsar**: Alternative distributed messaging. Uses apache/pulsar-client-go. Async producer with exponential backoff initialization.
+- **Pulsar**: Alternative distributed messaging. Uses apache/pulsar-client-go. Each read-write WAL open makes one producer creation attempt. A failed open is returned to StreamingCoord, which retries assignment with a new term. A fenced producer terminates its WAL lifecycle instead of creating another producer locally.
 - **Woodpecker**: Milvus-native log storage (zilliztech/woodpecker). Supports writer fencing via `ErrFenced`.
 - **RocksMQ (RMQ)**: In-process RocksDB-backed queue for standalone deployment. No network overhead but single-node only.
 
@@ -99,9 +99,54 @@ same auto construction path before recovery.
 Validation rejected before backend append is a separate case: no record was written,
 so the relevant producer/transaction protocol handles that rejection directly.
 
+## Lost-owner takeover
+
+When `Remove` reports that an old owner has left the session view, StreamingCoord
+can proceed directly to `Assign` once it finishes checking the previous assignments.
+Other `Remove` errors stop the assignment attempt and are retried with backoff.
+The target still has to open and recover the WAL. Woodpecker Open uses the SDK's
+writer fencing and locks. Nontransactional Kafka provides no broker-side writer
+fencing, so a disconnected Milvus session can still have a producer writing to
+the same WAL during takeover.
+
+Pulsar Exclusive rejects a second producer while the previous producer is
+registered. Each Open makes one producer creation attempt. A rejection returns
+to StreamingCoord for assignment retry with backoff. Takeover in Exclusive mode
+depends on the broker releasing the old registration.
+
+The default `pulsar.producerAccessMode: exclusive` requires Pulsar 2.8.0 or later.
+Set `pulsar.producerAccessMode: exclusiveWithFencing` to opt in to preempting the
+current producer. The SDK uses fencing only when a direct broker is confirmed
+to run Pulsar 2.11.0 or later. Older or unknown versions and proxy connections
+use Exclusive, so they still admit only one writer but wait for the previous
+registration to be released. An established fencing producer reconnects with
+Exclusive and its existing epoch; it cannot evict a newer owner during reconnect.
+
+Roll out the SDK and Milvus changes with Exclusive still configured, then enable
+the opt-in mode. Keep StreamingCoord and StreamingNodes on the same setting and
+restart them after changing it. A first producer creation already in flight can
+still fence a newer producer before its cancellation is observed; Milvus closes
+the late result, but another recovery may be needed. There is no local fresh-create
+retry after a failed Open, and a fenced producer terminates its WAL lifecycle.
+
+`TestPulsarExclusiveWithFencingProducer` requires a direct broker supporting
+fencing and `PULSAR_TEST_SUPPORTS_EXCLUSIVE_WITH_FENCING=true`. The ordinary
+Exclusive test remains applicable to brokers such as Pulsar 2.8.2.
+
 ## Key Packages
 
 - `pkg/streaming/walimpls/` — `WALImpls` interface, Kafka/Pulsar/RMQ/Woodpecker implementations
 - `pkg/streaming/walimpls/impls/autowalimpls/retry.go` — physical retries, backoff, retry metrics and logs
 - `internal/streamingnode/server/wal/adaptor/wal_adaptor.go` — logical append context, outer trace and writer fencing
 - `internal/streamingnode/server/wal/adaptor/scanner_adaptor.go` — consumer ordering, physical deduplication and transaction assembly
+
+## Physical payload chunking
+
+SN always splits oversized encoded payloads below the interceptor chain when
+its backend has a configured record budget. There is no `streaming.splitChunkSN`
+setting in 3.1. Insert V2/Upsert producers send one logical message per nonempty
+VChannel group. Standalone Delete can emit multiple logical messages per VChannel
+to satisfy `quotaAndLimits.limits.maxDeleteSize`; each remains eligible for SN
+physical chunking. Proxy has no `proxy.splitChunk` setting. Chunk assembly remains unconditional before
+body interpretation. A backend without a chunk budget keeps single-record writes.
+See [WAL payload chunking](../../../design-docs/design_docs/20260822-wal-payload-chunking.md).

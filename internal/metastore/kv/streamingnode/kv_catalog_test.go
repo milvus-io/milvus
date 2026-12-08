@@ -2,8 +2,10 @@ package streamingnode
 
 import (
 	"context"
-	"sync/atomic"
+	"path"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -16,7 +18,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
-	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
@@ -31,7 +32,9 @@ import (
 func newTestEtcdCatalog(t *testing.T, name string) metastore.StreamingNodeCataLog {
 	t.Helper()
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
-	return NewCataLog(etcdkv.NewEtcdKV(etcdCli, name+"-"+uuid.New().String()+"/meta"))
+	store := etcdkv.NewEtcdKV(etcdCli, name+"-"+uuid.NewString()+"/meta")
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	return claimWriter(t, NewCataLog(store), "p1", 1)
 }
 
 func TestCatalogConsumeCheckpoint(t *testing.T) {
@@ -108,10 +111,12 @@ func TestCatalogQueryViews(t *testing.T) {
 
 func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 	metaKV := &etcdkv.EmbedEtcdKV{}
-	var attempts atomic.Int32
+	const failures = 20 // Enough retries to reach the maximum backoff.
+	var attempts []time.Time
 	mockWrite := mockey.Mock((*etcdkv.EmbedEtcdKV).MultiSaveAndRemove).
 		To(func(_ *etcdkv.EmbedEtcdKV, _ context.Context, _ map[string]string, _ []string, _ ...predicates.Predicate) error {
-			if attempts.Add(1) == 1 {
+			attempts = append(attempts, time.Now())
+			if len(attempts) <= failures {
 				return merr.WrapErrServiceUnavailableMsg("injected metastore failure")
 			}
 			return nil
@@ -132,8 +137,17 @@ func TestCatalogQueryViewWritesUseReliableMetaKV(t *testing.T) {
 		StreamingNode: &viewpb.QueryViewOfStreamingNode{},
 	}
 
-	require.NoError(t, NewCataLog(metaKV).SaveQueryViews(context.Background(), "p1", []*viewpb.QueryViewOfShard{view}))
-	assert.Equal(t, int32(2), attempts.Load())
+	c := mockWriter(metaKV)
+
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, c.SaveQueryViews(t.Context(), "p1", []*viewpb.QueryViewOfShard{view}))
+		require.Len(t, attempts, failures+1)
+		// Both the initial interval and the cap include up to 50% jitter.
+		require.LessOrEqual(t, attempts[1].Sub(attempts[0]), 15*time.Millisecond)
+		for i := 1; i < len(attempts); i++ {
+			require.LessOrEqual(t, attempts[i].Sub(attempts[i-1]), 1500*time.Millisecond)
+		}
+	})
 }
 
 func TestBuildQueryViewKeyRejectsMismatchedIdentity(t *testing.T) {
@@ -282,9 +296,9 @@ func TestCatalogSaveRecoverySnapshotBaseMetaDoesNotRewriteSchemas(t *testing.T) 
 		return proto.Unmarshal([]byte(saved), loaded) == nil &&
 			len(loaded.GetCollectionInfo().GetSchemas()) == 0 &&
 			loaded.GetVchannel() == meta.GetVchannel()
-	}), mock.Anything).Return(nil)
+	}), mock.Anything, mock.Anything).Return(nil)
 
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 	require.NoError(t, catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		VChannelBaseMetas: map[string]*streamingpb.VChannelMeta{meta.GetVchannel(): meta},
 	}))
@@ -312,8 +326,10 @@ func TestCatalogListSegmentAssignmentRejectsMismatchedOwner(t *testing.T) {
 }
 
 func TestCatalogListRecoveryMetaWithRootPath(t *testing.T) {
-	kv := newRootedMemoryKV("by-dev/meta")
-	catalog := NewCataLog(kv)
+	client, root := kvfactory.GetEtcdAndPath()
+	kv := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	segment := &streamingpb.SegmentAssignmentMeta{SegmentId: 10}
@@ -350,7 +366,7 @@ func TestCatalogRetainsClosedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogRetainsClosedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -455,7 +471,7 @@ func TestCatalogRetainsTombstonedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogRetainsTombstonedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -516,7 +532,7 @@ func TestCatalogDropsTombstonedRecoveryMeta(t *testing.T) {
 	etcdCli, _ := kvfactory.GetEtcdAndPath()
 	rootPath := "testCatalogDropsTombstonedRecoveryMeta-" + uuid.New().String() + "/meta"
 	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
-	catalog := NewCataLog(kv)
+	catalog := claimWriter(t, NewCataLog(kv), "p1", 1)
 	ctx := context.Background()
 
 	vchannels := map[string]*streamingpb.VChannelMeta{
@@ -917,61 +933,4 @@ func TestBuildPrefixAndKey(t *testing.T) {
 	assert.Equal(t, "streamingnode-meta/wal/p1/salvage-checkpoint/cluster-a", buildSalvageCheckpointPath("p1", "cluster-a"))
 	assert.Equal(t, "streamingnode-meta/wal/p2/salvage-checkpoint/cluster-b", buildSalvageCheckpointPath("p2", "cluster-b"))
 	assert.Equal(t, "streamingnode-meta/wal/p1/qv/", buildQueryViewPrefix("p1"))
-}
-
-type rootedMemoryKV struct {
-	*memkv.MemoryKV
-	rootPath string
-}
-
-func newRootedMemoryKV(rootPath string) *rootedMemoryKV {
-	return &rootedMemoryKV{
-		MemoryKV: memkv.NewMemoryKV(),
-		rootPath: rootPath,
-	}
-}
-
-func (kv *rootedMemoryKV) GetPath(key string) string {
-	return kv.rootPath + "/" + key
-}
-
-func (kv *rootedMemoryKV) LoadWithPrefix(ctx context.Context, key string) ([]string, []string, error) {
-	return kv.MemoryKV.LoadWithPrefix(ctx, kv.GetPath(key))
-}
-
-func (kv *rootedMemoryKV) Save(ctx context.Context, key, value string) error {
-	return kv.MemoryKV.Save(ctx, kv.GetPath(key), value)
-}
-
-func (kv *rootedMemoryKV) MultiSave(ctx context.Context, kvs map[string]string) error {
-	rooted := make(map[string]string, len(kvs))
-	for key, value := range kvs {
-		rooted[kv.GetPath(key)] = value
-	}
-	return kv.MemoryKV.MultiSave(ctx, rooted)
-}
-
-func (kv *rootedMemoryKV) MultiSaveAndRemove(
-	ctx context.Context,
-	saves map[string]string,
-	removals []string,
-	preds ...predicates.Predicate,
-) error {
-	rootedSaves := make(map[string]string, len(saves))
-	for key, value := range saves {
-		rootedSaves[kv.GetPath(key)] = value
-	}
-	rootedRemovals := make([]string, 0, len(removals))
-	for _, key := range removals {
-		rootedRemovals = append(rootedRemovals, kv.GetPath(key))
-	}
-	return kv.MemoryKV.MultiSaveAndRemove(ctx, rootedSaves, rootedRemovals, preds...)
-}
-
-func (kv *rootedMemoryKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
-	panic("unused")
-}
-
-func (kv *rootedMemoryKV) WalkWithPrefix(context.Context, string, int, func([]byte, []byte) error) error {
-	panic("unused")
 }

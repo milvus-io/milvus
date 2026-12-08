@@ -210,7 +210,7 @@ func (s *mixCoordImpl) initInternal() error {
 
 	// Create DC server with MetaStore injected via constructor option.
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
-		datacoord.WithPKIndexService(s.pkindexService))
+		datacoord.WithPKIndexService(s.pkindexService), datacoord.WithImportLoadDemandRecorder(s.queryCoordServer.GetImportLoadDemandRecorder))
 	s.datacoordServer.SetRestoreCollectionManager(s.rootcoordServer)
 	s.datacoordServer.SetDataViewCollectionRecoveryValidator(s.rootcoordServer.ValidateDataViewCollectionForRecovery)
 	s.datacoordServer.SetCollectionDroppedChecker(s.rootcoordServer.IsCollectionDropped)
@@ -1712,6 +1712,15 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	}
 
 	return nil
+}
+
+// ReadQuotaSnapshot keeps large immutable control data on the in-process path.
+func (s *mixCoordImpl) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+	return s.datacoordServer.ReadQuotaSnapshot(ctx, full)
+}
+
+func (s *mixCoordImpl) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {
+	s.datacoordServer.AcknowledgeQuotaSnapshot(snapshot)
 }
 
 func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {

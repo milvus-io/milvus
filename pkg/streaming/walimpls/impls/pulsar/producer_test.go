@@ -18,25 +18,26 @@ import (
 
 const testProducerTopic = "public/default/test-channel"
 
-// fakeProducerClient fails the first failures producer creations; a negative failures fails every creation.
+// fakeProducerClient records producer options and returns createErr if set.
 // events records the Close calls of the client and its producers in order.
 type fakeProducerClient struct {
 	pulsar.Client
-	mu       sync.Mutex
-	failures int
-	options  []pulsar.ProducerOptions
-	events   []string
+	mu        sync.Mutex
+	createErr error
+	onCreate  func()
+	options   []pulsar.ProducerOptions
+	events    []string
 }
 
 func (c *fakeProducerClient) CreateProducer(options pulsar.ProducerOptions) (pulsar.Producer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.options = append(c.options, options)
-	if c.failures != 0 {
-		if c.failures > 0 {
-			c.failures--
-		}
-		return nil, errors.New("server error: ProducerBusy")
+	if c.onCreate != nil {
+		c.onCreate()
+	}
+	if c.createErr != nil {
+		return nil, c.createErr
 	}
 	return &closeRecordingProducer{client: c}, nil
 }
@@ -69,53 +70,84 @@ func (p *closeRecordingProducer) Close() {
 }
 
 func TestNewWALProducerCreatesExclusiveProducer(t *testing.T) {
-	c := &fakeProducerClient{failures: 2}
+	c := &fakeProducerClient{}
 
 	p, err := newWALProducer(context.Background(), c.factory(), testProducerTopic, mlog.With())
 
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	assert.Equal(t, pulsar.Client(c), p.client)
-	require.Len(t, c.options, 3)
-	for _, options := range c.options {
-		assert.Equal(t, testProducerTopic, options.Topic)
-		assert.Equal(t, pulsar.ProducerAccessModeExclusive, options.ProducerAccessMode)
-	}
+	t.Cleanup(p.Close)
+	require.Len(t, c.options, 1)
+	assert.Equal(t, testProducerTopic, c.options[0].Topic)
+	assert.Equal(t, pulsar.ProducerAccessModeExclusive, c.options[0].ProducerAccessMode)
 	assert.Empty(t, c.events)
 }
 
 func TestNewWALProducerUsesConfiguredAccessMode(t *testing.T) {
-	defer paramtable.Get().PulsarCfg.ProducerAccessMode.SwapTempValue(paramtable.Get().PulsarCfg.ProducerAccessMode.SwapTempValue("shared"))
-	c := &fakeProducerClient{}
+	for _, test := range []struct {
+		mode     string
+		expected pulsar.ProducerAccessMode
+	}{
+		{mode: producerAccessModeShared, expected: pulsar.ProducerAccessModeShared},
+		{mode: producerAccessModeExclusiveWithFencing, expected: pulsar.ProducerAccessModeExclusiveWithFencing},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			accessMode := &paramtable.Get().PulsarCfg.ProducerAccessMode
+			defer accessMode.SwapTempValue(accessMode.SwapTempValue(test.mode))
+			c := &fakeProducerClient{}
 
-	_, err := newWALProducer(context.Background(), c.factory(), testProducerTopic, mlog.With())
+			p, err := newWALProducer(context.Background(), c.factory(), testProducerTopic, mlog.With())
 
-	require.NoError(t, err)
-	require.Len(t, c.options, 1)
-	assert.Equal(t, pulsar.ProducerAccessModeShared, c.options[0].ProducerAccessMode)
+			require.NoError(t, err)
+			t.Cleanup(p.Close)
+			require.Len(t, c.options, 1)
+			assert.Equal(t, test.expected, c.options[0].ProducerAccessMode)
+		})
+	}
 }
 
-func TestNewWALProducerClosesClientWhenContextDone(t *testing.T) {
-	c := &fakeProducerClient{failures: -1}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+func TestNewWALProducerReturnsCreateErrorWithoutRetry(t *testing.T) {
+	busy := errors.New("server error: ProducerBusy")
+	c := &fakeProducerClient{createErr: busy}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
 	p, err := newWALProducer(ctx, c.factory(), testProducerTopic, mlog.With())
 
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, err, busy)
 	assert.Nil(t, p)
+	require.Len(t, c.options, 1)
 	assert.Equal(t, []string{"client closed"}, c.events)
 }
 
-func TestNewWALProducerStopsAtCreateTimeout(t *testing.T) {
-	defer paramtable.Get().PulsarCfg.ProducerCreateTimeout.SwapTempValue(paramtable.Get().PulsarCfg.ProducerCreateTimeout.SwapTempValue("100ms"))
-	c := &fakeProducerClient{failures: -1}
+func TestNewWALProducerSkipsCreationIfClientArrivesAfterCancellation(t *testing.T) {
+	c := &fakeProducerClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	p, err := newWALProducer(context.Background(), c.factory(), testProducerTopic, mlog.With())
+	p, err := newWALProducer(ctx, func() (pulsar.Client, error) {
+		cancel()
+		return c, nil
+	}, testProducerTopic, mlog.With())
 
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, p)
+	assert.Empty(t, c.options)
 	assert.Equal(t, []string{"client closed"}, c.events)
+}
+
+func TestNewWALProducerClosesProducerArrivingAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &fakeProducerClient{onCreate: cancel}
+
+	p, err := newWALProducer(ctx, c.factory(), testProducerTopic, mlog.With())
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, p)
+	require.Len(t, c.options, 1)
+	assert.Equal(t, []string{"producer closed", "client closed"}, c.events)
 }
 
 func TestNewWALProducerFailsWhenClientCreationFails(t *testing.T) {

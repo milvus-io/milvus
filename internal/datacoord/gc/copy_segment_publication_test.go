@@ -18,7 +18,9 @@ package gc
 
 import (
 	"context"
+	"path"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -29,13 +31,16 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type copyCompletionFailCatalog struct {
@@ -53,7 +58,7 @@ func (c *copyCompletionFailCatalog) SaveCopySegmentTask(ctx context.Context, tas
 func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalog, copysegment.CopySegmentMeta, copysegment.CopySegmentTask, *datapb.QueryCopySegmentResponse, *meta.FakeManifestStore) {
 	t.Helper()
 	meta.WithSegmentIndexManifestWrites(t, true)
-	index.WithManifestIndexRollback(t, false)
+
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.Background()
 	catalog := &copyCompletionFailCatalog{DataCoordCatalog: metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")}
@@ -98,41 +103,6 @@ func copyPublicationFixture(t *testing.T) (*meta.Meta, *copyCompletionFailCatalo
 	return m, catalog, copies, task, result, store
 }
 
-func TestCopyResultReplayAfterRollbackAndRestart(t *testing.T) {
-	ctx := context.Background()
-	m, catalog, copies, task, result, _ := copyPublicationFixture(t)
-	catalog.failCompletion = true
-	require.ErrorContains(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, m, m.IndexCatalog.(*index.IndexMeta)), "injected task completion")
-	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, copies.GetTask(ctx, task.GetTaskId()).GetState())
-	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, meta.RestartSegID).GetState())
-	index.WithManifestIndexRollback(t, true)
-	inspector := index.NewMigrationRollbackInspector(ctx, m)
-	require.True(t, inspector.RunOnceForTest(ctx))
-	final := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
-	require.NotEqual(t, result.GetSegmentResults()[0].GetManifestPath(), final)
-	require.False(t, index.IndexManifestPublished(t, m.IndexCatalog.(*index.IndexMeta), meta.RestartBuildID))
-
-	// Recover the durable InProgress task together with the rolled-back target.
-	restarted := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
-	recoveredCopies, err := copysegment.NewCopySegmentMeta(ctx, catalog, restarted, restarted.IndexCatalog.(*index.IndexMeta), nil, nil)
-	require.NoError(t, err)
-	recoveredTask := recoveredCopies.GetTask(ctx, task.GetTaskId())
-	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, recoveredTask.GetState())
-	catalog.failCompletion = false
-	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, recoveredTask, result, recoveredCopies, restarted, restarted.IndexCatalog.(*index.IndexMeta)))
-	require.Equal(t, final, restarted.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-	require.False(t, restarted.GetSegment(ctx, meta.RestartSegID).GetManifestHasIndex())
-	record, ok := restarted.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
-	require.True(t, ok)
-	require.False(t, record.ManifestPublished)
-	require.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED, record.IndexStorePathVersion)
-	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, record, rows[0])
-	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, recoveredCopies.GetTask(ctx, task.GetTaskId()).GetState())
-}
-
 func TestCopyResultRestoreReplayKeepsImportProtection(t *testing.T) {
 	ctx := t.Context()
 	m, catalog, copies, task, result, store := copyPublicationFixture(t)
@@ -162,26 +132,28 @@ func TestCopyResultKeepsImportProtectionThroughIndexInstall(t *testing.T) {
 	ctx := context.Background()
 	m, _, copies, task, result, _ := copyPublicationFixture(t)
 	gc := &GarbageCollector{Meta: m, Option: GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)}}
-	var original func(context.Context, *datapb.CopySegmentResult, copysegment.CopySegmentTask, *meta.Meta, *index.IndexMeta, copysegment.CopySegmentMeta, map[int64]int64) error
-	patch := mockey.Mock(copysegment.SyncVectorScalarIndexesForTest).Origin(&original).To(func(ctx context.Context, result *datapb.CopySegmentResult,
-		task copysegment.CopySegmentTask, m *meta.Meta, im *index.IndexMeta, copies copysegment.CopySegmentMeta, published map[int64]int64,
-	) error {
+	require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+	// Inspect the target after the real vector/scalar installer returns,
+	// before finalization publishes the summaries and clears import protection.
+	patch := mockey.Mock(copysegment.SyncJSONKeyIndexesForTest).When(func(ctx context.Context, _ *datapb.CopySegmentResult,
+		_ copysegment.CopySegmentTask, m *meta.Meta, _ copysegment.CopySegmentMeta,
+	) bool {
 		segment := m.GetSegment(ctx, meta.RestartSegID)
 		require.True(t, segment.GetIsImporting())
 		require.Equal(t, commonpb.SegmentState_Importing, segment.GetState())
-		// Import protection applies both before any build exists and after a
-		// partial installation, whose manifest base has not yet been published.
-		check := gc.newIndexFileReclaimChecker(ctx)
-		require.False(t, check("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
-		require.NoError(t, original(ctx, result, task, m, im, copies, published))
 		require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 		require.False(t, m.GetSegmentManifestLocks().TryLock(meta.RestartSegID), "migration must wait until target finalization")
-		return nil
+		return false
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, m, m.IndexCatalog.(*index.IndexMeta)))
 	require.False(t, m.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
-	require.True(t, index.IndexManifestPublished(t, m.IndexCatalog.(*index.IndexMeta), meta.RestartBuildID))
+	require.Equal(t, 1, patch.Times())
+	require.False(t, m.IndexCatalog.HasBuildInfo(meta.RestartBuildID))
+	summaries := m.GetSegment(ctx, meta.RestartSegID).GetIndexSummaries()
+	require.Len(t, summaries, 1)
+	require.True(t, summaries[0].GetHasArtifact())
+	require.EqualValues(t, meta.RestartBuildID, summaries[0].GetBuildId())
 }
 
 func TestCopyResultGCFinalizationReadOrdering(t *testing.T) {
@@ -211,11 +183,9 @@ func TestCopyResultEtcdFinalizationWakesBackfill(t *testing.T) {
 	task.(*copysegment.Task).Task.Load().IndexWriteToManifest = proto.Bool(false)
 	result.SegmentResults[0].ManifestIndexBuildIds = nil
 	result.SegmentResults[0].IndexInfos[meta.RestartBuildID].IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
-	var original func(context.Context, *datapb.CopySegmentResult, copysegment.CopySegmentTask, *meta.Meta, *index.IndexMeta, copysegment.CopySegmentMeta, map[int64]int64) error
-	patch := mockey.Mock(copysegment.SyncVectorScalarIndexesForTest).Origin(&original).To(func(ctx context.Context, result *datapb.CopySegmentResult,
-		task copysegment.CopySegmentTask, m *meta.Meta, im *index.IndexMeta, copies copysegment.CopySegmentMeta, published map[int64]int64,
-	) error {
-		require.NoError(t, original(ctx, result, task, m, im, copies, published))
+	patch := mockey.Mock(copysegment.SyncJSONKeyIndexesForTest).When(func(ctx context.Context, _ *datapb.CopySegmentResult,
+		_ copysegment.CopySegmentTask, m *meta.Meta, _ copysegment.CopySegmentMeta,
+	) bool {
 		select {
 		case <-m.IndexCatalog.(*index.IndexMeta).ManifestIndexBackfillNotifyForTest():
 		default:
@@ -224,10 +194,11 @@ func TestCopyResultEtcdFinalizationWakesBackfill(t *testing.T) {
 		work, pending := index.NewMigrationBackfillInspector(ctx, m).ScanForTest(ctx)
 		require.Empty(t, work)
 		require.Zero(t, pending, "an importing target must not be migrated")
-		return nil
+		return false
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, m, m.IndexCatalog.(*index.IndexMeta)))
+	require.Equal(t, 1, patch.Times())
 	select {
 	case <-m.IndexCatalog.(*index.IndexMeta).ManifestIndexBackfillNotifyForTest():
 	default:
@@ -264,5 +235,314 @@ func TestCopyResultRevalidatesTargetBeforeFinalization(t *testing.T) {
 				require.Equal(t, changedPath, segment.GetManifestPath())
 			}
 		})
+	}
+}
+
+type localCopyObjects struct{ storage.ChunkManager }
+
+func (c localCopyObjects) CopyCrossBucket(ctx context.Context, _, source, _, target string) error {
+	data, err := c.Read(ctx, source)
+	if err != nil {
+		return err
+	}
+	return c.Write(ctx, target, data)
+}
+
+type legacyCopyListing struct {
+	storage.ChunkManager
+	afterList func(string) error
+}
+
+func (c legacyCopyListing) WalkWithPrefix(ctx context.Context, prefix string, recursive bool, walk storage.ChunkObjectWalkFunc) error {
+	if err := c.ChunkManager.WalkWithPrefix(ctx, prefix, recursive, walk); err != nil {
+		return err
+	}
+	if recursive {
+		return c.afterList(prefix)
+	}
+	return nil
+}
+
+type v0CopyScenario int
+
+const (
+	v0CopyInProgress v0CopyScenario = iota
+	v0CopyHandoff
+	v0CopyFailed
+)
+
+func TestV0RecyclerKeepsUnpublishedCopyDestination(t *testing.T) {
+	t.Run("recovered task owns destination", func(t *testing.T) {
+		testV0CopyDestination(t, false, v0CopyInProgress)
+	})
+	t.Run("install after first catalog miss", func(t *testing.T) {
+		testV0CopyDestination(t, false, v0CopyHandoff)
+	})
+}
+
+func TestV0RecyclerKeepsRecoveredLegacyCopyDestination(t *testing.T) {
+	t.Run("before publication", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyInProgress)
+	})
+	t.Run("publication after first catalog miss", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyHandoff)
+	})
+	t.Run("failed task cannot publish after GC", func(t *testing.T) {
+		testV0CopyDestination(t, true, v0CopyFailed)
+	})
+}
+
+func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
+	t.Helper()
+	ctx := t.Context()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	mt.ChunkManager = cm
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, IndexID: 4, FieldID: 100, IndexName: "scalar"}))
+	segment := copysegment.NewTestCopySegment(2001)
+	segment.StorageVersion = storage.StorageV2
+	segment.IsImporting = true
+	require.NoError(t, mt.AddSegment(ctx, segment))
+	task := copysegment.CreateTestCopyTask(100, 2001).(*copysegment.Task)
+	state := datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+	if scenario == v0CopyFailed {
+		state = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+	}
+	if legacy {
+		// v3.0.7 persisted the assignment and segment mappings, but
+		// destination BuildIDs were only in the worker request.
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 2001, PartitionId: 10}}
+		require.NoError(t, mt.Catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{
+			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2,
+			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: 1,
+		}))
+		require.NoError(t, mt.Catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+			TaskId: task.GetTaskId(), JobId: task.GetJobId(), CollectionId: 100,
+			NodeId: 7, TaskVersion: 1, State: state,
+			IdMappings: mappings,
+		}))
+	} else {
+		copies, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, copies.AddTask(ctx, task))
+	}
+	sourceFile := path.Join(root, "index_files/10/1/2/3/artifact")
+	targetFile := path.Join(root, "index_files/51/1/10/2001/artifact")
+	orphan := path.Join(root, "index_files/5/1/10/2001/orphan")
+	require.NoError(t, cm.Write(ctx, sourceFile, []byte("copied index bytes")))
+	if legacy {
+		orphan = path.Join(root, "index_files/5/1/10/20010/orphan")
+	}
+	require.NoError(t, cm.Write(ctx, orphan, []byte("unowned")))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	source := &datapb.CopySegmentSource{
+		CollectionId:   2,
+		PartitionId:    3,
+		SegmentId:      3,
+		StorageVersion: storage.StorageV2,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{
+			BuildID: 10, IndexVersion: 1, IndexName: "scalar", FieldID: 100, IndexFilePaths: []string{sourceFile},
+		}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 100, PartitionId: 10, SegmentId: 2001, TargetRootPath: root, NewBuildIds: map[int64]int64{10: 51}}
+	if !legacy {
+		require.NoError(t, task.PrepareCopyCleanup(ctx, &datapb.CopySegmentRequest{
+			StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
+		}))
+	}
+	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, localCopyObjects{cm}, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.Contains(t, paths, targetFile)
+	require.False(t, dm.IndexMeta.HasBuildInfo(51))
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, mt.Catalog, mt, dm.IndexMeta, nil, nil)
+	require.NoError(t, err)
+	recoveredTask := recovered.GetTask(ctx, task.GetTaskId())
+	if legacy {
+		require.Empty(t, recoveredTask.GetCleanupPrefixes())
+		require.Equal(t, state, recoveredTask.GetState())
+	} else {
+		require.Contains(t, recoveredTask.GetCleanupPrefixes(), path.Dir(targetFile)+"/")
+	}
+	install := func() error {
+		return copysegment.SyncCopySegmentTask(ctx, recoveredTask, &datapb.QueryCopySegmentResponse{
+			State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: []*datapb.CopySegmentResult{result},
+		}, recovered, mt, dm.IndexMeta)
+	}
+	ambiguous := []string{
+		path.Join(root, "index_files/52/1/10/2001/abandoned"),
+		path.Join(root, "index_files/53/unrecognized"),
+	}
+	var gcStorage storage.ChunkManager = cm
+	late := path.Join(root, "index_files/5/1/10/2001/late")
+	otherPartition := path.Join(root, "index_files/54/1/11/2001/orphan")
+	orphanListings := 0
+	if legacy && scenario == v0CopyInProgress {
+		for _, file := range ambiguous {
+			require.NoError(t, cm.Write(ctx, file, []byte("unowned")))
+		}
+		require.NoError(t, cm.Write(ctx, otherPartition, []byte("unowned")))
+		gcStorage = legacyCopyListing{ChunkManager: cm, afterList: func(prefix string) error {
+			if prefix == path.Join(root, "index_files/5")+"/" {
+				orphanListings++
+				switch orphanListings {
+				case 1:
+					return errors.New("injected V0 listing error")
+				case 2:
+					// Model an object added after enumeration. A prefix
+					// deletion would include it without checking ownership.
+					require.NoError(t, cm.Write(ctx, late, []byte("late write")))
+				}
+			}
+			return nil
+		}}
+	}
+	collector := NewGarbageCollector(mt, nil, GcOption{Cli: gcStorage, IndexMeta: dm.IndexMeta, CopyMeta: recovered})
+	t.Cleanup(collector.Close)
+	if scenario == v0CopyFailed {
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.NoFileExists(t, targetFile)
+		require.ErrorContains(t, install(), "cannot publish a failed copy task")
+		require.False(t, dm.IndexMeta.HasBuildInfo(51))
+		return
+	}
+	if scenario == v0CopyHandoff {
+		var lookup func(*index.IndexMeta, int64) (bool, *model.SegmentIndex)
+		installed := false
+		patch := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).Origin(&lookup).
+			To(func(im *index.IndexMeta, id int64) (bool, *model.SegmentIndex) {
+				canRecycle, row := lookup(im, id)
+				if id == 51 && !installed {
+					require.Nil(t, row)
+					installed = true
+					require.NoError(t, install())
+				}
+				return canRecycle, row
+			}).Build()
+		defer patch.UnPatch()
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.True(t, installed)
+	} else {
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.FileExists(t, targetFile, "copy owns the destination before index installation")
+		if legacy {
+			require.Equal(t, 1, orphanListings)
+			require.FileExists(t, orphan, "a failed listing preserves its entire build")
+			require.NoFileExists(t, otherPartition)
+			collector.RecycleUnusedIndexFilesV0(ctx)
+			require.Equal(t, 2, orphanListings)
+			require.NoFileExists(t, orphan)
+			require.FileExists(t, late)
+			for _, file := range ambiguous {
+				require.FileExists(t, file)
+			}
+		}
+		require.NoError(t, install())
+		if legacy {
+			collector.RecycleUnusedIndexFilesV0(ctx)
+			require.NoFileExists(t, late)
+			for _, file := range ambiguous {
+				require.NoFileExists(t, file)
+			}
+		}
+	}
+	require.NoFileExists(t, orphan)
+	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 100)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 51, rows[0].BuildID)
+	require.Equal(t, commonpb.IndexState_Finished, rows[0].IndexState)
+	data, err := cm.Read(ctx, targetFile)
+	require.NoError(t, err)
+	require.Equal(t, []byte("copied index bytes"), data)
+}
+
+func TestRecoveredStagedCopyWakesEmptyIndexBackfill(t *testing.T) {
+	ctx := t.Context()
+	_, catalog, copies, task, result, store := copyPublicationFixture(t)
+	meta.WithSegmentIndexManifestWrites(t, false)
+	task.(*copysegment.Task).Task.Load().IndexWriteToManifest = proto.Bool(false)
+	require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(), copysegment.UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress)))
+	job := copysegment.NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*copysegment.Job)
+	job.CollectionId = meta.RestartCollID
+	job.IdMappings = task.GetIdMappings()
+	require.NoError(t, copies.AddJob(ctx, job))
+
+	restarted := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
+	im := restarted.IndexCatalog.(*index.IndexMeta)
+	recovered, err := copysegment.NewCopySegmentMeta(ctx, catalog, restarted, im, nil, nil)
+	require.NoError(t, err)
+	task = recovered.GetTask(ctx, task.GetTaskId())
+	meta.WithSegmentIndexManifestWrites(t, true)
+	p := paramtable.Get()
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillEnabled, "true")
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.ManifestIndexBackfillInterval, "1")
+	index.SetMigrationTestParam(t, &p.DataCoordCfg.SegmentChangeEnabled, "true")
+	copyResult := result.GetSegmentResults()[0]
+	copyResult.ManifestIndexBuildIds = nil
+	info := copyResult.IndexInfos[meta.RestartBuildID]
+	info.IndexFilePaths = nil
+	info.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED
+	store.Revisions[copyResult.GetManifestPath()] = nil
+
+	inspector := index.NewMigrationBackfillInspector(ctx, restarted)
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	firstScan := make(chan bool, 1)
+	// Start at the stage boundary. The real loop drains the earlier wakes
+	// before scanning. Its first scan sees the empty completion still importing.
+	stage := mockey.Mock((*meta.Meta).StageAdmittedChange).When(func(_ *meta.Meta, _ context.Context, _ *model.SegmentChangeGroup, _ bool, _ ...meta.UpdateOperator) bool {
+		require.True(t, restarted.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
+		require.True(t, im.HasBuildInfo(meta.RestartBuildID))
+		go func() {
+			defer close(done)
+			observed := false
+			inspector.RunLoopForTest(loopCtx, func(active bool) {
+				if !observed {
+					firstScan <- active
+					observed = true
+				}
+			})
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+		select {
+		case active := <-firstScan:
+			require.False(t, active, "the inspector is idle before staging")
+		case <-time.After(5 * time.Second):
+			t.Fatal("inspector did not scan before staging")
+		}
+		return false
+	}).Build()
+	defer stage.UnPatch()
+	catalog.failCompletion = true
+	require.ErrorContains(t, copysegment.SyncCopySegmentTask(ctx, task, result, recovered, restarted, im), "injected task completion")
+	require.False(t, restarted.GetSegment(ctx, meta.RestartSegID).GetIsImporting())
+	require.Eventually(t, func() bool { return !im.HasBuildInfo(meta.RestartBuildID) }, 5*time.Second, 10*time.Millisecond,
+		"staging must wake the idle inspector without other activity")
+	cancel()
+	<-done
+	summaries := restarted.GetSegment(ctx, meta.RestartSegID).GetIndexSummaries()
+	require.Len(t, summaries, 1)
+	require.False(t, summaries[0].GetHasArtifact())
+	rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+	}
+	task.(*copysegment.Task).QueryTaskOnWorker(nil)
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+		t.Fatal("worker recovery of the staged group did not wake backfill")
+	}
+	catalog.failCompletion = false
+	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, recovered, restarted, im))
+	select {
+	case <-im.ManifestIndexBackfillNotifyForTest():
+	default:
+		t.Fatal("staged-group replay did not wake backfill")
 	}
 }

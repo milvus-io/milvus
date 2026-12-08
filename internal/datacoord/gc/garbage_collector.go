@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -74,6 +75,7 @@ type GcOption struct {
 	// wired by the server from ImportMeta so the orphan scan never deletes an
 	// active job's import_v3/{job_id}/ prefix. nil disables the import_v3 scan.
 	ImportJobAlive func(ctx context.Context, jobID int64) bool
+	CopyMeta       copysegment.CopySegmentMeta
 
 	// indexMeta, analyzeMeta and snapshotMeta are the domain metas the collector reads.
 	IndexMeta    *index.IndexMeta
@@ -1133,8 +1135,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 				mlog.String("pchannel", channel), mlog.Err(err))
 			continue
 		}
-		if checkpoint == nil {
-			log.Info(ctx, "physical checkpoint is missing, skip channel GC", mlog.String("pchannel", channel))
+		// A legacy checkpoint may rewind during migration, which still needs DataCoord segment metadata.
+		if checkpoint.GetRecoveryMagic() != streamingpb.RecoveryMagicRecoveryStorageV2 {
+			log.Info(ctx, "no V2 physical checkpoint, skip channel GC", mlog.String("pchannel", channel),
+				mlog.Int64("recoveryMagic", checkpoint.GetRecoveryMagic()))
 			continue
 		}
 		channelCPs[channel] = checkpoint.GetTimeTick()
@@ -1361,11 +1365,9 @@ func (gc *GarbageCollector) GetDroppedSegmentIndexFiles(ctx context.Context, io 
 		}
 	}
 
-	// A dropped StorageV3 segment can hold both kinds of index metadata at
-	// once - a manifest-only entry published while the etcd write switch was
-	// off, and a record-only one whose build finished after the drop - so the
-	// delete list is always the union of records and manifest, mirroring
-	// recycleUnusedSegIndexes.
+	// A dropped StorageV3 segment can have both catalog-backed indexes and
+	// published artifacts. The manifest still supplies the retry list after
+	// dropped-segment GC retires the summaries.
 	segment := gc.Meta.GetSegment(ctx, segmentID)
 	manifestIndexFiles, blocked, err := gc.getManifestIndexFiles(ctx, io, segment)
 	if err != nil {
@@ -2085,7 +2087,7 @@ func (gc *GarbageCollector) recycleRecordOnlySegmentIndex(ctx context.Context, o
 	locks.Lock(item.summary.SegmentID)
 	defer locks.Unlock(item.summary.SegmentID)
 	current := gc.Meta.GetSegment(ctx, item.summary.SegmentID)
-	if current != nil && (meta.IsSegmentHealthy(current) || meta.IsSegmentIndexRollbackRetained(current)) &&
+	if current != nil && (meta.IsSegmentHealthy(current) || current.GetState() == commonpb.SegmentState_Dropped) &&
 		(observed == nil || current.GetManifestPath() != observed.GetManifestPath() ||
 			current.GetManifestHasIndex() != observed.GetManifestHasIndex()) {
 		mlog.RatedInfo(ctx, rate.Limit(10), "segment manifest changed during index GC; retry selection",
@@ -2262,6 +2264,99 @@ func (gc *GarbageCollector) getLatestSegmentIndexSummaryForGC(candidate *model.S
 	return gc.Option.IndexMeta.GetSegmentIndexSummary(candidate.SegmentID, candidate.BuildID)
 }
 
+type v0CopyTarget struct {
+	partitionID int64
+	segmentID   int64
+}
+
+// Read all durable Copy claims under its meta read lock, after the candidate
+// listing. Removing an active claim hands ownership to an installed row or
+// summary, which the caller must check after this scan.
+func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix string, candidates map[string]int64) (map[v0CopyTarget]struct{}, bool) {
+	if gc.Option.CopyMeta == nil {
+		return nil, true
+	}
+	var legacyTargets map[v0CopyTarget]struct{}
+	known := true
+	gc.Option.CopyMeta.GetTaskBy(ctx, func(task copysegment.CopySegmentTask) bool {
+		if !known || ctx.Err() != nil {
+			return false
+		}
+		state := task.GetState()
+		inProgress := state == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+		cleanupRequired := task.GetCleanupRequired()
+		if prefixes := task.GetCleanupPrefixes(); len(prefixes) > 0 {
+			if state == datapb.CopySegmentTaskState_CopySegmentTaskPending || inProgress || cleanupRequired {
+				for _, ownedPrefix := range prefixes {
+					relative, underRoot := strings.CutPrefix(ownedPrefix, rootPrefix)
+					if build, _, hasSlash := strings.Cut(relative, "/"); underRoot && hasSlash {
+						delete(candidates, rootPrefix+build+"/")
+					}
+				}
+			}
+			return false
+		}
+		if !inProgress && !cleanupRequired {
+			return false
+		}
+		mappings := task.GetIdMappings()
+		if len(mappings) == 0 {
+			known = false
+			return false
+		}
+		if legacyTargets == nil {
+			legacyTargets = make(map[v0CopyTarget]struct{})
+		}
+		for _, mapping := range mappings {
+			if mapping.GetPartitionId() <= 0 || mapping.GetTargetSegmentId() <= 0 {
+				known = false
+				break
+			}
+			legacyTargets[v0CopyTarget{mapping.GetPartitionId(), mapping.GetTargetSegmentId()}] = struct{}{}
+		}
+		return false
+	})
+	return legacyTargets, known && ctx.Err() == nil
+}
+
+// Use a complete listing to identify abandoned versions while honoring legacy
+// Copy claims. Workers can add objects later, so only return classified keys.
+func (gc *GarbageCollector) reclaimableV0Files(ctx context.Context, buildPrefix string, targets map[v0CopyTarget]struct{}, publishedVersion *int64) ([]string, error) {
+	var files []string
+	protected := false
+	err := gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(object *storage.ChunkObjectInfo) bool {
+		// Drain the listing even after finding a protected object so streaming
+		// object store clients can release their listing resources.
+		if protected {
+			return true
+		}
+		rel, underBuild := strings.CutPrefix(object.FilePath, buildPrefix)
+		parts := strings.SplitN(rel, "/", 4) // version/partition/segment/file
+		if !underBuild || len(parts) != 4 || parts[3] == "" {
+			protected = true
+			return true
+		}
+		version, versionErr := strconv.ParseInt(parts[0], 10, 64)
+		partitionID, partitionErr := strconv.ParseInt(parts[1], 10, 64)
+		segmentID, segmentErr := strconv.ParseInt(parts[2], 10, 64)
+		_, owned := targets[v0CopyTarget{partitionID, segmentID}]
+		if owned || versionErr != nil || partitionErr != nil || segmentErr != nil || version < 0 || partitionID <= 0 || segmentID <= 0 ||
+			strconv.FormatInt(version, 10) != parts[0] || strconv.FormatInt(partitionID, 10) != parts[1] ||
+			strconv.FormatInt(segmentID, 10) != parts[2] {
+			protected = true
+			return true
+		}
+		if publishedVersion == nil || version < *publishedVersion {
+			files = append(files, object.FilePath)
+		}
+		return true
+	})
+	if protected || err != nil {
+		return nil, err
+	}
+	return files, err
+}
+
 // recycleUnusedIndexFilesV0 deletes orphan files under the legacy v0 index_files prefix.
 // v0 paths are rooted by buildID, so the first-level directory can be parsed and
 // checked against index meta directly.
@@ -2276,20 +2371,29 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 	// no caching of intermediate state is needed.
 	snapshotMeta := gc.Option.SnapshotMeta
 
-	// list dir first
+	candidates := make(map[string]int64)
 	keyCount := 0
 	err := gc.Option.Cli.WalkWithPrefix(ctx, prefix, false, func(indexPathInfo *storage.ChunkObjectInfo) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		key := indexPathInfo.FilePath
 		keyCount++
 		logger := mlog.With(mlog.String("prefix", prefix), mlog.String("key", key))
 
 		// This recycler only walks index_files/ (v0). Its first path level is buildID;
 		// v1 collectionID directories live under index_v1/ and are handled below.
-		buildID, err := meta.ParseBuildIDFromFilePath(key)
+		relative, underRoot := strings.CutPrefix(key, prefix)
+		if !underRoot {
+			return true
+		}
+		buildID, err := strconv.ParseInt(strings.TrimSuffix(relative, "/"), 10, 64)
 		if err != nil {
 			logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 parseIndexFileKey", mlog.Err(err))
 			return true
 		}
+		// Local listings omit the trailing slash. Keep the scan and delete within this build.
+		buildPrefix := strings.TrimSuffix(key, "/") + "/"
 		logger = logger.With(mlog.Int64("buildID", buildID))
 		logger.Info(ctx, "garbageCollector will recycle index files")
 		canRecycle, segIdx := gc.Option.IndexMeta.CheckCleanSegmentIndex(buildID)
@@ -2300,22 +2404,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 		if segIdx == nil {
-			// buildID no longer exists in meta. Orphan buildID walk has no collection context,
-			// so IsBuildIDGCBlocked(-1, buildID) fail-closes on ANY unloaded RefIndex globally.
-			if snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, buildID) {
-				logger.Info(ctx, "skip GC index files since buildID is protected by snapshot",
-					mlog.Int64("buildID", buildID))
-				return true
-			}
-
-			// buildID no longer exists in meta, remove all index files
-			logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 find meta has not exist, remove index files")
-			err = gc.Option.Cli.RemoveWithPrefix(ctx, key)
-			if err != nil {
-				logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove index files failed", mlog.Err(err))
-				return true
-			}
-			logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove index files success")
+			candidates[buildPrefix] = buildID
 			return true
 		}
 
@@ -2337,7 +2426,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 		fileNum := 0
 
 		futures := make([]*conc.Future[struct{}], 0)
-		err = gc.Option.Cli.WalkWithPrefix(ctx, key, true, func(indexFile *storage.ChunkObjectInfo) bool {
+		err = gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(indexFile *storage.ChunkObjectInfo) bool {
 			fileNum++
 			file := indexFile.FilePath
 			if _, ok := filesMap[file]; !ok {
@@ -2371,12 +2460,95 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 		logger.Info(ctx, "index files recycle done")
 		return true
 	})
+	// Ownership can be established for directories already yielded by a
+	// partial top-level listing. Cancellation discards them.
+	gc.recycleV0Orphans(ctx, prefix, candidates)
 	log = log.With(mlog.Duration("timeCost", time.Since(start)), mlog.Int("keyCount", keyCount), mlog.Err(err))
 	if err != nil {
 		log.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 failed", mlog.Err(err))
 		return
 	}
 	log.Info(ctx, "recycleUnusedIndexFilesV0 done")
+}
+
+// Once the workset is frozen, read owners in handoff order: Copy claims,
+// installed catalog rows, then published summaries. New builds reserve fresh
+// IDs before writing. A retired row's summary is visible before the row can
+// miss, and a released Copy claim has already installed its destination.
+func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix string, candidates map[string]int64) {
+	if len(candidates) == 0 || ctx.Err() != nil {
+		return
+	}
+	targets, known := gc.excludeV0CopyOwners(ctx, rootPrefix, candidates)
+	if !known {
+		return
+	}
+	builds := make(map[int64]struct{}, len(candidates))
+	for prefix, buildID := range candidates {
+		if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+			delete(candidates, prefix)
+			continue
+		}
+		builds[buildID] = struct{}{}
+	}
+	publishedVersions := gc.v0SummaryVersions(ctx, builds)
+	for prefix, buildID := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		version, published := publishedVersions[buildID]
+		var keepVersion *int64
+		if published {
+			if version <= 0 {
+				continue
+			}
+			keepVersion = &version
+		}
+		// A summary protects its published version. Legacy Copy can still
+		// add objects to this directory, so submit only the classified keys.
+		var files []string
+		if len(targets) != 0 || published {
+			var err error
+			files, err = gc.reclaimableV0Files(ctx, prefix, targets, keepVersion)
+			if err != nil {
+				mlog.Warn(ctx, "failed to list reclaimable V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+			}
+			if len(files) == 0 {
+				continue
+			}
+		}
+		gc.removeV0Orphan(ctx, prefix, buildID, files)
+	}
+}
+
+func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, buildID int64, files []string) {
+	if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+		return
+	}
+	// A row may have been retired after a snapshot captured its files.
+	// Without collection context, pending snapshots and unloaded ref indexes
+	// anywhere block deletion.
+	release, ok := gc.guardIndexGC(-1)
+	if !ok {
+		return
+	}
+	defer release()
+	if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, buildID) {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	var err error
+	if files == nil {
+		err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix)
+	} else {
+		err = gc.Option.Cli.MultiRemove(ctx, files)
+	}
+	if err != nil {
+		mlog.Warn(ctx, "failed to remove orphan V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+	}
 }
 
 // getAllIndexFilesOfIndex returns all expected index files using the path version
@@ -3071,7 +3243,7 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			// Delete manifest directory using RemoveWithPrefix (no list needed)
 			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
 				// Keep catalog record for retry in next GC cycle.
 				continue
@@ -3129,15 +3301,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("metadataPath", metadataPath))
 
 			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				// Continue with metadata and etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
+			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				// Continue with etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete etcd record

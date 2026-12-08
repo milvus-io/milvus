@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -22,7 +24,12 @@ import (
 
 func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 	paramtable.Init()
+	const (
+		vchannel        = "builder-restored"
+		expiredVChannel = "builder-expired"
+	)
 	commitTT := tsoutil.ComposeTSByTime(time.Now().Add(-time.Minute))
+	expired := &idempotencyview.Record{IdempotencyKey: "expired-key", SourceTimeTick: 1}
 	originalID := newTestMessageID(10)
 	lastConfirmed := newTestMessageID(9)
 	result := &messagespb.IdempotentInsertResult{
@@ -34,9 +41,13 @@ func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 			param := &interceptors.InterceptorBuildParam{
 				InitialRecoverSnapshot: &recovery.RecoverySnapshot{
 					SummarySnapshots: map[string]*idempotencyview.Snapshot{
-						"v1": {
-							PChannel: "p1", VChannel: "v1",
-							Records: []*idempotencyview.Record{{
+						expiredVChannel: {
+							PChannel: "p1", VChannel: expiredVChannel,
+							Records: []*idempotencyview.Record{expired},
+						},
+						vchannel: {
+							PChannel: "p1", VChannel: vchannel,
+							Records: []*idempotencyview.Record{expired, {
 								IdempotencyKey:         "restored-key",
 								SourceMessageID:        message.MustMarshalMessageID(originalID),
 								SourceTimeTick:         commitTT,
@@ -48,9 +59,10 @@ func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 				},
 			}
 			if ordered {
-				sections := []*idempotencyview.Snapshot{param.InitialRecoverSnapshot.SummarySnapshots["v1"]}
+				snapshots := param.InitialRecoverSnapshot.SummarySnapshots
+				sections := []*idempotencyview.Snapshot{snapshots[expiredVChannel], snapshots[vchannel]}
 				param.InitialRecoverSnapshot.SummaryRecovery = &idempotencyview.RecoverySnapshot{
-					VChannels: param.InitialRecoverSnapshot.SummarySnapshots, Chunks: [][]*idempotencyview.Snapshot{sections},
+					VChannels: snapshots, Chunks: [][]*idempotencyview.Snapshot{sections},
 				}
 				patch := mockey.Mock((*windowManager).restore).To(func(*windowManager, map[string]*idempotencyview.Snapshot) map[string]*Window {
 					t.Fatal("startup must not use the unordered sorting fallback")
@@ -60,8 +72,11 @@ func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 			}
 			interceptor := NewInterceptorBuilder().Build(param)
 			defer interceptor.Close()
+			nodeID := paramtable.GetStringNodeID()
+			require.EqualValues(t, 1, testutil.ToFloat64(metrics.WALIdempotencyWindowEntries.WithLabelValues(nodeID, vchannel)))
+			require.False(t, metrics.WALIdempotencyWindowEntries.DeleteLabelValues(nodeID, expiredVChannel))
 			ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
-			id, err := interceptor.DoAppend(ctx, newIdempotentInsertMessage(t, "v1", "restored-key"),
+			id, err := interceptor.DoAppend(ctx, newIdempotentInsertMessage(t, vchannel, "restored-key"),
 				func(context.Context, message.MutableMessage) (message.MessageID, error) {
 					t.Fatal("a restored IK must not append again")
 					return nil, nil

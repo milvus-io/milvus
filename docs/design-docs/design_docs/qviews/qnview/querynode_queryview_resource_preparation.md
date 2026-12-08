@@ -273,6 +273,26 @@ Manifest is not complete until its associated historical deltas are applied.
 External formats follow their storage-specific contracts; milvus-table source
 deletes and real-PK filtering remain part of preparation when applicable.
 
+With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
+`false`), ordinary sealed segments register a PK candidate during preparation
+and try to load its optional Bloom filter stats on the first PK check.
+For V3, the candidate keeps the file paths and size from the manifest opened
+during preparation. The worker can read the stats after that manifest closes.
+A dedicated pool runs up to four loads, with at most one load per candidate and
+no queued work. During catch-up and live delivery, Delete passes the original
+primary keys and timestamps through until the complete filter is ready.
+The Transform watermark still advances only after Delete application succeeds.
+After the pool rejects a submission, PK checks skip new submissions for that
+candidate until the 100 ms cooldown expires.
+With tiered eviction enabled, the worker tries once to reserve loading memory
+and charges the completed filter while holding the reservation. A failed load
+uses a per-candidate backoff of 1 to 30 seconds.
+Release cancels the candidate and prevents late publication. A worker waiting
+for a V3 manifest I/O slot exits on cancellation. A native open already in
+progress can finish.
+The legacy delegator loads sealed stats before admitting a segment, keeping
+storage reads outside its delete lock.
+
 Readiness is capability-based: ordinary missing nullable/default columns can
 use supported projections; BM25/MinHash outputs require their actual derived
 values and required statistics/indexes. A schema number is not proof of either.
@@ -463,7 +483,7 @@ poll. This fallback does not add notifications for physical changes that do not
 create a new View. `GetQueryViewSegmentLoadInfo` is a unary batch request for Segment IDs
 in one Collection. It returns one result per distinct requested ID, including a
 per-Segment status and, on success, the current SegmentLoadInfo. For ordinary
-StorageV3 segments in summary mode, a capable QueryNode can receive summaries
+StorageV3 segments, a capable QueryNode can receive summaries
 and retained finished tasks and resolve index files from the same manifest it
 uses for column groups, deltas and stats. Collection index definitions are
 included once for the batch. The response-level status is

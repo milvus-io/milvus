@@ -6,6 +6,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -206,7 +207,11 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 	resources := &walOpenResources{roWAL: roWAL}
 	defer resources.Close()
 
-	cpProto, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, opt.Channel.Name)
+	catalog, err := resource.Resource().StreamingNodeCatalog().ClaimRecoveryWriter(ctx, opt.Channel.Name, opt.Channel.Term)
+	if err != nil {
+		return nil, err
+	}
+	cpProto, err := catalog.GetConsumeCheckpoint(ctx, opt.Channel.Name)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get checkpoint from catalog")
 	}
@@ -220,9 +225,14 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 	if err != nil {
 		return nil, err
 	}
+	if cp == nil {
+		cp, err = publishInitialCheckpoint(ctx, catalog, opt.Channel, firstBarrier)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var param *interceptors.InterceptorBuildParam
-	queryViewCatalog := resource.Resource().StreamingNodeCatalog()
-	persistedViews, err := queryViewCatalog.ListQueryViews(ctx, opt.Channel.Name)
+	persistedViews, err := catalog.ListQueryViews(ctx, opt.Channel.Name)
 	if err != nil {
 		return nil, merr.Wrap(err, "load streaming node query views")
 	}
@@ -233,6 +243,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		builder,
 		cp,
 		firstBarrier,
+		recovery.WithWriterCatalog(catalog),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
 		recovery.WithConsumedThrough(func(tt uint64) {
 			// Bounded recovery precedes WAB construction. Live input starts only
@@ -249,7 +260,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		}),
 		recovery.WithRecoveryFatalHandler(roWAL.markUnavailable),
 		recovery.WithQueryViewRecovery(func(manager *vchannel.PChannelRecoveryManager) {
-			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, queryViewCatalog, manager, persistedViews)
+			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, catalog, manager, persistedViews)
 		}),
 	)
 	if err != nil {
@@ -347,4 +358,15 @@ func (o *openerAdaptorImpl) Close() {
 	o.openerCache = nil
 
 	o.Logger().Info(context.TODO(), "wal opener closed")
+}
+
+func publishInitialCheckpoint(ctx context.Context, catalog metastore.StreamingNodeCataLog, channel types.PChannelInfo, barrier message.ImmutableMessage) (*utility.WALCheckpoint, error) {
+	cp := recovery.InitialCheckpointFromBarrier(barrier)
+	cp.Term = channel.Term
+	if err := catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
+		ConsumeCheckpoint: cp.IntoProto(), CreateOnly: true,
+	}); err != nil {
+		return nil, err
+	}
+	return cp, nil
 }

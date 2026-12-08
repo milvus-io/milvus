@@ -65,13 +65,17 @@ func (e *mergeEntry) advance() bool {
 	return e.cursor < e.scoreArr.Len()
 }
 
-// greaterInt64Pk orders by score DESC, then PK ASC for exactly equal scores.
+// greaterInt64Pk orders by score DESC, then (PK, element_index) ASC for exactly equal scores.
 // An epsilon tie would let a lower score precede a higher one and would not
 // define a strict weak ordering for the heap.
 func (e *mergeEntry) greaterInt64Pk(other *mergeEntry) bool {
 	score, otherScore := e.scoreVal(), other.scoreVal()
 	if score == otherScore {
-		return e.idInt64Val() < other.idInt64Val() // equal score → PK ASC
+		pk, otherPk := e.idInt64Val(), other.idInt64Val()
+		if pk == otherPk && e.elementIdx != nil && other.elementIdx != nil {
+			return e.elementIndexVal() < other.elementIndexVal()
+		}
+		return pk < otherPk // equal score → PK ASC
 	}
 	return score > otherScore // score DESC
 }
@@ -80,7 +84,11 @@ func (e *mergeEntry) greaterInt64Pk(other *mergeEntry) bool {
 func (e *mergeEntry) greaterStringPk(other *mergeEntry) bool {
 	score, otherScore := e.scoreVal(), other.scoreVal()
 	if score == otherScore {
-		return e.idStringVal() < other.idStringVal()
+		pk, otherPk := e.idStringVal(), other.idStringVal()
+		if pk == otherPk && e.elementIdx != nil && other.elementIdx != nil {
+			return e.elementIndexVal() < other.elementIndexVal()
+		}
+		return pk < otherPk
 	}
 	return score > otherScore
 }

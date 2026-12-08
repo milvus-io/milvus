@@ -752,10 +752,10 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 			IndexState:   commonpb.IndexState_Finished,
 		}))
 
-		var getIndexSnapshotOrigin func(*index.IndexMeta, UniqueID, []UniqueID) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex)
+		var getIndexSnapshotOrigin func(*index.IndexMeta, UniqueID, []UniqueID, func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex)
 		getIndexSnapshotMock := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
-			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
-				definitions, indexes := getIndexSnapshotOrigin(im, collectionID, segmentIDs)
+			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID, capture func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+				definitions, indexes := getIndexSnapshotOrigin(im, collectionID, segmentIDs, capture)
 
 				replacement := &model.Index{
 					CollectionID: collectionID,

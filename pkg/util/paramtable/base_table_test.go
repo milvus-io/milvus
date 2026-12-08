@@ -229,9 +229,15 @@ func TestWaitForRemoteConfigDuringPartition(t *testing.T) {
 // frozen ParamItems and the globals used by RPC and storage follow the real path.
 func TestStartupSnapshotReachesComponents(t *testing.T) {
 	const child = "MILVUS_TEST_STARTUP_SNAPSHOT_CHILD"
+	const freezeKey = "test.startup.freeze"
+	const frozenKey = "test.startup.frozenValue"
 	if os.Getenv(child) == "1" {
 		p := Get()
 		bt := GetBaseTable()
+		freeze := ParamItem{Key: freezeKey, DefaultValue: "false", Forbidden: true}
+		freeze.Init(bt.mgr)
+		frozen := ParamItem{Key: frozenKey, DefaultValue: "before", forbiddenWhen: &freeze}
+		frozen.Init(bt.mgr)
 		require.Equal(t, "local-prefix", p.CommonCfg.ClusterPrefix.GetValue())
 		require.True(t, FastPBEnabled())
 		require.Equal(t, 32, typeutil.GetVarCharEstimateLength())
@@ -262,7 +268,8 @@ func TestStartupSnapshotReachesComponents(t *testing.T) {
 		require.Equal(t, 88, typeutil.GetDynamicFieldEstimateLength())
 		require.Equal(t, 99, typeutil.GetSparseFloatVectorEstimateLength())
 		require.Len(t, bt.mgr.Dispatcher.Get(p.EtcdCfg.Endpoints.Key), handlers)
-		require.True(t, p.DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool())
+		require.True(t, freeze.GetAsBool())
+		require.Equal(t, "remote", frozen.GetValue())
 
 		// A subsequent poll can change live settings but must keep the startup prefix.
 		prefix := p.EtcdCfg.RootPath.GetValue() + "/config/"
@@ -270,13 +277,13 @@ func TestStartupSnapshotReachesComponents(t *testing.T) {
 		require.NoError(t, err)
 		_, err = bt.etcdClient.Put(ctx, prefix+p.CommonCfg.VarCharLengthAvg.Key, "32")
 		require.NoError(t, err)
-		_, err = bt.etcdClient.Put(ctx, prefix+p.CommonCfg.UseLoonFFI.Key, "false")
+		_, err = bt.etcdClient.Put(ctx, prefix+frozenKey, "later")
 		require.NoError(t, err)
 		_, err = bt.RefreshRemoteConfigsLinearizable()
 		require.NoError(t, err)
 		require.Equal(t, "remote-prefix", p.CommonCfg.ClusterPrefix.GetValue())
 		require.Equal(t, 32, typeutil.GetVarCharEstimateLength())
-		require.True(t, p.CommonCfg.UseLoonFFI.GetAsBool())
+		require.Equal(t, "remote", frozen.GetValue())
 		return
 	}
 
@@ -285,15 +292,16 @@ func TestStartupSnapshotReachesComponents(t *testing.T) {
 	rootPath := fmt.Sprintf("startup-snapshot-%d", time.Now().UnixNano())
 	dir := t.TempDir()
 	for key, value := range map[string]string{
-		"localStorage.path":                            filepath.Join(dir, "remote-storage"),
-		"queryNode.ip":                                 "127.0.0.2",
-		"common.preferIPv6":                            "true",
-		"msgChannel.chanNamePrefix.cluster":            "remote-prefix",
-		"common.enableFastPB":                          "false",
-		"dataCoord.index.segmentIndexSummariesEnabled": "true",
-		"common.estimate.varCharLengthAvg":             "77",
-		"common.estimate.dynamicFieldLengthAvg":        "88",
-		"common.estimate.sparseFloatVectorSize":        "99",
+		"localStorage.path":                     filepath.Join(dir, "remote-storage"),
+		"queryNode.ip":                          "127.0.0.2",
+		"common.preferIPv6":                     "true",
+		"msgChannel.chanNamePrefix.cluster":     "remote-prefix",
+		"common.enableFastPB":                   "false",
+		freezeKey:                               "true",
+		frozenKey:                               "remote",
+		"common.estimate.varCharLengthAvg":      "77",
+		"common.estimate.dynamicFieldLengthAvg": "88",
+		"common.estimate.sparseFloatVectorSize": "99",
 	} {
 		_, err := cli.Put(t.Context(), rootPath+"/config/"+key, value)
 		require.NoError(t, err)

@@ -380,6 +380,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				if !b.refreshSnapshot {
 					snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
+					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
 					r.snapshot = &snapshot
 					if b.manifest == 0 {
 						b.snapshot = r.snapshot
@@ -541,7 +542,8 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 	if b.manifest == 0 {
 		if read.snapshot == nil || b.snapshot == nil ||
 			!proto.Equal(read.snapshot.LoadInfo, b.snapshot.LoadInfo) ||
-			!proto.Equal(read.snapshot.ManifestIndexes, b.snapshot.ManifestIndexes) {
+			!proto.Equal(read.snapshot.ManifestIndexes, b.snapshot.ManifestIndexes) ||
+			!maps.Equal(read.snapshot.LiveIndexIDs, b.snapshot.LiveIndexIDs) {
 			return false
 		}
 	}
@@ -594,6 +596,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}
 	selected := make(map[int64]*indexpb.IndexInfo, len(collection.IndexInfos()))
 	for _, index := range collection.IndexInfos() {
+		if snapshot.ManifestIndexes != nil && !snapshot.LiveIndexIDs.Contain(index.GetIndexID()) {
+			continue
+		}
 		selected[index.GetIndexID()] = index
 	}
 	if snapshot.ManifestIndexes != nil {

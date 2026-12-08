@@ -441,6 +441,28 @@ func TestOrderedReduceStreamBreaksScoreTiesByPK(t *testing.T) {
 	assertSearchChunk(t, recvChunk(t, stream), []int64{2, 5}, []float32{0.9, 0.9}, []int64{2})
 }
 
+func TestOrderedReduceStreamBreaksScoreTiesByPKAndElementIndex(t *testing.T) {
+	newElemChunk := func(pk int64, elemIdx int64) *internalpb.SearchResults {
+		c := newSearchChunk(1, 2, []testHit{{id: pk, score: 0.9}})
+		c.ResultData.ElementIndices = &schemapb.LongArray{Data: []int64{elemIdx}}
+		return c
+	}
+
+	left := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: newElemChunk(5, 2)}}}
+	right := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: newElemChunk(5, 0)}}}
+
+	stream, err := NewReduceStream(
+		&internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP", IsIterator: true},
+		[]ReduceStream{left, right},
+		searchChunkBytes(t, testHit{id: 5, score: 0.9}, testHit{id: 5, score: 0.9})+16,
+	)
+	require.NoError(t, err)
+
+	got := recvChunk(t, stream)
+	assertSearchChunk(t, got, []int64{5, 5}, []float32{0.9, 0.9}, []int64{2})
+	require.Equal(t, []int64{0, 2}, got.GetResultData().GetElementIndices().GetData())
+}
+
 func TestOrderedReduceStreamComposesReducedChildStreams(t *testing.T) {
 	request := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", IsIterator: true}
 	left, err := NewReduceStream(request, []ReduceStream{

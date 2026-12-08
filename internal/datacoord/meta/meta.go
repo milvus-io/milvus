@@ -132,6 +132,8 @@ type Meta struct {
 	Broker               broker.Broker
 	CompactionProtection CompactionProtection
 	PartitionStats       PartitionStatsPublication
+	quotaMetricsMu       sync.Mutex
+	quotaDisplay         *quotaDisplayCache
 
 	// groupMu guards segmentChangeGroups and its reverse indexes. A write that
 	// also writes segments takes it after their writer locks.
@@ -260,24 +262,14 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 		mt.CompactionProtection = protection
 	}
 
-	// Recovery follows the durable storage location, not the current write
-	// mode. A segment marked manifest_has_index may contain records published
-	// while the switch was previously on, so it must still be loaded after the
-	// switch is turned off. Unmarked clusters perform no manifest reads.
-	if paramtable.Get().DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() {
-		source, ok := mt.IndexCatalog.(interface {
-			UseSegmentSummaries(metacache.MetaView) error
-		})
-		if !ok {
-			return nil, merr.Wrap(merr.ErrServiceUnimplemented, "index catalog does not support segment summaries")
-		}
+	// Index inventory is recovered from catalog rows and segment summaries in
+	// both write modes. Manifest files are opened only by artifact consumers.
+	if source, ok := mt.IndexCatalog.(interface {
+		UseSegmentSummaries(metacache.MetaView) error
+	}); ok {
 		if err := source.UseSegmentSummaries(mt.MetaStore); err != nil {
 			return nil, err
 		}
-	} else if err := mt.ReloadSegmentIndexesFromManifests(ctx); err != nil {
-		// Object-store reads have already retried per segment. Re-entering
-		// initMeta's metastore retry would reread every successful manifest.
-		return nil, retry.Unrecoverable(err)
 	}
 
 	// Segment change groups load AFTER segments are in memory: the recovery
@@ -448,9 +440,8 @@ type dbSegmentStateKey struct {
 	state  commonpb.SegmentState
 }
 
-func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
+func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 	aggregateCollectionMetrics := metrics.IsCollectionLevelMetricsAggregateMode()
-	info := &metricsinfo.DataCoordQuotaMetrics{}
 	collectionBinlogSize := make(map[UniqueID]int64)
 	partitionBinlogSize := make(map[UniqueID]map[UniqueID]int64)
 	collectionRowsNum := make(map[UniqueID]map[commonpb.SegmentState]int64)
@@ -526,6 +517,18 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 		return true
 	})
 
+	info := &metricsinfo.DataCoordQuotaMetrics{
+		TotalBinlogSize:      total,
+		CollectionBinlogSize: collectionBinlogSize,
+		PartitionsBinlogSize: partitionBinlogSize,
+		CollectionL0RowCount: collectionL0RowCounts,
+	}
+	m.quotaMetricsMu.Lock()
+	defer m.quotaMetricsMu.Unlock()
+	if Params.QuotaConfig.CollectionStatsCacheEnabled.GetAsBool() {
+		return info
+	}
+
 	// Reset to remove dropped collection
 	metrics.DataCoordStoredBinlogSize.Reset()
 	if aggregateCollectionMetrics {
@@ -587,15 +590,10 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 		reportDeltalogMetrics(deltalogAggregates)
 	}
 
-	info.TotalBinlogSize = total
-	info.CollectionBinlogSize = collectionBinlogSize
-	info.PartitionsBinlogSize = partitionBinlogSize
-	info.CollectionL0RowCount = collectionL0RowCounts
-
 	return info
 }
 
-func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
+func (m *Meta) getAllCollectionNumRowsByScan() map[int64]int64 {
 	ret := make(map[int64]int64)
 	m.Segments.RangeReused(func(segment *SegmentInfo) bool {
 		if IsSegmentHealthy(segment) {
@@ -608,9 +606,6 @@ func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
 
 // AddSegment records segment info, persisting info into kv store
 func (m *Meta) AddSegment(ctx context.Context, segment *SegmentInfo) error {
-	if paramtable.Get().DataCoordCfg.SegmentIndexSummariesEnabled.GetAsBool() && segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetStorageVersion() != storage.StorageV3 {
-		return merr.Wrap(merr.ErrServiceUnimplemented, "segment index summaries require StorageV3 segments")
-	}
 	mlog.Info(ctx, "meta update: adding segment - Start", mlog.Int64("segmentID", segment.GetID()))
 	defer m.LockSegments(segment.GetID())()
 	if info := m.Segments.GetSegment(segment.GetID()); info != nil {
@@ -1799,19 +1794,6 @@ func UpdateManifestHasIndex(segmentID int64) UpdateOperator {
 	}
 }
 
-// clearEmptyManifestIndexMarker applies a verified empty index section only to
-// the pointer that was read. A changed pointer must retain its own marker.
-func ClearEmptyManifestIndexMarker(segmentID int64, expectedManifest string) UpdateOperator {
-	return func(pack *UpdateSegmentPack) bool {
-		segment := pack.Get(segmentID)
-		if segment == nil || !packed.SameManifestPath(segment.GetManifestPath(), expectedManifest) || !segment.GetManifestHasIndex() {
-			return false
-		}
-		segment.ManifestHasIndex = false
-		return true
-	}
-}
-
 func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		// Inspect the pending value without registering a write for a stale/no-op
@@ -2099,9 +2081,27 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 	}
 	// update memory status
 	committedUpdates := lo.Values(updatePack.Segments)
-	m.Segments.PublishSegments(committedUpdates)
+	m.publishUpdatedSegments(committedUpdates)
 	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
 	return committedUpdates, nil
+}
+
+// publishUpdatedSegments installs a durable update under the segment writer
+// locks. A finished legacy index may have appeared while its segment was still
+// importing, when the migration inspector deliberately skips it.
+func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
+	wakeBackfill := m.IndexCatalog != nil && slices.ContainsFunc(updates, func(segment *SegmentInfo) bool {
+		if segment.GetIsImporting() || segment.GetStorageVersion() != storage.StorageV3 ||
+			segment.GetState() != commonpb.SegmentState_Flushed || segment.GetLevel() == datapb.SegmentLevel_L0 {
+			return false
+		}
+		previous := m.Segments.GetSegment(segment.GetID())
+		return previous != nil && (previous.GetIsImporting() || previous.GetState() == commonpb.SegmentState_Importing)
+	})
+	m.Segments.PublishSegments(updates)
+	if wakeBackfill {
+		m.IndexCatalog.WakeManifestIndexBackfill()
+	}
 }
 
 // UpdateSegmentsInfoAndDataView persists SegmentMeta and its DataView before
@@ -2166,7 +2166,7 @@ func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *view
 	if updatePack != nil {
 		// update memory status
 		updates = lo.Values(updatePack.Segments)
-		m.Segments.PublishSegments(updates)
+		m.publishUpdatedSegments(updates)
 	}
 	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
 	return true, nil

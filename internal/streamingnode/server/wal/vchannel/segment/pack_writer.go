@@ -86,7 +86,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	if schema == nil {
 		return nil, retry.Unrecoverable(merr.WrapErrServiceInternalMsg("growing flush pack schema is nil"))
 	}
-	insertData, bm25Stats, err := buildGrowingInsertData(schema, pack)
+	insertData, bm25Stats, err := buildGrowingInsertData(ctx, schema, pack)
 	if err != nil {
 		return nil, err
 	}
@@ -162,27 +162,18 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	}, nil
 }
 
-func buildGrowingInsertData(schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
+func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
 	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
 	insertMessages := make([]*msgstream.InsertMsg, 0, len(pack.Inserts))
 	for _, raw := range pack.Inserts {
-		if err := forEachSegmentInsertMessage(raw, pack.SegmentID, func(insert segmentInsertMessage) error {
-			// A single insert message body carries one contiguous row range
-			// assigned wholesale to exactly one segment; the producer builds
-			// one message per segment (see proxy task_insert_streaming.go).
-			// Reject a multi-partition message here instead of persisting the
-			// whole body into every segment it is assigned to.
-			if partitions := insert.Message.Header().GetPartitions(); len(partitions) > 1 {
-				return merr.WrapErrServiceInternalMsg(
-					"unsupported multi-partition insert message for segment %d: %d partitions, body cannot be split by segment",
-					pack.SegmentID, len(partitions))
+		if err := forEachSegmentInsertMessage(ctx, raw, pack.SegmentID, func(insert segmentInsertMessage) error {
+			request, err := insert.RowsReader.ReadRows(ctx, schema, insert.Rows)
+			if err != nil {
+				return err
 			}
-			// MustBody panics on unmarshal failure, so request is never nil
-			// here.
-			request := storage.CopyInsertRequestMetadata(insert.Message.MustBody())
 			request.ShardName = pack.VChannel
 			request.CollectionID = pack.CollectionID
 			request.PartitionID = insert.Assignment.GetPartitionId()

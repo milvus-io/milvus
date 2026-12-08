@@ -91,7 +91,7 @@ func TestManifestReadMetricsRecordEveryPhaseOnError(t *testing.T) {
 		for _, phase := range manifestReadPhaseNames {
 			before[phase] = manifestHistogram(t, "manifest_create", phase, "error")
 		}
-		_, err := getManifestStats(manifestPath, cfg, ManifestReadCreate)
+		_, err := getManifestStats(t.Context(), manifestPath, cfg, ManifestReadCreate)
 		require.Error(t, err)
 		for _, phase := range manifestReadPhaseNames {
 			after := manifestHistogram(t, "manifest_create", phase, "error")
@@ -124,8 +124,8 @@ func TestManifestResolverOriginsAndLocalCache(t *testing.T) {
 			before[phase] = manifestHistogram(t, tc.operation, phase, "success")
 		}
 		resolver := NewStatsResolver(manifestPath, cfg).WithManifestReadOrigin(tc.origin)
-		require.NoError(t, resolver.loadManifest())
-		require.NoError(t, resolver.loadManifest())
+		require.NoError(t, resolver.loadManifest(t.Context()))
+		require.NoError(t, resolver.loadManifest(t.Context()))
 		require.Contains(t, resolver.manifestStats, "bloom_filter.100")
 		for _, phase := range manifestReadPhaseNames {
 			after := manifestHistogram(t, tc.operation, phase, "success")

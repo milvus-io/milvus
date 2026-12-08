@@ -179,3 +179,33 @@ func TestDetermineLastConfirmedMessageID(t *testing.T) {
 	lastConfirmedMessageID = determineLastConfirmedMessageID(rmq.NewRmqID(5), txnBuffer)
 	assert.Equal(t, rmq.NewRmqID(1), lastConfirmedMessageID)
 }
+
+func TestWriterOpenRequiresClaimAndPublishedCheckpoint(t *testing.T) {
+	for _, stage := range []string{"claim", "load", "publish"} {
+		t.Run(stage, func(t *testing.T) {
+			catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+			resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+			t.Cleanup(resource.Resource().TimeTickInspector().Close)
+			expected := context.DeadlineExceeded
+			switch stage {
+			case "claim":
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ClaimRecoveryWriter).Return(nil, expected).Build().UnPatch()
+			case "load":
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).GetConsumeCheckpoint).Return(nil, expected).Build().UnPatch()
+			case "publish":
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).GetConsumeCheckpoint).Return(nil, nil).Build().UnPatch()
+				defer mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).SaveRecoverySnapshot).Return(expected).Build().UnPatch()
+			}
+			physical := newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				return rmq.NewRmqID(1), nil
+			})
+			opener := &openerAdaptorImpl{idAllocator: typeutil.NewIDAllocator(), walInstances: typeutil.NewConcurrentMap[int64, wal.WAL]()}
+			handle, err := opener.openRWWAL(t.Context(), physical, &wal.OpenOption{Channel: physical.Channel()})
+			require.Nil(t, handle)
+			require.ErrorIs(t, err, expected)
+			if stage != "publish" {
+				require.Zero(t, physical.appendCount.Load())
+			}
+		})
+	}
+}

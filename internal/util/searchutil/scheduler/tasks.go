@@ -4,7 +4,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -132,8 +134,14 @@ func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
 // maxQueueWait returns how long task may wait in the queue: maxQueueWaitRatio
 // of the time it has left when it is queued, at most maxQueueWait. A task
 // without a deadline gets maxQueueWait. Zero means no limit, which is the case
-// when maxQueueWaitRatio is not positive.
+// for tasks labeled DeleteQueryLabel and when maxQueueWaitRatio is not positive.
 func maxQueueWait(task Task, now time.Time) time.Duration {
+	// Legacy delete-by-expression publishes writes while receiving QueryStream
+	// results. Preserve its queue wait semantics because another worker may
+	// already have produced deletes before this task reaches the scheduler.
+	if contextutil.GetQueryLabel(task.Context()) == metrics.DeleteQueryLabel {
+		return 0
+	}
 	cfg := &paramtable.Get().QueryNodeCfg
 	ratio := cfg.MaxQueueWaitRatio.GetAsFloat()
 	if ratio <= 0 {

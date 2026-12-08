@@ -33,19 +33,22 @@ func TestMergeHeapScoreOrder(t *testing.T) {
 	low := float32(0.042794593)
 	high := math.Nextafter32(low, float32(math.Inf(1)))
 	tests := []struct {
-		name   string
-		ids    [][]int64
-		scores [][]float32
-		want   []int64
+		name     string
+		ids      [][]int64
+		scores   [][]float32
+		elems    [][]int32
+		want     []int64
+		wantElem []int32
 	}{
-		{"close cosine scores", [][]int64{{5989}, {7175}}, [][]float32{{low}, {high}}, []int64{7175, 5989}},
-		{"close negative scores", [][]int64{{5989}, {7175}}, [][]float32{{-high}, {-low}}, []int64{7175, 5989}},
+		{name: "close cosine scores", ids: [][]int64{{5989}, {7175}}, scores: [][]float32{{low}, {high}}, want: []int64{7175, 5989}},
+		{name: "close negative scores", ids: [][]int64{{5989}, {7175}}, scores: [][]float32{{-high}, {-low}}, want: []int64{7175, 5989}},
 		// Adjacent gaps are below the old epsilon, but the total gap is above it.
-		{"close score chain", [][]int64{{1}, {2}, {3}}, [][]float32{{0.0999999568}, {0.0999999642}, {0.0999999717}}, []int64{3, 2, 1}},
-		{"advance into close scores", [][]int64{{1, 5989}, {2, 7175}}, [][]float32{{0.9, low}, {0.8, high}}, []int64{1, 2, 7175, 5989}},
-		{"equal scores", [][]int64{{3}, {1}, {2}}, [][]float32{{0.5}, {0.5}, {0.5}}, []int64{1, 2, 3}},
-		{"signed zero", [][]int64{{2}, {1}}, [][]float32{{float32(math.Copysign(0, -1))}, {0}}, []int64{1, 2}},
-		{"infinite scores", [][]int64{{3}, {2}, {4}, {1}}, [][]float32{{float32(math.Inf(1))}, {float32(math.Inf(1))}, {0}, {float32(math.Inf(-1))}}, []int64{2, 3, 4, 1}},
+		{name: "close score chain", ids: [][]int64{{1}, {2}, {3}}, scores: [][]float32{{0.0999999568}, {0.0999999642}, {0.0999999717}}, want: []int64{3, 2, 1}},
+		{name: "advance into close scores", ids: [][]int64{{1, 5989}, {2, 7175}}, scores: [][]float32{{0.9, low}, {0.8, high}}, want: []int64{1, 2, 7175, 5989}},
+		{name: "equal scores", ids: [][]int64{{3}, {1}, {2}}, scores: [][]float32{{0.5}, {0.5}, {0.5}}, want: []int64{1, 2, 3}},
+		{name: "equal score and pk orders by element index", ids: [][]int64{{5}, {5}, {5}}, scores: [][]float32{{0.5}, {0.5}, {0.5}}, elems: [][]int32{{2}, {0}, {1}}, want: []int64{5, 5, 5}, wantElem: []int32{0, 1, 2}},
+		{name: "signed zero", ids: [][]int64{{2}, {1}}, scores: [][]float32{{float32(math.Copysign(0, -1))}, {0}}, want: []int64{1, 2}},
+		{name: "infinite scores", ids: [][]int64{{3}, {2}, {4}, {1}}, scores: [][]float32{{float32(math.Inf(1))}, {float32(math.Inf(1))}, {0}, {float32(math.Inf(-1))}}, want: []int64{2, 3, 4, 1}},
 	}
 	for _, tt := range tests {
 		for _, stringPK := range []bool{false, true} {
@@ -76,6 +79,13 @@ func TestMergeHeapScoreOrder(t *testing.T) {
 							builder.Release()
 							t.Cleanup(entry.idInt64.Release)
 						}
+						if len(tt.elems) > 0 {
+							eb := array.NewInt32Builder(pool)
+							eb.AppendValues(tt.elems[i], nil)
+							entry.elementIdx = eb.NewInt32Array()
+							eb.Release()
+							t.Cleanup(entry.elementIdx.Release)
+						}
 						index := i
 						if reverseInputs {
 							index = len(entries) - 1 - i
@@ -88,11 +98,15 @@ func TestMergeHeapScoreOrder(t *testing.T) {
 					}
 					heap.Init(h)
 					var got []string
+					var gotElem []int32
 					previous := float32(math.Inf(1))
 					for h.Len() > 0 {
 						entry := entries[0]
 						require.GreaterOrEqual(t, previous, entry.scoreVal())
 						previous = entry.scoreVal()
+						if entry.elementIdx != nil {
+							gotElem = append(gotElem, entry.elementIndexVal())
+						}
 						if stringPK {
 							got = append(got, entry.idStringVal())
 							h.(*mergeHeapStringPk).advanceRoot()
@@ -106,6 +120,9 @@ func TestMergeHeapScoreOrder(t *testing.T) {
 						want[i] = fmt.Sprintf("%05d", id)
 					}
 					require.Equal(t, want, got)
+					if len(tt.wantElem) > 0 {
+						require.Equal(t, tt.wantElem, gotElem)
+					}
 				})
 			}
 		}

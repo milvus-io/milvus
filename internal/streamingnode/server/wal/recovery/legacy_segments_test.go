@@ -24,49 +24,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
-type legacyMigrationCatalog struct{ metastore.StreamingNodeCataLog }
+type legacyMigrationCatalog struct {
+	metastore.StreamingNodeCataLog
+	anchor *streamingpb.WALCheckpoint
+}
 
-func TestLegacyMigrationRewindsBeforeComponentRemoval(t *testing.T) {
-	ctx := context.Background()
-	store := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(90), TimeTick: 900, Magic: utility.RecoveryMagicStreamingInitialized})
-	migration := &legacyRecoveryMigration{
-		checkpoint:        &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), Magic: utility.RecoveryMagicRecoveryStorageV2, Term: 3},
-		legacyTimeTick:    100,
-		removedSegmentIDs: []int64{1},
-	}
-	catalog := &legacyMigrationCatalog{}
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
-	for _, failAt := range []int{1, 2, 0} {
-		calls := 0
-		patch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, channel string, snapshot *metastore.WALRecoverySnapshot) error {
-			calls++
-			require.Equal(t, "test-pchannel", channel)
-			require.EqualValues(t, 3, snapshot.ConsumeCheckpoint.GetTerm())
-			if calls == 1 {
-				require.EqualValues(t, 100, snapshot.ConsumeCheckpoint.GetTimeTick())
-				require.Empty(t, snapshot.RemovedSegmentIDs)
-				require.Empty(t, snapshot.SegmentAssignments)
-				require.EqualValues(t, utility.RecoveryMagicStreamingInitialized, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			} else {
-				require.Zero(t, snapshot.ConsumeCheckpoint.GetTimeTick())
-				require.Equal(t, []int64{1}, snapshot.RemovedSegmentIDs)
-				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			}
-			if calls == failAt {
-				return context.DeadlineExceeded
-			}
-			return nil
-		}).Build()
-		err := store.persistLegacyRecoveryMigration(ctx, migration)
-		patch.UnPatch()
-		if failAt == 0 {
-			require.NoError(t, err)
-			require.Equal(t, 2, calls)
-		} else {
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Equal(t, failAt, calls, "rewind failure must prevent component removal")
-		}
-	}
+func (c *legacyMigrationCatalog) GetLegacyReplayAnchor(context.Context, string) (*streamingpb.WALCheckpoint, error) {
+	return proto.CloneOf(c.anchor), nil
+}
+
+func mockLegacySchemaLookup(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*recoveryStorageImpl).describeCollectionSchema).Return(nil, merr.ErrCollectionNotFound).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 }
 
 // Exercise migration and real segment observation together: a boundary Insert
@@ -74,9 +44,10 @@ func TestLegacyMigrationRewindsBeforeComponentRemoval(t *testing.T) {
 // an allocation removed during migration. Neither may be treated as completed.
 func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 	for _, boundary := range []string{"insert", "create_segment"} {
-		for _, recovery := range []string{"initial", "restart", "retry_after_rewind"} {
+		for _, recovery := range []string{"initial", "restart", "retry_after_components"} {
 			t.Run(boundary+"/"+recovery, func(t *testing.T) {
 				ctx := t.Context()
+				mockLegacySchemaLookup(t)
 				catalog := &legacyMigrationCatalog{}
 				resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 				checkpoint := &utility.WALCheckpoint{
@@ -116,15 +87,6 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 					_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot,
 				) error {
 					saves++
-					if recovery == "retry_after_rewind" && saves == 2 {
-						return context.DeadlineExceeded
-					}
-					// Round-trip the persisted checkpoint, not a pointer to the
-					// caller's mutable snapshot or a process-local migration flag.
-					encoded, err := proto.Marshal(snapshot.ConsumeCheckpoint)
-					require.NoError(t, err)
-					savedCheckpoint = &streamingpb.WALCheckpoint{}
-					require.NoError(t, proto.Unmarshal(encoded, savedCheckpoint))
 					if meta := snapshot.VChannels["v1"]; meta != nil {
 						savedChannel = proto.Clone(meta).(*streamingpb.VChannelMeta)
 					}
@@ -136,6 +98,11 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 							savedSegment = nil
 						}
 					}
+					if recovery == "retry_after_components" && saves == 1 {
+						catalog.anchor = proto.CloneOf(snapshot.LegacyReplayAnchor)
+						return context.DeadlineExceeded
+					}
+					savedCheckpoint = proto.CloneOf(snapshot.ConsumeCheckpoint)
 					return nil
 				}).Build()
 				defer save.UnPatch()
@@ -146,14 +113,24 @@ func TestLegacyMigrationReplaysInclusiveBoundary(t *testing.T) {
 				}
 				store := newStore(checkpoint)
 				migrated, err := store.migrateLegacyRecoveryInfo(ctx, vchannels, segments)
-				if recovery == "retry_after_rewind" {
+				if recovery == "retry_after_components" {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.False(t, migrated)
-					require.EqualValues(t, 100, savedCheckpoint.GetTimeTick())
-					require.Zero(t, savedChannel.GetCheckpointTimeTick(), "old metadata has not been normalized on disk")
+					require.True(t, proto.Equal(checkpoint.IntoProto(), savedCheckpoint))
+					require.EqualValues(t, 900, savedChannel.GetCheckpointTimeTick())
+					getCheckpoint.UnPatch()
+					// The DataCoord seek has advanced since the interrupted migration.
+					ids := []int64(nil)
+					if savedSegment != nil {
+						ids = []int64{1}
+					}
+					defer mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).Return(checkpoint, ids, nil).Build().UnPatch()
 					store = newStore(utility.NewWALCheckpointFromProto(savedCheckpoint))
 					vchannels = map[string]*streamingpb.VChannelMeta{"v1": savedChannel}
-					segments = map[int64]*streamingpb.SegmentAssignmentMeta{1: savedSegment}
+					segments = make(map[int64]*streamingpb.SegmentAssignmentMeta)
+					if savedSegment != nil {
+						segments[1] = savedSegment
+					}
 					migrated, err = store.migrateLegacyRecoveryInfo(ctx, vchannels, segments)
 				}
 				require.NoError(t, err)

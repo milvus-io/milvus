@@ -1476,6 +1476,29 @@ class TestMilvusClientGeometryBasic(TestMilvusClientV2Base):
         )
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        ("default_wkt", "expected_wkt", "expr"),
+        [
+            ("POINT(0 0)", "POINT (0 0)", "ST_EQUALS(geo, 'POINT (0 0)')"),
+            ("MULTIPOINT Z EMPTY", "MULTIPOINT Z EMPTY", "id >= 0"),
+            ("POINT ZM (1 2 3 4)", "POINT ZM (1 2 3 4)", "id >= 0"),
+        ],
+    )
+    def test_added_geometry_default_on_sealed_rows(self, default_wkt, expected_wkt, expr):
+        client = self._client()
+        name = cf.gen_collection_name_by_testcase_name()
+        self.create_collection(client, name, dimension=4)
+        self.insert(client, name, [{"id": i, "vector": [1.0, 0.0, 0.0, 0.0]} for i in range(200)])
+        self.flush(client, name)
+        self.add_collection_field(client, name, "geo", DataType.GEOMETRY, nullable=True, default_value=default_wkt)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        self.insert(client, name, [{"id": 200, "vector": [1.0, 0.0, 0.0, 0.0]}])
+        rows, _ = self.query(client, name, filter=expr, output_fields=["id", "geo"], consistency_level="Strong")
+        assert {row["id"]: row["geo"] for row in rows} == dict.fromkeys(range(201), expected_wkt)
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_create_collection_with_nullable_geometry_default_value(self):
         """
         target: test create collection with nullable geometry field having default value

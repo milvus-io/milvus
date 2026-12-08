@@ -26,6 +26,12 @@ func PackQueryViewFieldIndexInfo(definition *indexpb.IndexInfo, artifact *indexp
 			params[kv.GetKey()] = kv.GetValue()
 		}
 	}
+	// Legacy row domain belongs to the physical artifact, not the index definition.
+	for _, kv := range artifact.GetIndexParams() {
+		if kv.GetKey() == common.LegacyRowDomainKey {
+			params[common.LegacyRowDomainKey] = kv.GetValue()
+		}
+	}
 	indexParams = append(funcutil.Map2KeyValuePair(params), &commonpb.KeyValuePair{
 		Key: common.LoadPriorityKey, Value: commonpb.LoadPriority_HIGH.String(),
 	})

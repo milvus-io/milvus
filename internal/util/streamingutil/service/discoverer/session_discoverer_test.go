@@ -6,9 +6,13 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/blang/semver/v4"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/json"
@@ -18,6 +22,100 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestMembershipWatchIgnoresOnlyWALRoutes(t *testing.T) {
+	membership := NewSessionDiscoverer(nil, OptSDPrefix("sn"), OptSDVersionRange(">=2.6.0-dev"), OptSDIgnoreWALRoutes())
+	routes := NewSessionDiscoverer(nil, OptSDPrefix("sn"), OptSDVersionRange(">=2.6.0-dev"))
+	session := sessionutil.SessionRaw{ServerID: 1, Address: "one", Version: "3.0.0"}
+	var rev int64
+	update := func(eventType mvccpb.Event_EventType, membershipChanged bool) {
+		t.Helper()
+		rev++
+		value, err := json.Marshal(session)
+		require.NoError(t, err)
+		resp := clientv3.WatchResponse{
+			Header: &etcdserverpb.ResponseHeader{Revision: rev},
+			Events: []*clientv3.Event{{Type: eventType, Kv: &mvccpb.KeyValue{Key: []byte("sn/1"), Value: value, ModRevision: rev}}},
+		}
+		changed, err := membership.handleETCDEvent(resp)
+		require.NoError(t, err)
+		require.Equal(t, membershipChanged, changed)
+		require.Equal(t, rev, membership.revision)
+		changed, err = routes.handleETCDEvent(resp)
+		require.NoError(t, err)
+		require.True(t, changed)
+		if eventType == mvccpb.PUT {
+			require.Nil(t, membership.peerSessions["sn/1"].WAL)
+			require.Equal(t, session.WAL, routes.peerSessions["sn/1"].WAL)
+		}
+	}
+	update(mvccpb.PUT, true)
+	session.WAL = &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 1}}
+	update(mvccpb.PUT, false)
+	session.WAL.WriterTerms["p"] = 2
+	update(mvccpb.PUT, false)
+	session.Address = "two"
+	update(mvccpb.PUT, true)
+	session.ServerLabels = map[string]string{sessionutil.LabelResourceGroup: "rg"}
+	update(mvccpb.PUT, true)
+	session.Stopping = true
+	update(mvccpb.PUT, true)
+	update(mvccpb.DELETE, true)
+}
+
+func TestSessionWatchVersionTracksAppliedEvents(t *testing.T) {
+	d := NewSessionDiscoverer(nil, OptSDPrefix("sn"), OptSDVersionRange(">=2.6.0-dev"))
+	put := func(id, term, rev int64) *clientv3.Event {
+		value, err := json.Marshal(sessionutil.SessionRaw{
+			ServerID: id, Version: "3.0.0", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": term}},
+		})
+		require.NoError(t, err)
+		return &clientv3.Event{Type: mvccpb.PUT, Kv: &mvccpb.KeyValue{Key: []byte(fmt.Sprintf("sn/%d", id)), Value: value, ModRevision: rev}}
+	}
+	apply := func(events ...*clientv3.Event) VersionedState {
+		t.Helper()
+		changed, err := d.handleETCDEvent(clientv3.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: 12}, Events: events})
+		require.NoError(t, err)
+		require.Equal(t, len(events) != 0, changed)
+		return d.parseState()
+	}
+	first := apply(put(1, 6, 10), put(1, 7, 11))
+	require.Equal(t, typeutil.VersionInt64(11), first.Version)
+	require.Equal(t, first.Version, apply().Version)
+	last := apply(&clientv3.Event{Type: mvccpb.DELETE, Kv: &mvccpb.KeyValue{Key: []byte("sn/1"), ModRevision: 12}}, put(2, 8, 12))
+	require.True(t, last.Version.GT(first.Version))
+	require.NotContains(t, last.Sessions(), int64(1))
+	require.Equal(t, int64(8), last.Sessions()[2].WAL.WriterTerms["p"])
+}
+
+func TestMembershipWatchRemovesMalformedSession(t *testing.T) {
+	cli, _ := kvfactory.GetEtcdAndPath()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	key := funcutil.RandomString(10) + "/sn"
+	defer cli.Delete(context.Background(), key)
+	put := func(value string) {
+		t.Helper()
+		_, err := cli.Put(ctx, key, value)
+		require.NoError(t, err)
+	}
+	put(`{"ServerID":1,"Version":"3.0.0","WAL":{}}`)
+	d := NewSessionDiscoverer(cli, OptSDPrefix(key), OptSDVersionRange(">=2.6.0-dev"), OptSDIgnoreWALRoutes())
+	updates := 0
+	err := d.Discover(ctx, func(state VersionedState) error {
+		updates++
+		if updates == 1 {
+			require.Contains(t, state.Sessions(), int64(1))
+			put(`{"ServerID":1,"Version":"3.0.0","WAL":{"WriterTerms":{"p":2}}}`)
+			put("malformed")
+			return nil
+		}
+		require.Empty(t, state.Sessions())
+		return io.EOF
+	})
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 2, updates)
+}
 
 func TestSessionDiscovererClearsStaleSessionsOnRetry(t *testing.T) {
 	etcdClient, _ := kvfactory.GetEtcdAndPath()

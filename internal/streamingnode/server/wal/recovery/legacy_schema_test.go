@@ -126,17 +126,13 @@ func TestLegacyMigrationPersistsResolvedSchemaVersion(t *testing.T) {
 				return durable, nil
 			}).Build()
 			defer segmentPatch.UnPatch()
+			mockLegacySchemaLookup(t)
 			catalog := &legacyMigrationCatalog{}
 			resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 			var persisted []byte
 			saves := 0
 			catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 				saves++
-				if saves == 1 {
-					require.Empty(t, snapshot.SegmentAssignments)
-					require.EqualValues(t, utility.RecoveryMagicStreamingInitialized, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-					return nil
-				}
 				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
 				var err error
 				persisted, err = proto.Marshal(snapshot.SegmentAssignments[1])
@@ -147,7 +143,7 @@ func TestLegacyMigrationPersistsResolvedSchemaVersion(t *testing.T) {
 			migrated, err := store.migrateLegacyRecoveryInfo(ctx, map[string]*streamingpb.VChannelMeta{"v1": vchannel}, segments)
 			require.NoError(t, err)
 			require.True(t, migrated)
-			require.Equal(t, 2, saves)
+			require.Equal(t, 1, saves)
 			restored := &streamingpb.SegmentAssignmentMeta{}
 			require.NoError(t, proto.Unmarshal(persisted, restored))
 			require.Equal(t, test.wantVersion, restored.GetSchemaVersion(), "the selected version must survive protobuf persistence")
@@ -160,7 +156,7 @@ func TestLegacyMigrationPersistsResolvedSchemaVersion(t *testing.T) {
 			migrated, err = restart.migrateLegacyRecoveryInfo(ctx, map[string]*streamingpb.VChannelMeta{"v1": vchannel}, map[int64]*streamingpb.SegmentAssignmentMeta{1: restored})
 			require.NoError(t, err)
 			require.False(t, migrated)
-			require.Equal(t, 2, saves)
+			require.Equal(t, 1, saves)
 			require.Equal(t, 1, checkpointCalls)
 			require.Equal(t, 1, segmentCalls)
 			require.Equal(t, test.wantVersion, restored.GetSchemaVersion())
@@ -177,22 +173,20 @@ func TestLegacyMigrationRetryKeepsResolvedSchemaVersion(t *testing.T) {
 	durable := legacySchemaMigrationSegment(80, 0)
 	segmentPatch := mockey.Mock((*recoveryStorageImpl).getLegacySegmentInfo).Return(durable, nil).Build()
 	defer segmentPatch.UnPatch()
+	mockLegacySchemaLookup(t)
 	catalog := &legacyMigrationCatalog{}
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	var partial []byte
 	saves := 0
 	catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 		saves++
-		if len(snapshot.SegmentAssignments) == 0 {
-			require.EqualValues(t, utility.RecoveryMagicStreamingInitialized, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
-			return nil
-		}
+		require.Contains(t, snapshot.SegmentAssignments, int64(1))
 		var err error
 		partial, err = proto.Marshal(snapshot.SegmentAssignments[1])
 		if err != nil {
 			return err
 		}
-		if saves == 2 {
+		if saves == 1 {
 			// The component batch reached etcd, but the V2 marker did not.
 			return context.DeadlineExceeded
 		}
@@ -206,18 +200,16 @@ func TestLegacyMigrationRetryKeepsResolvedSchemaVersion(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(partial, partiallyPersisted))
 	require.EqualValues(t, 1, partiallyPersisted.GetSchemaVersion())
 
-	// Restart at the legacy rewind saved before the component batch. DataCoord
-	// still reports its old default zero, so rebuilding must not erase version 1.
-	restartCheckpoint := seek.Clone()
-	restartCheckpoint.Magic = utility.RecoveryMagicStreamingInitialized
-	restart := newTestRecoveryStorage(t, restartCheckpoint)
+	// Restart from the original published V1 checkpoint and partially written components.
+	restart := newTestRecoveryStorage(t, store.checkpoint.Clone())
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	restoredSegments := map[int64]*streamingpb.SegmentAssignmentMeta{1: partiallyPersisted}
 	migrated, err := restart.migrateLegacyRecoveryInfo(ctx, vchannels, restoredSegments)
 	require.NoError(t, err)
 	require.True(t, migrated)
-	require.Equal(t, 4, saves)
+	require.Equal(t, 2, saves)
 	require.EqualValues(t, 1, restoredSegments[1].GetSchemaVersion())
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, restoredSegments[1].GetState())
 	require.EqualValues(t, 0, durable.GetSchemaVersion())
 	final := &streamingpb.SegmentAssignmentMeta{}
 	require.NoError(t, proto.Unmarshal(partial, final))

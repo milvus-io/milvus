@@ -63,7 +63,7 @@ func TestReplicaObservationFailureAttribution(t *testing.T) {
 			default:
 				observation.finish(ctx, merr.WrapErrServiceNotReadyMsg("worker"), scenario == "late error", false)
 			}
-			stats := policy.keys[key].replicas[1]
+			stats := policy.shardFor(key).keys[key].replicas[1]
 			require.Equal(t, expected, stats.failures)
 			require.Zero(t, stats.inflight)
 			if scenario == "late success" {
@@ -77,14 +77,14 @@ func TestReplicaPolicyPrunesRetiredReplicasInActiveChannel(t *testing.T) {
 	policy := newReplicaPolicy()
 	key := replicaPolicyKey{channel: "channel", class: "query"}
 	now := time.Now()
-	policy.keys[key] = &replicaPolicyStats{lastUsed: now, replicas: map[int64]*replicaStats{
+	shard := policy.shardFor(key)
+	shard.keys[key] = &replicaPolicyStats{lastUsed: now, replicas: map[int64]*replicaStats{
 		1: {lastUsed: now.Add(-11 * time.Minute)},
 		2: {lastUsed: now.Add(-11 * time.Minute), inflight: 1},
 		3: {lastUsed: now},
 	}}
-	policy.mu.Lock()
-	stats := policy.statsLocked(key, now)
-	policy.mu.Unlock()
+	policy.completed(key, time.Millisecond, true, false, false)
+	stats := shard.keys[key]
 	require.NotContains(t, stats.replicas, int64(1))
 	require.Contains(t, stats.replicas, int64(2))
 	require.Contains(t, stats.replicas, int64(3))
@@ -105,13 +105,14 @@ func TestReplicaRouteAlternativeIsLocalAndDistinct(t *testing.T) {
 
 func TestReplicaSelectionLatencyFloorAndInflight(t *testing.T) {
 	policy := newReplicaPolicy()
-	policy.rng = rand.New(rand.NewSource(1))
 	key := replicaPolicyKey{channel: "channel", class: "search"}
+	shard := policy.shardFor(key)
+	shard.rng = rand.New(rand.NewSource(1))
 	now := time.Now()
 	fast, slow := &replicaStats{lastUsed: now}, &replicaStats{lastUsed: now}
 	fast.succeed(now, time.Millisecond, time.Hour)
 	slow.succeed(now, 100*time.Millisecond, time.Hour)
-	policy.keys[key] = &replicaPolicyStats{lastUsed: now, replicas: map[int64]*replicaStats{1: fast, 2: slow}}
+	shard.keys[key] = &replicaPolicyStats{lastUsed: now, replicas: map[int64]*replicaStats{1: fast, 2: slow}}
 	cfg := adaptiveTestConfig()
 	cfg.Decay = time.Hour
 	cfg.MinShare = .2
@@ -129,19 +130,20 @@ func TestReplicaSelectionLatencyFloorAndInflight(t *testing.T) {
 	fast.inflight = 99
 	require.InDelta(t, 5000, count(), 150, "inflight work balances equally effective latencies")
 	// An unknown replica inherits peer latency; lack of requests is not a penalty.
-	delete(policy.keys[key].replicas, 1)
+	delete(shard.keys[key].replicas, 1)
 	require.InDelta(t, 5000, count(), 150)
 }
 
 func TestUnknownReplicaUsesFallbackBeforePenalty(t *testing.T) {
 	for _, age := range []time.Duration{0, 100 * time.Second} {
 		policy := newReplicaPolicy()
-		policy.rng = rand.New(rand.NewSource(1))
 		cfg := adaptiveTestConfig()
 		key := replicaPolicyKey{channel: "channel", class: "search"}
+		shard := policy.shardFor(key)
+		shard.rng = rand.New(rand.NewSource(1))
 		now := time.Now()
-		state := policy.statsLocked(key, now)
-		state.replicas[1] = &replicaStats{}
+		state := shard.statsLocked(key, now)
+		state.replicas[1] = &replicaStats{lastUsed: now}
 		state.replicas[1].succeed(now, 50*time.Millisecond, cfg.Decay)
 		state.replicas[2] = &replicaStats{penalty: 5 * time.Second, penaltyAt: now.Add(-age), lastUsed: now}
 		candidates := []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}
@@ -157,4 +159,22 @@ func TestUnknownReplicaUsesFallbackBeforePenalty(t *testing.T) {
 			require.InDelta(t, 1000, selected, 100)
 		}
 	}
+}
+
+func TestPolicyCleanupVisitsIdleBuckets(t *testing.T) {
+	p := newReplicaPolicy()
+	idle := replicaPolicyKey{channel: "idle", class: "query"}
+	active := replicaPolicyKey{channel: "active", class: "query"}
+	for p.shardFor(idle) == p.shardFor(active) {
+		active.channel += "x"
+	}
+	old := time.Now().Add(-4 * time.Minute)
+	bucket := p.shardFor(idle)
+	bucket.statsLocked(idle, old)
+	pending := replicaPolicyKey{channel: "inflight", class: "query"}
+	p.shardFor(pending).statsLocked(pending, old).replicas[1] = &replicaStats{lastUsed: old, inflight: 1}
+	p.completed(active, time.Millisecond, true, false, false)
+	require.NotContains(t, bucket.keys, idle)
+	require.Contains(t, p.shardFor(pending).keys, pending)
+	require.Contains(t, p.shardFor(active).keys, active)
 }

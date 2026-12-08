@@ -51,7 +51,7 @@ func (c *Client) ListPrivilegeGroups(ctx context.Context, option ListPrivilegeGr
 	var privilegeGroups []*entity.PrivilegeGroup
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		r, err := milvusService.ListPrivilegeGroups(ctx, req, callOptions...)
-		if err != nil {
+		if err := merr.CheckRPCCall(r, err); err != nil {
 			return err
 		}
 		for _, pg := range r.PrivilegeGroups {

@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -8,6 +9,8 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -22,26 +25,55 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 				{FieldID: 102, Name: "nullable", DataType: schemapb.DataType_Int64, Nullable: true},
 			}})
 			collection.loadFields = typeutil.NewSet[int64](100, 101, 102)
-			physical := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})}}
-			materialized, indexed := false, false
-			fields := mockey.Mock((*LocalSegment).HasFieldData).To(func(_ *LocalSegment, id int64) bool {
-				require.EqualValues(t, 101, id)
-				return materialized
-			}).Build()
-			defer fields.UnPatch()
-			indexes := mockey.Mock((*LocalSegment).ExistIndex).To(func(_ *LocalSegment, id int64) bool {
-				require.EqualValues(t, 101, id)
-				return indexed
-			}).Build()
-			defer indexes.UnPatch()
-			require.ErrorIs(t, physical.ValidateQueryViewFields(collection), merr.ErrServiceNotReady)
-			materialized = true
-			require.NoError(t, physical.ValidateQueryViewFields(collection))
-			materialized, indexed = false, true
-			require.NoError(t, physical.ValidateQueryViewFields(collection), "an index can serve without a separate raw column")
-			indexed = false
+			native := &readinessNativeSegment{}
+			physical := &LocalSegment{
+				baseSegment:  baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
+				fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+				ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:     native,
+			}
+			defer mockey.Mock(segcore.PinSealedReadState).Return(segcore.CSegment(native), nil).Build().UnPatch()
+
+			check := func(want error) {
+				t.Helper()
+				info := &querypb.SegmentLoadInfo{SegmentID: 10}
+				for _, index := range physical.GetIndex(101) {
+					info.IndexInfos = append(info.IndexInfos, index.IndexInfo)
+				}
+				require.ErrorIs(t, physical.ValidateQueryViewFields(collection), want)
+				read, err := physical.PrepareReadState(t.Context(), nil, info, collection)
+				require.ErrorIs(t, err, want)
+				if read != nil {
+					read.ReleaseReadState()
+				}
+			}
+			check(merr.ErrServiceNotReady)
+			native.hasFieldData = true
+			check(nil)
+			native.hasFieldData = false
+
+			// Legacy catalog-backed empty completions still enter the Go index map.
+			index := &querypb.FieldIndexInfo{IndexID: 5, BuildID: 30, FieldID: 101, EnableIndex: true}
+			physical.syncFieldIndexes([]*querypb.FieldIndexInfo{index})
+			check(merr.ErrServiceNotReady)
+			index.IndexFilePaths = []string{"index.bin"}
+			check(nil)
+			index.EnableIndex = false
+			check(merr.ErrServiceNotReady)
 			collection.loadFields.Remove(101)
-			require.NoError(t, physical.ValidateQueryViewFields(collection), "partial-load views require only their selected fields")
+			check(nil)
 		})
 	}
 }
+
+type readinessNativeSegment struct {
+	segcore.CSegment
+	hasFieldData bool
+}
+
+func (s *readinessNativeSegment) HasFieldData(fieldID int64) bool {
+	return fieldID == 101 && s.hasFieldData
+}
+
+func (*readinessNativeSegment) Reopen(context.Context, *segcore.ReopenRequest) error { return nil }
+func (*readinessNativeSegment) Release()                                             {}

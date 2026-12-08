@@ -3,6 +3,8 @@ package metastore
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -10,6 +12,8 @@ import (
 
 // StreamingNodeCataLog is the interface for streamingnode catalog
 type StreamingNodeCataLog interface {
+	ClaimRecoveryWriter(ctx context.Context, channel string, term int64) (StreamingNodeCataLog, error)
+
 	// WAL select the wal related recovery infos.
 	// Which must give the pchannel name.
 
@@ -33,6 +37,9 @@ type StreamingNodeCataLog interface {
 	// Return nil, nil if the checkpoint is not exist.
 	GetConsumeCheckpoint(ctx context.Context, pChannelName string) (*streamingpb.WALCheckpoint, error)
 
+	// GetLegacyReplayAnchor reads the inclusive seek retained during a partial V1 migration.
+	GetLegacyReplayAnchor(ctx context.Context, pChannelName string) (*streamingpb.WALCheckpoint, error)
+
 	// GetSalvageCheckpoint gets all salvage checkpoints for a channel.
 	// Returns an empty slice if none exist. One checkpoint per source cluster.
 	GetSalvageCheckpoint(ctx context.Context, pChannelName string) ([]*commonpb.ReplicateCheckpoint, error)
@@ -53,17 +60,24 @@ type StreamingNodeCataLog interface {
 	// On the atomic path the whole delta becomes visible together. On the
 	// fallback path non-commit parts may become visible before the checkpoint;
 	// their component checkpoints make replay from the old global checkpoint
-	// idempotent. Recovery publishers must include their frozen ConsumeCheckpoint
-	// even when it does not advance; every batch is guarded by its captured
-	// ownership value. Initialize ownership with a checkpoint-only snapshot.
+	// idempotent. Each transaction checks the claimed writer term.
+	// Component-only updates may omit the checkpoint.
 	SaveRecoverySnapshot(ctx context.Context, pChannelName string, snapshot *WALRecoverySnapshot) error
 }
+
+// ErrRecoveryWriterFenced ends catalog persistence for the superseded grant.
+var ErrRecoveryWriterFenced = errors.New("recovery catalog writer fenced")
 
 // WALRecoverySnapshot is the compound payload of
 // StreamingNodeCataLog.SaveRecoverySnapshot. It is a delta, not a full
 // snapshot: absent sections mean "unchanged", and deletion is carried by
 // explicit Removed* sections, not by omission. See SaveRecoverySnapshot.
 type WALRecoverySnapshot struct {
+	// CreateOnly initializes the first published position with an absent-key CAS.
+	CreateOnly bool
+	// LegacyReplayAnchor pins the inclusive V1 seek before component batches and
+	// is removed atomically with the final V2 checkpoint. Only the migration sets it.
+	LegacyReplayAnchor *streamingpb.WALCheckpoint
 	// SegmentAssignments are the segment assignments to save; skipped if empty.
 	SegmentAssignments map[int64]*streamingpb.SegmentAssignmentMeta
 	// RemovedSegmentIDs are the segment assignments to remove; skipped if empty.

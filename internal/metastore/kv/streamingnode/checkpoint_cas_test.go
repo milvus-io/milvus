@@ -19,21 +19,23 @@ package streamingnode
 import (
 	"context"
 	"testing"
+	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
+	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // checkpointBytesOf serializes a checkpoint the way SaveRecoverySnapshot
-// persists it, to build the exact "current value" of the guarded key.
+// persists it.
 func checkpointBytesOf(t *testing.T, cp *streamingpb.WALCheckpoint) string {
 	t.Helper()
 	data, err := proto.Marshal(cp)
@@ -41,140 +43,150 @@ func checkpointBytesOf(t *testing.T, cp *streamingpb.WALCheckpoint) string {
 	return string(data)
 }
 
-// TestSaveRecoverySnapshotCheckpointTermFence proves the term pre-check of
-// the consume-checkpoint advancement: a publisher whose term is strictly
-// older than the recorded one is refused without touching the store.
-func TestSaveRecoverySnapshotCheckpointTermFence(t *testing.T) {
-	kv := mocks.NewMetaKv(t)
-	key := buildConsumeCheckpointKey("p1")
-	current := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: 2})
-	kv.EXPECT().Load(mock.Anything, key).Return(current, nil)
-
-	err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 20, Term: 1},
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fenced")
+func claimWriter(t *testing.T, c metastore.StreamingNodeCataLog, channel string, term int64) metastore.StreamingNodeCataLog {
+	t.Helper()
+	writer, err := c.ClaimRecoveryWriter(t.Context(), channel, term)
+	require.NoError(t, err)
+	return writer
 }
 
-// TestSaveRecoverySnapshotCheckpointSameOrNewerTermAdvance proves a publisher
-// of the same or a newer term advances the checkpoint through the guarded
-// commit, and the post-commit verification confirms the write landed.
-func TestSaveRecoverySnapshotCheckpointSameOrNewerTermAdvance(t *testing.T) {
-	key := buildConsumeCheckpointKey("p1")
-	for _, tc := range []struct {
-		name    string
-		oldTerm int64
-		newTerm int64
-	}{
-		{name: "same term", oldTerm: 1, newTerm: 1},
-		{name: "newer term", oldTerm: 1, newTerm: 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			kv := mocks.NewMetaKv(t)
-			kv.EXPECT().MaxTxnOps().Return(128)
-			current := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: tc.oldTerm})
-			persisted := &streamingpb.WALCheckpoint{TimeTick: 20, Term: tc.newTerm}
-			persistedValue := checkpointBytesOf(t, persisted)
-			// First Load reads the current value, the post-commit
-			// verification Load reads back the persisted value.
-			loads := 0
-			kv.EXPECT().Load(mock.Anything, key).
-				RunAndReturn(func(_ context.Context, _ string) (string, error) {
-					loads++
-					if loads == 1 {
-						return current, nil
-					}
-					return persistedValue, nil
-				}).Times(2)
-			kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.MatchedBy(func(saves map[string]string) bool {
-				return saves[key] == persistedValue
-			}), mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, _ map[string]string, _ []string, preds ...predicates.Predicate) error {
-					require.Len(t, preds, 1)
-					assert.Equal(t, key, preds[0].Key())
-					assert.Equal(t, current, preds[0].TargetValue())
-					return nil
-				})
-			err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-				ConsumeCheckpoint: persisted,
-			})
-			assert.NoError(t, err)
+// Unit tests of individual write paths inject an already granted handle.
+func mockWriter(store kv.MetaKv) metastore.StreamingNodeCataLog {
+	return &catalog{metaKV: kv.NewReliableWriteMetaKv(store), writer: &recoveryWriter{channel: "p1", key: recoveryWriterKey("p1"), value: "1"}}
+}
+
+func TestRecoveryWriterGrant(t *testing.T) {
+	a := newTestEtcdCatalog(t, t.Name())
+	cp := &streamingpb.WALCheckpoint{Term: 1, TimeTick: 42}
+	snapshot := &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp, CreateOnly: true}
+	require.NoError(t, a.SaveRecoverySnapshot(t.Context(), "p1", snapshot))
+	require.True(t, errors.Is(a.SaveRecoverySnapshot(t.Context(), "p1", snapshot), predicates.ErrNotMet))
+	b := claimWriter(t, a, "p1", 2)
+	b = claimWriter(t, b, "p1", 2)
+	stored, err := b.GetConsumeCheckpoint(t.Context(), "p1")
+	require.NoError(t, err)
+	require.True(t, proto.Equal(cp, stored))
+	_, err = a.ClaimRecoveryWriter(t.Context(), "p1", 1)
+	require.ErrorIs(t, err, metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, a.SaveRecoverySnapshot(t.Context(), "p1", snapshot), metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, a.SaveRecoverySnapshot(t.Context(), "p1", snapshot), metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, b.SaveRecoverySnapshot(t.Context(), "other", snapshot), metastore.ErrRecoveryWriterFenced)
+	snapshot.CreateOnly = false
+	snapshot.ConsumeCheckpoint = &streamingpb.WALCheckpoint{Term: 2, TimeTick: 43}
+	require.NoError(t, b.SaveRecoverySnapshot(t.Context(), "p1", snapshot))
+}
+
+func TestRecoveryWriterClaimErrors(t *testing.T) {
+	ctx := t.Context()
+	store := &mocks.MetaKv{}
+	c := NewCataLog(store)
+	load := mockey.Mock(mockey.GetMethod(store, "Load")).Return("", context.DeadlineExceeded).Build()
+	_, err := c.ClaimRecoveryWriter(ctx, "p1", 7)
+	load.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	load = mockey.Mock(mockey.GetMethod(store, "Load")).Return("broken", nil).Build()
+	_, err = c.ClaimRecoveryWriter(ctx, "p1", 7)
+	load.UnPatch()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	load = mockey.Mock(mockey.GetMethod(store, "Load")).Return("6", nil).Build()
+	defer load.UnPatch()
+	write := mockey.Mock(mockey.GetMethod(store, "MultiSaveAndRemove")).Return(predicates.ErrNotMet).Build()
+	defer write.UnPatch()
+	_, err = c.ClaimRecoveryWriter(ctx, "p1", 7)
+	require.ErrorIs(t, err, predicates.ErrNotMet)
+}
+
+func TestRecoveryWriterFencesDelayedTransactions(t *testing.T) {
+	ctx := t.Context()
+	c := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	batch, err := c.writable("p1")
+	require.NoError(t, err)
+	key := buildSegmentAssignmentKey("p1", 1)
+	require.NoError(t, batch.MultiSave(ctx, map[string]string{key: "keep"}))
+	claimWriter(t, c, "p1", 8)
+	require.ErrorIs(t, batch.MultiSaveAndRemoveWithPrefix(ctx, nil, []string{key}), metastore.ErrRecoveryWriterFenced)
+	// A batch constructed before a sibling detected the fence now stops locally.
+	require.ErrorIs(t, batch.MultiSave(ctx, map[string]string{key: "stale"}), metastore.ErrRecoveryWriterFenced)
+	v, err := c.metaKV.Load(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, "keep", v)
+}
+
+// Lose the response after etcd committed the claim, then exercise takeover
+// while an old request is paused immediately before its backend transaction.
+func TestRecoveryWriterLostReplyAndInFlightTakeover(t *testing.T) {
+	ctx := t.Context()
+	first := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	var original func(*kv.ReliableWriteMetaKv, context.Context, map[string]string, []string, ...predicates.Predicate) error
+	lost := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
+		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+			if err := original(k, ctx, saves, removes, guards...); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}).Build()
+	_, err := first.ClaimRecoveryWriter(ctx, "p1", 2)
+	lost.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	old := claimWriter(t, first, "p1", 2)
+	// Two delete batches precede the checkpoint. Suspend the second delete.
+	store := first.metaKV.(*kv.ReliableWriteMetaKv).MetaKv
+	defer mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(1).Build().UnPatch()
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	delayedKey := buildSegmentAssignmentKey("p1", 2)
+	put := func(w metastore.StreamingNodeCataLog, id int64) error {
+		return w.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+			SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{id: {SegmentId: id}},
 		})
 	}
-}
-
-// TestSaveRecoverySnapshotCheckpointLostCAS proves the post-commit
-// verification catches a guarded commit whose guard failed silently: the etcd
-// txn reports success even when the value comparison fails, so the read-back
-// must be authoritative.
-func TestSaveRecoverySnapshotCheckpointLostCAS(t *testing.T) {
-	kv := mocks.NewMetaKv(t)
-	kv.EXPECT().MaxTxnOps().Return(128)
-	key := buildConsumeCheckpointKey("p1")
-	current := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1})
-	persistedValue := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 20, Term: 1})
-	// A concurrent publisher advanced the checkpoint between our read and the
-	// commit; the guarded txn silently does not land, and the read-back shows
-	// someone else's value.
-	loads := 0
-	kv.EXPECT().Load(mock.Anything, key).
-		RunAndReturn(func(_ context.Context, _ string) (string, error) {
-			loads++
-			if loads == 1 {
-				return current, nil
+	require.NoError(t, put(old, 1))
+	require.NoError(t, put(old, 2))
+	block := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&original).To(
+		func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+			if len(removes) == 1 && removes[0] == delayedKey {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			return checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 30, Term: 1}), nil
-		}).Times(2)
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	_ = persistedValue
-
-	err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 20, Term: 1},
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "concurrently")
-}
-
-// TestSaveRecoverySnapshotGuardedCommitAppliedDespiteError covers the ambiguity a
-// guarded commit carries: a leader change or a timeout can apply the transaction
-// and still report an error. Re-sending the guard is not an option -- it compares
-// against the value this attempt replaced -- so the error must be resolved by
-// reading, and finding our own value there means the write landed.
-func TestSaveRecoverySnapshotGuardedCommitAppliedDespiteError(t *testing.T) {
-	kv := mocks.NewMetaKv(t)
-	key := buildConsumeCheckpointKey("p1")
-	current := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1})
-	next := &streamingpb.WALCheckpoint{TimeTick: 20, Term: 1}
-	applied := checkpointBytesOf(t, next)
-
-	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	// The pre-check reads the old value; every later read sees the applied one.
-	kv.EXPECT().Load(mock.Anything, key).Return(current, nil).Once()
-	kv.EXPECT().Load(mock.Anything, key).Return(applied, nil)
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(merr.WrapErrIoFailedReason("etcd leader changed"))
-
-	err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: next,
-	})
-	assert.NoError(t, err, "a commit whose value is already stored has landed")
-}
-
-// TestSaveRecoverySnapshotGuardedCommitNotApplied covers the other half: the
-// error stands when the read shows the write did not land.
-func TestSaveRecoverySnapshotGuardedCommitNotApplied(t *testing.T) {
-	kv := mocks.NewMetaKv(t)
-	key := buildConsumeCheckpointKey("p1")
-	current := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1})
-
-	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	kv.EXPECT().Load(mock.Anything, key).Return(current, nil)
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(merr.WrapErrIoFailedReason("failed to execute transaction"))
-
-	err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 20, Term: 1},
-	})
-	assert.Error(t, err)
+			return original(k, ctx, saves, removes, guards...)
+		}).Build()
+	defer block.UnPatch()
+	done := make(chan error, 1)
+	go func() {
+		done <- old.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+			RemovedSegmentIDs: []int64{1, 2}, ConsumeCheckpoint: &streamingpb.WALCheckpoint{Term: 2},
+		})
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("snapshot finished before second batch: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second batch did not reach the backend")
+	}
+	next := claimWriter(t, first, "p1", 3)
+	require.NoError(t, put(next, 3))
+	close(release)
+	require.ErrorIs(t, <-done, metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, put(old, 4), metastore.ErrRecoveryWriterFenced)
+	segments, err := next.ListSegmentAssignment(ctx, "p1")
+	require.NoError(t, err)
+	var ids []int64
+	for _, segment := range segments {
+		ids = append(ids, segment.GetSegmentId())
+	}
+	require.ElementsMatch(t, []int64{2, 3}, ids)
+	cp, err := next.GetConsumeCheckpoint(ctx, "p1")
+	require.NoError(t, err)
+	require.Nil(t, cp)
 }

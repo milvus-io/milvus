@@ -61,12 +61,15 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 			calls = append(calls, proto.Clone(req).(*querypb.GetQueryViewSegmentLoadInfoRequest))
 			mu.Unlock()
 			resp := batchMetadataSuccess(req)
+			if req.GetCollectionID() == 2 {
+				resp.IndexInfoList = nil
+			}
 			for _, result := range resp.Results {
 				if result.SegmentID == 2 {
 					result.Status = merr.Status(merr.WrapErrSegmentNotFound(2))
 					result.LoadInfo = nil
 				}
-				if result.SegmentID == 3 {
+				if result.SegmentID == 3 || result.SegmentID == 5 {
 					result.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
 					result.LoadInfo.IndexInfos = nil
 				}
@@ -74,7 +77,7 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 			return resp, nil
 		})
 		var wg sync.WaitGroup
-		for _, item := range [][2]int64{{1, 1}, {1, 1}, {1, 2}, {1, 3}, {2, 4}} {
+		for _, item := range [][2]int64{{1, 1}, {1, 1}, {1, 2}, {1, 3}, {2, 4}, {2, 5}} {
 			wg.Go(func() {
 				snapshot, err := provider.GetQueryViewSegmentLoadInfo(t.Context(), item[0], item[1])
 				if item[1] == 2 {
@@ -84,12 +87,18 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, item[0], snapshot.LoadInfo.CollectionID)
 				require.Equal(t, item[1], snapshot.LoadInfo.SegmentID)
-				if item[1] == 3 {
+				if item[1] == 3 || item[1] == 5 {
 					require.NotNil(t, snapshot.ManifestIndexes)
 					require.Empty(t, snapshot.LoadInfo.GetIndexInfos())
+					if item[1] == 3 {
+						require.True(t, snapshot.LiveIndexIDs.Contain(99))
+					} else {
+						require.Empty(t, snapshot.LiveIndexIDs)
+					}
 					return
 				}
 				require.Nil(t, snapshot.ManifestIndexes)
+				require.Empty(t, snapshot.LiveIndexIDs)
 				require.EqualValues(t, 100+item[1], snapshot.LoadInfo.IndexInfos[0].IndexID)
 			})
 		}
@@ -102,7 +111,7 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 			if req.CollectionID == 1 {
 				require.ElementsMatch(t, []int64{1, 2, 3}, req.SegmentIDs)
 			} else {
-				require.Equal(t, []int64{4}, req.SegmentIDs)
+				require.ElementsMatch(t, []int64{4, 5}, req.SegmentIDs)
 			}
 		}
 		require.Empty(t, provider.pending)

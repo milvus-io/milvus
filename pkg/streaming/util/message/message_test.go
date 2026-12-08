@@ -198,6 +198,7 @@ func TestCiper(t *testing.T) {
 	})
 	c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("123"), nil)
 	c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
+	resetCipher(t)
 	RegisterCipher(c)
 
 	msg, _ := builder.WithCipher(&CipherConfig{

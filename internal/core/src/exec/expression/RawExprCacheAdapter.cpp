@@ -462,6 +462,11 @@ RawExprCacheAdapter::IsCacheable() const {
     return input_->IsCacheable();
 }
 
+int64_t
+RawExprCacheAdapter::GrowingTextCoveredRowEnd() const {
+    return input_->GrowingTextCoveredRowEnd();
+}
+
 bool
 RawExprCacheAdapter::CanUseNestedIndex() const {
     return input_->CanUseNestedIndex();

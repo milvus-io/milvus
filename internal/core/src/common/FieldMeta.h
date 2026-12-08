@@ -283,6 +283,15 @@ class FieldMeta {
     }
 
     bool
+    is_struct_varchar() const;
+
+    bool
+    is_array_text_field() const;
+
+    bool
+    uses_element_text_domain() const;
+
+    bool
     enable_match() const;
 
     bool

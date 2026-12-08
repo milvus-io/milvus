@@ -304,7 +304,7 @@ type statsFields struct {
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
 	fields := statsFields{external: collection.IsExternal()}
 	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
-	for _, field := range collection.Schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		switch {
 		case typeutil.IsTextMatchEnabled(field):
 			fields.text = append(fields.text, field.GetFieldID())
@@ -608,7 +608,7 @@ func statsTaskFieldIDs(schema *schemapb.CollectionSchema, subJobType indexpb.Sta
 	}
 
 	fieldIDs := make([]int64, 0)
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if predicate(field) {
 			fieldIDs = append(fieldIDs, field.GetFieldID())
 		}

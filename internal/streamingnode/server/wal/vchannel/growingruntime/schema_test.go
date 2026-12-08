@@ -31,7 +31,7 @@ func TestAlterSchemaPreservesSegmentEncodingAndUpdatesCollection(t *testing.T) {
 	updated.Version = 1
 	updated.Fields = append(updated.Fields, &schemapb.FieldSchema{FieldID: 200, Name: "added", DataType: schemapb.DataType_Int64, Nullable: true})
 	msg := message.NewAlterCollectionMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&messagespb.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}}).WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: updated}}).MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(100))
-	r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg})
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg}))
 	require.EqualValues(t, 1, r.WriteSchemaVersion())
 	require.EqualValues(t, 0, oldSegment.encodingSchema.GetVersion())
 	require.True(t, proto.Equal(schema, oldSegment.collection.Schema()), "ALTER must preserve the segment encoding schema")

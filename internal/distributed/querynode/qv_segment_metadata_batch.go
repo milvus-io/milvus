@@ -7,6 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -31,7 +32,7 @@ type queryViewMetadataBatch struct {
 	timer        *time.Timer
 	done         chan struct{}
 	results      map[int64]*querypb.QueryViewSegmentLoadInfoResult
-	response     *querypb.GetQueryViewSegmentLoadInfoResponse
+	liveIndexIDs typeutil.UniqueSet
 	err          error
 }
 
@@ -63,7 +64,13 @@ func (p *lazyQueryViewLoadMetadataProvider) GetQueryViewSegmentLoadInfo(ctx cont
 	if info == nil || info.GetSegmentID() != segmentID || info.GetCollectionID() != collectionID {
 		return qnview.SegmentLoadInfoSnapshot{}, merr.WrapErrServiceInternalMsg("mismatched metadata snapshot for segment %d", segmentID)
 	}
-	return qnview.SegmentLoadInfoSnapshot{CollectionID: collectionID, SegmentID: segmentID, LoadInfo: info, ManifestIndexes: result.GetManifestIndexes()}, nil
+	snapshot := qnview.SegmentLoadInfoSnapshot{
+		CollectionID: collectionID, SegmentID: segmentID, LoadInfo: info, ManifestIndexes: result.GetManifestIndexes(),
+	}
+	if snapshot.ManifestIndexes != nil {
+		snapshot.LiveIndexIDs = b.liveIndexIDs
+	}
+	return snapshot, nil
 }
 
 func (p *lazyQueryViewLoadMetadataProvider) enqueueSegmentMetadata(ctx context.Context, collectionID, segmentID int64) *queryViewMetadataBatch {
@@ -131,21 +138,26 @@ func (p *lazyQueryViewLoadMetadataProvider) flushSegmentMetadata(b *queryViewMet
 	if len(ids) == 0 {
 		return
 	}
+	var response *querypb.GetQueryViewSegmentLoadInfoResponse
 	b.err = queryViewMetadataRPC(b.ctx, func(ctx context.Context) error {
 		client, err := p.client(ctx)
 		if err != nil {
 			return err
 		}
-		b.response, err = client.GetQueryViewSegmentLoadInfo(ctx, &querypb.GetQueryViewSegmentLoadInfoRequest{
+		response, err = client.GetQueryViewSegmentLoadInfo(ctx, &querypb.GetQueryViewSegmentLoadInfoRequest{
 			CollectionID: b.collectionID, SegmentIDs: ids, ResolveManifestIndexesLocally: true,
 		})
-		return merr.CheckRPCCall(b.response, err)
+		return merr.CheckRPCCall(response, err)
 	})
 	if b.err != nil {
 		return
 	}
+	b.liveIndexIDs = make(typeutil.UniqueSet, len(response.GetIndexInfoList()))
+	for _, index := range response.GetIndexInfoList() {
+		b.liveIndexIDs.Insert(index.GetIndexID())
+	}
 	b.results = make(map[int64]*querypb.QueryViewSegmentLoadInfoResult, len(ids))
-	for _, result := range b.response.GetResults() {
+	for _, result := range response.GetResults() {
 		id := result.GetSegmentID()
 		if _, requested := seen[id]; !requested {
 			b.err = merr.WrapErrServiceInternalMsg("unexpected metadata result for segment %d", id)

@@ -27,6 +27,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// Snapshot manifest GETs share a DataCoord-wide budget across named and external
+// readers. Keep this independent of DataNode copy concurrency: these operations
+// prepare metadata before tasks are dispatched, and must not fan out per job.
+var snapshotManifestReadPermits = make(chan struct{}, 16)
+
 // Snapshot Metadata Management
 //
 // This file implements the metadata layer for collection snapshot management in DataCoord.
@@ -218,7 +223,8 @@ type SnapshotMeta struct {
 	// same lock, rebuilt atomically by rebuildAllSegmentProtection.
 	SegmentProtectionMu sync.RWMutex
 
-	// In-flight index reclamation by collection, protected by SegmentProtectionMu.
+	// In-flight index reclamation by collection, including the group for unknown
+	// collections. Protected by SegmentProtectionMu.
 	activeIndexGC map[int64]indexGCGroup
 
 	// ===== Compaction protection (TTL-bound) =====
@@ -241,8 +247,8 @@ type SnapshotMeta struct {
 	buildIDReferencedByGC typeutil.UniqueSet
 
 	// snapshotPendingCollections: collections currently in the process of creating a snapshot.
-	// Blocks compaction commit for these collections to prevent segment state changes
-	// between GenSnapshot (segment list capture) and SaveSnapshot (protection setup).
+	// Blocks compaction commit and index reclamation from before GenSnapshot
+	// (segment list capture) until SaveSnapshot (protection setup) completes.
 	// This is independent of the rebuild pattern above — it is a short-lived flag set by
 	// CreateSnapshot and cleared by its defer.
 	SnapshotPendingCollections typeutil.UniqueSet
@@ -269,7 +275,7 @@ type SnapshotMeta struct {
 	pinID2SnapshotID *typeutil.ConcurrentMap[int64, UniqueID]
 
 	// pinMapsInit guards lazy initialization of pinLocks/pinID2SnapshotID so
-	// tests that construct snapshotMeta literally (without newSnapshotMeta)
+	// tests that construct snapshotMeta literally (without NewSnapshotMeta)
 	// can still exercise Pin/Unpin without panicking on nil maps.
 	pinMapsInit sync.Once
 
@@ -290,7 +296,7 @@ func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestInde
 	sm.readManifestIndexes = read
 }
 
-// newSnapshotMeta creates a new snapshot metadata manager and initializes it from catalog.
+// NewSnapshotMeta creates a new snapshot metadata manager and initializes it from catalog.
 //
 // This is called during DataCoord startup to restore snapshot metadata state.
 //
@@ -306,7 +312,7 @@ func (sm *SnapshotMeta) SetManifestIndexReader(read snapshotstorage.ManifestInde
 //   - chunkManager: S3/storage manager for reading/writing snapshot data
 //
 // Returns:
-//   - *snapshotMeta: Initialized snapshot manager with populated cache
+//   - *SnapshotMeta: Initialized snapshot manager with populated cache
 //   - error: Error if catalog reload or S3 verification fails
 func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager) (*SnapshotMeta, error) {
 	loaderCtx, loaderCancel := context.WithCancel(context.Background())
@@ -327,7 +333,7 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.DataCoordCatalog, ch
 		loaderCtx:                    loaderCtx,
 		LoaderCancel:                 loaderCancel,
 		chunkManager:                 chunkManager,
-		reader:                       snapshotstorage.NewSnapshotReader(chunkManager),
+		reader:                       snapshotstorage.NewSnapshotReader(chunkManager, snapshotstorage.WithManifestReadPermits(snapshotManifestReadPermits)),
 		writer:                       snapshotstorage.NewSnapshotWriter(chunkManager),
 	}
 
@@ -430,7 +436,7 @@ func (sm *SnapshotMeta) reload(ctx context.Context) error {
 
 // refIndexLoaderLoop loads unloaded RefIndexes in the background.
 //
-// newSnapshotMeta imprints a coarse collection-level block for every protected
+// NewSnapshotMeta imprints a coarse collection-level block for every protected
 // snapshot before returning (fail-closed, no I/O). This loop is responsible for
 // converging from that coarse state to precise segment-level protection:
 //   - first tick: runs immediately, loads RefIndexes from S3, narrows the blocks
@@ -1017,7 +1023,7 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 	if err := snapshotstorage.ValidateSnapshotObjectPathForBucket(cm, "snapshot_s3_location", snapshotS3Location, ""); err != nil {
 		return nil, err
 	}
-	snapshotData, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, snapshotS3Location, includeSegments)
+	snapshotData, err := snapshotstorage.NewSnapshotReader(cm, snapshotstorage.WithManifestReadPermits(snapshotManifestReadPermits)).ReadSnapshot(ctx, snapshotS3Location, includeSegments)
 	if err != nil {
 		logger.Error(ctx, "failed to read external snapshot data from S3", mlog.Err(err))
 		return nil, err
@@ -1032,9 +1038,9 @@ func (sm *SnapshotMeta) ReadExternalSnapshotDataWithChunkManager(
 func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 	ctx context.Context,
 	cm storage.ChunkManager,
+	storageConfig *indexpb.StorageConfig,
 	snapshotS3Location string,
 	includeSegments bool,
-	storageConfig *indexpb.StorageConfig,
 ) (*snapshotstorage.SnapshotData, error) {
 	snapshotData, err := sm.ReadExternalSnapshotDataWithChunkManager(ctx, cm, snapshotS3Location, includeSegments)
 	if err != nil {
@@ -1046,10 +1052,8 @@ func (sm *SnapshotMeta) ReadAndValidateExternalSnapshotDataWithChunkManager(
 		}
 		if err := snapshotstorage.ValidateExternalSnapshotDataFiles(
 			ctx,
-			cm,
 			snapshotS3Location,
 			snapshotData,
-			storageConfig,
 		); err != nil {
 			return nil, merr.Wrap(err, "invalid external snapshot data files")
 		}
@@ -1311,12 +1315,21 @@ type indexGCGroup struct {
 	drained chan struct{}
 }
 
+const unknownIndexGCCollectionID = -1
+
 // TryGuardIndexGC admits a deletion only when no snapshot is pending for the
-// collection. The caller must still check the pins for the objects it deletes.
+// collection. With a negative collection ID the owner is unknown, so admission
+// requires no pending snapshots across all collections. The caller must still
+// check the pins for the objects it deletes.
 func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok bool) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
-	if sm.SnapshotPendingCollections.Contain(collectionID) {
+	if collectionID < 0 {
+		if sm.SnapshotPendingCollections.Len() != 0 {
+			return nil, false
+		}
+		collectionID = unknownIndexGCCollectionID
+	} else if sm.SnapshotPendingCollections.Contain(collectionID) {
 		return nil, false
 	}
 	if sm.activeIndexGC == nil {
@@ -1342,14 +1355,18 @@ func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok 
 }
 
 // SetSnapshotPending blocks compaction commit and new index reclamation until
-// ClearSnapshotPending. A non-nil channel closes when active deletions finish.
-// Snapshot creation must wait for it before selecting segments and indexes.
-func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) <-chan struct{} {
+// ClearSnapshotPending. Snapshot creation must wait for both groups of active
+// deletions before selecting segments and indexes. Nil means the group is idle.
+func (sm *SnapshotMeta) SetSnapshotPending(collectionID int64) (collectionGC, orphanGC <-chan struct{}) {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotPendingCollections.Insert(collectionID)
 	mlog.Info(context.TODO(), "collection marked as snapshot pending, compaction blocked",
 		mlog.Int64("collectionID", collectionID))
+	return sm.indexGCDrainLocked(collectionID), sm.indexGCDrainLocked(unknownIndexGCCollectionID)
+}
+
+func (sm *SnapshotMeta) indexGCDrainLocked(collectionID int64) <-chan struct{} {
 	group, active := sm.activeIndexGC[collectionID]
 	if !active {
 		return nil
@@ -1619,7 +1636,7 @@ func cloneSnapshotInfo(s *datapb.SnapshotInfo) *datapb.SnapshotInfo {
 }
 
 // ensurePinMaps lazily initializes pinLocks/pinID2SnapshotID for tests that
-// construct snapshotMeta via struct-literal. newSnapshotMeta always pre-seeds
+// construct snapshotMeta via struct-literal. NewSnapshotMeta always pre-seeds
 // them; in that case this is a no-op.
 func (sm *SnapshotMeta) ensurePinMaps() {
 	sm.pinMapsInit.Do(func() {

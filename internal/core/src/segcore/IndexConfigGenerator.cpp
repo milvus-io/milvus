@@ -115,11 +115,16 @@ VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
 }
 
 int64_t
+VecIndexConfig::GetMinBuildRows(const SegcoreConfig& config) noexcept {
+    return static_cast<int64_t>(config.get_nlist()) * 39;
+}
+
+int64_t
 VecIndexConfig::GetBuildThreshold() const noexcept {
     auto ratio = config_.get_build_ratio();
     assert(ratio >= 0.0 && ratio < 1.0);
     return std::max(int64_t(max_index_row_count_ * ratio),
-                    config_.get_nlist() * 39);
+                    GetMinBuildRows(config_));
 }
 
 knowhere::IndexType

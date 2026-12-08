@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -38,6 +40,7 @@ import (
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
 	"github.com/milvus-io/milvus/internal/snapshotio"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -1669,7 +1672,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 		}
 
 		err = task.prepareSchema(context.TODO())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.NoError(t, task.admitCollectionAnalyzers(context.TODO(), schema))
 	})
 
 	t.Run("normal with file resource observer", func(t *testing.T) {
@@ -1729,7 +1733,8 @@ func Test_createCollectionTask_prepareSchema(t *testing.T) {
 
 		task.fileResourceObserver = fileResourceObserver
 		err = task.prepareSchema(context.TODO())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.NoError(t, task.admitCollectionAnalyzers(context.TODO(), schema))
 
 		assert.Equal(t, []int64{1, 2, 3}, task.body.CollectionSchema.FileResourceIds)
 	})
@@ -1797,6 +1802,68 @@ func TestPrepareSchemaMilvusTableMissingDynamicMetadata(t *testing.T) {
 	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 	require.ErrorContains(t, err, schema.GetName())
 	require.ErrorContains(t, err, "source")
+}
+
+func TestPrepareSchemaMilvusTableGeometryDefaults(t *testing.T) {
+	source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		{FieldID: 102, Name: "first", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "POINT (1 1)"}}},
+		{FieldID: 103, Name: "second", DataType: schemapb.DataType_Geometry, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "invalid WKT"}}},
+	}}
+	read := mockey.Mock(packed.ReadMilvusTableSnapshotMetadata).Return(
+		&datapb.SnapshotMetadata{Collection: &datapb.CollectionDescription{Schema: source}}, nil).Build()
+	defer read.UnPatch()
+
+	target := proto.CloneOf(source)
+	target.Name = "target"
+	target.ExternalSource = "s3://bucket/snapshot.json"
+	target.ExternalSpec = `{"format":"milvus-table","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`
+	for _, field := range target.Fields {
+		field.ExternalField = field.Name
+	}
+	prepare := func(preserve bool) error {
+		task := &createCollectionTask{
+			Req:             &milvuspb.CreateCollectionRequest{CollectionName: target.Name},
+			body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(target)},
+			preserveFieldID: preserve,
+		}
+		if err := task.prepareSchema(t.Context()); err != nil {
+			return err
+		}
+		require.True(t, proto.Equal(source.Fields[3].DefaultValue, task.body.CollectionSchema.Fields[3].DefaultValue))
+		return nil
+	}
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "invalid default value for geometry field")
+
+	dupPairs := func(v1, v2 string) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{
+			{Key: common.MmapEnabledKey, Value: v1},
+			{Key: common.MmapEnabledKey, Value: v2},
+		}
+	}
+	source.Fields[2].TypeParams = dupPairs("true", "true")
+	target.Fields[2].TypeParams = dupPairs("true", "true")
+	source.Fields[3].IndexParams = dupPairs("true", "true")
+	target.Fields[3].IndexParams = dupPairs("true", "true")
+	require.NoError(t, prepare(false))
+	require.ErrorContains(t, prepare(true), "duplicated type param")
+
+	source.Fields[2].TypeParams = dupPairs("true", "false")
+	target.Fields[2].TypeParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated type param")
+	source.Fields[2].TypeParams = nil
+	target.Fields[2].TypeParams = nil
+
+	source.Fields[3].IndexParams = dupPairs("true", "false")
+	target.Fields[3].IndexParams = dupPairs("true", "false")
+	require.ErrorContains(t, prepare(false), "duplicated index param")
+	source.Fields[3].IndexParams = nil
+	target.Fields[3].IndexParams = nil
+
+	target.Fields[3].DefaultValue = nil
+	require.ErrorContains(t, prepare(false), "definition mismatch")
 }
 
 func TestPrepareSchemaPreservesMilvusTableDynamicDefinition(t *testing.T) {
@@ -2339,13 +2406,94 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 	).Return(2, 2, true)
 	meta.EXPECT().GetGeneralCount(mock.Anything).Return(0)
 	meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("not found"))
-	meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
+	lookup := meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("not found"))
 
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNum.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNum.Key)
 
 	paramtable.Get().Save(Params.QuotaConfig.MaxCollectionNumPerDB.Key, strconv.Itoa(math.MaxInt64))
 	defer paramtable.Get().Reset(Params.QuotaConfig.MaxCollectionNumPerDB.Key)
+
+	t.Run("snapshot restores historical geometry defaults", func(t *testing.T) {
+		geometry := func(id int64, name, wkt string) *schemapb.FieldSchema {
+			return &schemapb.FieldSchema{
+				FieldID: id, Name: name, DataType: schemapb.DataType_Geometry,
+				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+			}
+		}
+		schema := &schemapb.CollectionSchema{
+			Name: "restored", Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+				geometry(102, "first", "POINT (1 1)"),
+				geometry(103, "second", "invalid WKT"),
+			},
+		}
+		for _, preserve := range []bool{false, true} {
+			task := &createCollectionTask{
+				Req:             &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+				preserveFieldID: preserve,
+				body:            &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(schema)},
+			}
+			require.ErrorContains(t, task.prepareSchema(t.Context()), "invalid default value for geometry field")
+		}
+
+		core := newTestCore(withValidIDAllocator(), withMeta(meta))
+		restore := func(external bool) (*schemapb.CollectionSchema, error) {
+			t.Helper()
+			encoded, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			body, cleanup, err := core.PrepareRestoreCollection(t.Context(), &milvuspb.CreateCollectionRequest{
+				DbName: "default", CollectionName: schema.Name, Schema: encoded,
+			}, nil, external)
+			if err != nil {
+				return nil, err
+			}
+			defer cleanup()
+			return body.GetCollection().GetCollectionSchema(), nil
+		}
+		for _, external := range []bool{false, true} {
+			restored, err := restore(external)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(schema.Fields[3], restored.GetFields()[3]))
+		}
+		schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}, {Key: common.MmapEnabledKey, Value: "true"}}
+		schema.Fields[3].IndexParams = common.CloneKeyValuePairs(schema.Fields[2].TypeParams)
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated type param")
+		_, err := restore(true)
+		require.NoError(t, err)
+		schema.Fields[2].TypeParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated type param")
+		schema.Fields[2].TypeParams = nil
+		require.ErrorContains(t, checkFieldSchema(schema.Fields), "duplicated index param")
+		schema.Fields[3].IndexParams[1].Value = "false"
+		_, err = restore(true)
+		require.ErrorContains(t, err, "duplicated index param")
+		schema.Fields[3].IndexParams = nil
+		schema.Fields[3].TypeParams = []*commonpb.KeyValuePair{{Key: common.LocalFormatKey, Value: "unknown"}}
+		_, err = restore(true)
+		require.ErrorContains(t, err, "invalid local_format")
+		schema.Fields[3].TypeParams = nil
+		schema.Fields[3].DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 5}}
+		_, err = restore(true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+		schema.Fields[3] = &schemapb.FieldSchema{
+			FieldID: 103, Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+			DefaultValue: &schemapb.ValueField{},
+		}
+		task := &createCollectionTask{
+			Req:  &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+			body: &message.CreateCollectionRequest{CollectionSchema: proto.CloneOf(schema)},
+		}
+		err = task.prepareSchema(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
+		_, err = restore(true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
+	})
 
 	t.Run("failed to assign id", func(t *testing.T) {
 		collectionName := funcutil.GenRandomStr()
@@ -2413,7 +2561,45 @@ func Test_createCollectionTask_Prepare(t *testing.T) {
 		assert.Error(t, err)
 		task.Req.ShardsNum = common.DefaultShardsNum
 		err = task.Prepare(context.Background())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+
+		// An identical retry of a pre-upgrade collection keeps its relative TLS path.
+		const analyzers = `{"default":{"tokenizer":{"type":"grpc","endpoint":"https://localhost:443","tls":{"ca_cert":"legacy-ca.pem"}}}}`
+		multi := &commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: `{"analyzers":` + analyzers + `,"by_field":"` + field1 + `"}`}
+		field := &schemapb.FieldSchema{Name: field1, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{
+			{Key: "max_length", Value: "100"},
+			{Key: "enable_analyzer", Value: "true"},
+			multi,
+		}}
+		task.body.CollectionSchema.Fields[0].DataType = field.DataType
+		task.body.CollectionSchema.Fields[0].TypeParams = common.CloneKeyValuePairs(field.TypeParams)
+		stored := newCollectionModel(task.header, task.body, 0)
+		lookup.Return(stored, nil)
+		multi.Value = `{ "by_field": "` + field1 + `", "analyzers": ` + analyzers + ` }`
+		task.body = &message.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{
+			Name: collectionName, Fields: []*schemapb.FieldSchema{field},
+		}}
+		require.ErrorIs(t, task.Prepare(context.Background()), errIgnoredCreateCollection)
+		// Enable the named analyzer before checking its previously pinned absolute path.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field1},
+		}}
+		stored.Functions = model.UnmarshalFunctionModels(task.body.CollectionSchema.Functions)
+		stored.Fields[0].TypeParams[2].Value = strings.Replace(multi.Value, "legacy-ca.pem", filepath.Join(Params.TLSAllowedPath.GetValue(), "legacy-ca.pem"), 1)
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
+		// Collection.Equal omits functions; a newly selected input changes admission.
+		task.body.CollectionSchema.Functions = []*schemapb.FunctionSchema{{
+			Name: "signature", Type: schemapb.FunctionType_MinHash, InputFieldNames: []string{field1},
+		}}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
+		fn := task.body.CollectionSchema.Functions[0]
+		fn.InputFieldIds = []int64{stored.Fields[0].FieldID}
+		stored.Functions = model.UnmarshalFunctionModels(task.body.CollectionSchema.Functions)
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), errIgnoredCreateCollection)
+		fn.InputFieldIds = []int64{stored.Fields[0].FieldID, stored.Fields[0].FieldID}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
+		fn.InputFieldIds = []int64{RowIDField}
+		require.ErrorIs(t, task.validateIfCollectionExists(context.Background()), merr.ErrParameterInvalid)
 	})
 }
 
@@ -3252,6 +3438,104 @@ func TestCheckFieldSchemaAllowsAnalyzerParamsWithoutEnableAnalyzer(t *testing.T)
 	require.NoError(t, err)
 }
 
+func TestValidateIfCollectionExistsIgnoresInternalStructMarkers(t *testing.T) {
+	ctx := context.Background()
+	makeSchema := func(extraParams ...*commonpb.KeyValuePair) *schemapb.CollectionSchema {
+		typeParams := []*commonpb.KeyValuePair{
+			{Key: common.MaxCapacityKey, Value: "4"},
+			{Key: common.MaxLengthKey, Value: "16"},
+		}
+		typeParams = append(typeParams, extraParams...)
+		return &schemapb.CollectionSchema{
+			Name:       "struct_idempotent",
+			Properties: []*commonpb.KeyValuePair{{Key: common.ConsistencyLevel, Value: "Strong"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+			},
+			StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+				FieldID: 102,
+				Name:    "s",
+				Fields: []*schemapb.FieldSchema{{
+					FieldID:     103,
+					Name:        "s[tag]",
+					DataType:    schemapb.DataType_Array,
+					ElementType: schemapb.DataType_VarChar,
+					TypeParams:  typeParams,
+				}},
+			}},
+		}
+	}
+
+	alias := mockey.Mock((*MetaTable).DescribeAlias).Return("", merr.ErrCollectionNotFound).Build()
+	defer alias.UnPatch()
+
+	for _, tc := range []struct {
+		name           string
+		existingParams []*commonpb.KeyValuePair
+		retryParams    []*commonpb.KeyValuePair
+		wantErr        error
+	}{
+		{
+			name:    "pre-upgrade plain unmarked matches post-upgrade unmarked",
+			wantErr: errIgnoredCreateCollection,
+		},
+		{
+			name: "pre-upgrade analyzer-enabled unmarked matches post-upgrade marked",
+			existingParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+			},
+			retryParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+			},
+			wantErr: errIgnoredCreateCollection,
+		},
+		{
+			name: "pre-upgrade marked matches unmarked comparison",
+			existingParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+			},
+			retryParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+			},
+			wantErr: errIgnoredCreateCollection,
+		},
+		{
+			name: "different user text option still fails",
+			retryParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+			},
+			wantErr: merr.ErrParameterInvalid,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := &message.CreateCollectionMessageHeader{DbId: 1, CollectionId: 2}
+			existing := newCollectionModel(header, &message.CreateCollectionRequest{
+				CollectionSchema: makeSchema(tc.existingParams...),
+			}, 0)
+			read := mockey.Mock((*MetaTable).GetCollectionByName).Return(existing, nil).Build()
+			defer read.UnPatch()
+
+			candidateBody := &message.CreateCollectionRequest{
+				CollectionSchema: makeSchema(tc.retryParams...),
+			}
+			task := &createCollectionTask{
+				Core:   &Core{meta: &MetaTable{}},
+				Req:    &milvuspb.CreateCollectionRequest{CollectionName: "struct_idempotent"},
+				header: header,
+				body:   candidateBody,
+			}
+			require.ErrorIs(t, task.validateIfCollectionExists(ctx), tc.wantErr)
+			if len(tc.existingParams) == 0 {
+				require.Len(t, existing.StructArrayFields[0].Fields[0].TypeParams, 2, "existing metadata model must not be mutated")
+			}
+		})
+	}
+}
+
 func Test_appendConsistecyLevel(t *testing.T) {
 	task := &createCollectionTask{
 		Req: &milvuspb.CreateCollectionRequest{
@@ -3422,7 +3706,7 @@ func Test_createCollectionTask_prepareSchema_validatesExternalFunctions(t *testi
 
 // A stored struct sub-field may carry enable_match or enable_analyzer: earlier
 // versions accepted them. Restoring such a collection from a snapshot
-// (preserveFieldID) must succeed; a new collection is still rejected.
+// (preserveFieldID) must succeed. A new match-enabled field requires an analyzer.
 func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.T) {
 	buildTask := func(key string, preserveFieldID bool) createCollectionTask {
 		collectionName := funcutil.GenRandomStr()
@@ -3462,15 +3746,179 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 	for _, key := range []string{common.EnableMatchKey, common.EnableAnalyzerKey} {
 		t.Run(key+" restored from snapshot", func(t *testing.T) {
 			task := buildTask(key, true)
+			task.fromSnapshot = true
 			require.NoError(t, task.prepareSchema(context.TODO()))
 		})
-		t.Run(key+" new collection", func(t *testing.T) {
+		t.Run(key+" public create preserve=false", func(t *testing.T) {
 			task := buildTask(key, false)
 			err := task.prepareSchema(context.TODO())
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, key+" is not supported on struct sub-field s[tag]")
+			if key == common.EnableMatchKey {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "requires enable_analyzer")
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
+	t.Run("preserve_field_ids leaves unmarked legacy children unmarked regardless of analyzer validity", func(t *testing.T) {
+		task := buildTask(common.EnableMatchKey, true)
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.NoError(t, task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema))
+		badMatchChild := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		require.False(t, typeutil.IsTextMatchEnabled(badMatchChild))
+		require.False(t, typeutil.CreateFieldSchemaHelper(badMatchChild).EnableAnalyzer())
+
+		task2 := buildTask(common.EnableAnalyzerKey, true)
+		unmarkedValidChild := task2.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		unmarkedValidChild.TypeParams = append(unmarkedValidChild.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, task2.prepareSchema(context.TODO()))
+		require.NoError(t, task2.admitCollectionAnalyzers(context.TODO(), task2.body.CollectionSchema))
+		require.False(t, typeutil.IsTextMatchEnabled(unmarkedValidChild))
+		require.False(t, typeutil.CreateFieldSchemaHelper(unmarkedValidChild).EnableAnalyzer())
+	})
+	t.Run("preserve_field_ids keeps valid marked child active", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, true)
+		markedChild := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedChild.TypeParams = append(markedChild.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		schemautil.MarkStructSubFieldTextMatch(markedChild)
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.True(t, typeutil.IsTextMatchEnabled(markedChild))
+		require.True(t, typeutil.CreateFieldSchemaHelper(markedChild).EnableAnalyzer())
+	})
+	t.Run("preserve_field_ids fails create when marked child analyzer validation fails", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, true)
+		markedChild := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedChild.TypeParams = append(markedChild.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"missing_resource"}`})
+		schemautil.MarkStructSubFieldTextMatch(markedChild)
+
+		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrParameterInvalidMsg("file resource does not exist")).Build()
+		defer mockValidate.UnPatch()
+
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		err := task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "file resource does not exist")
+	})
+	t.Run("preserve_field_ids fails create when marked child has invalid analyzer params or match without analyzer", func(t *testing.T) {
+		task := buildTask(common.EnableMatchKey, true)
+		markedBadMatch := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedBadMatch.TypeParams = append(markedBadMatch.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+		err := task.prepareSchema(context.TODO())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "requires enable_analyzer")
+
+		taskInvalidParams := buildTask(common.EnableAnalyzerKey, true)
+		markedInvalidParams := taskInvalidParams.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		markedInvalidParams.TypeParams = append(markedInvalidParams.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{invalid json`})
+		schemautil.MarkStructSubFieldTextMatch(markedInvalidParams)
+		require.NoError(t, taskInvalidParams.prepareSchema(context.TODO()))
+		err = taskInvalidParams.admitCollectionAnalyzers(context.TODO(), taskInvalidParams.body.CollectionSchema)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "invalid analyzer parameters")
+	})
+	t.Run("preserve_field_ids propagates transient analyzer validation errors on marked child", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, true)
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"standard"}`})
+		schemautil.MarkStructSubFieldTextMatch(child)
+		mockValidate := mockey.Mock((*Core).validateAnalyzerInfos).Return(nil, merr.WrapErrServiceUnavailable("streamingnode down")).Build()
+		defer mockValidate.UnPatch()
+
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		err := task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.True(t, typeutil.CreateFieldSchemaHelper(child).EnableAnalyzer())
+	})
+	t.Run("snapshot legacy analyzer metadata remains inactive", func(t *testing.T) {
+		task := buildTask(common.EnableMatchKey, true)
+		task.fromSnapshot = true
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.TypeParams = append(child.TypeParams,
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: "invalid legacy analyzer"},
+			&commonpb.KeyValuePair{Key: "multi_analyzer_params", Value: "invalid legacy multi analyzer"})
+		before := proto.Clone(child)
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.NoError(t, task.admitCollectionAnalyzers(context.TODO(), task.body.CollectionSchema))
+		require.True(t, proto.Equal(before, child), "restoring does not migrate stored children")
+		require.False(t, typeutil.IsTextMatchEnabled(child))
+		require.False(t, typeutil.CreateFieldSchemaHelper(child).EnableAnalyzer())
+	})
+	t.Run("public child without preserve_field_ids gets trusted admission", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, false)
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.True(t, typeutil.IsTextMatchEnabled(child))
+	})
+	t.Run("plain varchar struct child is not marked", func(t *testing.T) {
+		task := buildTask(common.MaxLengthKey, false)
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.TypeParams = child.TypeParams[:2]
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		for _, kv := range child.GetTypeParams() {
+			require.NotEqual(t, common.ArrayTextMatchKey, kv.GetKey())
+		}
+	})
+	for _, preserve := range []bool{false, true} {
+		t.Run(fmt.Sprintf("valid marker accepted without duplicating and invalid analyzer fails preserve=%t", preserve), func(t *testing.T) {
+			task := buildTask(common.EnableAnalyzerKey, preserve)
+			child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+			child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+			schemautil.MarkStructSubFieldTextMatch(child)
+			require.NoError(t, task.prepareSchema(context.TODO()))
+			require.True(t, typeutil.IsTextMatchEnabled(child))
+			markerCount := 0
+			for _, kv := range child.GetTypeParams() {
+				if kv.GetKey() == common.ArrayTextMatchKey {
+					markerCount++
+				}
+			}
+			require.Equal(t, 1, markerCount)
+
+			badTask := buildTask(common.EnableMatchKey, preserve)
+			badChild := badTask.body.CollectionSchema.StructArrayFields[0].Fields[0]
+			badChild.TypeParams = append(badChild.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
+			err := badTask.prepareSchema(context.TODO())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer")
+
+			noAnalyzerTask := buildTask(common.ArrayTextMatchKey, preserve)
+			err = noAnalyzerTask.prepareSchema(context.TODO())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
+
+			disabledTask := buildTask(common.ArrayTextMatchKey, preserve)
+			disabledChild := disabledTask.body.CollectionSchema.StructArrayFields[0].Fields[0]
+			disabledChild.TypeParams = append(disabledChild.TypeParams, &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "false"})
+			err = disabledTask.prepareSchema(context.TODO())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "requires enable_analyzer=true")
+		})
+		t.Run(fmt.Sprintf("public origin marker rejected preserve=%t", preserve), func(t *testing.T) {
+			task := buildTask(common.EnableAnalyzerKey, preserve)
+			child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+			schemautil.MarkAddedStructSubField(child)
+			err := task.prepareSchema(context.TODO())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, common.StructSubFieldAddedKey)
+		})
+	}
+	t.Run("snapshot preserves admitted child", func(t *testing.T) {
+		task := buildTask(common.EnableAnalyzerKey, true)
+		task.fromSnapshot = true
+		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
+		child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+		schemautil.MarkStructSubFieldTextMatch(child)
+		before := proto.Clone(child)
+		require.NoError(t, task.prepareSchema(context.TODO()))
+		require.True(t, proto.Equal(before, child))
+		require.True(t, typeutil.IsTextMatchEnabled(child))
+	})
 }
 
 func TestPrepareSchemaOrdinaryExternalStruct(t *testing.T) {
