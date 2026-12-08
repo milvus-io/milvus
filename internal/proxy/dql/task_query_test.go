@@ -30,6 +30,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -414,21 +416,23 @@ func TestQueryTask_all(t *testing.T) {
 		result1.FieldsData = append(result1.FieldsData, generateFieldData(schemapb.DataType_Int64, common.TimeStampFieldName, hitNum))
 		task.OutputFieldsId = append(task.OutputFieldsId, common.TimeStampField)
 		task.ctx = ctx
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		resetUnaryQueryMock := func() {
+			qn.ExpectedCalls = nil
+			qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			qn.EXPECT().QueryReduceStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
+		}
+		resetUnaryQueryMock()
 		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
 		assert.Error(t, task.Execute(ctx))
 
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		resetUnaryQueryMock()
 		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
 			Status: merr.Status(merr.ErrChannelNotAvailable),
 		}, nil)
 		err = task.Execute(ctx)
 		assert.ErrorIs(t, err, merr.ErrChannelNotAvailable)
 
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		resetUnaryQueryMock()
 		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
 			Status: &commonpb.Status{
 				ErrorCode: commonpb.ErrorCode_UnexpectedError,
@@ -436,8 +440,7 @@ func TestQueryTask_all(t *testing.T) {
 		}, nil)
 		assert.Error(t, task.Execute(ctx))
 
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		resetUnaryQueryMock()
 		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(result1, nil)
 		assert.NoError(t, task.Execute(ctx))
 
