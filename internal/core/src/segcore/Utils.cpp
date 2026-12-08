@@ -1663,15 +1663,16 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
                                                           : IndexKind::Scalar;
-    // DataCoord-set pk_indexed segments carry the PK lookup index type in the
-    // system-reserved index-param key (design 20261119). User scalar indexes on
-    // the PK field never do, so this stays UNKNOWN for them.
+    // DataCoord-set pk_indexed segments carry the fixed STL_SORT PK lookup
+    // index type in the system-reserved index-param key (design 20261119,
+    // fixed-type decision 2026-12-08: OTHER is removed). User scalar indexes on
+    // the PK field never carry the key, so this stays UNKNOWN for them; an
+    // unknown marker value also degrades to UNKNOWN — never to a fabricated
+    // implementation.
     const auto pk_index_type = info.index_params.find(index::PK_INDEX_TYPE);
-    if (pk_index_type != info.index_params.end()) {
-        registration.pk_index_type =
-            pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT
-                ? PkIndexType::STL_SORT
-                : PkIndexType::OTHER;
+    if (pk_index_type != info.index_params.end() &&
+        pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT) {
+        registration.pk_index_type = PkIndexType::STL_SORT;
     }
     return registration;
 }

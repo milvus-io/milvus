@@ -95,12 +95,13 @@ enum class IndexKind : uint8_t {
 };
 
 // PK lookup index type carried by DataCoord-set pk_indexed segments (design
-// 20261119). UNKNOWN (0) is reserved: user scalar indexes on the PK field never
-// carry it, so HasPkIndex stays false for them.
+// 20261119). The implementation is fixed to STL_SORT (fixed-type decision
+// 2026-12-08: the OTHER placeholder is removed). UNKNOWN (0) is reserved: user
+// scalar indexes on the PK field never carry it, so HasPkIndex stays false for
+// them.
 enum class PkIndexType : uint8_t {
     UNKNOWN = 0,
     STL_SORT = 1,
-    OTHER = 2,
 };
 
 // Resolved metadata for one index, used to select and validate its reader.
