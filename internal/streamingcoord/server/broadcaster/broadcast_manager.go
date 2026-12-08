@@ -1,7 +1,11 @@
 package broadcaster
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -30,7 +35,96 @@ func RecoverBroadcaster(ctx context.Context) (Broadcaster, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkLegacyNamespaceBroadcastTasks(ctx, tasks); err != nil {
+		return nil, err
+	}
 	return newBroadcastTaskManager(tasks), nil
+}
+
+type legacyNamespaceBroadcastTask struct {
+	broadcastID uint64
+	description string
+}
+
+// checkLegacyNamespaceBroadcastTasks rejects startup before broadcaster scheduling
+// begins if any non-finished broadcast task would replay a CreateCollectionV1 or
+// RestoreSnapshotV2 carrying the removed enable_namespace=true schema flag.
+func checkLegacyNamespaceBroadcastTasks(ctx context.Context, protos []*streamingpb.BroadcastTask) error {
+	var found []legacyNamespaceBroadcastTask
+	for _, task := range protos {
+		if task.GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+			task.GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+			continue
+		}
+		msgProto := task.GetMessage()
+		if msgProto == nil {
+			continue
+		}
+		msg := message.NewBroadcastMutableMessageBeforeAppend(msgProto.Payload, msgProto.Properties)
+		broadcastID := msg.BroadcastHeader().BroadcastID
+		switch msg.MessageTypeWithVersion() {
+		case message.MessageTypeCreateCollectionV1:
+			createMsg, err := message.AsMutableCreateCollectionMessageV1(msg)
+			if err != nil {
+				continue
+			}
+			body, err := createMsg.Body(ctx)
+			if err != nil {
+				continue
+			}
+			if body.GetCollectionSchema().GetEnableNamespace() {
+				header := createMsg.Header()
+				found = append(found, legacyNamespaceBroadcastTask{
+					broadcastID: broadcastID,
+					description: fmt.Sprintf(
+						"broadcast_id=%d(CreateCollectionV1,db=%d/%s,id=%d)",
+						broadcastID,
+						header.GetDbId(),
+						body.GetCollectionSchema().GetName(),
+						header.GetCollectionId(),
+					),
+				})
+			}
+		case message.MessageTypeRestoreSnapshotV2:
+			restoreMsg, err := message.AsMutableRestoreSnapshotMessageV2(msg)
+			if err != nil {
+				continue
+			}
+			body, err := restoreMsg.Body(ctx)
+			if err != nil {
+				continue
+			}
+			if body.GetCollection().GetCollectionSchema().GetEnableNamespace() {
+				collHeader := body.GetCollectionHeader()
+				found = append(found, legacyNamespaceBroadcastTask{
+					broadcastID: broadcastID,
+					description: fmt.Sprintf(
+						"broadcast_id=%d(RestoreSnapshotV2,db=%d/%s,id=%d)",
+						broadcastID,
+						collHeader.GetDbId(),
+						body.GetCollection().GetCollectionSchema().GetName(),
+						collHeader.GetCollectionId(),
+					),
+				})
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	slices.SortFunc(found, func(a, b legacyNamespaceBroadcastTask) int {
+		return cmp.Compare(a.broadcastID, b.broadcastID)
+	})
+	descriptions := make([]string, 0, len(found))
+	for _, entry := range found {
+		descriptions = append(descriptions, entry.description)
+	}
+	mlog.Error(ctx, "found pending legacy enable_namespace broadcast tasks during recovery",
+		mlog.Strings("tasks", descriptions))
+	return retry.Unrecoverable(merr.WrapErrServiceInternalMsg(
+		"collection namespace feature has been removed, found pending legacy enable_namespace=true broadcast tasks: [%s]; downgrade to the previous Milvus version to let these tasks finish, export data if needed, and drop these collections before upgrading",
+		strings.Join(descriptions, ", "),
+	))
 }
 
 // newBroadcastTaskManager creates a new broadcast task manager with recovery info.
