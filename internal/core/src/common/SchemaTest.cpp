@@ -449,6 +449,8 @@ TEST_F(SchemaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
     EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
+    EXPECT_FALSE(
+        schema->ShouldLoadField(FieldId(101), /*index_skips_raw=*/true));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
     schema->UpdateLoadFields({100});

@@ -380,8 +380,9 @@ class Schema {
     }
 
     bool
-    ShouldLoadField(FieldId field_id) {
-        return load_fields_.empty() || load_fields_.count(field_id) > 0;
+    ShouldLoadField(FieldId field_id, bool index_skips_raw = false) const {
+        return !index_skips_raw &&
+               (load_fields_.empty() || load_fields_.count(field_id) > 0);
     }
 
     std::vector<int64_t>

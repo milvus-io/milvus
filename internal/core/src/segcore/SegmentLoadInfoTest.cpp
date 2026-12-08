@@ -429,16 +429,19 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffWithManifestAndPartialFields) {
     auto* metric = index->add_index_params();
     metric->set_key("metric_type");
     metric->set_value("BM25");
-    auto unbuilt = SegmentLoadInfo(test_proto, schema_).GetLoadDiff();
-    ASSERT_EQ(unbuilt.column_groups_to_load.size(), 1);
-    EXPECT_EQ(unbuilt.column_groups_to_load.front().second,
-              std::vector<FieldId>{sparse});
+    SegmentLoadInfo unbuilt_segment(test_proto, schema_);
     index->add_index_file_paths("/idx/sparse");
-    auto indexed = SegmentLoadInfo(test_proto, schema_).GetLoadDiff();
+    test_proto.set_segmentid(101);
+    const auto indexed = SegmentLoadInfo(test_proto, schema_).GetLoadDiff();
     EXPECT_TRUE(indexed.column_groups_to_load.empty());
     ASSERT_EQ(indexed.column_groups_to_lazyload.size(), 1);
     EXPECT_EQ(indexed.column_groups_to_lazyload.front().second,
               (std::vector<FieldId>{FieldId(100), FieldId(104), sparse}));
+
+    const auto unbuilt = unbuilt_segment.GetLoadDiff();
+    ASSERT_EQ(unbuilt.column_groups_to_load.size(), 1);
+    EXPECT_EQ(unbuilt.column_groups_to_load.front().second,
+              std::vector<FieldId>{sparse});
 }
 
 TEST_F(SegmentLoadInfoTest, GetLoadDiffWithEmptyInfo) {

@@ -247,8 +247,9 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             // If this field doesn't exist in current, mark the column group for loading
             if (iter == cur_field_ids.end() || iter->second != i) {
                 const auto fid = FieldId(field_id);
-                if (new_info.schema_->ShouldLoadField(fid) &&
-                    !new_info.fields_skipping_raw_data_.count(fid)) {
+                if (new_info.schema_->ShouldLoadField(
+                        fid,
+                        new_info.fields_skipping_raw_data_.count(fid) != 0)) {
                     fields.emplace_back(field_id);
                 } else {
                     lazy_fields.emplace_back(field_id);
