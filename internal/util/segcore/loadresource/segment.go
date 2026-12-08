@@ -168,6 +168,115 @@ func artifactBytes(memory, encoded int64, expansion float64, mmap bool) uint64 {
 	return size
 }
 
+func adjustNoRawDataBinlogGroup(schemaHelper *typeutil.SchemaHelper, columnResolver *typeutil.StorageColumnResolver, fieldIDs []int64, numRows int64, rawSize uint64) ([]int64, uint64, bool) {
+	hasSourceDataField := false
+	nonSourceFieldIDs := make([]int64, 0, len(fieldIDs))
+	nonSourceFields := make([]*schemapb.FieldSchema, 0, len(fieldIDs))
+	for _, id := range fieldIDs {
+		if common.IsSystemField(id) {
+			continue
+		}
+		field, err := schemaHelper.GetFieldFromID(id)
+		if err != nil {
+			// Dropped fields are skipped consistently with the binlog loop below.
+			continue
+		}
+		// External refresh includes the computed PK in synthetic groups.
+		if field.GetIsPrimaryKey() && field.GetName() == common.VirtualPKFieldName {
+			continue
+		}
+		if columnResolver.IsSourceDataField(field) {
+			hasSourceDataField = true
+			continue
+		}
+		nonSourceFieldIDs = append(nonSourceFieldIDs, id)
+		nonSourceFields = append(nonSourceFields, field)
+	}
+	if !hasSourceDataField {
+		return fieldIDs, rawSize, false
+	}
+	if len(nonSourceFieldIDs) == 0 {
+		return nil, 0, true
+	}
+	// External refresh packs source columns and generated function-output columns
+	// into one synthetic binlog. Source columns are never loaded in no-raw-data
+	// mode, so charge only the generated non-source columns.
+	if numRows > 0 {
+		var perRowBytes uint64
+		estimatedAll := true
+		for _, field := range nonSourceFields {
+			size, err := typeutil.EstimateSizePerRecord(&schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{field},
+			})
+			if err != nil || size < 0 {
+				estimatedAll = false
+				break
+			}
+			perRowBytes += uint64(size)
+		}
+		if estimatedAll {
+			rows := uint64(numRows)
+			if perRowBytes == 0 {
+				return nonSourceFieldIDs, 0, false
+			}
+			if perRowBytes <= math.MaxUint64/rows {
+				if est := perRowBytes * rows; est < rawSize {
+					return nonSourceFieldIDs, est, false
+				}
+			}
+		}
+	}
+	return nonSourceFieldIDs, rawSize, false
+}
+
+func fieldBinlogNumRows(fieldBinlog *datapb.FieldBinlog, fallback int64) int64 {
+	var rows int64
+	for _, b := range fieldBinlog.GetBinlogs() {
+		rows += b.GetEntriesNum()
+	}
+	if rows > 0 {
+		return rows
+	}
+	return fallback
+}
+
+func adjustNoRawDataEstimateFields(helper *typeutil.SchemaHelper, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, fields []*datapb.FieldBinlog) []*datapb.FieldBinlog {
+	if !typeutil.IsExternalCollectionNoRawDataMode(schema) || len(fields) == 0 {
+		return fields
+	}
+	columnResolver := typeutil.NewStorageColumnResolver(schema)
+	adjusted := make([]*datapb.FieldBinlog, 0, len(fields))
+	for _, field := range fields {
+		fieldIDs := field.GetChildFields()
+		if len(fieldIDs) == 0 {
+			fieldIDs = []int64{field.GetFieldID()}
+		}
+		binlogSize := uint64(fieldBinlogMemorySize(field))
+		rows := fieldBinlogNumRows(field, loadInfo.GetNumOfRows())
+		nextIDs, nextSize, skip := adjustNoRawDataBinlogGroup(helper, columnResolver, fieldIDs, rows, binlogSize)
+		if skip {
+			// Original source columns are deferred in no-raw-data mode;
+			// retained indexes and generated columns keep their own budgets.
+			continue
+		}
+		if nextSize != binlogSize || len(nextIDs) != len(fieldIDs) {
+			memSize := int64(min(nextSize, uint64(math.MaxInt64)))
+			adjusted = append(adjusted, &datapb.FieldBinlog{
+				FieldID:     field.GetFieldID(),
+				ChildFields: nextIDs,
+				Binlogs: []*datapb.Binlog{{
+					EntriesNum: rows,
+					MemorySize: memSize,
+					LogSize:    memSize,
+				}},
+			})
+			continue
+		}
+		adjusted = append(adjusted, field)
+	}
+	return adjusted
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	options = options.normalized()
 	core, err := estimateCoreResources(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, runner)

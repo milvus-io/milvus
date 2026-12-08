@@ -1035,6 +1035,12 @@ func WrapErrTaskDuplicate(taskType string, msg ...string) error {
 	return err
 }
 
+// WrapErrIndexBuildFailedMsg creates a non-retriable ErrIndexBuildFailed (code 704)
+// with a formatted message for terminal index build failures.
+func WrapErrIndexBuildFailedMsg(format string, args ...any) error {
+	return wrapMsg(ErrIndexBuildFailed, format, args...)
+}
+
 // Node related
 func WrapErrNodeNotFound(id int64, msg ...string) error {
 	err := wrapFields(ErrNodeNotFound, value("node", id))

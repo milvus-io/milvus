@@ -89,6 +89,8 @@ AcquireSegmentReadLease(milvus::segcore::SegmentInterface* segment,
 // same segment, mirroring OrderedSegmentFields in search_result_export_c.cpp.
 struct RetrieveSegmentFields {
     SegmentInternalInterface* segment{nullptr};
+    std::shared_ptr<milvus::segcore::SegmentReadLease> read_lease;
+    std::shared_ptr<const milvus::segcore::SegmentReadSnapshot> snapshot;
     std::vector<int64_t> segment_offsets;
     std::vector<int64_t> result_positions;
     std::map<FieldId, std::unique_ptr<DataArray>> fields;
@@ -190,18 +192,19 @@ BuildRetrieveFieldsBatch(
 }
 
 void
-AddFieldEstimate(int64_t& estimated_size,
-                 SegmentInternalInterface* segment,
-                 const milvus::query::RetrievePlan* plan,
-                 int64_t row_count) {
-    auto row_size = segment->get_fields_avg_size(plan->field_ids_);
-    if (row_size > 0 &&
-        row_count >
-            (std::numeric_limits<int64_t>::max() - estimated_size) / row_size) {
+AddFieldEstimate(
+    int64_t& estimated_size,
+    SegmentInternalInterface* segment,
+    const milvus::query::RetrievePlan* plan,
+    int64_t row_count,
+    const std::shared_ptr<const milvus::segcore::SegmentReadSnapshot>&
+        snapshot = nullptr) {
+    auto row_size = segment->get_fields_avg_size(plan->field_ids_, snapshot);
+    if (!milvus::segcore::TryAddOutputSize(
+            row_size, row_count, estimated_size)) {
         ThrowInfo(milvus::InvalidParameter,
-                  "estimated query output size exceeds int64 range");
+                  "estimated query output size overflows the byte budget");
     }
-    estimated_size += row_size * row_count;
 }
 
 void
@@ -308,19 +311,23 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                     static_cast<SegmentInternalInterface*>(segments[seg_idx]);
             }
 
-            // Check the aggregate for all winning segments before reading any
-            // output fields. Reuse ordinary Retrieve's per-field statistics.
+            // Keep each sealed generation pinned from its size estimate
+            // through output materialization.
             int64_t estimated_size = 0;
-            for (const auto& [segment_index, selected] : segment_fields) {
-                if (selected.segment_offsets.empty()) {
-                    continue;
-                }
+            for (auto& [segment_index, selected] : segment_fields) {
                 milvus::futures::throwIfCancelled(cancel_token);
+                selected.read_lease =
+                    AcquireSegmentReadLease(selected.segment, cancel_token);
+                if (selected.read_lease) {
+                    selected.snapshot = selected.segment->CaptureReadSnapshot();
+                }
+
                 AddFieldEstimate(
                     estimated_size,
                     selected.segment,
                     plan,
-                    static_cast<int64_t>(selected.segment_offsets.size()));
+                    static_cast<int64_t>(selected.segment_offsets.size()),
+                    selected.snapshot);
             }
             CheckOutputSize(estimated_size, max_output_size);
 
@@ -331,14 +338,12 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
                     milvus::proto::common::LoadPriority::HIGH;
-                auto read_lease =
-                    AcquireSegmentReadLease(materialized.segment, cancel_token);
-                // Capture the request-scoped read snapshot once per segment so
-                // the per-field BulkSubscriptWithSnapshot calls reuse it
-                // instead of re-capturing the published state. Growing
-                // segments return a null snapshot and fall back to the virtual
-                // bulk_subscript.
-                auto snapshot = materialized.segment->CaptureReadSnapshot();
+                // Growing segments have no pinned generation and keep their
+                // capture on the materialization executor.
+                auto snapshot =
+                    materialized.read_lease
+                        ? materialized.snapshot
+                        : materialized.segment->CaptureReadSnapshot();
                 auto fetch_one = [&](FieldId field_id,
                                      milvus::OpContext* field_ctx) {
                     if (milvus::SystemProperty::Instance().IsSystem(field_id)) {

@@ -259,9 +259,9 @@ SegmentInternalInterface::SearchWithSnapshot(
     if (auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
         auto state = sealed->ToPublishedState(snapshot);
         AssertInfo(state != nullptr, "sealed search requires a read snapshot");
-        sealed->CheckSearchFromState(*state, plan);
+        sealed->CheckSearchFromState(*state, plan, filter_only);
     } else {
-        check_search(plan);
+        check_search(plan, filter_only);
     }
     query::ExecPlanNodeVisitor visitor(*this,
                                        timestamp,
@@ -313,6 +313,23 @@ GetResultRowCount(const RetrieveResult& retrieve_results) {
     }
     // Bitmap path with zero matches: no offsets, no field_data_.
     return 0;
+}
+
+bool
+TryAddOutputSize(int64_t average_size, int64_t row_count, int64_t& total_size) {
+    AssertInfo(average_size >= 0 && row_count >= 0 && total_size >= 0,
+               "invalid negative output size accounting (average_size={}, "
+               "row_count={}, total_size={})",
+               average_size,
+               row_count,
+               total_size);
+    if (row_count != 0 &&
+        average_size >
+            (std::numeric_limits<int64_t>::max() - total_size) / row_count) {
+        return false;
+    }
+    total_size += average_size * row_count;
+    return true;
 }
 
 std::unique_ptr<proto::segcore::RetrieveResults>
@@ -399,19 +416,32 @@ SegmentInternalInterface::RetrieveWithSnapshot(
         const auto* sealed =
             dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
         for (auto field_id : plan->field_ids_) {
+            int64_t average_size = 0;
             if (sealed) {
-                const auto estimate = sealed->EstimateFieldSize(field_id);
-                output_data_size += estimate.avg_bytes * result_rows;
+                auto pinned = ChunkedSegmentSealedImpl::ToPublishedState(
+                    retrieve_results.read_snapshot_);
+                const auto estimate =
+                    pinned
+                        ? ChunkedSegmentSealedImpl::EstimateFieldSizeFromState(
+                              *pinned, field_id)
+                        : sealed->EstimateFieldSize(field_id);
+                average_size = estimate.avg_bytes;
                 check_decoded_size |= estimate.requires_decoded_check;
             } else {
-                output_data_size += get_field_avg_size(field_id) * result_rows;
+                average_size = get_field_avg_size(field_id);
+            }
+            if (!TryAddOutputSize(
+                    average_size, result_rows, output_data_size)) {
+                ThrowInfo(RetrieveError,
+                          "query results exceed the limit size {}",
+                          limit_size);
             }
         }
     }
     if (output_data_size > limit_size) {
-        ThrowInfo(
-            RetrieveError,
-            fmt::format("query results exceed the limit size ", limit_size));
+        ThrowInfo(RetrieveError,
+                  "query results exceed the limit size {}",
+                  limit_size);
     }
 
     results->set_all_retrieve_count(retrieve_results.total_data_cnt_);
@@ -602,7 +632,7 @@ SegmentInternalInterface::FillOrderByResult(
         }
     }
 
-    auto fetch_one = [this, plan, &offset_data, topk_count](
+    auto fetch_one = [this, plan, &retrieveResult, &offset_data, topk_count](
                          FieldId field_id, milvus::OpContext* field_ctx) {
         if (SystemProperty::Instance().IsSystem(field_id)) {
             auto system_type =
@@ -626,24 +656,20 @@ SegmentInternalInterface::FillOrderByResult(
         }
 
         auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
-        std::unique_ptr<DataArray> col;
-        if (dynamic_field_id.has_value() &&
-            dynamic_field_id.value() == field_id &&
-            !plan->target_dynamic_fields_.empty()) {
-            col = bulk_subscript(field_ctx,
-                                 field_id,
-                                 offset_data.data(),
-                                 topk_count,
-                                 plan->target_dynamic_fields_);
-        } else if (!is_field_exist(field_id)) {
-            auto& field_meta = plan->schema_->operator[](field_id);
-            col = bulk_subscript_not_exist_field(
-                field_meta, offset_data.data(), topk_count);
-        } else {
-            col = bulk_subscript(
-                field_ctx, field_id, offset_data.data(), topk_count);
-        }
-        auto& field_meta = plan->schema_->operator[](field_id);
+        const auto* dynamic_fields =
+            dynamic_field_id == field_id &&
+                    !plan->target_dynamic_fields_.empty()
+                ? &plan->target_dynamic_fields_
+                : nullptr;
+        auto& field_meta = (*plan->schema_)[field_id];
+        auto col = BulkSubscriptWithSnapshot(this,
+                                             retrieveResult.read_snapshot_,
+                                             field_ctx,
+                                             field_id,
+                                             field_meta,
+                                             offset_data.data(),
+                                             topk_count,
+                                             dynamic_fields);
         if (field_meta.get_data_type() == DataType::ARRAY) {
             col->mutable_scalars()->mutable_array_data()->set_element_type(
                 proto::schema::DataType(field_meta.get_element_type()));
@@ -1049,11 +1075,17 @@ SegmentInternalInterface::get_real_count() const {
 
 int64_t
 SegmentInternalInterface::get_fields_avg_size(
-    const std::vector<FieldId>& field_ids) const {
+    const std::vector<FieldId>& field_ids,
+    const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
     std::shared_lock lock(mutex_);
     int64_t size = 0;
     for (auto field_id : field_ids) {
-        size += get_field_avg_size(field_id);
+        const auto average_size =
+            GetFieldAvgSizeWithSnapshot(*this, snapshot, field_id);
+        if (!TryAddOutputSize(average_size, 1, size)) {
+            ThrowInfo(InvalidParameter,
+                      "estimated field average output size overflows int64");
+        }
     }
     return size;
 }

@@ -204,6 +204,8 @@ milvus_storage	internal/core/src/segcore/SegmentGrowingImpl.h
 milvus_storage	internal/core/src/segcore/SegmentLoadInfo.cpp
 milvus_storage	internal/core/src/segcore/SegmentLoadInfo.h
 milvus_storage	internal/core/src/segcore/SegmentResourceEstimator.cpp
+milvus_storage	internal/core/src/segcore/SourceLocationMap.cpp
+milvus_storage	internal/core/src/segcore/SourceLocationMap.h
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncChunkReader.cpp
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncChunkReader.h
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncLoadPipeline.cpp

@@ -64,6 +64,45 @@ func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
 	require.Equal(t, []string{"legacy"}, info.IndexInfos[2].GetIndexFilePaths())
 }
 
+func TestNoRawDataFinalEstimateKeepsOnlyIndexAndGeneratedColumns(t *testing.T) {
+	paramtable.Init()
+	for _, mmap := range []bool{false, true} {
+		schema := &schemapb.CollectionSchema{
+			ExternalSource: "s3://bucket/source", ExternalSpec: `{"format":"parquet"}`,
+			Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "text", ExternalField: "text", DataType: schemapb.DataType_VarChar},
+				{FieldID: 102, Name: "vector", ExternalField: "vector", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+				{FieldID: 103, Name: "generated", DataType: schemapb.DataType_Int64, IsFunctionOutput: true},
+			},
+		}
+		indexOnlyInfo := &querypb.SegmentLoadInfo{
+			NumOfRows:  10,
+			IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 102, NumRows: 10, IndexSize: 512, IndexFilePaths: []string{"retained-index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}, {Key: common.MetricTypeKey, Value: "L2"}}}},
+		}
+		indexUsage, err := EstimateSegmentFinalResource(t.Context(), schema, indexOnlyInfo, SegmentFinalEstimateOptions{MmapScalarField: mmap, MmapVectorField: mmap}, nil)
+		require.NoError(t, err)
+		require.NotZero(t, indexUsage.MemoryBytes+indexUsage.DiskBytes)
+
+		info := proto.Clone(indexOnlyInfo).(*querypb.SegmentLoadInfo)
+		info.BinlogPaths = []*datapb.FieldBinlog{
+			{FieldID: 0, ChildFields: []int64{100, 101, 102}, Binlogs: []*datapb.Binlog{{MemorySize: 4000, LogSize: 4000, EntriesNum: 10}}},
+			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 300, LogSize: 300, EntriesNum: 10}}},
+		}
+		require.EqualValues(t, 430, EstimateBytesPerRow(schema, info))
+
+		usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{MmapScalarField: mmap, MmapVectorField: mmap}, nil)
+		require.NoError(t, err)
+		if mmap {
+			require.EqualValues(t, indexUsage.MemoryBytes, usage.MemoryBytes)
+			require.EqualValues(t, indexUsage.DiskBytes+300, usage.DiskBytes)
+		} else {
+			require.EqualValues(t, indexUsage.MemoryBytes+300, usage.MemoryBytes)
+			require.EqualValues(t, indexUsage.DiskBytes, usage.DiskBytes)
+		}
+	}
+}
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(-1))
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(0))
@@ -792,4 +831,104 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 	peak = 80
 	require.EqualValues(t, 83, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
 	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
+}
+
+func TestEstimateSegmentResourceDefersNoRawDataWithSystemFields(t *testing.T) {
+	paramtable.Init()
+
+	schema := &schemapb.CollectionSchema{
+		Name:           "test_no_raw_data_system_fields",
+		ExternalSource: "s3://bucket/source",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
+			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col"},
+		},
+	}
+	loadInfo := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		PartitionID:  2,
+		SegmentID:    3,
+		NumOfRows:    1000,
+		BinlogPaths: []*datapb.FieldBinlog{
+			{
+				FieldID:     0,
+				ChildFields: []int64{common.RowIDField, common.TimeStampField, 100, 101, 102},
+				Binlogs: []*datapb.Binlog{
+					{MemorySize: 4096000, LogSize: 4096000, EntriesNum: 1000},
+				},
+			},
+		},
+	}
+
+	finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Zero(t, finalUsage.MemoryBytes)
+	require.Zero(t, finalUsage.DiskBytes)
+
+	mmapFinalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{
+		MmapScalarField: true,
+		MmapVectorField: true,
+	}, nil)
+	require.NoError(t, err)
+	require.Zero(t, mmapFinalUsage.MemoryBytes)
+	require.Zero(t, mmapFinalUsage.DiskBytes)
+}
+
+func TestEstimateSegmentResourceMixedNoRawDataFunctionOutputBinlog(t *testing.T) {
+	paramtable.Init()
+
+	// Synthetic external binlog contains deferred raw Parquet columns, a dropped
+	// field ID (999), and a Milvus-generated function-output Int64 column (103).
+	// Only the generated column's size (1000 * 8 = 8000 bytes) should be charged,
+	// not the 4 MiB raw Parquet binlog size.
+	schema := &schemapb.CollectionSchema{
+		Name:           "test_no_raw_data_fn_output",
+		ExternalSource: "s3://bucket/source",
+		ExternalSpec:   `{"format":"parquet"}`,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
+			{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col"},
+			{FieldID: 103, Name: "gen_score", DataType: schemapb.DataType_Int64, IsFunctionOutput: true},
+		},
+	}
+	loadInfo := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		PartitionID:  2,
+		SegmentID:    3,
+		NumOfRows:    1000,
+		BinlogPaths: []*datapb.FieldBinlog{
+			{
+				FieldID:     0,
+				ChildFields: []int64{common.RowIDField, common.TimeStampField, 100, 101, 102, 103, 999},
+				Binlogs: []*datapb.Binlog{
+					{MemorySize: 4096000, LogSize: 4096000, EntriesNum: 1000},
+				},
+			},
+		},
+	}
+
+	finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(8000), finalUsage.MemoryBytes)
+	require.Zero(t, finalUsage.DiskBytes)
+
+	mmapFinalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{
+		MmapScalarField: true,
+	}, nil)
+	require.NoError(t, err)
+	require.Zero(t, mmapFinalUsage.MemoryBytes)
+	require.Equal(t, uint64(8000), mmapFinalUsage.DiskBytes)
 }

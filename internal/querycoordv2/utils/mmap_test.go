@@ -27,6 +27,25 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
+func TestApplyCollectionMmapSettingPreservesSourceLocation(t *testing.T) {
+	for _, value := range []string{"true", "false"} {
+		t.Run(value, func(t *testing.T) {
+			builtinParams := []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}}
+			schema := &schemapb.CollectionSchema{
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar, TypeParams: builtinParams},
+					{FieldID: 101, Name: "count", ExternalField: "count", DataType: schemapb.DataType_Int64},
+				},
+			}
+			setting := []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: value}}
+			ApplyCollectionMmapSetting(schema, setting)
+			require.Equal(t, builtinParams, schema.Fields[0].GetTypeParams())
+			require.Equal(t, setting, schema.Fields[1].GetTypeParams())
+		})
+	}
+}
+
 func TestApplyCollectionMmapSetting(t *testing.T) {
 	mmap := func(value string) []*commonpb.KeyValuePair {
 		if value == "" {
