@@ -161,11 +161,6 @@ class HybridScalarIndex : public ScalarIndex<T> {
     }
 
     bool
-    Reverse_Lookup(size_t offset, T& output) const override {
-        return internal_index_->Reverse_Lookup(offset, output);
-    }
-
-    bool
     SupportFastReverseLookup() const override {
         return internal_index_->SupportFastReverseLookup();
     }

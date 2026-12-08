@@ -1031,10 +1031,7 @@ TEST(test_chunk_segment, ScalarDirectReverseLookupWritesOutput) {
     const std::array<std::string, 5> values{
         "", "short", std::string(256, 'x'), "other", "last"};
     const int64_t offsets[] = {3, 1, 3, 0, 2, 4};
-    for (const auto& type : {index::ASCENDING_SORT,
-                             index::MARISA_TRIE,
-                             index::BITMAP_INDEX_TYPE,
-                             index::HYBRID_INDEX_TYPE}) {
+    for (const auto& type : {index::ASCENDING_SORT, index::MARISA_TRIE}) {
         SCOPED_TRACE(type);
         for (int mode : {0, 1, 2}) {
             SCOPED_TRACE(mode);
@@ -1069,6 +1066,38 @@ TEST(test_chunk_segment, ScalarDirectReverseLookupWritesOutput) {
                 }
             }
         }
+    }
+}
+
+TEST(test_chunk_segment, ScalarDirectReverseLookupUnsupportedIndexes) {
+    const std::array<std::string, 2> values{"first", "second"};
+    for (const auto& type :
+         {index::BITMAP_INDEX_TYPE, index::HYBRID_INDEX_TYPE}) {
+        SCOPED_TRACE(type);
+        auto info = MakeProjectScalarIndex(FieldId(101),
+                                           DataType::VARCHAR,
+                                           values.size(),
+                                           values.data(),
+                                           nullptr,
+                                           type);
+        auto pin = cachinglayer::SemiInlineGet(
+            info.cache_index->PinCells(nullptr, {0}));
+        auto* scalar = dynamic_cast<const index::ScalarIndex<std::string>*>(
+            pin->get_cell_of(0));
+        ASSERT_NE(scalar, nullptr);
+
+        std::string output = "unchanged";
+        try {
+            scalar->Reverse_Lookup(0, output);
+            FAIL() << "expected direct reverse lookup to be unsupported";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+        }
+        EXPECT_EQ(output, "unchanged");
+
+        auto legacy = scalar->Reverse_Lookup(0);
+        ASSERT_TRUE(legacy.has_value());
+        EXPECT_EQ(*legacy, values[0]);
     }
 }
 

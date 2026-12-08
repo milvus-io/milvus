@@ -122,9 +122,6 @@ class BitmapIndex : public ScalarIndex<T> {
     std::optional<T>
     Reverse_Lookup(size_t offset) const override;
 
-    bool
-    Reverse_Lookup(size_t offset, T& output) const override;
-
     int64_t
     Size() override {
         return Count();
@@ -382,10 +379,7 @@ class BitmapIndex : public ScalarIndex<T> {
     void
     BuildOffsetCache();
 
-    const T*
-    Reverse_Lookup_Ptr(size_t idx) const;
-
-    const T&
+    T
     Reverse_Lookup_InCache(size_t idx) const;
 
     void
