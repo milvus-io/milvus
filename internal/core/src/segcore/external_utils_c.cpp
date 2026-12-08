@@ -20,9 +20,13 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -153,37 +157,39 @@ SampleExternalSegmentFieldSizes(const char* manifest_path,
         auto cgs = ReadManifestColumnGroupsWithFFI(manifest_path, c_properties);
         auto mapping = ReadMilvusTableFieldIdMapping(*cgs);
 
-        // 3. Determine total rows from column group files
+        // Take uses global row offsets across file-local half-open ranges.
+        // Collect file boundaries from every column group, including slices
+        // whose first row in the underlying file has a nonzero offset.
+        std::set<int64_t> boundaries;
         int64_t total_rows = 0;
         for (const auto& cg : *cgs) {
-            for (const auto& f : cg->files) {
-                total_rows = std::max(total_rows, f.end_index);
+            int64_t rows = 0;
+            for (const auto& file : cg->files) {
+                if (file.start_index < 0 || file.end_index < file.start_index) {
+                    ThrowInfo(milvus::DataFormatBroken,
+                              "Invalid row range for external file {}",
+                              file.path);
+                }
+                const auto length = file.end_index - file.start_index;
+                if (length > 0) {
+                    boundaries.insert(rows);
+                    if (length > std::numeric_limits<int64_t>::max() - rows) {
+                        ThrowInfo(
+                            milvus::DataFormatBroken,
+                            "External column group row count overflows at {}",
+                            file.path);
+                    }
+                    rows += length;
+                }
             }
+            total_rows = std::max(total_rows, rows);
         }
-        int64_t actual =
-            std::min(static_cast<int64_t>(sample_rows), total_rows);
-        if (actual <= 0) {
+        if (total_rows == 0 || sample_rows <= 0) {
             return MakeCStatusError("no rows available for sampling");
         }
-
-        // 4. Create schemaless Reader (nullptr schema → types from file)
+        boundaries.insert(total_rows);
         auto reader = milvus_storage::api::Reader::create(
             cgs, nullptr, nullptr, properties);
-
-        // 5. Take sample rows [0, 1, ..., actual-1]
-        std::vector<int64_t> indices(actual);
-        std::iota(indices.begin(), indices.end(), 0);
-
-        auto result = reader->take(indices, 1);
-        if (!result.ok()) {
-            auto error = milvus_storage::ToSegcoreError(result.status());
-            return milvus::FailureCStatus(&error);
-        }
-        auto table = result.ValueOrDie();
-        auto num_rows = table->num_rows();
-        if (num_rows == 0) {
-            return MakeCStatusError("sample returned 0 rows");
-        }
 
         struct SampleField {
             milvus::FieldMeta field_meta;
@@ -191,6 +197,7 @@ SampleExternalSegmentFieldSizes(const char* manifest_path,
             std::string sample_name;
         };
         std::vector<SampleField> external_fields;
+        bool validate_all_files = false;
         if (collection_schema.proto_blob != nullptr &&
             collection_schema.proto_size > 0) {
             milvus::proto::schema::CollectionSchema schema;
@@ -245,6 +252,9 @@ SampleExternalSegmentFieldSizes(const char* manifest_path,
             // each projection contributes its own decoded memory footprint.
             for (const auto& parent : schema.struct_array_fields()) {
                 for (const auto& child : parent.fields()) {
+                    if (!is_milvus_table && !child.external_field().empty()) {
+                        validate_all_files = true;
+                    }
                     auto field_schema = child;
                     field_schema.set_nullable(child.nullable() ||
                                               parent.nullable());
@@ -304,52 +314,108 @@ SampleExternalSegmentFieldSizes(const char* manifest_path,
             out_size.avg_mem_bytes = avg_mem_bytes;
         };
 
-        std::vector<std::pair<std::string, int64_t>> sampled_sizes;
-        if (!external_fields.empty()) {
-            sampled_sizes.reserve(external_fields.size());
-            for (const auto& sample_field : external_fields) {
-                const auto& field_meta = sample_field.field_meta;
-                const auto& column_name = sample_field.column_name;
-                auto chunked = table->GetColumnByName(column_name);
-                if (chunked == nullptr) {
-                    return MakeCStatusError(
-                        fmt::format("Column '{}' not found in schema",
-                                    column_name)
-                            .c_str());
-                }
+        int64_t num_rows = 0;
+        std::map<std::string, int64_t> sampled_sizes;
+        auto accumulate = [&](const std::shared_ptr<arrow::Table>& table) {
+            num_rows += table->num_rows();
+            if (!external_fields.empty()) {
+                for (const auto& sample_field : external_fields) {
+                    const auto& field_meta = sample_field.field_meta;
+                    const auto& column_name = sample_field.column_name;
+                    auto chunked = table->GetColumnByName(column_name);
+                    if (chunked == nullptr) {
+                        ThrowInfo(milvus::DataFormatBroken,
+                                  "Column '{}' not found in schema",
+                                  column_name);
+                    }
 
-                int64_t col_bytes = 0;
-                for (int c = 0; c < chunked->num_chunks(); c++) {
-                    auto chunk = milvus::storage::NormalizeExternalArrow(
-                        chunked->chunk(c), field_meta, false, column_name);
-                    col_bytes += calcArrayDataSize(chunk->data());
+                    int64_t col_bytes = 0;
+                    for (int c = 0; c < chunked->num_chunks(); c++) {
+                        auto chunk = milvus::storage::NormalizeExternalArrow(
+                            chunked->chunk(c), field_meta, false, column_name);
+                        col_bytes += calcArrayDataSize(chunk->data());
+                    }
+                    sampled_sizes[sample_field.sample_name] += col_bytes;
                 }
-                sampled_sizes.emplace_back(sample_field.sample_name,
-                                           col_bytes / num_rows);
-            }
-        } else {
-            int num_cols = table->num_columns();
-            sampled_sizes.reserve(num_cols);
-            for (int i = 0; i < num_cols; i++) {
-                int64_t col_bytes = 0;
-                auto chunked = table->column(i);
-                for (int c = 0; c < chunked->num_chunks(); c++) {
-                    auto chunk = milvus::storage::CanonicalizeArrowVariants(
-                        chunked->chunk(c));
-                    col_bytes += calcArrayDataSize(chunk->data());
-                }
+            } else {
+                int num_cols = table->num_columns();
+                for (int i = 0; i < num_cols; i++) {
+                    int64_t col_bytes = 0;
+                    auto chunked = table->column(i);
+                    for (int c = 0; c < chunked->num_chunks(); c++) {
+                        auto chunk = milvus::storage::CanonicalizeArrowVariants(
+                            chunked->chunk(c));
+                        col_bytes += calcArrayDataSize(chunk->data());
+                    }
 
-                sampled_sizes.emplace_back(table->field(i)->name(),
-                                           col_bytes / num_rows);
+                    sampled_sizes[table->field(i)->name()] += col_bytes;
+                }
             }
+        };
+
+        const int64_t prefix = std::min<int64_t>(sample_rows, total_rows);
+        std::vector<int64_t> indices(prefix);
+        std::iota(indices.begin(), indices.end(), int64_t{0});
+        if (validate_all_files) {
+            indices.insert(indices.end(),
+                           boundaries.lower_bound(prefix),
+                           std::prev(boundaries.end()));
+        }
+        // Bound single-take materialization when a segment packs many files so
+        // wide vectors or Struct arrays do not spike peak memory with file count.
+        const size_t batch_size =
+            static_cast<size_t>(std::max<int64_t>(sample_rows, 64));
+        for (size_t offset = 0; offset < indices.size(); offset += batch_size) {
+            const auto batch_begin =
+                indices.begin() + static_cast<std::ptrdiff_t>(offset);
+            const auto batch_end =
+                indices.begin() + static_cast<std::ptrdiff_t>(std::min(
+                                      offset + batch_size, indices.size()));
+            auto result =
+                reader->take(std::vector<int64_t>(batch_begin, batch_end), 1);
+            if (result.ok()) {
+                accumulate(*result);
+            } else if (validate_all_files && boundaries.size() > 2 &&
+                       (result.status().IsInvalid() ||
+                        result.status().IsTypeError())) {
+                // Arrow cannot concatenate different physical Struct schemas.
+                // Project each file in this batch separately to distinguish an
+                // unrelated extra child from an absent or incompatible requested
+                // child.
+                auto first = batch_begin;
+                auto end = boundaries.upper_bound(*first);
+                while (first != batch_end && end != boundaries.end()) {
+                    auto last = std::lower_bound(first, batch_end, *end);
+                    if (first != last) {
+                        auto part =
+                            reader->take(std::vector<int64_t>(first, last), 1);
+                        if (!part.ok()) {
+                            auto error =
+                                milvus_storage::ToSegcoreError(part.status());
+                            return milvus::FailureCStatus(&error);
+                        }
+                        accumulate(*part);
+                    }
+                    first = last;
+                    if (first != batch_end) {
+                        end = boundaries.upper_bound(*first);
+                    }
+                }
+            } else {
+                auto error = milvus_storage::ToSegcoreError(result.status());
+                return milvus::FailureCStatus(&error);
+            }
+        }
+        if (num_rows == 0) {
+            return MakeCStatusError("sample returned 0 rows");
         }
 
         out->sizes = static_cast<CFieldMemSize*>(
             malloc(sizeof(CFieldMemSize) * sampled_sizes.size()));
         out->count = static_cast<int>(sampled_sizes.size());
-        for (size_t i = 0; i < sampled_sizes.size(); i++) {
-            fill_size(
-                out->sizes[i], sampled_sizes[i].first, sampled_sizes[i].second);
+        size_t i = 0;
+        for (const auto& [name, bytes] : sampled_sizes) {
+            fill_size(out->sizes[i++], name, bytes / num_rows);
         }
 
         LOG_INFO(

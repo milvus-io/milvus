@@ -1531,15 +1531,15 @@ ChunkedSegmentSealedImpl::CaptureLoadInfoSnapshot() const {
     return CapturePublishedState()->load_info;
 }
 
-std::shared_ptr<milvus_storage::api::ColumnGroups>
-ChunkedSegmentSealedImpl::GetCachedColumnGroupsForManifest(
+ManifestFieldMetadata
+ChunkedSegmentSealedImpl::GetCachedMetadataForManifest(
     const std::string& manifest_path) const {
     auto info = CaptureLoadInfoSnapshot();
     if (info == nullptr || !info->HasManifestPath() ||
         !::IsSameLoonManifestPath(info->GetManifestPath(), manifest_path)) {
-        return nullptr;
+        return {};
     }
-    return info->GetCachedColumnGroups();
+    return info->GetCachedManifestMetadata();
 }
 
 std::shared_ptr<const ChunkedSegmentSealedImpl::PublishedSegmentState>
@@ -9316,7 +9316,7 @@ ChunkedSegmentSealedImpl::Reopen(
     milvus::OpContext* op_ctx,
     const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
     SealedFieldLayoutPtr new_schema) {
-    Reopen(op_ctx, new_load_info, std::move(new_schema), nullptr);
+    Reopen(op_ctx, new_load_info, std::move(new_schema), {});
 }
 
 void
@@ -9324,7 +9324,7 @@ ChunkedSegmentSealedImpl::Reopen(
     milvus::OpContext* op_ctx,
     const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
     SealedFieldLayoutPtr new_schema,
-    std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+    ManifestFieldMetadata metadata) {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto current = CapturePublishedState();
@@ -9347,7 +9347,7 @@ ChunkedSegmentSealedImpl::Reopen(
         has_schema_update ? std::move(new_schema) : current_schema,
         *current->load_info,
         read_state_fork_,
-        std::move(groups));
+        std::move(metadata));
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
     SegmentLoadInfo current_mutable(*current->load_info);
     current_mutable.ResolveLegacyBinlogChildFields(current_schema, nullptr);
@@ -9894,13 +9894,12 @@ ChunkedSegmentSealedImpl::GetCommitTimestamp() const {
 void
 ChunkedSegmentSealedImpl::SetLoadInfo(
     proto::segcore::SegmentLoadInfo load_info) {
-    SetLoadInfo(std::move(load_info), nullptr);
+    SetLoadInfo(std::move(load_info), {});
 }
 
 void
-ChunkedSegmentSealedImpl::SetLoadInfo(
-    proto::segcore::SegmentLoadInfo load_info,
-    std::shared_ptr<milvus_storage::api::ColumnGroups> groups) {
+ChunkedSegmentSealedImpl::SetLoadInfo(proto::segcore::SegmentLoadInfo load_info,
+                                      ManifestFieldMetadata metadata) {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
     auto current = CapturePublishedState();
     auto schema_snapshot = current->fields;
@@ -9914,7 +9913,7 @@ ChunkedSegmentSealedImpl::SetLoadInfo(
     // pre-cancelled OpContext before any storage/manifest IO happens.
     auto published = std::make_shared<SegmentLoadInfo>(std::move(load_info),
                                                        schema_snapshot);
-    published->SetCachedColumnGroups(std::move(groups));
+    published->SetCachedManifestMetadata(std::move(metadata));
     PublishStateOnline(BuildNextPublishedState(
         current,
         MakeStateDelta(
@@ -11603,6 +11602,9 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         }
         has_vector_output =
             has_vector_output || IsVectorDataType(field_meta.get_data_type());
+        if (!snapshot->fields->HasManifestBinding(field_id)) {
+            return false;
+        }
         auto column_name = snapshot->fields->get_storage_column_name(field_id);
         if (snapshot->load_info && snapshot->load_info->HasManifestPath() &&
             !snapshot->load_info->HasManifestColumn(column_name)) {
@@ -11916,6 +11918,9 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         }
         has_vector_output =
             has_vector_output || IsVectorDataType(field_meta.get_data_type());
+        if (!snapshot->fields->HasManifestBinding(field_id)) {
+            return false;
+        }
         auto column_name = snapshot->fields->get_storage_column_name(field_id);
         if (snapshot->load_info && snapshot->load_info->HasManifestPath() &&
             !snapshot->load_info->HasManifestColumn(column_name)) {

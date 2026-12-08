@@ -17,9 +17,12 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +31,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/suite"
 
@@ -723,8 +727,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_SameFragmentsM
 	manifestColumns := mockey.Mock(packed.ManifestMissingColumns).Return([]string{"score"}, nil).Build()
 	defer manifestColumns.UnPatch()
 
-	mockAppend := mockey.Mock(packed.AppendSegmentManifestColumns).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, storageConfig *indexpb.StorageConfig) (string, error) {
+	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -766,6 +770,59 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_SameFragmentsM
 	s.Empty(task.GetKeptSegmentIDs())
 	s.Len(task.GetUpdatedSegments(), 1)
 	s.Equal(int64(10), task.GetUpdatedSegments()[0].GetID())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_RefreshStructBindings() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{{FilePath: filepath.Join(dir, "source"), RowCount: 5, EndRow: 5}}
+	parent := &schemapb.StructArrayFieldSchema{Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+	}}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	initial, err := packed.CreateSegmentManifestWithBasePathAndExtfs(ctx, filepath.Join(dir, "seg"), "parquet", []string{"source"}, fragments, cfg, packed.ExternalSpecContext{StructBindings: packed.BuildExternalStructBindings(schema)})
+	s.Require().NoError(err)
+	seg := &datapb.SegmentInfo{
+		ID: 10, ManifestPath: initial, SchemaVersion: 1, NumOfRows: 5, StorageVersion: storage.StorageV3,
+		Binlogs: buildFakeBinlogs(10, 5, 40, schema, "parquet"),
+	}
+	parent.Fields = append(parent.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64})
+	req := &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec}
+	task := s.newTask(ctx, req)
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	current := packed.SegmentFragments{seg.ID: fragments}
+
+	samplingErr := merr.WrapErrDataIntegrityMsg("source has no child b")
+	failure := mockey.Mock(packed.SampleExternalFieldSizes).Return(nil, samplingErr).Build()
+	_, err = task.organizeSegments(ctx, current, fragments)
+	failure.UnPatch()
+	s.Require().ErrorIs(err, samplingErr)
+	s.Empty(task.GetUpdatedSegments())
+	s.Equal(initial, seg.GetManifestPath())
+	s.Equal(int32(1), seg.GetSchemaVersion())
+
+	sample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"source[a]": 8, "source[b]": 16}, nil).Build()
+	defer sample.UnPatch()
+	_, err = task.organizeSegments(ctx, current, fragments)
+	s.Require().NoError(err)
+	s.Require().Len(task.GetUpdatedSegments(), 1)
+	updated := task.GetUpdatedSegments()[0]
+	_, version, err := packed.UnmarshalManifestPath(updated.GetManifestPath())
+	s.Require().NoError(err)
+	s.EqualValues(2, version, "failed sampling must leave the next revision available")
+	s.Equal(schema.GetVersion(), updated.GetSchemaVersion())
+	s.ElementsMatch([]int64{101, 102}, updated.GetBinlogs()[0].GetChildFields())
+	s.Equal(int64(120), updated.GetBinlogs()[0].GetBinlogs()[0].GetMemorySize())
+
+	// Recovery discards fake binlogs. The persisted bindings still suffice.
+	updated.Binlogs = nil
+	req.CurrentSegments = []*datapb.SegmentInfo{updated}
+	_, err = task.organizeSegments(ctx, current, fragments)
+	s.Require().NoError(err)
+	s.Empty(task.GetUpdatedSegments())
+	s.Equal([]int64{10}, task.GetKeptSegmentIDs())
+	s.Equal(1, sample.Times())
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_PatchedSegmentCountsFunctionOutputMemory() {
@@ -825,8 +882,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_PatchedSegment
 	manifestColumns := mockey.Mock(packed.ManifestMissingColumns).Return([]string{"score"}, nil).Build()
 	defer manifestColumns.UnPatch()
 
-	mockAppend := mockey.Mock(packed.AppendSegmentManifestColumns).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, storageConfig *indexpb.StorageConfig) (string, error) {
+	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -957,7 +1014,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestRebuildSegmentFakeBinlogs() {
 				estimate := mockey.Mock(estimateFunctionOutputBytesPerRow).Return(int64(0), tc.outputErr).Build()
 				defer estimate.UnPatch()
 			}
-			appendColumns := mockey.Mock(packed.AppendSegmentManifestColumns).Return("", nil).Build()
+			appendColumns := mockey.Mock(packed.PatchExternalSegmentManifest).Return("", nil).Build()
 			defer appendColumns.UnPatch()
 			if tc.cancelBefore {
 				cancel()
@@ -1070,14 +1127,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestMissingExternalColumnsManifestF
 				}).Build()
 			defer read.UnPatch()
 
-			missing, err := task.missingExternalColumns(seg)
+			missing, err := task.missingExternalColumns(context.Background(), seg)
 			if tc.readErr != nil {
 				s.ErrorIs(err, tc.readErr)
 				s.ErrorContains(err, "check external columns for segment 10")
 			} else {
 				s.NoError(err)
 			}
-			s.Equal(tc.want, missing)
+			s.Equal(tc.want, missing.missingPhysicalColumns)
 			s.Equal(tc.wantColumns, gotColumns)
 			if tc.wantColumns == "" {
 				s.Zero(read.Times())
@@ -4527,4 +4584,438 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_DeltaSnapshotC
 	s.Empty(task.GetKeptSegmentIDs())
 	s.Len(result, 1)
 	s.Equal(int64(2), result[0].GetID())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsChecksStructInLaterFile() {
+	ctx := s.T().Context()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	writeFile := func(file string, rows int, children ...string) packed.Fragment {
+		fields := make([]arrow.Field, 0, len(children))
+		for _, child := range children {
+			fields = append(fields, arrow.Field{Name: child, Type: arrow.PrimitiveTypes.Int64})
+		}
+		schema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.ListOf(arrow.StructOf(fields...))}}, nil)
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+		defer builder.Release()
+		list := builder.Field(0).(*array.ListBuilder)
+		items := list.ValueBuilder().(*array.StructBuilder)
+		for i := 0; i < rows; i++ {
+			list.Append(true)
+			items.Append(true)
+			for j := range children {
+				items.FieldBuilder(j).(*array.Int64Builder).Append(int64(i))
+			}
+		}
+		record := builder.NewRecord()
+		defer record.Release()
+		table := array.NewTableFromRecords(schema, []arrow.Record{record})
+		defer table.Release()
+		var buf bytes.Buffer
+		s.Require().NoError(pqarrow.WriteTable(table, &buf, 128, nil, pqarrow.DefaultWriterProps()))
+		s.Require().NoError(os.WriteFile(file, buf.Bytes(), 0o600))
+		return packed.Fragment{FilePath: file, EndRow: int64(rows), RowCount: int64(rows)}
+	}
+	first := writeFile(filepath.Join(dir, "first.parquet"), 120, "a", "b")
+	for _, tc := range []struct {
+		name         string
+		children     []string
+		missingChild bool
+		startRow     int64
+	}{
+		{name: "missing child", children: []string{"a"}, missingChild: true},
+		{name: "extra child and nonzero slice offset", children: []string{"a", "b", "c"}, startRow: 2},
+	} {
+		s.Run(tc.name, func() {
+			dir := s.T().TempDir()
+			second := writeFile(filepath.Join(dir, "second.parquet"), 10, tc.children...)
+			second.StartRow = tc.startRow
+			second.RowCount -= tc.startRow
+			fragments := []packed.Fragment{first, second}
+			rows := first.RowCount + second.RowCount
+			parent := &schemapb.StructArrayFieldSchema{FieldID: 100, Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			}}
+			schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+			base := filepath.Join(dir, "segment")
+			initial, err := packed.CreateSegmentManifestWithBasePathAndExtfs(ctx, base, "parquet", []string{"source"}, fragments, cfg, packed.ExternalSpecContext{StructBindings: packed.BuildExternalStructBindings(schema)})
+			s.Require().NoError(err)
+			seg := &datapb.SegmentInfo{
+				ID: 10, ManifestPath: initial, SchemaVersion: 1, NumOfRows: rows, StorageVersion: storage.StorageV3,
+				Binlogs: buildFakeBinlogs(10, rows, 8*rows, schema, "parquet"),
+			}
+			schema.Version++
+			parent.Fields = append(parent.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true})
+			task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+			task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+			_, err = task.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+
+			if tc.missingChild {
+				s.Require().ErrorContains(err, "child 'b' not found")
+				s.Empty(task.GetUpdatedSegments())
+				_, err = packed.GetManifestStats(packed.MarshalManifestPath(base, 2), cfg)
+				s.Error(err, "validating a binding must not create a revision on failure")
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Len(task.GetUpdatedSegments(), 1)
+			_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, task.GetUpdatedSegments()[0].ManifestPath, cfg, nil, packed.BuildExternalStructBindings(schema), packed.HasAddedExternalStructSubField(schema))
+			s.Require().NoError(err)
+			s.False(missing)
+		})
+	}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegmentsValidatesAllStructSegments() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	writeFile := func(file string, rows int, children ...string) packed.Fragment {
+		fields := make([]arrow.Field, 0, len(children))
+		for _, child := range children {
+			fields = append(fields, arrow.Field{Name: child, Type: arrow.PrimitiveTypes.Int64})
+		}
+		arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.ListOf(arrow.StructOf(fields...))}}, nil)
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer builder.Release()
+		list := builder.Field(0).(*array.ListBuilder)
+		items := list.ValueBuilder().(*array.StructBuilder)
+		for i := 0; i < rows; i++ {
+			list.Append(true)
+			items.Append(true)
+			for j := range children {
+				items.FieldBuilder(j).(*array.Int64Builder).Append(int64(i))
+			}
+		}
+		record := builder.NewRecord()
+		defer record.Release()
+		table := array.NewTableFromRecords(arrowSchema, []arrow.Record{record})
+		defer table.Release()
+		var buf bytes.Buffer
+		s.Require().NoError(pqarrow.WriteTable(table, &buf, 128, nil, pqarrow.DefaultWriterProps()))
+		s.Require().NoError(os.WriteFile(file, buf.Bytes(), 0o600))
+		return packed.Fragment{FilePath: file, EndRow: int64(rows), RowCount: int64(rows)}
+	}
+	// Two 10-row files with TargetRowsPerSegment=10 pack into two distinct segments.
+	// Segment 0 has both a and b; Segment 1 is missing b.
+	first := writeFile(filepath.Join(dir, "seg0.parquet"), 10, "a", "b")
+	second := writeFile(filepath.Join(dir, "seg1.parquet"), 10, "a")
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	orig := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetValue()
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, orig)
+	for _, samplePerSeg := range []bool{false, true} {
+		s.Run(fmt.Sprintf("samplePerSegment=%v", samplePerSeg), func() {
+			paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, fmt.Sprintf("%v", samplePerSeg))
+			req := &datapb.RefreshExternalCollectionTaskRequest{
+				CollectionID:         1,
+				PartitionID:          2,
+				Schema:               schema,
+				StorageConfig:        cfg,
+				ExternalSpec:         schema.ExternalSpec,
+				TargetRowsPerSegment: 10,
+				PreAllocatedSegmentIds: &datapb.IDRange{
+					Begin: 100,
+					End:   110,
+				},
+			}
+			task := s.newTask(ctx, req)
+			task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+			task.columns = []string{"source"}
+			task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+			task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+			segs, err := task.balanceFragmentsToSegments(ctx, []packed.Fragment{first, second})
+			s.Require().ErrorContains(err, "child 'b' not found")
+			s.Empty(segs)
+		})
+	}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsLegacyStructManifestAfterRestart() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{{FilePath: filepath.Join(dir, "source"), RowCount: 5, EndRow: 5}}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	// Legacy manifest: created without external.struct_bindings stat.
+	legacy, err := packed.CreateManifestForSegment(filepath.Join(dir, "legacy_seg"), []string{"source"}, "parquet", fragments, cfg)
+	s.Require().NoError(err)
+	// Binlogs == nil simulates DataCoord restart stripping V3 fake binlogs.
+	seg := &datapb.SegmentInfo{ID: 10, ManifestPath: legacy, SchemaVersion: 1, NumOfRows: 5, StorageVersion: storage.StorageV3}
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	failIfSampled := mockey.Mock(packed.SampleExternalFieldSizes).Return(nil, merr.WrapErrServiceInternalMsg("legacy no-op must not re-sample")).Build()
+	_, err = task.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+	failIfSampled.UnPatch()
+	s.Require().NoError(err)
+	s.Empty(task.GetUpdatedSegments(), "unchanged legacy manifest must not be rewritten after restart")
+	s.Equal([]int64{seg.ID}, task.GetKeptSegmentIDs())
+
+	// Adding a Struct sub-field (with __struct_sub_field_added__) must trigger validation and write bindings.
+	schema.Version = 2
+	parent.Fields = append(parent.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+	})
+	sample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"source[a]": 8, "source[b]": 16}, nil).Build()
+	defer sample.UnPatch()
+	task2 := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+	task2.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	_, err = task2.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+	s.Require().NoError(err)
+	s.Require().Len(task2.GetUpdatedSegments(), 1)
+	_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, task2.GetUpdatedSegments()[0].ManifestPath, cfg, nil, packed.BuildExternalStructBindings(schema), true)
+	s.Require().NoError(err)
+	s.False(missing)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsHealsMixedVersionStructSegmentWithChildFields() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{{FilePath: filepath.Join(dir, "source"), RowCount: 5, EndRow: 5}}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	// Simulate an older DataNode during rolling upgrade: it populated ChildFields
+	// with both 101 and 102 on the fake binlog, but wrote no external.struct_bindings.
+	manifest, err := packed.CreateManifestForSegment(filepath.Join(dir, "mixed_seg"), []string{"source"}, "parquet", fragments, cfg)
+	s.Require().NoError(err)
+	seg := &datapb.SegmentInfo{
+		ID:             11,
+		ManifestPath:   manifest,
+		SchemaVersion:  2,
+		NumOfRows:      5,
+		StorageVersion: storage.StorageV3,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID:     0,
+			ChildFields: []int64{101, 102},
+			Binlogs:     []*datapb.Binlog{{EntriesNum: 5}},
+		}},
+	}
+	sample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"source[a]": 8, "source[b]": 16}, nil).Build()
+	defer sample.UnPatch()
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		Schema:          schema,
+		CurrentSegments: []*datapb.SegmentInfo{seg},
+		StorageConfig:   cfg,
+		ExternalSpec:    schema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"source"}
+	// Calling buildCurrentSegmentFragments first checks bindings and missing
+	// physical columns in the same manifest open so organizeSegments does not
+	// reopen the manifest a second time.
+	currentFragments, err := task.buildCurrentSegmentFragments(ctx)
+	s.Require().NoError(err)
+	failSecondManifestOpen := mockey.Mock(packed.ManifestMissingColumnsAndStructBindings).
+		Return(nil, false, merr.WrapErrServiceInternalMsg("must not reopen manifest when pre-checked")).Build()
+	failMissingColsOpen := mockey.Mock(packed.ManifestMissingColumns).
+		Return(nil, merr.WrapErrServiceInternalMsg("must not reopen manifest for physical columns when pre-checked")).Build()
+	_, err = task.organizeSegments(ctx, currentFragments, fragments)
+	failMissingColsOpen.UnPatch()
+	failSecondManifestOpen.UnPatch()
+	s.Require().NoError(err)
+	s.Require().Len(task.GetUpdatedSegments(), 1, "segment with ChildFields but missing manifest bindings must be healed")
+	healedManifest := task.GetUpdatedSegments()[0].ManifestPath
+	_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, healedManifest, cfg, nil, packed.BuildExternalStructBindings(schema), true)
+	s.Require().NoError(err)
+	s.False(missing)
+
+	// After a DataCoord restart (Binlogs == nil strips ChildFields), a no-op
+	// refresh on the healed segment must still read the manifest only once.
+	restartedSeg := &datapb.SegmentInfo{
+		ID:             11,
+		ManifestPath:   healedManifest,
+		SchemaVersion:  2,
+		NumOfRows:      5,
+		StorageVersion: storage.StorageV3,
+	}
+	restartedTask := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		Schema:          schema,
+		CurrentSegments: []*datapb.SegmentInfo{restartedSeg},
+		StorageConfig:   cfg,
+		ExternalSpec:    schema.ExternalSpec,
+	})
+	restartedTask.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	restartedTask.columns = []string{"source"}
+	restartedFragments, err := restartedTask.buildCurrentSegmentFragments(ctx)
+	s.Require().NoError(err)
+	failSecondManifestOpen = mockey.Mock(packed.ManifestMissingColumnsAndStructBindings).
+		Return(nil, false, merr.WrapErrServiceInternalMsg("must not reopen manifest after restart")).Build()
+	failMissingColsOpen = mockey.Mock(packed.ManifestMissingColumns).
+		Return(nil, merr.WrapErrServiceInternalMsg("must not reopen manifest for physical columns after restart")).Build()
+	_, err = restartedTask.organizeSegments(ctx, restartedFragments, fragments)
+	failMissingColsOpen.UnPatch()
+	failSecondManifestOpen.UnPatch()
+	s.Require().NoError(err)
+	s.Empty(restartedTask.GetUpdatedSegments())
+	s.Equal([]int64{restartedSeg.ID}, restartedTask.GetKeptSegmentIDs())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegmentsStopsOnCancelBetweenStructSegments() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	req := &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:           1,
+		PartitionID:            2,
+		Schema:                 schema,
+		StorageConfig:          cfg,
+		ExternalSpec:           schema.ExternalSpec,
+		TargetRowsPerSegment:   10,
+		PreAllocatedSegmentIds: &datapb.IDRange{Begin: 100, End: 110},
+	}
+	task := s.newTask(ctx, req)
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"source"}
+	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+	task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+
+	sampleCalls := 0
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		string, int, int64, string, string, *schemapb.CollectionSchema, *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		sampleCalls++
+		cancel()
+		return map[string]int64{"source[a]": 8}, nil
+	}).Build()
+	defer mockSample.UnPatch()
+
+	f1 := packed.Fragment{FilePath: filepath.Join(dir, "f1.parquet"), EndRow: 10, RowCount: 10}
+	f2 := packed.Fragment{FilePath: filepath.Join(dir, "f2.parquet"), EndRow: 10, RowCount: 10}
+	segs, err := task.balanceFragmentsToSegments(ctx, []packed.Fragment{f1, f2})
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Empty(segs)
+	s.Equal(1, sampleCalls, "canceled refresh must stop before sampling subsequent Struct segments")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegmentsValidatesStructSegmentsConcurrently() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	newTask := func() *RefreshExternalCollectionTask {
+		req := &datapb.RefreshExternalCollectionTaskRequest{
+			CollectionID:           1,
+			PartitionID:            2,
+			Schema:                 schema,
+			StorageConfig:          cfg,
+			ExternalSpec:           schema.ExternalSpec,
+			TargetRowsPerSegment:   10,
+			PreAllocatedSegmentIds: &datapb.IDRange{Begin: 200, End: 220},
+		}
+		task := s.newTask(ctx, req)
+		task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+		task.columns = []string{"source"}
+		task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+		task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+		return task
+	}
+
+	fragments := []packed.Fragment{
+		{FilePath: filepath.Join(dir, "f1.parquet"), EndRow: 10, RowCount: 10},
+		{FilePath: filepath.Join(dir, "f2.parquet"), EndRow: 10, RowCount: 10},
+		{FilePath: filepath.Join(dir, "f3.parquet"), EndRow: 10, RowCount: 10},
+	}
+
+	var callIdx atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	bothEntered := make(chan struct{})
+	var closeOnce sync.Once
+	var rowsSeen sync.Map
+
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		mp string, rows int, _ int64, _, _ string, _ *schemapb.CollectionSchema, _ *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		idx := callIdx.Add(1)
+		rowsSeen.Store(idx, rows)
+		if idx == 1 {
+			return map[string]int64{"source[a]": 32}, nil
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= 2 {
+			closeOnce.Do(func() { close(bothEntered) })
+		}
+		<-bothEntered
+		inFlight.Add(-1)
+		return map[string]int64{"source[a]": 8}, nil
+	}).Build()
+
+	task := newTask()
+	segs, err := task.balanceFragmentsToSegments(ctx, fragments)
+	mockSample.UnPatch()
+	s.Require().NoError(err)
+	s.Require().Len(segs, 3)
+	s.GreaterOrEqual(maxInFlight.Load(), int32(2), "remaining Struct segments must be validated concurrently")
+	r2, _ := rowsSeen.Load(int32(2))
+	r3, _ := rowsSeen.Load(int32(3))
+	s.Equal(1, r2)
+	s.Equal(1, r3)
+	// With default samplePerSegment=false, segments 1..N reuse segment 0's average (32 * 10 = 320).
+	for _, seg := range segs {
+		s.Equal(int64(320), seg.GetBinlogs()[0].GetBinlogs()[0].GetMemorySize())
+	}
+
+	// Failure in one remaining worker must propagate the real validation error, not context.Canceled.
+	sentinelErr := merr.WrapErrDataIntegrityMsg("missing Struct child in segment 2")
+	var errCallIdx atomic.Int32
+	mockFail := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		string, int, int64, string, string, *schemapb.CollectionSchema, *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		if errCallIdx.Add(1) == 2 {
+			return nil, sentinelErr
+		}
+		return map[string]int64{"source[a]": 16}, nil
+	}).Build()
+	defer mockFail.UnPatch()
+
+	taskFail := newTask()
+	segs, err = taskFail.balanceFragmentsToSegments(ctx, fragments)
+	s.Require().ErrorIs(err, sentinelErr)
+	s.Empty(segs)
 }

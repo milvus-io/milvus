@@ -395,6 +395,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and

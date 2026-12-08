@@ -5665,6 +5665,243 @@ TEST_P(TestChunkSegmentStorageV2, DupPkAcrossChunkBoundaryRangeOps) {
     }
 }
 
+TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
+    auto fs = GetDefaultArrowFileSystem();
+    const auto path = UniqueManifestTestPath("ordinary_struct_reopen");
+    StorageV2TempDirGuard guard(fs, path);
+    ASSERT_TRUE(fs->CreateDir(path).ok());
+    proto::schema::CollectionSchema source;
+    source.set_external_source("s3://test-bucket/data");
+    source.set_external_spec(R"({"format":"parquet"})");
+    auto* pk = source.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name(VIRTUAL_PK_FIELD_NAME);
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+    auto* parent = source.add_struct_array_fields();
+    parent->set_name("items");
+    parent->set_external_field("physical");
+    parent->set_fieldid(200);
+    auto* first = parent->add_fields();
+    first->set_fieldid(201);
+    first->set_name("items[a]");
+    first->set_external_field("physical[a]");
+    first->set_data_type(proto::schema::DataType::Array);
+    first->set_element_type(proto::schema::DataType::Int64);
+    auto original_schema = Schema::ParseFrom(source);
+    auto* added = parent->add_fields();
+    added->CopyFrom(*first);
+    added->set_name("items[b]");
+    added->set_external_field("physical[b]");
+    added->set_fieldid(202);
+    added->set_element_nullable(true);
+    auto marker = added->add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto* added_vec = parent->add_fields();
+    added_vec->set_fieldid(203);
+    added_vec->set_name("items[vec]");
+    added_vec->set_external_field("physical[vec]");
+    added_vec->set_data_type(proto::schema::DataType::ArrayOfVector);
+    added_vec->set_element_type(proto::schema::DataType::FloatVector);
+    added_vec->set_element_nullable(true);
+    auto vec_dim = added_vec->add_type_params();
+    vec_dim->set_key("dim");
+    vec_dim->set_value("2");
+    auto vec_marker = added_vec->add_type_params();
+    vec_marker->set_key("__struct_sub_field_added__");
+    vec_marker->set_value("true");
+    source.set_version(2);
+    auto new_schema = Schema::ParseFrom(source);
+
+    auto write_group = [&](const std::vector<std::string>& names,
+                           bool include_vec) {
+        arrow::ArrayVector values;
+        std::vector<std::string> field_names = names;
+        for (size_t i = 0; i < names.size(); ++i) {
+            arrow::Int64Builder builder;
+            EXPECT_TRUE(builder.Append(11 + i).ok());
+            values.push_back(builder.Finish().ValueOrDie());
+        }
+        if (include_vec) {
+            field_names.push_back("vec");
+            arrow::FixedSizeBinaryBuilder vec_builder(
+                arrow::fixed_size_binary(2 * sizeof(float)));
+            const float vec[2] = {1.5f, 2.5f};
+            EXPECT_TRUE(
+                vec_builder.Append(reinterpret_cast<const uint8_t*>(vec)).ok());
+            values.push_back(vec_builder.Finish().ValueOrDie());
+        }
+        auto items = arrow::StructArray::Make(values, field_names).ValueOrDie();
+        auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("physical", items->type())}), {items});
+        const auto file = path + "/" + field_names.back() +
+                          (include_vec ? "_v" : "") + ".parquet";
+        auto sink = fs->OpenOutputStream(file).ValueOrDie();
+        EXPECT_TRUE(parquet::arrow::WriteTable(
+                        *table, arrow::default_memory_pool(), sink, 1)
+                        .ok());
+        EXPECT_TRUE(sink->Close().ok());
+        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+        group->format = "parquet";
+        group->columns = {"physical"};
+        milvus_storage::api::ColumnGroupFile fragment;
+        fragment.path = file;
+        fragment.start_index = 0;
+        fragment.end_index = 1;
+        group->files.push_back(fragment);
+        return group;
+    };
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs, path)
+                   .ValueOrDie();
+    txn->AddColumnGroup(write_group({"a"}, false));
+    const auto initial = txn->Commit().ValueOrDie();
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3198);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_num_of_rows(1);
+    info.set_storageversion(STORAGE_V3);
+    auto manifest_path = [&](int64_t version) {
+        return nlohmann::json({{"base_path", path}, {"ver", version}}).dump();
+    };
+    info.set_manifest_path(manifest_path(initial));
+    ChunkedSegmentSealedImpl segment(
+        original_schema, nullptr, SegcoreConfig::default_config(), 3198);
+    segment.SetLoadInfo(info);
+    milvus::tracer::TraceContext trace_ctx;
+    segment.Load(trace_ctx, nullptr);
+    segment.Reopen(new_schema);
+    ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
+    ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
+    ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto expect_child = [&](int64_t id, int64_t expected) {
+        int64_t offset = 0;
+        auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
+        const auto& rows = result->scalars().array_data();
+        ASSERT_EQ(rows.data_size(), 1);
+        const auto& values = rows.data(0).long_data();
+        ASSERT_EQ(values.data_size(), 1);
+        EXPECT_EQ(values.data(0), expected);
+    };
+    expect_child(201, 11);
+
+    auto props =
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    storage::FieldDataMeta meta{1, 1, 3198, 202, *added};
+    storage::FieldDataMeta vec_meta{1, 1, 3198, 203, *added_vec};
+    try {
+        storage::VisitFieldDataFromManifest(
+            info.manifest_path(),
+            props,
+            meta,
+            DataType::ARRAY,
+            1,
+            DataType::INT64,
+            std::nullopt,
+            [](FieldDataPtr) { return storage::VisitControl::Continue; });
+        FAIL() << "indexed an unbound Struct child";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), FieldNotLoaded);
+    }
+    try {
+        storage::VisitFieldDataFromManifest(
+            info.manifest_path(),
+            props,
+            vec_meta,
+            DataType::VECTOR_ARRAY,
+            2,
+            DataType::VECTOR_FLOAT,
+            std::nullopt,
+            [](FieldDataPtr) { return storage::VisitControl::Continue; });
+        FAIL() << "indexed an unbound Struct vector child";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), FieldNotLoaded);
+    }
+    txn = milvus_storage::api::transaction::Transaction::Open(fs, path, initial)
+              .ValueOrDie();
+    txn->DropColumn("physical");
+    txn->AddColumnGroup(write_group({"a", "b"}, true));
+    milvus_storage::api::Statistics bindings;
+    bindings.metadata = {{"201", "physical[a]"},
+                         {"202", "physical[b]"},
+                         {"203", "physical[vec]"}};
+    txn->UpdateStat(kExternalStructBindingsStatKey, bindings);
+    auto next = txn->Commit().ValueOrDie();
+    ASSERT_EQ(next, initial + 1);
+    info.set_manifest_path(manifest_path(next));
+    OpContext ctx;
+    segment.Reopen(&ctx, info);
+    EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    expect_child(201, 11);
+    expect_child(202, 12);
+
+    // After refresh, added ARRAY child 202 passes the manifest binding gate
+    // (no longer FieldNotLoaded) and reaches the existing native-list ARRAY
+    // index guard, while original ARRAY child 201 and added VECTOR_ARRAY child
+    // 203 both complete VisitFieldDataFromManifest with exact values.
+    try {
+        storage::VisitFieldDataFromManifest(
+            info.manifest_path(),
+            props,
+            meta,
+            DataType::ARRAY,
+            1,
+            DataType::INT64,
+            std::nullopt,
+            [](FieldDataPtr) { return storage::VisitControl::Continue; });
+        FAIL() << "expected native-list ARRAY index guard";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), NotImplemented);
+    }
+
+    storage::FieldDataMeta orig_meta{1, 1, 3198, 201, *first};
+    int64_t visited_orig = 0;
+    auto orig_outcome = storage::VisitFieldDataFromManifest(
+        info.manifest_path(),
+        props,
+        orig_meta,
+        DataType::ARRAY,
+        1,
+        DataType::INT64,
+        std::nullopt,
+        [&](FieldDataPtr data) {
+            EXPECT_EQ(data->get_num_rows(), 1);
+            const auto* arr =
+                static_cast<const milvus::Array*>(data->RawValue(0));
+            EXPECT_EQ(arr->length(), 1);
+            const auto proto_arr = arr->output_data();
+            EXPECT_EQ(proto_arr.long_data().data_size(), 1);
+            visited_orig = proto_arr.long_data().data(0);
+            return storage::VisitControl::Continue;
+        });
+    EXPECT_EQ(orig_outcome, storage::VisitOutcome::Exhausted);
+    EXPECT_EQ(visited_orig, 11);
+
+    std::vector<float> visited_vec;
+    auto vec_outcome = storage::VisitFieldDataFromManifest(
+        info.manifest_path(),
+        props,
+        vec_meta,
+        DataType::VECTOR_ARRAY,
+        2,
+        DataType::VECTOR_FLOAT,
+        std::nullopt,
+        [&](FieldDataPtr data) {
+            EXPECT_EQ(data->get_num_rows(), 1);
+            const auto* vec_arr =
+                static_cast<const milvus::VectorArray*>(data->RawValue(0));
+            EXPECT_EQ(vec_arr->length(), 1);
+            const auto proto_vec = vec_arr->output_data();
+            visited_vec.assign(proto_vec.float_vector().data().begin(),
+                               proto_vec.float_vector().data().end());
+            return storage::VisitControl::Continue;
+        });
+    EXPECT_EQ(vec_outcome, storage::VisitOutcome::Exhausted);
+    EXPECT_EQ(visited_vec, (std::vector<float>{1.5f, 2.5f}));
+}
+
 TEST(LazyManifest, EmptyExternalStructViewDoesNotRegisterChildren) {
     milvus::proto::schema::CollectionSchema source;
     source.set_external_source("s3://bucket/path");
