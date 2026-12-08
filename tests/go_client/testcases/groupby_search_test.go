@@ -113,8 +113,10 @@ func TestSearchGroupByFloatDefault(t *testing.T) {
 			common.DefaultInt16FieldName, common.DefaultInt32FieldName, common.DefaultVarcharFieldName, common.DefaultBoolFieldName,
 		}
 		for _, groupByField := range supportedGroupByFields {
-			resGroupBy, _ := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
+			resGroupBy, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
 				WithGroupByField(groupByField).WithOutputFields(common.DefaultInt64FieldName, groupByField))
+			common.CheckErr(t, err, true)
+			require.Len(t, resGroupBy, common.DefaultNq)
 
 			// verify each topK entity is the top1 of the whole group
 			hitsNum := 0
@@ -131,8 +133,10 @@ func TestSearchGroupByFloatDefault(t *testing.T) {
 					}
 
 					// 	search filter with groupByValue is the top1
-					resFilter, _ := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
+					resFilter, err := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
 						WithGroupByField(groupByField).WithFilter(expr).WithOutputFields(common.DefaultInt64FieldName, groupByField))
+					common.CheckErr(t, err, true)
+					require.NotEmpty(t, resFilter)
 
 					filterTop1Pk, _ := resFilter[0].IDs.GetAsInt64(0)
 					if filterTop1Pk == pkValue {
@@ -184,8 +188,10 @@ func TestSearchGroupByFloatDefaultCosine(t *testing.T) {
 			common.DefaultInt16FieldName, common.DefaultInt32FieldName, common.DefaultBoolFieldName,
 		}
 		for _, groupByField := range supportedGroupByFields {
-			resGroupBy, _ := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
+			resGroupBy, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
 				WithGroupByField(groupByField).WithOutputFields(common.DefaultInt64FieldName, groupByField))
+			common.CheckErr(t, err, true)
+			require.Len(t, resGroupBy, common.DefaultNq)
 
 			// verify each topK entity is the top1 of the whole group
 			hitsNum := 0
@@ -197,8 +203,10 @@ func TestSearchGroupByFloatDefaultCosine(t *testing.T) {
 					expr := fmt.Sprintf("%s == %v", groupByField, groupByValue)
 
 					// 	search filter with groupByValue is the top1
-					resFilter, _ := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
+					resFilter, err := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec[:1]).WithANNSField(common.DefaultFloatVecFieldName).
 						WithGroupByField(groupByField).WithFilter(expr).WithOutputFields(common.DefaultInt64FieldName, groupByField))
+					common.CheckErr(t, err, true)
+					require.NotEmpty(t, resFilter)
 
 					filterTop1Pk, _ := resFilter[0].IDs.GetAsInt64(0)
 					if filterTop1Pk == pkValue {
@@ -248,8 +256,10 @@ func TestGroupBySearchSparseVector(t *testing.T) {
 		// groupBy search
 		queryVec := hp.GenSearchVectors(common.DefaultNq, common.DefaultDim, entity.FieldTypeSparseVector)
 
-		resGroupBy, _ := mc.Search(ctx, client.NewSearchOption(schema.CollectionName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultSparseVecFieldName).
+		resGroupBy, err := mc.Search(ctx, client.NewSearchOption(schema.CollectionName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultSparseVecFieldName).
 			WithGroupByField(common.DefaultVarcharFieldName).WithOutputFields(common.DefaultInt64FieldName, common.DefaultVarcharFieldName))
+		common.CheckErr(t, err, true)
+		require.Len(t, resGroupBy, common.DefaultNq)
 
 		// verify each topK entity is the top1 of the whole group
 		hitsNum := 0
@@ -261,11 +271,13 @@ func TestGroupBySearchSparseVector(t *testing.T) {
 					pkValue, _ := resGroupBy[i].IDs.GetAsInt64(j)
 					expr := fmt.Sprintf("%s == '%v' ", common.DefaultVarcharFieldName, groupByValue)
 					// 	search filter with groupByValue is the top1
-					resFilter, _ := mc.Search(ctx, client.NewSearchOption(schema.CollectionName, 1, []entity.Vector{queryVec[i]}).
+					resFilter, err := mc.Search(ctx, client.NewSearchOption(schema.CollectionName, 1, []entity.Vector{queryVec[i]}).
 						WithANNSField(common.DefaultSparseVecFieldName).
 						WithGroupByField(common.DefaultVarcharFieldName).
 						WithFilter(expr).
 						WithOutputFields(common.DefaultInt64FieldName, common.DefaultVarcharFieldName))
+					common.CheckErr(t, err, true)
+					require.NotEmpty(t, resFilter)
 
 					filterTop1Pk, _ := resFilter[0].IDs.GetAsInt64(0)
 					log.Printf("Search top1 with %s: groupByValue: %v, pkValue: %d. The returned pk by filter search is: %d",
@@ -377,8 +389,10 @@ func TestSearchGroupByFloatGrowing(t *testing.T) {
 		hitsNum := 0
 		total := 0
 		for _, groupByField := range supportedGroupByFields {
-			resGroupBy, _ := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
+			resGroupBy, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
 				WithOutputFields(common.DefaultInt64FieldName, groupByField).WithGroupByField(groupByField).WithConsistencyLevel(entity.ClStrong))
+			common.CheckErr(t, err, true)
+			require.Len(t, resGroupBy, common.DefaultNq)
 
 			// verify each topK entity is the top1 in the group
 			for i := 0; i < common.DefaultNq; i++ {
@@ -391,8 +405,10 @@ func TestSearchGroupByFloatGrowing(t *testing.T) {
 					} else {
 						expr = fmt.Sprintf("%s == %v", groupByField, groupByValue)
 					}
-					resFilter, _ := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
+					resFilter, err := mc.Search(ctx, client.NewSearchOption(collName, 1, queryVec).WithANNSField(common.DefaultFloatVecFieldName).
 						WithOutputFields(common.DefaultInt64FieldName, groupByField).WithGroupByField(groupByField).WithFilter(expr).WithConsistencyLevel(entity.ClStrong))
+					common.CheckErr(t, err, true)
+					require.NotEmpty(t, resFilter)
 
 					// search filter with groupByValue is the top1
 					filterTop1Pk, _ := resFilter[0].IDs.GetAsInt64(0)
@@ -435,14 +451,17 @@ func TestSearchGroupByPagination(t *testing.T) {
 	offset := 10
 
 	// search pagination & groupBy
-	resGroupByPagination, _ := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithGroupByField(common.DefaultVarcharFieldName).WithOffset(offset).
+	resGroupByPagination, err := mc.Search(ctx, client.NewSearchOption(collName, common.DefaultLimit, queryVec).WithGroupByField(common.DefaultVarcharFieldName).WithOffset(offset).
 		WithOutputFields(common.DefaultInt64FieldName, common.DefaultVarcharFieldName).WithANNSField(common.DefaultFloatVecFieldName))
+	common.CheckErr(t, err, true)
 
 	common.CheckSearchResult(t, resGroupByPagination, common.DefaultNq, common.DefaultLimit)
 
 	// search limit=origin limit + offset
-	resGroupByDefault, _ := mc.Search(ctx, client.NewSearchOption(collName, offset+common.DefaultLimit, queryVec).WithGroupByField(common.DefaultVarcharFieldName).
+	resGroupByDefault, err := mc.Search(ctx, client.NewSearchOption(collName, offset+common.DefaultLimit, queryVec).WithGroupByField(common.DefaultVarcharFieldName).
 		WithOutputFields(common.DefaultInt64FieldName, common.DefaultVarcharFieldName).WithANNSField(common.DefaultFloatVecFieldName))
+	common.CheckErr(t, err, true)
+	common.CheckSearchResult(t, resGroupByDefault, common.DefaultNq, offset+common.DefaultLimit)
 
 	for i := 0; i < common.DefaultNq; i++ {
 		require.Equal(t, resGroupByDefault[i].IDs.(*column.ColumnInt64).Data()[10:], resGroupByPagination[i].IDs.(*column.ColumnInt64).Data())
