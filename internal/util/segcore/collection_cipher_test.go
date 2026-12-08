@@ -2,7 +2,10 @@ package segcore
 
 import (
 	"encoding/base64"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -76,11 +79,13 @@ func TestCollectionCipherContextCreationFailure(t *testing.T) {
 				require.Nil(t, collection)
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 				require.Zero(t, register.Times())
+				requireNoCipherEntry(t, collectionID)
 				lookup.Return(&indexcgopb.StoragePluginContext{EncryptionKey: "binary-key-in-base64"}, nil)
 				collection, err = CreateCCollection(request)
 				require.Nil(t, collection)
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 				require.Zero(t, release.Times())
+				requireNoCipherEntry(t, collectionID)
 				register.Return(nil)
 				collection, err = CreateCCollection(request)
 				require.NoError(t, err)
@@ -92,26 +97,247 @@ func TestCollectionCipherContextCreationFailure(t *testing.T) {
 }
 
 func TestCollectionCipherContextWaitsForNativeInitialization(t *testing.T) {
-	mockey.PatchConvey("native initialization must finish before acquiring cipher ownership", t, func() {
-		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(nil, nil).Build()
-		request := cipherCollectionRequest(991903, false)
-		request.Schema.Name = string([]byte{0xff})
-		collection, err := CreateCCollection(request)
-		require.Error(t, err, "invalid schema cannot create a native collection")
-		require.Nil(t, collection)
-		require.Zero(t, lookup.Times())
-		request.Schema.Name = "cipher-initialization-failure"
-		request.IndexMeta.IndexMetas = []*segcorepb.FieldIndexMeta{{IndexName: string([]byte{0xff})}}
-		collection, err = CreateCCollection(request)
-		require.Error(t, err, "invalid index metadata cannot acquire cipher ownership")
-		require.Nil(t, collection)
-		require.Zero(t, lookup.Times())
-		request.IndexMeta.IndexMetas = nil
-		unavailable := merr.WrapErrServiceUnavailableMsg("native schema initialization failed")
-		mockey.Mock((*CCollection).UpdateSchema).Return(unavailable).Build()
-		collection, err = CreateCCollection(request)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		require.Nil(t, collection)
-		require.Zero(t, lookup.Times(), "native rollback must not acquire a plugin-context reference")
+	for _, shared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "growing", true: "shared"}[shared], func(t *testing.T) {
+			mockey.PatchConvey("native initialization must finish before acquiring cipher ownership", t, func() {
+				lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(nil, nil).Build()
+				request := cipherCollectionRequest(991903, shared)
+				request.Schema.Name = string([]byte{0xff})
+				collection, err := CreateCCollection(request)
+				require.Error(t, err, "invalid schema cannot create a native collection")
+				require.Nil(t, collection)
+				require.Zero(t, lookup.Times())
+				request.Schema.Name = "cipher-initialization-failure"
+				request.IndexMeta.IndexMetas = []*segcorepb.FieldIndexMeta{{IndexName: string([]byte{0xff})}}
+				collection, err = CreateCCollection(request)
+				require.Error(t, err, "invalid index metadata cannot acquire cipher ownership")
+				require.Nil(t, collection)
+				require.Zero(t, lookup.Times())
+				request.IndexMeta.IndexMetas = nil
+				unavailable := merr.WrapErrServiceUnavailableMsg("native schema initialization failed")
+				mockey.Mock((*CCollection).UpdateSchema).Return(unavailable).Build()
+				collection, err = CreateCCollection(request)
+				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+				require.Nil(t, collection)
+				require.Zero(t, lookup.Times(), "native rollback must not acquire a plugin-context reference")
+				readCollectionSchemas.Lock()
+				defer readCollectionSchemas.Unlock()
+				require.NotContains(t, readCollectionSchemas.entries, sharedSchemaKey{request.CollectionID, request.Schema.Version})
+			})
+		})
+	}
+}
+
+const cipherTestTimeout = 5 * time.Second
+
+// A gate blocks only the first matching plugin call. Later calls stay observable.
+type cipherTestGate struct {
+	entered chan struct{}
+	resume  chan struct{}
+	first   atomic.Bool
+	open    func()
+	workers sync.WaitGroup
+}
+
+func newCipherTestGate() *cipherTestGate {
+	g := &cipherTestGate{entered: make(chan struct{}), resume: make(chan struct{})}
+	g.open = sync.OnceFunc(func() { close(g.resume) })
+	return g
+}
+
+func (g *cipherTestGate) blockFirst() bool {
+	if !g.first.CompareAndSwap(false, true) {
+		return false
+	}
+	close(g.entered)
+	<-g.resume
+	return true
+}
+
+// Drain outstanding calls before PatchConvey removes its mocks, even on failure.
+func (g *cipherTestGate) finish() {
+	g.open()
+	g.workers.Wait()
+}
+
+func awaitCipherTest[T any](t *testing.T, result <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-result:
+		return value
+	case <-time.After(cipherTestTimeout):
+		t.Fatal("timed out waiting for cipher operation")
+		var zero T
+		return zero
+	}
+}
+
+type cipherCreateResult struct {
+	collection *CCollection
+	err        error
+}
+
+func (g *cipherTestGate) create(req *CreateCCollectionRequest) <-chan cipherCreateResult {
+	result := make(chan cipherCreateResult, 1)
+	g.workers.Go(func() {
+		collection, err := CreateCCollection(req)
+		result <- cipherCreateResult{collection, err}
+	})
+	return result
+}
+
+func requireNoCipherEntry(t *testing.T, id int64) {
+	t.Helper()
+	collectionCipherContexts.Lock()
+	defer collectionCipherContexts.Unlock()
+	require.NotContains(t, collectionCipherContexts.entries, hookutil.EZ{EzID: 19, CollectionID: id})
+}
+
+func requireCipherWaiter(t *testing.T, id int64, result <-chan cipherCreateResult) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !collectionCipherContexts.TryLock() {
+			return false
+		}
+		defer collectionCipherContexts.Unlock()
+		entry := collectionCipherContexts.entries[hookutil.EZ{EzID: 19, CollectionID: id}]
+		return entry != nil && entry.waiters == 2
+	}, cipherTestTimeout, time.Millisecond, "both operations must pin the same entry")
+	select {
+	case <-result:
+		t.Fatal("same-EZ consumer returned while the native operation was blocked")
+	default:
+	}
+}
+
+func TestCollectionCipherBlockedLookupAllowsOtherCollections(t *testing.T) {
+	mockey.PatchConvey("a cold shared binding can wait for a key independently", t, func() {
+		const id = int64(991904)
+		gate := newCipherTestGate()
+		mockey.Mock(hookutil.GetCollectionPluginContext).To(func(_ []*commonpb.KeyValuePair, collectionID int64) (*indexcgopb.StoragePluginContext, error) {
+			if collectionID == id {
+				gate.blockFirst()
+			}
+			return &indexcgopb.StoragePluginContext{EncryptionKey: "key"}, nil
+		}).Build()
+		mockey.Mock(PutOrRefPluginContext).Return(nil).Build()
+		mockey.Mock(UnRefPluginContext).Return(nil).Build()
+
+		cached := cipherCollectionRequest(id+1, true)
+		cached.Schema.Properties[0].Value = "20"
+		existing, err := CreateCCollection(cached)
+		require.NoError(t, err)
+		defer existing.Release()
+		defer gate.finish()
+
+		blocked := gate.create(cipherCollectionRequest(id, true))
+		awaitCipherTest(t, gate.entered)
+		plaintext := cipherCollectionRequest(id+2, true)
+		plaintext.Schema.Properties = nil
+		other := cipherCollectionRequest(id+3, false)
+		sharedOther := cipherCollectionRequest(id+3, true)
+		other.Schema.Properties[0].Value = "21"
+		sharedOther.Schema.Properties[0].Value = "21"
+		for _, req := range []*CreateCCollectionRequest{plaintext, other, sharedOther, cached} {
+			done := make(chan error, 1)
+			gate.workers.Go(func() {
+				collection, err := CreateCCollection(req)
+				if err == nil {
+					collection.Release()
+				}
+				done <- err
+			})
+			require.NoError(t, awaitCipherTest(t, done))
+		}
+		gate.open()
+		first := awaitCipherTest(t, blocked)
+		require.NoError(t, first.err)
+		// The schema-only owner must not hold a second cipher reference.
+		defer first.collection.Release()
+		readCollectionSchemas.Lock()
+		defer readCollectionSchemas.Unlock()
+		owner := readCollectionSchemas.entries[sharedSchemaKey{id, 1}].collection
+		require.Nil(t, owner.releaseCipherContext)
+	})
+}
+
+func TestCollectionCipherConcurrentFirstAcquire(t *testing.T) {
+	for _, scenario := range []string{"success", "lookup failure", "registration failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			mockey.PatchConvey("a waiter observes completed registration or retries after failure", t, func() {
+				const id = int64(991905)
+				gate := newCipherTestGate()
+				defer gate.finish()
+				lookup := mockey.Mock(hookutil.GetCollectionPluginContext).To(func(_ []*commonpb.KeyValuePair, _ int64) (*indexcgopb.StoragePluginContext, error) {
+					if scenario == "lookup failure" && gate.blockFirst() {
+						return nil, merr.ErrServiceUnavailable
+					}
+					return &indexcgopb.StoragePluginContext{EncryptionKey: "key"}, nil
+				}).Build()
+				register := mockey.Mock(PutOrRefPluginContext).To(func(_ *hookutil.EZ, _ string) error {
+					if gate.blockFirst() && scenario == "registration failure" {
+						return merr.ErrServiceUnavailable
+					}
+					return nil
+				}).Build()
+				unref := mockey.Mock(UnRefPluginContext).Return(nil).Build()
+				firstCall := gate.create(cipherCollectionRequest(id, true))
+				awaitCipherTest(t, gate.entered)
+				secondCall := gate.create(cipherCollectionRequest(id, false))
+				requireCipherWaiter(t, id, secondCall)
+				gate.open()
+				first, second := awaitCipherTest(t, firstCall), awaitCipherTest(t, secondCall)
+				require.NoError(t, second.err)
+				if scenario == "success" {
+					require.NoError(t, first.err)
+					first.collection.Release()
+					require.Equal(t, 1, lookup.Times())
+				} else {
+					require.ErrorIs(t, first.err, merr.ErrServiceUnavailable)
+					require.Nil(t, first.collection)
+					require.Equal(t, 2, lookup.Times())
+				}
+				if scenario == "registration failure" {
+					require.Equal(t, 2, register.Times())
+				} else {
+					require.Equal(t, 1, register.Times())
+				}
+				require.Zero(t, unref.Times())
+				second.collection.Release()
+				require.Equal(t, 1, unref.Times())
+				requireNoCipherEntry(t, id)
+			})
+		})
+	}
+}
+
+func TestCollectionCipherAcquireDuringLastRelease(t *testing.T) {
+	mockey.PatchConvey("a new consumer waits for unref before registering again", t, func() {
+		const id = int64(991906)
+		gate := newCipherTestGate()
+		defer gate.finish()
+		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(&indexcgopb.StoragePluginContext{EncryptionKey: "key"}, nil).Build()
+		register := mockey.Mock(PutOrRefPluginContext).Return(nil).Build()
+		unref := mockey.Mock(UnRefPluginContext).To(func(_ *hookutil.EZ) error {
+			gate.blockFirst()
+			return nil
+		}).Build()
+		first, err := CreateCCollection(cipherCollectionRequest(id, true))
+		require.NoError(t, err)
+		gate.workers.Go(first.Release)
+		awaitCipherTest(t, gate.entered)
+		freshCall := gate.create(cipherCollectionRequest(id, true))
+		requireCipherWaiter(t, id, freshCall)
+		require.Equal(t, 1, lookup.Times())
+		require.Equal(t, 1, register.Times())
+		gate.open()
+		fresh := awaitCipherTest(t, freshCall)
+		require.NoError(t, fresh.err)
+		require.Equal(t, 2, lookup.Times())
+		require.Equal(t, 2, register.Times())
+		require.Equal(t, 1, unref.Times())
+		fresh.collection.Release()
+		require.Equal(t, 2, unref.Times())
+		requireNoCipherEntry(t, id)
 	})
 }
