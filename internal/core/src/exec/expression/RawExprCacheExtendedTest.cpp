@@ -79,12 +79,6 @@ class ObservedRawExpr : public Base {
         Base::Eval(context, result);
     }
 
-    // Exercise the optional warm read on a bitmap miss.
-    bool
-    MayBenefitFromPrefetch() const override {
-        return true;
-    }
-
     void
     PrefetchRawData(OpContext* ctx) override {
         ++calls_->prefetch;

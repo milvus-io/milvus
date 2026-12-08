@@ -3472,17 +3472,10 @@ class SegmentExpr : public Expr {
                                               TargetBitmap(size, true));
     }
 
-    virtual bool
-    MayBenefitFromPrefetch() const {
-        return active_count_ > 0 &&
-               ((SupportsJsonStatsExecPath() && CanUseJsonStatsAtInit()) ||
-                segment_->MayBenefitFromPrefetch(field_id_, false));
-    }
-
     void
     PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
                   const folly::CancellationToken& token = {}) override {
-        if (!MayBenefitFromPrefetch()) {
+        if (active_count_ <= 0) {
             return;
         }
         auto self = std::static_pointer_cast<SegmentExpr>(shared_from_this());

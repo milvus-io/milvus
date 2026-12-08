@@ -4836,13 +4836,11 @@ TEST(StorageV2Prefetch, WarmAndDemandChargeOneLogicalScan) {
     ASSERT_GT(baseline.total_bytes, 0);
 
     auto segment = LoadSkipMeasureV2Segment(schema, value, rows, root);
-    EXPECT_TRUE(segment->MayBenefitFromPrefetch(value, false));
     OpContext warm;
     segment->GetDataScanResources(value).first->PrefetchFrom(&warm, 0, {});
     const auto cold = warm.storage_usage.scanned_cold_bytes.load();
     EXPECT_GT(cold, 0);
     EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
-    EXPECT_FALSE(segment->MayBenefitFromPrefetch(value, false));
     segment->GetDataScanResources(value).first->PrefetchFrom(&warm, 0, {});
     EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), cold);
     EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);

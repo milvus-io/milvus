@@ -235,19 +235,4 @@ IndexInventory::PeekIndex(const IndexKey& key) const {
     return it->second->Peek();
 }
 
-bool
-IndexInventory::HasColdIndex(FieldId field_id) const {
-    const auto field_it = entries_.find(field_id);
-    if (field_it == entries_.end()) {
-        return false;
-    }
-    for (const auto& [key, entry] : field_it->second) {
-        auto index = entry->Peek();
-        if (!index || !index->IsCached()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 }  // namespace milvus::segcore

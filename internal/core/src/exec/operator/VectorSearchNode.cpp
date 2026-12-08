@@ -90,8 +90,7 @@ void
 PhyVectorSearchNode::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> pool,
     const folly::CancellationToken& token) {
-    if (active_count_ == 0 ||
-        !segment_->MayBenefitFromPrefetch(search_info_.field_id_, true)) {
+    if (active_count_ == 0) {
         return;
     }
     auto warm = segment_->MakeVectorPrefetch(

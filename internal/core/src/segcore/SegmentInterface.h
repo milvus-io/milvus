@@ -431,13 +431,8 @@ class SegmentInternalInterface : public SegmentInterface {
     PrefetchTimestamps(milvus::OpContext* op_ctx) const {
     }
 
-    // Query scheduling hint. Implementations must not initialize lazy resources.
-    virtual bool
-    MayBenefitFromPrefetch(FieldId, bool /*vector_search*/) const {
-        return type() != SegmentType::Growing;
-    }
-
-    // The returned work owns the captured resources and can outlive the segment.
+    // The returned work owns its resources and can outlive the segment. An
+    // empty result skips submission. This call does not initialize lazy resources.
     virtual std::function<void(OpContext*)>
     MakeVectorPrefetch(
         FieldId field_id,

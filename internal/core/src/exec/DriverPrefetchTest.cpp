@@ -49,23 +49,29 @@ using namespace std::chrono_literals;
 
 constexpr int64_t kPrefetchColdBytes = 128;
 
+class CountingPool : public folly::CPUThreadPoolExecutor {
+ public:
+    CountingPool() : folly::CPUThreadPoolExecutor(1) {
+    }
+
+    void
+    add(folly::Func f) override {
+        ++submissions;
+        folly::CPUThreadPoolExecutor::add(std::move(f));
+    }
+
+    int submissions = 0;
+};
+
 class ObservedSegment : public ChunkedSegmentSealedImpl {
  public:
     using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
-    bool
-    MayBenefitFromPrefetch(FieldId field, bool vector_search) const override {
-        if (vector_search) {
-            ++vector_probes;
-            return true;
-        }
-        ++scalar_probes;
-        return ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(field, false);
-    }
 
     std::function<void(OpContext*)>
     MakeVectorPrefetch(FieldId field,
                        const std::shared_ptr<const SegmentReadSnapshot>&
                            snapshot) const override {
+        ++vector_prefetch_requests;
         if (use_real_vector_prefetch) {
             return ChunkedSegmentSealedImpl::MakeVectorPrefetch(field,
                                                                 snapshot);
@@ -88,8 +94,7 @@ class ObservedSegment : public ChunkedSegmentSealedImpl {
         return std::unique_lock(mutex_, std::try_to_lock).owns_lock();
     }
 
-    mutable std::atomic<int> scalar_probes{0};
-    mutable std::atomic<int> vector_probes{0};
+    mutable std::atomic<int> vector_prefetch_requests{0};
     std::shared_ptr<std::atomic<int>> vector_warm_reads =
         std::make_shared<std::atomic<int>>(0);
     bool use_real_vector_prefetch{false};
@@ -148,6 +153,10 @@ class DriverPrefetchTest : public ::testing::Test {
 };
 
 TEST_F(DriverPrefetchTest, SingleFilterLeafRunsWithoutScheduling) {
+    auto pool = std::make_shared<CountingPool>();
+    auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore = folly::makeGuard(
+        [&] { milvus::detail::PrefetchThreadPool() = previous; });
     proto::plan::GenericValue value;
     value.set_int64_val(0);
     auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
@@ -163,10 +172,14 @@ TEST_F(DriverPrefetchTest, SingleFilterLeafRunsWithoutScheduling) {
     auto result = query::ExecPlanNodeVisitor::ExecuteTask(fragment, query);
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(result->size(), 32);
-    EXPECT_EQ(segment_->scalar_probes, 0);
+    EXPECT_EQ(pool->submissions, 0);
 }
 
-TEST_F(DriverPrefetchTest, WholeFilterBitmapHitSkipsBothPredicateProbes) {
+TEST_F(DriverPrefetchTest, WholeFilterBitmapHitSkipsPredicatePrefetch) {
+    auto pool = std::make_shared<CountingPool>();
+    auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore_pool = folly::makeGuard(
+        [&] { milvus::detail::PrefetchThreadPool() = previous; });
     auto& cache = exec::ExprResCacheManager::Instance();
     const auto was_enabled = exec::ExprResCacheManager::IsEnabled();
     auto restore = folly::makeGuard([&] {
@@ -203,24 +216,13 @@ TEST_F(DriverPrefetchTest, WholeFilterBitmapHitSkipsBothPredicateProbes) {
         return TargetBitmapView(bitmap->GetRawData(), bitmap->size()).count();
     };
     EXPECT_EQ(run(), 17);
-    const auto probes = segment_->scalar_probes.load();
-    EXPECT_GT(probes, 0);
+    const auto submissions = pool->submissions;
+    EXPECT_GT(submissions, 0);
     EXPECT_EQ(run(), 17);
-    EXPECT_EQ(segment_->scalar_probes, probes);
+    EXPECT_EQ(pool->submissions, submissions);
 }
 
 TEST_F(DriverPrefetchTest, GrowingSearchRunsWithoutPoolSubmissions) {
-    class CountingPool : public folly::CPUThreadPoolExecutor {
-     public:
-        CountingPool() : folly::CPUThreadPoolExecutor(1) {
-        }
-        void
-        add(folly::Func f) override {
-            ++submissions;
-            folly::CPUThreadPoolExecutor::add(std::move(f));
-        }
-        int submissions = 0;
-    };
     auto pool = std::make_shared<CountingPool>();
     auto old = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
     auto restore =
@@ -257,7 +259,7 @@ TEST_F(DriverPrefetchTest, EmptyFilterResultCancelsQueuedVectorRead) {
     EXPECT_EQ(status, std::future_status::ready);
     EXPECT_EQ(result.unity_topK_, 0);
     EXPECT_TRUE(result.seg_offsets_.empty());
-    EXPECT_EQ(segment_->vector_probes, 1);
+    EXPECT_EQ(segment_->vector_prefetch_requests, 1);
     EXPECT_EQ(segment_->vector_warm_reads->load(), 0);
     EXPECT_EQ(segment_->timestamp_warm_reads, 0);
 }
@@ -324,18 +326,17 @@ TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
     runtime->indexes.Register(
         std::make_shared<IndexInventory::Entry>(std::move(metadata), index));
     segment_->TestPublishRuntimeResourceState(std::move(runtime));
-    EXPECT_TRUE(segment_->ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(
-        field_, true));
-    EXPECT_EQ(loads, 0);
     OpContext ctx;
     auto warm = segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
         field_, segment_->CaptureReadSnapshot());
+    ASSERT_TRUE(warm);
+    EXPECT_EQ(loads, 0);
     warm(&ctx);
     ASSERT_EQ(loads, 1);
     EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
     EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
-    EXPECT_FALSE(segment_->ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(
-        field_, true));
+    EXPECT_FALSE(segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+        field_, segment_->CaptureReadSnapshot()));
     auto consumer = segment_->CreateIndexReader(&ctx, key);
     consumer->Prefetch();
     EXPECT_EQ(loads, 1);
@@ -374,7 +375,6 @@ class BlockingColumn final : public TestMetricsColumn {
 };
 
 TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
-    // The resident PK column leaves the vector warmer as the only submission.
     auto plan = PrepareSearch("pk < 0");
     std::promise<void> release;
     auto runtime = segment_->TestCloneMutableRuntimeResourceState();
@@ -386,22 +386,29 @@ TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
 
     class StartBeforeSearchPool : public folly::CPUThreadPoolExecutor {
      public:
-        explicit StartBeforeSearchPool(std::shared_future<void> started)
-            : folly::CPUThreadPoolExecutor(1), started_(std::move(started)) {
+        StartBeforeSearchPool(std::shared_future<void> started,
+                              const std::atomic<int>& vector_requests)
+            : folly::CPUThreadPoolExecutor(1),
+              started_(std::move(started)),
+              vector_requests_(vector_requests) {
         }
 
         void
         add(folly::Func f) override {
             folly::CPUThreadPoolExecutor::add(std::move(f));
-            started_.wait_for(5s);
+            if (vector_requests_ > 0) {
+                started_.wait_for(5s);
+            }
         }
 
      private:
         std::shared_future<void> started_;
+        const std::atomic<int>& vector_requests_;
     };
 
     auto started = column->entered.get_future().share();
-    auto pool = std::make_shared<StartBeforeSearchPool>(started);
+    auto pool = std::make_shared<StartBeforeSearchPool>(
+        started, segment_->vector_prefetch_requests);
     auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
     auto restore = folly::makeGuard(
         [&] { milvus::detail::PrefetchThreadPool() = previous; });

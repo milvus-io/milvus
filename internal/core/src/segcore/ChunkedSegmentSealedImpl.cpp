@@ -11611,37 +11611,31 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     return true;
 }
 
-bool
-ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(FieldId field_id,
-                                                 bool vector_search) const {
-    auto runtime = CapturePublishedState()->runtime;
-    if (!runtime) {
-        return false;
-    }
-    if (vector_search) {
-        for (const auto& entry : runtime->indexes.Entries(field_id)) {
-            if (is_vector_registration(entry)) {
-                auto index = runtime->indexes.PeekIndex(entry.key);
-                return !index || !index->IsCached();
-            }
-        }
-    } else if (runtime->indexes.HasColdIndex(field_id)) {
-        return true;
-    }
-    auto column = BorrowColumn(runtime, field_id);
-    return column &&
-           (vector_search ||
-            column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw) &&
-           !column->AllCellsCached();
-}
-
 std::function<void(OpContext*)>
 ChunkedSegmentSealedImpl::MakeVectorPrefetch(
     FieldId field_id,
     const std::shared_ptr<const SegmentReadSnapshot>& snapshot) const {
     auto state =
         snapshot ? ToPublishedState(snapshot) : CapturePublishedState();
-    return [runtime = state->runtime, field_id](OpContext* op_ctx) {
+    auto runtime = state->runtime;
+    if (!runtime) {
+        return {};
+    }
+    const auto entries = runtime->indexes.Entries(field_id);
+    const auto vector_index =
+        std::find_if(entries.begin(), entries.end(), is_vector_registration);
+    if (vector_index != entries.end()) {
+        auto index = runtime->indexes.PeekIndex(vector_index->key);
+        if (index && index->IsCached()) {
+            return {};
+        }
+    } else {
+        auto column = BorrowColumn(runtime, field_id);
+        if (!column || column->AllCellsCached()) {
+            return {};
+        }
+    }
+    return [runtime = std::move(runtime), field_id](OpContext* op_ctx) {
         ScopedPrefetchOpContext prefetch(op_ctx);
         auto index_reader =
             CreateIndexReader(prefetch.get(), runtime, field_id);

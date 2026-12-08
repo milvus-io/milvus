@@ -475,21 +475,13 @@ void
 RawExprCacheAdapter::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool,
     const folly::CancellationToken& token) {
-    bool cached = false;
-    RunExprCacheBestEffort([&] {
-        if (input_->HasExprCacheIdentity()) {
-            cached = ExprResCacheManager::Instance().HasCachedResult(
-                input_->MakeExprCacheKey(input_->GetSignatureForRawExprCache()),
-                input_->GetActiveCount());
-        }
-    });
-    if (!cached && !input_->MayBenefitFromPrefetch()) {
+    if (input_->GetActiveCount() <= 0) {
         return;
     }
     auto self =
         std::static_pointer_cast<RawExprCacheAdapter>(shared_from_this());
     prefetch_task_.Start(
-        prefetch_pool, token, [self, cached](const auto& cancellation) {
+        prefetch_pool, token, [self](const auto& cancellation) {
             if (self->op_ctx_ &&
                 self->op_ctx_->cancellation_token.isCancellationRequested()) {
                 return;
@@ -497,8 +489,7 @@ RawExprCacheAdapter::PrefetchAsync(
             ScopedPrefetchOpContext prefetch(self->op_ctx_, cancellation);
             self->input_->EnsureExecPathDetermined(prefetch.get());
             self->EnsureLookup();
-            if (self->state_.lookup_state == LookupState::Hit ||
-                (cached && !self->input_->MayBenefitFromPrefetch())) {
+            if (self->state_.lookup_state == LookupState::Hit) {
                 return;
             }
             const bool measure_prefetch =

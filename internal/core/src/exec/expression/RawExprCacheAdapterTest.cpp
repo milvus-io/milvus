@@ -55,6 +55,7 @@
 #include "expr/ITypeExpr.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/scalar/sort/SortedIndexReader.h"
+#include "mmap/ChunkStorage.h"
 #include "pb/plan.pb.h"
 #include "segcore/SegmentSealed.h"
 #include "test_utils/DataGen.h"
@@ -159,12 +160,6 @@ class CountingRawExpr final : public SegmentExpr {
         SegmentExpr::MoveCursor();
     }
 
-    bool
-    MayBenefitFromPrefetch() const override {
-        ++prefetch_probe_count;
-        return simulate_cold_input;
-    }
-
     void
     DetermineExecPath() override {
         if (before_path_selection) {
@@ -216,9 +211,7 @@ class CountingRawExpr final : public SegmentExpr {
 
     int eval_count{0};
     int move_count{0};
-    mutable int prefetch_probe_count{0};
     int prefetch_count{0};
-    bool simulate_cold_input{true};
     int path_attempts{0};
     int fail_path_attempts{0};
     int throw_on_eval_count{0};
@@ -1036,7 +1029,6 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     auto [hit_input, hit_adapter] = MakeAdapter("raw:prefetch-hit");
     hit_adapter->PrefetchAsync(pool);
     hit_adapter->WaitPrefetch();
-    EXPECT_EQ(hit_input->prefetch_probe_count, 0);
     EXPECT_EQ(hit_input->prefetch_count, 0);
     EXPECT_EQ(pool->submitted_tasks(), 1);
 
@@ -1048,7 +1040,6 @@ TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     auto [new_miss_input, new_miss_adapter] = MakeAdapter("raw:prefetch-miss");
     new_miss_adapter->PrefetchAsync(pool);
     new_miss_adapter->WaitPrefetch();
-    EXPECT_EQ(new_miss_input->prefetch_probe_count, 1);
     EXPECT_EQ(new_miss_input->prefetch_count, 1);
     EXPECT_EQ(pool->submitted_tasks(), 2);
 }
@@ -1168,7 +1159,9 @@ TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
         milvus::test::expr_index::StringField({"apple", "banana", "apple"});
     milvus::test::expr_index::RawFieldFiles raw_files;
     auto segment = segcore::CreateSealedSegment(schema);
-    segment->LoadFieldData(raw_files.Prepare(field_id, {field}));
+    auto raw_load = raw_files.Prepare(field_id, {field});
+    raw_load.field_infos.at(field_id.get()).warmup_policy = "disable";
+    segment->LoadFieldData(raw_load);
     milvus::test::expr_index::InstallIndex(*segment,
                                            field_id,
                                            DataType::VARCHAR,
@@ -1197,6 +1190,7 @@ TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
     auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
     compiled[0]->PrefetchAsync(pool);
     compiled[0]->WaitPrefetch();
+    EXPECT_EQ(pool->submitted_tasks(), 1);
     ASSERT_EQ(expression->GetExecPath(), ExprExecPath::ScalarIndex);
     ASSERT_EQ(load_count, 1);
     const auto scanned_bytes = op_ctx.storage_usage.scanned_total_bytes.load();
@@ -1216,6 +1210,65 @@ TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
     EXPECT_TRUE(matches[2]);
     EXPECT_EQ(load_count, 1);
     EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(), scanned_bytes);
+
+    class ObservedRawColumn final : public TestMetricsColumn {
+     public:
+        explicit ObservedRawColumn(std::shared_ptr<ChunkStorage> column)
+            : TestMetricsColumn(column, {}), column_(std::move(column)) {
+        }
+
+        bool
+        AllCellsCached() const override {
+            if (std::this_thread::get_id() == query_thread_) {
+                ++query_thread_probes;
+            }
+            return column_->AllCellsCached();
+        }
+
+        mutable int query_thread_probes{0};
+
+     private:
+        const std::thread::id query_thread_{std::this_thread::get_id()};
+        const std::shared_ptr<ChunkStorage> column_;
+    };
+
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto raw_column = runtime->fields.at(field_id);
+    ASSERT_FALSE(raw_column->AllCellsCached());
+    ASSERT_TRUE(owner->IsCached());
+    auto observed_column = std::make_shared<ObservedRawColumn>(raw_column);
+    runtime->fields.at(field_id) = observed_column;
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    OpContext warm_op_ctx;
+    QueryContext warm_query_context(
+        "warm_scalar_index_prefetch", segment.get(), 3, MAX_TIMESTAMP);
+    warm_query_context.set_op_context(&warm_op_ctx);
+    ExecContext warm_exec_context(&warm_query_context);
+    auto warm = CompileExpressions({logical}, &warm_exec_context, {}, false);
+    ASSERT_EQ(warm.size(), 1);
+    warm[0]->PrefetchAsync(pool);
+    EXPECT_EQ(observed_column->query_thread_probes, 0);
+
+    EvalCtx warm_eval_context(&warm_exec_context);
+    VectorPtr warm_result;
+    warm[0]->Eval(warm_eval_context, warm_result);
+    auto warm_column = std::dynamic_pointer_cast<ColumnVector>(warm_result);
+    ASSERT_NE(warm_column, nullptr);
+    ASSERT_EQ(warm_column->size(), 3);
+    TargetBitmapView warm_matches(warm_column->GetRawData(),
+                                  warm_column->size());
+    TargetBitmapView warm_valid(warm_column->GetValidRawData(),
+                                warm_column->size());
+    EXPECT_TRUE(warm_valid.all());
+    EXPECT_TRUE(warm_matches[0]);
+    EXPECT_FALSE(warm_matches[1]);
+    EXPECT_TRUE(warm_matches[2]);
+    EXPECT_FALSE(raw_column->AllCellsCached());
+    EXPECT_EQ(load_count, 1);
 }
 
 TEST_F(RawExprCacheAdapterTest,
@@ -1227,11 +1280,9 @@ TEST_F(RawExprCacheAdapterTest,
     auto unblock = folly::makeGuard([&] { release.set_value(); });
     auto [first, first_adapter] = MakeAdapter("first");
     auto [second, second_adapter] = MakeAdapter("second");
-    first->simulate_cold_input = false;
     PhyConjunctFilterExpr conjunct(
         {first_adapter, second_adapter}, true, nullptr);
     conjunct.PrefetchAsync(pool);
-    EXPECT_EQ(pool->submitted_tasks(), 2);
 
     QueryContext query(
         "short-circuit", segment_.get(), kActiveCount, MAX_TIMESTAMP);
@@ -1260,15 +1311,6 @@ TEST_F(RawExprCacheAdapterTest,
                   CountingRawExpr::IsValid(kBatchSize + i) &&
                       CountingRawExpr::Matches(kBatchSize + i));
     }
-}
-
-TEST_F(RawExprCacheAdapterTest, WarmInputSkipsQueueOnBitmapMiss) {
-    auto pool = std::make_shared<CountingCPUThreadPoolExecutor>(1);
-    auto [input, adapter] = MakeAdapter("warm-input");
-    input->simulate_cold_input = false;
-    adapter->PrefetchAsync(pool);
-    EXPECT_EQ(pool->submitted_tasks(), 0);
-    EXPECT_EQ(input->path_attempts, 0);
 }
 
 TEST_F(RawExprCacheAdapterTest, DemandRetriesSpeculativePathFailure) {

@@ -698,9 +698,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     PrefetchTimestamps(milvus::OpContext* op_ctx) const override;
 
-    bool
-    MayBenefitFromPrefetch(FieldId field_id, bool vector_search) const override;
-
     std::function<void(OpContext*)>
     MakeVectorPrefetch(FieldId field_id,
                        const std::shared_ptr<const SegmentReadSnapshot>&
