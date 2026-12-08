@@ -20,6 +20,7 @@ import (
 	"context"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
@@ -157,6 +158,13 @@ func (suite *SegmentCheckerTestSuite) TestLoadSegments() {
 		addedTasks = append(addedTasks, t)
 		return nil
 	}).Maybe()
+
+	suite.nodeMgr.MarkResourceExhaustion(1, time.Hour)
+	suite.nodeMgr.MarkResourceExhaustion(2, time.Hour)
+	suite.Empty(checker.Check(ctx))
+	suite.Empty(addedTasks)
+	suite.NotContains(checker.versionCache, int64(1))
+	suite.nodeMgr.MarkResourceExhaustion(1, 0)
 
 	tasks := checker.Check(context.TODO())
 	suite.Len(tasks, 0) // No tasks returned, they are added directly via scheduler.Add()
