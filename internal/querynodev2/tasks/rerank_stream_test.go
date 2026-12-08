@@ -177,7 +177,11 @@ func TestWorkerRerankStreamingMatchesBatch(t *testing.T) {
 						batchShards = append(batchShards, batch)
 						var children []searchreducestream.ReduceStream
 						for _, result := range inputs {
-							chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
+							var chunks []*internalpb.SearchResults
+							err := searchreducestream.SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							children = append(children, &rerankChunkStream{chunks: chunks})
 						}

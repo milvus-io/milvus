@@ -239,7 +239,11 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		}
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		chunk.FeatureBits = 8
-		chunks, err := searchreducestream.SplitSearchResult(chunk, 20)
+		var chunks []*internalpb.SearchResults
+		err := searchreducestream.SplitSearchResult(chunk, 20, func(part *internalpb.SearchResults) error {
+			chunks = append(chunks, part)
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}

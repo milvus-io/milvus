@@ -281,7 +281,11 @@ func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
 			service := &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{shard.VChannel: input}}
 			service.searchOnViewStream = func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 				streamCalls++
-				chunks, err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(req.GetStreamChunkBytes()))
+				var chunks []*internalpb.SearchResults
+				err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+					chunks = append(chunks, chunk)
+					return nil
+				})
 				if err != nil {
 					return nil, err
 				}

@@ -189,7 +189,11 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		for _, arguments := range []string{"-e timeout", "-e no_matches"} {
 			result, err := run(arguments, true)
 			require.NoError(t, err)
-			chunks, err := queryreducestream.SplitRetrieveResult(result, 1)
+			var chunks []*internalpb.RetrieveResults
+			err = queryreducestream.SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			var rows []queryutil.RowRef
 			for i, chunk := range chunks {

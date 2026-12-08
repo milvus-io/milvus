@@ -5705,7 +5705,11 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 				if enable {
 					children := make([]searchreducestream.ReduceStream, 0, len(inputs))
 					for _, input := range inputs {
-						chunks, err := searchreducestream.SplitSearchResult(input, 1)
+						var chunks []*internalpb.SearchResults
+						err := searchreducestream.SplitSearchResult(input, 1, func(chunk *internalpb.SearchResults) error {
+							chunks = append(chunks, chunk)
+							return nil
+						})
 						require.NoError(t, err)
 						children = append(children, &searchTaskReduceStream{chunks: chunks})
 					}
@@ -6221,7 +6225,11 @@ func TestSearchTask_HybridSubSearchFunctionChains(t *testing.T) {
 				request.GetNq(), request.GetTopk(), request.GetMetricType(), schemapb.DataType_Int64, request.GetOffset(), false)
 			require.NoError(t, err)
 			expected = append(expected, result)
-			chunks, err := searchreducestream.SplitSearchResult(input, 1)
+			var chunks []*internalpb.SearchResults
+			err = searchreducestream.SplitSearchResult(input, 1, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			stream, err := searchreducestream.NewReduceStream(request, []searchreducestream.ReduceStream{&searchTaskReduceStream{chunks: chunks}}, 1)
 			require.NoError(t, err)

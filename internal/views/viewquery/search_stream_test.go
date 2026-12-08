@@ -917,3 +917,123 @@ func (s *streamBlockingScheduler) Search(ctx context.Context, _ SearchSegmentTas
 func (s *streamBlockingScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
 	return nil, nil
 }
+
+type failingSearchServerStream struct {
+	grpc.ServerStream
+	ctx      context.Context
+	req      *viewpb.SearchOnViewRequest
+	received bool
+	sendErr  error
+	sent     int
+}
+
+func (s *failingSearchServerStream) Context() context.Context { return s.ctx }
+
+func (s *failingSearchServerStream) Recv() (*viewpb.SearchOnViewStreamRequest, error) {
+	if s.received {
+		return nil, io.EOF
+	}
+	s.received = true
+	return &viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_Request{Request: s.req}}, nil
+}
+
+func (s *failingSearchServerStream) Send(*viewpb.SearchOnViewStreamResponse) error {
+	s.sent++
+	return s.sendErr
+}
+
+type failingQueryServerStream struct {
+	grpc.ServerStream
+	ctx      context.Context
+	req      *viewpb.QueryOnViewRequest
+	received bool
+	sendErr  error
+	sent     int
+}
+
+func (s *failingQueryServerStream) Context() context.Context { return s.ctx }
+
+func (s *failingQueryServerStream) Recv() (*viewpb.QueryOnViewStreamRequest, error) {
+	if s.received {
+		return nil, io.EOF
+	}
+	s.received = true
+	return &viewpb.QueryOnViewStreamRequest{Payload: &viewpb.QueryOnViewStreamRequest_Request{Request: s.req}}, nil
+}
+
+func (s *failingQueryServerStream) Send(*viewpb.QueryOnViewStreamResponse) error {
+	s.sent++
+	return s.sendErr
+}
+
+func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
+	sendErr := status.Error(codes.Canceled, "client stopped reading")
+	t.Run("search_send_error", func(t *testing.T) {
+		server := NewServer(
+			&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
+			&streamTestScheduler{result: streamTestResult()},
+		)
+		req := streamTestRequest()
+		req.StreamChunkBytes = 1
+		stream := &failingSearchServerStream{ctx: context.Background(), req: req, sendErr: sendErr}
+		err := server.SearchOnViewStream(stream)
+		require.Equal(t, codes.Canceled, status.Code(err))
+		require.Equal(t, 1, stream.sent)
+	})
+	t.Run("search_split_error", func(t *testing.T) {
+		server := NewServer(
+			&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
+			&streamTestScheduler{result: streamTestResult()},
+		)
+		req := streamTestRequest()
+		req.StreamChunkBytes = 0
+		stream := &failingSearchServerStream{ctx: context.Background(), req: req}
+		err := server.SearchOnViewStream(stream)
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.Zero(t, stream.sent)
+	})
+	t.Run("query_send_error", func(t *testing.T) {
+		result := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+			FieldsData: []*schemapb.FieldData{{
+				Type: schemapb.DataType_Int64, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}}},
+				}},
+			}},
+		}
+		server := NewServer(
+			&streamTestProvider{queryTasks: &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}},
+			&streamTestScheduler{queryResult: result},
+		)
+		req := &viewpb.QueryOnViewRequest{
+			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+			ShardId:          streamTestRequest().GetShardId(),
+			Version:          streamTestRequest().GetVersion(),
+			Mvcc:             streamTestRequest().GetMvcc(),
+			StreamChunkBytes: 1,
+		}
+		stream := &failingQueryServerStream{ctx: context.Background(), req: req, sendErr: sendErr}
+		err := server.QueryOnViewStream(stream)
+		require.Equal(t, codes.Canceled, status.Code(err))
+		require.Equal(t, 1, stream.sent)
+	})
+	t.Run("query_split_error", func(t *testing.T) {
+		server := NewServer(
+			&streamTestProvider{queryTasks: &streamTestQueryTasks{tasks: []QuerySegmentTask{struct{}{}}}},
+			&streamTestScheduler{queryResult: &internalpb.RetrieveResults{Status: merr.Success()}},
+		)
+		req := &viewpb.QueryOnViewRequest{
+			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+			ShardId:          streamTestRequest().GetShardId(),
+			Version:          streamTestRequest().GetVersion(),
+			Mvcc:             streamTestRequest().GetMvcc(),
+			StreamChunkBytes: 0,
+		}
+		stream := &failingQueryServerStream{ctx: context.Background(), req: req}
+		err := server.QueryOnViewStream(stream)
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.Zero(t, stream.sent)
+	})
+}
