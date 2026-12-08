@@ -564,3 +564,110 @@ func TestOrderedGroupsCompositeNullableKeys(t *testing.T) {
 	_, err := stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 }
+
+func TestSplitRetrieveResultReusesSingleChunk(t *testing.T) {
+	for _, shape := range []string{"plain", "nullable", "grouped", "elements", "string_pk", "empty"} {
+		t.Run(shape, func(t *testing.T) {
+			var result *internalpb.RetrieveResults
+			switch shape {
+			case "plain":
+				result = queryStreamResult([]int64{1, 2, 3}, []int64{10, 20, 30})
+			case "nullable":
+				result = queryStreamResult([]int64{1, 2, 3}, []int64{10, 20, 30})
+				result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
+					Type: schemapb.DataType_FloatVector, FieldId: 200,
+					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+						Dim: 2, ValidData: []bool{true, false, true},
+						Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}},
+					}},
+				})
+			case "grouped":
+				result = &internalpb.RetrieveResults{
+					Status:     merr.Success(),
+					FieldsData: []*schemapb.FieldData{makeInt64Field(100, "k", []int64{1, 2, 3}), makeInt64Field(101, "v", []int64{10, 20, 30})},
+				}
+			case "elements":
+				result = queryStreamResult([]int64{1, 2}, []int64{10, 20})
+				result.ElementLevel = true
+				result.ElementIndices = []*internalpb.ElementIndices{{Indices: []int32{0}}, {Indices: []int32{1, 2}}}
+			case "string_pk":
+				result = &internalpb.RetrieveResults{
+					Status:     merr.Success(),
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}},
+					FieldsData: []*schemapb.FieldData{makeInt64Field(1, "ts", []int64{10, 20})},
+				}
+			case "empty":
+				result = &internalpb.RetrieveResults{
+					Status: merr.Success(),
+					Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
+				}
+			}
+			result.HasMoreResult = true
+			result.MvccTimestamp = 99
+			result.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 123}
+			before := proto.Clone(result)
+
+			var chunks []*internalpb.RetrieveResults
+			err := SplitRetrieveResult(result, 256*1024, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Len(t, chunks, 1)
+			require.Same(t, result, chunks[0])
+			require.True(t, proto.Equal(before, result))
+		})
+	}
+}
+
+func TestSplitRetrieveResultSingleChunkThresholdAndValidation(t *testing.T) {
+	result := queryStreamResult([]int64{1, 2, 3}, []int64{10, 20, 30})
+	// Each row is 8 (int64 PK) + 8 (int64 ts) = 16 bytes; 3 rows = 48 bytes.
+	for _, tc := range []struct {
+		name       string
+		input      *internalpb.RetrieveResults
+		chunkBytes int
+		wantChunks int
+	}{
+		{"below", result, 49, 1},
+		{"exact", result, 48, 1},
+		{"crossed_by_last_unit", result, 47, 1},
+		{"multiple", result, 16, 3},
+		{"oversized_unit", queryStreamResult([]int64{1}, []int64{10}), 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks []*internalpb.RetrieveResults
+			err := SplitRetrieveResult(tc.input, tc.chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Len(t, chunks, tc.wantChunks)
+			if tc.wantChunks == 1 {
+				require.Same(t, tc.input, chunks[0])
+			} else {
+				for i, chunk := range chunks {
+					require.NotSame(t, tc.input, chunk)
+					require.Equal(t, []int64{int64(i + 1)}, chunk.GetIds().GetIntId().GetData())
+				}
+			}
+		})
+	}
+
+	t.Run("missing_element_indices", func(t *testing.T) {
+		invalid := queryStreamResult([]int64{1, 2}, []int64{10, 20})
+		invalid.ElementLevel = true
+		emitted := 0
+		err := SplitRetrieveResult(invalid, 256*1024, func(*internalpb.RetrieveResults) error {
+			emitted++
+			return nil
+		})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Zero(t, emitted)
+	})
+
+	t.Run("nil_callback", func(t *testing.T) {
+		err := SplitRetrieveResult(result, 256*1024, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
+}

@@ -56,13 +56,20 @@ func CanMergeQueryStream(req *internalpb.RetrieveRequest) bool {
 }
 
 // SplitRetrieveResult sends a worker or delegator result in row-aligned chunks.
+// A result that fits in one Chunk is forwarded unchanged, not copied.
 // Request metadata belongs to the first chunk; HasMoreResult is not a transport EOF.
 func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, send func(*internalpb.RetrieveResults) error) error {
 	if chunkBytes <= 0 {
 		return merr.WrapErrServiceInternalMsg("Query Chunk bytes must be positive")
 	}
+	if send == nil {
+		return merr.WrapErrServiceInternalMsg("Query Chunk split requires a send callback")
+	}
 	if !merr.Ok(result.GetStatus()) {
 		return send(result)
+	}
+	if err := validateElementLevelConsistency([]*internalpb.RetrieveResults{result}, nil); err != nil {
+		return err
 	}
 	rows := typeutil.GetSizeOfIDs(result.GetIds())
 	grouped := rows == 0 && len(result.GetFieldsData()) > 0
@@ -91,6 +98,9 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, sen
 			}
 			bytes += n
 			end++
+		}
+		if start == 0 && end == rows && (!grouped || result.GetIds() == nil) {
+			return send(result)
 		}
 		chunk, err := rangeSliceRetrieveResults(result, start, end)
 		if err != nil {
