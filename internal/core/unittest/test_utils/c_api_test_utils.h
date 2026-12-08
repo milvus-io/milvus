@@ -294,7 +294,8 @@ CRetrieve(CSegmentInterface c_segment,
                                 false,
                                 0,
                                 0,
-                                0);
+                                0,
+                                false);
     auto futurePtr = static_cast<milvus::futures::IFuture*>(
         static_cast<void*>(static_cast<CFuture*>(future)));
 

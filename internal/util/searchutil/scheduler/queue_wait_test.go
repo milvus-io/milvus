@@ -65,7 +65,7 @@ func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
 
 	add := func(task Task, at time.Time) {
 		errCh := make(chan error, 1)
-		s.handleAddTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
+		s.handleAddRegularTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
 		require.NoError(t, <-errCh)
 	}
 	// May wait 200ms and has waited 300ms.
@@ -76,7 +76,7 @@ func TestSchedulerFailsTaskThatWaitedTooLong(t *testing.T) {
 	add(inTime, now.Add(-100*time.Millisecond))
 	require.EqualValues(t, 2, s.GetWaitingTaskTotal())
 
-	next, _, execChan := s.setupExecListener(nil, now)
+	next, _, execChan := s.setupExecListener(nil, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 
 	require.True(t, next.valid())
 	assert.Same(t, inTime, next.Task)
@@ -95,10 +95,10 @@ func TestSchedulerKeepsWaitingTaskWithoutLimit(t *testing.T) {
 
 	task := taskWithTimeout(t, now.Add(-time.Minute), time.Hour)
 	errCh := make(chan error, 1)
-	s.handleAddTaskRequest(addTaskReq{task: task, err: errCh}, 0, now.Add(-time.Minute))
+	s.handleAddRegularTaskRequest(addTaskReq{task: task, err: errCh}, 0, now.Add(-time.Minute))
 	require.NoError(t, <-errCh)
 
-	next, _, _ := s.setupExecListener(nil, now)
+	next, _, _ := s.setupExecListener(nil, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, next.valid())
 	assert.Same(t, task, next.Task)
 }
@@ -106,7 +106,7 @@ func TestSchedulerKeepsWaitingTaskWithoutLimit(t *testing.T) {
 // add queues task at the time at, as the schedule loop does.
 func addAt(s *scheduler, task Task, at time.Time) error {
 	errCh := make(chan error, 1)
-	s.handleAddTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
+	s.handleAddRegularTaskRequest(addTaskReq{task: task, err: errCh}, 0, at)
 	return <-errCh
 }
 
@@ -121,7 +121,7 @@ func TestSchedulerRefusesTaskBehindHeadThatWaitedLong(t *testing.T) {
 	// Nothing waits: let in.
 	require.NoError(t, addAt(s, taskWithTimeout(t, now, 2*time.Second), now))
 	// The schedule loop takes it from the policy and holds it for a worker.
-	head, _, _ := s.setupExecListener(nil, now)
+	head, _, _ := s.setupExecListener(nil, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, head.valid())
 
 	// The head has waited 80ms; a task with 2s left may wait 200ms: let in.
@@ -138,7 +138,7 @@ func TestSchedulerRefusesTaskBehindHeadThatWaitedLong(t *testing.T) {
 	// The head left for a worker and a task queued later is next: let in
 	// again. Nothing has to be learned back, the judgment is on the task
 	// that waits now.
-	head, _, _ = s.setupExecListener(nil, at)
+	head, _, _ = s.setupExecListener(nil, at, s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, head.valid())
 	assert.NoError(t, addAt(s, taskWithTimeout(t, at, time.Minute), at))
 }
@@ -150,7 +150,7 @@ func TestSchedulerLetsTaskInWithoutLimit(t *testing.T) {
 	s := newScheduler(newFIFOPolicy()).(*scheduler)
 	defer s.Stop()
 	require.NoError(t, addAt(s, taskWithTimeout(t, now, time.Hour), now))
-	head, _, _ := s.setupExecListener(nil, now)
+	head, _, _ := s.setupExecListener(nil, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, head.valid())
 	at := now.Add(10 * time.Minute)
 	assert.NoError(t, addAt(s, taskWithTimeout(t, at, time.Hour), at))
@@ -167,7 +167,7 @@ func TestSchedulerFailsTaskOutOfTimeAsExpired(t *testing.T) {
 	// When it is queued: behind a head that waited for long, where it would
 	// be refused.
 	require.NoError(t, addAt(s, taskWithTimeout(t, now, time.Hour), now))
-	head, _, _ := s.setupExecListener(nil, now)
+	head, _, _ := s.setupExecListener(nil, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, head.valid())
 	err := addAt(s, taskWithTimeout(t, now, time.Minute), now.Add(2*time.Minute))
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -179,9 +179,9 @@ func TestSchedulerFailsTaskOutOfTimeAsExpired(t *testing.T) {
 	defer s2.Stop()
 	late := taskWithTimeout(t, now, 10*time.Minute)
 	errCh := make(chan error, 1)
-	s2.handleAddTaskRequest(addTaskReq{task: late, err: errCh}, 0, now)
+	s2.handleAddRegularTaskRequest(addTaskReq{task: late, err: errCh}, 0, now)
 	require.NoError(t, <-errCh)
-	next, _, _ := s2.setupExecListener(nil, now.Add(30*time.Minute))
+	next, _, _ := s2.setupExecListener(nil, now.Add(30*time.Minute), s2.policy, &s2.regularCounter, &s2.head, s2.execChan)
 	assert.False(t, next.valid())
 	assert.Zero(t, s2.GetWaitingTaskTotal())
 	err = late.Wait()
@@ -293,11 +293,11 @@ func TestQueueBudgetAfterCanceledOwnerPromotion(t *testing.T) {
 	require.Equal(t, QueueBudget{EnqueueTime: now.Add(200 * time.Millisecond), MaxWait: time.Second}, survivor.QueueBudget())
 	owner := &queueBudgetTestTask{Task: newMockTask(mockTaskConfig{nq: 5}), pruneQueued: func(time.Time) (Task, int, error) { return survivor, 1, context.Canceled }}
 	require.NoError(t, addAt(s, owner, now))
-	next, nq, _ := s.setupExecListener(nil, now.Add(500*time.Millisecond))
+	next, nq, _ := s.setupExecListener(nil, now.Add(500*time.Millisecond), s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.Same(t, survivor, next.Task)
 	require.EqualValues(t, 5, nq)
 	require.Equal(t, survivor.QueueBudget().EnqueueTime, next.enqueueTime)
-	s.updateWaitingTaskCounter(-1, -nq)
+	s.regularCounter.updateWaitingTaskCounter(-1, -nq)
 	require.Zero(t, s.GetWaitingTaskTotalNQ())
 	require.False(t, next.overloaded(now.Add(1100*time.Millisecond)), "owner expiry must not shorten survivor budget")
 	require.True(t, next.overloaded(now.Add(1300*time.Millisecond)), "promotion must not restart survivor wait")
@@ -317,7 +317,7 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	s.head = newQueuedTask(taskWithTimeout(t, now, time.Hour), now.Add(-time.Minute))
 	require.ErrorIs(t, addAt(s, taskWithTimeout(t, now, time.Hour), now), merr.ErrServiceTooManyRequests)
 	require.NoError(t, addAt(s, deleteTask, now))
-	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute))
+	next, _, _ := s.setupExecListener(nil, now.Add(time.Minute), s.policy, &s.regularCounter, &s.head, s.execChan)
 	require.True(t, next.valid())
 	require.Same(t, deleteTask, next.Task)
 	require.False(t, next.overloaded(now.Add(time.Hour)))
@@ -325,7 +325,7 @@ func TestDeleteQueryQueueWaitExemption(t *testing.T) {
 	// Exemption does not lift capacity, cancellation, or deadlines.
 	require.ErrorIs(t, func() error {
 		errCh := make(chan error, 1)
-		s.handleAddTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
+		s.handleAddRegularTaskRequest(addTaskReq{task: newDelete(t.Context()), err: errCh}, 1, now)
 		return <-errCh
 	}(), merr.ErrServiceTooManyRequests)
 	canceled, cancel := context.WithCancel(t.Context())

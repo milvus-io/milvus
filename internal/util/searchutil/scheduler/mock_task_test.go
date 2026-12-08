@@ -23,6 +23,8 @@ type mockTaskConfig struct {
 	execution   func(ctx context.Context) error
 	// prune, when set, replaces the default PruneCanceled behavior.
 	prune func() (Task, int, error)
+
+	preExecuteErr error
 }
 
 func newMockTask(c mockTaskConfig) Task {
@@ -46,6 +48,8 @@ func newMockTask(c mockTaskConfig) Task {
 		execution:   c.execution,
 		prune:       c.prune,
 		tr:          timerecord.NewTimeRecorderWithTrace(c.ctx, "searchTask"),
+
+		preExecuteErr: c.preExecuteErr,
 	}
 }
 
@@ -60,6 +64,8 @@ type MockTask struct {
 	execution   func(ctx context.Context) error
 	prune       func() (Task, int, error)
 	tr          *timerecord.TimeRecorder
+
+	preExecuteErr error
 }
 
 // PruneCanceled implements PrunableTask. Without a custom prune function it
@@ -94,7 +100,7 @@ func (t *MockTask) TimeRecorder() *timerecord.TimeRecorder {
 }
 
 func (t *MockTask) PreExecute() error {
-	return nil
+	return t.preExecuteErr
 }
 
 func (t *MockTask) Execute() error {
