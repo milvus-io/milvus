@@ -191,7 +191,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) setupTest() {
 	if err != nil {
 		panic(err)
 	}
-	compactionParams := compaction.GenParams()
+	compactionParams, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+	s.Require().NoError(err)
 	compactionParams.StorageVersion = storage.StorageV3
 	s.task = NewBumpSchemaVersionCompactionTask(context.Background(), cm, plan, compactionParams)
 }
@@ -1182,11 +1183,20 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteNormalizesCommitTi
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDeferredBloomFilterAfterTTL() {
+	s.testFullRewriteBloomFilterAfterTTL(true)
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDisabledDeferredBloomFilterAfterTTL() {
+	setupPlanWithDeferredBloomFilterDisabled(s.T(), s.setupTest)
+	s.testFullRewriteBloomFilterAfterTTL(false)
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) testFullRewriteBloomFilterAfterTTL(enabled bool) {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
-	s.Require().True(s.task.compactionParams.EnableDeferredBloomFilter)
+	s.Require().Equal(enabled, s.task.compactionParams.EnableDeferredBloomFilter)
 	s.task.plan.CollectionTtl = int64(time.Hour)
 	s.task.currentTime = getMilvusBirthday().Add(2 * time.Hour)
-	expectDeferredPkStatsCollector(s.T(), s.task.plan.GetTotalRows())
+	expectPkStatsCollector(s.T(), s.task.plan.GetTotalRows(), enabled)
 	result, err := s.task.Compact()
 	s.Require().NoError(err)
 	s.Require().Len(result.GetSegments(), 1)
@@ -1877,20 +1887,12 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBumpSchemaVersionCompactionEm
 func (s *BumpSchemaVersionCompactionTaskSuite) TestBumpSchemaVersionCompactionRejectsNonV3Segment() {
 	s.prepareBumpSchemaVersionCompaction()
 
-	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
-		{
-			CollectionID:   1,
-			PartitionID:    1,
-			SegmentID:      100,
-			FieldBinlogs:   []*datapb.FieldBinlog{}, // Empty field binlogs
-			InsertChannel:  "test_channel",
-			StorageVersion: storage.StorageV2,
-		},
-	}
+	s.Require().NoError(s.task.preCompact())
+	s.task.plan.SegmentBinlogs[0].StorageVersion = storage.StorageV2
 
-	_, err := s.task.Compact()
-	s.Error(err)
-	s.Contains(err.Error(), "requires a StorageV3 segment with manifest")
+	err := s.task.preCompact()
+	s.Require().ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "requires a StorageV3 segment with manifest")
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestBumpSchemaVersionCompactionMultipleSegments() {
