@@ -209,7 +209,9 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		r.mu.Unlock()
 		for _, oracle := range next {
 			for _, event := range batch {
-				oracle.ApplyLiveEvent(ctx, event)
+				if err := oracle.ApplyLiveEvent(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 	}

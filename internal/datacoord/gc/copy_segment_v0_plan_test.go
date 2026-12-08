@@ -240,7 +240,7 @@ func (f *v0CopyPlanFixture) createPending(jobID, taskID, firstSegment int64) *co
 func (f *v0CopyPlanFixture) acceptOnWorker(req *datapb.CopySegmentRequest) {
 	f.t.Helper()
 	cfg := req.GetStorageConfig()
-	task := importv2.NewCopySegmentTask(f.ctx, req, f.worker, f.cm, f.cm, cfg, localCopyObjects{f.cm}, "", "", taskcommon.Resource{})
+	task := importv2.NewCopySegmentTask(f.ctx, make(chan struct{}, 2), req, f.worker, f.cm, f.cm, cfg, localCopyObjects{f.cm}, "", "", taskcommon.Resource{})
 	f.worker.Add(task)
 	if f.worker.Get(task.GetTaskID()) == task {
 		for _, future := range task.Execute() {

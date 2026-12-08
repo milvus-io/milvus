@@ -103,6 +103,143 @@ func resolveMilvusTableSnapshotMetadataPath(externalSource, externalSpec string)
 	return "", merr.WrapErrParameterInvalidMsg("milvus-table requires external_source to be a snapshot metadata JSON path without query or fragment components")
 }
 
+type milvusTableURIIdentity struct {
+	scheme   string
+	bucket   string
+	endpoint string
+}
+
+type milvusTableSnapshotRootRebaser struct {
+	oldRoot        string
+	newRoot        string
+	newHasURI      bool
+	sourceIdentity *milvusTableURIIdentity
+}
+
+func canonicalMilvusTableScheme(scheme string) string {
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	switch scheme {
+	case "gcs":
+		return "gs"
+	case "az":
+		return "azure"
+	default:
+		return scheme
+	}
+}
+
+func parseMilvusTableObjectPath(raw string) (string, milvusTableURIIdentity, bool, error) {
+	if raw == "" {
+		return "", milvusTableURIIdentity{}, false, nil
+	}
+	bucket, key, endpoint, err := snapshotio.ParseObjectURI(raw, false)
+	if err != nil {
+		return "", milvusTableURIIdentity{}, false, merr.WrapErrDataIntegrityMsg("invalid snapshot object path")
+	}
+	scheme, _, hasURI := strings.Cut(raw, "://")
+	if !hasURI {
+		return key, milvusTableURIIdentity{}, false, nil
+	}
+	return key, milvusTableURIIdentity{
+		scheme:   canonicalMilvusTableScheme(scheme),
+		bucket:   bucket,
+		endpoint: strings.ToLower(endpoint),
+	}, true, nil
+}
+
+func newMilvusTableSnapshotRootRebaser(metadataBytes []byte, metadataPath string) (*milvusTableSnapshotRootRebaser, error) {
+	metadata, err := snapshotio.ParseSnapshotMetadata(metadataBytes)
+	if err != nil {
+		return nil, merr.Wrap(err, "parse milvus snapshot metadata")
+	}
+	if metadata.GetLayout() != datapb.SnapshotLayout_SnapshotLayoutSelfContained {
+		return nil, nil
+	}
+	key, newIdentity, newHasURI, err := parseMilvusTableObjectPath(metadataPath)
+	if err != nil {
+		return nil, err
+	}
+	return newMilvusTableSnapshotRootRebaserForMetadata(metadata, key, newIdentity, newHasURI)
+}
+
+func newMilvusTableSnapshotRootRebaserForMetadata(
+	metadata *datapb.SnapshotMetadata,
+	key string,
+	newIdentity milvusTableURIIdentity,
+	newHasURI bool,
+) (*milvusTableSnapshotRootRebaser, error) {
+	newRoot, _, _, found := snapshotio.SnapshotBundleAnchor(key)
+	if !found {
+		return nil, merr.WrapErrDataIntegrityMsg("self-contained snapshot metadata requires a bundle anchor")
+	}
+	oldKey, oldIdentity, oldHasURI, err := parseMilvusTableObjectPath(metadata.GetSnapshotInfo().GetS3Location())
+	if err != nil {
+		return nil, err
+	}
+	oldRoot, _, _, oldFound := snapshotio.SnapshotBundleAnchor(oldKey)
+	var sourceIdentity *milvusTableURIIdentity
+	if oldFound {
+		if oldHasURI {
+			sourceIdentity = &oldIdentity
+		}
+	} else {
+		// Like Restore, do not infer relocation without an export-time anchor.
+		oldRoot = newRoot
+		if newHasURI {
+			sourceIdentity = &newIdentity
+		}
+	}
+	return &milvusTableSnapshotRootRebaser{
+		oldRoot:        oldRoot,
+		newRoot:        newRoot,
+		newHasURI:      newHasURI,
+		sourceIdentity: sourceIdentity,
+	}, nil
+}
+
+func (r *milvusTableSnapshotRootRebaser) rebasePath(src string) (string, error) {
+	if r == nil || src == "" {
+		return src, nil
+	}
+	key, identity, hasURI, err := parseMilvusTableObjectPath(src)
+	if err != nil {
+		return "", err
+	}
+	// Reject URI references pointing at a different scheme/bucket/endpoint than
+	// the snapshot's own storage identity before stripping the URI prefix.
+	if hasURI && (r.sourceIdentity == nil || identity != *r.sourceIdentity) {
+		return "", merr.WrapErrDataIntegrityMsg("snapshot path is outside its bundle")
+	}
+	// Require a strict, non-empty child path inside oldRoot:
+	// - Reject exact oldRoot ("old") and trailing-slash ("old/"), which would
+	//   point at the bundle root itself or collapse to "" when newRoot == "".
+	// - Reject a leading "/" in the relative suffix ("old//...") or in a
+	//   bucket-root key ("/..."), because resolveExternalRelativePath treats
+	//   any leading-"/" path as an absolute local filesystem path instead of
+	//   an object key in the external bucket.
+	if r.oldRoot != "" {
+		if !strings.HasPrefix(key, r.oldRoot+"/") {
+			return "", merr.WrapErrDataIntegrityMsg("snapshot path is outside its bundle")
+		}
+		relative := strings.TrimPrefix(key, r.oldRoot+"/")
+		if relative == "" || strings.HasPrefix(relative, "/") {
+			return "", merr.WrapErrDataIntegrityMsg("snapshot path is outside its bundle")
+		}
+	} else if key == "" || strings.HasPrefix(key, "/") {
+		return "", merr.WrapErrDataIntegrityMsg("snapshot path is outside its bundle")
+	}
+	// V5 stores complete keys. Rebase before external filesystem resolution so
+	// a moved bundle uses its current root and bucket for Avro, native manifest
+	// entry points and L0 deltalogs. Native manifest contents remain unchanged.
+	rebased := snapshotio.RebaseObjectPath(key, r.oldRoot, r.newRoot)
+	// Final fail-closed guard: never emit an empty path or a leading-"/" local
+	// path when resolving against a remote external object store.
+	if rebased == "" || (r.newHasURI && strings.HasPrefix(rebased, "/")) {
+		return "", merr.WrapErrDataIntegrityMsg("snapshot path is outside its bundle")
+	}
+	return rebased, nil
+}
+
 // buildMilvusTableFileInfosFromSnapshotMetadata converts snapshot metadata into
 // one FileInfo per source StorageV3 segment manifest. L0 deltalogs are attached
 // to every source segment because they are snapshot-level delete overlays.
@@ -153,7 +290,7 @@ func buildMilvusTableFileInfosFromSnapshotMetadata(
 		}
 		manifestPath, err := resolveManifestPath(manifest.GetManifest())
 		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "resolve source segment manifest %s", manifest.GetManifest())
+			return nil, merr.Wrapf(err, "resolve source segment manifest %s", manifest.GetManifest())
 		}
 		sourceSegment, ok := sourceSegments[manifest.GetSegmentId()]
 		if !ok {

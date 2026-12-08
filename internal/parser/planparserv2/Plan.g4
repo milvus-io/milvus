@@ -21,9 +21,9 @@ expr:
 	| expr LIKE expr                                                                                        # Like
 	| expr REGEXMATCH expr                                                                                  # RegexMatch
 	| expr REGEXNOTMATCH expr                                                                               # RegexNotMatch
-	| TEXTMATCH'('fieldName',' expr (',' textMatchOption)? ')'                                             # TextMatch
-	| TEXTMATCHFUZZY'('fieldName',' expr ',' Identifier ASSIGN IntegerConstant ')'                         # TextMatchFuzzy
-	| PHRASEMATCH'('fieldName',' expr (',' expr)? ')'       			                                    # PhraseMatch
+	| TEXTMATCH'('textField',' expr (',' textMatchOption)? ')'                                             # TextMatch
+	| TEXTMATCHFUZZY'('textField',' expr ',' Identifier ASSIGN IntegerConstant ')'                         # TextMatchFuzzy
+	| PHRASEMATCH'('textField',' expr (',' expr)? ')'       			                                    # PhraseMatch
 	| RANDOMSAMPLE'(' expr ')'						     						                            # RandomSample
 	| ElementFilter'('fieldName',' expr')'                                	                                # ElementFilter
 	| op=(MATCH_ALL | MATCH_ANY) '(' fieldName ',' expr ')'                                                 # MatchSimple
@@ -90,8 +90,16 @@ fieldReference:
 	| StructIndexFieldIdentifier
 	| StructSubFieldIdentifier;
 
+textField: fieldName | StructSubFieldIdentifier;
+
 textMatchOption:
 	MINIMUM_SHOULD_MATCH ASSIGN IntegerConstant;
+
+// Nothing calls entry: handleInternal parses with expr and checks for EOF itself.
+// The rule tells ANTLR that EOF can follow expr. Without it, SLL prediction finds
+// no viable alternative at the end of every input and takes its slow error path,
+// building a NoViableAltException and splitting the config set on every parse.
+entry: expr EOF;
 
 LBRACE: '{';
 RBRACE: '}';

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -526,7 +527,7 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		// absent sub-fields from. The other siblings are not needed, and a
 		// VectorArray sibling would load its whole vector payload.
 		readStruct := proto.Clone(st).(*schemapb.StructArrayFieldSchema)
-		provider := structShapeProvider(st, diff.existingFields, selected)
+		provider := util.StructShapeProvider(st, diff.existingFields, selected)
 		readStruct.Fields = lo.Filter(readStruct.GetFields(), func(child *schemapb.FieldSchema, _ int) bool {
 			_, isSelected := selected[child.GetFieldID()]
 			return isSelected || (provider != nil && child.GetFieldID() == provider.GetFieldID())
@@ -541,39 +542,6 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		EnableDynamicField: schema.GetEnableDynamicField(),
 		Properties:         schema.GetProperties(),
 	}, logicalInputFieldIDs, nil
-}
-
-// structShapeProvider picks the stored sibling that gives a partially stored
-// struct its element counts and row validity: a selected sub-field that is
-// stored needs no other sibling; otherwise a scalar Array (a native list
-// before a legacy one) before an ArrayOfVector, whose payload is the most
-// expensive to read, then the lowest field ID, as the sealed loader prefers.
-// It returns nil when the segment stores no sub-field of the struct.
-func structShapeProvider(st *schemapb.StructArrayFieldSchema, existingFields map[int64]struct{}, selected map[int64]struct{}) *schemapb.FieldSchema {
-	rank := func(child *schemapb.FieldSchema) int {
-		switch {
-		case child.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(child):
-			return 0
-		case child.GetDataType() == schemapb.DataType_Array:
-			return 1
-		default:
-			return 2
-		}
-	}
-	var provider *schemapb.FieldSchema
-	for _, child := range st.GetFields() {
-		if _, stored := existingFields[child.GetFieldID()]; !stored {
-			continue
-		}
-		if _, isSelected := selected[child.GetFieldID()]; isSelected {
-			return child
-		}
-		if provider == nil || rank(child) < rank(provider) ||
-			(rank(child) == rank(provider) && child.GetFieldID() < provider.GetFieldID()) {
-			provider = child
-		}
-	}
-	return provider
 }
 
 func (t *bumpSchemaVersionCompactionTask) fullRewriteSegmentID() (int64, error) {

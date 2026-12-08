@@ -101,9 +101,6 @@ func isLocalMutationValidationErr(err error) bool {
 	return errors.Is(err, tikverr.ErrCannotSetNilValue)
 }
 
-// For reads by prefix we can customize the scan size to increase/decrease rpc calls.
-var SnapshotScanSize int
-
 // defaultRequestTimeout is the default timeout for tikv request.
 const (
 	defaultRequestTimeout = 10 * time.Second
@@ -157,8 +154,9 @@ var _ kv.MetaKv = (*txnTiKV)(nil)
 
 // txnTiKV implements MetaKv and TxnKV interface. It supports processing multiple kvs within one transaction.
 type txnTiKV struct {
-	txn      *txnkv.Client
-	rootPath string
+	snapshotScanSize int
+	txn              *txnkv.Client
+	rootPath         string
 
 	requestTimeout time.Duration
 }
@@ -172,17 +170,16 @@ func (kv *txnTiKV) MaxTxnOps() int {
 
 // NewTiKV creates a new txnTiKV client.
 func NewTiKV(txn *txnkv.Client, rootPath string, options ...Option) *txnTiKV {
-	SnapshotScanSize = Params.TiKVCfg.SnapshotScanSize.GetAsInt()
-
 	opt := defaultOption()
 	for _, option := range options {
 		option(opt)
 	}
 
 	kv := &txnTiKV{
-		txn:            txn,
-		rootPath:       rootPath,
-		requestTimeout: opt.requestTimeout,
+		snapshotScanSize: Params.TiKVCfg.SnapshotScanSize.GetAsInt(),
+		txn:              txn,
+		rootPath:         rootPath,
+		requestTimeout:   opt.requestTimeout,
 	}
 	return kv
 }
@@ -253,7 +250,7 @@ func (kv *txnTiKV) HasPrefix(ctx context.Context, prefix string) (bool, error) {
 		return false, ctxErr
 	}
 
-	ss := getSnapshot(kv.txn, SnapshotScanSize)
+	ss := getSnapshot(kv.txn, kv.snapshotScanSize)
 
 	// Retrieve bounding keys for prefix
 	startKey := []byte(prefix)
@@ -319,7 +316,7 @@ func (kv *txnTiKV) MultiLoad(ctx context.Context, keys []string) ([]string, erro
 	byteKeys := batchConvertFromString(kv.rootPath, keys)
 
 	// Since only reading, use Snapshot for less overhead
-	ss := getSnapshot(kv.txn, SnapshotScanSize)
+	ss := getSnapshot(kv.txn, kv.snapshotScanSize)
 
 	keyMap, err := ss.BatchGet(ctx, byteKeys)
 	if err != nil {
@@ -363,7 +360,7 @@ func (kv *txnTiKV) LoadWithPrefix(ctx context.Context, prefix string) ([]string,
 		return nil, nil, ctxErr
 	}
 
-	ss := getSnapshot(kv.txn, SnapshotScanSize)
+	ss := getSnapshot(kv.txn, kv.snapshotScanSize)
 
 	// Retrieve key-value pairs with the specified prefix
 	startKey := []byte(prefix)
@@ -913,7 +910,7 @@ func (kv *txnTiKV) getTiKVMeta(ctx context.Context, key string) (string, error) 
 
 	start := timerecord.NewTimeRecorder("getTiKVMeta")
 
-	ss := getSnapshot(kv.txn, SnapshotScanSize)
+	ss := getSnapshot(kv.txn, kv.snapshotScanSize)
 
 	val, err := ss.Get(ctx1, []byte(key))
 	if err != nil {

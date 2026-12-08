@@ -42,7 +42,7 @@
 #include "index/test_utils/AssertHelpers.h"
 #include "index/test_utils/TestArtifactIO.h"
 #include "storage/AsyncIndexEntryReader.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/RemoteInputStream.h"
@@ -123,7 +123,7 @@ Load(std::shared_ptr<arrow::Buffer> bytes, Reader kind) {
         return std::move(*index);
     }
     const auto priority = proto::common::LoadPriority::HIGH;
-    auto executor = storage::ResolveAsyncLoadExecutor({}, priority);
+    auto executor = storage::ResolveLoadExecutor({}, priority);
     PackedIndexSource source{std::shared_ptr<storage::AsyncIndexEntryReader>(
         folly::coro::blockingWait(folly::coro::co_withExecutor(
             executor,

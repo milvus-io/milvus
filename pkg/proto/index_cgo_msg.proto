@@ -82,6 +82,17 @@ message OptionalFieldInfo {
   int32 element_type = 5;
 }
 
+// Request-local shape source for a physically absent StructArray text child.
+// A present message without a sibling or candidates describes an absent whole struct.
+message StructTextIndexSource {
+  schema.FieldSchema sibling_field_schema = 1;
+  // StorageV1 only; packed and manifest builds reuse the segment source.
+  repeated string sibling_insert_files = 2;
+  // StorageV3 (manifest) ordered fallback siblings in StructShapeProvider priority order.
+  // Resolved lazily in C++ only when the target field is physically absent from the manifest.
+  repeated schema.FieldSchema candidate_sibling_schemas = 3;
+}
+
 message BuildIndexInfo {
   string clusterID = 1;
   int64 buildID = 2;
@@ -121,6 +132,7 @@ message BuildIndexInfo {
   // External collection fields (empty for regular collections)
   string external_source = 33;
   string external_spec = 34;
+  StructTextIndexSource struct_text_source = 35;
 }
 
 message StoragePluginContext {

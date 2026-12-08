@@ -344,7 +344,11 @@ func (hc *handlerClientImpl) createHandlerAfterStreamingNodeReady(ctx context.Co
 
 			// Check if the error is permanent failure until new assignment.
 			if assign != nil && isPermanentFailureUntilNewAssignment(err) {
-				reportErr := hc.rebalanceTrigger.ReportAssignmentError(ctx, assign.Channel, err)
+				// Reporting is best effort. A missing coordinator must not block
+				// retrying against the next session-advertised writer.
+				reportCtx, cancel := context.WithTimeout(ctx, backoff.InitialInterval)
+				reportErr := hc.rebalanceTrigger.ReportAssignmentError(reportCtx, assign.Channel, err)
+				cancel()
 				logger.Info(ctx, "report assignment error", mlog.NamedError("assignmentError", err), mlog.Err(reportErr))
 			}
 		} else {

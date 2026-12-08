@@ -139,3 +139,14 @@ Exclusive test remains applicable to brokers such as Pulsar 2.8.2.
 - `pkg/streaming/walimpls/impls/autowalimpls/retry.go` — physical retries, backoff, retry metrics and logs
 - `internal/streamingnode/server/wal/adaptor/wal_adaptor.go` — logical append context, outer trace and writer fencing
 - `internal/streamingnode/server/wal/adaptor/scanner_adaptor.go` — consumer ordering, physical deduplication and transaction assembly
+
+## Physical payload chunking
+
+SN always splits oversized encoded payloads below the interceptor chain when
+its backend has a configured record budget. There is no `streaming.splitChunkSN`
+setting in 3.1. Insert V2/Upsert producers send one logical message per nonempty
+VChannel group. Standalone Delete can emit multiple logical messages per VChannel
+to satisfy `quotaAndLimits.limits.maxDeleteSize`; each remains eligible for SN
+physical chunking. Proxy has no `proxy.splitChunk` setting. Chunk assembly remains unconditional before
+body interpretation. A backend without a chunk budget keeps single-record writes.
+See [WAL payload chunking](../../../design-docs/design_docs/20260822-wal-payload-chunking.md).

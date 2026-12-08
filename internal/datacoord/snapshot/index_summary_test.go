@@ -90,14 +90,30 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 		data.Segments[0].IndexFiles = append(data.Segments[0].IndexFiles, info)
 		require.NoError(t, cm.Write(ctx, info.GetIndexFilePaths()[0], []byte(entry.IndexName)))
 	}
+	sm := &SnapshotMeta{
+		reader: snapshotstorage.NewSnapshotReader(cm),
+		writer: snapshotstorage.NewSnapshotWriter(cm),
+	}
+	sourceURI, err := sm.writer.Save(ctx, data)
+	require.NoError(t, err)
 	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
 	})
 	exportRoot := filepath.Join(cm.RootPath(), "exported")
-	uri, err := exportSnapshot(ctx, cm, cm, copier, "", "", data, exportRoot)
+	req := &datapb.SnapshotExportCopyRequest{
+		TaskId: 1, SegmentEnd: 1, SnapshotId: 1, CollectionId: 1,
+		SnapshotMetadataPath: sourceURI, TargetUri: exportRoot,
+		SourceStorageConfig: cfg,
+	}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: cfg}
+	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
 	require.NoError(t, err)
-	sm := &SnapshotMeta{}
-	bundle, err := sm.ReadAndValidateExternalSnapshotDataWithChunkManager(ctx, cm, uri, true, cfg)
+	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,
+		[]*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 1, Result: copied}}, cm, resolved)
+	require.NoError(t, err)
+	uri := final.MetadataURI
+	require.NoError(t, commitSnapshotExportMetadata(ctx, cm, exportRoot, uri))
+	bundle, err := sm.ReadAndValidateExternalSnapshotDataWithChunkManager(ctx, cm, cfg, uri, true)
 	require.NoError(t, err)
 	require.Len(t, bundle.Indexes, 2, "restore retains the logical flat definition")
 	require.Equal(t, []int64{20}, bundle.BuildIDs)
@@ -123,7 +139,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 			FieldId: 100, ColumnName: "100", IndexId: 1000, IndexName: "vector", IndexType: "FLAT",
 		}},
 	}
-	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, cm, cfg, cfg, copier, "", "",
+	result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
 		&datapb.CopySegmentSource{
 			CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV3,
 			ManifestPath: segment.GetManifestPath(), ManifestHasIndex: segment.ManifestHasIndex,
@@ -315,7 +331,19 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 		return cm.Copy(ctx, source, target)
 	})
 	targetRoot := filepath.Join(cm.RootPath(), "exported")
-	uri, err := exportSnapshot(ctx, cm, cm, copier, "", "", loaded, targetRoot)
+	req := &datapb.SnapshotExportCopyRequest{
+		TaskId: 1, SegmentEnd: 1, SnapshotId: 1, CollectionId: 1,
+		SnapshotMetadataPath: data.SnapshotInfo.GetS3Location(), TargetUri: targetRoot,
+		SourceStorageConfig: config,
+	}
+	resolved := &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, Copier: copier, ForeignStorageConfig: config}
+	copied, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
+	require.NoError(t, err)
+	final, err := snapshotstorage.FinalizeSnapshotExport(ctx, req,
+		[]*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 1, Result: copied}}, cm, resolved)
+	require.NoError(t, err)
+	uri := final.MetadataURI
+	err = commitSnapshotExportMetadata(ctx, cm, targetRoot, uri)
 	require.NoError(t, err)
 	bundle, err := sm.reader.ReadSnapshot(ctx, uri, true)
 	require.NoError(t, err)
@@ -342,4 +370,53 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "snapshot build 23 is missing")
 	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
+
+	// Finalization must reject missing global builds across shards before publishing metadata.
+	sourceURI, err := sm.writer.Save(ctx, stored)
+	require.NoError(t, err)
+	req.SnapshotMetadataPath = sourceURI
+	req.TargetUri = filepath.Join(cm.RootPath(), "missing-build-export")
+	missingShard, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
+	require.NoError(t, err)
+	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req,
+		[]*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 1, Result: missingShard}}, cm, resolved)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "snapshot build 23 is missing")
+	_, missingMetaPath := snapshotstorage.GetSnapshotPaths(req.TargetUri, req.CollectionId, req.SnapshotId)
+	exists, err = cm.Exist(ctx, missingMetaPath)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	// A build explicitly completed without files in another range is valid across shards.
+	stored.BuildIDs[len(stored.BuildIDs)-1] = 24
+	stored.Segments = append(stored.Segments, &datapb.SegmentDescription{
+		SegmentId: 4, PartitionId: 2,
+		IndexFiles: []*indexpb.IndexFilePathInfo{{SegmentID: 4, BuildID: 24}},
+	})
+	stored.SegmentIDs = append(stored.SegmentIDs, 4)
+	sourceURI, err = sm.writer.Save(ctx, stored)
+	require.NoError(t, err)
+	req.SnapshotMetadataPath = sourceURI
+	req.TargetUri = filepath.Join(cm.RootPath(), "multi-shard-export")
+	shard1, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
+	require.NoError(t, err)
+	req2 := proto.Clone(req).(*datapb.SnapshotExportCopyRequest)
+	req2.TaskId, req2.SegmentStart, req2.SegmentEnd = 2, 1, 2
+	shard2, err := snapshotstorage.ExecuteSnapshotExport(ctx, req2, cm, resolved, make(chan struct{}, 2), nil)
+	require.NoError(t, err)
+	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{
+		{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: shard1},
+		{TaskId: 2, SegmentStart: 1, SegmentEnd: 2, Result: shard2},
+	}, cm, resolved)
+	require.NoError(t, err)
+
+	// Cross-shard duplicate BuildIDs must be rejected at finalization.
+	dupShard2 := proto.Clone(shard2).(*datapb.SnapshotExportCopyResponse)
+	dupShard2.ResolvedBuildIds = append(dupShard2.ResolvedBuildIds, shard1.GetResolvedBuildIds()...)
+	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{
+		{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: shard1},
+		{TaskId: 2, SegmentStart: 1, SegmentEnd: 2, Result: dupShard2},
+	}, cm, resolved)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "duplicate or unexpected build")
 }

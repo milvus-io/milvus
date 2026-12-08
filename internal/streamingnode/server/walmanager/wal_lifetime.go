@@ -12,17 +12,18 @@ import (
 
 // newWALLifetime create a WALLifetime with opener.
 // The wal open operations are canceled when openingCtx is done.
-func newWALLifetime(openingCtx context.Context, opener wal.Opener, channel string, logger *mlog.Logger) *walLifetime {
+func newWALLifetime(openingCtx context.Context, opener wal.Opener, channel string, logger *mlog.Logger, routeChanged chan<- struct{}) *walLifetime {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &walLifetime{
-		ctx:        ctx,
-		cancel:     cancel,
-		openingCtx: openingCtx,
-		channel:    channel,
-		finish:     make(chan struct{}),
-		opener:     opener,
-		statePair:  newWALStatePair(),
-		logger:     logger.With(mlog.String("channel", channel)),
+		ctx:          ctx,
+		routeChanged: routeChanged,
+		cancel:       cancel,
+		openingCtx:   openingCtx,
+		channel:      channel,
+		finish:       make(chan struct{}),
+		opener:       opener,
+		statePair:    newWALStatePair(),
+		logger:       logger.With(mlog.String("channel", channel)),
 	}
 	go l.backgroundTask()
 	return l
@@ -35,10 +36,11 @@ func newWALLifetime(openingCtx context.Context, opener wal.Opener, channel strin
 // term is always increasing, available is always before unavailable in same term, such as:
 // (-1, false) -> (0, true) -> (1, true) -> (2, true) -> (3, false) -> (7, true) -> ...
 type walLifetime struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	openingCtx context.Context // done when the owner cancels the wal open operations.
-	channel    string
+	routeChanged chan<- struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	openingCtx   context.Context // done when the owner cancels the wal open operations.
+	channel      string
 
 	finish    chan struct{}
 	opener    wal.Opener
@@ -46,8 +48,7 @@ type walLifetime struct {
 	logger    *mlog.Logger
 }
 
-// GetWAL returns a available wal instance for the channel.
-// Return nil if the wal is not available now.
+// GetWAL returns the open WAL for the channel, even if it has become unavailable.
 func (w *walLifetime) GetWAL() wal.WAL {
 	return w.statePair.GetWAL()
 }
@@ -95,7 +96,7 @@ func (w *walLifetime) Close() {
 	logger := mlog.With(mlog.String("current", toStateString(currentState)))
 	if oldWAL := currentState.GetWAL(); oldWAL != nil {
 		oldWAL.Close()
-		w.statePair.SetCurrentState(newUnavailableCurrentState(currentState.Term(), nil))
+		w.setStateAndNotifyRoutes(newUnavailableCurrentState(currentState.Term(), nil))
 		logger.Info(w.ctx, "close current term wal done at wal life time close")
 	}
 	logger.Info(w.ctx, "wal lifetime closed")
@@ -146,7 +147,7 @@ func (w *walLifetime) doLifetimeChanged(expectedState expectedWALState) {
 		logger.Info(w.ctx, "close current term wal done")
 		// Push term to current state unavailable and open a new wal.
 		// -> (currentTerm,false)
-		w.statePair.SetCurrentState(newUnavailableCurrentState(term, nil))
+		w.setStateAndNotifyRoutes(newUnavailableCurrentState(term, nil))
 	}
 
 	// If expected state is unavailable, change term to expected state and return.
@@ -172,5 +173,13 @@ func (w *walLifetime) doLifetimeChanged(expectedState expectedWALState) {
 	}
 	logger.Info(w.ctx, "open new wal done")
 	// -> (expectedTerm,true)
-	w.statePair.SetCurrentState(newAvailableCurrentState(l))
+	w.setStateAndNotifyRoutes(newAvailableCurrentState(l))
+}
+
+func (w *walLifetime) setStateAndNotifyRoutes(state currentWALState) {
+	w.statePair.SetCurrentState(state)
+	select {
+	case w.routeChanged <- struct{}{}:
+	default:
+	}
 }

@@ -61,13 +61,10 @@ type createCollectionTask struct {
 	preserveFieldID bool
 	// Set only for a snapshot stored by this cluster, never from request properties.
 	restoreAnalyzerDefinitions bool
-	// allowStructSubFieldOriginMarker accepts the internal origin marker on
-	// struct sub-fields. Only restore from a snapshot sets it: that restore
-	// copies segments as they are, so the sub-fields added after their struct
-	// still lack columns in old segments and must keep the marker. Every
-	// CreateCollection request, with or without preserve_field_ids, is rejected
-	// when it carries the marker.
-	allowStructSubFieldOriginMarker bool
+	// Only PrepareRestoreCollection sets fromSnapshot. CreateCollection can
+	// preserve field IDs but still has to validate a newly supplied schema.
+	fromSnapshot        bool
+	verifiedMilvusTable bool
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -165,8 +162,13 @@ func (t *createCollectionTask) checkMaxCollectionsPerDB(ctx context.Context, dbC
 	return check(maxColNumPerDB)
 }
 
-func checkGeometryDefaultValue(value string) error {
-	if _, err := common.ConvertWKTToWKB(value); err != nil {
+func checkGeometryDefaultValue(value *schemapb.ValueField, stored bool) error {
+	// Older versions could persist malformed WKT. Backfill reports it
+	// when a segment actually needs the stored default.
+	if _, isText := value.GetData().(*schemapb.ValueField_StringData); stored && isText {
+		return nil
+	}
+	if _, err := common.ConvertWKTToWKB(value.GetStringData()); err != nil {
 		mlog.Warn(context.TODO(), "invalid default value for geometry field", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("invalid default value for geometry field")
 	}
@@ -191,7 +193,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return merr.WrapErrParameterInvalid("collection name matches schema name", "don't match", msg)
 	}
 
-	if err := checkFieldSchema(schema.GetFields()); err != nil {
+	if err := validateFieldSchemas(schema.GetFields(), t.fromSnapshot, t.verifiedMilvusTable); err != nil {
 		return err
 	}
 
@@ -206,7 +208,7 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 		return err
 	}
 
-	if t.allowStructSubFieldOriginMarker {
+	if t.fromSnapshot {
 		if err := validateRestoredStructSubFieldOriginMarkers(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -215,13 +217,14 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 			return err
 		}
 	}
-	// A restored collection (preserveFieldID) keeps its stored schema, whose
-	// sub-fields may carry enable_match or enable_analyzer from an earlier
-	// version, so only a new schema is checked for them.
-	if !t.preserveFieldID {
-		if err := schemautil.RejectStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
+	if err := schemautil.ValidateStructSubFieldsTextMatchMarker(schema.GetStructArrayFields()); err != nil {
+		return err
+	}
+	if !t.fromSnapshot && !t.preserveFieldID {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(schema.GetStructArrayFields()); err != nil {
 			return err
 		}
+		schemautil.MarkStructSubFieldsTextMatch(schema.GetStructArrayFields())
 	}
 	if err := checkStructArrayFieldSchema(schema.GetStructArrayFields()); err != nil {
 		return err
@@ -272,8 +275,10 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 	var err error
 	if t.restoreAnalyzerDefinitions {
 		previous := &model.Collection{
-			Fields: schema.GetFields(), Functions: model.UnmarshalFunctionModels(schema.GetFunctions()),
-			FileResourceIds: schema.GetFileResourceIds(),
+			Fields:            schema.GetFields(),
+			StructArrayFields: model.UnmarshalStructArrayFieldModels(schema.GetStructArrayFields()),
+			Functions:         model.UnmarshalFunctionModels(schema.GetFunctions()),
+			FileResourceIds:   schema.GetFileResourceIds(),
 		}
 		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
 	} else {
@@ -593,7 +598,7 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
 		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
 	}
-
+	t.verifiedMilvusTable = true
 	return nil
 }
 
@@ -923,12 +928,27 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 			return err
 		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
-		if !existedCollInfo.Equal(*newCollInfo) && !t.matchesPreUpgradePreservedCollection(existedCollInfo, newCollInfo) && !t.matchesExistingMilvusTable(existedCollInfo, newCollInfo) {
+		existedColl := withoutInternalStructSubFieldParams(existedCollInfo)
+		newColl := withoutInternalStructSubFieldParams(newCollInfo)
+		if !existedColl.Equal(*newColl) && !t.matchesPreUpgradePreservedCollection(existedColl, newColl) && !t.matchesExistingMilvusTable(existedColl, newColl) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
 		}
 		return errIgnoredCreateCollection
 	}
 	return nil
+}
+
+func withoutInternalStructSubFieldParams(coll *model.Collection) *model.Collection {
+	if coll == nil || len(coll.StructArrayFields) == 0 {
+		return coll
+	}
+	clone := coll.Clone()
+	for _, structField := range clone.StructArrayFields {
+		for _, field := range structField.Fields {
+			field.TypeParams = schemautil.StripStructSubFieldComparisonParams(field.TypeParams)
+		}
+	}
+	return clone
 }
 
 func (t *createCollectionTask) matchesExistingMilvusTable(existing, candidate *model.Collection) bool {
@@ -1040,7 +1060,7 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 
 func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.AnalyzerInfo, error) {
 	analyzerInfos := make([]*querypb.AnalyzerInfo, 0)
-	for _, field := range collSchema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(collSchema) {
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {
 			return nil, err
 		}

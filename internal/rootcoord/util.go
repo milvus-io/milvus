@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -153,6 +154,10 @@ func getCollectionRateLimitConfig(properties map[string]string, configKey string
 	return getRateLimitConfig(properties, configKey, getCollectionRateLimitConfigDefaultValue(configKey))
 }
 
+func validQuotaRate(rate float64) bool {
+	return rate >= 0 && rate <= math.MaxFloat64
+}
+
 func getRateLimitConfig(properties map[string]string, configKey string, configValue float64) float64 {
 	megaBytes2Bytes := func(v float64) float64 {
 		return v * 1024.0 * 1024.0
@@ -198,7 +203,7 @@ func getRateLimitConfig(properties map[string]string, configKey string, configVa
 		}
 
 		rateInBytes := toBytesIfNecessary(rate)
-		if rateInBytes < 0 {
+		if !validQuotaRate(rateInBytes) {
 			return configValue
 		}
 		return rateInBytes
@@ -383,8 +388,22 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false, false)
+}
+
+func checkFieldParams(params []*commonpb.KeyValuePair, kind string, allowStored bool) error {
+	if allowStored {
+		// Old snapshots may repeat identical pairs. Keep conflicting values visible to validation.
+		params = lo.UniqBy(params, func(p *commonpb.KeyValuePair) [2]string {
+			return [2]string{p.GetKey(), p.GetValue()}
+		})
+	}
+	return typeutil.CheckDupKvPairs(params, kind)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, verifiedMilvusTable bool) error {
 	for _, fieldSchema := range fieldSchemas {
-		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
+		if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
 			return err
 		}
 		if err := typeutil.ValidateFieldTypeSchema(fieldSchema); err != nil {
@@ -411,6 +430,16 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
+		allowStored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
+		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", allowStored); err != nil {
+			return err
+		}
+		if err := validateLocalFormat(fieldSchema); err != nil {
+			return err
+		}
+		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", allowStored); err != nil {
+			return err
+		}
 		if fieldSchema.GetDefaultValue() != nil {
 			if fieldSchema.IsPrimaryKey {
 				msg := fmt.Sprintf("primary field not support default_value, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
@@ -426,7 +455,10 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				return checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData())
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), allowStored); err != nil {
+					return err
+				}
+				continue
 			}
 			errTypeMismatch := func(fieldName, fieldType, defaultValueType string) error {
 				msg := fmt.Sprintf("type (%s) of field (%s) is not equal to the type(%s) of default_value", fieldType, fieldName, defaultValueType)
@@ -500,33 +532,35 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 					return merr.WrapErrParameterInvalidErr(err, "invalid default json value, milvus only supports json map")
 				}
 			default:
-				panic("default value unsupport data type")
+				return merr.WrapErrParameterInvalidMsg("unsupported or empty default value for field %s", fieldSchema.GetName())
 			}
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
-			return err
-		}
-		if err := validateLocalFormat(fieldSchema); err != nil {
-			return err
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
-			return err
 		}
 	}
 
 	return nil
 }
 
+// rejectInternalStructSubFieldParams rejects user-supplied sub-fields that carry
+// any internal marker (used by AddStructField where ops parameters are disallowed).
+func rejectInternalStructSubFieldParams(schemas []*schemapb.StructArrayFieldSchema) error {
+	for _, structField := range schemas {
+		for _, field := range structField.GetFields() {
+			if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // rejectStructSubFieldOriginMarkers rejects user-supplied sub-fields that carry
-// the internal origin marker. It is not part of checkStructArrayFieldSchema
+// the internal added-child origin marker. It is not part of checkStructArrayFieldSchema
 // because that check also runs on an existing struct merged with an added
 // sub-field, whose earlier added sub-fields carry the marker legitimately.
-// schemautil.RejectStructSubFieldTextMatch stays out of it for the same
-// reason: stored sub-fields may carry enable_match or enable_analyzer.
 func rejectStructSubFieldOriginMarkers(schemas []*schemapb.StructArrayFieldSchema) error {
 	for _, structField := range schemas {
 		for _, field := range structField.GetFields() {
-			if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
 				return err
 			}
 		}

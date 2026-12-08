@@ -9,6 +9,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -19,7 +20,9 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/mock_handler"
 	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
 	streamingnodehandler "github.com/milvus-io/milvus/internal/streamingnode/client/handler"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -150,6 +153,50 @@ func TestWAL(t *testing.T) {
 
 	resp = w.AppendMessages(ctx, newInsertMessage(vChannel1))
 	assert.Error(t, resp.UnwrapFirstError())
+}
+
+func TestReleaseWithBlockedControlChannelLoader(t *testing.T) {
+	store, closeStore, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	entered, unblock, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(unblock) })
+	defer mockey.Mock(kvfactory.OpenMetaKV).To(func() (kv.MetaKv, func(), error) {
+		close(entered)
+		<-unblock // TiKV construction can outlive cancellation of the loader.
+		return store, func() {
+			closeStore()
+			close(cleaned)
+		}, nil
+	}).Build().UnPatch()
+	defer resume()
+
+	cli, _ := kvfactory.GetEtcdAndPath()
+	w := newWALAccesser(cli)
+	old := singleton
+	singleton = w
+	defer func() { singleton = old }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("loader did not start opening the catalog")
+	}
+	// An in-flight replication request may be waiting on the loader while
+	// holding the accessor lifetime. It must also be released before Close waits.
+	require.True(t, w.lifetime.Add(typeutil.LifetimeStateWorking))
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := w.controlChannel.Get(context.Background())
+		w.lifetime.Done()
+		waiter <- err
+	}()
+	require.NoError(t, Release())
+	require.ErrorIs(t, <-waiter, context.Canceled)
+	resume()
+	select {
+	case <-cleaned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("loader did not release its store after the backend returned")
+	}
 }
 
 func TestReleaseTimeout(t *testing.T) {

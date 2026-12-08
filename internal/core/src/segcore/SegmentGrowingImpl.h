@@ -63,6 +63,7 @@
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
+#include "folly/Executor.h"
 #include "folly/FBVector.h"
 #include "geos_c.h"
 #include "google/protobuf/message.h"
@@ -132,10 +133,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                     milvus::OpContext* op_ctx = nullptr) override;
 
     void
-    load_field_data_internal(const LoadFieldDataInfo& load_info);
+    load_field_data_internal(const LoadFieldDataInfo& load_info,
+                             milvus::OpContext* op_ctx);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx);
 
     void
     // `reserved_offset` is the logical offset PreInsert reserved for this
@@ -919,9 +922,10 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * and loads each column group into the growing segment.
      *
      * @param manifest_path JSON string containing base_path and version fields
+     * @param op_ctx Operation context; null starts a new load sequence.
      */
     void
-    LoadColumnsGroups(std::string manifest_path);
+    LoadColumnsGroups(std::string manifest_path, milvus::OpContext* op_ctx);
 
     /**
      * @brief Load a single column group and return field data
@@ -934,6 +938,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param index Index of the column group to load
      * @param row_limit Number of rows covered by the recovery checkpoint
      * @param enable_async_load Use coroutine windows instead of HIGH-pool reads
+     * @param load_priority Resolved operation priority for async reads and admission
+     * @param load_executor Bound executor for async reads
      * @note Borrows the segment and arguments until the task completes.
      * @return Map of field IDs to their corresponding field data vectors
      */
@@ -944,7 +950,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
             properties,
         int64_t index,
         int64_t row_limit,
-        bool enable_async_load);
+        bool enable_async_load,
+        proto::common::LoadPriority load_priority,
+        folly::Executor::KeepAlive<> load_executor);
 
     void
     InitializeStructElementOffsets();
