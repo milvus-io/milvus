@@ -61,6 +61,26 @@ func TestReplicaViewFirstSealedVersion(t *testing.T) {
 	}
 }
 
+// An upgraded primary has already retired these v1 allocations. A newly opened
+// reader can still encounter their original CreateSegment in its retained tail.
+func TestReplicaViewReplaysMigratedSegmentTombstones(t *testing.T) {
+	meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 2}}}
+	segments := make(map[int64]*streamingpb.SegmentAssignmentMeta)
+	var tail []message.ImmutableMessage
+	for _, id := range []int64{101, 102} {
+		segments[id] = &streamingpb.SegmentAssignmentMeta{RecoveryVersion: 2, CollectionId: 1, Vchannel: "v1", PartitionId: 10, SegmentId: id, CheckpointTimeTick: 30, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED}
+		tail = append(tail, message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: id}).
+			WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(20).IntoImmutableMessage(walimplstest.NewTestMessageID(id)))
+	}
+	segments[102].SealedAtDataVersion = meta.Version.DataVersion
+	s, err := buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 40)
+	require.NoError(t, err)
+	require.Empty(t, s.SegmentSnapshot.Segments)
+	require.Len(t, s.SegmentSnapshot.FlushedSegments, 1)
+	require.EqualValues(t, 102, s.SegmentSnapshot.FlushedSegments[0].SegmentID)
+}
+
 func TestReplicaViewReplaysUpsertRowsAfterSegmentCheckpoint(t *testing.T) {
 	const segmentID = 101
 	meta := &viewpb.QueryViewMeta{

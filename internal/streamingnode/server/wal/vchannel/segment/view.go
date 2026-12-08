@@ -78,6 +78,7 @@ func newSegmentView(
 // entries and Statistics owned by the SegmentView, as on the flush path.
 func cloneSegmentMetaState(meta *streamingpb.SegmentAssignmentMeta) *streamingpb.SegmentAssignmentMeta {
 	cloned := &streamingpb.SegmentAssignmentMeta{
+		RecoveryVersion:     meta.RecoveryVersion,
 		CollectionId:        meta.CollectionId,
 		PartitionId:         meta.PartitionId,
 		SegmentId:           meta.SegmentId,
@@ -146,6 +147,7 @@ func NewSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreat
 	header := msg.Header()
 	now := tsoutil.PhysicalTime(msg.TimeTick()).Unix()
 	return &streamingpb.SegmentAssignmentMeta{
+		RecoveryVersion:    streamingpb.RecoveryMagicRecoveryStorageV2,
 		CollectionId:       header.CollectionId,
 		PartitionId:        header.PartitionId,
 		SegmentId:          header.SegmentId,
@@ -247,7 +249,8 @@ type SegmentView struct {
 func (s *SegmentView) Registered() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.durableMeta.GetCheckpointTimeTick() >= s.createSegmentTimeTick
+	return s.durableMeta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED ||
+		s.durableMeta.GetCheckpointTimeTick() >= s.createSegmentTimeTick
 }
 
 func (s *SegmentView) ID() int64 {
@@ -295,14 +298,14 @@ func (s *SegmentView) shouldObserveLocked(timetick uint64) bool {
 // shouldObserveCreateSegmentLocked filters a create segment message for an
 // already-tracked view: the message must be a new observation (the WAL
 // delivers in timetick order, so anything at or below the observation
-// watermark is a duplicate delivery) and the segment must still be live (a
-// tombstoned segment no longer accepts any create observation). An
+// watermark is a duplicate delivery) and the allocation must still be
+// growing. An inherited sealed segment is already registered in DataCoord. An
 // unrecoverable segment does not reject here: the entry points poison the
 // incoming message instead (see ObserveCreateSegmentMessageV2), so this
 // predicate stays a pure lifecycle/watermark test.
 func (s *SegmentView) shouldObserveCreateSegmentLocked(timetick uint64) bool {
 	return s.closingTimeTick == 0 && timetick > s.meta.GetCheckpointTimeTick() &&
-		s.meta.GetState() != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
+		s.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING
 }
 
 // shouldObserveInsertLocked filters an insert batch for the pending buffer:
@@ -703,9 +706,10 @@ func (info *SegmentView) ResumePendingRecovery() {
 	// Legacy allocation metadata can retire before the flusher finishes. Keep
 	// the recovered view sealed while replay fills its missing tail; only the
 	// recovery barrier may submit the final commit without another WAL Flush.
-	if info.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
+	if info.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED &&
+		info.closingTimeTick == 0 && info.meta.GetCheckpointTimeTick() != 0 {
 		info.closingTimeTick = info.meta.GetCheckpointTimeTick()
-		if info.newCommitL1SegmentTaskLocked(info.meta.GetCheckpointTimeTick()) != nil {
+		if info.newCommitL1SegmentTaskLocked(info.closingTimeTick) != nil {
 			info.maybeSubmitNextLocked()
 		}
 	}

@@ -228,6 +228,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
+	migratingV1 := cpProto.GetRecoveryMagic() == utility.RecoveryMagicStreamingInitialized
 	if opt.Channel.WALReplicaID != 0 {
 		if readSide == nil {
 			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp, catalog)
@@ -253,7 +254,12 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}
 		roWAL.writerPersistence = replica.NewPersistenceAdmission(roWAL.availableCtx)
 
-		roWAL.replicaPublisher = replica.NewPublisher(cp.IntoProto())
+		published := cp.IntoProto()
+		if migratingV1 {
+			// The inclusive legacy seek is private to this writer until replay commits.
+			published = nil
+		}
+		roWAL.replicaPublisher = replica.NewPublisher(published)
 	}
 
 	var firstPosition message.MessageID
@@ -283,9 +289,10 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	}
 	liveReady := make(chan struct{})
 	builder := newRecoveryStreamBuilder(roWAL, nil, liveReady)
+	builder.flushLegacySegments = migratingV1
 	var firstBarrier message.ImmutableMessage
 	if cursor == nil {
-		firstBarrier, err = sendFirstTimeTick(ctx, l, firstPosition)
+		firstBarrier, err = builder.appendRecoveryBarrier(ctx, firstPosition)
 	} else {
 		firstBarrier, err = prepareReplicaWriter(ctx, builder, cursor, readSide.replicaBuffer, firstPosition)
 	}
@@ -414,7 +421,7 @@ func determineLastConfirmedMessageID(lastTimeTickMessageID message.MessageID, tx
 	return lastConfirmedMessageID
 }
 
-// coldReplicaCheckpoint establishes the published baseline before opening any replica scanner.
+// coldReplicaCheckpoint resolves the writer's scanner start. Migration publishes its checkpoint after replay.
 func coldReplicaCheckpoint(ctx context.Context, l walimpls.WALImpls, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
 	if cp != nil {
 		return recovery.MigrateReplicaCheckpoint(ctx, channel, cp, catalog)

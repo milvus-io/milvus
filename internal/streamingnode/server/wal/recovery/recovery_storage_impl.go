@@ -98,6 +98,19 @@ func (rs *recoveryStorageImpl) activate(ctx context.Context, recoveryStreamBuild
 	rs.startAckTracker()
 	rs.startSummaryWorkers()
 	rs.startLiveScanner()
+	if rs.firstCheckpoint != nil {
+		select {
+		case err = <-rs.firstCheckpoint:
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-rs.backgroundTaskNotifier.FinishChan():
+			err = merr.WrapErrServiceUnavailableMsg("writer stopped before publishing its first recovery checkpoint")
+		}
+		if err != nil {
+			rs.Close()
+			return nil, nil, err
+		}
+	}
 	return rs, snapshot, nil
 }
 
@@ -206,6 +219,21 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 	for _, opt := range opts {
 		opt(rs)
 	}
+	if cp != nil && (cp.Magic == utility.RecoveryMagicStreamingInitialized || isLegacyReplayStart(cp)) {
+		// A migrating writer admits appends only after normal persistence
+		// commits its first real prefix. Surface asynchronous failures to Open.
+		rs.firstCheckpoint = make(chan error, 1)
+		onFatal := rs.onFatal
+		rs.onFatal = func(err error) {
+			select {
+			case rs.firstCheckpoint <- err:
+			default:
+			}
+			if onFatal != nil {
+				onFatal(err)
+			}
+		}
+	}
 	rs.tailController = newRecoveryTailController(cfg, rs.recoveryTailRateLimiter, metrics)
 	rs.refreshRecoveryTail()
 	if rs.nodeScheduler == nil {
@@ -229,6 +257,7 @@ type recoveryStorageImpl struct {
 	queryRetention          vchannel.QueryRetention
 	detachWriterQueries     func()
 	publishedCheckpoint     func(*utility.WALCheckpoint)
+	firstCheckpoint         chan error
 	cleanupFloor            func() (int64, uint64)
 	cleanupChanged          <-chan struct{}
 	rejectedCleanupRevision int64
@@ -547,6 +576,10 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	frozenCheckpoint.ApplyControl(r.pchannelControl)
 	checkpointDirty := checkpoint == nil ||
 		!consumeCheckpointEqual(checkpoint, frozenCheckpoint)
+	migrating := isLegacyReplayStart(checkpoint)
+	if migrating && frozenCheckpoint.TimeTick == 0 {
+		checkpointDirty = false
+	}
 	salvageCP := r.pendingSalvageCheckpoint
 	r.pendingSalvageCheckpoint = nil
 	r.dirtyCounter = 0
@@ -568,9 +601,16 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 		LogicalEndOffset:       completedLogicalOffset,
 		LogicalEndMessageCount: completedMessageCount,
 		CheckpointDirty:        checkpointDirty,
+		FinishLegacyMigration:  migrating && checkpointDirty,
 		SalvageCheckpoint:      salvageCP,
 		ModuleDirtySnaps:       moduleSnapshots,
 	}
+}
+
+// A migrated writer uses the inclusive seek privately until normal replay
+// confirms a prefix. All published v2 checkpoints have a positive TimeTick.
+func isLegacyReplayStart(cp *WALCheckpoint) bool {
+	return cp.Magic == utility.RecoveryMagicRecoveryStorageV2 && cp.TimeTick == 0
 }
 
 func consumeCheckpointEqual(left, right *utility.WALCheckpoint) bool {

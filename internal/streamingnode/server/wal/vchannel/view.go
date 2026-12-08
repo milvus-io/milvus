@@ -63,8 +63,9 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 	body := msg.MustBody()
 	schema := messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
 	return &streamingpb.VChannelMeta{
-		Vchannel: msg.VChannel(),
-		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		RecoveryVersion: streamingpb.RecoveryMagicRecoveryStorageV2,
+		Vchannel:        msg.VChannel(),
+		State:           streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: msg.Header().CollectionId,
 			Partitions:   partitions,

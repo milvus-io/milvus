@@ -153,6 +153,12 @@ func (rs *recoveryStorageImpl) persistDirtySnapshot(ctx context.Context, lvl mlo
 		if rs.publishedCheckpoint != nil {
 			rs.publishedCheckpoint(snapshot.Checkpoint)
 		}
+		if snapshot.FinishLegacyMigration && rs.firstCheckpoint != nil {
+			select {
+			case rs.firstCheckpoint <- nil:
+			default: // A terminal error reached Open first.
+			}
+		}
 		rs.simpleTruncateCheckpoint(ctx, snapshot.Checkpoint)
 	}
 	return
@@ -277,6 +283,7 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 	}
 	if snapshot.CheckpointDirty {
 		recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+		recoverySnapshot.FinishLegacyMigration = snapshot.FinishLegacyMigration
 	}
 	return recoverySnapshot, nil
 }

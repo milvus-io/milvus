@@ -3,6 +3,9 @@ package adaptor
 import (
 	"context"
 	"path"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,7 +14,11 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
@@ -33,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -42,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
@@ -376,14 +385,38 @@ func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	opener, backend, _ := coldReplicaTestOpener(t)
+	gate := &migrationCommitGate{started: make(chan struct{}), release: make(chan struct{})}
+	opener, backend, _ := coldReplicaTestOpener(t, func(store kv.MetaKv) kv.MetaKv {
+		gate.MetaKv = store
+		return gate
+	})
+	interval := &paramtable.Get().StreamingCfg.WALRecoveryPersistInterval
+	previous := interval.SwapTempValue("100ms")
+	t.Cleanup(func() { interval.SwapTempValue(previous) })
 	catalog := resource.Resource().StreamingNodeCatalog()
 	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 1}
 	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
 	require.NoError(t, err)
-	first, err := sendFirstTimeTick(ctx, raw, nil)
+	// Start replay on a small unflushed Delete. No traffic after the startup
+	// barrier can help the writer publish the first v2 checkpoint.
+	base, err := sendFirstTimeTick(ctx, raw, nil)
 	require.NoError(t, err)
-	last, err := sendFirstTimeTick(ctx, raw, first.MessageID())
+	ts, err := resource.Resource().TSOAllocator().Allocate(ctx)
+	require.NoError(t, err)
+	deletion := message.NewDeleteMessageBuilderV1().WithVChannel(channel.Name + "_1v0").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{
+			Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete}, CollectionID: 1, PartitionID: 2,
+			PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+			Timestamps:  []uint64{ts},
+		}).MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(base.MessageID())
+	var id message.MessageID
+	require.Eventually(t, func() bool {
+		id, err = raw.Append(ctx, deletion)
+		return err == nil
+	}, time.Second, time.Millisecond)
+	first := deletion.IntoImmutableMessage(id)
+	last, err := sendFirstTimeTick(ctx, raw, id)
 	require.NoError(t, err)
 	raw.Close()
 	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: utility.RecoveryMagicStreamingInitialized, Term: channel.Term}).IntoProto()
@@ -391,8 +424,20 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
 	// The catalog crash test covers how a split write retains this input.
 	anchor := (&utility.WALCheckpoint{MessageID: first.MessageID(), TimeTick: first.TimeTick()}).IntoProto()
-	defer mockey.Mock(mockey.GetMethod(catalog, "GetLegacyReplayAnchor")).Return(anchor, nil).Build().UnPatch()
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{LegacyReplayAnchor: anchor}))
+	// Fail after the first migration FlushAll is durable but before its recovery barrier.
+	channel.Term++
+	failBarrier := mockey.Mock(sendFirstTimeTick).Return(nil, context.DeadlineExceeded).Build()
+	_, err = opener.Open(ctx, &wal.OpenOption{Channel: channel})
+	failBarrier.UnPatch()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	stored, err := catalog.GetConsumeCheckpoint(ctx, channel.Name)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(legacy, stored))
+
 	var sawBoundary atomic.Bool
+	var barrierTick atomic.Uint64
+	var flushes []message.ImmutableMessage
 	var next func(*replica.RecoveryCursor, context.Context) ([]message.ImmutableMessage, error)
 	defer mockey.Mock((*replica.RecoveryCursor).Next).Origin(&next).To(func(c *replica.RecoveryCursor, ctx context.Context) ([]message.ImmutableMessage, error) {
 		msgs, err := next(c, ctx)
@@ -400,18 +445,89 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 			if msg.TimeTick() == first.TimeTick() && msg.MessageID().EQ(first.MessageID()) {
 				sawBoundary.Store(true)
 			}
+			if msg.MessageType() == message.MessageTypeFlushAll {
+				flushes = append(flushes, msg)
+			}
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() > last.TimeTick() {
+				barrierTick.Store(msg.TimeTick())
+			}
 		}
 		return msgs, err
 	}).Build().UnPatch()
+	unblock := sync.OnceFunc(func() { close(gate.release) })
 	channel.Term++
-	writer, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
-	require.NoError(t, err)
-	defer writer.Close()
+	opened := make(chan struct{})
+	var writer wal.WAL
+	var openErr error
+	go func() {
+		writer, openErr = opener.Open(ctx, &wal.OpenOption{Channel: channel})
+		close(opened)
+	}()
+	defer func() {
+		unblock()
+		<-opened
+		if writer != nil {
+			writer.Close()
+		}
+	}()
+	select {
+	case <-gate.started:
+	case <-opened:
+		t.Fatalf("writer returned before checkpoint commit: %v", openErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	require.True(t, sawBoundary.Load())
+	require.Len(t, flushes, 2)
+	for _, flush := range flushes {
+		require.True(t, flush.IsUnreplicable())
+		require.Nil(t, flush.BroadcastHeader())
+	}
+	require.Greater(t, flushes[0].TimeTick(), last.TimeTick())
+	require.Greater(t, flushes[1].TimeTick(), flushes[0].TimeTick())
+	require.Greater(t, barrierTick.Load(), flushes[1].TimeTick())
 	cp, err := catalog.GetConsumeCheckpoint(ctx, channel.Name)
 	require.NoError(t, err)
-	require.Equal(t, utility.RecoveryMagicRecoveryStorageV2, cp.RecoveryMagic)
-	require.Equal(t, channel.Term, cp.Term)
+	require.True(t, proto.Equal(legacy, cp))
+	readTarget := channel
+	readTarget.AccessMode, readTarget.Term, readTarget.WALReplicaID = types.AccessModeRO, 0, 2
+	reader, err := opener.Open(ctx, &wal.OpenOption{Channel: readTarget})
+	require.True(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
+	require.Nil(t, reader)
+	select {
+	case <-opened:
+		t.Fatalf("writer admitted appends with v1 checkpoint: %v", openErr)
+	default:
+	}
+	unblock()
+	<-opened
+	require.NoError(t, openErr)
+	cp, err = catalog.GetConsumeCheckpoint(ctx, channel.Name)
+	require.NoError(t, err)
+	require.Equal(t, utility.RecoveryMagicRecoveryStorageV2, cp.GetRecoveryMagic())
+	require.Positive(t, cp.GetTimeTick())
+	require.Equal(t, channel.Term, cp.GetTerm())
+	reader, err = opener.Open(ctx, &wal.OpenOption{Channel: readTarget})
+	require.NoError(t, err)
+	reader.Close()
+}
+
+// Pause the final atomic checkpoint write without stopping concurrent catalog reads.
+type migrationCommitGate struct {
+	kv.MetaKv
+	started, release chan struct{}
+}
+
+func (g *migrationCommitGate) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	if slices.ContainsFunc(removals, func(k string) bool { return strings.HasSuffix(k, "/legacy-replay-anchor") }) {
+		close(g.started)
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return g.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
 }
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
@@ -509,10 +625,13 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 	}
 }
 
-func coldReplicaTestOpener(t *testing.T) (*openerAdaptorImpl, walimpls.OpenerImpls, kv.MetaKv) {
+func coldReplicaTestOpener(t *testing.T, wrapStore ...func(kv.MetaKv) kv.MetaKv) (*openerAdaptorImpl, walimpls.OpenerImpls, kv.MetaKv) {
 	t.Helper()
 	client, root := kvfactory.GetEtcdAndPath()
-	store := etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	var store kv.MetaKv = etcdkv.NewEtcdKV(client, path.Join(root, t.Name(), uuid.NewString()))
+	for _, wrap := range wrapStore {
+		store = wrap(store)
+	}
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
 	catalog := streamingnode.NewCataLog(store)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptQueryViewCatalog(queryview.NewQueryViewCatalog(store, "coord")), resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))), resource.OptReplicaClient(client))

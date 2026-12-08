@@ -90,7 +90,7 @@ func prepareReplicaWriter(ctx context.Context, physical *recoveryStreamBuilderIm
 	var probe message.ImmutableMessage
 	var err error
 	if start == nil {
-		probe, err = sendFirstTimeTick(ctx, physical.RWWALImpls(), checkpoint)
+		probe, err = physical.appendRecoveryBarrier(ctx, checkpoint)
 	}
 	for {
 		if start != nil {

@@ -250,6 +250,9 @@ func (w *roWALAdaptorImpl) startFollowing() {
 	w.followDone = make(chan struct{})
 	go func() {
 		defer close(w.followDone)
+		// TODO: While the writer watch is disconnected, read the durable checkpoint
+		// from the catalog to truncate the buffer. Test that a first Preparing
+		// after truncation recovers both inserted rows and deletes.
 		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
 			if cp := state.Checkpoint; cp != nil {
 				w.replicaBuffer.Truncate(cp.TimeTick)

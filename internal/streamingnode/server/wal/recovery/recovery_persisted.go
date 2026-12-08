@@ -78,7 +78,7 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	return r.initRecoveryModules(ctx, vchannelMetas, segmentMetas, summaryManager)
 }
 
-// MigrateReplicaCheckpoint prepares the cold writer's durable baseline before pinning a scanner.
+// MigrateReplicaCheckpoint installs component baselines and returns the writer's inclusive scanner start.
 func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
 	if cp.Magic == utility.RecoveryMagicRecoveryStorageV2 {
 		return cp, nil
@@ -320,13 +320,13 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		}
 		checkpoint = previous
 	}
-	unflushed := make(map[int64]string)
+	discovered := make(map[int64]string)
 	var droppedSegmentIDs []int64
 	for vchannelName, vchannel := range vchannels {
 		if vchannel.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 			continue
 		}
-		vchannelCheckpoint, segmentIDs, err := r.getLegacyVChannelCheckpoint(ctx, vchannelName)
+		vchannelCheckpoint, segmentIDs, err := r.getLegacyChannelRecoveryInfo(ctx, vchannelName)
 		if errors.Is(err, errLegacyVChannelDropped) {
 			// DataCoord dropped the collection but the legacy catalog never
 			// recorded the close (a rolling upgrade interrupted the flusher).
@@ -334,10 +334,12 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 			// whole pchannel recovery: mark the vchannel DROPPED and release
 			// its segment allocations, so replay neither resumes the dropped
 			// collection nor stumbles on orphans of a deleted collection.
-			vchannel.State = streamingpb.VChannelState_VCHANNEL_STATE_DROPPED
+			if vchannel.GetRecoveryVersion() != utility.RecoveryMagicRecoveryStorageV2 {
+				vchannel.State = streamingpb.VChannelState_VCHANNEL_STATE_DROPPED
+			}
 			released := 0
 			for id, segment := range segments {
-				if segment.GetVchannel() != vchannelName ||
+				if segment.GetRecoveryVersion() == utility.RecoveryMagicRecoveryStorageV2 || segment.GetVchannel() != vchannelName ||
 					segment.GetCollectionId() != vchannel.GetCollectionInfo().GetCollectionId() {
 					continue
 				}
@@ -368,11 +370,11 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 			checkpoint = vchannelCheckpoint
 		}
 		for _, id := range segmentIDs {
-			unflushed[id] = vchannelName
+			discovered[id] = vchannelName
 		}
 	}
 
-	normalizedSegments, removedSegmentIDs, err := r.rebuildLegacySegmentSnapshots(ctx, segments, unflushed, checkpoint)
+	normalizedSegments, removedSegmentIDs, err := r.rebuildLegacySegmentSnapshots(ctx, segments, discovered, checkpoint)
 	if err != nil {
 		return false, err
 	}
@@ -380,7 +382,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	// the snapshot; drop them from the catalog with the migration commit.
 	removedSegmentIDs = append(removedSegmentIDs, droppedSegmentIDs...)
 	for id, segment := range normalizedSegments {
-		if segment.GetSchemaVersion() != 0 {
+		if segment.GetRecoveryVersion() == utility.RecoveryMagicRecoveryStorageV2 || segment.GetSchemaVersion() != 0 {
 			continue
 		}
 		// DataCoord metadata written by 2.6 has no schema version. Preserve
@@ -390,6 +392,9 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 			continue
 		}
 		timeTick := segment.GetStat().GetCreateSegmentTimeTick()
+		if timeTick == 0 {
+			timeTick = checkpoint.TimeTick
+		}
 		schema, usedLatest := legacySegmentSchemaByTime(vchannels[segment.GetVchannel()], timeTick)
 		if schema == nil {
 			continue
@@ -403,9 +408,6 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 			)
 		}
 	}
-	clear(segments)
-	maps.Copy(segments, normalizedSegments)
-
 	migratedCheckpoint := checkpoint.Clone()
 	// Legacy seek timestamps are inclusive replay positions, not completed
 	// prefixes. Keep the safe physical start and let replay establish the V2
@@ -419,12 +421,13 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 		VChannels:          vchannels,
 		SegmentAssignments: normalizedSegments,
 		RemovedSegmentIDs:  removedSegmentIDs,
-		ConsumeCheckpoint:  migratedCheckpoint.IntoProto(),
 		LegacyReplayAnchor: checkpoint.IntoProto(),
 	}); err != nil {
 		return false, merr.Wrap(err, "persist legacy recovery migration")
 	}
 
+	clear(segments)
+	maps.Copy(segments, normalizedSegments)
 	r.installCheckpoint(migratedCheckpoint)
 	r.Logger().Info(ctx, "legacy recovery metadata migrated",
 		mlog.String("checkpoint", migratedCheckpoint.MessageID.String()),
@@ -465,57 +468,58 @@ func legacySegmentSchemaByTime(vchannel *streamingpb.VChannelMeta, timeTick uint
 func (r *recoveryStorageImpl) rebuildLegacySegmentSnapshots(
 	ctx context.Context,
 	legacy map[int64]*streamingpb.SegmentAssignmentMeta,
-	unflushed map[int64]string,
+	discovered map[int64]string,
 	checkpoint *utility.WALCheckpoint,
 ) (map[int64]*streamingpb.SegmentAssignmentMeta, []int64, error) {
-	ids := make(map[int64]struct{}, len(legacy)+len(unflushed))
+	ids := make(map[int64]struct{}, len(legacy)+len(discovered))
 	for id := range legacy {
 		ids[id] = struct{}{}
 	}
-	for id := range unflushed {
+	for id := range discovered {
 		ids[id] = struct{}{}
 	}
 	normalized := make(map[int64]*streamingpb.SegmentAssignmentMeta, len(ids))
 	var removed []int64
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		allocation := legacy[id]
+		if allocation.GetRecoveryVersion() == utility.RecoveryMagicRecoveryStorageV2 {
+			normalized[id] = allocation
+			continue
+		}
 		// Query independently: an allocation not yet registered in DataCoord
 		// must not hide the durable state of every other segment in the batch.
 		info, err := r.getLegacySegmentInfo(ctx, id)
 		if err != nil {
 			return nil, nil, err
 		}
-		allocation := legacy[id]
 		if info == nil {
 			// A logical checkpoint uses a LastConfirmedMessageID no later than
 			// its timetick. At/before creation it includes the CreateSegment and
 			// its entire insert tail, so the normal replay path can register it.
-			if allocation == nil || checkpoint.TimeTick > allocation.GetStat().GetCreateSegmentTimeTick() {
+			if allocation == nil {
+				return nil, nil, merr.WrapErrServiceUnavailableMsg("legacy segment %d disappeared after channel recovery info was read", id)
+			}
+			if checkpoint.TimeTick > allocation.GetStat().GetCreateSegmentTimeTick() {
 				return nil, nil, merr.WrapErrDataIntegrityMsg("legacy segment %d missing from DataCoord beyond its replayable creation", id)
 			}
 			removed = append(removed, id)
 			continue
 		}
 		if allocation == nil {
-			if info.GetInsertChannel() != unflushed[id] {
+			if info.GetInsertChannel() != discovered[id] {
 				return nil, nil, merr.WrapErrDataIntegrityMsg("legacy segment %d channel mismatches recovery info", id)
 			}
-			allocation, err = legacyAllocationFromDurable(info, checkpoint.TimeTick)
-			if err != nil {
-				return nil, nil, err
+			// Compaction outputs, imports and L0 do not have an L1 allocation
+			// in this WAL. A retired pre-streaming segment has no Create to suppress.
+			terminal := info.GetState() == commonpb.SegmentState_Flushed || info.GetState() == commonpb.SegmentState_Dropped
+			if info.GetCreatedByCompaction() || len(info.GetCompactionFrom()) != 0 || info.GetIsImporting() ||
+				info.GetLevel() == datapb.SegmentLevel_L0 || (terminal && !info.GetIsCreatedByStreaming()) {
+				continue
 			}
 		}
-		snapshot, keep, err := rebuildLegacySegmentSnapshot(allocation, info)
+		snapshot, err := rebuildLegacySegmentSnapshot(allocation, info, checkpoint.TimeTick)
 		if err != nil {
 			return nil, nil, err
-		}
-		if !keep {
-			removed = append(removed, id)
-			continue
-		}
-		if legacy[id] == nil || info.GetState() == commonpb.SegmentState_Sealed ||
-			allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED ||
-			allocation.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
-			snapshot.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
 		}
 		normalized[id] = snapshot
 	}
@@ -545,13 +549,19 @@ func legacyAllocationFromDurable(info *datapb.SegmentInfo, replayTimeTick uint64
 	// lifecycle anchor for the remaining tail, but is never used to reopen
 	// allocation. SchemaVersion below preserves the actual encoding schema.
 	start := info.GetStartPosition().GetTimestamp()
+	terminal := info.GetState() == commonpb.SegmentState_Flushed || info.GetState() == commonpb.SegmentState_Dropped
+	if start == 0 && terminal {
+		start = info.GetDmlPosition().GetTimestamp()
+	}
 	if start == 0 {
 		if info.GetNumOfRows() != 0 || len(info.GetBinlogs()) != 0 || info.GetManifestPath() != "" {
 			return nil, merr.WrapErrDataIntegrityMsg("legacy DataCoord-only segment %d has data without a start position", info.GetID())
 		}
-		// Empty allocations have no first data position. The replay floor is
-		// their empty durable baseline; later inserts still have to be replayed.
-		start = replayTimeTick
+		// A terminal record needs a positive tombstone floor. An unfinished
+		// segment with no start position keeps an unknown lifecycle origin.
+		if terminal {
+			start = replayTimeTick
+		}
 	}
 	return &streamingpb.SegmentAssignmentMeta{
 		CollectionId: info.GetCollectionID(), PartitionId: info.GetPartitionID(),
@@ -566,41 +576,69 @@ func legacyAllocationFromDurable(info *datapb.SegmentInfo, replayTimeTick uint64
 func rebuildLegacySegmentSnapshot(
 	legacy *streamingpb.SegmentAssignmentMeta,
 	durable *datapb.SegmentInfo,
-) (*streamingpb.SegmentAssignmentMeta, bool, error) {
+	replayTimeTick uint64,
+) (*streamingpb.SegmentAssignmentMeta, error) {
+	retired := legacy == nil
+	if retired {
+		var err error
+		legacy, err = legacyAllocationFromDurable(durable, replayTimeTick)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if legacy.GetSegmentId() != durable.GetID() ||
 		legacy.GetCollectionId() != durable.GetCollectionID() ||
 		legacy.GetPartitionId() != durable.GetPartitionID() ||
 		legacy.GetVchannel() != durable.GetInsertChannel() {
-		return nil, false, merr.WrapErrDataIntegrityMsg(
+		return nil, merr.WrapErrDataIntegrityMsg(
 			"legacy recovery segment %d ownership mismatches DataCoord",
 			legacy.GetSegmentId(),
 		)
 	}
+	state := streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING
 	switch durable.GetState() {
-	case commonpb.SegmentState_Flushing, commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped:
-		return nil, false, nil
-	case commonpb.SegmentState_Growing, commonpb.SegmentState_Sealed:
+	case commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped:
+		state = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
+	case commonpb.SegmentState_Flushing, commonpb.SegmentState_Sealed:
+		state = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
+	case commonpb.SegmentState_Growing:
+		if retired || legacy.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED ||
+			legacy.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
+			state = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
+		}
 	default:
-		return nil, false, merr.WrapErrDataIntegrityMsg(
+		return nil, merr.WrapErrDataIntegrityMsg(
 			"legacy recovery segment %d has unsupported DataCoord state %s",
 			legacy.GetSegmentId(),
 			durable.GetState().String(),
 		)
 	}
+	if state == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED && durable.GetSealedAtDataVersion() == nil {
+		// Legacy sealed data is owned by DataCoord. The WAL only needs the
+		// identity and a frontier covering Create for replay and tombstone GC.
+		snapshot := proto.CloneOf(legacy)
+		snapshot.CheckpointTimeTick = max(legacy.GetStat().GetCreateSegmentTimeTick(), durable.GetDmlPosition().GetTimestamp())
+		snapshot.State = state
+		snapshot.SchemaVersion = durable.GetSchemaVersion()
+		snapshot.PersistedStorage = nil
+		return snapshot, nil
+	}
 	if durable.GetNumOfRows() < 0 {
-		return nil, false, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has negative row count", legacy.GetSegmentId())
+		return nil, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has negative row count", legacy.GetSegmentId())
 	}
 
 	createTimeTick := legacy.GetStat().GetCreateSegmentTimeTick()
-	checkpointTimeTick := createTimeTick
-	if dmlTimeTick := durable.GetDmlPosition().GetTimestamp(); dmlTimeTick > checkpointTimeTick {
-		checkpointTimeTick = dmlTimeTick
-	}
-	if checkpointTimeTick == 0 {
-		return nil, false, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has no durable checkpoint", legacy.GetSegmentId())
+	checkpointTimeTick := durable.GetDmlPosition().GetTimestamp()
+	// A retained WAL Create proves registration before the first insert. A
+	// DataCoord StartPosition may point to that first unpersisted insert itself.
+	if !retired || state == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED {
+		checkpointTimeTick = max(checkpointTimeTick, createTimeTick)
+		if checkpointTimeTick == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has no durable checkpoint", legacy.GetSegmentId())
+		}
 	}
 	if durable.GetNumOfRows() > 0 && durable.GetDmlPosition().GetTimestamp() == 0 {
-		return nil, false, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has rows without a DML position", legacy.GetSegmentId())
+		return nil, merr.WrapErrDataIntegrityMsg("legacy recovery segment %d has rows without a DML position", legacy.GetSegmentId())
 	}
 
 	stat := proto.Clone(legacy.GetStat()).(*streamingpb.SegmentAssignmentStat)
@@ -615,20 +653,21 @@ func rebuildLegacySegmentSnapshot(
 		storageVersion = legacy.GetStorageVersion()
 	}
 	if err := storagecommon.ValidateSegmentStorageVersion(legacy.GetSegmentId(), storageVersion); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	return &streamingpb.SegmentAssignmentMeta{
-		CollectionId:       legacy.GetCollectionId(),
-		PartitionId:        legacy.GetPartitionId(),
-		SegmentId:          legacy.GetSegmentId(),
-		Vchannel:           legacy.GetVchannel(),
-		State:              streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
-		Stat:               stat,
-		StorageVersion:     storageVersion,
-		SchemaVersion:      durable.GetSchemaVersion(),
-		CheckpointTimeTick: checkpointTimeTick,
-		PersistedStorage:   legacyPersistedStorage(durable, createTimeTick, checkpointTimeTick),
-	}, true, nil
+		CollectionId:        legacy.GetCollectionId(),
+		PartitionId:         legacy.GetPartitionId(),
+		SegmentId:           legacy.GetSegmentId(),
+		Vchannel:            legacy.GetVchannel(),
+		State:               state,
+		SealedAtDataVersion: proto.CloneOf(durable.GetSealedAtDataVersion()),
+		Stat:                stat,
+		StorageVersion:      storageVersion,
+		SchemaVersion:       durable.GetSchemaVersion(),
+		CheckpointTimeTick:  checkpointTimeTick,
+		PersistedStorage:    legacyPersistedStorage(durable, createTimeTick, checkpointTimeTick),
+	}, nil
 }
 
 func legacyPersistedStorage(info *datapb.SegmentInfo, fromTimeTick, toTimeTick uint64) *streamingpb.L1SegmentPersistedStorage {
@@ -687,6 +726,9 @@ func normalizeLegacyRecoveredViewMeta(
 	baselineTimeTick uint64,
 ) {
 	for _, vchannel := range vchannels {
+		if vchannel.GetRecoveryVersion() == utility.RecoveryMagicRecoveryStorageV2 {
+			continue
+		}
 		if vchannel.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_NORMAL &&
 			vchannel.GetCheckpointTimeTick() == 0 {
 			vchannel.CheckpointTimeTick = baselineTimeTick
@@ -699,7 +741,7 @@ func normalizeLegacyRecoveredViewMeta(
 	}
 }
 
-func (r *recoveryStorageImpl) getLegacyVChannelCheckpoint(
+func (r *recoveryStorageImpl) getLegacyChannelRecoveryInfo(
 	ctx context.Context,
 	vchannel string,
 ) (*utility.WALCheckpoint, []int64, error) {
@@ -712,7 +754,9 @@ func (r *recoveryStorageImpl) getLegacyVChannelCheckpoint(
 		return nil, nil, err
 	}
 	checkpoint, err := legacyCheckpointFromPosition(vchannel, resp.GetInfo().GetSeekPosition(), r.checkpoint.MessageID.WALName())
-	return checkpoint, resp.GetInfo().GetUnflushedSegmentIds(), err
+	info := resp.GetInfo()
+	ids := slices.Concat(info.GetUnflushedSegmentIds(), info.GetFlushedSegmentIds(), info.GetDroppedSegmentIds())
+	return checkpoint, ids, err
 }
 
 func legacyCheckpointFromPosition(
@@ -762,7 +806,27 @@ func (r *recoveryStorageImpl) persistLegacyRecoveryMigration(
 	if err := validateRecoveredViewMeta(snapshot.VChannels, snapshot.SegmentAssignments, true); err != nil {
 		return err
 	}
-	return r.writerCatalog.SaveRecoverySnapshot(ctx, r.channel.Name, snapshot)
+	// Save only newly converted records. A v2 object may already contain
+	// effects that the old flusher never knew about.
+	delta := &metastore.WALRecoverySnapshot{
+		LegacyReplayAnchor: snapshot.LegacyReplayAnchor,
+		RemovedSegmentIDs:  snapshot.RemovedSegmentIDs,
+		VChannels:          make(map[string]*streamingpb.VChannelMeta),
+		SegmentAssignments: make(map[int64]*streamingpb.SegmentAssignmentMeta),
+	}
+	for name, v := range snapshot.VChannels {
+		if v.GetRecoveryVersion() != utility.RecoveryMagicRecoveryStorageV2 {
+			v.RecoveryVersion = utility.RecoveryMagicRecoveryStorageV2
+			delta.VChannels[name] = v
+		}
+	}
+	for id, s := range snapshot.SegmentAssignments {
+		if s.GetRecoveryVersion() != utility.RecoveryMagicRecoveryStorageV2 {
+			s.RecoveryVersion = utility.RecoveryMagicRecoveryStorageV2
+			delta.SegmentAssignments[id] = s
+		}
+	}
+	return r.writerCatalog.SaveRecoverySnapshot(ctx, r.channel.Name, delta)
 }
 
 func validateRecoveredViewMeta(
@@ -772,6 +836,9 @@ func validateRecoveredViewMeta(
 ) error {
 	normalizeRecoveredViewMeta(vchannels, segments)
 	for vchannelName, vchannel := range vchannels {
+		if v := vchannel.GetRecoveryVersion(); v < 0 || v > utility.RecoveryMagicRecoveryStorageV2 {
+			return merr.WrapErrDataIntegrityMsg("unsupported vchannel recovery version %d for %s", v, vchannelName)
+		}
 		if vchannel.GetVchannel() == "" {
 			return merr.WrapErrDataIntegrityMsg("vchannel missing vchannel owner in recovery meta")
 		}
@@ -838,6 +905,9 @@ func validateRecoveredViewMeta(
 		}
 	}
 	for segmentID, segment := range segments {
+		if v := segment.GetRecoveryVersion(); v < 0 || v > utility.RecoveryMagicRecoveryStorageV2 {
+			return merr.WrapErrDataIntegrityMsg("unsupported segment recovery version %d for %d", v, segmentID)
+		}
 		if err := storagecommon.ValidateSegmentStorageVersion(segmentID, segment.GetStorageVersion()); err != nil {
 			return err
 		}
@@ -861,14 +931,19 @@ func validateRecoveredViewMeta(
 		default:
 			return merr.WrapErrDataIntegrityMsg("unknown segment state in recovery meta: %d", segmentID)
 		}
-		if segment.GetCheckpointTimeTick() == 0 {
+		// A retired v1 allocation can have zero durable rows and no DML
+		// position yet. Keep that empty prefix across interrupted upgrades.
+		checkpoint := segment.GetCheckpointTimeTick()
+		emptySealed := segment.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED &&
+			segment.GetStat().GetModifiedRows() == 0 && checkpoint == 0
+		if checkpoint == 0 && !emptySealed {
 			return merr.WrapErrDataIntegrityMsg("segment missing checkpoint timetick in recovery meta: %d", segmentID)
 		}
 		createTimeTick := segment.GetStat().GetCreateSegmentTimeTick()
-		if createTimeTick == 0 {
+		if segment.GetStat() == nil || (createTimeTick == 0 && segment.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING) {
 			return merr.WrapErrDataIntegrityMsg("segment %d missing create segment timetick in recovery meta", segmentID)
 		}
-		if segment.GetCheckpointTimeTick() < createTimeTick {
+		if !emptySealed && checkpoint < createTimeTick {
 			return merr.WrapErrDataIntegrityMsg("segment checkpoint before create segment timetick in recovery meta: %d", segmentID)
 		}
 	}

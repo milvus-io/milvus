@@ -3,14 +3,19 @@ package recovery
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/dataview"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
@@ -20,9 +25,13 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	messageadaptor "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -62,7 +71,7 @@ func TestRecoveryRestartsInterruptedMigration(t *testing.T) {
 			seek := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 100}
 			dcSeek := seek
 			reads := 0
-			defer mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).To(func(*recoveryStorageImpl, context.Context, string) (*utility.WALCheckpoint, []int64, error) {
+			defer mockey.Mock((*recoveryStorageImpl).getLegacyChannelRecoveryInfo).To(func(*recoveryStorageImpl, context.Context, string) (*utility.WALCheckpoint, []int64, error) {
 				reads++
 				return dcSeek, []int64{1}, nil
 			}).Build().UnPatch()
@@ -73,11 +82,16 @@ func TestRecoveryRestartsInterruptedMigration(t *testing.T) {
 			defer mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(2).Build().UnPatch()
 			var write func(*kv.ReliableWriteMetaKv, context.Context, map[string]string, []string, ...predicates.Predicate) error
 			fail := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).Origin(&write).To(func(k *kv.ReliableWriteMetaKv, ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
-				// The migration publishes its checkpoint and deletes the anchor together.
-				if len(removes) > 0 && len(saves) > 0 {
-					return context.DeadlineExceeded
+				// Lose the reply after the last converted segment has reached etcd.
+				if err := write(k, ctx, saves, removes, guards...); err != nil {
+					return err
 				}
-				return write(k, ctx, saves, removes, guards...)
+				for key := range saves {
+					if strings.HasSuffix(key, "/segment-assign/1") {
+						return context.DeadlineExceeded
+					}
+				}
+				return nil
 			}).Build()
 			rs := open()
 			err = rs.recoverRecoveryInfoFromMeta(ctx, ch)
@@ -101,24 +115,15 @@ func TestRecoveryRestartsInterruptedMigration(t *testing.T) {
 			dcSeek = cp
 			rs = open()
 			err = rs.recoverRecoveryInfoFromMeta(ctx, ch)
-			rs.closeRecoveryResources()
+			defer rs.closeRecoveryResources()
 			require.NoError(t, err)
 			published, err := root.GetConsumeCheckpoint(ctx, ch.Name)
 			require.NoError(t, err)
-			require.EqualValues(t, 2, published.RecoveryMagic)
-			require.Zero(t, published.TimeTick)
-			require.Equal(t, restartTerm, published.Term)
-			require.True(t, proto.Equal(cp.ReplicateConfig, published.ReplicateConfig))
-			require.EqualValues(t, 900, published.ControlCheckpointTimeTick)
-			require.True(t, seek.MessageID.EQ(utility.NewWALCheckpointFromProto(published).MessageID))
+			require.True(t, proto.Equal(cp.IntoProto(), published))
+			require.EqualValues(t, 900, rs.checkpoint.ControlCheckpointTimeTick)
 			anchor, err = root.GetLegacyReplayAnchor(ctx, ch.Name)
 			require.NoError(t, err)
-			require.Nil(t, anchor)
-
-			rs = open()
-			defer rs.closeRecoveryResources()
-			require.NoError(t, rs.recoverRecoveryInfoFromMeta(ctx, ch))
-			require.Equal(t, 2, reads, "V2 restart must bypass DataCoord migration")
+			require.True(t, proto.Equal(seek.IntoProto(), anchor))
 			barrier := newAckTestRecoveryBarrier(t, 1000, 95)
 			stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 1), closed: make(chan struct{})}
 			stream.ch <- barrier
@@ -128,6 +133,21 @@ func TestRecoveryRestartsInterruptedMigration(t *testing.T) {
 			require.True(t, seek.MessageID.EQ(builder.param.StartCheckpoint))
 			require.True(t, proto.Equal(aligned, snapshot.WritePathRecovery.VChannels["v1"].Schema))
 			require.EqualValues(t, 5, snapshot.WritePathRecovery.GrowingSegments[1].Stat.GetModifiedRows())
+			require.NoError(t, rs.persistDirtySnapshot(ctx, mlog.DebugLevel))
+			published, err = root.GetConsumeCheckpoint(ctx, ch.Name)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, published.RecoveryMagic)
+			require.Equal(t, restartTerm, published.Term)
+			require.Equal(t, barrier.TimeTick(), published.TimeTick)
+			require.True(t, barrier.LastConfirmedMessageID().EQ(utility.NewWALCheckpointFromProto(published).MessageID))
+			require.True(t, proto.Equal(cp.ReplicateConfig, published.ReplicateConfig))
+			anchor, err = root.GetLegacyReplayAnchor(ctx, ch.Name)
+			require.NoError(t, err)
+			require.Nil(t, anchor)
+			restarted := open()
+			defer restarted.closeRecoveryResources()
+			require.NoError(t, restarted.recoverRecoveryInfoFromMeta(ctx, ch))
+			require.Equal(t, 2, reads, "a published v2 prefix bypasses migration")
 		})
 	}
 }
@@ -159,8 +179,98 @@ func TestMigrationRejectsInvalidRebuiltMetadataBeforePublish(t *testing.T) {
 	// DataCoord-only assignments did not exist at initial validation.
 	err := rs.persistLegacyRecoveryMigration(t.Context(), &metastore.WALRecoverySnapshot{
 		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{1: {SegmentId: 1}},
-		ConsumeCheckpoint:  rs.checkpoint.IntoProto(),
 	})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "missing collection owner")
+}
+
+// 3.0 removed SN allocations independently of the flusher. Recover from its
+// catalog layout, then replay the old Creates through the writer's normal path.
+func TestLegacyMigrationReplaysRetiredOriginalSegments(t *testing.T) {
+	ctx := t.Context()
+	client, _ := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, "migration-segments-"+uuid.NewString())
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	root := catalogkv.NewCataLog(store)
+	ch := types.PChannelInfo{Name: "test-pchannel", Term: 2}
+	writer, err := root.ClaimRecoveryWriter(ctx, ch.Name, ch.Term)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(root), resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	cp := &utility.WALCheckpoint{Magic: utility.RecoveryMagicStreamingInitialized, TimeTick: 900, MessageID: rmq.NewRmqID(90)}
+	vc := legacySchemaMigrationVChannel()
+	require.NoError(t, writer.SaveRecoverySnapshot(ctx, ch.Name, &metastore.WALRecoverySnapshot{
+		VChannels: map[string]*streamingpb.VChannelMeta{"v1": vc}, ConsumeCheckpoint: cp.IntoProto(),
+	}))
+	seekID := rmq.NewRmqID(1)
+	coord, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
+	require.NoError(t, err)
+	defer mockey.Mock(mockey.GetMethod(coord, "GetChannelRecoveryInfo")).Return(&datapb.GetChannelRecoveryInfoResponse{
+		Status: merr.Success(), Info: &datapb.VchannelInfo{
+			SeekPosition:      &msgpb.MsgPosition{MsgID: messageadaptor.MustGetMQWrapperIDFromMessage(seekID).Serialize(), Timestamp: 10, WALName: commonpb.WALName_RocksMQ},
+			FlushedSegmentIds: []int64{1, 3, 4}, DroppedSegmentIds: []int64{2}, UnflushedSegmentIds: []int64{5},
+		},
+	}, nil).Build().UnPatch()
+	durable := make(map[int64]*datapb.SegmentInfo)
+	for id := int64(1); id <= 5; id++ {
+		info := legacySchemaMigrationSegment(40, 1)
+		info.ID, info.State, info.IsCreatedByStreaming = id, commonpb.SegmentState_Flushed, true
+		durable[id] = info
+	}
+	durable[2].State = commonpb.SegmentState_Dropped
+	durable[2].SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+	durable[3].CompactionFrom = []int64{2}
+	durable[4].IsCreatedByStreaming = false
+	durable[5].State = commonpb.SegmentState_Growing
+	defer mockey.Mock(mockey.GetMethod(coord, "GetSegmentInfo")).To(func(_ context.Context, req *datapb.GetSegmentInfoRequest, _ ...grpc.CallOption) (*datapb.GetSegmentInfoResponse, error) {
+		return &datapb.GetSegmentInfoResponse{Status: merr.Success(), Infos: []*datapb.SegmentInfo{durable[req.SegmentIDs[0]]}}, nil
+	}).Build().UnPatch()
+	committed := make(chan int64, 1)
+	defer mockey.Mock(mockey.GetMethod(coord, "SaveBinlogPaths")).To(func(_ context.Context, req *datapb.SaveBinlogPathsRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+		if req.GetFlushed() {
+			committed <- req.GetSegmentID()
+		}
+		return dataview.FlushResultStatus(&viewpb.DataVersion{StreamingVersion: 1}), nil
+	}).Build().UnPatch()
+	mockLegacySchemaLookup(t)
+	rs := newRecoveryStorage(ch, cp, WithWriterCatalog(writer))
+	defer rs.closeRecoveryResources()
+	require.NoError(t, rs.recoverRecoveryInfoFromMeta(ctx, ch))
+	segments, err := root.ListSegmentAssignment(ctx, ch.Name)
+	require.NoError(t, err)
+	assignments, err := segmentAssignmentMetaMap(segments)
+	require.NoError(t, err)
+	require.Len(t, assignments, 3)
+	for _, id := range []int64{1, 2} {
+		require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, assignments[id].GetState())
+		require.EqualValues(t, 2, assignments[id].GetRecoveryVersion())
+	}
+	require.Empty(t, assignments[1].GetPersistedStorage().GetBinlogs())
+	require.NotEmpty(t, assignments[2].GetPersistedStorage().GetBinlogs())
+	require.True(t, proto.Equal(durable[2].SealedAtDataVersion, assignments[2].SealedAtDataVersion))
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, assignments[5].GetState())
+	require.EqualValues(t, 5, assignments[5].GetStat().GetModifiedRows())
+	require.NotEmpty(t, assignments[5].GetPersistedStorage().GetBinlogs())
+	stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 3), closed: make(chan struct{})}
+	for _, id := range []int64{1, 2} {
+		stream.ch <- message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 10, PartitionId: 20, SegmentId: id, StorageVersion: 2}).
+			WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(uint64(20 + id)).
+			WithLastConfirmed(seekID).IntoImmutableMessage(rmq.NewRmqID(id + 1))
+	}
+	barrier := message.NewRecoveryBarrierMessageBuilderV2().WithVChannel("").
+		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
+		MustBuildMutable().WithTimeTick(1000).WithLastConfirmed(rmq.NewRmqID(99)).IntoImmutableMessage(rmq.NewRmqID(100))
+	stream.ch <- barrier
+	snapshot, err := rs.runBoundedRecovery(ctx, &recordingRecoveryStreamBuilder{stream: stream}, barrier)
+	require.NoError(t, err)
+	require.NotContains(t, snapshot.WritePathRecovery.GrowingSegments, int64(1))
+	require.NotContains(t, snapshot.WritePathRecovery.GrowingSegments, int64(2))
+	select {
+	case id := <-committed:
+		require.EqualValues(t, 5, id, "only the unfinished allocation should issue a final flush")
+	case <-time.After(5 * time.Second):
+		t.Fatal("unfinished allocation was not flushed after replay")
+	}
 }

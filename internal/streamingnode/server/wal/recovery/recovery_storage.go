@@ -44,6 +44,7 @@ type dirtyPersistSnapshot struct {
 	LogicalEndOffset       uint64
 	LogicalEndMessageCount uint64
 	CheckpointDirty        bool
+	FinishLegacyMigration  bool
 	ModuleDirtySnaps       []moduleapi.DirtySnapshot
 	SalvageCheckpoint      *utility.ReplicateCheckpoint
 }

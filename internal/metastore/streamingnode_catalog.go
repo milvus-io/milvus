@@ -78,9 +78,10 @@ var ErrStaleCleanupRevision = errors.New("WAL tombstone GC topology revision cha
 type WALRecoverySnapshot struct {
 	// CreateOnly initializes the first published position with an absent-key CAS.
 	CreateOnly bool
-	// LegacyReplayAnchor pins the inclusive V1 seek before component batches and
-	// is removed atomically with the final V2 checkpoint. Only the migration sets it.
+	// LegacyReplayAnchor pins the inclusive physical seek before migrating any components.
 	LegacyReplayAnchor *streamingpb.WALCheckpoint
+	// FinishLegacyMigration removes the anchor atomically with the first replayed checkpoint.
+	FinishLegacyMigration bool
 	// CleanupRevision guards physical tombstone removal on a replicated WAL.
 	// A cleanup-only batch never advances the consume checkpoint.
 	CleanupRevision int64

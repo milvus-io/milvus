@@ -380,9 +380,12 @@ func TestTombstoneGCReplayAndRecovery(t *testing.T) {
 	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), "p0", &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: &streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicStreamingInitialized, TimeTick: 900, Term: 1},
 	}))
-	migration := &metastore.WALRecoverySnapshot{
+	require.NoError(t, writer.SaveRecoverySnapshot(t.Context(), "p0", &metastore.WALRecoverySnapshot{
 		LegacyReplayAnchor: &streamingpb.WALCheckpoint{TimeTick: 50},
-		ConsumeCheckpoint:  &streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, Term: 1},
+	}))
+	migration := &metastore.WALRecoverySnapshot{
+		FinishLegacyMigration: true,
+		ConsumeCheckpoint:     &streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, Term: 1, TimeTick: 50},
 	}
 	// The anchor write lands first. Interrupt the final checkpoint + anchor deletion.
 	failCommit := mockey.Mock((*kv.ReliableWriteMetaKv).MultiSaveAndRemove).
@@ -411,7 +414,7 @@ func TestTombstoneGCReplayAndRecovery(t *testing.T) {
 	bc, err = RecoverBroadcaster(t.Context())
 	require.NoError(t, err)
 	bm = bc.(*broadcastTaskManager)
-	// The successor completes migration before replaying from the inclusive anchor.
+	// The successor publishes its confirmed replay prefix.
 	writer, err = node.ClaimRecoveryWriter(t.Context(), "p0", 2)
 	require.NoError(t, err)
 	migration.ConsumeCheckpoint.Term = 2
