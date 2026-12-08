@@ -521,8 +521,13 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		}
 	}
 	// Legacy backups restored via preserve_field_ids=true retain only the
-	// marker state present in the schema; marked children were validated above.
+	// marker state present in the schema; marked fields were validated above.
 	if !preserveFieldIDs {
+		for _, field := range t.schema.Fields {
+			if err := schemautil.ValidateVarCharArrayTextMatch(field); err != nil {
+				return err
+			}
+		}
 		if err := schemautil.ValidateStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
 			return err
 		}
@@ -641,6 +646,12 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 	// NULL rather than causing a schema inconsistency at query time.
 	if !t.fieldSchema.GetNullable() {
 		return merr.WrapErrParameterInvalidMsg("added field must be nullable, please check it, field name = %s", t.fieldSchema.GetName())
+	}
+	if err := schemautil.RejectInternalFieldTypeParams(t.fieldSchema); err != nil {
+		return err
+	}
+	if err := schemautil.ValidateVarCharArrayTextMatch(t.fieldSchema); err != nil {
+		return err
 	}
 	if err := ValidateField(t.fieldSchema, t.oldSchema); err != nil {
 		return err
@@ -1070,6 +1081,12 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			return validateNativeListArrayGrowingSourceFlush(t.oldSchema, plan.Field)
 		}
 		if err := validateAddFieldRequest(t.oldSchema, plan.Field); err != nil {
+			return err
+		}
+		if err := schemautil.RejectInternalFieldTypeParams(plan.Field); err != nil {
+			return err
+		}
+		if err := schemautil.ValidateVarCharArrayTextMatch(plan.Field); err != nil {
 			return err
 		}
 		if err := ValidateField(plan.Field, t.oldSchema); err != nil {

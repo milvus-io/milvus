@@ -536,12 +536,13 @@ const (
 	// so they never accumulate legacy dirty schemas and must not use or recurse
 	// this marker when text match is enabled for them later.
 	// Lifecycle: DescribeCollection returns this marker so backups record which
-	// VarChar struct sub-fields had text match enabled; CreateCollection accepts
-	// it on VarChar struct sub-fields with enable_analyzer=true as an
-	// undocumented ops parameter and validates marked children strictly
-	// (including analyzer and file resource checks), while unmarked children
-	// under preserve_field_ids=true remain unmarked to match in-place upgrades.
-	// AlterCollectionField rejects setting or deleting it.
+	// flat Array<VarChar> fields had text match enabled; CreateCollection accepts
+	// it on VarChar arrays (top-level Array<VarChar> or Struct<VarChar>
+	// sub-fields) with enable_analyzer=true as an undocumented ops parameter and
+	// validates marked fields strictly (including analyzer and file resource
+	// checks), while unmarked fields under preserve_field_ids=true remain
+	// unmarked to match in-place upgrades. AddCollectionField,
+	// AlterCollectionSchema, and AlterCollectionField reject setting or deleting it.
 	ArrayTextMatchKey = "__array_text_match__"
 
 	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
