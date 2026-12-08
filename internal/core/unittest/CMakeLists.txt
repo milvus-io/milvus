@@ -92,6 +92,7 @@ set(MILVUS_TEST_FILES
 set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/grep/SegmentGrepTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/AvocetInputSpillTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/AvocetDictionaryTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/storage/IndexEntryStreamWriterTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/storage/IndexEntryEncryptedStreamWriterTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/storage/PackedIndexFileTest.cpp
@@ -131,19 +132,24 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/hybrid/HybridIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedAvocetReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedAvocetArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedAvocetLoaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedHostComparisonTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/json/JsonProjectedHybridIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/ngram/NgramIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/ngram/NgramGrepTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/ngram/NgramAvocetReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedMembershipTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/spatial/RTreeIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/spatial/RTreeIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/text/TextIndexArtifactTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/text/TextAvocetReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/text/TextVocabularyBenchmarkTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/CaseTestDriverTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/IndexUtilsTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
