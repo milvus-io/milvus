@@ -458,15 +458,47 @@ func decodeResultHistogram(t *testing.T, label string) *dto.Histogram {
 	return sample.GetHistogram()
 }
 
-func TestHybridSearchDecodeLatency(t *testing.T) {
+func TestSearchDecodeBatchLatency(t *testing.T) {
 	paramtable.Init()
-	search := decodeResultHistogram(t, metrics.SearchLabel).GetSampleCount()
-	hybrid := decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount()
-	// A malformed blob still completes one decode attempt, before reduction begins.
-	_, err := reduceResults(t.Context(), []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}}, 1, 1, 0, "IP", schemapb.DataType_Int64, nil, true, false, 0, nil, false)
-	require.Error(t, err)
-	require.Equal(t, hybrid+1, decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount())
-	require.Equal(t, search, decodeResultHistogram(t, metrics.SearchLabel).GetSampleCount())
+	data := &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+		Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10}}}},
+	}
+	blob, err := proto.Marshal(data)
+	require.NoError(t, err)
+	encoded := &internalpb.SearchResults{SlicedBlob: blob}
+	decoded := &internalpb.SearchResults{ResultData: data, SlicedBlob: blob}
+	mixed := []*internalpb.SearchResults{decoded, encoded, encoded}
+	for _, tc := range []struct {
+		name        string
+		batch       []*internalpb.SearchResults
+		hybrid      bool
+		wantSamples uint64
+		wantErr     bool
+	}{
+		{name: "search", batch: mixed, wantSamples: 1},
+		{name: "hybrid sub-search", batch: mixed, hybrid: true, wantSamples: 1},
+		{name: "already decoded", batch: []*internalpb.SearchResults{decoded, {}}},
+		{name: "empty"},
+		{name: "failed decode", batch: []*internalpb.SearchResults{encoded, {SlicedBlob: []byte{0xff}}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := decodeResultHistogram(t, metrics.SearchLabel)
+			hybridCount := decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount()
+			_, err := reduceResults(t.Context(), tc.batch, 1, 1, 0, "IP", schemapb.DataType_Int64, nil, tc.hybrid, false, 0, nil, false)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			after := decodeResultHistogram(t, metrics.SearchLabel)
+			require.Equal(t, before.GetSampleCount()+tc.wantSamples, after.GetSampleCount())
+			if tc.wantSamples > 0 {
+				require.Greater(t, after.GetSampleSum(), before.GetSampleSum())
+			}
+			require.Equal(t, hybridCount, decodeResultHistogram(t, metrics.HybridSearchLabel).GetSampleCount())
+		})
+	}
 }
 
 func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAndBlob() {
@@ -488,30 +520,15 @@ func (s *SearchReduceUtilTestSuite) TestDecodeSearchResultsSupportsResultDataAnd
 		Topks:      []int64{1},
 	}
 
-	ctx := context.Background()
-	before := decodeResultHistogram(s.T(), metrics.SearchLabel)
-	decoded, err := decodeSearchResults(ctx, []*internalpb.SearchResults{
-		{ResultData: resultData, SlicedBlob: blob}, {},
-	}, false)
-	s.Require().NoError(err)
-	s.Require().Len(decoded, 1)
+	decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{
+		{ResultData: resultData},
+		{SlicedBlob: blob},
+		{},
+	})
+	s.NoError(err)
+	s.Len(decoded, 2)
 	s.Same(resultData, decoded[0])
-	s.Equal(before.GetSampleCount(), decodeResultHistogram(s.T(), metrics.SearchLabel).GetSampleCount())
-
-	decoded, err = decodeSearchResults(ctx, []*internalpb.SearchResults{
-		{ResultData: resultData}, {SlicedBlob: blob}, {SlicedBlob: blob},
-	}, false)
-	s.Require().NoError(err)
-	s.Require().Len(decoded, 3)
 	s.True(proto.Equal(blobData, decoded[1]))
-	s.True(proto.Equal(blobData, decoded[2]))
-	after := decodeResultHistogram(s.T(), metrics.SearchLabel)
-	s.Equal(before.GetSampleCount()+2, after.GetSampleCount())
-	s.Greater(after.GetSampleSum(), before.GetSampleSum())
-
-	_, err = decodeSearchResults(ctx, []*internalpb.SearchResults{{SlicedBlob: []byte{0xff}}}, false)
-	s.Error(err)
-	s.Equal(after.GetSampleCount()+1, decodeResultHistogram(s.T(), metrics.SearchLabel).GetSampleCount())
 }
 
 // TestReduceAdvanceGroupBy_SingleShardScoreNegation verifies that the
