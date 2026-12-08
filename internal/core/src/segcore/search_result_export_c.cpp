@@ -1680,6 +1680,7 @@ struct FastHit {
 
 struct FastQuery {
     size_t topk = 0;
+    unsigned refill_shift = 0;
     std::priority_queue<FastCursor> heap;
     std::vector<FastHit> round;
     std::vector<FastHit> winners;
@@ -1697,9 +1698,13 @@ PullFastCandidates(FastQuery& query,
     if (need == 0) {
         return;
     }
+    const auto max_size = std::numeric_limits<size_t>::max();
+    const auto target = need > (max_size >> query.refill_shift)
+                            ? max_size
+                            : need << query.refill_shift;
     while (!query.heap.empty()) {
         auto cursor = query.heap.top();
-        if (query.round.size() >= need &&
+        if (query.round.size() >= target &&
             cursor.score != query.round.back().score) {
             break;
         }
@@ -1787,16 +1792,11 @@ FillFastCandidatePKs(std::vector<FastQuery>& queries,
 
 void
 SelectFastWinners(FastQuery& query) {
-    auto begin = query.round.begin();
-    while (begin != query.round.end() && query.winners.size() < query.topk) {
-        auto end =
-            std::find_if(begin + 1, query.round.end(), [&](const auto& row) {
-                return row.score != begin->score;
-            });
-        std::stable_sort(begin, end, [](const auto& a, const auto& b) {
-            return std::tie(a.pk, a.element, a.segment) <
-                   std::tie(b.pk, b.element, b.segment);
-        });
+    const auto less = [](const FastHit& a, const FastHit& b) {
+        return std::tie(a.pk, a.element, a.segment, a.offset) <
+               std::tie(b.pk, b.element, b.segment, b.offset);
+    };
+    const auto append_unique = [&](auto begin, auto end) {
         for (auto it = begin; it != end && query.winners.size() < query.topk;
              ++it) {
             if (auto* pk = std::get_if<std::string>(&it->pk)) {
@@ -1811,9 +1811,32 @@ SelectFastWinners(FastQuery& query) {
                 query.winners.push_back(std::move(*it));
             }
         }
+    };
+    auto begin = query.round.begin();
+    while (begin != query.round.end() && query.winners.size() < query.topk) {
+        auto end =
+            std::find_if(begin + 1, query.round.end(), [&](const auto& row) {
+                return row.score != begin->score;
+            });
+        const auto remaining = query.topk - query.winners.size();
+        auto mid = end;
+        if (static_cast<size_t>(end - begin) > remaining) {
+            mid = begin + remaining;
+            std::nth_element(begin, mid, end, less);
+        }
+        std::sort(begin, mid, less);
+        append_unique(begin, mid);
+        // Duplicates can exhaust the prefix. Sort the suffix at most once.
+        if (mid != end && query.winners.size() < query.topk) {
+            std::sort(mid, end, less);
+            append_unique(mid, end);
+        }
         begin = end;
     }
     query.round.clear();
+    if (query.winners.size() < query.topk && !query.heap.empty()) {
+        query.refill_shift = std::min(query.refill_shift + 1, 3u);
+    }
 }
 
 template <typename T>
@@ -1971,19 +1994,7 @@ ReduceSearchResultsFast(CTraceContext trace,
         helper.PreReduce(false);
         out->all_search_count = helper.GetAllSearchCount();
         std::vector<FastQuery> queries(nq);
-        size_t qi = 0;
-        for (int64_t s = 0; s < num_slices; ++s) {
-            for (int64_t j = 0; j < slice_nqs[s]; ++j) {
-                auto& query = queries[qi++];
-                query.topk = slice_topks[s];
-                query.winners.reserve(query.topk);
-                if (out->is_string_pk) {
-                    query.seen_strings.reserve(query.topk);
-                } else {
-                    query.seen_ints.reserve(query.topk);
-                }
-            }
-        }
+        std::vector<size_t> available(nq);
         // PreReduce preserves the order of surviving pointers but compacts their indices.
         size_t index = 0;
         for (auto* sr : surviving) {
@@ -2000,6 +2011,7 @@ ReduceSearchResultsFast(CTraceContext trace,
                 auto begin = sr->topk_per_nq_prefix_sum_[q],
                      end = sr->topk_per_nq_prefix_sum_[q + 1];
                 if (begin != end) {
+                    available[q] += end - begin;
                     queries[q].heap.push({sr->distances_[begin],
                                           static_cast<int32_t>(index),
                                           begin,
@@ -2007,6 +2019,25 @@ ReduceSearchResultsFast(CTraceContext trace,
                 }
             }
             ++index;
+        }
+        size_t qi = 0;
+        for (int64_t s = 0; s < num_slices; ++s) {
+            for (int64_t j = 0; j < slice_nqs[s]; ++j, ++qi) {
+                auto& query = queries[qi];
+                query.topk = slice_topks[s];
+                // Winners cannot exceed either bound, so borrowed string keys
+                // stay valid even for a sparse query with a large topK.
+                const auto cap = std::min(query.topk, available[qi]);
+                if (cap == 0) {
+                    continue;
+                }
+                query.winners.reserve(cap);
+                if (out->is_string_pk) {
+                    query.seen_strings.reserve(cap);
+                } else {
+                    query.seen_ints.reserve(cap);
+                }
+            }
         }
         for (;;) {
             milvus::futures::throwIfCancelled(token);

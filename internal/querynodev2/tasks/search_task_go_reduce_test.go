@@ -799,6 +799,11 @@ func TestLateMaterializeOutputFieldsOrderedFailures(t *testing.T) {
 	result := &schemapb.SearchResultData{FieldsData: []*schemapb.FieldData{fields}}
 	fill := mockey.Mock(segcore.FillOutputFieldsOrdered).Return(nil, context.Canceled).Build()
 	defer fill.UnPatch()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, lateMaterializeOutputFieldsOrdered(ctx, nil, nil, nil, nil, result), context.Canceled)
+	require.Zero(t, fill.Times())
+
 	err := lateMaterializeOutputFieldsOrdered(t.Context(), nil, nil, nil, nil, result)
 	require.ErrorIs(t, err, context.Canceled)
 
@@ -2506,6 +2511,25 @@ func TestExecuteFastReduceEmptySliceAndFailures(t *testing.T) {
 	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
 	reduce.Return(nil, context.Canceled)
 	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
+}
+
+func TestExecuteFastReduceCanceledBetweenSlices(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	task := &SearchTask{ctx: ctx, originNqs: []int64{1, 1}, originTopks: []int64{1, 1}}
+	reduced := &segcore.FastReduceResult{Topks: []int64{0, 0}}
+	reduce := mockey.Mock(segcore.ReduceSearchResultsFast).Return(reduced, nil).Build()
+	defer reduce.UnPatch()
+	encode := mockey.Mock((*SearchTask).encodeAndAssignReducedResult).To(func(_ *SearchTask, i int, _ *schemapb.SearchResultData, _ string, _ *timerecord.TimeRecorder, _ int64) error {
+		require.Zero(t, i)
+		cancel()
+		return nil
+	}).Build()
+	defer encode.UnPatch()
+
+	err := task.executeFastReduce(&segcore.SearchRequest{}, nil, "IP", timerecord.NewTimeRecorder("cancel"), 0)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, encode.Times())
 }
 
 func TestFastReduceEqualPKSourceFields(t *testing.T) {

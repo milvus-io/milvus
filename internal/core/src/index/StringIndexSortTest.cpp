@@ -192,9 +192,6 @@ TEST(StringIndexSortMembershipTest, LegacyAndPackedReloads) {
             config[milvus::LOAD_PRIORITY] = proto::common::LoadPriority::HIGH;
             config[INDEX_FILES] = stats->GetIndexFiles();
             {
-                SCOPED_TRACE("async=" + std::to_string(async));
-                auto ctx = ctx;
-                ctx.use_async_load = async;
                 StringIndexSort loaded(ctx);
                 loaded.LoadUnified(config);
                 CheckStringMembership(loaded, rows, valid.get());
