@@ -9,6 +9,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -220,6 +221,59 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			require.NoError(t, err)
 			defer reopened.release()
 			checkSize(reopened, tc.rows+1, knownAfterInsert, tc.bytes+8, 1)
+		})
+	}
+
+	evolved := proto.Clone(schema).(*schemapb.CollectionSchema)
+	evolved.Version++
+	evolved.Fields = append(evolved.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "added", DataType: schemapb.DataType_Int64, Nullable: true,
+	})
+	readCollection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: evolved})
+	require.NoError(t, err)
+	defer readCollection.Release()
+
+	for _, tc := range []struct {
+		name, path string
+		encoding   *schemapb.CollectionSchema
+		wal        []message.ImmutableMessage
+		known      bool
+		bits       uint64
+	}{
+		{"added field at load", manifest, evolved, nil, true, 0},
+		{"added field at read", manifest, schema, nil, true, 0},
+		{"added field after WAL replay", manifest, schema, []message.ImmutableMessage{tail}, true, 1},
+		{"added field with incomplete statistics", legacy, schema, nil, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visible := walview.VisibleSegment{
+				SegmentID: 1000, PartitionID: 10, Schema: tc.encoding,
+				Assignment: &streamingpb.SegmentAssignmentMeta{
+					CollectionId: 1, CheckpointTimeTick: checkpoint,
+					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 2},
+				},
+				Data: walview.SegmentSnapshotData{
+					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: tc.path},
+					InsertMessages:   tc.wal,
+				},
+			}
+			restored, err := newGrowingSegmentFromVisible(t.Context(), readCollection, visible)
+			require.NoError(t, err)
+			defer restored.release()
+			read, ok := restored.csegment()
+			require.True(t, ok)
+			require.EqualValues(t, 2+len(tc.wal), read.RowNum())
+			view := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
+				CollectionID: 1, PartitionID: 10, VChannel: "v1",
+			}, read)
+			usage, err := segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{view}, []int64{102})
+			if !tc.known {
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+				return
+			}
+			require.NoError(t, err)
+			require.Zero(t, usage.GetDataBytes())
+			require.Equal(t, tc.bits, usage.GetValidityBits()[102])
 		})
 	}
 }
