@@ -817,7 +817,7 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 
 	log := mlog.With()
 	// Decode all search results
-	validSearchResults, err := decodeSearchResults(ctx, toReduceResults)
+	validSearchResults, err := decodeSearchResults(ctx, toReduceResults, isAdvance)
 	if err != nil {
 		log.Warn(ctx, "failed to decode search results", mlog.Err(err))
 		return nil, err
@@ -845,10 +845,14 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 	return result, nil
 }
 
-func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
+func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, isHybrid bool) ([]*schemapb.SearchResultData, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "decodeSearchResults")
 	defer sp.End()
 	tr := timerecord.NewTimeRecorder("decodeSearchResults")
+	queryType := metrics.SearchLabel
+	if isHybrid {
+		queryType = metrics.HybridSearchLabel
+	}
 	results := make([]*schemapb.SearchResultData, 0)
 	for _, partialSearchResult := range searchResults {
 		if partialSearchResult.ResultData != nil {
@@ -861,7 +865,7 @@ func decodeSearchResults(ctx context.Context, searchResults []*internalpb.Search
 			start := time.Now()
 			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
 			elapsed := time.Since(start)
-			metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(elapsed) / float64(time.Millisecond))
+			metrics.ProxyDecodeResultLatency.WithLabelValues(paramtable.GetStringNodeID(), queryType).Observe(float64(elapsed) / float64(time.Millisecond))
 			if err != nil {
 				return nil, err
 			}
