@@ -375,11 +375,14 @@ class Schema {
     }
 
     bool
-    ShouldLoadField(FieldId field_id) {
-        if (bm25_function_output_fields_.count(field_id) > 0) {
-            return false;
-        }
-        return load_fields_.empty() || load_fields_.count(field_id) > 0;
+    IsBM25FunctionOutput(FieldId field_id) const {
+        return bm25_function_output_fields_.count(field_id) > 0;
+    }
+
+    bool
+    ShouldLoadField(FieldId field_id, bool index_skips_raw = false) const {
+        return !index_skips_raw &&
+               (load_fields_.empty() || load_fields_.count(field_id) > 0);
     }
 
     std::vector<int64_t>

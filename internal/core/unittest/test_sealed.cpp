@@ -11,6 +11,7 @@
 
 #include <array>
 #include <optional>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "cachinglayer/Utils.h"
@@ -22,6 +23,7 @@
 #include "knowhere/comp/index_param.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "common/VectorArray.h"
 #include "test_utils/Constants.h"
@@ -2735,6 +2737,82 @@ MakeStorageV2LoadInfo(
     return info;
 }
 }  // namespace
+
+TEST(Sealed, StorageV2SkipsRawBinlogOnlyForIndexedBM25) {
+    class MockFieldLoader : public ChunkedSegmentSealedImpl {
+     public:
+        using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+        MOCK_METHOD(void,
+                    LoadFieldData,
+                    (const LoadFieldDataInfo&, milvus::OpContext*),
+                    (override));
+    };
+
+    using testing::_;
+    for (const bool bm25_output : {false, true}) {
+        const std::string field_name =
+            bm25_output ? "bm25_output" : "ordinary_sparse";
+        SCOPED_TRACE(field_name);
+        const std::string metric = knowhere::metric::BM25;
+        auto schema = std::make_shared<Schema>();
+        schema->set_primary_field_id(
+            schema->AddDebugField("pk", DataType::INT64));
+        auto proto = schema->ToProto();
+        const FieldId field(101);
+        auto* sparse = proto.add_fields();
+        sparse->set_name(field_name);
+        sparse->set_fieldid(field.get());
+        sparse->set_data_type(milvus::proto::schema::SparseFloatVector);
+        if (bm25_output) {
+            sparse->set_is_function_output(true);
+            auto* function = proto.add_functions();
+            function->set_type(milvus::proto::schema::BM25);
+            function->add_output_field_ids(field.get());
+            function->add_output_field_names(field_name);
+        }
+        schema = Schema::ParseFrom(proto);
+        MockFieldLoader segment(
+            schema, nullptr, SegcoreConfig::default_config(), 1);
+        segment.SetLoadInfo(
+            MakeStorageV2LoadInfo({{field.get(), {field.get()}}}));
+        milvus::tracer::TraceContext trace{};
+
+        EXPECT_CALL(segment, LoadFieldData(_, _)).Times(1);
+        segment.Load(trace);
+        ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&segment));
+
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        auto raw = PrepareInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, DataGen(schema, 10), cm);
+        segment.ChunkedSegmentSealedImpl::LoadFieldData(raw);
+        ASSERT_TRUE(segment.HasFieldData(field));
+
+        index::CreateIndexInfo create{};
+        create.field_type = DataType::VECTOR_SPARSE_U32_F32;
+        create.index_type = knowhere::IndexEnum::INDEX_SPARSE_WAND;
+        create.metric_type = metric;
+        create.index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber();
+        auto index = index::IndexFactory::GetInstance().CreateIndex(
+            create, storage::FileManagerContext());
+        LoadIndexInfo info{};
+        info.field_id = field.get();
+        info.index_engine_version = create.index_engine_version;
+        info.num_rows = 10;
+        info.dim = 1;
+        info.index_params = {{"index_type", create.index_type},
+                             {"metric_type", metric}};
+        info.cache_index = CreateTestCacheIndex(field_name, std::move(index));
+        segment.LoadIndex(info);
+        ASSERT_TRUE(segment.HasIndex(field));
+        ASSERT_FALSE(segment.HasRawData(field.get()));
+        EXPECT_EQ(segment.HasFieldData(field), !bm25_output);
+
+        EXPECT_CALL(segment, LoadFieldData(_, _)).Times(bm25_output ? 0 : 1);
+        segment.Load(trace);
+    }
+}
 
 TEST(SegmentLoadInfoDiff, UnchangedMultiFieldGroupOneIsNotReloaded) {
     auto schema = std::make_shared<Schema>();

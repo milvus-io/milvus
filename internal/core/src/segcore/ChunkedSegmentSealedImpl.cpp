@@ -137,9 +137,13 @@ ChunkedSegmentSealedImpl::LoadVecIndex(const LoadIndexInfo& info) {
     // This happens when the new index doesn't have raw data but field data
     // was previously dropped (e.g., because the interim index had raw data)
     bool need_reload_field_data = false;
+    bool skip_raw_field = request.has_raw_data;
     {
         std::shared_lock lck(mutex_);
-        if (!request.has_raw_data &&
+        // Manifest-backed BM25 columns keep their lazy cache slot.
+        skip_raw_field |= !segment_load_info_.HasManifestPath() &&
+                          schema_->IsBM25FunctionOutput(field_id);
+        if (!skip_raw_field &&
             // for drop index, field data must be exist, so no need to reload
             !get_bit(field_data_ready_bitset_, field_id)) {
             // Only reload if there was a previous index and it had raw data
@@ -175,7 +179,7 @@ ChunkedSegmentSealedImpl::LoadVecIndex(const LoadIndexInfo& info) {
     const bool keep_vector_field_data =
         field_meta.is_nullable() ||
         field_meta.get_data_type() == DataType::VECTOR_ARRAY;
-    if (request.has_raw_data && !keep_vector_field_data &&
+    if (skip_raw_field && !keep_vector_field_data &&
         get_bit(field_data_ready_bitset_, field_id)) {
         drop_field_data_locked(field_id);
     }
@@ -3533,7 +3537,7 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             field_ids.emplace_back(field_binlog.fieldid());
         }
 
-        bool index_has_raw_data = true;
+        bool can_skip_raw_binlog = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;
         bool is_vector = false;
@@ -3556,11 +3560,16 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             has_mmap_setting = has_mmap_setting || field_has_setting;
             mmap_enabled = mmap_enabled || field_mmap_enabled;
 
-            auto iter = index_has_raw_data_.find(child_field_id);
-            if (iter != index_has_raw_data_.end()) {
-                index_has_raw_data = index_has_raw_data && iter->second;
-            } else {
-                index_has_raw_data = false;
+            if (can_skip_raw_binlog) {
+                std::shared_lock lck(mutex_);
+                const auto it = index_has_raw_data_.find(child_field_id);
+                const bool index_has_raw =
+                    it != index_has_raw_data_.end() && it->second;
+                // BM25 outputs are search-only once their index is ready.
+                const bool has_bm25_index =
+                    schema_->IsBM25FunctionOutput(child_field_id) &&
+                    get_bit(index_ready_bitset_, child_field_id);
+                can_skip_raw_binlog = index_has_raw || has_bm25_index;
             }
 
             AccumulateWarmupPolicyForGroup(
@@ -3571,13 +3580,10 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         auto group_id = field_binlog.fieldid();
         // Nullable vectors may need column offset mapping when an index carries
         // raw vectors but no valid-data mapping.
-        if (index_has_raw_data && !has_nullable_vector) {
-            LOG_INFO(
-                "Skip loading fielddata for segment {} group {} because "
-                "index "
-                "has raw data",
-                id_,
-                group_id);
+        if (can_skip_raw_binlog && !has_nullable_vector) {
+            LOG_INFO("Skip loading fielddata for segment {} group {}",
+                     id_,
+                     group_id);
             continue;
         }
 
