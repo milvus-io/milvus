@@ -109,6 +109,7 @@ type Loader interface {
 }
 
 type requestResourceResult struct {
+	admission         *loadAdmission
 	Resource          LoadResource
 	LogicalResource   LoadResource
 	CommittedResource LoadResource
@@ -625,20 +626,6 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	}
 
 	loader.committedResourceNotifier.NotifyAll()
-}
-
-func tryReserveLoadingResource(resource LoadResource) bool {
-	return bool(C.TryReserveLoadingResourceWithTimeout(C.CResourceUsage{
-		memory_bytes: C.int64_t(resource.MemorySize),
-		disk_bytes:   C.int64_t(resource.DiskSize),
-	}, 1000))
-}
-
-func releaseLoadingResource(resource LoadResource) {
-	C.ReleaseLoadingResource(C.CResourceUsage{
-		memory_bytes: C.int64_t(resource.MemorySize),
-		disk_bytes:   C.int64_t(resource.DiskSize),
-	})
 }
 
 func (loader *segmentLoader) waitSegmentLoadDone(ctx context.Context, segmentType SegmentType, segmentIDs []int64, version int64) error {
