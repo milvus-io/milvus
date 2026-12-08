@@ -1256,7 +1256,6 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
-	var rowNums int64
 	valid := func(binlog *datapb.Binlog, _ int) bool {
 		// the segment has applied the delta logs, skip it
 		if binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
@@ -1265,16 +1264,29 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 		return true
 	}
-	for _, deltaLog := range deltaLogs {
-		rowNums += lo.SumBy(lo.Filter(deltaLog.GetBinlogs(), valid), func(binlog *datapb.Binlog) int64 {
-			return binlog.GetEntriesNum()
-		})
-	}
 
 	collection := loader.manager.Collection.Get(segment.Collection())
 
-	helper, _ := typeutil.CreateSchemaHelper(collection.Schema())
+	schema := collection.Schema()
+	helper, _ := typeutil.CreateSchemaHelper(schema)
 	pkField, _ := helper.GetPrimaryKeyField()
+	resolver := typeutil.NewStorageColumnResolver(schema)
+	isMilvusTableRealPK := resolver.IsMilvusTable() && HasExternalPrimaryKey(schema)
+	readExplicitDeltalogs := loadInfo.GetManifestPath() == "" || (isMilvusTableRealPK && len(deltaLogs) > 0)
+	var paths []string
+	var rowNums int64
+	if readExplicitDeltalogs {
+		// Only preallocate for the logs this replay will read. A manifest request
+		// can also carry forwarded L0 logs belonging to a different segment.
+		for _, field := range deltaLogs {
+			for _, binlog := range lo.Filter(field.GetBinlogs(), valid) {
+				if path := binlog.GetLogPath(); path != "" {
+					paths = append(paths, path)
+					rowNums += binlog.GetEntriesNum()
+				}
+			}
+		}
+	}
 	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, pkField.DataType)
 	if err != nil {
 		return err
@@ -1309,15 +1321,10 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	schema := collection.Schema()
-	isExternalCollection := typeutil.IsExternalCollection(schema)
-	resolver := typeutil.NewStorageColumnResolver(schema)
-	if isExternalCollection && !resolver.IsMilvusTable() {
+	if typeutil.IsExternalCollection(schema) && !resolver.IsMilvusTable() {
 		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
 		return nil
 	}
-	isMilvusTableRealPK := resolver.IsMilvusTable() && HasExternalPrimaryKey(schema)
-	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if len(paths) == 0 {
 			return nil
@@ -1414,20 +1421,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
-		if err := readManifestDeltas(manifestPath); err != nil {
-			return err
-		}
-	} else {
-		// V1: delta data referenced by Deltalogs entries
-		paths := make([]string, 0)
-		for _, deltalog := range deltaLogs {
-			for _, binlog := range lo.Filter(deltalog.Binlogs, valid) {
-				if p := binlog.GetLogPath(); p != "" {
-					paths = append(paths, p)
-				}
-			}
-		}
+	if readExplicitDeltalogs {
 		if err := readPaths(paths,
 			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 				return loader.cm.MultiRead(ctx, paths)
@@ -1435,6 +1429,8 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		); err != nil {
 			return err
 		}
+	} else if err := readManifestDeltas(loadInfo.GetManifestPath()); err != nil {
+		return err
 	}
 
 	// Child manifests are loaded after the parent delete source so all delete

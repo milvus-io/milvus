@@ -2098,9 +2098,17 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 		CollectionID:       suite.collectionID,
 		ManifestPath:       parentManifest,
 		ChildManifestPaths: []string{childManifest},
+		StorageVersion:     storage.StorageV3,
+		Stats:              &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
+		// RemoteLoad can attach L0 logs even though the parent reads its manifest.
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{
+			LogPath: "forwarded-l0", EntriesNum: 4096, MemorySize: 4096 * 16,
+		}}}},
 	})
-	suite.NoError(err)
+	suite.Require().NoError(err)
 	suite.Equal([]string{parentManifest, childManifest}, calledManifests)
+	suite.Require().NotNil(segment.deltaData)
+	suite.Zero(cap(segment.deltaData.DeleteTimestamps()), "empty manifests should not allocate for forwarded L0 rows")
 }
 
 func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifestDeltas() {
