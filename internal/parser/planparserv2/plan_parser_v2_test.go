@@ -2932,6 +2932,38 @@ func Test_ArrayExpr(t *testing.T) {
 	}
 }
 
+func TestArrayIntegerLiterals(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	for _, tc := range []struct {
+		text        string
+		elementType schemapb.DataType
+		values      []*planpb.GenericValue
+	}{
+		{
+			`[0x10, 010, 0b11, 2 + 3, -9223372036854775808]`, schemapb.DataType_Int64,
+			[]*planpb.GenericValue{NewInt(16), NewInt(8), NewInt(3), NewInt(5), NewInt(math.MinInt64)},
+		},
+		{`[1.5, 2]`, schemapb.DataType_None, []*planpb.GenericValue{NewFloat(1.5), NewInt(2)}},
+		{`[2, 1.5]`, schemapb.DataType_None, []*planpb.GenericValue{NewInt(2), NewFloat(1.5)}},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			ret := handleExpr(schema, tc.text)
+			require.NoError(t, getError(ret))
+			array := getGenericValue(ret).GetArrayVal()
+			require.NotNil(t, array)
+			assert.Equal(t, tc.elementType, array.GetElementType())
+			assert.Equal(t, tc.elementType != schemapb.DataType_None, array.GetSameType())
+			require.Len(t, array.GetArray(), len(tc.values))
+			for i, want := range tc.values {
+				assert.True(t, proto.Equal(want, array.GetArray()[i]), "element %d", i)
+			}
+		})
+	}
+
+	var overflow *int64OverflowError
+	require.ErrorAs(t, getError(handleExpr(schema, `[1, 9223372036854775808]`)), &overflow)
+}
+
 func Test_EmptyArrayComparisonNormalization(t *testing.T) {
 	schema := newTestSchema(true)
 	for _, field := range schema.GetFields() {

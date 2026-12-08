@@ -172,20 +172,23 @@ func (v *ParserVisitor) VisitBoolean(ctx *parser.BooleanContext) interface{} {
 	}
 }
 
-// VisitInteger translates expr to GenericValue.
-func (v *ParserVisitor) VisitInteger(ctx *parser.IntegerContext) interface{} {
+func integerLiteralValue(ctx *parser.IntegerContext) (*planpb.GenericValue, error) {
 	literal := ctx.IntegerConstant().GetText()
 	i, err := strconv.ParseInt(literal, 0, 64)
 	if err != nil {
-		// Special case: 9223372036854775808 is out of int64 range,
-		// but -9223372036854775808 is valid (int64 minimum value).
-		// This happens because ANTLR parses -9223372036854775808 as:
-		//   Unary(SUB, Integer(9223372036854775808))
-		// The integer literal 9223372036854775808 exceeds int64 max (9223372036854775807)
-		// before the unary minus is applied. We handle this in VisitUnary.
+		// VisitUnary handles this magnitude specially so -9223372036854775808 is valid.
 		if literal == "9223372036854775808" {
-			return &int64OverflowError{literal: literal}
+			return nil, &int64OverflowError{literal: literal}
 		}
+		return nil, err
+	}
+	return NewInt(i), nil
+}
+
+// VisitInteger translates expr to GenericValue.
+func (v *ParserVisitor) VisitInteger(ctx *parser.IntegerContext) interface{} {
+	value, err := integerLiteralValue(ctx)
+	if err != nil {
 		return err
 	}
 	return &ExprWithType{
@@ -193,7 +196,7 @@ func (v *ParserVisitor) VisitInteger(ctx *parser.IntegerContext) interface{} {
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{
-					Value: NewInt(i),
+					Value: value,
 				},
 			},
 		},
@@ -2742,25 +2745,38 @@ func (v *ParserVisitor) VisitExists(ctx *parser.ExistsContext) interface{} {
 	}
 }
 
+func (v *ParserVisitor) visitArrayElement(ctx parser.IExprContext) (*planpb.GenericValue, schemapb.DataType, error) {
+	// Integer lists only need the values; skip building a plan expression for each literal.
+	if literal, ok := ctx.(*parser.IntegerContext); ok {
+		value, err := integerLiteralValue(literal)
+		return value, schemapb.DataType_Int64, err
+	}
+
+	element := ctx.Accept(v)
+	if err := getError(element); err != nil {
+		return nil, schemapb.DataType_None, err
+	}
+	value := getGenericValue(element)
+	if value == nil {
+		return nil, schemapb.DataType_None, merr.WrapErrParameterInvalidMsg("array element type must be generic value, but got: %s", ctx.GetText())
+	}
+	return value, element.(*ExprWithType).dataType, nil
+}
+
 func (v *ParserVisitor) VisitArray(ctx *parser.ArrayContext) interface{} {
 	allExpr := ctx.AllExpr()
 	array := make([]*planpb.GenericValue, len(allExpr))
 	dType := schemapb.DataType_None
 	sameType := true
-	for i := 0; i < len(allExpr); i++ {
-		element := allExpr[i].Accept(v)
-		if err := getError(element); err != nil {
+	for i, child := range allExpr {
+		value, elementType, err := v.visitArrayElement(child)
+		if err != nil {
 			return err
 		}
-		elementValue := getGenericValue(element)
-		if elementValue == nil {
-			return merr.WrapErrParameterInvalidMsg("array element type must be generic value, but got: %s", allExpr[i].GetText())
-		}
-		array[i] = elementValue
-
+		array[i] = value
 		if dType == schemapb.DataType_None {
-			dType = element.(*ExprWithType).dataType
-		} else if dType != element.(*ExprWithType).dataType {
+			dType = elementType
+		} else if dType != elementType {
 			sameType = false
 		}
 	}
