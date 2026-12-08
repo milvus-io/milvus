@@ -21,6 +21,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,6 +30,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestLoonCommitRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int32
+		retryable bool
+	}{
+		{name: "logical error", code: 4, retryable: true},
+		{name: "access denied", code: 105, retryable: true},
+		{name: "transaction retries exhausted", code: 111, retryable: true},
+		{name: "transaction resolution failed", code: 112},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ffiErr := merr.Wrapf(ErrLoonPermanent, "FFI operation failed (code=%d)", tc.code)
+			commitErr := markLoonCommitRetryable(tc.code, ffiErr)
+			require.EqualError(t, commitErr, ffiErr.Error())
+
+			err := merr.WrapErrStorage(commitErr, "commit manifest commit")
+			require.ErrorIs(t, err, ErrLoonPermanent)
+			require.Equal(t, tc.retryable, errors.Is(err, ErrLoonCommitRetryable))
+		})
+	}
+}
 
 // manifestTestStorageConfig returns a storage config wired to a per-test
 // temp dir for use with CommitManifestUpdates / FFIPackedWriter.
