@@ -37,56 +37,87 @@ import (
 )
 
 type searchSegmentIteratorOpener interface {
-	OpenSearchSegmentIterator(ctx context.Context, req *segcore.SearchRequest, batchSize int64) (*segcore.SearchSegmentIterator, func(), error)
+	OpenSearchSegmentIterator(ctx context.Context, req *segcore.SearchRequest, fullTopK int64, batchSize int64, scaleFactor float64) (*segcore.SearchSegmentIterator, func(), error)
 }
 
-func isEligiblePlainANNSegmentIteratorRequest(task qnview.QNSearchSegmentTask) bool {
+func parseEligiblePlainANNSegmentIteratorPlanTopK(task qnview.QNSearchSegmentTask) (int64, bool) {
 	if task.Options.GetFilterOnly() {
-		return false
+		return 0, false
 	}
 	req := task.Request
 	if req == nil || req.GetIsAdvanced() || len(req.GetSubReqs()) > 0 {
-		return false
+		return 0, false
 	}
-	if req.GetNq() != 1 || req.GetTopk() <= 0 || len(req.GetPlaceholderGroup()) == 0 {
-		return false
+	if req.GetNq() != 1 || req.GetTopk() <= 0 || req.GetOffset() > 0 || len(req.GetPlaceholderGroup()) == 0 {
+		return 0, false
 	}
 	if req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0 {
-		return false
+		return 0, false
 	}
 	if req.GetIsIterator() || req.GetIsRecallEvaluation() {
-		return false
+		return 0, false
 	}
 	if len(req.GetSerializedExprPlan()) == 0 {
-		return false
+		return 0, false
 	}
 	var planNode planpb.PlanNode
 	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &planNode); err != nil {
-		return false
+		return 0, false
 	}
 	if len(planNode.GetScorers()) > 0 || len(planNode.GetQuerynodeFunctionChains()) > 0 {
-		return false
+		return 0, false
 	}
-	return true
+	return planNode.GetVectorAnns().GetQueryInfo().GetTopk(), true
+}
+
+func isEligiblePlainANNSegmentIteratorRequest(task qnview.QNSearchSegmentTask) bool {
+	_, ok := parseEligiblePlainANNSegmentIteratorPlanTopK(task)
+	return ok
+}
+
+func resolveSegmentIteratorBatchSize(fullTopK int64, planTopK int64, cfgBatchSize int64) int64 {
+	if cfgBatchSize < 0 || fullTopK <= 0 {
+		return 0
+	}
+	var batchSize int64
+	if planTopK > 0 && planTopK < fullTopK {
+		batchSize = planTopK
+	} else {
+		batchSize = cfgBatchSize
+	}
+	if batchSize <= 0 {
+		return 0
+	}
+	if batchSize > fullTopK {
+		batchSize = fullTopK
+	}
+	return batchSize
 }
 
 // OpenSearchStream opens one native SearchSegmentIterator per selected sealed
 // segment and merges them lazily with OrderedReduceStream (deduplicating PKs
 // across segments within this shard node). Returns ok=false, err=nil when the
-// feature is disabled (batchSize <= 0) or the request/segment is ineligible,
-// leaving handle release to the caller's fallback path.
+// feature is disabled or the request/segment is ineligible, leaving handle
+// release to the caller's fallback path.
 func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	ctx context.Context,
 	tasks []qnview.QNSearchSegmentTask,
 	chunkBytes int,
 ) (searchreducestream.ReduceStream, bool, error) {
-	batchSize := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorBatchSize.GetAsInt64()
-	if batchSize <= 0 || chunkBytes <= 0 || len(tasks) == 0 {
+	cfgBatchSize := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorBatchSize.GetAsInt64()
+	if cfgBatchSize < 0 || chunkBytes <= 0 || len(tasks) == 0 {
 		return nil, false, nil
 	}
-	if !isEligiblePlainANNSegmentIteratorRequest(tasks[0]) {
+	planTopK, ok := parseEligiblePlainANNSegmentIteratorPlanTopK(tasks[0])
+	if !ok {
 		return nil, false, nil
 	}
+	fullTopK := tasks[0].Request.GetTopk()
+	batchSize := resolveSegmentIteratorBatchSize(fullTopK, planTopK, cfgBatchSize)
+	if batchSize <= 0 {
+		return nil, false, nil
+	}
+	scaleFactor := paramtable.Get().QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat()
 
 	collection, selected, handles, err := searchExecutionScope(tasks)
 	if err != nil {
@@ -116,8 +147,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	defer searchReq.Delete()
 
 	metricType := searchReq.Plan().GetMetricType()
-	topK := searchReq.Plan().GetTopK()
-	if topK <= 0 {
+	if searchReq.Plan().GetTopK() <= 0 {
 		return nil, false, nil
 	}
 
@@ -138,7 +168,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	}
 
 	openOne := func(openCtx context.Context, idx int) error {
-		it, unpin, openErr := openers[idx].OpenSearchSegmentIterator(openCtx, searchReq, batchSize)
+		it, unpin, openErr := openers[idx].OpenSearchSegmentIterator(openCtx, searchReq, fullTopK, batchSize, scaleFactor)
 		if openErr != nil {
 			return openErr
 		}
@@ -194,7 +224,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 					ReqID:              reqID,
 					MetricType:         metricType,
 					NumQueries:         1,
-					TopK:               topK,
+					TopK:               fullTopK,
 					ResultData:         chunk.ResultData,
 					ScannedRemoteBytes: chunk.ScannedRemoteBytes,
 					ScannedTotalBytes:  chunk.ScannedTotalBytes,
@@ -224,7 +254,7 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 
 	reduceReq := &internalpb.SearchRequest{
 		Nq:         1,
-		Topk:       topK,
+		Topk:       fullTopK,
 		MetricType: metricType,
 	}
 	stream, err := searchreducestream.NewShardReduceStream(reduceReq, children, chunkBytes)

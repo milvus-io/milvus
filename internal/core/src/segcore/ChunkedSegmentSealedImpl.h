@@ -279,24 +279,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return operation_gate_.AcquireRead(cancel_token, id_);
     }
 
-    struct OpenedVectorIterator {
-        index::IIndexReaderBasePtr index_reader;
-        knowhere::IndexNode::IteratorPtr iterator;
-        bool used_interim_index{false};
-    };
-
-    // Opens one Knowhere AnnIterator against a caller-pinned read snapshot for
-    // a single-query sealed indexed (or binlog interim) plain ANN search.
-    // Throws ErrorCode::Unsupported when the field has no vector index or the
-    // underlying Knowhere index does not support AnnIterator.
-    OpenedVectorIterator
-    OpenIndexedVectorIterator(
-        const query::Plan* plan,
-        const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
-        const SearchInfo& search_info,
-        const knowhere::DataSetPtr& query_dataset,
-        const BitsetView& bitset,
-        milvus::OpContext* op_context) const;
+    void
+    check_search(const query::Plan* plan) const override;
 
     void
     ValidateSchemaCompatibility(const SchemaPtr& plan_schema) const;
@@ -873,9 +857,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 const char* caller_tag,
                 double& elapsed_ms,
                 milvus::OpContext* op_ctx = nullptr) const;
-
-    void
-    check_search(const query::Plan* plan) const override;
 
     int64_t
     get_active_count(Timestamp ts) const override;

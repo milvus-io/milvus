@@ -34,20 +34,22 @@ typedef struct CSearchSegmentIteratorChunk {
     CProto proto;  // Serialized milvus.proto.schema.SearchResultData when !eof.
     int64_t scanned_remote_bytes;
     int64_t scanned_total_bytes;
-    int64_t pulled_count;  // Number of native iterator->Next() calls in this pull.
+    int64_t pulled_count;  // Number of valid hits returned by progressive vector_search in this pull.
     int64_t total_data_cnt;
     bool used_interim_index;
     bool is_first_chunk;
     bool eof;
 } CSearchSegmentIteratorChunk;
 
-// Asynchronously opens a sealed, indexed plain ANN search iterator on one
-// segment. Caller must keep c_segment alive (via segment handle / ReadState)
-// until DeleteSearchSegmentIterator completes. c_plan and c_placeholder_group
-// are copied/cloned during open and may be deleted once this future finishes.
+// Asynchronously opens a sealed plain ANN search iterator on one segment,
+// backed by progressive plain vector_search pulls starting at batch_size and
+// scaling by scale_factor up to full_topk. Caller must keep c_segment alive
+// (via segment handle / ReadState) until DeleteSearchSegmentIterator completes.
+// c_plan and c_placeholder_group are copied/cloned during open and may be
+// deleted once this future finishes.
 // Fails with ErrorCode::Unsupported when the segment or plan shape is not
-// eligible (e.g., growing, unindexed, nq != 1, group-by, range, iterator v2,
-// element-level, or Knowhere index without AnnIterator).
+// eligible (e.g., growing, nq != 1, group-by, range, iterator v2,
+// element-level, sparse, or vector array).
 CFuture*  // Future<CSearchSegmentIterator>
 AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                                CSegmentInterface c_segment,
@@ -58,7 +60,9 @@ AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                                uint64_t collection_ttl,
                                uint64_t entity_ttl_physical_time_us,
                                bool enable_expr_cache,
-                               int64_t batch_size);
+                               int64_t full_topk,
+                               int64_t batch_size,
+                               double scale_factor);
 
 // Asynchronously pulls up to batch_size (passed at open) ordered hits from the
 // segment iterator, acquiring a SegmentReadLease only for the duration of this

@@ -44,8 +44,8 @@ func (s *sealedReadState) Search(ctx context.Context, req *segcore.SearchRequest
 	return s.parent.searchWithSegment(ctx, req, s.native)
 }
 
-func (s *sealedReadState) OpenSearchSegmentIterator(ctx context.Context, req *segcore.SearchRequest, batchSize int64) (*segcore.SearchSegmentIterator, func(), error) {
-	return s.parent.openSearchSegmentIteratorWithSegment(ctx, req, batchSize, s.native)
+func (s *sealedReadState) OpenSearchSegmentIterator(ctx context.Context, req *segcore.SearchRequest, fullTopK int64, batchSize int64, scaleFactor float64) (*segcore.SearchSegmentIterator, func(), error) {
+	return s.parent.openSearchSegmentIteratorWithSegment(ctx, req, fullTopK, batchSize, scaleFactor, s.native)
 }
 
 func (s *sealedReadState) Retrieve(ctx context.Context, plan *segcore.RetrievePlan) (*segcorepb.RetrieveResults, error) {

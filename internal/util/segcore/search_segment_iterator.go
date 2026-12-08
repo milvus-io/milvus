@@ -30,6 +30,7 @@ import "C"
 import (
 	"context"
 	"io"
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -61,14 +62,18 @@ type SearchSegmentIteratorChunk struct {
 	IsFirstChunk       bool
 }
 
-// OpenSearchSegmentIterator opens a sealed, indexed plain ANN search iterator
-// on segment. searchReq may be deleted once this call returns. Returns an error
-// matching merr.ErrSegcoreUnsupported when the segment or plan is ineligible.
+// OpenSearchSegmentIterator opens a sealed plain ANN search iterator backed by
+// progressive vector_search pulls starting at batchSize and scaling by
+// scaleFactor up to fullTopK. searchReq may be deleted once this call returns.
+// Returns an error matching merr.ErrSegcoreUnsupported when the segment or plan
+// is ineligible.
 func OpenSearchSegmentIterator(
 	ctx context.Context,
 	segment CSegment,
 	searchReq *SearchRequest,
+	fullTopK int64,
 	batchSize int64,
+	scaleFactor float64,
 ) (*SearchSegmentIterator, error) {
 	if segment == nil || segment.RawPointer() == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("nil segment")
@@ -76,8 +81,14 @@ func OpenSearchSegmentIterator(
 	if searchReq == nil || searchReq.plan == nil || searchReq.plan.cSearchPlan == nil || searchReq.cPlaceholderGroup == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("nil search request")
 	}
+	if fullTopK <= 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("segment iterator full topK must be positive, got %d", fullTopK)
+	}
 	if batchSize <= 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("segment iterator batch size must be positive, got %d", batchSize)
+	}
+	if math.IsNaN(scaleFactor) {
+		return nil, merr.WrapErrParameterInvalidMsg("segment iterator scale factor must not be NaN")
 	}
 
 	traceCtx := ParseCTraceContext(ctx)
@@ -102,7 +113,9 @@ func OpenSearchSegmentIterator(
 				C.uint64_t(searchReq.collectionTTL),
 				C.uint64_t(physicalTimeUs),
 				C.bool(searchReq.enableExprCache),
+				C.int64_t(fullTopK),
 				C.int64_t(batchSize),
+				C.double(scaleFactor),
 			))
 		},
 		cgo.WithName("open_search_segment_iterator"),

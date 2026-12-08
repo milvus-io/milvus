@@ -18,6 +18,7 @@
 
 #include <folly/CancellationToken.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -48,9 +50,7 @@
 #include "futures/Future.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
-#include "index/contracts/IIndex.h"
-#include "knowhere/dataset.h"
-#include "knowhere/index/index_node.h"
+#include "knowhere/comp/index_param.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
@@ -154,14 +154,24 @@ class SearchSegmentIterator {
          Timestamp collection_ttl,
          int64_t entity_ttl_physical_time_us,
          bool enable_expr_cache,
+         int64_t full_topk,
          int64_t batch_size,
+         double scale_factor,
          const folly::CancellationToken& cancel_token,
-         const tracer::TraceContext& trace_ctx,
          tracer::SpanPtr span) {
+        if (full_topk <= 0) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "segment iterator full_topk must be positive, got {}",
+                      full_topk);
+        }
         if (batch_size <= 0) {
             ThrowInfo(ErrorCode::InvalidParameter,
                       "segment iterator batch_size must be positive, got {}",
                       batch_size);
+        }
+        if (std::isnan(scale_factor)) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "segment iterator scale_factor must not be NaN");
         }
         if (raw_segment == nullptr ||
             raw_segment->type() != SegmentType::Sealed) {
@@ -237,9 +247,12 @@ class SearchSegmentIterator {
             sealed,
             pk_field_id,
             pk_meta,
-            search_info.topk_,
-            batch_size,
-            PositivelyRelated(search_info.metric_type_));
+            full_topk,
+            std::min(batch_size, full_topk),
+            scale_factor,
+            PositivelyRelated(search_info.metric_type_),
+            timestamp,
+            search_info);
 
         iter->output_plan_ = std::make_unique<query::Plan>(plan->schema_);
         iter->output_plan_->target_entries_ = plan->target_entries_;
@@ -248,14 +261,14 @@ class SearchSegmentIterator {
         iter->output_plan_->take_for_output_allowed_ =
             plan->take_for_output_allowed_;
 
-        iter->op_ctx_ = std::make_unique<OpContext>(cancel_token);
-        iter->op_ctx_->runtime_load_priority =
+        OpContext open_ctx(cancel_token);
+        open_ctx.runtime_load_priority =
             milvus::proto::common::LoadPriority::HIGH;
-        iter->op_ctx_->trace_span = span;
+        open_ctx.trace_span = std::move(span);
 
         // Validate schema and acquire a read lease strictly for Open().
         const_cast<ChunkedSegmentSealedImpl*>(sealed)->LazyCheckSchema(
-            plan->schema_, iter->op_ctx_.get());
+            plan->schema_, &open_ctx);
         auto read_lease = sealed->AcquireReadLease(cancel_token);
         sealed->ValidateSchemaCompatibility(plan->schema_);
         sealed->ValidateLogicalFields(plan->access_entries_);
@@ -263,10 +276,7 @@ class SearchSegmentIterator {
         if (!sealed->FieldAccessible(field_id)) {
             iter->exhausted_ = true;
             iter->total_data_cnt_ = 0;
-            iter->open_scanned_remote_bytes_ =
-                iter->op_ctx_->storage_usage.scanned_cold_bytes.load();
-            iter->open_scanned_total_bytes_ =
-                iter->op_ctx_->storage_usage.scanned_total_bytes.load();
+            iter->RecordOpenStorageCost(open_ctx);
             return iter;
         }
 
@@ -276,13 +286,11 @@ class SearchSegmentIterator {
         if (active_count == 0) {
             iter->exhausted_ = true;
             iter->total_data_cnt_ = 0;
-            iter->open_scanned_remote_bytes_ =
-                iter->op_ctx_->storage_usage.scanned_cold_bytes.load();
-            iter->open_scanned_total_bytes_ =
-                iter->op_ctx_->storage_usage.scanned_total_bytes.load();
+            iter->RecordOpenStorageCost(open_ctx);
             return iter;
         }
 
+        sealed->check_search(plan);
         iter->read_snapshot_ = sealed->CaptureReadSnapshot();
         iter->total_data_cnt_ = active_count;
 
@@ -313,7 +321,7 @@ class SearchSegmentIterator {
                 query_context->set_enable_expr_cache(true);
                 query_context->set_enable_sub_expr_cache_write(false);
             }
-            query_context->set_op_context(iter->op_ctx_.get());
+            query_context->set_op_context(&open_ctx);
 
             auto row =
                 query::ExecPlanNodeVisitor::ExecuteTask(plan_fragment,
@@ -327,7 +335,7 @@ class SearchSegmentIterator {
                 if (row == nullptr) {
                     iter->exhausted_ = true;
                     iter->total_data_cnt_ = 0;
-                    iter->RecordOpenStorageCost();
+                    iter->RecordOpenStorageCost(open_ctx);
                     return iter;
                 }
                 auto col_input = exec::GetColumnVector(row);
@@ -338,7 +346,7 @@ class SearchSegmentIterator {
                 if (view.all()) {
                     iter->exhausted_ = true;
                     iter->total_data_cnt_ = active_count;
-                    iter->RecordOpenStorageCost();
+                    iter->RecordOpenStorageCost(open_ctx);
                     return iter;
                 }
                 iter->filter_col_owner_ = std::move(col_input);
@@ -354,38 +362,21 @@ class SearchSegmentIterator {
         // Own a private copy of the single query vector so PlaceholderGroup can
         // be deleted as soon as Open() returns.
         iter->query_blob_ = ph.blob_;
-        iter->query_dataset_ =
-            knowhere::GenDataSet(1, vec_meta.get_dim(), iter->query_blob_.data());
-        iter->query_dataset_->SetIsSparse(false);
-
-        SearchInfo open_search_info = search_info;
-        open_search_info.trace_ctx_ = trace_ctx;
-        auto opened = sealed->OpenIndexedVectorIterator(
-            plan,
-            iter->read_snapshot_,
-            open_search_info,
-            iter->query_dataset_,
-            iter->filter_bitset_,
-            iter->op_ctx_.get());
-        iter->index_reader_pin_ = std::move(opened.index_reader);
-        iter->used_interim_index_ = opened.used_interim_index;
-        iter->iterator_ = std::move(opened.iterator);
-        if (iter->iterator_ == nullptr) {
-            iter->exhausted_ = true;
-        }
-        iter->RecordOpenStorageCost();
-        iter->op_ctx_->trace_span.reset();
+        iter->RecordOpenStorageCost(open_ctx);
         return iter;
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
-    Next(const folly::CancellationToken& cancel_token, tracer::SpanPtr span) {
+    Next(const folly::CancellationToken& cancel_token,
+         const tracer::TraceContext& trace_ctx,
+         tracer::SpanPtr span) {
         auto chunk = std::make_unique<CSearchSegmentIteratorChunk>();
         std::memset(chunk.get(), 0, sizeof(CSearchSegmentIteratorChunk));
-        chunk->used_interim_index = used_interim_index_;
 
-        const int64_t remaining = topk_ - emitted_;
-        if (remaining <= 0 || (exhausted_ && pending_.empty())) {
+        const int64_t remaining = full_topk_ - emitted_;
+        if (remaining <= 0 ||
+            (exhausted_ && pending_pos_ >= pending_.size())) {
+            chunk->used_interim_index = used_interim_index_;
             if (!emitted_any_chunk_) {
                 FillEmptyMetadataChunk(chunk.get());
                 emitted_any_chunk_ = true;
@@ -398,123 +389,88 @@ class SearchSegmentIterator {
         // Acquire SegmentReadLease strictly for this pull so long idle pauses
         // never block sealed segment publication.
         auto read_lease = segment_->AcquireReadLease(cancel_token);
-        op_ctx_->cancellation_token = cancel_token;
-        op_ctx_->trace_span = std::move(span);
-
         OpContext pull_ctx(cancel_token);
         pull_ctx.runtime_load_priority =
             milvus::proto::common::LoadPriority::HIGH;
+        pull_ctx.trace_span = std::move(span);
 
-        const int64_t want = std::min(batch_size_, remaining);
-        std::vector<CandidateHit> collected;
-        collected.reserve(static_cast<size_t>(want) + 8);
         int64_t pulled_count = 0;
+        while (pending_pos_ >= pending_.size() && !exhausted_) {
+            CheckCancellation(&pull_ctx,
+                              segment_->get_segment_id(),
+                              "SearchSegmentIteratorNext");
 
-        if (!pending_.empty()) {
-            collected.insert(collected.end(),
-                             std::make_move_iterator(pending_.begin()),
-                             std::make_move_iterator(pending_.end()));
-            pending_.clear();
-        }
-
-        while (true) {
-            const bool tie_group_complete =
-                static_cast<int64_t>(collected.size()) >= want &&
-                collected.back().score < collected[want - 1].score;
-            if (!tie_group_complete && !exhausted_) {
-                std::optional<float> cut_score;
-                if (static_cast<int64_t>(collected.size()) >= want) {
-                    std::sort(collected.begin(),
-                              collected.end(),
-                              CompareCandidate);
-                    cut_score = collected[want - 1].score;
-                }
-                while (true) {
-                    CheckCancellation(&pull_ctx,
-                                      segment_->get_segment_id(),
-                                      "SearchSegmentIteratorNext");
-                    auto has_next = iterator_->HasNext();
-                    if (!has_next.has_value()) {
-                        ThrowInfo(KnowhereStatusToErrorCode(has_next.error()),
-                                  "knowhere iterator HasNext failed: {}",
-                                  has_next.what());
-                    }
-                    if (!has_next.value()) {
-                        exhausted_ = true;
-                        break;
-                    }
-                    auto next = iterator_->Next();
-                    if (!next.has_value()) {
-                        ThrowInfo(KnowhereStatusToErrorCode(next.error()),
-                                  "knowhere iterator Next failed: {}",
-                                  next.what());
-                    }
-                    ++pulled_count;
-
-                    const int64_t offset = next.value().first;
-                    const float score = positively_related_
-                                            ? next.value().second
-                                            : -next.value().second;
-                    if (offset < 0) {
-                        continue;
-                    }
-                    if (cut_score.has_value() && score < *cut_score) {
-                        pending_.push_back(
-                            CandidateHit{score, offset, std::monostate{}, false});
-                        break;
-                    }
-                    if (has_last_emitted_ && score > last_emitted_score_) {
-                        continue;
-                    }
-                    collected.push_back(
-                        CandidateHit{score, offset, std::monostate{}, false});
-                    if (!cut_score.has_value() &&
-                        static_cast<int64_t>(collected.size()) >= want) {
-                        std::sort(collected.begin(),
-                                  collected.end(),
-                                  CompareCandidate);
-                        cut_score = collected[want - 1].score;
-                    }
-                }
-            }
-
-            ResolveMissingPks(collected, &pull_ctx);
-            if (has_last_emitted_) {
-                collected.erase(
-                    std::remove_if(
-                        collected.begin(),
-                        collected.end(),
-                        [this](const CandidateHit& h) {
-                            if (h.score > last_emitted_score_) {
-                                return true;
-                            }
-                            return h.score == last_emitted_score_ &&
-                                   h.pk <= last_emitted_pk_;
-                        }),
-                    collected.end());
-            }
-
-            if (exhausted_) {
+            int64_t next_k = 0;
+            if (cur_k_ == 0) {
+                next_k = std::min(batch_size_, full_topk_);
+            } else if (cur_k_ >= full_topk_) {
+                exhausted_ = true;
                 break;
-            }
-            if (static_cast<int64_t>(collected.size()) >= want) {
-                std::sort(collected.begin(), collected.end(), CompareCandidate);
-                if (!pending_.empty() ||
-                    collected.back().score < collected[want - 1].score) {
-                    break;
+            } else if (scale_factor_ <= 1.0 || !std::isfinite(scale_factor_)) {
+                next_k = full_topk_;
+            } else {
+                const double scaled =
+                    std::ceil(static_cast<double>(cur_k_) * scale_factor_);
+                if (scaled >= static_cast<double>(full_topk_)) {
+                    next_k = full_topk_;
+                } else {
+                    next_k =
+                        std::max(cur_k_ + 1, static_cast<int64_t>(scaled));
                 }
             }
+
+            SearchInfo step_info = BuildStepSearchInfo(next_k, trace_ctx);
+            SearchResult sr;
+            static_cast<const SegmentInternalInterface*>(segment_)
+                ->vector_search(step_info,
+                                query_blob_.data(),
+                                nullptr,
+                                1,
+                                timestamp_,
+                                filter_bitset_,
+                                &pull_ctx,
+                                sr);
+            used_interim_index_ |= sr.used_interim_index_;
+            cur_k_ = next_k;
+
+            const size_t n_res =
+                std::min(sr.seg_offsets_.size(), sr.distances_.size());
+            int64_t valid_count = 0;
+            pending_.clear();
+            pending_pos_ = 0;
+            std::unordered_set<int64_t> step_seen;
+            step_seen.reserve(n_res);
+            for (size_t i = 0; i < n_res; ++i) {
+                const int64_t offset = sr.seg_offsets_[i];
+                if (offset < 0 || offset == INVALID_SEG_OFFSET) {
+                    continue;
+                }
+                ++valid_count;
+                if (emitted_offsets_.count(offset) > 0 ||
+                    !step_seen.insert(offset).second) {
+                    continue;
+                }
+                const float score = positively_related_
+                                        ? sr.distances_[i]
+                                        : -sr.distances_[i];
+                pending_.push_back(
+                    CandidateHit{score, offset, std::monostate{}, false});
+            }
+            pulled_count += valid_count;
+            if (valid_count < next_k || next_k >= full_topk_) {
+                exhausted_ = true;
+            }
+
             if (!pending_.empty()) {
-                collected.insert(collected.end(),
-                                 std::make_move_iterator(pending_.begin()),
-                                 std::make_move_iterator(pending_.end()));
-                pending_.clear();
+                ResolveMissingPks(pending_, &pull_ctx);
+                std::sort(pending_.begin(), pending_.end(), CompareCandidate);
             }
         }
 
+        chunk->used_interim_index = used_interim_index_;
         chunk->pulled_count = pulled_count;
 
-        if (collected.empty()) {
+        if (pending_pos_ >= pending_.size()) {
             const auto remote_bytes =
                 pull_ctx.storage_usage.scanned_cold_bytes.load();
             const auto total_bytes =
@@ -532,26 +488,13 @@ class SearchSegmentIterator {
             return chunk;
         }
 
-        std::sort(collected.begin(), collected.end(), CompareCandidate);
-
-        const int64_t emit_n =
-            std::min(want, static_cast<int64_t>(collected.size()));
-        if (static_cast<int64_t>(collected.size()) > emit_n) {
-            pending_.insert(
-                pending_.begin(),
-                std::make_move_iterator(collected.begin() + emit_n),
-                std::make_move_iterator(collected.end()));
-            collected.resize(static_cast<size_t>(emit_n));
-        }
-
-        last_emitted_score_ = collected.back().score;
-        last_emitted_pk_ = collected.back().pk;
-        has_last_emitted_ = true;
-        emitted_ += emit_n;
+        const int64_t available =
+            static_cast<int64_t>(pending_.size() - pending_pos_);
+        const int64_t emit_n = std::min({batch_size_, remaining, available});
 
         milvus::proto::schema::SearchResultData result_data;
         result_data.set_num_queries(1);
-        result_data.set_top_k(topk_);
+        result_data.set_top_k(full_topk_);
         result_data.add_topks(emit_n);
         result_data.set_primary_field_name(pk_field_meta_.get_name().get());
 
@@ -560,21 +503,22 @@ class SearchSegmentIterator {
         if (pk_type == DataType::INT64) {
             auto* int_ids = ids->mutable_int_id()->mutable_data();
             int_ids->Reserve(static_cast<int>(emit_n));
-            for (const auto& h : collected) {
-                int_ids->Add(std::get<int64_t>(h.pk));
+            for (int64_t i = 0; i < emit_n; ++i) {
+                int_ids->Add(std::get<int64_t>(pending_[pending_pos_ + i].pk));
             }
         } else {
             auto* str_id = ids->mutable_str_id();
             str_id->mutable_data()->Reserve(static_cast<int>(emit_n));
-            for (const auto& h : collected) {
-                str_id->add_data(std::get<std::string>(h.pk));
+            for (int64_t i = 0; i < emit_n; ++i) {
+                str_id->add_data(
+                    std::get<std::string>(pending_[pending_pos_ + i].pk));
             }
         }
 
         auto* scores = result_data.mutable_scores();
         scores->Reserve(static_cast<int>(emit_n));
-        for (const auto& h : collected) {
-            scores->Add(h.score);
+        for (int64_t i = 0; i < emit_n; ++i) {
+            scores->Add(pending_[pending_pos_ + i].score);
         }
 
         int64_t fill_remote_bytes = 0;
@@ -586,8 +530,9 @@ class SearchSegmentIterator {
             tmp_res.seg_offsets_.resize(static_cast<size_t>(emit_n));
             tmp_res.distances_.resize(static_cast<size_t>(emit_n));
             for (int64_t i = 0; i < emit_n; ++i) {
-                tmp_res.seg_offsets_[i] = collected[i].offset;
-                tmp_res.distances_[i] = collected[i].score;
+                const auto& h = pending_[pending_pos_ + i];
+                tmp_res.seg_offsets_[i] = h.offset;
+                tmp_res.distances_[i] = h.score;
             }
             static_cast<const SegmentInternalInterface*>(segment_)
                 ->FillTargetEntry(output_plan_.get(), tmp_res, &pull_ctx);
@@ -608,6 +553,18 @@ class SearchSegmentIterator {
             }
         }
 
+        emitted_offsets_.reserve(emitted_offsets_.size() +
+                                 static_cast<size_t>(emit_n));
+        for (int64_t i = 0; i < emit_n; ++i) {
+            emitted_offsets_.insert(pending_[pending_pos_ + i].offset);
+        }
+        pending_pos_ += static_cast<size_t>(emit_n);
+        emitted_ += emit_n;
+        if (pending_pos_ >= pending_.size()) {
+            pending_.clear();
+            pending_pos_ = 0;
+        }
+
         const bool is_first = !emitted_any_chunk_;
         emitted_any_chunk_ = true;
         chunk->is_first_chunk = is_first;
@@ -626,7 +583,6 @@ class SearchSegmentIterator {
             pull_ctx.storage_usage.scanned_total_bytes.load() +
             fill_total_bytes;
 
-        op_ctx_->trace_span.reset();
         SerializeSearchResultData(result_data, &chunk->proto);
         return chunk;
     }
@@ -634,24 +590,51 @@ class SearchSegmentIterator {
     SearchSegmentIterator(const ChunkedSegmentSealedImpl* segment,
                           FieldId pk_field_id,
                           const FieldMeta& pk_field_meta,
-                          int64_t topk,
+                          int64_t full_topk,
                           int64_t batch_size,
-                          bool positively_related)
+                          double scale_factor,
+                          bool positively_related,
+                          Timestamp timestamp,
+                          SearchInfo search_info)
         : segment_(segment),
           pk_field_id_(pk_field_id),
           pk_field_meta_(pk_field_meta),
-          topk_(topk),
+          full_topk_(full_topk),
           batch_size_(batch_size),
-          positively_related_(positively_related) {
+          scale_factor_(scale_factor),
+          positively_related_(positively_related),
+          timestamp_(timestamp),
+          search_info_(std::move(search_info)) {
     }
 
  private:
+    SearchInfo
+    BuildStepSearchInfo(int64_t step_k,
+                        const tracer::TraceContext& trace_ctx) const {
+        SearchInfo info = search_info_;
+        info.topk_ = step_k;
+        info.trace_ctx_ = trace_ctx;
+        if (info.search_params_.is_object()) {
+            info.search_params_[knowhere::meta::TOPK] = step_k;
+            for (const char* key : {index::HNSW_QUERY_EF,
+                                    index::DISK_ANN_QUERY_LIST,
+                                    index::DISK_ANN_SEARCH_LIST_SIZE}) {
+                auto val =
+                    index::GetValueFromConfig<int64_t>(info.search_params_, key);
+                if (val.has_value() && val.value() < step_k) {
+                    info.search_params_[key] = step_k;
+                }
+            }
+        }
+        return info;
+    }
+
     void
-    RecordOpenStorageCost() {
+    RecordOpenStorageCost(const OpContext& open_ctx) {
         open_scanned_remote_bytes_ =
-            op_ctx_->storage_usage.scanned_cold_bytes.load();
+            open_ctx.storage_usage.scanned_cold_bytes.load();
         open_scanned_total_bytes_ =
-            op_ctx_->storage_usage.scanned_total_bytes.load();
+            open_ctx.storage_usage.scanned_total_bytes.load();
     }
 
     void
@@ -689,7 +672,7 @@ class SearchSegmentIterator {
     FillEmptyMetadataChunk(CSearchSegmentIteratorChunk* chunk) {
         milvus::proto::schema::SearchResultData result_data;
         result_data.set_num_queries(1);
-        result_data.set_top_k(topk_);
+        result_data.set_top_k(full_topk_);
         result_data.add_topks(0);
         result_data.set_primary_field_name(pk_field_meta_.get_name().get());
         result_data.set_all_search_count(total_data_cnt_);
@@ -706,21 +689,18 @@ class SearchSegmentIterator {
         chunk->eof = false;
     }
 
-    // Lifetime anchors are declared BEFORE iterator_ so C++ destroys iterator_
-    // first (reverse-order destruction) before any borrowed snapshot, reader,
-    // OpContext, query vector buffer, or filter bitmap is freed.
     const ChunkedSegmentSealedImpl* segment_;
     FieldId pk_field_id_;
     FieldMeta pk_field_meta_;
-    int64_t topk_;
+    int64_t full_topk_;
     int64_t batch_size_;
+    double scale_factor_;
     bool positively_related_;
+    Timestamp timestamp_;
+    SearchInfo search_info_;
 
     std::shared_ptr<const SegmentReadSnapshot> read_snapshot_;
-    index::IIndexReaderBasePtr index_reader_pin_;
-    std::unique_ptr<OpContext> op_ctx_;
     aligned_vector<char> query_blob_;
-    knowhere::DataSetPtr query_dataset_;
     ColumnVectorPtr filter_col_owner_;
     BitsetView filter_bitset_;
     std::unique_ptr<query::Plan> output_plan_;
@@ -728,17 +708,14 @@ class SearchSegmentIterator {
     int64_t total_data_cnt_{0};
     int64_t open_scanned_remote_bytes_{0};
     int64_t open_scanned_total_bytes_{0};
+    int64_t cur_k_{0};
     int64_t emitted_{0};
     bool used_interim_index_{false};
     bool emitted_any_chunk_{false};
     bool exhausted_{false};
-    bool has_last_emitted_{false};
-    float last_emitted_score_{0.0f};
-    PkType last_emitted_pk_{std::monostate{}};
+    std::unordered_set<int64_t> emitted_offsets_;
     std::vector<CandidateHit> pending_;
-
-    // Must remain the last member so it is destroyed before all anchors above.
-    knowhere::IndexNode::IteratorPtr iterator_;
+    size_t pending_pos_{0};
 };
 
 }  // namespace
@@ -756,7 +733,9 @@ AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                                uint64_t collection_ttl,
                                uint64_t entity_ttl_physical_time_us,
                                bool enable_expr_cache,
-                               int64_t batch_size) {
+                               int64_t full_topk,
+                               int64_t batch_size,
+                               double scale_factor) {
     auto* segment =
         static_cast<const milvus::segcore::SegmentInterface*>(c_segment);
     auto* plan = static_cast<const milvus::query::Plan*>(c_plan);
@@ -776,7 +755,9 @@ AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
              collection_ttl,
              entity_ttl_physical_time_us,
              enable_expr_cache,
-             batch_size](folly::CancellationToken cancel_token) {
+             full_topk,
+             batch_size,
+             scale_factor](folly::CancellationToken cancel_token) {
                 milvus::tracer::TraceContext trace_ctx{
                     c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
                 auto span = milvus::tracer::StartSpan(
@@ -791,9 +772,10 @@ AsyncOpenSearchSegmentIterator(CTraceContext c_trace,
                     collection_ttl,
                     entity_ttl_physical_time_us,
                     enable_expr_cache,
+                    full_topk,
                     batch_size,
+                    scale_factor,
                     cancel_token,
-                    trace_ctx,
                     span);
                 span->End();
                 milvus::tracer::CloseRootSpan();
@@ -819,7 +801,7 @@ AsyncNextSearchSegmentIterator(CTraceContext c_trace,
                 auto span = milvus::tracer::StartSpan(
                     "SegCoreNextSearchSegmentIterator", &trace_ctx);
                 milvus::tracer::SetRootSpan(span);
-                auto chunk = iter->Next(cancel_token, span);
+                auto chunk = iter->Next(cancel_token, trace_ctx, span);
                 span->End();
                 milvus::tracer::CloseRootSpan();
                 return chunk.release();

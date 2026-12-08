@@ -801,15 +801,15 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 
 // OpenSearchSegmentIterator opens a live plain ANN segment iterator and returns
 // an unpin callback that the caller must invoke after closing the iterator.
-func (s *LocalSegment) OpenSearchSegmentIterator(ctx context.Context, searchReq *segcore.SearchRequest, batchSize int64) (*segcore.SearchSegmentIterator, func(), error) {
-	return s.openSearchSegmentIteratorWithSegment(ctx, searchReq, batchSize, s.csegment)
+func (s *LocalSegment) OpenSearchSegmentIterator(ctx context.Context, searchReq *segcore.SearchRequest, fullTopK int64, batchSize int64, scaleFactor float64) (*segcore.SearchSegmentIterator, func(), error) {
+	return s.openSearchSegmentIteratorWithSegment(ctx, searchReq, fullTopK, batchSize, scaleFactor, s.csegment)
 }
 
-func (s *LocalSegment) openSearchSegmentIteratorWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, batchSize int64, native segcore.CSegment) (*segcore.SearchSegmentIterator, func(), error) {
+func (s *LocalSegment) openSearchSegmentIteratorWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, fullTopK int64, batchSize int64, scaleFactor float64, native segcore.CSegment) (*segcore.SearchSegmentIterator, func(), error) {
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		return nil, nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
-	iter, err := segcore.OpenSearchSegmentIterator(ctx, native, searchReq, batchSize)
+	iter, err := segcore.OpenSearchSegmentIterator(ctx, native, searchReq, fullTopK, batchSize, scaleFactor)
 	if err != nil {
 		s.ptrLock.Unpin()
 		return nil, nil, err

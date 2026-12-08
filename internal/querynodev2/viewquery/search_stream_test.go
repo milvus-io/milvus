@@ -73,6 +73,10 @@ func TestIsEligiblePlainANNSegmentIteratorRequest(t *testing.T) {
 	multiQuery.Nq = 2
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: multiQuery}))
 
+	offsetReq := baseReq()
+	offsetReq.Offset = 5
+	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: offsetReq}))
+
 	groupBy := baseReq()
 	groupBy.GroupByFieldId = 102
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: groupBy}))
@@ -98,10 +102,20 @@ func TestIsEligiblePlainANNSegmentIteratorRequest(t *testing.T) {
 	assert.False(t, isEligiblePlainANNSegmentIteratorRequest(qnview.QNSearchSegmentTask{Request: chainReq}))
 }
 
+func TestResolveSegmentIteratorBatchSize(t *testing.T) {
+	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, 2400, 0))
+	assert.Equal(t, int64(2400), resolveSegmentIteratorBatchSize(10000, 2400, 100))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, 2400, -1))
+	assert.Equal(t, int64(0), resolveSegmentIteratorBatchSize(10000, 10000, 0))
+	assert.Equal(t, int64(64), resolveSegmentIteratorBatchSize(10000, 10000, 64))
+	assert.Equal(t, int64(100), resolveSegmentIteratorBatchSize(100, 100, 500))
+}
+
 func TestOpenSearchStreamDisabledByDefault(t *testing.T) {
 	paramtable.Init()
 	cfg := paramtable.Get()
 	assert.Equal(t, int64(0), cfg.QueryNodeCfg.SearchSegmentIteratorBatchSize.GetAsInt64())
+	assert.Equal(t, 5.0, cfg.QueryNodeCfg.SearchSegmentIteratorScaleFactor.GetAsFloat())
 
 	handle := &releaseCountingHandle{
 		fakeSealedSegmentHandle: fakeSealedSegmentHandle{

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2023,6 +2024,8 @@ func (t *SearchTask) consumeSearchResultStream(
 		if err != nil {
 			return nil, scoreInfo, err
 		}
+	} else if !preserveCandidates && len(groupByFieldIDs) == 0 && len(t.orderByFields) == 0 {
+		data = sortFinalSearchResultIfNeeded(data, shouldRestoreDistance(scoreInfo.MetricType, scoreInfo.Rewritten))
 	}
 	return &milvuspb.SearchResults{
 		Status:  merr.Success(),
@@ -2145,6 +2148,95 @@ func regroupFinalSearchResult(data *schemapb.SearchResultData, groupByFieldIDs [
 		return nil, merr.Wrap(err, "assemble final Search Group By fields")
 	}
 	return grouped, nil
+}
+
+// sortFinalSearchResultIfNeeded restores per-query (score, tie-key) order when
+// an upstream progressive pull emits a rescued hit out of order. In the common
+// already-sorted case it performs one O(K) pass and returns data unchanged.
+func sortFinalSearchResultIfNeeded(data *schemapb.SearchResultData, smallerIsBetter bool) *schemapb.SearchResultData {
+	scores := data.GetScores()
+	total := int64(len(scores))
+	if total <= 1 || int64(typeutil.GetSizeOfIDs(data.GetIds())) != total {
+		return data
+	}
+
+	rowLess := func(a, b int64) bool {
+		sa, sb := scores[a], scores[b]
+		if sa != sb {
+			if smallerIsBetter {
+				return sa < sb
+			}
+			return sa > sb
+		}
+		return typeutil.CompareSearchResultTieKey(data, a, data, b)
+	}
+
+	needsSort := false
+	var start int64
+	for _, count := range data.GetTopks() {
+		if count < 0 || start+count > total {
+			return data
+		}
+		for row := start + 1; row < start+count; row++ {
+			if rowLess(row, row-1) {
+				needsSort = true
+				break
+			}
+		}
+		if needsSort {
+			break
+		}
+		start += count
+	}
+	if !needsSort {
+		return data
+	}
+
+	order := make([]int64, total)
+	for i := range order {
+		order[i] = int64(i)
+	}
+	start = 0
+	for _, count := range data.GetTopks() {
+		if count > 1 {
+			sub := order[start : start+count]
+			sort.SliceStable(sub, func(i, j int) bool {
+				return rowLess(sub[i], sub[j])
+			})
+		}
+		start += count
+	}
+
+	sorted := &schemapb.SearchResultData{
+		NumQueries:       data.GetNumQueries(),
+		TopK:             data.GetTopK(),
+		Topks:            data.GetTopks(),
+		Ids:              &schemapb.IDs{},
+		Scores:           make([]float32, 0, len(order)),
+		FieldsData:       typeutil.PrepareResultFieldData(data.GetFieldsData(), total),
+		OutputFields:     data.GetOutputFields(),
+		PrimaryFieldName: data.GetPrimaryFieldName(),
+		AllSearchCount:   data.GetAllSearchCount(),
+		Recalls:          data.GetRecalls(),
+	}
+	var computer *typeutil.FieldDataIdxComputer
+	if len(sorted.FieldsData) > 0 {
+		computer = typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
+	}
+	for _, rowIdx := range order {
+		typeutil.AppendPKs(sorted.Ids, typeutil.GetPK(data.GetIds(), rowIdx))
+		sorted.Scores = append(sorted.Scores, scores[rowIdx])
+		if computer != nil {
+			typeutil.AppendFieldData(sorted.FieldsData, data.GetFieldsData(), rowIdx, computer.Compute(rowIdx)...)
+		}
+		if data.GetElementIndices() != nil {
+			if sorted.ElementIndices == nil {
+				sorted.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, len(order))}
+			}
+			sorted.ElementIndices.Data = append(sorted.ElementIndices.Data, data.GetElementIndices().GetData()[rowIdx])
+		}
+	}
+	return sorted
 }
 
 func isEmbeddingListPlaceholderType(pt commonpb.PlaceholderType) bool {

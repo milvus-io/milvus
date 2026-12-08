@@ -158,7 +158,9 @@ TEST(SearchSegmentIteratorTest, FilteredMultiPullSurvivesPlanDeletion) {
                                        0,
                                        0,
                                        false,
-                                       batch_size),
+                                       topk,
+                                       batch_size,
+                                       5.0),
         &raw_iter);
     ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
     ASSERT_NE(raw_iter, nullptr);
@@ -272,7 +274,9 @@ TEST(SearchSegmentIteratorTest, EarlyStopPullsOnlyInitialBudget) {
                                        0,
                                        0,
                                        false,
-                                       batch_size),
+                                       topk,
+                                       batch_size,
+                                       5.0),
         &raw_iter);
     ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
 
@@ -282,8 +286,8 @@ TEST(SearchSegmentIteratorTest, EarlyStopPullsOnlyInitialBudget) {
     ASSERT_EQ(next_status.error_code, Success) << next_status.error_msg;
     auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
     ASSERT_FALSE(chunk->eof);
-    // Distinct distances: batch_size hits + 1 lookahead hit for tie boundary.
-    EXPECT_EQ(chunk->pulled_count, batch_size + 1);
+    // Pull 1 runs vector_search(k = batch_size) only.
+    EXPECT_EQ(chunk->pulled_count, batch_size);
     DeleteSearchSegmentIteratorChunk(chunk);
     DeleteSearchSegmentIterator(raw_iter);
 }
@@ -329,11 +333,14 @@ TEST(SearchSegmentIteratorTest, EqualDistanceTiesOrderedByPkAcrossChunks) {
                                        0,
                                        0,
                                        false,
-                                       batch_size),
+                                       topk,
+                                       batch_size,
+                                       5.0),
         &raw_iter);
     ASSERT_EQ(open_status.error_code, Success) << open_status.error_msg;
 
-    std::vector<int64_t> got_pks;
+    std::unordered_set<int64_t> seen_pks;
+    int64_t total_hits = 0;
     while (true) {
         void* raw_chunk = nullptr;
         ASSERT_EQ(
@@ -351,15 +358,21 @@ TEST(SearchSegmentIteratorTest, EqualDistanceTiesOrderedByPkAcrossChunks) {
                                         static_cast<int>(chunk->proto.proto_size)));
         for (int i = 0; i < data.ids().int_id().data_size(); ++i) {
             EXPECT_FLOAT_EQ(data.scores(i), 0.0f);
-            got_pks.push_back(data.ids().int_id().data(i));
+            const int64_t pk = data.ids().int_id().data(i);
+            EXPECT_TRUE(seen_pks.insert(pk).second) << "duplicate pk " << pk;
+            if (i > 0) {
+                EXPECT_LT(data.ids().int_id().data(i - 1), pk)
+                    << "per-chunk equal-score ties must be ordered by PK ASC";
+            }
+            ++total_hits;
         }
         DeleteSearchSegmentIteratorChunk(chunk);
     }
     DeleteSearchSegmentIterator(raw_iter);
 
-    ASSERT_EQ(got_pks.size(), static_cast<size_t>(topk));
+    ASSERT_EQ(total_hits, topk);
     for (int64_t i = 0; i < topk; ++i) {
-        EXPECT_EQ(got_pks[i], 91 + i);
+        EXPECT_EQ(seen_pks.count(91 + i), 1u) << "missing tied pk " << (91 + i);
     }
 }
 
@@ -397,7 +410,9 @@ TEST(SearchSegmentIteratorTest, AllFilteredEmitsOneEmptyMetadataChunk) {
                                                          0,
                                                          0,
                                                          false,
-                                                         2),
+                                                         5,
+                                                         2,
+                                                         5.0),
                           &raw_iter)
                   .error_code,
               Success);
@@ -430,7 +445,7 @@ TEST(SearchSegmentIteratorTest, AllFilteredEmitsOneEmptyMetadataChunk) {
     DeleteSearchSegmentIterator(raw_iter);
 }
 
-TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
+TEST(SearchSegmentIteratorTest, UnindexedSucceedsAndMultiQueryReturnsUnsupported) {
     const int64_t n = 16;
     const int dim = 8;
     std::vector<int64_t> pks(n);
@@ -440,7 +455,7 @@ TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
     }
     auto vecs = MakeDeterministicVectors(n, dim);
 
-    // 1. Unindexed sealed segment -> Unsupported.
+    // 1. Unindexed sealed segment now succeeds via brute-force vector_search.
     auto [schema, unindexed] =
         BuildIndexedHnswSegment(n, dim, vecs, tags, pks, false);
     ScopedSchemaHandle handle(*schema);
@@ -464,11 +479,36 @@ TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
                                                          0,
                                                          0,
                                                          false,
-                                                         2),
+                                                         5,
+                                                         2,
+                                                         5.0),
                           &raw_iter);
-    EXPECT_EQ(st.error_code, Unsupported);
-    EXPECT_EQ(raw_iter, nullptr);
-    free(const_cast<char*>(st.error_msg));
+    ASSERT_EQ(st.error_code, Success) << st.error_msg;
+    ASSERT_NE(raw_iter, nullptr);
+
+    std::vector<int64_t> got_pks;
+    while (true) {
+        void* raw_chunk = nullptr;
+        ASSERT_EQ(
+            AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter),
+                        &raw_chunk)
+                .error_code,
+            Success);
+        auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
+        if (chunk->eof) {
+            DeleteSearchSegmentIteratorChunk(chunk);
+            break;
+        }
+        milvus::proto::schema::SearchResultData data;
+        ASSERT_TRUE(data.ParseFromArray(chunk->proto.proto_blob,
+                                        static_cast<int>(chunk->proto.proto_size)));
+        for (int i = 0; i < data.ids().int_id().data_size(); ++i) {
+            got_pks.push_back(data.ids().int_id().data(i));
+        }
+        DeleteSearchSegmentIteratorChunk(chunk);
+    }
+    DeleteSearchSegmentIterator(raw_iter);
+    EXPECT_EQ(got_pks, (std::vector<int64_t>{0, 1, 2, 3, 4}));
 
     // 2. Indexed segment with nq = 2 -> Unsupported.
     auto [schema2, indexed] =
@@ -477,6 +517,7 @@ TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
     auto ph2_raw = CreatePlaceholderGroupFromBlob(2, dim, q2.data());
     auto ph2 =
         query::ParsePlaceholderGroup(plan.get(), ph2_raw.SerializeAsString());
+    raw_iter = nullptr;
     auto st2 = AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
                                                           indexed.get(),
                                                           plan.get(),
@@ -486,11 +527,92 @@ TEST(SearchSegmentIteratorTest, UnindexedAndMultiQueryReturnUnsupported) {
                                                           0,
                                                           0,
                                                           false,
-                                                          2),
+                                                          5,
+                                                          2,
+                                                          5.0),
                            &raw_iter);
     EXPECT_EQ(st2.error_code, Unsupported);
     EXPECT_EQ(raw_iter, nullptr);
     free(const_cast<char*>(st2.error_msg));
+}
+
+TEST(SearchSegmentIteratorTest, ProgressiveScaleFactorAndEfBump) {
+    const int64_t n = 80;
+    const int dim = 8;
+    const int64_t plan_topk = 5;
+    const int64_t full_topk = 18;
+    const int64_t batch_size = 5;
+
+    std::vector<int64_t> pks(n);
+    std::vector<int64_t> tags(n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        pks[i] = 100 + i;
+    }
+    auto vecs = MakeDeterministicVectors(n, dim);
+    auto [schema, segment] = BuildIndexedHnswSegment(n, dim, vecs, tags, pks);
+
+    // Deliberately set initial ef=8 < full_topk=18 so follow-up pulls must bump ef.
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "", "vec", plan_topk, knowhere::metric::L2, "{\"ef\": 8}");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+    std::vector<float> query_vec(dim, 0.0f);
+    auto ph_raw = CreatePlaceholderGroupFromBlob(1, dim, query_vec.data());
+    auto ph =
+        query::ParsePlaceholderGroup(plan.get(), ph_raw.SerializeAsString());
+
+    auto run_with_scale = [&](double scale_factor) {
+        CTraceContext trace{};
+        void* raw_iter = nullptr;
+        auto st = AwaitFuture(AsyncOpenSearchSegmentIterator(trace,
+                                                             segment.get(),
+                                                             plan.get(),
+                                                             ph.get(),
+                                                             MAX_TIMESTAMP,
+                                                             0,
+                                                             0,
+                                                             0,
+                                                             false,
+                                                             full_topk,
+                                                             batch_size,
+                                                             scale_factor),
+                              &raw_iter);
+        EXPECT_EQ(st.error_code, Success) << st.error_msg;
+        std::vector<int64_t> pulls;
+        std::unordered_set<int64_t> seen;
+        while (true) {
+            void* raw_chunk = nullptr;
+            EXPECT_EQ(
+                AwaitFuture(AsyncNextSearchSegmentIterator(trace, raw_iter),
+                            &raw_chunk)
+                    .error_code,
+                Success);
+            auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
+            if (chunk->eof) {
+                DeleteSearchSegmentIteratorChunk(chunk);
+                break;
+            }
+            pulls.push_back(chunk->pulled_count);
+            milvus::proto::schema::SearchResultData data;
+            EXPECT_TRUE(
+                data.ParseFromArray(chunk->proto.proto_blob,
+                                    static_cast<int>(chunk->proto.proto_size)));
+            EXPECT_EQ(data.top_k(), full_topk);
+            for (int i = 0; i < data.ids().int_id().data_size(); ++i) {
+                EXPECT_TRUE(seen.insert(data.ids().int_id().data(i)).second);
+            }
+            DeleteSearchSegmentIteratorChunk(chunk);
+        }
+        DeleteSearchSegmentIterator(raw_iter);
+        EXPECT_EQ(static_cast<int64_t>(seen.size()), full_topk);
+        return pulls;
+    };
+
+    // scale_factor = 2.0: 5 -> 10 -> 18, then remaining 3 served from pending_.
+    EXPECT_EQ(run_with_scale(2.0), (std::vector<int64_t>{5, 10, 18, 0}));
+    // scale_factor = 1.0: 2-step collapse 5 -> 18, then two cached chunks.
+    EXPECT_EQ(run_with_scale(1.0), (std::vector<int64_t>{5, 18, 0, 0}));
 }
 
 }  // namespace
