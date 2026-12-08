@@ -1197,16 +1197,13 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 // publishes Finished for a plan whose build_pk_index directive was set), so
 // readiness needs no IndexParams discriminator. This is the catalog query the
 // readiness predicate uses instead of a SegmentInfo mirror (design R1/R2).
+// The query reads the merged segment-index source — completed summaries plus
+// any retained tasks (segmentIndexSummaries) — so a build that completed and
+// retired under summary mode still reports Finished, matching GetIndexedSegments.
 func (m *IndexMeta) GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool {
-	segIndexes, ok := m.SegmentIndexes.Get(segmentID)
-	if !ok {
-		return false
-	}
-	entry, ok := segIndexes.Get(-pkFieldID)
-	if !ok || entry.IsDeleted || entry.IndexState != commonpb.IndexState_Finished {
-		return false
-	}
-	return true
+	summaries := m.segmentIndexSummaries(segmentID)
+	summary := summaries[-pkFieldID]
+	return summary != nil && !summary.IsDeleted && summary.IndexState == commonpb.IndexState_Finished
 }
 
 // GetIndexesForCollection returns the live indexes of the collection, all of
