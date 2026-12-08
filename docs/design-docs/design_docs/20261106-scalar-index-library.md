@@ -1,0 +1,352 @@
+# Avocet scalar index library
+
+Milvus needs to build a scalar index once, optionally persist it, and share
+it across queries. Avocet gives C++20 callers the same build and search
+interfaces across index families. A planner can work with row IDs and
+predicates without knowing how a backend represents a key.
+
+**Scope.** This change defines the interfaces and the inverted backend
+registry. The [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+exercises dispatch, ownership and failure recovery. The file codec, directory
+decoder, production backends and Milvus integration follow separately.
+Existing Milvus index selection and Tantivy readers are unchanged.
+
+## Index families and backend selection
+
+The host chooses a family by calling its builder or `Open` function. Within
+the inverted family, `inverted_backend` selects a registered implementation
+for the key type. Avocet has no registry of index families.
+
+```text
+Shared interface        Inverted family                   Backend supplies
+──────────────────      ─────────────────────────────     ───────────────────
+IndexBuilder<Key> ◄──── InvertedIndexBuilder<Key> ◄────── row encoder
+BuildResult<Key>  ◄──── InvertedIndexBuildResult<Key> ◄── encoded components
+Index<Key>        ◄──── InvertedIndex<Key> ◄───────────── immutable readers
+Searcher<Key>     ◄──── InvertedSearcher<Key> ◄────────── request executor
+```
+
+Arrows point to public bases. Each row represents one object. For example,
+the request executor is an `InvertedSearcher<Key>` and can be used through
+`Searcher<Key>`. The index has no separate forwarding object.
+
+To a caller, an inverted backend is a named composition of compatible
+components. Dictionary entries reference postings, which may reference
+positions. Avocet checks that the selected composition can read them
+together. Extensions handle [registration](#inverted-backend-extensions)
+at initialization.
+
+The ordinary caller passes one stream per index. Avocet owns the file
+layout, range planning and optional block encryption. An adapter that
+already manages [separate files](../../../internal/core/thirdparty/avocet/docs/example.md#one-file-per-component)
+can use the optional named-file extension. The backend ID only selects a
+compatible combination of readers and writers.
+
+## From rows to matches
+
+```text
+Arrow batches
+      │ AddRows
+      ▼
+IndexBuilder<Key> ── Finish ──► BuildResult<Key> ── IntoIndex ──┐
+                                       │                        │
+                               WriteTo(stream, ctx, key)        │
+                                       ▼                        ▼
+                          file + properties ── Open ──► shared Index<Key>
+                                                                │ CreateSearcher
+                                                                ▼
+                                                request-local Searcher<Key>
+                                                                │ Search
+                                                                ▼
+                                                   caller bitmap or hit count
+```
+
+### Who creates the builder?
+
+The host resolves the family and key type. For an inverted index over
+64-bit integers it calls `InvertedIndex<int64_t>::Builder::Create(config)`.
+The returned `unique_ptr` owns the builder. Shared code can borrow it
+as an `IndexBuilder<int64_t>&`. The key type stays fixed through
+`Finish`, `IntoIndex` and `Search`.
+
+If the host receives a family name at runtime, it dispatches to the
+corresponding builder or `Open` function. For example, an n-gram adapter can pass
+`index_type=NGRAM` through to an inverted builder. Only `inverted_backend`
+selects the backend within that family.
+
+### How do I get a searchable index?
+
+- **After building**, `std::move(*built).IntoIndex(ctx)` transfers the
+  completed build to a shared `Index<Key>`. It needs no file round trip.
+- **From a saved file**, `InvertedIndex<Key>::Open(source, config, ctx)`
+  returns a shared `InvertedIndex<Key>`. Use `OpenAsync` to await the read.
+  Both accept one `IndexFile`. The optional `inverted::OpenFiles` and
+  `inverted::OpenFilesAsync` extensions use a lookup by file name.
+  Both paths check the directory and formats before backend dispatch.
+
+Opening belongs to the family. Another family, such as a sorted index,
+can take a different source and validate a different layout. The common
+`Index<Key>` interface starts with a ready index. A caller can pass the
+returned pointer directly to code that only needs the shared interface.
+
+In this revision the file codec used by `WriteTo` and `Open` returns
+`NotImplemented`. The [multi-file adapter](#inverted-backend-extensions)
+can resolve names, then stops at the directory decoder with the same error.
+
+### Why keep a build result?
+
+A storage worker needs an index file and a load estimate. It can use
+`const BuildResultBase&` without knowing the key type. A caller that also
+needs immediate search can write the file, then consume the same
+`BuildResult<Key>` with `IntoIndex`. A caller that only needs search can
+skip serialization entirely.
+
+The host publishes the file and its metadata together. If a write fails halfway
+through, the host discards the incomplete output and can write the same
+result again. Rebuilding from the input would repeat analysis and encoding.
+
+### Why separate an index from a searcher?
+
+Requests share an immutable index. Each searcher binds one request's
+context, scratch budget and backend state. A searcher retains the resources
+needed to finish a query even if the host releases its index handle.
+Concurrent requests use separate searchers. The host still owns the query
+buffers and the output bitmap.
+
+`CreateSearcher` returns a `unique_ptr<Searcher<Key>>`. The
+`InvertedSearcher<Key>` base holds a shared reference to its index.
+This keeps readers alive through destruction of the request executor.
+The shared search methods check cancellation and translate exceptions
+into `Status`, including exceptions thrown after suspension.
+
+Choose a collector for each call. `BitmapCollector` writes row IDs into
+caller-owned words. `CountCollector{}` returns the number of distinct
+matching rows without exposing an output buffer. Both use the same
+predicate semantics. The host needs the bitmap if it must combine the
+hits with another filter or a visibility mask.
+
+## Inheritance and ownership
+
+The [family header](../../../internal/core/thirdparty/avocet/include/avocet/inverted_index.h)
+associates four names with `InvertedIndex<Key>`.
+
+| Name | Type | Lifetime |
+| --- | --- | --- |
+| `Builder` | `InvertedIndexBuilder<Key>` | Exclusive, through `Finish` |
+| `BuildResult` | `avocet::BuildResult<Key>` | Exclusive, through writes and optional `IntoIndex` |
+| `Searcher` | `InvertedSearcher<Key>` | Exclusive to a request, pins the index |
+| `Source` | `IndexFile` | Moved into open |
+
+The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
+are checked for each supported key. `IndexContract` checks public inheritance,
+the four names and the builder factory. `LoadableIndex` checks the estimate
+and open signatures for the family's source. These checks need no runtime
+registry. A new family can use the same checks independently.
+
+The shared methods `Finish`, `IntoIndex` and
+`CreateSearcher` return owning pointers to the common interfaces. This lets
+one host pipeline use any family. `Caps()` describes what the open index
+supports, and `Supports(query)` evaluates the requirements of a particular
+query. A reader can report different capabilities for different artifacts,
+such as phrase support with or without stored positions.
+
+## Inverted backend extensions
+
+Application code links `avocet::avocet`. It can use
+[the family API](../../../internal/core/thirdparty/avocet/docs/api.md#which-headers-do-i-need)
+without including the registry or a particular implementation. The
+application target exposes one file through `BuildResultBase::WriteTo`
+and `InvertedIndex::Open`. Other families can implement the same build
+contract without knowing the layout of an inverted index.
+
+A [multi-file adapter](../../../internal/core/thirdparty/avocet/docs/api.md#multi-file-adapters)
+links `avocet::extensions` and includes
+[`avocet/inverted/multi_file.h`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/multi_file.h).
+On write, Avocet supplies a logical name and the bytes to produce. On
+open, the adapter resolves each name to an immutable range or reports it
+absent. Only the inverted family assembles the backend's `Components`
+and interprets required files. Both paths apply the same format checks.
+
+Backend implementations also link `avocet::extensions`. This target adds
+`extensions/include`. Keep it private when only a registration function
+is visible to the host.
+
+An extension supplies an [`inverted::InvertedBackend<Key>`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h)
+and calls `inverted::RegisterInvertedBackend<Key>` during initialization.
+The first lookup for a key type freezes its registry, even on a miss.
+Empty or duplicate IDs, null implementations and late registrations fail.
+Registration belongs to the inverted family.
+
+`CreateBuilder` and `Open` return the backend's concrete family objects.
+The family owns validation and the optional row bitmap. It moves the
+bitmap from builder to result to index and verifies the row count.
+
+| Family class | Backend hooks |
+| --- | --- |
+| `InvertedIndexBuilder` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
+| [`InvertedIndexBuildResult`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h) | `PayloadBytes` and `WritePayload` describe and emit the components. `OpenBuilt` transfers the payload to an index. |
+| `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
+| `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
+
+The default count hook returns `Unsupported`. The asynchronous hooks call
+their synchronous counterparts unless the backend overrides them.
+Backend authors use `InvertedIndexInfo` to check formats and `ComponentStats`
+to describe the serialized sizes. These declarations live with the
+[backend interface](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h).
+
+For admission from saved properties, implement `Describe` on the result
+and `EstimateResources` on the backend. The
+[recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+shows all four types and exercises the error paths.
+
+## Responsibility boundaries
+
+| Layer | Decisions |
+| --- | --- |
+| Host | Analyze text, map nested values to rows, apply NULL semantics, publish storage entries and combine predicates. |
+| Avocet public API | Validate Arrow batches and row counts, enforce ownership transfers and translate execution failures into `Status`. |
+| Inverted backend | Choose compatible dictionary, posting and position formats, enforce resource limits and execute supported queries. |
+
+Two examples illustrate the boundary.
+
+- A null list and an empty list both contribute one row and zero keys.
+  With `store_validity` enabled, the host can distinguish them when
+  negating a predicate. Storing validity leaves positive matches unchanged.
+- Removing a stop word can leave a gap between two tokens. The host passes
+  the original positions for documents and queries. The planner checks
+  `Supports(query)` because a multi-term phrase needs stored positions.
+
+## Failure boundaries
+
+An Arrow validation failure leaves the builder usable. Once a backend
+starts appending, it can fail after accepting a prefix. Avocet invalidates
+the builder in that case so retrying a batch cannot duplicate rows.
+The host must replay all batches on a new builder.
+
+Cancellation can happen on either side of that boundary. Check
+`IsUsable()` before retrying. The same rule applies to the one-shot
+`Finish` and `IntoIndex` calls. See the
+[recovery table](../../../internal/core/thirdparty/avocet/docs/api.md#failure-recovery).
+
+## Persistent loading
+
+The [file contract](../../../internal/core/thirdparty/avocet/docs/api.md#indexfile)
+separates file ownership from index layout.
+
+| Owner | Responsibilities |
+| --- | --- |
+| Host | Choose an immutable object version, provide streams and executors, own key policy, publication and admission. |
+| Avocet | Write the file, resolve ranges, authenticate encrypted reads and schedule only the data the selected readers need. |
+| Backend | Encode dictionary, postings and optional positions. Read logical byte ranges independent of their physical location. |
+
+The builder needs no key to ingest rows. The publisher supplies a resolved
+file key to `WriteTo`. The loader supplies a key for the same version to
+`Open` through `IndexFile`. An absent key explicitly requests plaintext.
+Failure to obtain a required key aborts the operation. The service owns
+wrapping, rotation and access control. A searcher needs no key-service
+handle. Temporary build data and decrypted cache files have independent
+protection requirements.
+
+[Open](../../../internal/core/thirdparty/avocet/docs/api.md#open) resolves ranges
+inside one file. [OpenFiles](../../../internal/core/thirdparty/avocet/docs/api.md#openfiles)
+asks the adapter for each range by name. Both select a backend before
+reading any bytes or calling the adapter. Avocet checks the
+directory prefix, component extents and compatibility with the selected
+backend before handing it the data. The backend validates its own payloads.
+
+See the [library README](../../../internal/core/thirdparty/avocet/README.md)
+for build instructions and the [integer example](../../../internal/core/thirdparty/avocet/docs/example.md)
+for a complete write, reopen and query sequence.
+
+## Proposed Milvus integration
+
+The [Milvus adapter example](../../../internal/core/thirdparty/avocet/docs/milvus.md)
+follows a text build through publication, a cache slot and a request
+reader. It identifies where the current packed V3 path needs a raw stream. The flows below cover
+ordinary segment indexes published through a manifest.
+
+Milvus owns the segment manifest, file locations and resource reservations.
+Avocet owns the meaning and versioning of the index metadata. Its
+[estimation API](../../../internal/core/thirdparty/avocet/docs/api.md#estimateresources) works with
+ordinary string properties. The Milvus publication and admission steps
+below describe a proposed integration. This revision exercises estimation
+with a recording backend. The directory reader is still unavailable.
+
+### Write a segment index
+
+```text
+Milvus                                              Avocet
+  Arrow batches ───────────────────────────────────► AddRows → Finish
+  Collection key service → file key + wrapped key        │
+  Unpublished output stream + file key ─────────────► BuildResult::WriteTo
+  Stored size, encryption state, properties ◄────────────┘
+  Commit the stream
+  Publish file identity + properties + wrapped key
+    ├── segment manifest
+    └── segment index summary for planning
+```
+
+Publish one immutable version. A failed write or close invalidates that
+attempt. Discard its output and retry using a fresh stream. A caller can
+also consume the same build directly for search. Persist the returned
+`WrittenIndex::metadata` unchanged. The file key stays out of the manifest,
+summary and Avocet properties. Only the host retains its wrapped form.
+
+A summary used for admission must carry the properties associated with
+the same file. Keep the existing `mem_size` field unchanged. Runtime
+budgets and cache policy belong in `LoadConfig`. A host that stores the
+file as a single payload in a larger object supplies only the verified
+bounds of that payload. A whole-entry reader requires staging before
+random reads are possible.
+
+### Estimate resources and open the index
+
+```text
+Milvus                                             Avocet
+  Read the summary or manifest
+  Resolve family and scalar type
+  Properties + LoadConfig ────────────────────────► EstimateResources
+  Reserve memory and disk ◄──────────────────────── LoadingResourceUsage
+              │ admitted
+              ▼
+  Resolve the file and unwrap its key
+  IndexFile{input, key} + LoadConfig ─────────────► InvertedIndex::Open
+                                                      ├── Read footer
+                                                      ├── Validate formats
+                                                      └── Open backend
+  Query through Index<Key> ◄─────────────────────── Shared index
+```
+
+For example, a Milvus `NGRAM` adapter can choose `InvertedIndex<Utf8>`
+and pass the properties through unchanged. A generic loader may first
+use `GetIndexFamily`. Estimates need no stream, file key or index I/O.
+Use the same build and options for opening. If either changes, repeat
+admission. Release reservations on failure.
+
+Missing sizes never count as zero. For older publications, use a conservative
+estimate when one exists. Otherwise the host must obtain the missing
+metadata or report that it cannot estimate the load.
+
+### Account for concurrent loads
+
+`InvertedIndex<Key>::EstimateResources()` returns
+`Result<milvus::cachinglayer::LoadingResourceUsage>`. The backend reports
+the full demand of one load in memory and file bytes. Milvus applies its
+admission policy separately to each dimension.
+
+| Field | What to count | How Milvus reserves it |
+| --- | --- | --- |
+| `resident` | Resources retained after opening, such as the validity bitmap | Per index, as `IndexCacheConfig::loaded_usage` |
+| `private_overhead` | Temporary buffers owned by one load | In full for each active load |
+| `shared_overhead` | Temporary work eligible for a common budget or executor limit | In full unless a bound group enforces a limit for that dimension |
+
+For example, ten concurrent loads may each need 200 MiB of read buffers.
+If each load runs one read task and a shared executor allows two tasks at
+a time, the group can reserve 400 MiB for those buffers. This requires
+each task to release its buffers before giving up its worker. Without
+that guarantee or another enforced limit, reserve the full 2,000 MiB.
+
+Assign each allocation to one reservation. If the cache already reserves
+a posting slice when it loads the slice, exclude that allocation from the
+outer index reservation. Release temporary reservations when loading
+finishes and retain the resident charge for the lifetime of the resource.
