@@ -95,7 +95,7 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 				DbName:       collection.GetDbName(),
 			},
 		); err != nil {
-			return nil, false, err
+			return nil, isRetryablePutOrRefError(err), err
 		}
 		m.collections[key] = collections
 	} else {
@@ -120,6 +120,11 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	}
 	guard.refs.Store(1)
 	return guard, false, nil
+}
+
+func isRetryablePutOrRefError(err error) bool {
+	return isRetryableCollectionRuntimeError(err) &&
+		(errors.Is(err, merr.ErrServiceUnavailable) || errors.Is(err, merr.ErrServiceNotReady))
 }
 
 func isRetryableCollectionRuntimeError(err error) bool {
