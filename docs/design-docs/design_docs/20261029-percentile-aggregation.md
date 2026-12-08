@@ -370,9 +370,10 @@ groups, fields, and requested intervals; many small groups can eliminate the
 summary's size advantage.
 
 Use the existing `quotaAndLimits.limits.maxOutputSize` threshold, whose
-default is 100 MiB, as an **output post-check**. The SN, Worker QNs and Proxy
-include summaries, candidates and counts when sizing their respective outputs.
-Construct the output, check its size, and fail the request explicitly on overflow.
+default is 100 MiB, as an **output post-check** in the SN query executor and
+Worker QNs. The existing checks count bucket summaries, candidate values, and
+counts in their output sizes. Each executor rejects oversized output before
+sending it, limiting memory pressure from retaining and transferring results.
 
 The threshold is not an execution-memory budget. It does not prevent the
 segment from allocating complete matching samples and sorting scratch space
