@@ -24,6 +24,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -154,9 +156,17 @@ func (i *indexInspector) createIndexesForSegment(ctx context.Context, segment *S
 	}
 
 	indexes := i.meta.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
-	indexIDToSegIndexes := i.meta.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
+	indexIDsWithBuild := make(map[int64]struct{})
+	for _, record := range i.meta.indexMeta.GetAllSegmentIndexes(segment.ID) {
+		if !record.IsDeleted {
+			indexIDsWithBuild[record.IndexID] = struct{}{}
+		}
+	}
 	for _, index := range indexes {
-		if _, ok := indexIDToSegIndexes[index.IndexID]; !ok {
+		if i.meta.indexMeta.isJSONFlatIndexByID(segment.CollectionID, index.IndexID) {
+			continue
+		}
+		if _, ok := indexIDsWithBuild[index.IndexID]; !ok {
 			if err := i.createIndexForSegment(ctx, segment, index.IndexID); err != nil {
 				log.Ctx(ctx).Warn("create index for segment fail", zap.Int64("segmentID", segment.ID),
 					zap.Int64("indexID", index.IndexID))
@@ -168,6 +178,28 @@ func (i *indexInspector) createIndexesForSegment(ctx context.Context, segment *S
 }
 
 func (i *indexInspector) createIndexForSegment(ctx context.Context, segment *SegmentInfo, indexID UniqueID) error {
+	kind := i.meta.indexMeta.indexKindByID(segment.CollectionID, indexID)
+	if kind == indexUnknown {
+		if i.handler == nil {
+			return merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+		}
+		collection, err := i.handler.GetCollection(ctx, segment.CollectionID)
+		if err != nil {
+			return err
+		}
+		var schema *schemapb.CollectionSchema
+		if collection != nil {
+			schema = collection.Schema
+		}
+		kind = classifyIndex(schema, &model.Index{FieldID: i.meta.indexMeta.GetFieldIDByIndexID(segment.CollectionID, indexID), IndexParams: i.meta.indexMeta.GetIndexParams(segment.CollectionID, indexID)})
+	}
+	switch kind {
+	case indexLogicalOnlyJSONFlat, indexAbsent:
+		return nil
+	case indexUnknown:
+		return merr.WrapErrServiceNotReadyMsg("index field schema is not visible yet")
+	}
+
 	log.Info("create index for segment", zap.Int64("segmentID", segment.ID), zap.Int64("indexID", indexID))
 	buildID, err := i.allocator.AllocID(context.Background())
 	if err != nil {
@@ -236,10 +268,14 @@ func (i *indexInspector) createIndexForSegment(ctx context.Context, segment *Seg
 func (i *indexInspector) reloadFromMeta() {
 	segments := i.meta.GetAllSegmentsUnsafe()
 	for _, segment := range segments {
-		for _, segIndex := range i.meta.indexMeta.GetSegmentIndexes(segment.GetCollectionID(), segment.ID) {
+		for _, segIndex := range i.meta.indexMeta.GetAllSegmentIndexes(segment.ID) {
 			if segIndex.IsDeleted || (segIndex.IndexState != commonpb.IndexState_Unissued &&
 				segIndex.IndexState != commonpb.IndexState_Retry &&
 				segIndex.IndexState != commonpb.IndexState_InProgress) {
+				continue
+			}
+
+			if !i.meta.indexMeta.IsIndexExist(segIndex.CollectionID, segIndex.IndexID) {
 				continue
 			}
 

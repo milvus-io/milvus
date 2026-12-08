@@ -224,6 +224,13 @@ func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
+	if indexparams.IsJSONFlatIndex(it.req.GetField().GetDataType(), mapToKVPairs(it.newIndexParams)) {
+		// During index-pool-first upgrades an old coordinator still dispatches flat
+		// builds. Retry until coordinator retirement or worker rollback instead of
+		// persisting the native Unsupported result as a terminal failure.
+		return merr.WrapErrServiceUnavailableMsg("JSON flat index building is retired on this worker; retry for coordinator upgrade or worker rollback")
+	}
+
 	it.req.CurrentIndexVersion = getCurrentIndexVersion(it.req.GetCurrentIndexVersion())
 	it.req.CurrentScalarIndexVersion = common.ClampScalarIndexVersion(it.req.GetCurrentScalarIndexVersion())
 

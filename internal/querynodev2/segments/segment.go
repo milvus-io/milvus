@@ -352,6 +352,8 @@ type LocalSegment struct {
 	fields             *typeutil.ConcurrentMap[int64, *FieldInfo]
 	fieldIndexes       *typeutil.ConcurrentMap[int64, *IndexedFieldInfo] // indexID -> IndexedFieldInfo
 	fieldJSONStats     map[int64]*querypb.JsonStatsInfo
+	// Retired definitions are reported to older coordinators but never treated as physical indexes.
+	retiredJSONFlatIndexes typeutil.ConcurrentMap[int64, *IndexedFieldInfo]
 }
 
 func NewSegment(ctx context.Context,
@@ -401,7 +403,7 @@ func NewSegment(ctx context.Context,
 			SegmentID:   loadInfo.GetSegmentID(),
 			SegmentType: segmentType,
 			IsSorted:    loadInfo.GetIsSorted(),
-			LoadInfo:    loadInfo,
+			LoadInfo:    withoutJSONFlatIndexes(loadInfo, collection.Schema()),
 		})
 		return nil, err
 	}).Await(); err != nil {
@@ -436,7 +438,8 @@ func NewSegment(ctx context.Context,
 }
 
 func (s *LocalSegment) initializeSegment() error {
-	loadInfo := s.loadInfo.Load()
+	requestedInfo := s.loadInfo.Load()
+	loadInfo := withoutJSONFlatIndexes(requestedInfo, s.collection.Schema())
 	indexedFieldInfos, fieldBinlogs := separateIndexAndBinlog(loadInfo)
 	schemaHelper, _ := typeutil.CreateSchemaHelper(s.collection.Schema())
 
@@ -471,6 +474,7 @@ func (s *LocalSegment) initializeSegment() error {
 
 	// Update the insert count when initialize the segment and update the metrics.
 	s.insertCount.Store(loadInfo.GetNumOfRows())
+	s.acknowledgeJSONFlatIndexes(requestedInfo.GetIndexInfos())
 	return nil
 }
 
@@ -630,6 +634,9 @@ func (s *LocalSegment) DropIndex(ctx context.Context, indexID int64) error {
 	}
 	defer s.ptrLock.Unpin()
 
+	if _, ok := s.retiredJSONFlatIndexes.GetAndRemove(indexID); ok {
+		return nil
+	}
 	if indexInfo, ok := s.fieldIndexes.Get(indexID); ok {
 		field := typeutil.GetField(s.collection.schema.Load(), indexInfo.IndexInfo.FieldID)
 		if typeutil.IsJSONType(field.GetDataType()) {
@@ -653,8 +660,27 @@ func (s *LocalSegment) DropIndex(ctx context.Context, indexID int64) error {
 	return nil
 }
 
+func (s *LocalSegment) acknowledgeJSONFlatIndexes(indexes []*querypb.FieldIndexInfo) {
+	if s.collection == nil {
+		return
+	}
+	for _, index := range indexes {
+		if isJSONFlatIndex(index, s.collection.Schema()) {
+			s.retiredJSONFlatIndexes.Insert(index.GetIndexID(), &IndexedFieldInfo{
+				FieldBinlog: &datapb.FieldBinlog{FieldID: index.GetFieldID()},
+				IndexInfo:   index,
+				IsLoaded:    true,
+			})
+		}
+	}
+}
+
 func (s *LocalSegment) Indexes() []*IndexedFieldInfo {
 	var result []*IndexedFieldInfo
+	s.retiredJSONFlatIndexes.Range(func(_ int64, info *IndexedFieldInfo) bool {
+		result = append(result, info)
+		return true
+	})
 	s.fieldIndexes.Range(func(key int64, value *IndexedFieldInfo) bool {
 		result = append(result, value)
 		return true
@@ -663,9 +689,10 @@ func (s *LocalSegment) Indexes() []*IndexedFieldInfo {
 }
 
 func (s *LocalSegment) ResetIndexesLazyLoad(lazyState bool) {
-	for _, indexInfo := range s.Indexes() {
+	s.fieldIndexes.Range(func(_ int64, indexInfo *IndexedFieldInfo) bool {
 		indexInfo.IsLoaded = lazyState
-	}
+		return true
+	})
 }
 
 func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequest) (*segcore.SearchResult, error) {
@@ -1180,6 +1207,11 @@ func (s *LocalSegment) LoadIndex(ctx context.Context, indexInfo *querypb.FieldIn
 		return err
 	}
 
+	if isJSONFlatIndex(indexInfo, s.collection.Schema()) {
+		s.acknowledgeJSONFlatIndexes([]*querypb.FieldIndexInfo{indexInfo})
+		return nil
+	}
+
 	// // if segment is pk sorted, user created indexes bring no performance gain but extra memory usage
 	if s.IsSorted() && fieldSchema.GetIsPrimaryKey() {
 		log.Info("skip loading index for pk field in sorted segment")
@@ -1479,11 +1511,16 @@ func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	defer s.ptrLock.Unpin()
 
 	err := s.csegment.Reopen(ctx, &segcore.ReopenRequest{
-		LoadInfo: newLoadInfo,
+		LoadInfo: withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema()),
 	})
 	if err != nil {
 		return err
 	}
+	s.retiredJSONFlatIndexes.Range(func(id int64, _ *IndexedFieldInfo) bool {
+		s.retiredJSONFlatIndexes.Remove(id)
+		return true
+	})
+	s.acknowledgeJSONFlatIndexes(newLoadInfo.GetIndexInfos())
 	s.loadInfo.Store(newLoadInfo)
 	return nil
 }
@@ -1573,9 +1610,7 @@ func (s *LocalSegment) ReleaseSegmentData() {
 		C.ClearSegmentData(s.ptr)
 		return nil, nil
 	}).Await()
-	for _, indexInfo := range s.Indexes() {
-		indexInfo.IsLoaded = false
-	}
+	s.ResetIndexesLazyLoad(false)
 }
 
 // StartLoadData starts the loading process of the segment.
@@ -1604,7 +1639,7 @@ func (s *LocalSegment) RemoveFieldFile(fieldId int64) {
 
 func (s *LocalSegment) RemoveUnusedFieldFiles() error {
 	schema := s.collection.Schema()
-	indexInfos, _ := separateIndexAndBinlog(s.LoadInfo())
+	indexInfos, _ := separateIndexAndBinlog(withoutJSONFlatIndexes(s.LoadInfo(), schema))
 	for _, indexInfo := range indexInfos {
 		need, err := s.indexNeedLoadRawData(schema, indexInfo)
 		if err != nil {

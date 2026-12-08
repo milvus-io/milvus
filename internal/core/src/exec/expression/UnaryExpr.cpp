@@ -704,8 +704,7 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
         AssertInfo(num_index_chunk_ == 1,
                    "ARRAY scalar index must be field-wide, got {} chunks",
                    num_index_chunk_);
-        auto index_result = GetIndexPtrForChunk<IndexInnerType>(0);
-        auto* index_ptr = index_result.index_ptr;
+        auto* index_ptr = GetIndexPtrForChunk<IndexInnerType>(0);
         AssertInfo(index_ptr != nullptr, "invalid ARRAY scalar index");
 
         std::function<bool(milvus::proto::plan::Array&, int64_t)> is_same;
@@ -1125,19 +1124,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     return res_vec;
 }
 
-std::pair<std::string, std::string>
-PhyUnaryRangeFilterExpr::SplitAtFirstSlashDigit(std::string input) {
-    boost::regex rgx("/\\d+");
-    boost::smatch match;
-    if (boost::regex_search(input, match, rgx)) {
-        std::string firstPart = input.substr(0, match.position());
-        std::string secondPart = input.substr(match.position());
-        return {firstPart, secondPart};
-    } else {
-        return {input, ""};
-    }
-}
-
 template <typename ExprValueType>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
@@ -1152,12 +1138,10 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
 
     if (cached_index_chunk_id_ != 0 &&
         segment_->type() == SegmentType::Sealed) {
-        auto pointerpath = milvus::Json::pointer(expr_->column_.nested_path_);
-        auto pointerpair = SplitAtFirstSlashDigit(pointerpath);
-        std::string pointer = pointerpair.first;
-        size_t array_index = pointerpair.second.empty()
-                                 ? INVALID_ARRAY_INDEX
-                                 : std::stoi(pointerpair.second);
+        // Integer path components are excluded by CanUseJsonStats. Preserve
+        // digit-leading object keys and the complete escaped JSON pointer.
+        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+        const size_t array_index = INVALID_ARRAY_INDEX;
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
         // for NotEqual: compute Equal and flip the result

@@ -506,6 +506,8 @@ func (t *clusteringCompactionTask) regeneratePartitionStats(tmpToResultSegments 
 func (t *clusteringCompactionTask) processIndexing() error {
 	log := log.Ctx(context.TODO()).With(zap.Int64("planID", t.GetTaskProto().GetPlanID()))
 	// wait for segment indexed
+	// Include unresolved definitions: only confirmed logical flat definitions
+	// may report Finished without a physical segment record.
 	collectionIndexes := t.meta.GetIndexMeta().GetIndexesForCollection(t.GetTaskProto().GetCollectionID(), "")
 	if len(collectionIndexes) == 0 {
 		log.Debug("the collection has no index, no need to do indexing")

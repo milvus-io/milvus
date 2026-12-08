@@ -21,7 +21,6 @@
 #include "common/Types.h"
 #include "index/Index.h"
 #include "index/JsonInvertedIndex.h"
-#include "index/JsonFlatIndex.h"
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/segcore.pb.h"
 #include "segcore/InsertRecord.h"
@@ -71,49 +70,17 @@ class SegmentSealed : public SegmentInternalInterface {
                  DataType data_type,
                  bool any_type,
                  bool is_array) const override {
-        int path_len_diff = std::numeric_limits<int>::max();
         index::CacheIndexBasePtr best_match = nullptr;
-        std::string_view path_view = path;
         auto res = json_indices.withRLock(
-            [&](auto vec) -> PinWrapper<const index::IndexBase*> {
+            [&](const auto& vec) -> PinWrapper<const index::IndexBase*> {
                 for (const auto& index : vec) {
-                    if (index.field_id != field_id) {
+                    if (index.field_id != field_id ||
+                        index.nested_path != path) {
                         continue;
                     }
-                    switch (index.cast_type.data_type()) {
-                        case JsonCastType::DataType::JSON:
-                            if (path_view.length() <
-                                index.nested_path.length()) {
-                                continue;
-                            }
-                            if (path_view.substr(0,
-                                                 index.nested_path.length()) ==
-                                index.nested_path) {
-                                int current_len_diff =
-                                    path_view.length() -
-                                    index.nested_path.length();
-                                if (current_len_diff < path_len_diff) {
-                                    path_len_diff = current_len_diff;
-                                    best_match = index.index;
-                                }
-                                if (path_len_diff == 0) {
-                                    break;
-                                }
-                            }
-                            break;
-                        default:
-                            if (index.nested_path != path) {
-                                continue;
-                            }
-                            if (any_type) {
-                                best_match = index.index;
-                                break;
-                            }
-                            if (milvus::index::json::IsDataTypeSupported(
-                                    index.cast_type, data_type, is_array)) {
-                                best_match = index.index;
-                                break;
-                            }
+                    if (any_type || milvus::index::json::IsDataTypeSupported(
+                                        index.cast_type, data_type, is_array)) {
+                        best_match = index.index;
                     }
                 }
                 if (best_match == nullptr) {

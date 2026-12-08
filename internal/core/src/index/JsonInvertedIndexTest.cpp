@@ -652,3 +652,70 @@ TEST(JsonIndexTest, TestLoadWithOnlySlicedNullOffsets) {
     EXPECT_EQ(stats.count, json_raw_data.size());
     EXPECT_EQ(stats.null_count, 20);
 }
+
+TEST(JsonFlatRetirementTest, JsonDocumentCastHasNoPhysicalIndex) {
+    auto& factory = IndexFactory::GetInstance();
+    storage::FileManagerContext context;
+    for (const auto* index_type : {INVERTED_INDEX_TYPE,
+                                   NGRAM_INDEX_TYPE,
+                                   ASCENDING_SORT,
+                                   BITMAP_INDEX_TYPE,
+                                   HYBRID_INDEX_TYPE}) {
+        SCOPED_TRACE(index_type);
+        CreateIndexInfo info{};
+        info.field_type = DataType::JSON;
+        info.index_type = index_type;
+        info.json_cast_type = JsonCastType::FromString("JSON");
+        auto expect_unsupported = [](auto&& operation) {
+            try {
+                operation();
+                FAIL() << "JSON document cast must not create a physical index";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+            }
+        };
+        expect_unsupported([&] { factory.CreateIndex(info, context); });
+
+        const std::map<std::string, std::string> params{
+            {INDEX_TYPE, index_type},
+            {JSON_CAST_TYPE, "JSON"},
+            {SCALAR_INDEX_ENGINE_VERSION, "3"},
+        };
+        expect_unsupported([&] {
+            factory.ScalarIndexLoadResource(
+                DataType::JSON, 3, 0, params, false, 1);
+        });
+        expect_unsupported([&] {
+            factory.ScalarIndexLoadResource(DataType::JSON,
+                                            3,
+                                            0,
+                                            params,
+                                            false,
+                                            1,
+                                            {"/missing-json-document-index"},
+                                            context);
+        });
+    }
+}
+
+TEST(JsonFlatRetirementTest, RejectsJsonDocumentIndexBeforeMounting) {
+    auto schema = std::make_shared<Schema>();
+    const auto field_id = schema->AddDebugField("json", DataType::JSON);
+    auto segment = segcore::CreateSealedSegment(schema);
+    segcore::LoadIndexInfo info;
+    info.field_id = field_id.get();
+    info.field_type = DataType::JSON;
+    info.index_params = {{INDEX_TYPE, INVERTED_INDEX_TYPE},
+                         {JSON_CAST_TYPE, "JSON"},
+                         {JSON_PATH, ""}};
+    try {
+        segment->LoadIndex(info);
+        FAIL() << "JSON document index must not be mounted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+    }
+    EXPECT_TRUE(segment
+                    ->PinJsonIndex(
+                        nullptr, field_id, "/a", DataType::INT64, false, false)
+                    .empty());
+}

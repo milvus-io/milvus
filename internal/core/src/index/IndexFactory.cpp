@@ -29,7 +29,6 @@
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "index/Index.h"
-#include "index/JsonFlatIndex.h"
 #include "index/VectorMemIndex.h"
 #include "index/Utils.h"
 #include "index/Meta.h"
@@ -54,6 +53,16 @@
 
 namespace milvus::index {
 namespace {
+
+void
+RejectJsonDocumentIndex(DataType field_type,
+                        const std::map<std::string, std::string>& params) {
+    const auto cast = params.find(JSON_CAST_TYPE);
+    if (field_type == DataType::JSON && cast != params.end() &&
+        cast->second == "JSON") {
+        ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
+    }
+}
 
 uint64_t
 BitsetBytes(int64_t num_rows) {
@@ -510,6 +519,7 @@ IndexFactory::ScalarIndexLoadResource(
     const std::map<std::string, std::string>& index_params,
     bool mmap_enable,
     int64_t num_rows) {
+    RejectJsonDocumentIndex(field_type, index_params);
     auto config = milvus::index::ParseConfigFromIndexParams(index_params);
 
     auto index_type_it = index_params.find("index_type");
@@ -687,6 +697,7 @@ IndexFactory::ScalarIndexLoadResource(
     int64_t num_rows,
     const std::vector<std::string>& index_files,
     const storage::FileManagerContext& file_manager_context) {
+    RejectJsonDocumentIndex(field_type, index_params);
     const auto index_type_it = index_params.find(INDEX_TYPE);
     AssertInfo(index_type_it != index_params.end(), "index type is empty");
     if (index_type_it->second != HYBRID_INDEX_TYPE) {
@@ -826,11 +837,14 @@ IndexBasePtr
 IndexFactory::CreateJsonIndex(
     const CreateIndexInfo& create_index_info,
     const storage::FileManagerContext& file_manager_context) {
+    const auto& cast_dtype = create_index_info.json_cast_type;
+    if (cast_dtype.data_type() == JsonCastType::DataType::JSON) {
+        ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
+    }
     AssertInfo(create_index_info.index_type == INVERTED_INDEX_TYPE ||
                    create_index_info.index_type == NGRAM_INDEX_TYPE,
                "Invalid index type for json index");
 
-    const auto& cast_dtype = create_index_info.json_cast_type;
     const auto& nested_path = create_index_info.json_path;
     const auto& json_cast_function = create_index_info.json_cast_function;
     switch (cast_dtype.element_type()) {
@@ -861,11 +875,6 @@ IndexFactory::CreateJsonIndex(
                 create_index_info.tantivy_index_version,
                 JsonCastFunction::FromString(json_cast_function));
         }
-        case JsonCastType::DataType::JSON:
-            return std::make_unique<JsonFlatIndex>(
-                file_manager_context,
-                nested_path,
-                create_index_info.tantivy_index_version);
         default:
             ThrowInfo(DataTypeInvalid, "Invalid data type:{}", cast_dtype);
     }

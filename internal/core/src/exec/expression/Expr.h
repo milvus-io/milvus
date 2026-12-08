@@ -30,7 +30,6 @@
 #include "exec/QueryContext.h"
 #include "expr/ITypeExpr.h"
 #include "index/Index.h"
-#include "index/JsonFlatIndex.h"
 #include "log/Log.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
@@ -1152,47 +1151,12 @@ class SegmentExpr : public Expr {
         return size;
     }
 
-    // Helper function to get index pointer for JSON and non-JSON types
     template <typename IndexInnerType>
-    struct IndexPtrResult {
-        index::ScalarIndex<IndexInnerType>* index_ptr;
-        std::shared_ptr<index::JsonFlatIndexQueryExecutor<IndexInnerType>>
-            executor;
-    };
-
-    template <typename IndexInnerType>
-    IndexPtrResult<IndexInnerType>
-    GetIndexPtrForChunk(size_t chunk_id,
-                        bool use_comparable_value_mask = true) {
-        using Index = index::ScalarIndex<IndexInnerType>;
-        IndexPtrResult<IndexInnerType> result{nullptr, nullptr};
-
-        if (field_type_ == DataType::JSON) {
-            auto pointer = milvus::Json::pointer(nested_path_);
-            PinWrapper<const index::IndexBase*> json_pw =
-                pinned_index_[chunk_id];
-            // check if it is a json flat index, if so, create a json flat index query executor
-            auto json_flat_index =
-                dynamic_cast<const index::JsonFlatIndex*>(json_pw.get());
-
-            if (json_flat_index) {
-                auto index_path = json_flat_index->GetNestedPath();
-                result.executor =
-                    json_flat_index->template create_executor<IndexInnerType>(
-                        pointer.substr(index_path.size()),
-                        use_comparable_value_mask);
-                result.index_ptr = result.executor.get();
-            } else {
-                auto json_index = const_cast<index::IndexBase*>(json_pw.get());
-                result.index_ptr = dynamic_cast<Index*>(json_index);
-            }
-        } else {
-            auto scalar_index =
-                dynamic_cast<const Index*>(pinned_index_[chunk_id].get());
-            result.index_ptr = const_cast<Index*>(scalar_index);
-        }
-
-        return result;
+    index::ScalarIndex<IndexInnerType>*
+    GetIndexPtrForChunk(size_t chunk_id) {
+        return const_cast<index::ScalarIndex<IndexInnerType>*>(
+            dynamic_cast<const index::ScalarIndex<IndexInnerType>*>(
+                pinned_index_[chunk_id].get()));
     }
 
     template <typename T, typename FUNC, typename... ValTypes>
@@ -1211,8 +1175,7 @@ class SegmentExpr : public Expr {
             // It avoids indexing execute for every batch because indexing
             // executing costs quite much time.
             if (cached_index_chunk_id_ != i) {
-                auto index_result = GetIndexPtrForChunk<IndexInnerType>(i);
-                Index* index_ptr = index_result.index_ptr;
+                Index* index_ptr = GetIndexPtrForChunk<IndexInnerType>(i);
 
                 cached_index_chunk_res_ = std::make_shared<TargetBitmap>(
                     std::move(func(index_ptr, values...)));
@@ -1475,9 +1438,7 @@ class SegmentExpr : public Expr {
             // It avoids indexing execute for every batch because indexing
             // executing costs quite much time.
             if (cached_index_chunk_id_ != i) {
-                auto index_result =
-                    GetIndexPtrForChunk<IndexInnerType>(i, false);
-                Index* index_ptr = index_result.index_ptr;
+                Index* index_ptr = GetIndexPtrForChunk<IndexInnerType>(i);
 
                 auto execute_sub_batch = [](Index* index_ptr) {
                     TargetBitmap res = index_ptr->IsNotNull();
@@ -1524,69 +1485,10 @@ class SegmentExpr : public Expr {
 
     bool
     CanUseIndex() const {
-        // Ngram index should be used in specific execution path (CanUseNgramIndex -> ExecNgramMatch).
-        // TODO: if multiple indexes are supported, this logic should be changed
-        if (num_index_chunk_ == 0 || CanUseNgramIndex()) {
-            return false;
-        }
-
-        // For JSON fields with JsonFlatIndex, check if prefix matching is valid.
-        // Tantivy JSON index can handle nested object paths (e.g., "a.b") but NOT
-        // numeric array indices (e.g., "a.0"). Per RFC 6901, JSON Pointer doesn't
-        // distinguish between array indices and object keys syntactically. Since
-        // Tantivy doesn't store array index information, we must fall back to
-        // brute-force search when the relative path contains numeric segments.
-        if (field_type_ != DataType::JSON || pinned_index_.empty()) {
-            return true;
-        }
-
-        auto json_flat_index =
-            dynamic_cast<const index::JsonFlatIndex*>(pinned_index_[0].get());
-        if (json_flat_index == nullptr) {
-            return true;
-        }
-
-        auto index_path = json_flat_index->GetNestedPath();
-        auto query_path = milvus::Json::pointer(nested_path_);
-
-        // Exact match - safe to use index
-        if (index_path == query_path) {
-            return true;
-        }
-
-        // PinJsonIndex guarantees index_path is a prefix of query_path
-
-        // Get relative path (e.g., if index_path="/a" and query_path="/a/0/b",
-        // relative_path="/0/b")
-        auto relative_path = query_path.substr(index_path.length());
-
-        // Check if any path segment is numeric (potential array index)
-        size_t pos = 0;
-        while (pos < relative_path.length()) {
-            if (relative_path[pos] == '/') {
-                pos++;
-                continue;
-            }
-            size_t end = relative_path.find('/', pos);
-            if (end == std::string::npos) {
-                end = relative_path.length();
-            }
-            auto segment = relative_path.substr(pos, end - pos);
-            if (!segment.empty() && milvus::IsInteger(segment)) {
-                return false;
-            }
-            pos = end;
-        }
-
-        return true;
+        // Ngram indexes are selected by their dedicated execution path.
+        return num_index_chunk_ != 0 && !CanUseNgramIndex();
     }
 
-    bool
-    PinnedJsonIndexIsFlat() const {
-        return field_type_ == DataType::JSON && !pinned_index_.empty() &&
-               dynamic_cast<const index::JsonFlatIndex*>(
-                   pinned_index_[0].get()) != nullptr;
-    }
     template <typename T>
     bool
     CanUseIndexForOp(OpType op) const {

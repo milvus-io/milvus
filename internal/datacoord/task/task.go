@@ -17,6 +17,7 @@
 package task
 
 import (
+	"context"
 	"time"
 
 	"go.uber.org/zap"
@@ -47,4 +48,19 @@ func WrapTaskLog(task Task, fields ...zap.Field) []zap.Field {
 	}
 	res = append(res, fields...)
 	return res
+}
+
+// CoordinatorResult controls whether a locally completed task remains scheduled.
+type CoordinatorResult int
+
+const (
+	LocalCompleted CoordinatorResult = iota
+	LocalRetry
+	LocalNeedsWorker
+)
+
+// CoordinatorTask completes metadata-only work without reserving worker capacity.
+type CoordinatorTask interface {
+	CanCompleteOnCoordinator() bool
+	CompleteOnCoordinator(context.Context, session.Cluster) CoordinatorResult
 }

@@ -56,9 +56,14 @@ type globalTaskScheduler struct {
 	execPool     *conc.Pool[struct{}]
 	checkPool    *conc.Pool[struct{}]
 	cluster      session.Cluster
+	localTasks   sync.Map
+	localSlots   chan struct{}
 }
 
 func (s *globalTaskScheduler) Enqueue(task Task) {
+	if _, exists := s.localTasks.Load(task.GetTaskID()); exists {
+		return
+	}
 	if s.pendingTasks.Get(task.GetTaskID()) != nil {
 		return
 	}
@@ -81,6 +86,9 @@ func (s *globalTaskScheduler) AbortAndRemoveTask(taskID int64) {
 	defer s.mu.Unlock(taskID)
 	if task, ok := s.runningTasks.GetAndRemove(taskID); ok {
 		task.DropTaskOnWorker(s.cluster)
+	}
+	if task, ok := s.localTasks.LoadAndDelete(taskID); ok {
+		task.(Task).DropTaskOnWorker(s.cluster)
 	}
 	if task := s.pendingTasks.Get(taskID); task != nil {
 		task.DropTaskOnWorker(s.cluster)
@@ -204,6 +212,32 @@ func (s *globalTaskScheduler) schedule() {
 	if pendingNum == 0 {
 		return
 	}
+	// Remove local work before querying capacity. A stalled cancellation must not
+	// block dispatch of unrelated physical builds.
+	localThisRound := make(map[int64]struct{})
+	hasWorkerTasks := false
+	var deferredLocal []Task
+	defer func() {
+		for _, task := range deferredLocal {
+			s.pendingTasks.Push(task)
+		}
+	}()
+	for _, taskID := range s.pendingTasks.TaskIDs() {
+		task := s.pendingTasks.Get(taskID)
+		local, ok := task.(CoordinatorTask)
+		if task == nil {
+			continue
+		}
+		if !ok || !local.CanCompleteOnCoordinator() {
+			hasWorkerTasks = true
+			continue
+		}
+		localThisRound[taskID] = struct{}{}
+		s.completeOnCoordinator(task, local)
+	}
+	if !hasWorkerTasks {
+		return
+	}
 	nodeSlots := s.cluster.QuerySlot()
 	log.Ctx(s.ctx).Info("scheduling pending tasks...", zap.Int("num", pendingNum), zap.Any("nodeSlots", nodeSlots))
 
@@ -215,6 +249,19 @@ func (s *globalTaskScheduler) schedule() {
 		task := s.pendingTasks.Pop()
 		if task == nil {
 			break
+		}
+		if _, handled := localThisRound[task.GetTaskID()]; handled {
+			// A fast failed completion may already have requeued itself. Give it
+			// the next scheduling round instead of reserving worker capacity.
+			deferredLocal = append(deferredLocal, task)
+			continue
+		}
+		if local, ok := task.(CoordinatorTask); ok && local.CanCompleteOnCoordinator() {
+			localThisRound[task.GetTaskID()] = struct{}{}
+			if !s.completeOnCoordinator(task, local) {
+				deferredLocal = append(deferredLocal, task)
+			}
+			continue
 		}
 		taskSlot := task.GetTaskSlot()
 		nodeID := s.pickNode(slotHeap, taskSlot)
@@ -374,5 +421,38 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		execPool:     execPool,
 		checkPool:    checkPool,
 		cluster:      cluster,
+		localSlots:   make(chan struct{}, 128),
 	}
+}
+
+func (s *globalTaskScheduler) completeOnCoordinator(task Task, local CoordinatorTask) bool {
+	taskID := task.GetTaskID()
+	select {
+	case s.localSlots <- struct{}{}:
+	default:
+		return false
+	}
+	if _, exists := s.localTasks.LoadOrStore(taskID, task); exists {
+		<-s.localSlots
+		return false
+	}
+	s.pendingTasks.Remove(taskID)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() { <-s.localSlots }()
+		defer s.localTasks.CompareAndDelete(taskID, task)
+		s.mu.RLock(taskID)
+		defer s.mu.RUnlock(taskID)
+		if _, exists := s.localTasks.Load(taskID); !exists {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, paramtable.Get().DataCoordCfg.RequestTimeoutSeconds.GetAsDuration(time.Second))
+		defer cancel()
+		switch local.CompleteOnCoordinator(ctx, s.cluster) {
+		case LocalRetry, LocalNeedsWorker:
+			s.pendingTasks.Push(task)
+		}
+	}()
+	return true
 }

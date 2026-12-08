@@ -96,17 +96,15 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                                    expr_->upper_val_));
             const auto can_use_json_stats = CanUseJsonStats(
                 context, field_id, expr_->column_.nested_path_, true);
-            auto can_use_index =
-                !can_use_json_stats && !requires_precise_int64_comparison &&
-                SegmentExpr::CanUseIndex() &&
-                (!has_offset_input_ || !PinnedJsonIndexIsFlat());
+            auto can_use_index = !can_use_json_stats &&
+                                 !requires_precise_int64_comparison &&
+                                 SegmentExpr::CanUseIndex();
             if (can_use_index &&
                 lower_type == proto::plan::GenericValue::ValCase::kStringVal) {
                 auto* string_index =
                     dynamic_cast<const index::ScalarIndex<std::string>*>(
                         pinned_index_[0].get());
-                can_use_index = !PinnedJsonIndexIsFlat() &&
-                                string_index != nullptr &&
+                can_use_index = string_index != nullptr &&
                                 string_index->GetIndexType() !=
                                     index::ScalarIndexType::NGRAM;
             }
@@ -414,8 +412,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForIndex(OffsetVector* input) {
             TargetBitmap full_result;
             TargetBitmap full_valid_result;
             for (size_t i = 0; i < num_index_chunk_; ++i) {
-                auto index_result = GetIndexPtrForChunk<IndexInnerType>(i);
-                auto* index_ptr = index_result.index_ptr;
+                auto* index_ptr = GetIndexPtrForChunk<IndexInnerType>(i);
                 AssertInfo(index_ptr != nullptr, "invalid scalar index type");
                 auto chunk_result = execute_sub_batch(index_ptr, val1, val2);
                 auto chunk_valid_result = index_ptr->IsNotNull();

@@ -953,3 +953,151 @@ TEST(JsonStatsBinaryRangeTest, ShreddingMatchesRawData) {
     expect_nan_range_matches_raw("n", {0, 1, 2, 6});
     expect_nan_range_matches_raw("rare", {0});
 }
+
+TEST(JsonStatsUnaryRangeTest, PreservesObjectKeysAndArrayOffsets) {
+    struct InspectableUnaryExpr : exec::PhyUnaryRangeFilterExpr {
+        using exec::PhyUnaryRangeFilterExpr::PhyUnaryRangeFilterExpr;
+
+        bool
+        UsesJsonStats() const {
+            return use_json_stats_;
+        }
+    };
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON, true);
+    const std::vector<std::string> rows = {
+        R"({"1b":1,"2024-01-01":1,"outer":{"1b":1},"a/b":1,"a~b":1,"1/b":1,"outer/":{"~1b":1},"0":1,"arr":[1,2],"objects":[{"1b":1}]})",
+        R"({"1b":2,"2024-01-01":2,"outer":{"1b":2},"a/b":2,"a~b":2,"1/b":2,"outer/":{"~1b":2},"0":2,"arr":[2,1],"objects":[{"1b":2}]})",
+        R"({})",
+        R"({"1b":1})",
+    };
+    const std::vector<uint8_t> valid_data = {0x07};
+    auto raw_segment = segcore::CreateSealedSegment(schema);
+    auto stats_segment = segcore::CreateSealedSegment(schema);
+    auto stats = BuildAndLoadJsonKeyStats(rows,
+                                          json_fid,
+                                          TestLocalPath,
+                                          1190,
+                                          2190,
+                                          3190,
+                                          json_fid.get(),
+                                          5190,
+                                          1,
+                                          &valid_data);
+    stats_segment->LoadJsonStats(json_fid, stats);
+    auto field =
+        std::make_shared<FieldData<milvus::Json>>(DataType::JSON, true);
+    field->FillFieldData(MakeNullableJsonArray(rows, valid_data));
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    for (auto* segment : {raw_segment.get(), stats_segment.get()}) {
+        segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+            0, 0, 0, json_fid.get(), {field}, cm));
+    }
+
+    const std::vector<std::pair<std::vector<std::string>, bool>> paths = {
+        {{"1b"}, true},
+        {{"2024-01-01"}, true},
+        {{"outer", "1b"}, true},
+        {{"a/b"}, true},
+        {{"a~b"}, true},
+        {{"1/b"}, true},
+        {{"outer/", "~1b"}, true},
+        {{"0"}, false},
+        {{"arr", "0"}, false},
+        {{"objects", "0", "1b"}, false},
+        {{"2missing"}, true},
+    };
+    proto::plan::GenericValue one;
+    one.set_int64_val(1);
+    for (const auto& [path, uses_stats] : paths) {
+        SCOPED_TRACE(milvus::Json::pointer(path));
+        for (auto op : {proto::plan::OpType::Equal,
+                        proto::plan::OpType::NotEqual,
+                        proto::plan::OpType::GreaterThan,
+                        proto::plan::OpType::LessEqual}) {
+            SCOPED_TRACE(static_cast<int>(op));
+            auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(json_fid, DataType::JSON, path),
+                op,
+                one,
+                std::vector<proto::plan::GenericValue>{});
+            for (auto* segment : {raw_segment.get(), stats_segment.get()}) {
+                auto query_context = std::make_shared<exec::QueryContext>(
+                    DEAFULT_QUERY_ID, segment, rows.size(), MAX_TIMESTAMP);
+                exec::ExecContext exec_context(query_context.get());
+                exec::EvalCtx eval_context(&exec_context);
+                InspectableUnaryExpr phy({},
+                                         expression,
+                                         "pointer-probe",
+                                         nullptr,
+                                         segment,
+                                         rows.size(),
+                                         rows.size(),
+                                         0);
+                VectorPtr result;
+                phy.Eval(eval_context, result);
+                EXPECT_EQ(phy.UsesJsonStats(),
+                          segment == stats_segment.get() && uses_stats);
+                auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+                ASSERT_NE(column, nullptr);
+                ASSERT_EQ(column->size(), rows.size());
+                TargetBitmapView matches(column->GetRawData(), rows.size());
+                TargetBitmapView validity(column->GetValidRawData(),
+                                          rows.size());
+                const bool missing = path[0] == "2missing";
+                const bool matches_one = op == proto::plan::OpType::Equal ||
+                                         op == proto::plan::OpType::LessEqual;
+                EXPECT_EQ(validity[0], !missing);
+                EXPECT_EQ(validity[1], !missing);
+                EXPECT_EQ(matches[0], !missing && matches_one);
+                EXPECT_EQ(matches[1], !missing && !matches_one);
+                for (size_t row = 2; row < rows.size(); ++row) {
+                    EXPECT_FALSE(validity[row]) << row;
+                    EXPECT_FALSE(matches[row]) << row;
+                }
+            }
+        }
+    }
+}
+
+TEST(JsonFlatRetirementTest, RawFallbackPreservesNullsAndEmptyStrings) {
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON, true);
+    const std::vector<std::string> rows = {
+        R"({"s":""})",
+        R"({"s":"value"})",
+        R"({})",
+        R"({"s":null})",
+        R"({"s":1})",
+        R"({"s":""})",
+    };
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto field =
+        std::make_shared<FieldData<milvus::Json>>(DataType::JSON, true);
+    field->FillFieldData(MakeNullableJsonArray(rows, {0x1f}));
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    segment->LoadFieldData(
+        PrepareSingleFieldInsertBinlog(0, 0, 0, json_fid.get(), {field}, cm));
+    proto::plan::GenericValue empty;
+    empty.set_string_val("");
+    for (auto op :
+         {proto::plan::OpType::Equal, proto::plan::OpType::NotEqual}) {
+        auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(json_fid, DataType::JSON, {"s"}),
+            op,
+            empty,
+            std::vector<proto::plan::GenericValue>{});
+        auto result = EvalExprOnce(expression, segment.get(), rows.size());
+        TargetBitmapView matches(result->GetRawData(), rows.size());
+        TargetBitmapView validity(result->GetValidRawData(), rows.size());
+        for (size_t row = 0; row < rows.size(); ++row) {
+            EXPECT_EQ(validity[row], row < 2) << row;
+            EXPECT_EQ(
+                matches[row],
+                row < 2 && ((row == 0) == (op == proto::plan::OpType::Equal)))
+                << row;
+        }
+    }
+}

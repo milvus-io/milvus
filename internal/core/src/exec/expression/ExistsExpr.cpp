@@ -91,16 +91,6 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 break;
             }
 
-            case JsonCastType::DataType::JSON: {
-                auto* json_flat_index = const_cast<index::JsonFlatIndex*>(
-                    dynamic_cast<const index::JsonFlatIndex*>(index));
-                auto executor =
-                    json_flat_index->create_executor<double>(pointer);
-                cached_index_chunk_res_ = std::make_shared<TargetBitmap>(
-                    std::move(executor->Exists()));
-                break;
-            }
-
             default:
                 ThrowInfo(DataTypeInvalid,
                           "unsupported data type: {}",

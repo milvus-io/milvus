@@ -220,6 +220,10 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(const LoadIndexInfo& info) {
         "scalar index has been exist at " + std::to_string(field_id.get()));
 
     if (field_meta.get_data_type() == DataType::JSON) {
+        const auto cast = info.index_params.find(JSON_CAST_TYPE);
+        if (cast != info.index_params.end() && cast->second == "JSON") {
+            ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
+        }
         auto path = info.index_params.at(JSON_PATH);
         if (auto it = info.index_params.find(index::INDEX_TYPE);
             it != info.index_params.end() &&

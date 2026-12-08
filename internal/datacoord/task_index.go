@@ -131,6 +131,15 @@ func (it *indexBuildTask) UpdateTaskVersion(nodeID int64) error {
 }
 
 func (it *indexBuildTask) setJobInfo(result *workerpb.IndexTaskInfo) error {
+	flat, err := it.jsonFlatTarget(context.TODO())
+	if err != nil {
+		return err
+	}
+	if flat {
+		// The polling guard cancels and removes this task before unscheduling it.
+		return nil
+	}
+
 	if err := it.meta.indexMeta.FinishTask(result); err != nil {
 		return err
 	}
@@ -166,6 +175,16 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 	if !isSegmentHealthy(segment) || !it.meta.indexMeta.IsIndexExist(segIndex.CollectionID, segIndex.IndexID) {
 		log.Info("task is no need to build index, removing it")
 		it.SetState(indexpb.JobState_JobStateNone, "task is no need to build index")
+		return
+	}
+
+	flat, err := it.jsonFlatTarget(ctx)
+	if err != nil {
+		log.Warn("defer index task until collection schema is ready", zap.Error(err))
+		return
+	}
+	if flat {
+		it.retireJSONFlatTask(ctx, cluster)
 		return
 	}
 
@@ -529,7 +548,8 @@ func (it *indexBuildTask) prepareOptionalFields(ctx context.Context, collectionI
 }
 
 func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
-	log := log.Ctx(context.TODO()).With(zap.Int64("taskID", it.BuildID), zap.Int64("segmentID", it.SegmentID), zap.Int64("nodeID", it.NodeID))
+	ctx := context.TODO()
+	log := log.Ctx(ctx).With(zap.Int64("taskID", it.BuildID), zap.Int64("segmentID", it.SegmentID), zap.Int64("nodeID", it.NodeID))
 
 	// Check if task exists in meta
 	segIndex, exist := it.meta.indexMeta.GetIndexJob(it.BuildID)
@@ -539,6 +559,16 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		it.SetState(indexpb.JobState_JobStateNone, "index task has not exist in meta table")
+		return
+	}
+
+	flat, err := it.jsonFlatTarget(ctx)
+	if err != nil {
+		log.Warn("defer index task until collection schema is ready", zap.Error(err))
+		return
+	}
+	if flat {
+		it.retireJSONFlatTask(ctx, cluster)
 		return
 	}
 
@@ -560,7 +590,10 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				log.Info("query task index info successfully",
 					zap.Int64("taskID", it.BuildID), zap.String("result state", info.GetState().String()),
 					zap.String("failReason", info.GetFailReason()))
-				it.setJobInfo(info)
+				if err := it.setJobInfo(info); err != nil {
+					log.Warn("failed to record index task result, will retry", zap.Error(err))
+					return
+				}
 			case commonpb.IndexState_Retry, commonpb.IndexState_IndexStateNone:
 				log.Info("query task index info successfully",
 					zap.Int64("taskID", it.BuildID), zap.String("result state", info.GetState().String()),
@@ -589,4 +622,69 @@ func (it *indexBuildTask) tryDropTaskOnWorker(cluster session.Cluster) error {
 
 func (it *indexBuildTask) DropTaskOnWorker(cluster session.Cluster) {
 	it.tryDropTaskOnWorker(cluster)
+}
+
+func (it *indexBuildTask) jsonFlatTarget(ctx context.Context) (bool, error) {
+	params := it.meta.indexMeta.GetIndexParams(it.CollectionID, it.IndexID)
+	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, params) {
+		return false, nil
+	}
+	var schema *schemapb.CollectionSchema
+	if it.meta.indexMeta.getCollectionSchema != nil {
+		schema = it.meta.indexMeta.getCollectionSchema(it.CollectionID)
+	}
+	if schema == nil {
+		if it.handler == nil {
+			return false, merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+		}
+		collection, err := it.handler.GetCollection(ctx, it.CollectionID)
+		if err != nil {
+			return false, err
+		}
+		if collection == nil || collection.Schema == nil {
+			return false, merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+		}
+		schema = collection.Schema
+	}
+	kind := classifyIndex(schema, &model.Index{FieldID: it.meta.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID), IndexParams: params})
+	if kind == indexUnknown {
+		return false, merr.WrapErrServiceNotReadyMsg("index field schema is not visible yet")
+	}
+	return kind == indexLogicalOnlyJSONFlat, nil
+}
+
+// CanCompleteOnCoordinator consults only local metadata. It never reserves a
+// worker slot for retiring an obsolete build.
+func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
+	return it.meta.indexMeta.isJSONFlatIndexByID(it.CollectionID, it.IndexID)
+}
+
+func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster session.Cluster) globalTask.CoordinatorResult {
+	flat, err := it.jsonFlatTarget(ctx)
+	if err != nil {
+		return globalTask.LocalRetry
+	}
+	if !flat {
+		return globalTask.LocalNeedsWorker
+	}
+	it.retireJSONFlatTask(ctx, cluster)
+	if it.GetTaskState() == taskcommon.None {
+		return globalTask.LocalCompleted
+	}
+	return globalTask.LocalRetry
+}
+
+// Cancel assigned work before removing the artifact-free pending record. Retry
+// failures with the original record so downgrade can allocate a fresh BuildID.
+func (it *indexBuildTask) retireJSONFlatTask(ctx context.Context, cluster session.Cluster) {
+	if it.NodeID != 0 {
+		if err := it.tryDropTaskOnWorker(cluster); err != nil {
+			return
+		}
+	}
+	if err := it.meta.indexMeta.retireJSONFlatTask(ctx, it.BuildID); err != nil {
+		log.Ctx(ctx).Warn("failed to retire JSON flat task, will retry", zap.Int64("buildID", it.BuildID), zap.Error(err))
+		return
+	}
+	it.SetState(indexpb.JobState_JobStateNone, indexparams.JSONFlatIndexDeprecationReason)
 }

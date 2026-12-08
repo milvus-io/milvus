@@ -41,7 +41,6 @@
 #include "common/type_c.h"
 #include "mmap/ChunkedColumnInterface.h"
 #include "index/Index.h"
-#include "index/JsonFlatIndex.h"
 #include "query/Plan.h"
 #include "pb/segcore.pb.h"
 #include "index/SkipIndex.h"

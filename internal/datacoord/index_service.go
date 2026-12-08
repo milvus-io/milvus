@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -217,7 +218,11 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 				zap.Int64("fieldID", req.GetFieldID()),
 				zap.String("indexName", req.GetIndexName()))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-			return merr.Success(), nil
+			status := merr.Success()
+			if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
+				status.Reason = indexparams.JSONFlatIndexDeprecationReason
+			}
+			return status, nil
 		}
 		log.Error("Check CanCreateIndex fail", zap.Error(err))
 		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
@@ -273,7 +278,11 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		zap.String("IndexName", index.IndexName), zap.Int64("fieldID", index.FieldID),
 		zap.Int64("IndexID", index.IndexID))
 	metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-	return merr.Success(), nil
+	status := merr.Success()
+	if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
+		status.Reason = indexparams.JSONFlatIndexDeprecationReason
+	}
+	return status, nil
 }
 
 func ValidateIndexParams(index *model.Index) error {
@@ -476,6 +485,31 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	return merr.Success(), nil
 }
 
+// ensureIndexSchema resolves only cold JSON-cast candidates. DataCoord reloads
+// collection schemas asynchronously; metadata consumers must not guess their
+// field type from ignored scalar-index extras.
+func (s *Server) ensureIndexSchema(ctx context.Context, collectionID UniqueID) error {
+	if s.meta.indexMeta.JSONFlatSchemaReady(collectionID) {
+		return nil
+	}
+	if s.handler == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+	}
+	collection, err := s.handler.GetCollection(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	if collection == nil || collection.Schema == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+	}
+	for _, index := range s.meta.indexMeta.GetIndexesForCollection(collectionID, "") {
+		if classifyIndex(collection.Schema, index) == indexUnknown {
+			return merr.WrapErrServiceNotReadyMsg("index field schema is not visible yet")
+		}
+	}
+	return nil
+}
+
 // GetIndexState gets the index state of the index name in the request from Proxy.
 // Deprecated
 func (s *Server) GetIndexState(ctx context.Context, req *indexpb.GetIndexStateRequest) (*indexpb.GetIndexStateResponse, error) {
@@ -490,6 +524,9 @@ func (s *Server) GetIndexState(ctx context.Context, req *indexpb.GetIndexStateRe
 		return &indexpb.GetIndexStateResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.GetIndexStateResponse{Status: merr.Status(err)}, nil
 	}
 
 	indexes := s.meta.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
@@ -542,6 +579,9 @@ func (s *Server) GetSegmentIndexState(ctx context.Context, req *indexpb.GetSegme
 		return &indexpb.GetSegmentIndexStateResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.GetSegmentIndexStateResponse{Status: merr.Status(err)}, nil
 	}
 
 	ret := &indexpb.GetSegmentIndexStateResponse{
@@ -645,6 +685,21 @@ func (s *Server) countIndexedRows(indexInfo *indexpb.IndexInfo, segments map[int
 // if realTime, calculate current statistics
 // if not realTime, which means get info of the prior `CreateIndex` action, skip segments created after index's create time
 func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, index *model.Index, segments map[int64]*indexStats, realTime bool, ts Timestamp) {
+	if s.meta != nil && s.meta.indexMeta != nil && s.meta.indexMeta.JSONFlatIndexFilter(index.CollectionID)(index) {
+		var totalRows int64
+		for _, segment := range segments {
+			if segment.state == commonpb.SegmentState_Flushed || segment.state == commonpb.SegmentState_Flushing {
+				totalRows += segment.numRows
+			}
+		}
+		indexInfo.TotalRows = totalRows
+		indexInfo.IndexedRows = totalRows
+		indexInfo.PendingIndexRows = 0
+		indexInfo.State = commonpb.IndexState_Finished
+		indexInfo.IndexStateFailReason = ""
+		return
+	}
+
 	var (
 		cntNone          = 0
 		cntUnissued      = 0
@@ -750,6 +805,9 @@ func (s *Server) GetIndexBuildProgress(ctx context.Context, req *indexpb.GetInde
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.GetIndexBuildProgressResponse{Status: merr.Status(err)}, nil
+	}
 
 	indexes := s.meta.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {
@@ -816,6 +874,9 @@ func (s *Server) DescribeIndex(ctx context.Context, req *indexpb.DescribeIndexRe
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.DescribeIndexResponse{Status: merr.Status(err)}, nil
+	}
 
 	indexes := s.meta.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {
@@ -871,6 +932,9 @@ func (s *Server) GetIndexStatistics(ctx context.Context, req *indexpb.GetIndexSt
 		return &indexpb.GetIndexStatisticsResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.GetIndexStatisticsResponse{Status: merr.Status(err)}, nil
 	}
 
 	indexes := s.meta.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
@@ -1034,6 +1098,10 @@ func (s *Server) GetIndexInfos(ctx context.Context, req *indexpb.GetIndexInfoReq
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.GetIndexInfoResponse{Status: merr.Status(err)}, nil
+	}
+
 	ret := &indexpb.GetIndexInfoResponse{
 		Status:      merr.Success(),
 		SegmentInfo: map[int64]*indexpb.SegmentInfo{},
@@ -1111,6 +1179,9 @@ func (s *Server) ListIndexes(ctx context.Context, req *indexpb.ListIndexesReques
 			Status: merr.Status(err),
 		}, nil
 	}
+	if err := s.ensureIndexSchema(ctx, req.GetCollectionID()); err != nil {
+		return &indexpb.ListIndexesResponse{Status: merr.Status(err)}, nil
+	}
 
 	var indexes []*model.Index
 	var version int64
@@ -1120,8 +1191,9 @@ func (s *Server) ListIndexes(ctx context.Context, req *indexpb.ListIndexesReques
 		if err != nil {
 			return &indexpb.ListIndexesResponse{Status: merr.Status(err)}, nil
 		}
+		indexes = s.meta.indexMeta.FilterPhysicalIndexes(req.GetCollectionID(), indexes)
 	} else {
-		indexes = s.meta.indexMeta.GetIndexesForCollection(req.GetCollectionID(), "")
+		indexes = s.meta.indexMeta.GetPhysicalIndexesForCollection(req.GetCollectionID())
 	}
 	return &indexpb.ListIndexesResponse{
 		Status:            merr.Success(),

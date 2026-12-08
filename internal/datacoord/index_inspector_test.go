@@ -113,59 +113,103 @@ func TestIndexInspector_inspect(t *testing.T) {
 }
 
 func TestIndexInspector_ReloadFromMeta(t *testing.T) {
-	ctx := context.Background()
-	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
-	alloc := allocator.NewMockAllocator(t)
-	handler := NewNMockHandler(t)
-	storage := mocks.NewChunkManager(t)
-	versionManager := newIndexEngineVersionManager()
-	catalog := mocks2.NewDataCoordCatalog(t)
+	for _, scenario := range []struct {
+		name              string
+		state             commonpb.IndexState
+		deletedRecord     bool
+		deletedDefinition bool
+		missingDefinition bool
+		wantRecovered     bool
+	}{
+		{name: "unissued", state: commonpb.IndexState_Unissued, wantRecovered: true},
+		{name: "retry", state: commonpb.IndexState_Retry, wantRecovered: true},
+		{name: "in progress", state: commonpb.IndexState_InProgress, wantRecovered: true},
+		{name: "finished", state: commonpb.IndexState_Finished},
+		{name: "failed", state: commonpb.IndexState_Failed},
+		{name: "deleted record", state: commonpb.IndexState_Unissued, deletedRecord: true},
+		{name: "deleted definition", state: commonpb.IndexState_Unissued, deletedDefinition: true},
+		{name: "missing definition", state: commonpb.IndexState_Unissued, missingDefinition: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			notifyChan := make(chan int64, 1)
+			scheduler := task.NewMockGlobalScheduler(t)
+			alloc := allocator.NewMockAllocator(t)
+			handler := NewNMockHandler(t)
+			storage := mocks.NewChunkManager(t)
+			versionManager := newIndexEngineVersionManager()
+			catalog := mocks2.NewDataCoordCatalog(t)
 
-	meta := &meta{
-		segments:    NewSegmentsInfo(),
-		collections: typeutil.NewConcurrentMap[UniqueID, *collectionInfo](),
-		indexMeta: &indexMeta{
-			keyLock:          lock.NewKeyLock[UniqueID](),
-			catalog:          catalog,
-			segmentBuildInfo: newSegmentIndexBuildInfo(),
-			indexes:          make(map[UniqueID]map[UniqueID]*model.Index),
-			segmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
-		},
+			meta := &meta{
+				segments:    NewSegmentsInfo(),
+				collections: typeutil.NewConcurrentMap[UniqueID, *collectionInfo](),
+				indexMeta: &indexMeta{
+					keyLock:          lock.NewKeyLock[UniqueID](),
+					catalog:          catalog,
+					segmentBuildInfo: newSegmentIndexBuildInfo(),
+					indexes:          make(map[UniqueID]map[UniqueID]*model.Index),
+					segmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+				},
+			}
+
+			inspector := newIndexInspector(ctx, notifyChan, meta, scheduler, alloc, handler, storage, versionManager)
+
+			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+
+			seg1 := &SegmentInfo{
+				SegmentInfo: &datapb.SegmentInfo{
+					ID:           1,
+					CollectionID: 2,
+					State:        commonpb.SegmentState_Flushed,
+				},
+			}
+			meta.segments.SetSegment(seg1.ID, seg1)
+
+			segIndex1 := &model.SegmentIndex{
+				CollectionID: seg1.CollectionID,
+				SegmentID:    seg1.ID,
+				IndexID:      3,
+				BuildID:      4,
+				NodeID:       20,
+				IndexState:   scenario.state,
+				IsDeleted:    scenario.deletedRecord,
+			}
+			assert.NoError(t, meta.indexMeta.AddSegmentIndex(ctx, segIndex1))
+
+			meta.indexMeta.indexes[2] = map[UniqueID]*model.Index{
+				3: {
+					CollectionID: 2,
+					FieldID:      100,
+					IndexID:      3,
+					IndexName:    indexName,
+				},
+			}
+
+			if scenario.missingDefinition {
+				delete(meta.indexMeta.indexes[2], 3)
+			} else {
+				meta.indexMeta.indexes[2][3].IsDeleted = scenario.deletedDefinition
+			}
+
+			if scenario.wantRecovered {
+				scheduler.EXPECT().Enqueue(mock.Anything).Run(func(value task.Task) {
+					recovered := value.(*indexBuildTask)
+					assert.Equal(t, segIndex1.CollectionID, recovered.CollectionID)
+					assert.Equal(t, segIndex1.PartitionID, recovered.PartitionID)
+					assert.Equal(t, segIndex1.SegmentID, recovered.SegmentID)
+					assert.Equal(t, segIndex1.IndexID, recovered.IndexID)
+					assert.Equal(t, segIndex1.BuildID, recovered.BuildID)
+					assert.Equal(t, segIndex1.NodeID, recovered.NodeID)
+					assert.Equal(t, segIndex1.IndexState, recovered.IndexState)
+					assert.Empty(t, recovered.IndexFileKeys)
+				}).Return().Once()
+			}
+			inspector.reloadFromMeta()
+			if !scenario.wantRecovered {
+				scheduler.AssertNotCalled(t, "Enqueue", mock.Anything)
+			}
+		})
 	}
-
-	inspector := newIndexInspector(ctx, notifyChan, meta, scheduler, alloc, handler, storage, versionManager)
-
-	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
-
-	seg1 := &SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:           1,
-			CollectionID: 2,
-			State:        commonpb.SegmentState_Flushed,
-		},
-	}
-	meta.segments.SetSegment(seg1.ID, seg1)
-
-	segIndex1 := &model.SegmentIndex{
-		SegmentID:  seg1.ID,
-		IndexID:    3,
-		BuildID:    4,
-		IndexState: commonpb.IndexState_Unissued,
-	}
-	meta.indexMeta.AddSegmentIndex(ctx, segIndex1)
-
-	meta.indexMeta.indexes[2] = map[UniqueID]*model.Index{
-		3: {
-			CollectionID: 2,
-			FieldID:      100,
-			IndexID:      3,
-			IndexName:    indexName,
-		},
-	}
-
-	scheduler.EXPECT().Enqueue(mock.Anything).Return()
-	inspector.reloadFromMeta()
 }
 
 func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {

@@ -306,6 +306,9 @@ func (loader *segmentLoader) Load(ctx context.Context,
 		loadInfo := info
 
 		for _, indexInfo := range loadInfo.IndexInfos {
+			if isJSONFlatIndex(indexInfo, collection.Schema()) {
+				continue
+			}
 			indexParams := funcutil.KeyValuePair2Map(indexInfo.IndexParams)
 
 			// some build params also exist in indexParams, which are useless during loading process
@@ -455,6 +458,26 @@ func (loader *segmentLoader) prepare(ctx context.Context, segmentType SegmentTyp
 	}
 
 	return infos
+}
+
+// withoutJSONFlatIndexes gives native loading and resource estimation a private
+// view. Retain the requested index IDs separately for coordinator acknowledgements.
+func withoutJSONFlatIndexes(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
+	for _, index := range info.GetIndexInfos() {
+		if !isJSONFlatIndex(index, schema) {
+			continue
+		}
+		filtered := typeutil.Clone(info)
+		filtered.IndexInfos = lo.Filter(filtered.IndexInfos, func(index *querypb.FieldIndexInfo, _ int) bool {
+			return !isJSONFlatIndex(index, schema)
+		})
+		return filtered
+	}
+	return info
+}
+
+func isJSONFlatIndex(index *querypb.FieldIndexInfo, schema *schemapb.CollectionSchema) bool {
+	return indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
 }
 
 func (loader *segmentLoader) unregister(segments ...*querypb.SegmentLoadInfo) {
@@ -879,6 +902,7 @@ func separateLoadInfoV2(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.Coll
 }
 
 func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment) (err error) {
+	loadInfo = withoutJSONFlatIndexes(loadInfo, segment.GetCollection().Schema())
 	// TODO: we should create a transaction-like api to load segment for segment interface,
 	// but not do many things in segment loader.
 	stateLockGuard, err := segment.StartLoadData()
@@ -1718,6 +1742,7 @@ func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadIn
 // TODO: the inevictable part is not correct, since we cannot know the final resource usage of interim index and default-value column before loading,
 // current they are ignored, but we should consider them in the future
 func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
+	loadInfo = withoutJSONFlatIndexes(loadInfo, schema)
 	options := loadresource.DefaultSegmentFinalEstimateOptions()
 	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
 	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
@@ -1753,6 +1778,7 @@ func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 //     which should be a subset of the segment inevictable part
 //   - when tiered eviction is disabled, the result is the max resource usage of both the segment evictable and inevictable part
 func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
+	loadInfo = withoutJSONFlatIndexes(loadInfo, schema)
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
 	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
@@ -1824,8 +1850,12 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfo)
 	defer loader.unregister(infos...)
 
+	var schema *schemapb.CollectionSchema
+	if collection := segment.GetCollection(); collection != nil {
+		schema = collection.Schema()
+	}
 	indexInfo := lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
-		info = typeutil.Clone(info)
+		info = typeutil.Clone(withoutJSONFlatIndexes(info, schema))
 		info.IndexInfos = lo.Filter(info.GetIndexInfos(), func(indexInfo *querypb.FieldIndexInfo, _ int) bool {
 			indexType, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.IndexTypeKey, indexInfo.GetIndexParams())
 			return !ok || !vecindexmgr.GetVecIndexMgrInstance().IsNoTrainIndex(indexType)
@@ -1872,7 +1902,11 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 		loader.notifyLoadFinish(loadInfo)
 	}
 
-	return loader.waitSegmentLoadDone(ctx, commonpb.SegmentState_SegmentStateNone, []int64{loadInfo.GetSegmentID()}, version)
+	if err := loader.waitSegmentLoadDone(ctx, commonpb.SegmentState_SegmentStateNone, []int64{loadInfo.GetSegmentID()}, version); err != nil {
+		return err
+	}
+	segment.acknowledgeJSONFlatIndexes(loadInfo.GetIndexInfos())
+	return nil
 }
 
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,

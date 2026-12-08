@@ -889,9 +889,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     std::optional<VectorPtr>
     ExecNgramMatch();
 
-    std::pair<std::string, std::string>
-    SplitAtFirstSlashDigit(std::string input);
-
  private:
     std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr> expr_;
     bool arg_inited_{false};

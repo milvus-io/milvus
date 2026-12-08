@@ -4523,8 +4523,7 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("nullable", [True, False])
     @pytest.mark.parametrize("null_expr_op", ["is null", "IS NULL", "is not null", "IS NOT NULL"])
-    @pytest.mark.parametrize("json_flat_index", [True, False])
-    def test_milvus_client_search_null_expr_json(self, nullable, null_expr_op, json_flat_index):
+    def test_milvus_client_search_null_expr_json(self, nullable, null_expr_op):
         """
         target: test search with null expression on json fields
         method: create connection, collection, insert and search
@@ -4544,32 +4543,18 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
         schema.add_field(nullable_field_name, DataType.JSON, nullable=nullable)
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(default_vector_field_name, metric_type="COSINE")
-        if json_flat_index:
-            index_params.add_index(
-                field_name=nullable_field_name,
-                index_name="json_index",
-                index_type="INVERTED",
-                params={"json_cast_type": "json", "json_path": f"{nullable_field_name}['a']['b']"},
-            )
-            index_params.add_index(
-                field_name=nullable_field_name,
-                index_name="json_index_1",
-                index_type="INVERTED",
-                params={"json_cast_type": "json", "json_path": f"{nullable_field_name}['a']['c']"},
-            )
-        else:
-            index_params.add_index(
-                field_name=nullable_field_name,
-                index_name="json_index",
-                index_type="INVERTED",
-                params={"json_cast_type": "double", "json_path": f"{nullable_field_name}['a']['b']"},
-            )
-            index_params.add_index(
-                field_name=nullable_field_name,
-                index_name="json_index_1",
-                index_type="INVERTED",
-                params={"json_cast_type": "varchar", "json_path": f"{nullable_field_name}['a']['c']"},
-            )
+        index_params.add_index(
+            field_name=nullable_field_name,
+            index_name="json_index",
+            index_type="INVERTED",
+            params={"json_cast_type": "double", "json_path": f"{nullable_field_name}['a']['b']"},
+        )
+        index_params.add_index(
+            field_name=nullable_field_name,
+            index_name="json_index_1",
+            index_type="INVERTED",
+            params={"json_cast_type": "varchar", "json_path": f"{nullable_field_name}['a']['c']"},
+        )
         self.create_collection(client, collection_name, dimension=dim, schema=schema, index_params=index_params)
         # 2. insert
         rng = np.random.default_rng(seed=19530)
@@ -4846,7 +4831,7 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
     def supported_varchar_scalar_index(self, request):
         yield request.param
 
-    @pytest.fixture(scope="function", params=["JSON", "VARCHAR", "double", "bool"])
+    @pytest.fixture(scope="function", params=["VARCHAR", "double", "bool"])
     def supported_json_cast_type(self, request):
         yield request.param
 
@@ -4890,8 +4875,6 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
         index_params.add_index(default_vector_field_name, index_type="FLAT", metric_type="COSINE")
         self.create_collection(client, collection_name, schema=schema, index_params=index_params)
         # 2. insert with different data distribution
-        # The 2.6 JSON flat index also matches array elements for scalar equality (#46460).
-        scalar_value = 7 if supported_json_cast_type == "JSON" else 1
         vectors = cf.gen_vectors(default_nb + 60, default_dim)
         rows = [
             {
@@ -4958,7 +4941,7 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
                 default_primary_key_field_name: i,
                 default_vector_field_name: vectors[i],
                 default_string_field_name: str(i),
-                json_field_name: {"a": scalar_value},
+                json_field_name: {"a": 1},
             }
             for i in range(default_nb + 50, default_nb + 60)
         ]
@@ -5090,7 +5073,7 @@ class TestMilvusClientSearchJsonPathIndex(TestMilvusClientV2Base):
                 "limit": default_limit,
             },
         )
-        expr = f"{json_field_name}['a'] == {scalar_value}"
+        expr = f"{json_field_name}['a'] == 1"
         insert_ids = [i for i in range(default_nb + 50, default_nb + 60)]
         self.search(
             client,
