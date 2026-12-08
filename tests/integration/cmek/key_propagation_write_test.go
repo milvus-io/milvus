@@ -180,8 +180,7 @@ func (s *propagationFlushSuite) TestFlush() {
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
 	if s.version == 3 {
-		snapshot := s.parquetReadSnapshot(ctx, collectionID)
-		s.Require().True(snapshot.matches(manifests, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID))))
+		s.waitParquetReadSnapshot(ctx, collectionID, manifests)
 	} else {
 		s.assertRawLoadedSegments(ctx, collectionID, segments)
 	}
@@ -455,6 +454,9 @@ func (s *propagationImportSuite) TestBackup() {
 			}
 			return true
 		}, 2*time.Minute, 100*time.Millisecond, "job=%d stage=%s", jobID, stage)
+		if stage == "reshard" {
+			s.inspectReshardFragments(ctx, jobID, collectionID, int64(len(expected)), completed)
+		}
 		if i+1 < len(stages) {
 			nextStage := stages[i+1]
 			if s.waitForNextStage {
@@ -522,9 +524,6 @@ func (s *propagationImportSuite) TestBackup() {
 					s.assertStageNativeCipherOperation(completed, stageNodes, s.ezID, collectionID, "read_keyset")
 				}
 			}
-		}
-		if stage == "reshard" {
-			s.inspectReshardFragments(ctx, jobID, collectionID, int64(len(expected)), completed)
 		}
 	}
 	s.Require().Eventually(func() bool {

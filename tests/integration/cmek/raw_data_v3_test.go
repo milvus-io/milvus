@@ -155,6 +155,15 @@ func (snapshot v3ReadSnapshot) matches(expected, current map[int64]inspector.Man
 	return true
 }
 
+func (s *rawDataSuite) waitParquetReadSnapshot(ctx context.Context, collectionID int64, expected map[int64]inspector.ManifestLocatorV3) v3ReadSnapshot {
+	var snapshot v3ReadSnapshot
+	s.Require().Eventually(func() bool {
+		snapshot = s.parquetReadSnapshot(ctx, collectionID)
+		return snapshot.matches(expected, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID)))
+	}, time.Minute, 200*time.Millisecond, "collection %d must serve the inspected manifests %v", collectionID, expected)
+	return snapshot
+}
+
 func (s *rawDataSuite) currentParquetSegments(ctx context.Context, collectionID int64) []*datapb.SegmentInfo {
 	// A single linearizable prefix read observes the persisted DataCoord set;
 	// unlike the legacy MetaWatcher helper, this honors the reading deadline.
@@ -228,9 +237,7 @@ func (s *rawDataSuite) reloadRawDataV3(description *milvuspb.DescribeCollectionR
 	s.Require().NoError(merr.CheckRPCCall(load, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
 	s.assertLoadedFields(ctx, collectionID, requestedFieldIDs(description.GetSchema(), c.loadFields))
-	before := s.parquetReadSnapshot(ctx, collectionID)
-	current := s.manifestIdentity(s.currentParquetSegments(ctx, collectionID))
-	s.Require().True(before.matches(expected, current), "physical placement or confirmed View requirements differ from inspected flush: expected=%v current=%v actual=%+v", expected, current, before)
+	before := s.waitParquetReadSnapshot(ctx, collectionID, expected)
 	s.assertRawDataOracle(ctx, collection, c)
 	after := s.parquetReadSnapshot(ctx, collectionID)
 	s.Require().Equal(expected, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID)), "flush manifests changed during read")

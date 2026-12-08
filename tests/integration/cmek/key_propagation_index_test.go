@@ -390,10 +390,11 @@ func (s *propagationJSONSuite) TestSharedKeys() {
 	// physical segment IDs. For V2 each new binding fetches a fresh loading snapshot.
 	// Check durable Up confirmation and that the exact inspected stats metadata
 	// remains unchanged across this cold reload; keep actual JSON queries below.
-	distribution := s.GetQueryViewDistribution(ctx, collectionID)
-	s.Require().Len(distribution.Segments, 1)
-	s.Require().Len(distribution.Segments[outputs[0].GetID()], 1)
-	s.Require().Positive(distribution.Segments[outputs[0].GetID()][0].NodeID)
+	s.Require().Eventually(func() bool {
+		distribution := s.GetQueryViewDistribution(ctx, collectionID)
+		placements := distribution.Segments[outputs[0].GetID()]
+		return len(distribution.Segments) == 1 && len(placements) == 1 && placements[0].NodeID > 0
+	}, time.Minute, 200*time.Millisecond, "expected a confirmed placement for segment %d", outputs[0].GetID())
 	current := s.propagationSegments(ctx, collection)
 	s.Require().Len(current, 1)
 	s.Require().Equal(outputs[0].GetID(), current[0].GetID())

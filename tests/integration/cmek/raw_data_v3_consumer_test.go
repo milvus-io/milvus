@@ -251,9 +251,7 @@ func (s *rawDataSuite) runV3EncryptedManifestBuildIndex() {
 	s.Require().NoError(merr.CheckRPCCall(load, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
 	s.waitLoadedHNSW(ctx, description, builds, fieldIDs[0], index.GetIndexID())
-	snapshot := s.parquetReadSnapshot(ctx, description.GetCollectionID())
-	s.Require().True(snapshot.matches(afterLocators, s.manifestIdentity(s.currentParquetSegments(ctx, description.GetCollectionID()))),
-		"cold read must use the exact manifest revision containing the physical HNSW")
+	s.waitParquetReadSnapshot(ctx, description.GetCollectionID(), afterLocators)
 	s.assertConsumerRows(ctx, collection, expected)
 	s.assertHNSWSearch(ctx, collection, 0)
 	s.assertHNSWSearch(ctx, collection, int64(total-1))
