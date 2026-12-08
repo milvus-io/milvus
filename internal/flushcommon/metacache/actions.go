@@ -18,7 +18,6 @@ package metacache
 
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -124,14 +123,6 @@ func WithLevel(level datapb.SegmentLevel) SegmentFilter {
 
 type SegmentAction func(info *SegmentInfo)
 
-func SegmentActions(actions ...SegmentAction) SegmentAction {
-	return func(info *SegmentInfo) {
-		for _, act := range actions {
-			act(info)
-		}
-	}
-}
-
 func UpdateBinlogs(binlogs []*datapb.FieldBinlog) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.binlogs = binlogs
@@ -165,14 +156,6 @@ func UpdateState(state commonpb.SegmentState) SegmentAction {
 func UpdateNumOfRows(numOfRows int64) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.flushedRows = numOfRows
-	}
-}
-
-func SetStartPositionIfNil(startPos *msgpb.MsgPosition) SegmentAction {
-	return func(info *SegmentInfo) {
-		if info.startPosition == nil {
-			info.startPosition = startPos
-		}
 	}
 }
 
@@ -213,14 +196,6 @@ func StartSyncing(batchSize int64) SegmentAction {
 	}
 }
 
-func AbortSyncing(batchSize int64) SegmentAction {
-	return func(info *SegmentInfo) {
-		info.syncingRows -= batchSize
-		info.bufferRows += batchSize
-		info.syncingTasks--
-	}
-}
-
 func FinishSyncing(batchSize int64) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.flushedRows += batchSize
@@ -244,18 +219,6 @@ func SetStartPosRecorded(flag bool) SegmentAction {
 func UpdateManifestPath(manifestPath string) SegmentAction {
 	return func(info *SegmentInfo) {
 		info.manifestPath = manifestPath
-	}
-}
-
-// SetFlushSourceMode records which subsystem owns the segment's payload at
-// flush time. The decision is sticky: once a non-Unknown mode is set, later
-// calls with a different mode are no-ops, so the source for a given segment
-// stays consistent across its lifetime.
-func SetFlushSourceMode(mode FlushSourceMode) SegmentAction {
-	return func(info *SegmentInfo) {
-		if info.flushSourceMode == FlushSourceUnknown {
-			info.flushSourceMode = mode
-		}
 	}
 }
 
