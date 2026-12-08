@@ -52,7 +52,14 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 	for i, task := range tasks {
 		setup.Go(func() error {
 			if task.targetID == -1 || task.worker == nil {
-				err := merr.WrapErrServiceInternalMsg("Query segments have no readable worker")
+				segIDs := task.req.GetSegmentIDs()
+				var err error
+				if task.targetID == -1 {
+					// Loading or target sync can make these segments readable again.
+					err = merr.WrapErrServiceUnavailableMsg("segments not ready for query: %v", segIDs[:min(len(segIDs), 10)])
+				} else {
+					err = merr.WrapErrServiceInternalMsg("segments not loaded in any worker: %v", segIDs[:min(len(segIDs), 10)])
+				}
 				cancel(err)
 				return err
 			}
