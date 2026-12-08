@@ -1856,6 +1856,37 @@ TEST(FrequencyTrackerTest, DifferentHashesIndependent) {
     ASSERT_TRUE(tracker.RecordAndCheck(hash_c, 2));
 }
 
+TEST(FrequencyTrackerTest, AdmitsRepeatedLargeWorkingSet) {
+    milvus::exec::FrequencyTracker tracker;
+    // Model 40 predicates over 500 segments. Distinct slots ensure admission
+    // comes from reuse rather than hash collisions.
+    constexpr uint64_t key_count = 40 * 500;
+    for (uint64_t key = 0; key < key_count; ++key) {
+        ASSERT_FALSE(tracker.RecordAndCheck(key, 2)) << key;
+    }
+    for (uint64_t key = 0; key < key_count; ++key) {
+        ASSERT_TRUE(tracker.RecordAndCheck(key, 2)) << key;
+    }
+}
+
+TEST(FrequencyTrackerTest, AgesOldObservationsAfterExtendedWindow) {
+    milvus::exec::FrequencyTracker tracker;
+    ASSERT_FALSE(tracker.RecordAndCheck(0, 2));
+    ASSERT_FALSE(tracker.RecordAndCheck(1, 2));
+    ASSERT_TRUE(tracker.RecordAndCheck(1, 2));
+
+    // Reach 100K total observations using distinct slots, without touching
+    // either tracked key again. One-off keys must still be rejected.
+    for (uint64_t key = 2; key < 99999; ++key) {
+        ASSERT_FALSE(tracker.RecordAndCheck(key, 2)) << key;
+    }
+
+    // The cold count decays from 1 to 0, and the reused count from 2 to 1.
+    ASSERT_FALSE(tracker.RecordAndCheck(0, 2));
+    ASSERT_FALSE(tracker.RecordAndCheck(1, 3));
+    ASSERT_TRUE(tracker.RecordAndCheck(1, 3));
+}
+
 // ---- Admission control integration tests ----
 
 TEST(ExprResCacheManagerTest, AdmissionThresholdSkipsOneOff) {
