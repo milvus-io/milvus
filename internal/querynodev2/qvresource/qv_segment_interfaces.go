@@ -41,8 +41,9 @@ type qvPKCandidateSegment interface {
 }
 
 type qvSegmentLoader interface {
+	PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error)
 	NewSegment(ctx context.Context, collection qnview.CollectionRuntime, info *querypb.SegmentLoadInfo) (qvLoadedSegment, error)
-	LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
+	LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
 	LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
 	LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
 	FinalizeLoad(segment qvLoadedSegment) error

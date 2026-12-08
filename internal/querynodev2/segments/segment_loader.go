@@ -75,9 +75,9 @@ type Loader interface {
 	// NOTE: make sure the ref count of the corresponding collection will never go down to 0 during this
 	Load(ctx context.Context, collectionID int64, segmentType SegmentType, version int64, segments ...*querypb.SegmentLoadInfo) ([]Segment, error)
 
-	// ReserveLoadResourceWithSchema reserves memory and storage for segment loading. The
+	// ReserveAncillaryLoadResourceWithSchema reserves Go companion costs, excluding native plans. The
 	// returned reservation must be released after the load attempt finishes.
-	ReserveLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)
+	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)
 
 	// LoadDeltaLogs load deltalog and write delta data into provided segment.
 	// it also executes resource protection logic in case of OOM.
@@ -88,8 +88,13 @@ type Loader interface {
 	LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error
 
 	// LoadSegment loads base sealed segment data and blocking index files into
-	// the provided segment without putting it into SegmentManager.
-	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error
+	// the provided segment without putting it into SegmentManager. The caller must
+	// release a non-nil reservation even on error, after joining companion work
+	// and destroying any failed segment.
+	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (LoadResourceReservation, error)
+
+	// PrepareReadState estimates and admits the exact private successor before executing it.
+	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error)
 
 	// LoadBloomFilterSet loads needed statslog for RemoteSegment.
 	LoadBloomFilterSet(ctx context.Context, collectionID int64, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
@@ -569,8 +574,16 @@ func (loader *segmentLoader) admitEstimatedLoad(ctx context.Context, usage *Reso
 	return result, err
 }
 
-func (loader *segmentLoader) ReserveLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	result, err := loader.requestResourceWithSchema(ctx, schema, infos...)
+func (loader *segmentLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
+	usage := &ResourceUsage{}
+	var maxSegmentSize uint64
+	for _, info := range infos {
+		extra := loadresource.EstimateAncillaryLoadingResource(schema, info)
+		total := addLoadResources(LoadResource{MemorySize: usage.MemorySize, DiskSize: usage.DiskSize}, LoadResource{MemorySize: extra.MemoryBytes, DiskSize: extra.DiskBytes})
+		usage.MemorySize, usage.DiskSize = total.MemorySize, total.DiskSize
+		maxSegmentSize = max(maxSegmentSize, extra.MemoryBytes)
+	}
+	result, err := loader.admitEstimatedLoad(ctx, usage, maxSegmentSize, infos...)
 	if err != nil {
 		return nil, err
 	}
@@ -1081,8 +1094,34 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 	return nil
 }
 
-func (loader *segmentLoader) LoadSegment(ctx context.Context, seg Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	return loader.loadSegmentWithPlan(ctx, seg, loadInfo, nil)
+func (loader *segmentLoader) LoadSegment(ctx context.Context,
+	seg Segment,
+	loadInfo *querypb.SegmentLoadInfo,
+) (LoadResourceReservation, error) {
+	local, ok := seg.(*LocalSegment)
+	if !ok || local.Type() != SegmentTypeSealed {
+		return nil, loader.loadSegmentWithPlan(ctx, seg, loadInfo, nil)
+	}
+	if err := local.PinIfNotReleased(); err != nil {
+		return nil, err
+	}
+	defer local.Unpin()
+	collection := local.GetCollection()
+	if collection == nil {
+		return nil, merr.WrapErrCollectionNotFound(local.Collection())
+	}
+	// NewSegment captured load info after PrepareSegmentLoadInfo injected local parameters.
+	schema, version := collection.SchemaAndSegcoreVersion()
+	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment, schema, version, loadInfo, true)
+	if err != nil {
+		return nil, err
+	}
+	defer plan.Close()
+	reservation, err := loader.admitNativePlan(ctx, schema, loadInfo, plan)
+	if err != nil {
+		return nil, err
+	}
+	return reservation.admission, loader.loadSegmentWithPlan(ctx, seg, loadInfo, plan)
 }
 
 func (loader *segmentLoader) loadSegmentWithPlan(ctx context.Context, seg Segment, loadInfo *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan) (err error) {
@@ -2198,4 +2237,33 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 		replay = func() error { return loader.loadDeltalogs(ctx, local, info) }
 	}
 	return local.reopenWithPlan(ctx, info, replay, plan)
+}
+
+// admitNativePlan excludes companion resources already reserved by the QV owner.
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan) (requestResourceResult, error) {
+	gpu, err := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
+	if err != nil {
+		return requestResourceResult{}, err
+	}
+	usage := &ResourceUsage{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes, MmapFieldCount: plan.NativeLoading.MmapFieldCount, FieldGpuMemorySize: gpu}
+	return loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
+}
+
+// PrepareReadState keeps native reservations until failed private state is destroyed.
+// The caller reserves Go companion work for the enclosing physical preparation.
+func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	var reservation requestResourceResult
+	defer func() { loader.releaseAdmission(reservation) }()
+	return segment.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
+		plan, err := segcore.PrepareReadStateLoadPlan(ctx, native, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+		if err != nil {
+			return err
+		}
+		defer plan.Close()
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan)
+		if err != nil {
+			return err
+		}
+		return plan.Execute(ctx)
+	})
 }

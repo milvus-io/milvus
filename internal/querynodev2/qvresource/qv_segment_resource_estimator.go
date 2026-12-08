@@ -10,7 +10,7 @@ import (
 )
 
 type qvSegmentResourceLoader interface {
-	ReserveLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
+	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
 }
 
 type queryViewSegmentResourceEstimator struct {
@@ -22,5 +22,5 @@ func newQueryViewSegmentResourceEstimator(loader qvSegmentResourceLoader) *query
 }
 
 func (e *queryViewSegmentResourceEstimator) Reserve(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.ResourceReservation, error) {
-	return e.loader.ReserveLoadResourceWithSchema(ctx, collection.Schema(), info)
+	return e.loader.ReserveAncillaryLoadResourceWithSchema(ctx, collection.Schema(), info)
 }

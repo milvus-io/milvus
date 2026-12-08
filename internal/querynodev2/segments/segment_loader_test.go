@@ -1384,7 +1384,11 @@ func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {
 				defer paths.UnPatch()
 			}
 			loader := &segmentLoader{cm: cm}
-			err = loader.LoadSegment(ctx, segment, info)
+			reservation, loadErr := loader.LoadSegment(ctx, segment, info)
+			err = loadErr
+			if reservation != nil {
+				defer reservation.Release()
+			}
 			wantReads := []string{"bf/100"}
 			if tc.failStage != "bf" && tc.failStage != "paths" {
 				wantReads = append(wantReads, "bm25/100")
