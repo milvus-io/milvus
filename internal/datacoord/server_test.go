@@ -1101,12 +1101,16 @@ func TestGetSegmentsByStates(t *testing.T) {
 			}
 			for _, ds := range tc.droppedSegments {
 				segInfo := &datapb.SegmentInfo{
-					ID:            ds,
-					CollectionID:  tc.collID,
-					PartitionID:   tc.partID,
-					InsertChannel: channelName + fmt.Sprint(tc.collID),
-					State:         commonpb.SegmentState_Dropped,
-					NumOfRows:     1024,
+					ID:             ds,
+					CollectionID:   tc.collID,
+					PartitionID:    tc.partID,
+					InsertChannel:  channelName + fmt.Sprint(tc.collID),
+					State:          commonpb.SegmentState_Dropped,
+					NumOfRows:      1024,
+					Level:          datapb.SegmentLevel_L1,
+					IsSorted:       true,
+					StorageVersion: 2,
+					CompactionFrom: []int64{20, 21},
 				}
 				assert.Nil(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(segInfo)))
 			}
@@ -1174,12 +1178,22 @@ func TestGetSegmentsByStates(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 			assert.NotEmpty(t, resp.GetSegments())
-			assert.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
 			for i, info := range resp.GetInfos() {
-				assert.Equal(t, resp.GetSegments()[i], info.GetID())
+				id := resp.GetSegments()[i]
+				seg := svr.meta.GetSegment(context.Background(), id)
+				require.NotNil(t, seg)
 				assert.Contains(t, states, info.GetState())
-				assert.EqualValues(t, 1, info.GetCollectionID())
-				assert.Equal(t, svr.meta.GetSegment(context.TODO(), info.GetID()).GetNumOfRows(), info.GetNumOfRows())
+				assert.Equal(t, id, info.GetSegmentID())
+				assert.Equal(t, seg.GetCollectionID(), info.GetCollectionID())
+				assert.Equal(t, seg.GetPartitionID(), info.GetPartitionID())
+				assert.Equal(t, seg.GetNumOfRows(), info.GetNumRows())
+				assert.Equal(t, seg.GetState(), info.GetState())
+				assert.EqualValues(t, seg.GetLevel(), info.GetLevel())
+				assert.Equal(t, seg.GetIsSorted(), info.GetIsSorted())
+				assert.Equal(t, seg.GetStorageVersion(), info.GetStorageVersion())
+				assert.Equal(t, seg.GetInsertChannel(), info.GetInsertChannel())
+				assert.Equal(t, seg.GetCompactionFrom(), info.GetCompactionFrom())
 			}
 		}
 	})

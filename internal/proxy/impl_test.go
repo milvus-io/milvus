@@ -2390,7 +2390,7 @@ func Test_GetCompactionPlansDatabaseHeaderRouting(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
+func Test_GetPersistentSegmentInfoFallbackFiltersChangedStates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2461,15 +2461,15 @@ func Test_GetPersistentSegmentInfoUsesInfosOfSelectedSegments(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
-		infos  []*datapb.SegmentInfo
+		infos  []*milvuspb.PersistentSegmentInfo
 		want   []int64
 	}{
-		{"default", nil, []*datapb.SegmentInfo{
-			{ID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 10, CompactionFrom: []int64{7, 8}},
-			{ID: 2, State: commonpb.SegmentState_Sealed, NumOfRows: 20},
+		{"default", nil, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 1, State: commonpb.SegmentState_Flushed, NumRows: 10, CompactionFrom: []int64{7, 8}},
+			{SegmentID: 2, State: commonpb.SegmentState_Sealed, NumRows: 20},
 		}, []int64{1, 2}},
-		{"dropped_history", []commonpb.SegmentState{commonpb.SegmentState_Dropped}, []*datapb.SegmentInfo{
-			{ID: 3, State: commonpb.SegmentState_Dropped, NumOfRows: 30},
+		{"dropped_history", []commonpb.SegmentState{commonpb.SegmentState_Dropped}, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 3, State: commonpb.SegmentState_Dropped, NumRows: 30},
 		}, []int64{3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2478,22 +2478,16 @@ func Test_GetPersistentSegmentInfoUsesInfosOfSelectedSegments(t *testing.T) {
 			// No GetSegmentInfo expectation: a lookup by ID after the selection
 			// fails the test. That lookup is what a concurrent drop used to break.
 			coord := mocks.NewMockMixCoordClient(t)
-			coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *datapb.GetSegmentsByStatesRequest, opts ...grpc.CallOption) (*datapb.GetSegmentsByStatesResponse, error) {
-				return &datapb.GetSegmentsByStatesResponse{Status: merr.Success(), Segments: tc.want, Infos: tc.infos}, nil
-			})
+			coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+				&datapb.GetSegmentsByStatesResponse{Status: merr.Success(), Segments: tc.want, Infos: tc.infos}, nil,
+			)
 			proxy := &Proxy{mixCoord: coord, metaCache: cache}
 			proxy.UpdateStateCode(commonpb.StateCode_Healthy)
 			resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
 				DbName: "db", CollectionName: "collection", States: tc.states,
 			})
 			require.NoError(t, merr.CheckRPCCall(resp, err))
-			require.Len(t, resp.GetInfos(), len(tc.infos))
-			for i, info := range resp.GetInfos() {
-				require.Equal(t, tc.want[i], info.GetSegmentID())
-				require.Equal(t, tc.infos[i].GetState(), info.GetState())
-				require.Equal(t, tc.infos[i].GetNumOfRows(), info.GetNumRows())
-				require.Equal(t, tc.infos[i].GetCompactionFrom(), info.GetCompactionFrom())
-			}
+			require.Equal(t, tc.infos, resp.GetInfos())
 		})
 	}
 }

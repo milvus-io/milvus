@@ -785,8 +785,8 @@ message GetSegmentsByStatesRequest {
 message GetSegmentsByStatesResponse {
   common.Status status = 1;
   repeated int64 segments = 2;
-  // One per ID in segments, in the same order.
-  repeated SegmentInfo infos = 3;
+  // One summary per ID in segments, in the same order.
+  repeated milvus.PersistentSegmentInfo infos = 3;
 }
 
 message GetFlushedSegmentsRequest {
