@@ -1719,6 +1719,41 @@ func TestComparePk(t *testing.T) {
 	assert.False(t, less)
 }
 
+func TestCompareSearchResultTieKey(t *testing.T) {
+	intData := func(pks []int64, elems []int32) *schemapb.SearchResultData {
+		d := &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+		}
+		if elems != nil {
+			d.ElementIndices = &schemapb.LongArray{Data: make([]int64, len(elems))}
+			for i, e := range elems {
+				d.ElementIndices.Data[i] = int64(e)
+			}
+		}
+		return d
+	}
+	// Smaller PK wins regardless of element index.
+	assert.True(t, CompareSearchResultTieKey(intData([]int64{1}, []int32{9}), 0, intData([]int64{2}, []int32{1}), 0))
+	assert.False(t, CompareSearchResultTieKey(intData([]int64{2}, []int32{1}), 0, intData([]int64{1}, []int32{9}), 0))
+	// Equal PK breaks ties by ElementIndex ascending.
+	assert.True(t, CompareSearchResultTieKey(intData([]int64{7}, []int32{1}), 0, intData([]int64{7}, []int32{3}), 0))
+	assert.False(t, CompareSearchResultTieKey(intData([]int64{7}, []int32{3}), 0, intData([]int64{7}, []int32{1}), 0))
+	assert.False(t, CompareSearchResultTieKey(intData([]int64{7}, []int32{2}), 0, intData([]int64{7}, []int32{2}), 0))
+	// Missing element indices preserve tie equality (false).
+	assert.False(t, CompareSearchResultTieKey(intData([]int64{7}, nil), 0, intData([]int64{7}, []int32{1}), 0))
+	// VarChar PKs also break equal-PK ties by ElementIndex.
+	strA := &schemapb.SearchResultData{
+		Ids:            &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a"}}}},
+		ElementIndices: &schemapb.LongArray{Data: []int64{2}},
+	}
+	strB := &schemapb.SearchResultData{
+		Ids:            &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a"}}}},
+		ElementIndices: &schemapb.LongArray{Data: []int64{5}},
+	}
+	assert.True(t, CompareSearchResultTieKey(strA, 0, strB, 0))
+	assert.False(t, CompareSearchResultTieKey(strB, 0, strA, 0))
+}
+
 func TestCalcColumnSize(t *testing.T) {
 	fieldValues := map[int64]any{
 		100: []int8{0, 1},
