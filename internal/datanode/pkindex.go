@@ -106,11 +106,11 @@ func (node *DataNode) pkindexCompactionNotReady() error {
 	return nil
 }
 
-func (node *DataNode) createPKIndexCompaction(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+func (node *DataNode) createPKIndexCompaction(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, slot int64, resource taskcommon.Resource) (*commonpb.Status, error) {
 	if err := node.pkindexCompactionNotReady(); err != nil {
 		return merr.Status(err), nil
 	}
-	if err := node.pkindexCompaction.Create(ctx, clusterID, req, resource); err != nil {
+	if err := node.pkindexCompaction.Create(ctx, clusterID, req, slot, resource); err != nil {
 		mlog.Warn(ctx, "pkindex compaction task rejected", mlog.FieldTaskID(req.GetTaskId()), mlog.Err(err))
 		return merr.Status(pkindex.ToMerr(err)), nil
 	}

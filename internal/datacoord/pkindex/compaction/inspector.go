@@ -148,13 +148,24 @@ type candidate struct {
 	dirtyAt time.Time
 }
 
+type dirtySnapshot struct {
+	target  manifest.Target
+	summary *summary
+}
+
 // inspect scores the changed vchannels and launches the best plans up to the
 // free capacity. A vchannel with a task stays marked and is scored again
 // after its task ends.
 func (i *Inspector) inspect(now time.Time) {
 	cfg := i.config()
 	i.mu.Lock()
-	cands := make([]candidate, 0, len(i.dirty))
+	free := cfg.MaxConcurrent - i.table.len()
+	if free <= 0 || len(i.dirty) == 0 {
+		i.mu.Unlock()
+		metrics.DataCoordPKIndexCompactionTaskNum.Set(float64(i.table.len()))
+		return
+	}
+	snaps := make([]dirtySnapshot, 0, len(i.dirty))
 	for target := range i.dirty {
 		if i.table.has(target) {
 			continue
@@ -165,16 +176,31 @@ func (i *Inspector) inspect(now time.Time) {
 			}
 			delete(i.cooldown, target)
 		}
-		s := i.summaries[target]
-		c, ok := evaluate(s.groups, cfg)
+		if s := i.summaries[target]; s != nil {
+			snaps = append(snaps, dirtySnapshot{target: target, summary: s})
+		}
+	}
+	i.mu.Unlock()
+
+	cands := make([]candidate, 0, len(snaps))
+	var clean []dirtySnapshot
+	for _, snap := range snaps {
+		c, ok := evaluate(snap.summary.groups, cfg)
 		if !ok {
-			delete(i.dirty, target)
+			clean = append(clean, snap)
 			continue
 		}
-		cands = append(cands, candidate{target: target, score: c.score, dirtyAt: s.dirtyAt})
+		cands = append(cands, candidate{target: snap.target, score: c.score, dirtyAt: snap.summary.dirtyAt})
 	}
-	free := cfg.MaxConcurrent - i.table.len()
-	i.mu.Unlock()
+	if len(clean) > 0 {
+		i.mu.Lock()
+		for _, snap := range clean {
+			if cur := i.summaries[snap.target]; cur != nil && cur.version == snap.summary.version {
+				delete(i.dirty, snap.target)
+			}
+		}
+		i.mu.Unlock()
+	}
 
 	sort.Slice(cands, func(a, b int) bool {
 		if cands[a].score != cands[b].score {

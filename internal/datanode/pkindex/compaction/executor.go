@@ -154,15 +154,20 @@ func (e *Executor) Close() {
 // errInvalidRequest marks a malformed compaction request.
 var errInvalidRequest = errors.New("invalid pkindex compaction request")
 
-// Create starts a task. A request for the same cluster and task ID replaces
-// the earlier attempt: the coordinator sent it again with new output IDs. It
-// returns an error marked pkindex.ErrUnavailable when the local disk has no
-// room for the task or the executor is closed, so that the scheduler tries
-// another node later; a malformed request returns an unmarked error.
-func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, resource taskcommon.Resource) error {
+// Create starts a task. A transport retry for the same cluster, task ID and
+// output ID range is idempotent and leaves the accepted attempt untouched. A
+// request with a different output ID range replaces the earlier attempt: the
+// coordinator dispatched it again with new output IDs. It returns an error
+// marked pkindex.ErrUnavailable when the local disk has no room for the task
+// or the executor is closed, so that the scheduler tries another node later; a
+// malformed request returns an unmarked error.
+func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, slot int64, resource taskcommon.Resource) error {
 	if len(req.GetInputs()) == 0 || req.GetOutputIdEnd() <= req.GetOutputIdBegin() || req.GetTargetFileSize() <= 0 || req.GetSstBasePath() == "" {
 		return errors.Wrapf(errInvalidRequest, "task %d: %d inputs, output ids [%d, %d), target file size %d, base path %q",
 			req.GetTaskId(), len(req.GetInputs()), req.GetOutputIdBegin(), req.GetOutputIdEnd(), req.GetTargetFileSize(), req.GetSstBasePath())
+	}
+	if slot <= 0 {
+		slot = e.cfg.TaskSlot
 	}
 	var inputBytes int64
 	for _, s := range req.GetInputs() {
@@ -175,6 +180,17 @@ func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.
 	key := taskKey{clusterID: clusterID, taskID: req.GetTaskId()}
 	e.taskLocks.Lock(key)
 	defer e.taskLocks.Unlock(key)
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return errors.Mark(errors.New("pkindex compaction executor is closed"), pkindex.ErrUnavailable)
+	}
+	if existing, ok := e.tasks[key]; ok && sameAttempt(existing.req, req) {
+		existing.lastQueried.Store(e.now().UnixNano())
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
 	if err := e.dropLocked(key); err != nil {
 		return err
 	}
@@ -182,7 +198,7 @@ func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.
 	// Encode the cluster identity without path separators. The output ID begin
 	// also keeps attempts of the same cluster/task apart.
 	dir := filepath.Join(e.cfg.LocalRoot, hex.EncodeToString([]byte(clusterID))+"-"+strconv.FormatInt(req.GetTaskId(), 10)+"-"+strconv.FormatInt(req.GetOutputIdBegin(), 10))
-	t := &task{key: key, resource: resource, req: req, dir: dir, cancel: cancel, done: make(chan struct{}), state: taskcommon.InProgress}
+	t := &task{key: key, slot: slot, resource: resource, req: req, dir: dir, cancel: cancel, done: make(chan struct{}), state: taskcommon.InProgress}
 	t.lastQueried.Store(e.now().UnixNano())
 	e.mu.Lock()
 	if e.closed {
@@ -351,9 +367,21 @@ func (e *Executor) Resource() taskcommon.Resource {
 	return used
 }
 
-// Slots is what the running tasks take from the node slots.
+// Slots is the sum of per-task slots held by running tasks.
 func (e *Executor) Slots() int64 {
-	return int64(e.running()) * e.cfg.TaskSlot
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var total int64
+	for _, t := range e.tasks {
+		if state, _, _ := t.getState(); state == taskcommon.InProgress {
+			total += t.slot
+		}
+	}
+	return total
+}
+
+func sameAttempt(a, b *pkindexpb.CompactionRequest) bool {
+	return a.GetOutputIdBegin() == b.GetOutputIdBegin() && a.GetOutputIdEnd() == b.GetOutputIdEnd()
 }
 
 func (e *Executor) running() int {

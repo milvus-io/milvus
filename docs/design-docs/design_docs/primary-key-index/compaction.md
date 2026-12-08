@@ -459,20 +459,25 @@ message CompactionResult {
   run at once. A value below 1 becomes 1. A waiting task is `InProgress` and
   holds a slot.
 - **Resources and slots.** `Executor.Resource` sums the supplied CPU/memory
-  prices of queued and running tasks for QuerySlot. `Executor.Slots` returns the `InProgress` tasks times
-  `dataCoord.slot.pkindexCompactionUsage`. A finished or failed task holds no
-  slot. `QuerySlot` subtracts this from the free slots of the node. The data
-  node and DataCoord both raise a slot value below 1 to 1.
+  prices of queued and running tasks for QuerySlot. `Executor.Slots` sums the
+  per-task `task_slot` forwarded in `CreateTask` properties across `InProgress`
+  tasks (falling back to local `dataCoord.slot.pkindexCompactionUsage` if a
+  request omits a positive slot). A finished or failed task holds no slot.
+  `QuerySlot` subtracts this from the free slots of the node. The data node and
+  DataCoord both raise a slot value below 1 to 1.
 - **Task identity.** Create, Query, Drop, reaping and shutdown use the pair
   `(clusterID, taskID)` from the worker protocol properties. Two clusters may
   use identical task and SST IDs without sharing task state or scratch files.
-  A request for an existing pair replaces its earlier attempt. The lock for
+  A transport retry for an existing pair carrying the same
+  `[output_id_begin, output_id_end)` range is idempotent: it refreshes the
+  task's last query time and leaves the accepted attempt untouched. A request
+  with a different output ID range replaces the earlier attempt. The lock for
   that pair serializes Create and Drop
   through cancellation, waiting for execution to exit, directory cleanup and
   replacement registration. Different cluster/task pairs proceed independently. The
   task-map lock is never held while waiting for execution. Cleanup failure
   keeps the old task and its disk reservation tracked for retry and prevents
-  replacement, including retries using the same output ID range.
+  replacement by a new attempt.
 - **Cancel.** A task that fails because a cancel stopped its context reports a
   retriable failure. A cancel is never the fault of the request. The download
   loop checks cancellation before each input, and file copying checks between
@@ -545,7 +550,7 @@ message CompactionResult {
 | Node lost during the commit backoff | Query returns `merr.ErrNodeNotFound` | New attempt with a new ID range. The outputs of the first attempt become orphans |
 | Coordinator restart | Task table is empty | Tasks in flight are forgotten and never committed. Outputs become orphans. The node deletes the tasks after `terminalTaskTTL` |
 | Zombie node (the coordinator moved the task, the old node still runs) | The coordinator queries only the current node. `stale` rejects a result outside the current range | The old attempt is never committed. The GC collects its outputs |
-| Data node without a storage address | `initPKIndexCompaction` builds no executor | The node does not run compaction. Its task RPCs answer not-ready |
+| Missing `StorageConfig` or storage initialization failure | `Query` reports `Failed`; missing config has `retriable` false, provider init errors follow remote-store classification | Missing config or permanent init error fails the task with vchannel cooldown; transient/timeout init error returns to dispatch with a new ID range |
 | Flush during the task | Not a failure | The commit succeeds, because a flush and a compaction commute |
 
 A failed task never deletes its outputs. The GC is the only delete path.
@@ -597,16 +602,6 @@ A failed task never deletes its outputs. The GC is the only delete path.
   merge rule caps bytes, not table count. File-open failures are logged and
   retried, so an unchanged FD limit can cause repeated failures. Sequential
   readers within a sorted run are follow-up work.
-- **Result size.** Query returns all output SST references in one response,
-  including each full min/max key. Keep `targetFileSize` in bytes (default
-  128 MiB), and provision supported merge sizes and PK lengths so the encoded
-  response fits both the DataNode server send limit and its DataCoord client's
-  receive limit (both default to 512 MiB). Smaller target files and longer
-  VARCHAR keys increase metadata size. There is no pagination or result-size
-  guard: an oversized response produces repeated query transport errors,
-  keeps refreshing the worker record's TTL, and retains the coordinator task
-  and disk reservation. Operators must correct the configuration/capacity and
-  retire the stuck attempt; waiting for another query alone does not recover it.
 - **Policy updates on quiet vchannels.** Threshold updates are read on the
   next evaluation; they do not mark all vchannels dirty. A quiet vchannel
   needs a newer manifest notification (for example, the next flush). A GC

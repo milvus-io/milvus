@@ -205,3 +205,45 @@ func TestStageFrozenFailureLeavesNoStagedList(t *testing.T) {
 	}
 	assert.Equal(t, int64(2000), total)
 }
+
+func TestStageFrozenObservesContextCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		// >1024 entries exercises the periodic cancellation check inside mergeGeneration.
+		{name: "mid_merge_loop", count: 2500},
+		// <1024 entries exercises the cancellation check right before publishing STAGED.
+		{name: "before_publish", count: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stageCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var nextID atomic.Int64
+			nextID.Store(1000)
+			e := newTestEngine(t, func(c *Config) {
+				c.AllocID = func(ctx context.Context) (int64, error) {
+					id := nextID.Add(1)
+					// Succeed once (so only one table ID is allocated), then cancel
+					// before the rest of the table rewrite / publish completes.
+					cancel()
+					return id, nil
+				}
+			})
+
+			muts := make([]Mutation, 0, tc.count)
+			for i := int64(0); i < int64(tc.count); i++ {
+				muts = append(muts, put(pk(i), i))
+			}
+			require.NoError(t, e.Write(context.Background(), muts))
+			gen, err := e.RotateIncrement(context.Background())
+			require.NoError(t, err)
+
+			_, err = e.StageFrozen(stageCtx, gen)
+			require.ErrorIs(t, err, context.Canceled)
+			_, statErr := os.Stat(filepath.Join(stagedDir(e.cfg.Dir, gen), stagedListName))
+			require.True(t, os.IsNotExist(statErr), "canceled staging must not publish STAGED")
+		})
+	}
+}

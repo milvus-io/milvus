@@ -24,6 +24,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -489,4 +490,94 @@ func TestOversizedReservationReleasesCapacityAndReplans(t *testing.T) {
 		require.Equal(t, taskcommon.InProgress, queued[1].GetTaskState())
 		require.Equal(t, int64(128<<20), queued[1].cfg.TargetFileSize)
 	})
+}
+
+func TestInspectorEvaluatesLockFreeAndPreservesNewerDirty(t *testing.T) {
+	cfg := testConfig()
+	sched := task.NewMockGlobalScheduler(t)
+	insp := newTestInspector(t, cfg, &fakeCommitter{}, sched)
+
+	// Two non-eligible vchannels: one receives a newer manifest during evaluate,
+	// the other stays at the snapshotted version and should be cleared.
+	mChanged := &pkindexpb.Manifest{CollectionId: 1, Vchannel: "v_changed", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(1, 0, 1)}}
+	mStable := &pkindexpb.Manifest{CollectionId: 1, Vchannel: "v_stable", Version: 1, SstBasePath: "base", Ssts: []*pkindexpb.SSTRef{ref(2, 0, 1)}}
+	insp.ManifestChanged(context.Background(), mChanged)
+	insp.ManifestChanged(context.Background(), mStable)
+
+	inEval := make(chan struct{})
+	releaseEval := make(chan struct{})
+	paused := false
+	var origEval func([]group, Config) (choice, bool)
+	patch := mockey.Mock(evaluate).To(func(gs []group, c Config) (choice, bool) {
+		if !paused {
+			paused = true
+			close(inEval)
+			<-releaseEval
+		}
+		return origEval(gs, c)
+	}).Origin(&origEval).Build()
+	defer patch.UnPatch()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		insp.inspect(time.Now())
+	}()
+
+	<-inEval
+	// ManifestChanged must not block while evaluate runs.
+	changedDone := make(chan struct{})
+	go func() {
+		defer close(changedDone)
+		insp.ManifestChanged(context.Background(), &pkindexpb.Manifest{
+			CollectionId: 1, Vchannel: "v_changed", Version: 2, SstBasePath: "base",
+			Ssts: []*pkindexpb.SSTRef{ref(3, 0, 1), ref(1, 0, 1)},
+		})
+	}()
+	select {
+	case <-changedDone:
+	case <-time.After(time.Second):
+		close(releaseEval)
+		t.Fatal("ManifestChanged blocked while Inspector.inspect was evaluating")
+	}
+
+	close(releaseEval)
+	<-done
+
+	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v_changed"}, "newer manifest version must stay dirty")
+	require.NotContains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v_stable"}, "unchanged non-eligible vchannel must be cleared")
+}
+
+func TestInspectorShortCircuitsWhenAtMaxConcurrent(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxConcurrent = 1
+	sched := task.NewMockGlobalScheduler(t)
+	m1 := fourL0()
+	m1.Vchannel = "v1"
+	m2 := fourL0()
+	m2.Vchannel = "v2"
+	committer := &fakeCommitter{byTarget: map[manifest.Target]*pkindexpb.Manifest{
+		{CollectionID: 1, VChannel: "v1"}: m1,
+		{CollectionID: 1, VChannel: "v2"}: m2,
+	}}
+	insp := newTestInspector(t, cfg, committer, sched)
+	sched.EXPECT().Enqueue(mock.Anything).Once()
+
+	insp.ManifestChanged(context.Background(), m1)
+	insp.inspect(time.Now())
+	require.Equal(t, 1, insp.table.len())
+
+	// At MaxConcurrent, inspect must short-circuit without calling evaluate.
+	evalCalls := 0
+	var origEval func([]group, Config) (choice, bool)
+	patch := mockey.Mock(evaluate).To(func(gs []group, c Config) (choice, bool) {
+		evalCalls++
+		return origEval(gs, c)
+	}).Origin(&origEval).Build()
+	defer patch.UnPatch()
+
+	insp.ManifestChanged(context.Background(), m2)
+	insp.inspect(time.Now())
+	require.Zero(t, evalCalls, "inspect must skip evaluation when free capacity is zero")
+	require.Contains(t, insp.dirty, manifest.Target{CollectionID: 1, VChannel: "v2"})
 }

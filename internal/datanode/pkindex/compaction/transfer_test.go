@@ -101,7 +101,7 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 			defer e.Close()
 			shortenTransferTimeout(e, 250*time.Millisecond)
 			req := &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-			require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 1024}))
+			require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 1024}))
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
@@ -130,7 +130,7 @@ func TestExecutorStalledTransferTimesOut(t *testing.T) {
 			stall.Store(false)
 			req = proto.Clone(req).(*pkindexpb.CompactionRequest)
 			req.OutputIdBegin, req.OutputIdEnd = 200, 210
-			require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
+			require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{}))
 			result = waitState(t, e, 1, taskcommon.Finished)
 			require.Len(t, result.GetOutputs(), 1)
 			require.EqualValues(t, 200, result.GetOutputs()[0].GetId())
@@ -147,6 +147,6 @@ func TestExecutorTransferTimeoutClassifiesContextError(t *testing.T) {
 	shortenTransferTimeout(e, 20*time.Millisecond)
 	require.NoError(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{
 		TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
-	}, taskcommon.Resource{}))
+	}, 0, taskcommon.Resource{}))
 	require.True(t, waitState(t, e, 1, taskcommon.Failed).GetRetriable())
 }

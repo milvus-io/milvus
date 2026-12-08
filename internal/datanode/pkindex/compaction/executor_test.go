@@ -113,7 +113,7 @@ func TestExecutorRunsACompaction(t *testing.T) {
 		TaskId: 7, CollectionId: 1, Vchannel: "v", SstBasePath: base,
 		Inputs: []*pkindexpb.SSTRef{newer, older}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
 	}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	require.EqualValues(t, 4, e.Slots())
 
 	result := waitState(t, e, 7, taskcommon.Finished)
@@ -188,7 +188,7 @@ func TestExecutorMergeFailureCancelsUploadsAndPreservesCause(t *testing.T) {
 	require.NoError(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{
 		TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in},
 		OutputIdBegin: 100, OutputIdEnd: 102, TargetFileSize: 1,
-	}, taskcommon.Resource{}))
+	}, 0, taskcommon.Resource{}))
 	require.Eventually(t, func() bool {
 		state, _, _, _ := e.Query("test", 1)
 		return state == taskcommon.Failed
@@ -230,7 +230,7 @@ func TestExecutorScratchRootPreservesImportStaging(t *testing.T) {
 	err = e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{
 		TaskId: 1, Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SstBasePath: "b",
 		OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
-	}, taskcommon.Resource{})
+	}, 0, taskcommon.Resource{})
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
 	for _, path := range []string{staging, otherCache} {
 		got, err := os.ReadFile(path)
@@ -273,7 +273,7 @@ func TestExecutorScratchSurvivesQueryNodeCleanup(t *testing.T) {
 	require.NoError(t, err)
 	defer e.Close()
 	req := &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{}))
 	select {
 	case <-store.downloaded:
 	case <-time.After(5 * time.Second):
@@ -288,7 +288,7 @@ func TestExecutorScratchSurvivesQueryNodeCleanup(t *testing.T) {
 	e.newStore = fixedStore(store.dirStore)
 	req = proto.Clone(req).(*pkindexpb.CompactionRequest)
 	req.TaskId, req.OutputIdBegin, req.OutputIdEnd = 2, 200, 210
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{}))
 	waitState(t, e, 2, taskcommon.Finished)
 }
 
@@ -298,7 +298,7 @@ func TestExecutorFailsOnMissingInput(t *testing.T) {
 		TaskId: 8, SstBasePath: "sst/1/v", SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
 		Inputs: []*pkindexpb.SSTRef{{Id: 55, Size: 10}},
 	}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	result := waitState(t, e, 8, taskcommon.Failed)
 	_, reason, _, _ := e.Query("test", 8)
 	require.Contains(t, reason, "55")
@@ -319,7 +319,7 @@ func TestExecutorRetriesOnIOFailure(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.newStore = fixedStore(ioFailStore{})
 	req := &pkindexpb.CompactionRequest{TaskId: 14, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SortedRunId: 9, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	result := waitState(t, e, 14, taskcommon.Failed)
 	require.True(t, result.GetRetriable()) // another node may read it
 }
@@ -345,7 +345,7 @@ func TestExecutorFailsOnUploadFailureMidRun(t *testing.T) {
 	e.newStore = fixedStore(&failingUploadStore{dirStore: store, failAt: 2})
 	// A target of one byte cuts a table after every entry.
 	req := &pkindexpb.CompactionRequest{TaskId: 15, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	result := waitState(t, e, 15, taskcommon.Failed)
 	require.True(t, result.GetRetriable())
 	require.Empty(t, result.GetOutputs())
@@ -374,7 +374,7 @@ func TestExecutorDropDuringUploadReturnsPromptly(t *testing.T) {
 	bs := blockingUploadStore{dirStore: store, started: make(chan struct{}, 1)}
 	e.newStore = fixedStore(bs)
 	req := &pkindexpb.CompactionRequest{TaskId: 16, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	select {
 	case <-bs.started:
 	case <-time.After(5 * time.Second):
@@ -394,7 +394,7 @@ func TestExecutorCloseMarksARunningTaskRetriable(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.newStore = fixedStore(blockingStore{release: make(chan struct{})})
 	req := &pkindexpb.CompactionRequest{TaskId: 17, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SortedRunId: 9, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	e.mu.Lock()
 	tk := e.tasks[taskKey{"test", 17}]
 	e.mu.Unlock()
@@ -409,7 +409,7 @@ func TestExecutorCreateAfterCloseFails(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.Close()
 	req := &pkindexpb.CompactionRequest{TaskId: 18, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SortedRunId: 9, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
-	err := e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20})
+	err := e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20})
 	require.Error(t, err)
 	require.True(t, retriable(err))
 	_, _, _, ok := e.Query("test", 18)
@@ -422,7 +422,7 @@ func TestExecutorCreateDoesNotBlockWhenWorkersAreBusy(t *testing.T) {
 	for id := int64(20); id < 23; id++ {
 		req := &pkindexpb.CompactionRequest{TaskId: id, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SortedRunId: 9, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
 		start := time.Now()
-		require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+		require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 		require.Less(t, time.Since(start), time.Second)
 	}
 	state, _, _, ok := e.Query("test", 22)
@@ -437,17 +437,17 @@ func TestExecutorFailsOnWrongSize(t *testing.T) {
 	in := uploadInput(t, store, base, 1, "a", "a")
 	in.Size++ // the manifest says the table is bigger than the object
 	req := &pkindexpb.CompactionRequest{TaskId: 11, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	result := waitState(t, e, 11, taskcommon.Failed)
 	require.False(t, result.GetRetriable()) // ErrCorrupted: permanent
 }
 
 func TestExecutorRejectsBadRequests(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
-	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}, taskcommon.Resource{}), errInvalidRequest)                                       // no inputs
-	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 2, OutputIdEnd: 2, TargetFileSize: 1}, taskcommon.Resource{}), errInvalidRequest) // empty range
-	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 1, OutputIdEnd: 2}, taskcommon.Resource{}), errInvalidRequest)                    // no target size
-	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}, taskcommon.Resource{}), errInvalidRequest)                   // no base path
+	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}, 0, taskcommon.Resource{}), errInvalidRequest)                                       // no inputs
+	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 2, OutputIdEnd: 2, TargetFileSize: 1}, 0, taskcommon.Resource{}), errInvalidRequest) // empty range
+	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 1, OutputIdEnd: 2}, 0, taskcommon.Resource{}), errInvalidRequest)                    // no target size
+	require.ErrorIs(t, e.Create(context.Background(), "test", &pkindexpb.CompactionRequest{TaskId: 1, Inputs: []*pkindexpb.SSTRef{{Id: 1}}, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}, 0, taskcommon.Resource{}), errInvalidRequest)                   // no base path
 	_, _, _, ok := e.Query("test", 1)
 	require.False(t, ok)
 }
@@ -456,11 +456,11 @@ func TestExecutorRejectsWhenDiskIsFull(t *testing.T) {
 	e, _ := testExecutor(t, time.Hour)
 	e.freeDisk = func(string) (uint64, error) { return 100, nil }
 	req := &pkindexpb.CompactionRequest{TaskId: 12, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 60}}, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
-	err := e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20})
+	err := e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20})
 	require.Error(t, err)
 	require.True(t, retriable(err))
 	e.freeDisk = func(string) (uint64, error) { return 1000, nil }
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	waitState(t, e, 12, taskcommon.Failed) // the input does not exist; only the admission mattered here
 }
 
@@ -470,7 +470,7 @@ func TestExecutorReapsTerminalTasks(t *testing.T) {
 	base := "sst/1/v"
 	in := uploadInput(t, store, base, 1, "a", "a")
 	req := &pkindexpb.CompactionRequest{TaskId: 9, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	waitState(t, e, 9, taskcommon.Finished)
 	// Query refreshes the TTL, so look at the task table without it.
 	dir := filepath.Join(e.cfg.LocalRoot, "74657374-9-100")
@@ -489,11 +489,11 @@ func TestExecutorReplacesARepeatedTask(t *testing.T) {
 	base := "sst/1/v"
 	in := uploadInput(t, store, base, 1, "a", "a")
 	req := &pkindexpb.CompactionRequest{TaskId: 10, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	waitState(t, e, 10, taskcommon.Finished)
 	again := proto.Clone(req).(*pkindexpb.CompactionRequest)
 	again.OutputIdBegin, again.OutputIdEnd = 200, 210
-	require.NoError(t, e.Create(context.Background(), "test", again, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", again, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	result := waitState(t, e, 10, taskcommon.Finished)
 	require.EqualValues(t, 200, result.GetOutputs()[0].GetId())
 }
@@ -503,7 +503,7 @@ func TestExecutorDropCancelsARunningTask(t *testing.T) {
 	blocked := make(chan struct{})
 	e.newStore = fixedStore(blockingStore{release: blocked})
 	req := &pkindexpb.CompactionRequest{TaskId: 13, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}}, SortedRunId: 9, OutputIdBegin: 1, OutputIdEnd: 2, TargetFileSize: 1}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	require.EqualValues(t, 4, e.Slots())
 	done := make(chan struct{})
 	go func() { e.Drop("test", 13); close(done) }()
@@ -541,7 +541,7 @@ func TestExecutorWipesLocalRootBeforeFirstTask(t *testing.T) {
 
 	in := uploadInput(t, store, "b", 1, "a", "a")
 	req := &pkindexpb.CompactionRequest{TaskId: 1, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	_, err = os.Stat(filepath.Join(root, "42"))
 	require.True(t, os.IsNotExist(err))
 	waitState(t, e, 1, taskcommon.Finished)
@@ -561,9 +561,9 @@ func TestExecutorRetriesPreparingAnUnwritableRoot(t *testing.T) {
 
 	in := uploadInput(t, store, "b", 1, "a", "a")
 	req := &pkindexpb.CompactionRequest{TaskId: 2, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{in}, SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20}
-	require.Error(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.Error(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	require.NoError(t, os.Chmod(parent, 0o755))
-	require.NoError(t, e.Create(context.Background(), "test", req, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
 	waitState(t, e, 2, taskcommon.Finished)
 }
 
@@ -594,7 +594,7 @@ func TestExecutorBooksResourceUntilCanceledExecutionExits(t *testing.T) {
 		TaskId: 30, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}},
 		SortedRunId: 31, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 128 << 20,
 	}
-	require.NoError(t, e.Create(context.Background(), "test", req, price))
+	require.NoError(t, e.Create(context.Background(), "test", req, 0, price))
 	select {
 	case <-store.entered:
 	case <-time.After(5 * time.Second):
@@ -617,6 +617,92 @@ func TestExecutorBooksResourceUntilCanceledExecutionExits(t *testing.T) {
 		t.Fatal("Drop did not finish")
 	}
 	require.True(t, e.Resource().IsZero())
+}
+
+func TestExecutorCreateIsIdempotentForSameAttempt(t *testing.T) {
+	t.Run("in-flight", func(t *testing.T) {
+		e, _ := testExecutor(t, time.Hour)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		var starts atomic.Int32
+		e.newStore = func(context.Context, *indexpb.StorageConfig) (Store, error) {
+			if starts.Add(1) == 1 {
+				close(entered)
+			}
+			return blockingStore{release: release}, nil
+		}
+		req := &pkindexpb.CompactionRequest{
+			TaskId: 40, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 10}},
+			SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
+		}
+		require.NoError(t, e.Create(context.Background(), "test", req, 3, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+		<-entered
+		e.mu.Lock()
+		firstTask := e.tasks[taskKey{"test", 40}]
+		reservedBefore := e.diskReserved
+		e.mu.Unlock()
+
+		// Transport retry with the exact same output ID range must not cancel or restart.
+		retryReq := proto.Clone(req).(*pkindexpb.CompactionRequest)
+		require.NoError(t, e.Create(context.Background(), "test", retryReq, 3, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+		e.mu.Lock()
+		afterTask := e.tasks[taskKey{"test", 40}]
+		reservedAfter := e.diskReserved
+		e.mu.Unlock()
+		require.Same(t, firstTask, afterTask)
+		require.Equal(t, reservedBefore, reservedAfter)
+		require.EqualValues(t, 1, starts.Load())
+		require.EqualValues(t, 3, e.Slots())
+	})
+
+	t.Run("finished", func(t *testing.T) {
+		e, store := testExecutor(t, time.Hour)
+		var runs atomic.Int32
+		origFactory := e.newStore
+		e.newStore = func(ctx context.Context, cfg *indexpb.StorageConfig) (Store, error) {
+			runs.Add(1)
+			return origFactory(ctx, cfg)
+		}
+		base := "sst/1/v"
+		in := uploadInput(t, store, base, 1, "a", "a")
+		req := &pkindexpb.CompactionRequest{
+			TaskId: 41, SstBasePath: base, Inputs: []*pkindexpb.SSTRef{in},
+			SortedRunId: 9, OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20,
+		}
+		require.NoError(t, e.Create(context.Background(), "test", req, 4, taskcommon.Resource{}))
+		firstRes := waitState(t, e, 41, taskcommon.Finished)
+		require.Len(t, firstRes.GetOutputs(), 1)
+
+		// Transport retry after completion keeps the cached Finished result.
+		require.NoError(t, e.Create(context.Background(), "test", proto.Clone(req).(*pkindexpb.CompactionRequest), 4, taskcommon.Resource{}))
+		state, _, res, ok := e.Query("test", 41)
+		require.True(t, ok)
+		require.Equal(t, taskcommon.Finished, state)
+		require.Equal(t, firstRes.GetOutputs()[0].GetId(), res.GetOutputs()[0].GetId())
+		require.EqualValues(t, 1, runs.Load())
+	})
+}
+
+func TestExecutorSlotsSumsPerTaskSlot(t *testing.T) {
+	e, _ := testExecutor(t, time.Hour) // cfg.TaskSlot == 4
+	release := make(chan struct{})
+	defer close(release)
+	e.newStore = fixedStore(blockingStore{release: release})
+
+	mkReq := func(id int64) *pkindexpb.CompactionRequest {
+		return &pkindexpb.CompactionRequest{
+			TaskId: id, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{{Id: 1, Size: 1}},
+			SortedRunId: 9, OutputIdBegin: id * 10, OutputIdEnd: id*10 + 5, TargetFileSize: 1,
+		}
+	}
+	require.NoError(t, e.Create(context.Background(), "cluster-a", mkReq(1), 2, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "cluster-b", mkReq(2), 7, taskcommon.Resource{}))
+	require.NoError(t, e.Create(context.Background(), "cluster-c", mkReq(3), 0, taskcommon.Resource{})) // falls back to cfg.TaskSlot (4)
+	require.EqualValues(t, 2+7+4, e.Slots())
+
+	e.Drop("cluster-b", 2)
+	require.EqualValues(t, 2+4, e.Slots())
 }
 
 func fixedStore(store Store) StoreFactory {

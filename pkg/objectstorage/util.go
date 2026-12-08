@@ -3,6 +3,7 @@ package objectstorage
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -105,16 +106,6 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		}
 	}
 
-	// We must set the cert path by os environment variable "SSL_CERT_FILE",
-	// because the minio.DefaultTransport() need this path to read the file content,
-	// we shouldn't read this file by ourself.
-	if c.UseSSL && len(c.SslCACert) > 0 {
-		err := os.Setenv("SSL_CERT_FILE", c.SslCACert)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	minioOpts := &minio.Options{
 		BucketLookup: bucketLookupType,
 		Creds:        creds,
@@ -122,16 +113,39 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		Region:       c.Region,
 	}
 
-	if c.UseSSL && c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
+	if c.UseSSL && (len(c.SslCACert) > 0 || (c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default")) {
 		tr, err := minio.DefaultTransport(true)
 		if err != nil {
 			return nil, err
 		}
-		minVer, err := parseTLSMinVersion(c.SslTLSMinVersion)
-		if err != nil {
-			return nil, err
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{}
 		}
-		tr.TLSClientConfig.MinVersion = minVer
+		if len(c.SslCACert) > 0 {
+			caPEM, err := os.ReadFile(c.SslCACert)
+			if err != nil {
+				return nil, err
+			}
+			var rootCAs *x509.CertPool
+			if tr.TLSClientConfig.RootCAs != nil {
+				rootCAs = tr.TLSClientConfig.RootCAs.Clone()
+			} else if sysPool, sysErr := x509.SystemCertPool(); sysErr == nil && sysPool != nil {
+				rootCAs = sysPool
+			} else {
+				rootCAs = x509.NewCertPool()
+			}
+			if !rootCAs.AppendCertsFromPEM(caPEM) {
+				return nil, merr.WrapErrParameterInvalidMsg("failed to parse SSL CA certificate from %s", c.SslCACert)
+			}
+			tr.TLSClientConfig.RootCAs = rootCAs
+		}
+		if c.SslTLSMinVersion != "" && c.SslTLSMinVersion != "default" {
+			minVer, err := parseTLSMinVersion(c.SslTLSMinVersion)
+			if err != nil {
+				return nil, err
+			}
+			tr.TLSClientConfig.MinVersion = minVer
+		}
 		minioOpts.Transport = tr
 	}
 

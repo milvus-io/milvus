@@ -1060,7 +1060,13 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err != nil {
 			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
 		}
-		return node.createPKIndexCompaction(ctx, clusterID, req, resource)
+		var slot int64
+		if parsed, slotErr := properties.GetTaskSlot(); slotErr == nil {
+			slot = parsed
+		} else if _, hasSlot := properties[taskcommon.SlotKey]; hasSlot {
+			return merr.Status(merr.WrapErrServiceInternalErr(slotErr, "invalid pkindex compaction task slot")), nil
+		}
+		return node.createPKIndexCompaction(ctx, clusterID, req, slot, resource)
 
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,

@@ -63,6 +63,9 @@ var stagedTableTargetBytes uint64 = 128 << 20
 // attempt was interrupted; its IDs were never handed out, so step 1 discards
 // it and the whole staging runs again under new IDs.
 func (e *Engine) stage(ctx context.Context, g *generation) ([]sst.ID, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// an earlier attempt may have written some tables before failing; their
 	// IDs were never reported to anyone, so the whole attempt is discarded
 	if err := os.RemoveAll(g.stagedDir); err != nil {
@@ -79,6 +82,9 @@ func (e *Engine) stage(ctx context.Context, g *generation) ([]sst.ID, error) {
 	}
 	ids, err := e.mergeGeneration(ctx, g)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	// the renames must be durable before STAGED marks them complete, or a
@@ -110,7 +116,14 @@ func (e *Engine) mergeGeneration(ctx context.Context, g *generation) (ids []sst.
 			ids, err = nil, sst.MarkPebbleErr(errors.Wrapf(cerr, "iterate generation %s", g.dir))
 		}
 	}()
+	var read uint64
 	for valid := it.First(); valid; valid = it.Next() {
+		if read&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		read++
 		value, verr := it.ValueAndErr()
 		if verr != nil {
 			return nil, sst.MarkPebbleErr(errors.Wrapf(verr, "read generation %s", g.dir))

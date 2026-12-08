@@ -35,6 +35,7 @@ import (
 // task is one compaction on this node, from Create until Drop or the TTL.
 type task struct {
 	key       taskKey
+	slot      int64               // the task slot forwarded by the coordinator
 	resource  taskcommon.Resource // the price selected by the coordinator
 	diskBytes uint64              // reservation held until the task directory is removed
 	req       *pkindexpb.CompactionRequest

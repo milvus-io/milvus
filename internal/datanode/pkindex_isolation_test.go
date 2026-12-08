@@ -18,6 +18,7 @@ package datanode
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -256,4 +259,208 @@ func TestPKIndexCompactionTaskInitializationsCancelIndependently(t *testing.T) {
 	require.NoError(t, contexts["b"].Err(), "dropping one task must not cancel another task's initialization")
 	node.closePKIndexCompaction()
 	require.ErrorIs(t, contexts["b"].Err(), context.Canceled)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestPKIndexCompactionAzureExplicitCredentialsOverrideEnvConnectionString(t *testing.T) {
+	var mu sync.Mutex
+	// Keyed by "<host><path>" so two accounts can share identical container,
+	// key name, and SST size while remaining completely isolated.
+	objects := map[string][]byte{}
+	blocks := map[string][]byte{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("restype") == "container" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		key := r.Host + r.URL.Path
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			body, ok := objects[key]
+			if !ok {
+				w.Header().Set("x-ms-error-code", "BlobNotFound")
+				http.Error(w, "missing object", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(body)
+			}
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch r.URL.Query().Get("comp") {
+			case "block":
+				blocks[key+"/"+r.URL.Query().Get("blockid")] = body
+			case "blocklist":
+				var list struct {
+					Latest []string `xml:"Latest"`
+				}
+				if err := xml.Unmarshal(body, &list); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				var content []byte
+				for _, id := range list.Latest {
+					content = append(content, blocks[key+"/"+id]...)
+				}
+				objects[key] = content
+			default:
+				objects[key] = body
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+		}
+	})
+
+	// Route the real Azure SDK requests in-process without mutating the
+	// connection string produced by NewAzureObjectStorageClient.
+	var origNewClient func(string, *service.ClientOptions) (*service.Client, error)
+	patch := mockey.Mock(service.NewClientFromConnectionString).To(
+		func(connStr string, options *service.ClientOptions) (*service.Client, error) {
+			var opts service.ClientOptions
+			if options != nil {
+				opts = *options
+			}
+			opts.Transport = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					r := req.Clone(req.Context())
+					if r.Host == "" {
+						r.Host = r.URL.Host
+					}
+					handler.ServeHTTP(rec, r)
+					resp := rec.Result()
+					resp.Request = req
+					return resp, nil
+				}),
+			}
+			return origNewClient(connStr, &opts)
+		}).Origin(&origNewClient).Build()
+	defer patch.UnPatch()
+
+	// Test-only base64 account key; no external network is contacted.
+	accountKey := base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))
+	t.Setenv("AZURE_STORAGE_CONNECTION_STRING",
+		"DefaultEndpointsProtocol=https;AccountName=accounta;AccountKey="+accountKey+";EndpointSuffix=core.windows.net")
+
+	makeSST := func(segID int64) ([]byte, *pkindexpb.SSTRef, []byte) {
+		val := codec.EncodePKEntry(codec.PKEntry{SegmentID: segID})
+		dir := t.TempDir()
+		w, err := sst.NewWriter(dir, 1)
+		require.NoError(t, err)
+		require.NoError(t, w.Add([]byte("key"), val))
+		info, err := w.Close()
+		require.NoError(t, err)
+		body, err := os.ReadFile(filepath.Join(dir, "1.sst"))
+		require.NoError(t, err)
+		return body, &pkindexpb.SSTRef{Id: 1, Size: info.Size, MinKey: info.MinKey, MaxKey: info.MaxKey, NumEntries: info.NumEntries}, val
+	}
+
+	bodyA, refA, valA := makeSST(101)
+	bodyB, refB, valB := makeSST(202)
+	require.Equal(t, refA.GetSize(), refB.GetSize(), "both accounts must share identical SST size")
+	objects["accounta.blob.core.windows.net/shared/b/1.sst"] = bodyA
+	objects["accountb.blob.core.windows.net/shared/b/1.sst"] = bodyB
+
+	node := newPKIndexFactoryNode(t, NewChunkMgrFactory())
+	props := func(cluster string, taskID int64) map[string]string {
+		p := taskcommon.NewProperties(pkindexProps(taskID))
+		p.AppendClusterID(cluster)
+		return p
+	}
+	query := func(cluster string, taskID int64) (taskcommon.State, *pkindexpb.CompactionResult) {
+		resp, err := node.QueryTask(context.Background(), &workerpb.QueryTaskRequest{Properties: props(cluster, taskID)})
+		require.NoError(t, err)
+		require.True(t, merr.Ok(resp.GetStatus()))
+		state, err := taskcommon.NewProperties(resp.GetProperties()).GetTaskState()
+		require.NoError(t, err)
+		result := &pkindexpb.CompactionResult{}
+		require.NoError(t, proto.Unmarshal(resp.GetPayload(), result))
+		return state, result
+	}
+
+	// Cluster B provides explicit Azure credentials; it must read/write accountb
+	// despite AZURE_STORAGE_CONNECTION_STRING pointing to accounta.
+	reqB := &pkindexpb.CompactionRequest{
+		TaskId: 7, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{refB}, SortedRunId: 9,
+		OutputIdBegin: 100, OutputIdEnd: 110, TargetFileSize: 1 << 20, DropTombstones: true,
+		StorageConfig: &indexpb.StorageConfig{
+			StorageType:     "remote",
+			CloudProvider:   "azure",
+			Address:         "core.windows.net",
+			BucketName:      "shared",
+			AccessKeyID:     "accountb",
+			SecretAccessKey: accountKey,
+		},
+	}
+	payloadB, err := proto.Marshal(reqB)
+	require.NoError(t, err)
+	status, err := node.CreateTask(context.Background(), &workerpb.CreateTaskRequest{Properties: props("cluster-b", 7), Payload: payloadB})
+	require.NoError(t, err)
+	require.True(t, merr.Ok(status), "%v", status)
+
+	require.Eventually(t, func() bool { state, _ := query("cluster-b", 7); return state == taskcommon.Finished }, 5*time.Second, time.Millisecond)
+	_, resultB := query("cluster-b", 7)
+	require.Len(t, resultB.GetOutputs(), 1)
+
+	mu.Lock()
+	outB, existsB := objects["accountb.blob.core.windows.net/shared/b/100.sst"]
+	_, existsA := objects["accounta.blob.core.windows.net/shared/b/100.sst"]
+	mu.Unlock()
+	require.True(t, existsB, "cluster B output must be uploaded to accountb")
+	require.False(t, existsA, "cluster B must not write into accounta")
+
+	pathB := filepath.Join(t.TempDir(), "100b.sst")
+	require.NoError(t, os.WriteFile(pathB, outB, 0o600))
+	readerB, err := sst.OpenReader(pathB, nil)
+	require.NoError(t, err)
+	gotB, foundB, err := readerB.Get([]byte("key"))
+	require.NoError(t, err)
+	require.True(t, foundB)
+	require.Equal(t, valB, gotB)
+	require.NoError(t, readerB.Close())
+
+	// A task with empty request credentials still falls back to AZURE_STORAGE_CONNECTION_STRING (accounta).
+	reqA := &pkindexpb.CompactionRequest{
+		TaskId: 8, SstBasePath: "b", Inputs: []*pkindexpb.SSTRef{refA}, SortedRunId: 10,
+		OutputIdBegin: 200, OutputIdEnd: 210, TargetFileSize: 1 << 20, DropTombstones: true,
+		StorageConfig: &indexpb.StorageConfig{
+			StorageType:   "remote",
+			CloudProvider: "azure",
+			BucketName:    "shared",
+		},
+	}
+	payloadA, err := proto.Marshal(reqA)
+	require.NoError(t, err)
+	status, err = node.CreateTask(context.Background(), &workerpb.CreateTaskRequest{Properties: props("cluster-a", 8), Payload: payloadA})
+	require.NoError(t, err)
+	require.True(t, merr.Ok(status), "%v", status)
+
+	require.Eventually(t, func() bool { state, _ := query("cluster-a", 8); return state == taskcommon.Finished }, 5*time.Second, time.Millisecond)
+	mu.Lock()
+	outA, existsAOut := objects["accounta.blob.core.windows.net/shared/b/200.sst"]
+	mu.Unlock()
+	require.True(t, existsAOut, "env fallback task must upload to accounta")
+	pathA := filepath.Join(t.TempDir(), "200a.sst")
+	require.NoError(t, os.WriteFile(pathA, outA, 0o600))
+	readerA, err := sst.OpenReader(pathA, nil)
+	require.NoError(t, err)
+	gotA, foundA, err := readerA.Get([]byte("key"))
+	require.NoError(t, err)
+	require.True(t, foundA)
+	require.Equal(t, valA, gotA)
+	require.NoError(t, readerA.Close())
 }

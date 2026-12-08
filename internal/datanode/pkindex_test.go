@@ -505,3 +505,46 @@ func TestPKIndexCompactionPermanentStoreError(t *testing.T) {
 	}
 	require.Equal(t, 2, factory.calls, "failed initialization must not be cached")
 }
+
+func TestPKIndexCompactionQuerySlotUsesPerTaskSlot(t *testing.T) {
+	gate := make(chan struct{})
+	defer close(gate)
+	node := newPKIndexTestNode(t, failStore{gate: gate}) // local cfg.TaskSlot == 4
+
+	createWithSlot := func(cluster string, taskID, slot int64) {
+		req := validPKIndexRequest(taskID)
+		req.StorageConfig = &indexpb.StorageConfig{StorageType: "local"}
+		payload, err := proto.Marshal(req)
+		require.NoError(t, err)
+		props := taskcommon.NewProperties(nil)
+		props.AppendClusterID(cluster)
+		props.AppendTaskID(taskID)
+		props.AppendType(taskcommon.PKIndexCompaction)
+		props.AppendTaskSlot(slot)
+		props.AppendTaskResource(taskcommon.Resource{CPU: 1, Memory: 16 << 20})
+		status, err := node.CreateTask(context.Background(), &workerpb.CreateTaskRequest{
+			Properties: props,
+			Payload:    payload,
+		})
+		require.NoError(t, err)
+		require.True(t, merr.Ok(status), "%v", status)
+	}
+
+	createWithSlot("cluster-a", 1, 2)
+	createWithSlot("cluster-b", 2, 7)
+	require.EqualValues(t, 9, node.pkindexCompactionSlots())
+
+	// Malformed task_slot property is rejected as an internal protocol error.
+	badProps := taskcommon.NewProperties(nil)
+	badProps.AppendClusterID("cluster-c")
+	badProps.AppendTaskID(3)
+	badProps.AppendType(taskcommon.PKIndexCompaction)
+	badProps[taskcommon.SlotKey] = "not-a-number"
+	badReq := validPKIndexRequest(3)
+	badReq.StorageConfig = &indexpb.StorageConfig{StorageType: "local"}
+	badPayload, err := proto.Marshal(badReq)
+	require.NoError(t, err)
+	status, err := node.CreateTask(context.Background(), &workerpb.CreateTaskRequest{Properties: badProps, Payload: badPayload})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(status), merr.ErrServiceInternal)
+}

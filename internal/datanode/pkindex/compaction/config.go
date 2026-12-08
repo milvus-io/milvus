@@ -33,7 +33,8 @@ type Config struct {
 	// TerminalTaskTTL is how long a finished or failed task waits for a
 	// query before the executor deletes it.
 	TerminalTaskTTL time.Duration
-	// TaskSlot is what one running task takes from the node slots.
+	// TaskSlot is the fallback per-task slot count when Create does not
+	// supply a positive task_slot from the submitting coordinator.
 	TaskSlot int64
 	// Parallelism is the number of tasks that run at once.
 	Parallelism int
