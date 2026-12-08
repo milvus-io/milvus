@@ -23,7 +23,9 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
 
@@ -835,4 +837,70 @@ func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	if capped.estimatedOutputSegmentCount != 3 {
 		t.Fatalf("capped: want 3 outputs, got %d", capped.estimatedOutputSegmentCount)
 	}
+}
+
+// A clustering plan carries the estimated row budget of a bucket in
+// MaxSegmentRows whether or not dataCoord.segment.maxRows is set. The
+// namespace compactor runs such a plan through the mix compaction writers,
+// which must take their row cut from the compaction params instead.
+func TestPlanSegmentMaxRows(t *testing.T) {
+	mix := &datapb.CompactionPlan{Type: datapb.CompactionType_MixCompaction, MaxSegmentRows: 300}
+	clustering := &datapb.CompactionPlan{Type: datapb.CompactionType_ClusteringCompaction, MaxSegmentRows: 300}
+
+	assert.Equal(t, int64(300), planSegmentMaxRows(mix, compaction.Params{}))
+	assert.Equal(t, int64(300), planSegmentMaxRows(mix, compaction.Params{SegmentMaxRows: 1000}))
+	assert.Equal(t, int64(0), planSegmentMaxRows(&datapb.CompactionPlan{Type: datapb.CompactionType_MixCompaction}, compaction.Params{SegmentMaxRows: 1000}))
+
+	assert.Equal(t, int64(0), planSegmentMaxRows(clustering, compaction.Params{}), "no row cap: the bucket budget is not a cut")
+	assert.Equal(t, int64(1000), planSegmentMaxRows(clustering, compaction.Params{SegmentMaxRows: 1000}))
+	assert.Equal(t, int64(0), planSegmentMaxRows(clustering, compaction.Params{SegmentMaxRows: -1}))
+}
+
+// preCompact of a clustering plan (the namespace compactor) must not count
+// outputs by the bucket row budget.
+func TestMixPreCompactClusteringPlanIgnoresBucketBudget(t *testing.T) {
+	paramtable.Init()
+	newTask := func(segmentMaxRows int64) *mixCompactionTask {
+		return &mixCompactionTask{
+			ctx:              context.Background(),
+			compactionParams: compaction.Params{SegmentMaxRows: segmentMaxRows},
+			plan: &datapb.CompactionPlan{
+				PlanID:         1,
+				Type:           datapb.CompactionType_ClusteringCompaction,
+				MaxSize:        1024 * 1024 * 1024,
+				MaxSegmentRows: 1_000_000, // the bucket budget
+				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}},
+				SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{
+					SegmentID:    1,
+					CollectionID: 1,
+					PartitionID:  1,
+					FieldBinlogs: []*datapb.FieldBinlog{{
+						FieldID: 100,
+						Binlogs: []*datapb.Binlog{{EntriesNum: 10_000_000, MemorySize: 120_000_000}},
+					}},
+				}},
+			},
+		}
+	}
+
+	uncapped := newTask(0)
+	require.NoError(t, uncapped.preCompact())
+	assert.Equal(t, int64(1), uncapped.estimatedOutputSegmentCount)
+
+	capped := newTask(4_000_000)
+	require.NoError(t, capped.preCompact())
+	assert.Equal(t, int64(3), capped.estimatedOutputSegmentCount)
+}
+
+// The bloom filter of an output segment is sized for the rows the segment can
+// hold, not for the rows of the whole plan.
+func TestMultiSegmentWriterBloomFilterRows(t *testing.T) {
+	w := &MultiSegmentWriter{maxRows: 89_000_000}
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "no row cut")
+	w.SetSegmentMaxRows(4_000_000)
+	assert.Equal(t, int64(4_000_000), w.bloomFilterRows())
+	w.SetSegmentMaxRows(100_000_000)
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "a plan smaller than the cut")
 }
