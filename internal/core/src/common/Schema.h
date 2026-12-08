@@ -575,9 +575,7 @@ class Schema {
 
     bool
     IsBM25FunctionOutput(FieldId field_id) const {
-        return bm25_function_output_fields_.count(field_id) > 0 &&
-               IsSparseFloatVectorDataType(
-                   fields_.at(field_id).get_data_type());
+        return bm25_function_output_fields_.count(field_id) > 0;
     }
 
     bool
