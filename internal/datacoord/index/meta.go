@@ -327,7 +327,6 @@ func (m *IndexMeta) updateSegmentIndex(segIdx *model.SegmentIndex) {
 			}
 		}
 		m.forgetSupersededBuild(segIdx)
-		m.SegmentBuildInfo.RecordTaskStats(segIdx)
 		m.SegmentBuildInfo.Remove(segIdx.BuildID)
 		return
 	}
@@ -1797,6 +1796,10 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		finished.ManifestPublished = true
 		if replacedSummary != nil {
 			m.taskCounts.adjustSummary(replacedSummary, -1)
+		}
+		if m.UsesSegmentSummaries() {
+			// Retiring a live build still publishes its terminal task statistics.
+			m.SegmentBuildInfo.RecordTaskStats(finished)
 		}
 		m.updateSegmentIndex(finished)
 		// recordFinishedTask is observability only, and the stored-size gauge
