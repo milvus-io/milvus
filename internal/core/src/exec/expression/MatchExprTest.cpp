@@ -5598,4 +5598,5 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
 
 INSTANTIATE_TEST_SUITE_P(StorageFormats,
                          MatchExprStructText,
-                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));
