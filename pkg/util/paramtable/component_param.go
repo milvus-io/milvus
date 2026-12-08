@@ -2806,7 +2806,7 @@ func (p *proxyConfig) init(base *BaseTable) {
 	p.EnableReduceStream = ParamItem{
 		Key:          "proxy.enableReduceStream",
 		Version:      "3.0.8",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.",
 		Export:       true,
 	}
